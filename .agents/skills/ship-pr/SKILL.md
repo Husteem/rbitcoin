@@ -124,6 +124,13 @@ Label `rust-forward` to run the workspace suite on the channel in
 `rust-forward.toml` (`forward-suite.yml`), and always on the PR that bumps
 that channel. Poll with `--interest forward-suite`. It is not a required
 check.
+Label `consensus-spec` when the PR touches `scripts/consensus-spec/` or
+`bcs-harness`, or fixes a check `known-failures.txt` names: the fixed
+entry is then stale and fails the next weekly run and ship PR until its
+line is deleted
+([`docs/consensus-tests.md`](../../../docs/consensus-tests.md#bitcoin-consensus-spec)).
+About an hour. A ship PR runs it without the label. It is not a required
+check.
 
 Bot fetch and push on the operator VM: `~/.config/rbitcoin-grok/HOST.md`.
 
