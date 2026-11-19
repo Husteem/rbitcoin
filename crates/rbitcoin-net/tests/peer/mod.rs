@@ -14405,6 +14405,57 @@ async fn operator_block_fetch_moved_mutated_body_keeps_the_new_owners_ask() {
     let _ = std::fs::remove_dir_all(dir.path());
 }
 
+/// A stored headers batch from A walks off a hash `getblockfrompeer` moved
+/// to B before A's heartbeat ran. Whatever A drops is its own ask; B's
+/// ask stays.
+#[tokio::test]
+async fn operator_block_fetch_moved_ask_survives_the_old_peers_header_walk() {
+    let hash = BlockHash::from_byte_array([0x6c; 32]);
+    let MovedAsk {
+        dir,
+        hub,
+        a,
+        b,
+        a_tx,
+        a_rx: _a_rx,
+        mut a_follow,
+        b_follow,
+        ..
+    } = moved_ask("getblockfrompeer-header-walk", (18470, 18471), hash).await;
+    let mut prev = hub.tip_hash().unwrap();
+    let mut time = hub.tip_header().unwrap().time;
+    let mut headers = Vec::new();
+    for height in 1..=3 {
+        time += 60;
+        let block = rbitcoin_consensus::mine_regtest_paying(
+            prev,
+            time,
+            height,
+            ScriptBuf::from_bytes(vec![0x51]),
+            vec![],
+        );
+        prev = block.block_hash();
+        headers.push(block.header);
+    }
+
+    on_headers(&hub, &a_tx, &mut a_follow, Some(a.as_ref()), &headers)
+        .await
+        .unwrap();
+    assert!(hub.knows_header(&prev), "the batch is stored");
+    drop(a_follow);
+    assert!(b_follow.requested_blocks.contains(&hash));
+    assert!(
+        b.block_download_owns(&hash),
+        "B still has the ask in flight"
+    );
+    assert!(
+        hub.claim_block_ask(&hash).is_none(),
+        "a third session cannot claim it"
+    );
+    drop(b_follow);
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
 #[test]
 fn operator_block_fetch_queue_is_bounded() {
     let peers = rbitcoin_net::peers::PeerHub::new();
