@@ -14216,6 +14216,61 @@ async fn operator_block_fetch_released_when_the_session_ends() {
     let _ = std::fs::remove_dir_all(dir.path());
 }
 
+/// Core `FetchBlock` runs `RemoveBlockRequest(hash, std::nullopt)` first. A
+/// block in flight from session A moves to B: A's download window drops it
+/// at once, A's heartbeat drops it from A's blocks in flight, and A ending
+/// does not release B's ask, so a third session cannot claim it.
+#[tokio::test]
+async fn operator_block_fetch_moves_the_ask_off_the_previous_session() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("getblockfrompeer-move");
+    hub.ensure_genesis().unwrap();
+    let hash = BlockHash::from_byte_array([0x6b; 32]);
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let a = outbound_test_peer(&peers, 18464);
+    let b = outbound_test_peer(&peers, 18465);
+    let (a_tx, mut a_rx) = a.open_out();
+    let (b_tx, mut b_rx) = b.open_out();
+    a.mark_handshake_complete();
+    b.mark_handshake_complete();
+    let mut a_follow = PeerFollowState::new();
+    let mut b_follow = PeerFollowState::new();
+
+    peers.fetch_block_from(a.id, hash).unwrap();
+    heartbeat_once(&hub, &a_tx, &mut a_follow, &a).await;
+    assert!(asked_witness(&sent(&mut a_rx), hash));
+    assert!(a.block_download_owns(&hash));
+
+    peers.fetch_block_from(b.id, hash).unwrap();
+    heartbeat_once(&hub, &b_tx, &mut b_follow, &b).await;
+    assert!(asked_witness(&sent(&mut b_rx), hash), "B asks again");
+    assert!(b.block_download_owns(&hash));
+    assert!(b_follow.requested_blocks.contains(&hash));
+    assert!(
+        !a.block_download_owns(&hash),
+        "A's stall timer no longer counts the hash"
+    );
+
+    heartbeat_once(&hub, &a_tx, &mut a_follow, &a).await;
+    assert!(
+        !a_follow.requested_blocks.contains(&hash),
+        "A no longer treats a body for this hash as requested"
+    );
+    assert!(!asked_witness(&sent(&mut a_rx), hash));
+
+    // A holds its own ask again, as if it ended before its heartbeat.
+    a_follow.requested_blocks.ask(&hub, hash);
+    drop(a_follow);
+    assert!(
+        hub.already_have_or_asked_block(&hash),
+        "A ending must not release B's ask"
+    );
+    assert!(
+        hub.claim_block_ask(&hash).is_none(),
+        "a third session cannot claim it"
+    );
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
 #[test]
 fn operator_block_fetch_queue_is_bounded() {
     let peers = rbitcoin_net::peers::PeerHub::new();

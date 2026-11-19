@@ -2206,6 +2206,7 @@ pub async fn on_heartbeat(
         s.request_disconnect();
     }
     let now = s.clock_now();
+    release_moved_block_asks(follow, session);
     s.sync_block_download(now, |h| follow.block_in_flight(h));
     // Blocks in flight, or a frame already read and still waiting to decode,
     // suspend the ping timeout. A due ping still sends. The next TCP read
@@ -3548,7 +3549,12 @@ pub fn maybe_expire_pending_cmpct(
 /// session requested: the normal receive path checks and accepts it, and the
 /// stall timeout applies. A body we already have, or one already in flight
 /// from this session, is not asked again. An ask another session holds is
-/// moved here, as Core's `FetchBlock` drops prior requests.
+/// moved here, as Core's `FetchBlock` calls `RemoveBlockRequest(hash,
+/// std::nullopt)` first: the previous session's download window drops the
+/// hash at once and the session is marked. It drops the hash from its own
+/// blocks in flight through [`release_moved_block_asks`]; that releases only
+/// its own [`crate::chain::BlockAsk`], and this session's ask keeps the body
+/// asked.
 #[doc(hidden)]
 pub fn queue_operator_block_fetches(
     hub: &ChainHub,
@@ -3562,6 +3568,17 @@ pub fn queue_operator_block_fetches(
             continue;
         }
         rbitcoin_log::info!("p2p: getblockfrompeer {hash} from peer={}", session.id);
+        // Core `FetchBlock` drops prior requests first: a session that has
+        // this body in flight gives it up, and its heartbeat drops it from
+        // its own blocks in flight.
+        if let Some(ph) = session.peer_hub() {
+            for p in ph.live_peers() {
+                if p.id != session.id && p.block_download_owns(&hash) {
+                    p.drop_block_request(&hash);
+                    p.note_block_ask_moved(hash);
+                }
+            }
+        }
         queue_block_getdata(
             hub,
             out,
@@ -3610,6 +3627,9 @@ pub fn queue_block_getdata(
         requested_blocks.ask(hub, *h);
     }
     if let Some(s) = session {
+        for h in want {
+            s.clear_block_ask_moved(h);
+        }
         s.note_blocks_requested(want);
     }
     for chunk in inv.chunks(MAX_INV_SIZE.min(500)) {
@@ -3974,6 +3994,55 @@ pub struct PeerFollowState {
     /// Marks whose recorded parent is this hash. Admitting the hash rewrites
     /// or drops them. The header job does not read this index.
     pending_no_base_kids: HashMap<BlockHash, HashSet<BlockHash>>,
+}
+
+/// Core `RemoveBlockRequest(hash, std::nullopt)` as the session that lost
+/// the ask sees it: another session took `hash` over, so it leaves this
+/// session's blocks in flight and download window. A body this session
+/// receives afterwards is unrequested. The session's own mark decides.
+/// Dropping this session's ask leaves the new owner's in place. `true` when
+/// `hash` was released.
+#[doc(hidden)]
+pub fn release_moved_block_ask(
+    follow: &mut PeerFollowState,
+    session: Option<&crate::peers::LivePeer>,
+    hash: BlockHash,
+) -> bool {
+    let Some(s) = session.filter(|s| s.block_ask_moved(&hash)) else {
+        return false;
+    };
+    s.clear_block_ask_moved(&hash);
+    if !follow.block_in_flight(&hash) {
+        return false;
+    }
+    drop(follow.requested_blocks.remove(&hash));
+    if follow.pending_cmpct.contains_key(&hash) {
+        drop_pending_cmpct(follow, session, hash);
+    }
+    s.drop_block_request(&hash);
+    true
+}
+
+/// [`release_moved_block_ask`] for every block this session has in flight.
+#[doc(hidden)]
+pub fn release_moved_block_asks(
+    follow: &mut PeerFollowState,
+    session: Option<&crate::peers::LivePeer>,
+) {
+    let Some(s) = session else {
+        return;
+    };
+    let moved: Vec<BlockHash> = follow
+        .requested_blocks
+        .hashes()
+        .iter()
+        .chain(follow.pending_cmpct.keys())
+        .copied()
+        .filter(|h| s.block_ask_moved(h))
+        .collect();
+    for h in moved {
+        release_moved_block_ask(follow, session, h);
+    }
 }
 
 impl PeerFollowState {
@@ -7641,6 +7710,7 @@ pub async fn on_block(
     block: &Block,
 ) -> Result<(), NetError> {
     let hash = block.block_hash();
+    release_moved_block_ask(follow, session, hash);
     let merkle = crate::compact::block_txid_merkle(&block.txdata);
     let mutated = if merkle.is_none_or(|(root, _)| root != block.header.merkle_root.to_byte_array())
     {
@@ -7913,6 +7983,7 @@ pub async fn on_cmpctblock(
     let hash = hsi.header.block_hash();
     // The early rejects can move the peer's best block to this one.
     let best_before = session.and_then(|s| s.best_known());
+    release_moved_block_ask(follow, session, hash);
     if on_cmpctblock_reject_early(hub, follow, session, &hsi, hash)? {
         return Ok(());
     }
