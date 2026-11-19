@@ -165,6 +165,7 @@ still wait for durable SH when shindex is on.
 | `getnodeaddresses` | `getnodeaddresses` is documented below. Details follow. |
 | `addpeeraddress` | Hidden Core name. Inserts `{address,port}` into addrman RAM (does not rewrite `peers` per call), stamped at the node clock's call time. |
 | `addnode` / `disconnectnode` / `addconnection` | `addnode` / `disconnectnode` / `addconnection` are documented below. Details follow. |
+| `getblockfrompeer` | `getblockfrompeer` is documented below. Details follow. |
 | `setban` / `listbanned` / `clearbanned` | `setban` / `listbanned` / `clearbanned` are documented below. Details follow. |
 | `getmempoolinfo` / `getrawmempool` / `getmempoolentry` | `getmempoolinfo` / `getrawmempool` / `getmempoolentry` are documented below. Details follow. |
 | `getorphantxs` | `getorphantxs` is documented below. Details follow. |
@@ -296,6 +297,10 @@ All networks. Hostnames resolve at dial (network default P2P port if omitted). `
 `addnode onetry` dials once and errors if DNS fails. A blank `addnode` node is `-8` for every command. `disconnectnode` takes a `nodeid` or the `addr` string `getpeerinfo` lists, including a proxied hostname (`disconnectnode`).
 
 A string that does not parse is matched against that `addr` ignoring ASCII case. With `--trust-peer`, `addnode` / `addconnection` of any other address fails and names the trusted peer
+
+### `getblockfrompeer`
+
+All networks. `getblockfrompeer "blockhash" peer_id` asks one live session (`getpeerinfo.id`) for a block whose header is known and whose body is not. Returns `{}` once the ask is queued; that session's heartbeat sends `getdata` within ~50 ms and the body arrives later. The body is a block that session requested, so it takes the normal receive path: consensus checks, side-branch hold, or reject. Requesting it does not mark it valid. Errors are Core's, all `-1`: `Block header missing` (unknown hash), `Block already downloaded` (whatever `getblock` would serve: active chain, archived, or held side-branch body; no `getdata`), `Peer does not exist` (unknown, negative, handshaking, or disconnecting id), `Pre-SegWit peer` (no `NODE_WITNESS`), and `Node not fully connected` (no writer yet). Any connection type may be asked: inbound, outbound, block-relay-only, or onion. Repeating the call is idempotent: a hash already queued or in flight on that session is not asked again, and at most 16 asks wait per session (`Too many block requests queued for this peer`). A body in flight from another session moves to this one, as in Core. If the peer leaves before answering, its ask is released and `getblock` stays `Block not available (not fully downloaded)`; a peer that stalls on the body hits the normal block-download timeout. It does **not** restore `--prune-seqsigwit` data: a pruned block is a stored body and returns `Block already downloaded`
 
 ### `getmempoolinfo` / `getrawmempool` / `getmempoolentry`
 
