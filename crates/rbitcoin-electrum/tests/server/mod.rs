@@ -3265,6 +3265,14 @@ async fn broadcast_hex_cap_enforced() {
     .await
     .unwrap_err();
     assert!(pkg_err.contains("too large"), "{pkg_err}");
+    let test_err = electrum_tcp_call(
+        &mut stream,
+        "blockchain.transaction.testmempoolaccept",
+        json!([["aa".repeat(20)]]),
+    )
+    .await
+    .unwrap_err();
+    assert!(test_err.contains("too large"), "{test_err}");
     let exact_hex = electrum_tcp_call(
         &mut stream,
         "blockchain.transaction.broadcast",
@@ -3317,7 +3325,8 @@ async fn broadcast_hex_cap_enforced() {
 }
 
 /// Twenty-six members is over the package count. The refusal is the package
-/// error, with no mempool open.
+/// error, with no mempool open. A `testmempoolaccept` that decodes needs the
+/// mempool, so without one it is refused.
 #[tokio::test]
 async fn package_over_the_count_is_refused_before_the_fee_walk() {
     use bitcoin::consensus::encode::serialize;
@@ -3350,6 +3359,14 @@ async fn package_over_the_count_is_refused_before_the_fee_walk() {
     .await
     .expect_err("26 members are over the package count");
     assert!(err.contains("package too large"), "{err}");
+    let err = electrum_tcp_call(
+        &mut stream,
+        "blockchain.transaction.testmempoolaccept",
+        json!([[hex]]),
+    )
+    .await
+    .expect_err("testmempoolaccept needs a mempool");
+    assert_eq!(err, "mempool not available");
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
