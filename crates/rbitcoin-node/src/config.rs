@@ -489,6 +489,8 @@ pub struct NodeConfig {
     /// Max `blockchain.silentpayments.subscribe` addresses per Electrum
     /// connection (>= 1). Default [`rbitcoin_electrum::DEFAULT_MAX_SP_SUBS`].
     pub electrum_max_sp_subs: usize,
+    /// Electrum read idle window (`--electrum-idle-timeout`, 1 to 86400 s).
+    pub electrum_idle_timeout: Duration,
     /// Max Esplora requests in flight across the whole listener (>= 1).
     /// Default [`rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS`].
     pub esplora_max_inflight: usize,
@@ -529,6 +531,8 @@ pub struct NodeConfig {
     /// Minimum time from a session's last push to a fee push. Default 5 s.
     /// Conf and CLI set whole seconds (at least 1); tests may set the floor.
     pub sv2_tp_template_interval: Duration,
+    /// `--sv2-tp-netgroup-sessions`: sessions one netgroup may hold.
+    pub sv2_tp_netgroup_sessions: usize,
     /// How long a changed SV2 coinbase budget waits. Default
     /// [`rbitcoin_sv2::CONSTRAINTS_COOLDOWN`]. Not a conf key; tests that wait
     /// on the next budget set [`rbitcoin_sv2::CONSTRAINTS_COOLDOWN_TEST`].
@@ -660,6 +664,9 @@ impl Default for NodeConfig {
             heavy_sh_creates: rbitcoin_query::DEFAULT_HEAVY_SH_CREATES,
             electrum_max_subs: rbitcoin_electrum::DEFAULT_MAX_SCRIPTHASH_SUBS,
             electrum_max_sp_subs: rbitcoin_electrum::DEFAULT_MAX_SP_SUBS,
+            electrum_idle_timeout: Duration::from_secs(
+                rbitcoin_electrum::DEFAULT_ELECTRUM_IDLE_TIMEOUT_SECS,
+            ),
             esplora_max_inflight: rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS,
             esplora_min_drain_rate: rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE,
             store_read_budget: None,
@@ -676,6 +683,7 @@ impl Default for NodeConfig {
             sv2_tp_idle_timeout: Duration::ZERO,
             sv2_tp_fee_delta: rbitcoin_sv2::FEE_DELTA,
             sv2_tp_template_interval: rbitcoin_sv2::TEMPLATE_INTERVAL,
+            sv2_tp_netgroup_sessions: rbitcoin_sv2::MAX_SESSIONS_PER_NETGROUP,
             sv2_tp_constraints_cooldown: rbitcoin_sv2::CONSTRAINTS_COOLDOWN,
             milestone_height: 0,
             milestone_explicit: false,
@@ -1680,6 +1688,19 @@ impl NodeConfig {
                 }
                 self.electrum_max_sp_subs = n;
             }
+            "electrum_idle_timeout" => {
+                let max = rbitcoin_electrum::MAX_ELECTRUM_IDLE_TIMEOUT_SECS;
+                let secs = val
+                    .parse()
+                    .ok()
+                    .filter(|s: &u64| (1..=max).contains(s))
+                    .ok_or_else(|| {
+                        NodeError::Config(format!(
+                            "conf electrum_idle_timeout: want seconds 1 to {max}"
+                        ))
+                    })?;
+                self.electrum_idle_timeout = Duration::from_secs(secs);
+            }
             "store_read_budget" => {
                 let n: i64 = val
                     .parse()
@@ -1781,6 +1802,18 @@ impl NodeConfig {
                         ))
                     })?;
                 self.sv2_tp_template_interval = Duration::from_secs(secs);
+            }
+            "sv2_tp_netgroup_sessions" => {
+                let max = rbitcoin_sv2::MAX_SESSIONS;
+                self.sv2_tp_netgroup_sessions = val
+                    .parse()
+                    .ok()
+                    .filter(|n: &usize| (1..=max).contains(n))
+                    .ok_or_else(|| {
+                        NodeError::Config(format!(
+                            "conf sv2_tp_netgroup_sessions: want a count in 1..={max}"
+                        ))
+                    })?;
             }
             "sv2_tp_cert_validity" => {
                 self.sv2_tp_cert_validity_secs = val
@@ -2100,27 +2133,27 @@ impl NodeConfig {
             }
             "no_seeds" => self.listen.use_seeds = !is_conf_true(val),
             "regtest" => {
-                if conf_bool("regtest", val)? {
+                if conf_network_bool("regtest", val)? {
                     self.network = Network::Regtest;
                 }
             }
             "signet" => {
-                if conf_bool("signet", val)? {
+                if conf_network_bool("signet", val)? {
                     self.network = Network::Signet;
                 }
             }
             "testnet" => {
-                if conf_bool("testnet", val)? {
+                if conf_network_bool("testnet", val)? {
                     self.network = Network::Testnet;
                 }
             }
             "testnet4" => {
-                if conf_bool("testnet4", val)? {
+                if conf_network_bool("testnet4", val)? {
                     self.network = Network::Testnet4;
                 }
             }
             "testnet5" => {
-                if conf_bool("testnet5", val)? {
+                if conf_network_bool("testnet5", val)? {
                     self.network = Network::Testnet5;
                 }
             }
@@ -2182,6 +2215,16 @@ pub fn parse_authority_sec(key: &str, val: &str) -> Result<Sv2AuthoritySecret, N
                 "conf {key}: want a secp256k1 secret key (64 hex or key-utils base58check)"
             ))
         })
+}
+
+/// A network key (`testnet4=`): an empty value selects the network, as Core's
+/// `InterpretBool` reads it and 0.9.x read the four keys it had. Otherwise
+/// [`conf_bool`].
+fn conf_network_bool(key: &str, val: &str) -> Result<bool, NodeError> {
+    if val.is_empty() {
+        return Ok(true);
+    }
+    conf_bool(key, val)
 }
 
 fn conf_bool(key: &str, val: &str) -> Result<bool, NodeError> {

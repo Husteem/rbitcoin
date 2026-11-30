@@ -217,6 +217,7 @@ fn sv2_tp_apply_kv_and_listen_requires_authority() {
     assert_eq!(c.sv2_tp_idle_timeout, Duration::ZERO);
     assert_eq!(c.sv2_tp_fee_delta, 1000);
     assert_eq!(c.sv2_tp_template_interval, Duration::from_secs(5));
+    assert_eq!(c.sv2_tp_netgroup_sessions, 4);
     for (k, v) in [
         ("sv2_tp_listen", "127.0.0.1:8442"),
         ("sv2_tp_cert_validity", "600"),
@@ -224,6 +225,7 @@ fn sv2_tp_apply_kv_and_listen_requires_authority() {
         ("sv2_tp_idle_timeout", "86400"),
         ("sv2_tp_fee_delta", "0"),
         ("sv2_tp_template_interval", "86400"),
+        ("sv2_tp_netgroup_sessions", "8"),
     ] {
         assert_eq!(c.apply_kv(k, v).unwrap(), ConfApply::Applied);
     }
@@ -233,6 +235,7 @@ fn sv2_tp_apply_kv_and_listen_requires_authority() {
     assert_eq!(c.sv2_tp_idle_timeout, Duration::from_secs(86400));
     assert_eq!(c.sv2_tp_fee_delta, 0);
     assert_eq!(c.sv2_tp_template_interval, Duration::from_secs(86400));
+    assert_eq!(c.sv2_tp_netgroup_sessions, 8);
     let no_auth = c.validate().unwrap_err();
     assert!(
         format!("{no_auth}").contains("sv2-tp-authority-sec"),
@@ -262,6 +265,8 @@ fn sv2_tp_apply_kv_and_listen_requires_authority() {
         ("sv2_tp_fee_delta", "-1"),
         ("sv2_tp_template_interval", "0"),
         ("sv2_tp_template_interval", "86401"),
+        ("sv2_tp_netgroup_sessions", "0"),
+        ("sv2_tp_netgroup_sessions", "9"),
     ] {
         let e = format!("{}", c.apply_kv(k, v).unwrap_err());
         assert!(e.contains(k), "garbage must name the knob: {e}");
@@ -918,6 +923,11 @@ fn network_names_are_recognized_and_reject_invalid() {
         let mut c = NodeConfig::default();
         assert_eq!(c.apply_kv(name, "0").unwrap(), ConfApply::Applied);
         assert_eq!(c.network, Network::Mainnet);
+
+        // `testnet4=` selects the network, as in 0.9.x and Core (#2141).
+        let mut c = NodeConfig::default();
+        assert_eq!(c.apply_kv(name, "").unwrap(), ConfApply::Applied);
+        assert_eq!(c.network, expected, "{name}= with an empty value");
 
         for bad in ["ture", "yess", "2", "-1", "maybe", "on1"] {
             let mut c = NodeConfig::default();

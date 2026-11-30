@@ -162,6 +162,7 @@ fn status_line(st: &IbdWorkState, hub: &rbitcoin_net::chain::ChainHub) -> String
         header_work_ok: view.work_ok,
         header_walk: view.walk,
         header_quiet: view.quiet,
+        confirm_hold: None,
     };
     rbitcoin_log::capture_logs(true);
     let published = read_progress_published(hub.query.as_ref());

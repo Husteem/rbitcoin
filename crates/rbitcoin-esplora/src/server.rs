@@ -18,6 +18,7 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use rbitcoin_electrum::ServeLimits;
+use rbitcoin_net::write_deadline::{ResponseBudget, WriteDeadline};
 use rbitcoin_net::MempoolHub;
 use rbitcoin_net::RequestMeter;
 use rbitcoin_primitives::Height;
@@ -27,17 +28,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::future::Future;
-use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::pin::Pin;
 #[cfg(debug_assertions)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tower_http::limit::RequestBodyLimitLayer;
@@ -321,11 +319,16 @@ pub fn powered_by_header() -> HeaderValue {
     .clone()
 }
 
-/// Arm the process store-read budget for this request. `spawn_join` and
-/// mempool admit then take one permit on the async task.
+/// Arm the process store-read budget for Esplora, and the heavy scripthash
+/// turn, for this request. `spawn_join` and mempool admit then take a
+/// permit counted against Esplora on the async task, and a heavy join waits
+/// for its turn there. BlindBit is on this listener and counts as Esplora.
 pub async fn arm_store_budget(State(st): State<AppState>, req: Request, next: Next) -> Response {
     let budget = st.query.api_read_budget();
-    rbitcoin_net::with_store_budget(budget, next.run(req)).await
+    let turn = std::sync::Arc::clone(&st.query.heavy_sh_join);
+    let read =
+        rbitcoin_net::with_store_budget(budget, rbitcoin_query::ApiSurface::Esplora, next.run(req));
+    rbitcoin_net::with_heavy_turn(turn, read).await
 }
 
 pub async fn stamp_powered_by_mw(req: Request, next: Next) -> Response {
@@ -384,7 +387,7 @@ pub async fn stamp_chain_view_mw(State(st): State<AppState>, req: Request, next:
         None
     } else if sh_view {
         let q = std::sync::Arc::clone(&st.query);
-        match crate::handlers::store_blocking(move || q.pin_sh_chain_view()).await {
+        match crate::handlers::store_blocking(move |_| q.pin_sh_chain_view()).await {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => return store_err(e),
             Err(e) => {
@@ -393,7 +396,7 @@ pub async fn stamp_chain_view_mw(State(st): State<AppState>, req: Request, next:
         }
     } else {
         let q = std::sync::Arc::clone(&st.query);
-        match crate::handlers::store_blocking(move || q.pin_chain_view()).await {
+        match crate::handlers::store_blocking(move |_| q.pin_chain_view()).await {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => return store_err(e),
             Err(e) => {
@@ -419,7 +422,7 @@ pub async fn stamp_chain_view_mw(State(st): State<AppState>, req: Request, next:
         return resp;
     };
     let q = std::sync::Arc::clone(&st.query);
-    match crate::handlers::store_blocking(move || view.still_live(&q)).await {
+    match crate::handlers::store_blocking(move |_| view.still_live(&q)).await {
         Ok(Ok(true)) => {
             stamp_chain_view_headers(&mut resp, &view);
             resp
@@ -672,6 +675,86 @@ async fn admit_connection(
     next.run(req).await
 }
 
+/// A request body must arrive within this time. It is read before the
+/// request takes a listener slot, as the RPC server reads its bodies.
+pub const ESPLORA_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Upload permits for [`read_body_first`], held from the body read until the
+/// request is answered. As many as listener slots, so bodies read or
+/// waiting for a slot stay under `max_conn * max_body` bytes.
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct BodyGate {
+    sem: Arc<Semaphore>,
+    max_body: usize,
+    #[cfg(debug_assertions)]
+    permits: usize,
+}
+
+#[cfg(debug_assertions)]
+impl BodyGate {
+    /// Upload permits taken. Debug builds only, for tests.
+    #[doc(hidden)]
+    pub fn held(&self) -> usize {
+        self.permits - self.sem.available_permits()
+    }
+}
+
+/// Read a request body before [`admit_connection`], under an upload permit
+/// and [`ESPLORA_BODY_READ_TIMEOUT`]. A slow upload then holds an upload
+/// permit, not a listener slot, so it cannot keep bodiless requests out.
+async fn read_body_first(State(gate): State<BodyGate>, req: Request, next: Next) -> Response {
+    let hint = hyper::body::Body::size_hint(req.body());
+    if hint.exact() == Some(0) {
+        return next.run(req).await;
+    }
+    // A declared length past the limit is refused before it can hold an
+    // upload permit. `read_limited` still counts the bytes of a chunked body.
+    if hint.lower() > gate.max_body as u64 {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let Ok(permit) = gate.sem.clone().acquire_owned().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let (parts, body) = req.into_parts();
+    let bytes =
+        match tokio::time::timeout(ESPLORA_BODY_READ_TIMEOUT, read_limited(body, gate.max_body))
+            .await
+        {
+            Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+            Ok(Err(status)) => return status.into_response(),
+            Ok(Ok(bytes)) => bytes,
+        };
+    // Held until the request is answered, so bodies waiting for a slot
+    // stay under `max_conn * max_body`.
+    let resp = next
+        .run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+        .await;
+    drop(permit);
+    resp
+}
+
+/// The whole body, or `413` past `max` bytes, or `400` on a read error.
+async fn read_limited(
+    mut body: axum::body::Body,
+    max: usize,
+) -> Result<axum::body::Bytes, StatusCode> {
+    use hyper::body::Body as _;
+    let mut out = Vec::new();
+    while let Some(frame) =
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await
+    {
+        let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
+        if let Ok(data) = frame.into_data() {
+            if out.len().saturating_add(data.len()) > max {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            out.extend_from_slice(&data);
+        }
+    }
+    Ok(axum::body::Bytes::from(out))
+}
+
 pub struct EsploraHandle {
     /// Bound TCP address. Unix listen leaves this as `127.0.0.1:0`.
     pub local_addr: SocketAddr,
@@ -680,6 +763,9 @@ pub struct EsploraHandle {
     /// Listener slot gate. Tests wait on `waiting` instead of a settle sleep.
     #[doc(hidden)]
     pub admit: Arc<AdmitGate>,
+    /// Upload permit gate for request bodies.
+    #[doc(hidden)]
+    pub uploads: BodyGate,
     /// `/blindbit/v1/` permit gate, mounted only while tweaks are on.
     #[doc(hidden)]
     pub blindbit: Arc<crate::blindbit::BlindbitLimit>,
@@ -706,6 +792,10 @@ pub struct AppState {
     pub join_header_trusted: bool,
     pub block_template: Option<BlockTemplateFn>,
     pub gbt_cache: Arc<Mutex<Option<GbtCache>>>,
+    /// Held for one `/block-template` build. Concurrent misses wait on it,
+    /// with no store permit, and then read the cache, so they share that
+    /// build.
+    pub gbt_build: Arc<tokio::sync::Mutex<()>>,
     /// How long a streamed body waits on a reader that leaves its next
     /// chunk unread before it fails the body (the listener idle timeout).
     pub send_stall: Duration,
@@ -1150,202 +1240,6 @@ impl CappedAccept for tokio::net::UnixListener {
     }
 }
 
-/// Per-connection response counter. The response-start middleware bumps it
-/// when a response's headers are ready; the socket wrapper starts that
-/// response's byte and stall totals on the next write. See #1884.
-#[derive(Default)]
-struct ResponseBudget {
-    generation: AtomicU64,
-}
-
-impl ResponseBudget {
-    fn start(&self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// A pending response write is cancelled after `timeout` without progress,
-/// and a response whose writes spend more than `timeout + written / min_rate`
-/// stalled time is cancelled too. Reads keep their header/idle deadline; this
-/// bounds only the write side, so a reader that accepts a few bytes before
-/// each no-progress deadline can no longer hold the connection and its accept
-/// slot. Server compute between writes is not stalled time. See #1884.
-struct WriteDeadline<S> {
-    inner: S,
-    timeout: Duration,
-    min_rate: u64,
-    budget: Arc<ResponseBudget>,
-    response: u64,
-    written: u64,
-    stalled_for: Duration,
-    open_stall: Option<tokio::time::Instant>,
-    armed: bool,
-    sleep: Pin<Box<tokio::time::Sleep>>,
-}
-
-impl<S> WriteDeadline<S> {
-    fn new(inner: S, timeout: Duration, min_rate: u64, budget: Arc<ResponseBudget>) -> Self {
-        Self {
-            inner,
-            timeout,
-            min_rate: min_rate.max(1),
-            response: budget.generation.load(Ordering::Relaxed),
-            budget,
-            written: 0,
-            stalled_for: Duration::ZERO,
-            open_stall: None,
-            armed: false,
-            sleep: Box::pin(tokio::time::sleep(timeout)),
-        }
-    }
-
-    fn progressed(&mut self) {
-        self.armed = false;
-    }
-
-    /// Start the totals for a response the middleware began, charge the stall
-    /// interval that just ended, and reject a response that spent more than
-    /// its no-progress grace plus `written / min_rate` stalled.
-    fn drain(&mut self) -> Option<io::Error> {
-        let generation = self.budget.generation.load(Ordering::Relaxed);
-        if generation != self.response {
-            self.response = generation;
-            self.written = 0;
-            self.stalled_for = Duration::ZERO;
-            self.open_stall = None;
-            self.armed = false;
-        }
-        if let Some(start) = self.open_stall.take() {
-            self.stalled_for += start.elapsed();
-        }
-        let allowance =
-            self.timeout + Duration::from_secs_f64(self.written as f64 / self.min_rate as f64);
-        (self.stalled_for > allowance).then(|| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "esplora: response drained below the minimum rate",
-            )
-        })
-    }
-
-    fn stalled(&mut self, cx: &mut Context<'_>) -> bool {
-        if !self.armed {
-            self.sleep
-                .as_mut()
-                .reset(tokio::time::Instant::now() + self.timeout);
-            self.armed = true;
-        }
-        self.sleep.as_mut().poll(cx).is_ready()
-    }
-
-    /// Mark the socket blocked and report whether the no-progress deadline
-    /// passed. The open interval is charged by the next [`Self::drain`].
-    fn blocked(&mut self, cx: &mut Context<'_>) -> bool {
-        self.open_stall = Some(tokio::time::Instant::now());
-        self.stalled(cx)
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for WriteDeadline<S> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        AsyncWrite::poll_write_vectored(self, cx, &[io::IoSlice::new(buf)])
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        if let Some(err) = this.drain() {
-            return Poll::Ready(Err(err));
-        }
-        match Pin::new(&mut this.inner).poll_write_vectored(cx, bufs) {
-            Poll::Ready(result) => {
-                if let Ok(n) = &result {
-                    this.written += *n as u64;
-                }
-                this.progressed();
-                Poll::Ready(result)
-            }
-            Poll::Pending => {
-                if this.blocked(cx) {
-                    Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "esplora: response write stalled",
-                    )))
-                } else {
-                    Poll::Pending
-                }
-            }
-        }
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if let Some(err) = this.drain() {
-            return Poll::Ready(Err(err));
-        }
-        match Pin::new(&mut this.inner).poll_flush(cx) {
-            Poll::Ready(result) => {
-                this.progressed();
-                Poll::Ready(result)
-            }
-            Poll::Pending => {
-                if this.blocked(cx) {
-                    Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "esplora: response flush stalled",
-                    )))
-                } else {
-                    Poll::Pending
-                }
-            }
-        }
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if let Some(err) = this.drain() {
-            return Poll::Ready(Err(err));
-        }
-        match Pin::new(&mut this.inner).poll_shutdown(cx) {
-            Poll::Ready(result) => {
-                this.progressed();
-                Poll::Ready(result)
-            }
-            Poll::Pending => {
-                if this.blocked(cx) {
-                    Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "esplora: response shutdown stalled",
-                    )))
-                } else {
-                    Poll::Pending
-                }
-            }
-        }
-    }
-}
-
 /// Serve one accepted socket with the header and response-write deadlines.
 /// Kept apart from the accept loop so its write deadline can be driven over a
 /// duplex stream in tests.
@@ -1517,6 +1411,7 @@ pub async fn run_esplora(
         },
         block_template: config.block_template,
         gbt_cache: Arc::new(Mutex::new(None)),
+        gbt_build: Arc::new(tokio::sync::Mutex::new(())),
         send_stall: timeout,
     };
 
@@ -1643,10 +1538,17 @@ pub async fn run_esplora(
     } else {
         rest
     };
-    // Outer → inner: timeout → concurrency → body → meter → chain-view stamp
-    // → heavy JSON encode. The timeout goes on last, outside the limit, so
-    // the wait for a slot counts against it.
+    // Outer → inner: timeout → body read → (BlindBit permit) → concurrency
+    // → body limit → meter → chain-view stamp → heavy JSON encode. The
+    // timeout goes on last, outside the limit, so the wait for a slot counts
+    // against it.
     let admit = AdmitGate::new(max_conn);
+    let body_gate = BodyGate {
+        sem: Arc::new(Semaphore::new(max_conn)),
+        max_body,
+        #[cfg(debug_assertions)]
+        permits: max_conn,
+    };
     let blindbit_limit = crate::blindbit::BlindbitLimit::new(config.blindbit_max_inflight.max(1));
     let listener_layers = |r: Router<AppState>| {
         r.layer(middleware::from_fn(finish_heavy_json))
@@ -1662,8 +1564,13 @@ pub async fn run_esplora(
                 admit_connection,
             ))
     };
+    // Outside every other permit, so a slow upload holds only its upload
+    // permit, not a listener slot or a BlindBit permit.
+    let body_first = || middleware::from_fn_with_state(body_gate.clone(), read_body_first);
     let request_timeout = || TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, timeout);
-    let rest = listener_layers(rest.fallback(fallback_404)).layer(request_timeout());
+    let rest = listener_layers(rest.fallback(fallback_404))
+        .layer(body_first())
+        .layer(request_timeout());
     // BlindBit takes its own permit before a listener slot, so a scan queued
     // on it holds no slot. One timeout covers both waits. Merged after the
     // listener layers, so they wrap these routes once.
@@ -1673,6 +1580,7 @@ pub async fn run_esplora(
                 Arc::clone(&blindbit_limit),
                 crate::blindbit::blindbit_permit_mw,
             ))
+            .layer(body_first())
             .layer(request_timeout());
         rest.merge(blindbit)
     } else {
@@ -1705,6 +1613,7 @@ pub async fn run_esplora(
                 socket_path: None,
                 shutdown,
                 admit: Arc::clone(&admit),
+                uploads: body_gate.clone(),
                 blindbit: Arc::clone(&blindbit_limit),
                 task,
             })
@@ -1730,6 +1639,7 @@ pub async fn run_esplora(
                 socket_path: Some(path),
                 shutdown,
                 admit: Arc::clone(&admit),
+                uploads: body_gate.clone(),
                 blindbit: Arc::clone(&blindbit_limit),
                 task,
             })
@@ -1847,9 +1757,14 @@ pub async fn tx_status(
 /// is found and before the view is pinned, where a tip change would land.
 ///
 /// The status is read on the pinned view. Only an unconfirmed answer asks the
-/// mempool, so a tip change between the reads cannot turn a confirmed tx into
-/// a 200 `confirmed: false` for a tx the mempool does not hold: the pool's
-/// settle generation was taken first and a moved one is a 503.
+/// mempool. The pool's settle generation is taken first, so while a reorg
+/// still holds a dropped tx out of the pool the answer is a 503, not
+/// unconfirmed.
+///
+/// A txid the mempool does not hold and the store never saw, or saw only in
+/// a block that left the chain, answers 200 `confirmed: false`, as electrs
+/// does; clients ask before the tx is broadcast. With `asof` a txid the
+/// store never saw is a 404.
 #[doc(hidden)]
 pub fn tx_status_reply(
     st: &AppState,
@@ -1857,7 +1772,7 @@ pub fn tx_status_reply(
     asof: Option<[u8; 32]>,
     after_lookup: impl FnOnce(),
 ) -> Response {
-    let settle0 = pool_settle(st.mempool.as_deref());
+    let settle0 = crate::tx_json::settle_unless_asof(st.mempool.as_deref(), asof);
     match st.query.tx_fk_by_txid(txid) {
         Ok(Some(fk)) => {
             after_lookup();
@@ -1874,24 +1789,14 @@ pub fn tx_status_reply(
                 Err(e) => return store_err(e),
             };
             if asof.is_none() && status["confirmed"] != true {
-                match mempool_holds(st, txid, settle0) {
-                    Ok(true) => {}
-                    Ok(false) => return not_found(),
-                    Err(e) => return store_err(e),
+                if let Err(e) = mempool_holds(st, txid, settle0) {
+                    return store_err(e);
                 }
             }
             maybe_attach_view(json_reply_here(status), view)
         }
-        Ok(None) => {
-            if asof.is_some() {
-                return not_found();
-            }
-            if mempool_wire_contains(st, txid) {
-                json_reply_here(json!({ "confirmed": false }))
-            } else {
-                not_found()
-            }
-        }
+        Ok(None) if asof.is_some() => not_found(),
+        Ok(None) => json_reply_here(json!({ "confirmed": false })),
         Err(e) => store_err(e),
     }
 }

@@ -3147,7 +3147,7 @@ fn same_peer_pending_cmpct_does_not_getblocktxn_again() {
                 version: Version::from_consensus(4),
                 prev_blockhash: hub.tip_hash().unwrap(),
                 merkle_root: TxMerkleNode::from_byte_array([0u8; 32]),
-                time: 1,
+                time: hub.tip_header().unwrap().time + 1,
                 bits: CompactTarget::from_consensus(0x207f_ffff),
                 nonce: 0,
             },
@@ -4305,8 +4305,8 @@ fn inv_of_a_pooled_tx_that_is_also_parked_is_not_requested() {
         addr,
         addr,
         &ver,
-        true,
-        rbitcoin_net::peers::PeerConnType::Inbound,
+        false,
+        rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
     );
     let (out_tx, mut rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
@@ -4416,14 +4416,13 @@ fn recent_reject_is_not_requested_from_other_peers() {
                 addr,
                 addr,
                 &ver,
-                true,
-                rbitcoin_net::peers::PeerConnType::Inbound,
+                false,
+                rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
             )
         };
         let sender = register(18444, 1);
         let by_txid = register(18445, 2);
         let by_wtxid = register(18446, 3);
-        by_wtxid.set_wtxid_relay();
 
         async fn getdata_for(
             hub: &ChainHub,
@@ -4500,14 +4499,17 @@ fn recent_reject_is_not_requested_from_other_peers() {
             "a rejected tx is not requested by txid"
         );
         assert_eq!(
-            getdata_for(&hub, &by_wtxid, Inventory::WTx(wtxid)).await,
-            vec![],
-            "a rejected tx is not requested by wtxid"
-        );
-        assert_eq!(
             getdata_for(&hub, &by_txid, Inventory::Transaction(child_txid)).await,
             vec![],
             "the segwit child of a rejected tx is not requested by txid"
+        );
+        // A txid ask waits while a wtxid-relay peer is connected, so the
+        // txid checks above come first: a delayed ask is also an empty getdata.
+        by_wtxid.set_wtxid_relay();
+        assert_eq!(
+            getdata_for(&hub, &by_wtxid, Inventory::WTx(wtxid)).await,
+            vec![],
+            "a rejected tx is not requested by wtxid"
         );
         let _ = std::fs::remove_dir_all(dir);
     });
@@ -4553,7 +4555,7 @@ fn cmpct_helpers_with_mempool_skip_list_live() {
             version: Version::from_consensus(4),
             prev_blockhash: hub.tip_hash().unwrap(),
             merkle_root: TxMerkleNode::from_byte_array([0u8; 32]),
-            time: 1,
+            time: hub.tip_header().unwrap().time + 1,
             bits: CompactTarget::from_consensus(0x207f_ffff),
             nonce: 0,
         },
@@ -4910,6 +4912,52 @@ fn bloom_disabled_messages_request_disconnect() {
         assert!(
             follow.ban_score >= BAN_SCORE_THRESHOLD,
             "bloom-off message must punish-disconnect (ban={})",
+            follow.ban_score
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An `addr`, `addrv2`, locator, `cfheaders` or `getblocktxn` frame that
+/// claims more items than its bytes can hold is refused before the decoder
+/// sizes a vector from that count, and scores like any oversize frame.
+#[test]
+fn short_counted_frames_disconnect_before_decode() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("short-counted");
+    hub.ensure_genesis().unwrap();
+    let (out_tx, _out_rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // 0xfe 0x00 0x09 0x3d 0x00 is a compact-size of 4_000_000.
+    let huge = [0xfe, 0x00, 0x09, 0x3d, 0x00];
+    for (command, prefix) in [
+        (*b"addr\0\0\0\0\0\0\0\0", 0),
+        (*b"addrv2\0\0\0\0\0\0", 0),
+        (*b"getheaders\0\0", 4),
+        (*b"getblocks\0\0\0", 4),
+        (*b"cfheaders\0\0\0", 65),
+        (*b"getblocktxn\0", 32),
+    ] {
+        let mut payload = vec![0u8; prefix];
+        payload.extend_from_slice(&huge);
+        payload.extend_from_slice(&[0u8; 64]);
+        let frame = FramedMessage {
+            magic: Magic::from(Network::Regtest),
+            command,
+            payload,
+        };
+        follow.ban_score = 0;
+        let r = rt.block_on(handle_peer_frame(frame, &hub, &out_tx, &mut follow, None));
+        assert!(
+            matches!(r, Err(NetError::MessageTooLarge(4_000_000))),
+            "{command:?}: got {r:?}"
+        );
+        assert!(
+            follow.ban_score >= BAN_SCORE_THRESHOLD,
+            "{command:?}: ban={}",
             follow.ban_score
         );
     }
@@ -5918,7 +5966,7 @@ async fn unknown_v2_short_id_counts_other_and_stays() {
     let unknown = [99u8, 1, b'd'];
     raw.write_contents(&unknown).await.unwrap();
     raw.write_contents(&unknown).await.unwrap();
-    let want = rbitcoin_net::v2::v2_other_recv_bytes(unknown.len()) * 2;
+    let want = rbitcoin_net::v2::v2_msg_bytes(unknown.len()) * 2;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let other = loop {
         let snap = t.node.peers.snapshot();
@@ -5949,6 +5997,126 @@ async fn unknown_v2_short_id_counts_other_and_stays() {
     .expect("session stays up after an unknown short id");
     assert_eq!(pong, 9);
     assert!(t.node.peers.snapshot().iter().any(|p| p.id == id));
+    t.node.shutdown().await;
+    let _ = std::fs::remove_dir_all(&t.dir);
+}
+
+/// Wait until the node's row for peer `id` counts exactly `want` bytes of
+/// `cmd` in `bytesrecv_per_msg`.
+async fn wait_bytes_recv(node: &rbitcoin_net::P2PNode, id: u64, cmd: &str, want: u64) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let got = node
+            .peers
+            .snapshot()
+            .into_iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.bytesrecv_per_msg.get(cmd).copied());
+        if got == Some(want) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "bytesrecv_per_msg[{cmd}] want {want}, last {got:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A v2 peer's `bytesrecv_per_msg` counts each message as its decrypted
+/// contents plus the 20-byte cipher expansion, as Core does, not payload
+/// plus the v1 24-byte header. A short id is one byte of type and the long
+/// form is `0x00` and a 12-byte command. A ping sent in the long form counts
+/// its 13 type bytes: the count follows the contents on the wire, not the
+/// short-id table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_messages_count_contents_plus_cipher_expansion() {
+    let mut t = paused_serve("v2-recv-bytes", 0, &["/rbitcoin:test(v2bytes)/"]).await;
+    let (raw, sess) = &mut t.clients[0];
+    let id = sess.id;
+    wait_bytes_recv(&t.node, id, "verack", 13 + 20).await;
+
+    write_peer_msg(raw, NetworkMessage::Ping(7)).await;
+    wait_bytes_recv(&t.node, id, "ping", 1 + 8 + 20).await;
+
+    write_peer_msg(raw, NetworkMessage::SendHeaders).await;
+    wait_bytes_recv(&t.node, id, "sendheaders", 13 + 20).await;
+
+    let mut long_ping = vec![0u8];
+    long_ping.extend_from_slice(b"ping\0\0\0\0\0\0\0\0");
+    long_ping.extend_from_slice(&8u64.to_le_bytes());
+    raw.write_contents(&long_ping).await.unwrap();
+    wait_bytes_recv(&t.node, id, "ping", (1 + 8 + 20) + (13 + 8 + 20)).await;
+
+    t.node.shutdown().await;
+    let _ = std::fs::remove_dir_all(&t.dir);
+}
+
+/// The `version` a v2 peer sent counts at its own length, so two peers with
+/// different user agents read different sizes. The payload is 85 fixed bytes,
+/// the length byte of the user agent, and the user agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_version_counts_the_length_the_peer_sent() {
+    let agents = [
+        "/rbitcoin:test(v2a)/",
+        "/rbitcoin:test(v2-longer-agent-string)/",
+    ];
+    let t = paused_serve("v2-version-bytes", 0, &agents).await;
+    for (agent, (_, sess)) in agents.iter().zip(&t.clients) {
+        let want = (13 + 85 + 1 + agent.len() + 20) as u64;
+        wait_bytes_recv(&t.node, sess.id, "version", want).await;
+    }
+
+    t.node.shutdown().await;
+    let _ = std::fs::remove_dir_all(&t.dir);
+}
+
+/// Made-up long-form commands all count under one `*other*` key, so a peer
+/// cannot grow `bytesrecv_per_msg` with fresh names (Core
+/// `ALL_NET_MESSAGE_TYPES`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_commands_share_one_other_key() {
+    let mut t = paused_serve("made-up-cmds", 0, &["/rbitcoin:test(madeup)/"]).await;
+    let (raw, sess) = &mut t.clients[0];
+    let id = sess.id;
+    let first_ping = loop {
+        if let NetworkMessage::Ping(n) = next_peer_msg(raw).await.unwrap() {
+            break n;
+        }
+    };
+    write_peer_msg(raw, NetworkMessage::Pong(first_ping)).await;
+    let names: [&[u8; 12]; 3] = [b"madeup000001", b"madeup000002", b"madeup000003"];
+    for name in names {
+        // Long encoding: 0, 12-byte command, then a 2-byte payload.
+        let mut contents = vec![0u8];
+        contents.extend_from_slice(name);
+        contents.extend_from_slice(&[7, 7]);
+        raw.write_contents(&contents).await.unwrap();
+    }
+    write_peer_msg(raw, NetworkMessage::Ping(9)).await;
+    let pong = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let NetworkMessage::Pong(n) = next_peer_msg(raw).await.unwrap() {
+                return n;
+            }
+        }
+    })
+    .await
+    .expect("session stays up after made-up commands");
+    assert_eq!(pong, 9);
+    let snap = t.node.peers.snapshot();
+    let row = snap.iter().find(|p| p.id == id).expect("peer row");
+    for name in ["madeup000001", "madeup000002", "madeup000003"] {
+        assert!(
+            !row.bytesrecv_per_msg.contains_key(name),
+            "{name} got its own key: {:?}",
+            row.bytesrecv_per_msg.keys().collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(
+        row.bytesrecv_per_msg.get("*other*").copied(),
+        Some(3 * (13 + 2 + 20))
+    );
     t.node.shutdown().await;
     let _ = std::fs::remove_dir_all(&t.dir);
 }
@@ -6685,6 +6853,181 @@ async fn handshake_timeout_after_silence() {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn read_peer_version_v2_drops_non_handshake_by_command() {
+    use bitcoin::p2p::message::CommandString;
+    use rbitcoin_net::v2::{open_v2, read_v2_frame, write_v2_msg};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let bind_addr = listener.local_addr().expect("addr");
+    let peers = rbitcoin_net::peers::PeerHub::new();
+
+    let client_early = TcpStream::connect(bind_addr).await.expect("connect");
+    let (server_early, their_early) = listener.accept().await.expect("accept");
+    let peers_early = Arc::clone(&peers);
+    let server_task = tokio::spawn(async move {
+        inbound_connect_and_handshake(
+            server_early,
+            Magic::REGTEST,
+            bind_addr,
+            their_early,
+            0,
+            "/rbitcoin:test/",
+            &peers_early,
+            bind_addr,
+        )
+        .await
+    });
+    let (mut r_early, mut w_early, _, _) = open_v2(client_early, Magic::REGTEST, false)
+        .await
+        .expect("client open_v2");
+    write_v2_msg(&mut w_early, NetworkMessage::Verack)
+        .await
+        .expect("write early verack");
+    assert!(read_v2_frame(&mut r_early, Magic::REGTEST).await.is_err());
+    match server_task.await.expect("server join") {
+        Err(NetError::Protocol("verack before version")) => {}
+        Ok(_) => panic!("verack before version must fail"),
+        Err(e) => panic!("expected verack before version, got {e}"),
+    }
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18444);
+    let version = VersionMessage {
+        version: 70016,
+        services: ServiceFlags::NETWORK,
+        timestamp: 0,
+        receiver: Address::new(&addr, ServiceFlags::NONE),
+        sender: Address::new(&addr, ServiceFlags::NONE),
+        nonce: 42,
+        user_agent: "/rbitcoin:test/".into(),
+        start_height: 0,
+        relay: true,
+    };
+    let mut bogus_block = vec![0u8; 80];
+    bogus_block.push(0xff);
+    bogus_block.extend_from_slice(&u64::MAX.to_le_bytes());
+    let mut bogus_tx = vec![2, 0, 0, 0, 0xff];
+    bogus_tx.extend_from_slice(&u64::MAX.to_le_bytes());
+
+    let client = TcpStream::connect(bind_addr).await.expect("connect");
+    let (server, their) = listener.accept().await.expect("accept");
+    let peers_ok = Arc::clone(&peers);
+    let ok_task = tokio::spawn(async move {
+        inbound_connect_and_handshake(
+            server,
+            Magic::REGTEST,
+            bind_addr,
+            their,
+            0,
+            "/rbitcoin:test/",
+            &peers_ok,
+            bind_addr,
+        )
+        .await
+    });
+    let (mut r, mut w, _, _) = open_v2(client, Magic::REGTEST, false)
+        .await
+        .expect("client open_v2");
+    for (cmd, payload) in [("block", bogus_block), ("tx", bogus_tx), ("ping", vec![1])] {
+        write_v2_msg(
+            &mut w,
+            NetworkMessage::Unknown {
+                command: CommandString::try_from_static(cmd).expect(cmd),
+                payload,
+            },
+        )
+        .await
+        .expect("write pre-version frame");
+    }
+    write_v2_msg(&mut w, NetworkMessage::Version(version))
+        .await
+        .expect("write version");
+    loop {
+        let frame = read_v2_frame(&mut r, Magic::REGTEST)
+            .await
+            .expect("server handshake frame");
+        if framed_cmd(&frame) == "verack" {
+            break;
+        }
+    }
+    write_v2_msg(&mut w, NetworkMessage::Verack)
+        .await
+        .expect("write verack");
+    let (got_version, _, _, _, _) = ok_task
+        .await
+        .expect("server join")
+        .expect("handshake must succeed");
+    assert_eq!(got_version.nonce, 42);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn run_feeler_inner_drops_non_version_by_command() {
+    use bitcoin::p2p::message::CommandString;
+    use rbitcoin_net::v2::{open_v2, read_v2_frame, write_v2_msg};
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18444);
+    let version = VersionMessage {
+        version: 70016,
+        services: ServiceFlags::NETWORK,
+        timestamp: 0,
+        receiver: Address::new(&addr, ServiceFlags::NONE),
+        sender: Address::new(&addr, ServiceFlags::NONE),
+        nonce: 42,
+        user_agent: "/rbitcoin:test/".into(),
+        start_height: 0,
+        relay: true,
+    };
+    let mut bogus_block = vec![0u8; 80];
+    bogus_block.push(0xff);
+    bogus_block.extend_from_slice(&u64::MAX.to_le_bytes());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let bind_addr = listener.local_addr().expect("addr");
+    let client = TcpStream::connect(bind_addr).await.expect("connect");
+    let (server, _) = listener.accept().await.expect("accept");
+
+    let peer_task = tokio::spawn(async move {
+        let (mut r, mut w, _, _) = open_v2(server, Magic::REGTEST, true)
+            .await
+            .expect("server open_v2");
+        let frame = read_v2_frame(&mut r, Magic::REGTEST)
+            .await
+            .expect("feeler version");
+        assert_eq!(framed_cmd(&frame), "version");
+        write_v2_msg(
+            &mut w,
+            NetworkMessage::Unknown {
+                command: CommandString::try_from_static("block").expect("block"),
+                payload: bogus_block,
+            },
+        )
+        .await
+        .expect("write oversize-count block");
+        write_v2_msg(&mut w, NetworkMessage::Version(version))
+            .await
+            .expect("write version");
+        (r, w)
+    });
+
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let res = run_feeler_inner(
+        client,
+        Magic::REGTEST,
+        bind_addr,
+        bind_addr,
+        0,
+        "/rbitcoin:test/",
+        peers.as_ref(),
+    )
+    .await;
+    let _keep = peer_task.await.expect("peer task");
+    res.expect("feeler must ignore non-version frames by command");
+}
+
 /// GetData witness bytes must leave the writer before a queued header flood.
 #[test]
 fn outbound_write_batch_sends_getdata_before_headers() {
@@ -7139,7 +7482,7 @@ fn persist_pending_path_starts_after_the_last_stored_header() {
         time += 1;
         pending.insert(prev, h);
     }
-    persist_pending_header_path(&hub, &pending, last);
+    let _ = persist_pending_header_path(&hub, &pending, last);
     assert!(hub.knows_header(&last), "the fork path is stored");
 
     let next = rbitcoin_consensus::mine_regtest_paying(
@@ -7152,7 +7495,7 @@ fn persist_pending_path_starts_after_the_last_stored_header() {
     .header;
     pending.insert(next.block_hash(), next);
     let _ = hub.take_header_contextual_checks();
-    persist_pending_header_path(&hub, &pending, next.block_hash());
+    let _ = persist_pending_header_path(&hub, &pending, next.block_hash());
     assert!(hub.knows_header(&next.block_hash()));
     assert_eq!(
         hub.take_header_contextual_checks(),
@@ -7465,6 +7808,33 @@ fn inbound_peer(
         &ver,
         true,
         rbitcoin_net::peers::PeerConnType::Inbound,
+    )
+}
+
+/// A preferred tx-download peer (outbound full relay): its tx invs are
+/// asked at once, with no `NONPREF_PEER_TX_DELAY`.
+fn preferred_peer(
+    peers: &std::sync::Arc<rbitcoin_net::peers::PeerHub>,
+    port: u16,
+) -> std::sync::Arc<rbitcoin_net::peers::LivePeer> {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let ver = bitcoin::p2p::message_network::VersionMessage {
+        version: 70016,
+        services: bitcoin::p2p::ServiceFlags::NETWORK,
+        timestamp: 0,
+        receiver: bitcoin::p2p::address::Address::new(&addr, bitcoin::p2p::ServiceFlags::NONE),
+        sender: bitcoin::p2p::address::Address::new(&addr, bitcoin::p2p::ServiceFlags::NONE),
+        nonce: u64::from(port),
+        user_agent: "/rbitcoin:test/".into(),
+        start_height: 0,
+        relay: true,
+    };
+    peers.register(
+        addr,
+        addr,
+        &ver,
+        false,
+        rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
     )
 }
 
@@ -7922,8 +8292,10 @@ fn evicted_netgroup_waits_less_than_a_day_and_the_set_is_capped() {
         !peers.inbound_discouraged(same, ORDINARY_BIND),
         "the netgroup wait is ten minutes"
     );
-    peers.set_mock_now(now);
+    // At the cap a new entry evicts the one that expires first (the oldest),
+    // so a flood cannot switch the pause off (Core's rolling filter).
     for i in 0..rbitcoin_net::peers::PeerHub::DISCOURAGE_CAP {
+        peers.set_mock_now(if i == 0 { now - 1 } else { now });
         let a = (i / 256) as u8;
         let b = (i % 256) as u8;
         let slot = std::net::SocketAddr::from(([a, b, 1, 1], 1));
@@ -7932,33 +8304,66 @@ fn evicted_netgroup_waits_less_than_a_day_and_the_set_is_capped() {
     let overflow = std::net::SocketAddr::from(([255, 255, 1, 1], 1));
     peers.note_slot_evict(rbitcoin_net::eviction::eviction_netgroup(overflow));
     assert!(
-        !peers.inbound_discouraged(overflow, ORDINARY_BIND),
-        "a new netgroup past the cap is not stored"
+        peers.inbound_discouraged(overflow, ORDINARY_BIND),
+        "a new netgroup past the cap is stored"
+    );
+    let oldest = std::net::SocketAddr::from(([0, 0, 1, 1], 1));
+    assert!(
+        !peers.inbound_discouraged(oldest, ORDINARY_BIND),
+        "the oldest netgroup rolls out"
     );
     peers.set_mock_now(now + 100);
-    let refreshed = std::net::SocketAddr::from(([0, 0, 1, 1], 1));
+    let refreshed = std::net::SocketAddr::from(([0, 1, 1, 1], 1));
     peers.note_slot_evict(rbitcoin_net::eviction::eviction_netgroup(refreshed));
     peers.set_mock_now(now + 600);
     assert!(
         peers.inbound_discouraged(refreshed, ORDINARY_BIND),
         "a netgroup already stored is refreshed at the cap"
     );
-    peers.set_mock_now(now);
     for i in 0..rbitcoin_net::peers::PeerHub::DISCOURAGE_CAP {
+        peers.set_mock_now(if i == 0 { now - 1 } else { now });
         let ip = std::net::Ipv4Addr::from(i as u32);
         peers.note_misbehavior_addr(std::net::IpAddr::V4(ip));
     }
     let extra = std::net::SocketAddr::from(([255, 255, 255, 254], 1));
     peers.note_misbehavior_addr(extra.ip());
     assert!(
-        !peers.inbound_discouraged(extra, ORDINARY_BIND),
-        "past the cap the set does not grow"
+        peers.inbound_discouraged(extra, ORDINARY_BIND),
+        "past the cap a new address is still discouraged"
     );
     let first = std::net::SocketAddr::from((std::net::Ipv4Addr::from(0u32), 1));
     assert!(
-        peers.inbound_discouraged(first, ORDINARY_BIND),
-        "rows already stored stay until they expire"
+        !peers.inbound_discouraged(first, ORDINARY_BIND),
+        "the oldest address rolls out"
     );
+    let second = std::net::SocketAddr::from((std::net::Ipv4Addr::from(1u32), 1));
+    assert!(
+        peers.inbound_discouraged(second, ORDINARY_BIND),
+        "the rest stay until they expire"
+    );
+}
+
+/// The rate-strike map rolls too: at the cap a new address still records
+/// its strike, so its second rate-limit disconnect escalates, and the
+/// oldest strike rolls out.
+#[test]
+fn rate_strikes_roll_at_the_cap() {
+    use rbitcoin_net::peers::{DiscourageKey, PeerHub};
+    let peers = PeerHub::new();
+    let now = 1_800_000_000;
+    let key = |i: u32| DiscourageKey::Ip(std::net::IpAddr::V4(std::net::Ipv4Addr::from(i)));
+    for i in 0..PeerHub::DISCOURAGE_CAP as u32 {
+        peers.set_mock_now(if i == 0 { now - 1 } else { now });
+        assert!(!peers.note_rate_strike(key(i)));
+    }
+    let new = key(u32::MAX);
+    assert!(!peers.note_rate_strike(new), "the first strike is recorded");
+    assert!(peers.note_rate_strike(new), "the second strike escalates");
+    assert!(
+        !peers.note_rate_strike(key(0)),
+        "the oldest strike rolled out"
+    );
+    assert!(peers.note_rate_strike(key(2)), "the rest stay");
 }
 
 /// A full inbound table evicts one peer and pauses that netgroup. The pause
@@ -7999,6 +8404,54 @@ fn slot_evict_does_not_block_an_outbound_dial() {
     );
 }
 
+/// An inbound peer's tx inv is not asked at once (Core
+/// `NONPREF_PEER_TX_DELAY`). The heartbeat sweep asks it once the delay has
+/// passed, so inbound announcements are still fetched.
+#[tokio::test]
+async fn inbound_tx_inv_is_asked_after_the_nonpref_delay() {
+    use bitcoin::hashes::Hash;
+
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("inbound-tx-delay");
+    hub.ensure_genesis().unwrap();
+    let t = hub.tip_header().unwrap().time;
+    hub.clock.set_mock(i64::from(t) + 1);
+    let mp =
+        rbitcoin_net::tx_relay::MempoolHub::open(dir.join("mp"), std::sync::Arc::clone(&hub.query))
+            .unwrap();
+    mp.set_relay_enabled(true);
+    assert!(hub.attach_mempool(mp).is_ok());
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    peers.set_mock_now(10_000);
+    let peer = inbound_peer(&peers);
+    peer.set_wtxid_relay();
+    let (out_tx, mut rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    let wtxid = bitcoin::Wtxid::from_byte_array([0x5a; 32]);
+    let getdata = |rx: &mut PeerOutRx| {
+        let mut want = Vec::new();
+        while let Ok(out) = rx.try_recv() {
+            if let NetworkMessage::GetData(v) = out.expect_msg() {
+                want.extend(v);
+            }
+        }
+        want
+    };
+    on_inv(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&peer),
+        &[Inventory::WTx(wtxid)],
+    )
+    .unwrap();
+    rbitcoin_net::peer::queue_due_parent_getdata(&hub, &peer, &out_tx);
+    assert!(getdata(&mut rx).is_empty(), "an inbound announcer waits");
+    peers.set_mock_now(10_000 + rbitcoin_net::tx_relay::NONPREF_PEER_TX_DELAY_SECS);
+    rbitcoin_net::peer::queue_due_parent_getdata(&hub, &peer, &out_tx);
+    assert_eq!(getdata(&mut rx), vec![Inventory::WTx(wtxid)]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn inv_getdata_charges_send_budget() {
     use bitcoin::hashes::Hash;
@@ -8015,7 +8468,7 @@ async fn inv_getdata_charges_send_budget() {
     mp.set_relay_enabled(true);
     assert!(hub.attach_mempool(mp).is_ok());
     let peers = rbitcoin_net::peers::PeerHub::new();
-    let peer = inbound_peer(&peers);
+    let peer = preferred_peer(&peers, 2);
     let (out_tx, _rx) = peer.open_out();
     let mut follow = PeerFollowState::new();
     let tx = Inventory::WitnessTransaction(Txid::from_byte_array([0x42; 32]));
@@ -8127,8 +8580,10 @@ async fn notfound_makes_the_waiting_wtxid_peer_due() {
     mp.set_relay_enabled(true);
     assert!(hub.attach_mempool(mp).is_ok());
     let peers = rbitcoin_net::peers::PeerHub::new();
-    let peer1 = inbound_peer(&peers);
-    let peer2 = inbound_peer(&peers);
+    // A fixed clock: `noted` and the note read the same second.
+    peers.set_mock_now(1_000_000);
+    let peer1 = preferred_peer(&peers, 2);
+    let peer2 = preferred_peer(&peers, 3);
     let wtxid = bitcoin::Wtxid::from_byte_array([0xef; 32]);
     let inv = [Inventory::WTx(wtxid)];
     let noted = peer1.clock_now();
@@ -8176,9 +8631,11 @@ async fn notfound_for_txid_inventory_wakes_the_waiter() {
     mp.set_relay_enabled(true);
     assert!(hub.attach_mempool(mp).is_ok());
     let peers = rbitcoin_net::peers::PeerHub::new();
+    // A fixed clock: `noted` and the note read the same second.
+    peers.set_mock_now(1_000_000);
     for (n, witness) in [(0xab_u8, false), (0xcd, true)] {
-        let peer1 = inbound_peer(&peers);
-        let peer2 = inbound_peer(&peers);
+        let peer1 = preferred_peer(&peers, 2);
+        let peer2 = preferred_peer(&peers, 3);
         let txid = bitcoin::Txid::from_byte_array([n; 32]);
         let item = if witness {
             Inventory::WitnessTransaction(txid)
@@ -8231,8 +8688,8 @@ async fn second_wtxid_inv_waits_while_first_request_is_inflight() {
     mp.set_relay_enabled(true);
     assert!(hub.attach_mempool(mp).is_ok());
     let peers = rbitcoin_net::peers::PeerHub::new();
-    let peer1 = inbound_peer(&peers);
-    let peer2 = inbound_peer(&peers);
+    let peer1 = preferred_peer(&peers, 2);
+    let peer2 = preferred_peer(&peers, 3);
     let wtxid = bitcoin::Wtxid::from_byte_array([0xee; 32]);
     let inv = [Inventory::WTx(wtxid)];
     let noted = peer1.clock_now();
@@ -8286,10 +8743,15 @@ async fn other_peers_rows_do_not_skip_a_fresh_announcement() {
     assert!(hub.attach_mempool(mp).is_ok());
     let mp = hub.mempool().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
-    let peer = inbound_peer(&peers);
+    let peer = preferred_peer(&peers, 2);
     let keep = [0x42; 32];
     assert_eq!(
-        mp.note_inv_tx_requested(peer.id, keep, true, 1_000, false),
+        mp.note_inv_tx_requested(
+            rbitcoin_net::tx_relay::InvSource::new(peer.id, true),
+            keep,
+            1_000,
+            false
+        ),
         rbitcoin_net::tx_relay::ParentNote::RequestNow
     );
     let per_peer = rbitcoin_net::tx_relay::parent_req::MAX_PARENT_ANN_PER_PEER as u32 - 100;
@@ -8299,7 +8761,12 @@ async fn other_peers_rows_do_not_skip_a_fresh_announcement() {
             let mut hash = [0u8; 32];
             hash[..4].copy_from_slice(&n.to_le_bytes());
             hash[31] = 0xf1;
-            mp.note_inv_tx_requested(peer.id.saturating_add(filler), hash, true, 1_000, true);
+            mp.note_inv_tx_requested(
+                rbitcoin_net::tx_relay::InvSource::new(peer.id.saturating_add(filler), true),
+                hash,
+                1_000,
+                true,
+            );
             n += 1;
         }
     }
@@ -8344,6 +8811,157 @@ async fn other_peers_rows_do_not_skip_a_fresh_announcement() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A regtest hub out of IBD with relay on, so `on_inv` asks for announced txs.
+fn enable_tx_inv(dir: &impl AsRef<std::path::Path>, hub: &ChainHub) {
+    hub.ensure_genesis().unwrap();
+    let t = hub.tip_header().unwrap().time;
+    hub.clock.set_mock(i64::from(t) + 1);
+    let mp = rbitcoin_net::tx_relay::MempoolHub::open(
+        dir.as_ref().join("mp"),
+        std::sync::Arc::clone(&hub.query),
+    )
+    .unwrap();
+    mp.set_relay_enabled(true);
+    assert!(hub.attach_mempool(mp).is_ok());
+    assert!(!hub.in_ibd(), "tx announcements are asked for outside IBD");
+}
+
+/// The items `on_inv` puts in its getdata after `peer` announces `items`.
+fn getdata_after_inv(
+    hub: &ChainHub,
+    peer: &rbitcoin_net::peers::LivePeer,
+    items: &[Inventory],
+) -> Vec<Inventory> {
+    let (out_tx, mut rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    on_inv(hub, &out_tx, &mut follow, Some(peer), items).unwrap();
+    let mut getdata = Vec::new();
+    while let Ok(msg) = rx.try_recv() {
+        if let NetworkMessage::GetData(v) = msg.expect_msg() {
+            getdata = v;
+        }
+    }
+    getdata
+}
+
+fn announced_hash(i: u32) -> [u8; 32] {
+    let mut h = [0xb7; 32];
+    h[..4].copy_from_slice(&i.to_le_bytes());
+    h
+}
+
+/// Core `OVERLOADED_PEER_TX_DELAY`: a peer that already has
+/// `MAX_PEER_TX_REQUEST_IN_FLIGHT` requests outstanding and no relay
+/// permission is not asked for one more at once, so an honest announcer of
+/// the same transaction can answer first.
+#[tokio::test]
+async fn overloaded_peer_waits_before_it_is_asked_for_one_more() {
+    use rbitcoin_net::tx_relay::{MAX_PEER_TX_REQUEST_IN_FLIGHT, OVERLOADED_PEER_TX_DELAY_SECS};
+
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("overloaded-peer");
+    enable_tx_inv(&dir, &hub);
+    let mp = hub.mempool().unwrap();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    peers.set_mock_now(1_000);
+    let peer = preferred_peer(&peers, 2);
+    let window: Vec<Inventory> = (0..MAX_PEER_TX_REQUEST_IN_FLIGHT as u32)
+        .map(|i| Inventory::WTx(bitcoin::Wtxid::from_byte_array(announced_hash(i))))
+        .collect();
+    assert_eq!(
+        getdata_after_inv(&hub, &peer, &window),
+        window,
+        "a peer with room in its window is asked at once"
+    );
+    let extra = announced_hash(MAX_PEER_TX_REQUEST_IN_FLIGHT as u32);
+    let extra_inv = Inventory::WTx(bitcoin::Wtxid::from_byte_array(extra));
+    assert!(
+        getdata_after_inv(&hub, &peer, &[extra_inv]).is_empty(),
+        "a peer with a full window is not asked at once"
+    );
+    assert!(
+        mp.take_due_parent_getdata(peer.id, 1_000 + OVERLOADED_PEER_TX_DELAY_SECS - 1)
+            .is_empty(),
+        "not before the overloaded delay ends"
+    );
+    let due = mp.take_due_parent_getdata(peer.id, 1_000 + OVERLOADED_PEER_TX_DELAY_SECS);
+    assert_eq!(due.len(), 1, "asked when the delay ends");
+    assert_eq!(due[0].hash, extra);
+    assert!(due[0].wtxid);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A peer with the relay permission is never overloaded (Core
+/// `m_relay_permissions`), however many requests it has outstanding.
+#[tokio::test]
+async fn relay_permitted_peer_is_asked_at_once_past_a_full_window() {
+    use rbitcoin_net::tx_relay::MAX_PEER_TX_REQUEST_IN_FLIGHT;
+
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("relay-perm-window");
+    enable_tx_inv(&dir, &hub);
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    peers.set_mock_now(1_000);
+    peers.set_relay_perm(true);
+    let peer = preferred_peer(&peers, 2);
+    let window: Vec<Inventory> = (0..MAX_PEER_TX_REQUEST_IN_FLIGHT as u32)
+        .map(|i| Inventory::WTx(bitcoin::Wtxid::from_byte_array(announced_hash(i))))
+        .collect();
+    assert_eq!(getdata_after_inv(&hub, &peer, &window), window);
+    let extra = Inventory::WTx(bitcoin::Wtxid::from_byte_array(announced_hash(
+        MAX_PEER_TX_REQUEST_IN_FLIGHT as u32,
+    )));
+    assert_eq!(
+        getdata_after_inv(&hub, &peer, &[extra]),
+        vec![extra],
+        "the relay permission keeps a full window from delaying the ask"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Core `TXID_RELAY_DELAY`: a txid announcement waits while any wtxid-relay
+/// peer is connected, so a wtxid announcer of the same transaction wins.
+/// With no wtxid-relay peer, or for a wtxid announcement, it does not wait.
+#[tokio::test]
+async fn txid_announcement_waits_while_a_wtxid_relay_peer_is_connected() {
+    use rbitcoin_net::tx_relay::TXID_RELAY_DELAY_SECS;
+
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("txid-relay-delay");
+    enable_tx_inv(&dir, &hub);
+    let mp = hub.mempool().unwrap();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    peers.set_mock_now(1_000);
+    let txid_peer = preferred_peer(&peers, 2);
+    let alone = Inventory::WitnessTransaction(bitcoin::Txid::from_byte_array(announced_hash(1)));
+    assert_eq!(
+        getdata_after_inv(&hub, &txid_peer, &[alone]),
+        vec![alone],
+        "no wtxid-relay peer is connected: asked at once"
+    );
+
+    let wtxid_peer = preferred_peer(&peers, 3);
+    wtxid_peer.set_wtxid_relay();
+    let waits = announced_hash(2);
+    let waits_inv = Inventory::WitnessTransaction(bitcoin::Txid::from_byte_array(waits));
+    assert!(
+        getdata_after_inv(&hub, &txid_peer, &[waits_inv]).is_empty(),
+        "a wtxid-relay peer is connected: the txid announcement waits"
+    );
+    assert!(mp
+        .take_due_parent_getdata(txid_peer.id, 1_000 + TXID_RELAY_DELAY_SECS - 1)
+        .is_empty());
+    let due = mp.take_due_parent_getdata(txid_peer.id, 1_000 + TXID_RELAY_DELAY_SECS);
+    assert_eq!(due.len(), 1, "asked when the delay ends");
+    assert_eq!(due[0].hash, waits);
+    assert!(!due[0].wtxid);
+
+    let by_wtxid = Inventory::WTx(bitcoin::Wtxid::from_byte_array(announced_hash(3)));
+    assert_eq!(
+        getdata_after_inv(&hub, &wtxid_peer, &[by_wtxid]),
+        vec![by_wtxid],
+        "a wtxid announcement never waits for the txid delay"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// `unregister` forgets a peer's rows before the peer leaves the live list.
 /// An orphan's other announcer seen in that gap takes no parent row, so no
 /// row outlives its session.
@@ -8378,7 +8996,12 @@ async fn forgotten_announcer_takes_no_orphan_parent_row() {
     };
     let wtxid = orphan.compute_wtxid();
     assert_eq!(
-        mp.note_inv_tx_requested(gone.id, wtxid.to_byte_array(), true, 1_000, true),
+        mp.note_inv_tx_requested(
+            rbitcoin_net::tx_relay::InvSource::new(gone.id, true),
+            wtxid.to_byte_array(),
+            1_000,
+            true
+        ),
         rbitcoin_net::tx_relay::ParentNote::RequestNow
     );
     mp.forget_parent_anns_for_peer(gone.id);
@@ -10345,6 +10968,95 @@ fn headers_poll_expires_a_stale_tx_off_the_tokio_worker() {
     assert!(!mp.contains(&tid));
 }
 
+/// Compact-filter requests read the store on the blocking pool, not on the
+/// session's `tokio-rt-worker` (`assert_not_reactor` panics there), and the
+/// replies still go out.
+#[test]
+fn compact_filter_requests_read_the_store_off_the_reactor() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cfilter-off-reactor");
+    hub.query.set_block_filter_index(true).unwrap();
+    hub.ensure_genesis().unwrap();
+    let heights = hub.query.index_heights(0, 0, None).unwrap();
+    let window = hub.query.read_index_window(&heights).unwrap();
+    let filter = hub.query.basic_filter_from_window(&window, 0).unwrap();
+    hub.query
+        .commit_window_filters(0, &[(filter, heights[0].header_fk)])
+        .unwrap();
+    let hub = hub.into_arc();
+    let genesis = hub.tip_hash().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("tokio-rt-worker")
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        tokio::spawn(async move {
+            let (out_tx, mut out_rx) = peer_out_channel();
+            let mut follow = PeerFollowState::new();
+            for msg in [
+                NetworkMessage::GetCFHeaders(bitcoin::p2p::message_filter::GetCFHeaders {
+                    filter_type: 0,
+                    start_height: 0,
+                    stop_hash: genesis,
+                }),
+                NetworkMessage::GetCFilters(bitcoin::p2p::message_filter::GetCFilters {
+                    filter_type: 0,
+                    start_height: 0,
+                    stop_hash: genesis,
+                }),
+                NetworkMessage::GetCFCheckpt(bitcoin::p2p::message_filter::GetCFCheckpt {
+                    filter_type: 0,
+                    stop_hash: genesis,
+                }),
+            ] {
+                handle_peer_frame(frame_for(msg), &hub, &out_tx, &mut follow, None)
+                    .await
+                    .expect("filter request");
+            }
+            let mut got = Vec::new();
+            while let Ok(out) = out_rx.try_recv() {
+                got.push(out.expect_msg());
+            }
+            assert!(
+                matches!(
+                    got.as_slice(),
+                    [
+                        NetworkMessage::CFHeaders(_),
+                        NetworkMessage::CFilter(_),
+                        NetworkMessage::CFCheckpt(_)
+                    ]
+                ),
+                "{got:?}"
+            );
+        })
+        .await
+        .expect("reactor task")
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// [`on_compact_filters`] on a one-off runtime. A stack hub runs the
+/// filter read inline.
+fn serve_filters(
+    hub: &ChainHub,
+    tx: &PeerOutTx,
+    session: Option<&rbitcoin_net::peers::LivePeer>,
+    msg: NetworkMessage,
+) -> Result<(), NetError> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(on_compact_filters(
+            msg,
+            hub,
+            tx,
+            &mut PeerFollowState::new(),
+            session,
+        ))
+}
+
 #[test]
 fn compact_filter_ranges_past_core_limits_disconnect() {
     assert!(compact_filter_range(5, 4, MAX_GETCFILTERS).is_err());
@@ -10373,7 +11085,13 @@ fn compact_filter_ranges_past_core_limits_disconnect() {
         start_height: 0,
         stop_hash: tip,
     };
-    on_getcfheaders(&hub, &tx, &headers).unwrap();
+    serve_filters(
+        &hub,
+        &tx,
+        None,
+        NetworkMessage::GetCFHeaders(headers.clone()),
+    )
+    .unwrap();
     match rx.try_recv().expect("cfheaders").into_out() {
         rbitcoin_net::peers::PeerOut::Msg(NetworkMessage::CFHeaders(m)) => {
             assert_eq!(m.previous_filter_header.as_byte_array(), &[0u8; 32]);
@@ -10386,7 +11104,7 @@ fn compact_filter_ranges_past_core_limits_disconnect() {
         start_height: 0,
         stop_hash: tip,
     };
-    on_getcfilters(&hub, &tx, None, &typed).unwrap();
+    serve_filters(&hub, &tx, None, NetworkMessage::GetCFilters(typed.clone())).unwrap();
     assert!(rx.try_recv().is_err(), "a non-basic filter is silence");
     hub.query.set_block_filter_index(false).unwrap();
     let basic = bitcoin::p2p::message_filter::GetCFilters {
@@ -10394,7 +11112,7 @@ fn compact_filter_ranges_past_core_limits_disconnect() {
         start_height: 0,
         stop_hash: tip,
     };
-    on_getcfilters(&hub, &tx, None, &basic).unwrap();
+    serve_filters(&hub, &tx, None, NetworkMessage::GetCFilters(basic.clone())).unwrap();
     assert!(rx.try_recv().is_err(), "filters off is silence");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -10423,10 +11141,11 @@ fn outbound_peer() -> Arc<rbitcoin_net::peers::LivePeer> {
 }
 
 /// One `getcfilters` queues the filter that crosses the 4 MiB budget and
-/// none after it. The peer starts on the cap, so the first filter is the
-/// one that crosses.
+/// parks the rest in order. The peer starts on the cap, so the first filter
+/// is the one that crosses; once the writer drains, the tail sends the rest
+/// (#2078).
 #[test]
-fn getcfilters_stops_after_the_filter_that_crosses_the_send_budget() {
+fn getcfilters_parks_the_rest_past_the_send_budget() {
     let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cf-budget");
     let hub = std::sync::Arc::new(hub);
     hub.query.set_block_filter_index(true).unwrap();
@@ -10440,7 +11159,7 @@ fn getcfilters_stops_after_the_filter_that_crosses_the_send_budget() {
         "generate seals a basic filter through the tip"
     );
     let peer = outbound_peer();
-    let _at_cap = hold_send_bytes(&peer, rbitcoin_net::peers::PEER_SEND_BUDGET);
+    let at_cap = hold_send_bytes(&peer, rbitcoin_net::peers::PEER_SEND_BUDGET);
     assert!(
         !peer.send_over_budget(),
         "the cap itself is still inside the budget"
@@ -10451,17 +11170,196 @@ fn getcfilters_stops_after_the_filter_that_crosses_the_send_budget() {
         start_height: 0,
         stop_hash: hub.tip_hash().unwrap(),
     };
-    on_getcfilters(&hub, &tx, Some(peer.as_ref()), &req).unwrap();
+    let mut follow = PeerFollowState::new();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(on_compact_filters(
+            NetworkMessage::GetCFilters(req),
+            &hub,
+            &tx,
+            &mut follow,
+            Some(peer.as_ref()),
+        ))
+        .unwrap();
     assert!(peer.send_over_budget());
-    let mut n = 0usize;
-    while let Ok(msg) = rx.try_recv().map(Queued::into_out) {
-        match msg {
-            PeerOut::Msg(NetworkMessage::CFilter(_)) => n += 1,
-            other => panic!("expected cfilter, got {other:?}"),
+    let filters = |rx: &mut PeerOutRx| {
+        let mut n = 0usize;
+        while let Ok(msg) = rx.try_recv().map(Queued::into_out) {
+            match msg {
+                PeerOut::Msg(NetworkMessage::CFilter(_)) => n += 1,
+                other => panic!("expected cfilter, got {other:?}"),
+            }
         }
-    }
-    assert_eq!(n, 1, "only the filter that crosses the budget is queued");
+        n
+    };
+    assert_eq!(
+        filters(&mut rx),
+        1,
+        "the filter that crosses the budget is queued"
+    );
+    assert_eq!(
+        follow.cfilter_tail.len(),
+        tip_h as usize,
+        "the rest of the range is parked"
+    );
+    drop(at_cap);
+    serve_cfilter_tail(&tx, &mut follow, Some(peer.as_ref())).unwrap();
+    assert_eq!(
+        filters(&mut rx),
+        tip_h as usize,
+        "the drained writer takes the rest"
+    );
+    assert!(follow.cfilter_tail.is_empty());
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A compact-filter request that the session applies while an earlier
+/// range is still parked (a frame decoded before the pause) does not stack
+/// its replies on the tail: at most one range is ever held (#2078).
+#[test]
+fn a_second_getcfilters_does_not_stack_on_a_parked_range() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cf-stack");
+    let hub = std::sync::Arc::new(hub);
+    hub.query.set_block_filter_index(true).unwrap();
+    hub.ensure_genesis().unwrap();
+    hub.mine(2, ScriptBuf::from_bytes(vec![0x51]), vec![])
+        .unwrap();
+    let range = hub.tip_height().unwrap() as usize + 1;
+    let peer = outbound_peer();
+    let (tx, _rx) = peer.open_out();
+    let req = || {
+        NetworkMessage::GetCFilters(bitcoin::p2p::message_filter::GetCFilters {
+            filter_type: 0,
+            start_height: 0,
+            stop_hash: hub.tip_hash().unwrap(),
+        })
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut follow = PeerFollowState::new();
+    for _ in 0..3 {
+        // The writer sits on the cap, so each request's first reply crosses.
+        let gap = rbitcoin_net::peers::PEER_SEND_BUDGET - peer.send_queued();
+        let at_cap = hold_send_bytes(&peer, gap);
+        assert!(!peer.send_over_budget());
+        rt.block_on(on_compact_filters(
+            req(),
+            &hub,
+            &tx,
+            &mut follow,
+            Some(peer.as_ref()),
+        ))
+        .unwrap();
+        assert!(
+            follow.cfilter_tail.len() <= range,
+            "parked replies stay within one range: {}",
+            follow.cfilter_tail.len()
+        );
+        drop(at_cap);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A `getcfilters` whose replies cross the 4 MiB send budget is not cut
+/// short: the rest of the range is parked and sent once the writer drains,
+/// in order, as a paused `getdata` tail is (#2078).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn getcfilters_past_the_send_budget_sends_the_whole_range() {
+    let n = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("rbitcoin-cf-park-{n}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let query = Query::open_or_create_tiny(dir.join("store")).unwrap();
+    query.set_block_filter_index(true).unwrap();
+    let agent = "/rbitcoin:test(cf-park)/";
+    let node = rbitcoin_net::P2PNode::start_with_agent(
+        "127.0.0.1:0".parse().unwrap(),
+        query,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        "/rbitcoin:0.1.0(serve)/".into(),
+        rbitcoin_net::DEFAULT_MAX_INBOUND,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .unwrap();
+    let mined = node
+        .hub
+        .mine(5, bitcoin::ScriptBuf::from_bytes(vec![0x51]), vec![])
+        .unwrap();
+    let tip_h = node.hub.tip_height().unwrap();
+    assert_eq!(node.hub.query.basic_filter_hwm().unwrap(), Some(tip_h));
+    let mut want =
+        vec![bitcoin::blockdata::constants::genesis_block(Network::Regtest).block_hash()];
+    want.extend(mined);
+    let stream = TcpStream::connect(node.local_addr).await.unwrap();
+    let mut raw = V2PlainSession::outbound_regtest(stream, agent, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let sess = loop {
+        if let Some(p) = node
+            .peers
+            .live_peers()
+            .into_iter()
+            .find(|p| p.subver == agent)
+        {
+            break p;
+        }
+        assert!(std::time::Instant::now() < deadline, "session");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    // The writer sits on the cap: the first filter crosses the budget.
+    let held = hold_send_bytes(&sess, rbitcoin_net::peers::PEER_SEND_BUDGET);
+    let req = bitcoin::p2p::message_filter::GetCFilters {
+        filter_type: 0,
+        start_height: 0,
+        stop_hash: node.hub.tip_hash().unwrap(),
+    };
+    write_peer_msg(&mut raw, NetworkMessage::GetCFilters(req)).await;
+    wait_session_read(&node, &sess, "getcfilters").await;
+    // The handler has read the range and queued the filter that crosses the
+    // held cap once that filter arrives: every later one is parked, and only
+    // the session loop's resume arm can send it.
+    let first = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let NetworkMessage::CFilter(f) = next_peer_msg(&mut raw).await.unwrap() {
+                return f.block_hash;
+            }
+        }
+    })
+    .await
+    .expect("the filter that crosses the budget arrives");
+    // A ping sent while the range is parked is answered after it.
+    write_peer_msg(&mut raw, NetworkMessage::Ping(7)).await;
+    drop(held);
+    let rest = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut got = Vec::new();
+        loop {
+            match next_peer_msg(&mut raw).await.unwrap() {
+                NetworkMessage::CFilter(f) => got.push(f.block_hash),
+                NetworkMessage::Pong(7) => return got,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the rest of the range and then the pong arrive once the writer drains");
+    let mut heights = vec![first];
+    heights.extend(rest);
+    assert_eq!(
+        heights, want,
+        "every filter, in height order, before the pong"
+    );
+    node.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A stop under height 1,000 queues an empty checkpoint message. Height
@@ -10480,7 +11378,7 @@ fn getcfcheckpt_returns_a_header_every_thousand_heights() {
         filter_type: 0,
         stop_hash: hub.tip_hash().unwrap(),
     };
-    on_getcfcheckpt(&hub, &tx, &below).unwrap();
+    serve_filters(&hub, &tx, None, NetworkMessage::GetCFCheckpt(below.clone())).unwrap();
     match rx.try_recv().expect("cfcheckpt below 1000").into_out() {
         PeerOut::Msg(NetworkMessage::CFCheckpt(m)) => {
             assert!(
@@ -10503,7 +11401,7 @@ fn getcfcheckpt_returns_a_header_every_thousand_heights() {
         filter_type: 0,
         stop_hash: hub.tip_hash().unwrap(),
     };
-    on_getcfcheckpt(&hub, &tx, &req).unwrap();
+    serve_filters(&hub, &tx, None, NetworkMessage::GetCFCheckpt(req.clone())).unwrap();
     match rx.try_recv().expect("cfcheckpt").into_out() {
         PeerOut::Msg(NetworkMessage::CFCheckpt(m)) => {
             assert_eq!(m.filter_headers, vec![rows[0].1]);
@@ -10686,8 +11584,9 @@ fn wire_pongs(wire: &[NetworkMessage]) -> Vec<u64> {
 }
 
 /// `getpeerinfo.bytessent_per_msg` counts what the writer put on the wire,
-/// per command, as payload plus Core's 24-byte header (the same rule as
-/// `bytesrecv_per_msg`). A pre-encoded getdata block counts as `block`.
+/// per command. A v1 writer counts payload plus Core's 24-byte header; the v2
+/// rule is `session_start_messages_count_in_bytes_sent`. A pre-encoded
+/// getdata block counts as `block`.
 #[tokio::test(flavor = "current_thread")]
 async fn writer_counts_bytes_sent_per_message() {
     let peer = addrfetch_peer();
@@ -10848,7 +11747,9 @@ async fn getheaders_written_ahead_keeps_a_queued_reply_charged() {
 
 /// The session start writes `sendheaders`, `sendcmpct`, the first `ping`
 /// and, when relay is on or IBD runs, `feefilter` before the writer task
-/// runs. Those count in `bytessent_per_msg` too.
+/// runs. Those count in `bytessent_per_msg` too, as a v2 peer's contents
+/// plus the 20-byte cipher expansion: `sendheaders` has no short id, so it
+/// is a 13-byte type and no payload.
 #[tokio::test]
 async fn session_start_messages_count_in_bytes_sent() {
     use rbitcoin_net::v2::read_v2_frame;
@@ -10882,11 +11783,11 @@ async fn session_start_messages_count_in_bytes_sent() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(sent.get("sendheaders"), Some(&24), "{sent:?}");
-    assert_eq!(sent.get("sendcmpct"), Some(&(9 + 24)), "{sent:?}");
-    assert_eq!(sent.get("ping"), Some(&(8 + 24)), "{sent:?}");
+    assert_eq!(sent.get("sendheaders"), Some(&(13 + 20)), "{sent:?}");
+    assert_eq!(sent.get("sendcmpct"), Some(&(1 + 9 + 20)), "{sent:?}");
+    assert_eq!(sent.get("ping"), Some(&(1 + 8 + 20)), "{sent:?}");
     if seen.contains("feefilter") {
-        assert_eq!(sent.get("feefilter"), Some(&(8 + 24)), "{sent:?}");
+        assert_eq!(sent.get("feefilter"), Some(&(1 + 8 + 20)), "{sent:?}");
     }
     sess.session.abort();
     let _ = std::fs::remove_dir_all(dir);
@@ -11550,10 +12451,11 @@ mod peer_header_pins {
         assert_eq!(join, hashes[0]);
     }
 
-    /// A held body is a header we know. Walking its pending parent must not
-    /// hide that.
+    /// A held orphan (its parent has no row) has no header row, so a header
+    /// built on it is unconnecting: the node asks for headers instead of
+    /// storing a child the store refuses and scoring its sender (#2090).
     #[test]
-    fn peer_header_held_prev_connects() {
+    fn peer_header_on_a_held_orphan_does_not_connect() {
         let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("hdr-connect");
         let header = hdr(BlockHash::from_byte_array([4; 32]), 8);
         let known = header.block_hash();
@@ -11566,7 +12468,7 @@ mod peer_header_pins {
         );
         let mut pending = HashMap::new();
         pending.insert(known, header);
-        assert!(header_announcement_connects(&hub, &pending, known));
+        assert!(!header_announcement_connects(&hub, &pending, known));
     }
 
     /// Ten seconds is already late. The ask is dropped.
@@ -12334,7 +13236,12 @@ mod peer_session_pins {
             false,
             PeerConnType::OutboundFullRelay,
         );
-        mp.note_inv_tx_requested(other.id, [1; 32], false, 5_000, false);
+        mp.note_inv_tx_requested(
+            rbitcoin_net::tx_relay::InvSource::new(other.id, true),
+            [1; 32],
+            5_000,
+            false,
+        );
         let parent = bitcoin::Txid::from_byte_array([9; 32]);
         use bitcoin::absolute::LockTime;
         use bitcoin::transaction::Version as TxVersion;

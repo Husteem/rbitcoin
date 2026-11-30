@@ -925,8 +925,8 @@ async fn pin_esplora_tx_status(
     let miss = "ff".repeat(32);
     let (st, _) = http_get(esplora_addr, &format!("/tx/{miss}/hex")).await;
     assert_eq!(st, 404);
-    let (st, _) = http_get(esplora_addr, &format!("/tx/{miss}/status")).await;
-    assert_eq!(st, 404);
+    let (st, body) = http_get(esplora_addr, &format!("/tx/{miss}/status")).await;
+    assert_eq!((st, body.as_str()), (200, r#"{"confirmed":false}"#));
     let (st, _) = http_get(esplora_addr, &format!("/tx/{miss}")).await;
     assert_eq!(st, 404);
 }
@@ -1463,6 +1463,44 @@ async fn pin_rest_deployment_and_filter(rpc_addr: SocketAddr, tip: &str) {
     assert_eq!(raw.first().copied(), Some(0), "filter bin type");
     let (st, body) = http_get(rpc_addr, &format!("/rest/blockfilter/unknown/{tip}.json")).await;
     assert_eq!(st, 400, "{body}");
+}
+
+/// Electrum `blockchain.transaction.broadcast` and Esplora `POST /tx` refuse
+/// `tx_hex` with the code and reason `sendrawtransaction` gives, in the
+/// shape electrs forwards Core's: the bare reason on Electrum, and
+/// `sendrawtransaction RPC error: {"code":..,"message":..}` on Esplora.
+async fn pin_broadcast_reject_matches_sendraw(
+    rpc_addr: SocketAddr,
+    electrum_addr: SocketAddr,
+    esplora_addr: SocketAddr,
+    tx_hex: &str,
+    code: i64,
+    reason: &str,
+) {
+    let mut el = TcpStream::connect(electrum_addr).await.unwrap();
+    let _ = electrum_rpc(&mut el, 1, "server.version", json!(["test", "1.4"])).await;
+    let got = electrum_rpc(
+        &mut el,
+        2,
+        "blockchain.transaction.broadcast",
+        json!([tx_hex]),
+    )
+    .await;
+    assert_eq!(got["error"]["code"], 2, "electrum: {got}");
+    assert_eq!(got["error"]["message"], reason, "electrum: {got}");
+    let (st, body) = http_post(esplora_addr, "/tx", tx_hex).await;
+    assert_eq!(
+        (st, body.as_str()),
+        (
+            400,
+            format!(r#"sendrawtransaction RPC error: {{"code":{code},"message":"{reason}"}}"#)
+                .as_str()
+        ),
+        "esplora"
+    );
+    let sent = jsonrpc(rpc_addr, "sendrawtransaction", json!([tx_hex])).await;
+    assert_eq!(sent["error"]["code"], code, "{sent}");
+    assert_eq!(sent["error"]["message"], reason, "{sent}");
 }
 
 async fn electrum_rpc(stream: &mut TcpStream, id: u64, method: &str, params: Value) -> Value {
@@ -2040,6 +2078,46 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
         tma["result"][0]["reject-reason"], "min relay fee not met",
         "{tma}"
     );
+    pin_broadcast_reject_matches_sendraw(
+        rpc_addr,
+        electrum_addr,
+        esplora_addr,
+        &encode_tx(&under_min),
+        -26,
+        "min relay fee not met",
+    )
+    .await;
+    let over_max = acs_spend(
+        rpc_cb,
+        50_0000_0000,
+        49_0000_0000,
+        ScriptBuf::from_bytes(vec![0x52]),
+    );
+    pin_broadcast_reject_matches_sendraw(
+        rpc_addr,
+        electrum_addr,
+        esplora_addr,
+        &encode_tx(&over_max),
+        -25,
+        "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)",
+    )
+    .await;
+    let mut bad_version = acs_spend(
+        rpc_cb,
+        50_0000_0000,
+        1_000,
+        ScriptBuf::from_bytes(vec![0x52]),
+    );
+    bad_version.version = bitcoin::transaction::Version::non_standard(4);
+    pin_broadcast_reject_matches_sendraw(
+        rpc_addr,
+        electrum_addr,
+        esplora_addr,
+        &encode_tx(&bad_version),
+        -26,
+        "version",
+    )
+    .await;
     let at_min = acs_spend(
         exact_cb,
         50_0000_0000,
@@ -2096,6 +2174,15 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     for field in ["vsize", "vsize_bip141", "vsize_adjusted"] {
         assert!(tma["result"][0].get(field).is_none(), "{tma}");
     }
+    pin_broadcast_reject_matches_sendraw(
+        rpc_addr,
+        electrum_addr,
+        esplora_addr,
+        &miss_hex,
+        -25,
+        "bad-txns-inputs-missingorspent",
+    )
+    .await;
 
     let spk = ScriptBuf::from_bytes(vec![0x52]);
     let spend = acs_spend(coinbase_txid, 50_0000_0000, 1_000, spk.clone());
@@ -2780,6 +2867,24 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    pin_broadcast_reject_matches_sendraw(
+        rpc_addr,
+        electrum_addr,
+        esplora_addr,
+        &encode_tx(&at_min),
+        -27,
+        "Transaction outputs already in utxo set",
+    )
+    .await;
+    pin_broadcast_reject_matches_sendraw(
+        rpc_addr,
+        electrum_addr,
+        esplora_addr,
+        &encode_tx(&under_min),
+        -25,
+        "bad-txns-inputs-missingorspent",
+    )
+    .await;
     let chain = jsonrpc(rpc_addr, "getblockchaininfo", json!([])).await;
     assert_eq!(chain["result"]["initialblockdownload"], false, "{chain}");
     assert_eq!(
@@ -3230,6 +3335,7 @@ async fn node_listen_and_exit() {
     cfg.milestone_height = 100;
     cfg.shindex = true;
     cfg.listen.electrum = Some(electrum_addr);
+    cfg.electrum_idle_timeout = Duration::from_secs(2);
     cfg.listen.esplora = Some(rbitcoin_esplora::EsploraListen::Tcp(esplora_addr));
     cfg.rpc.listen = Some(rpc_addr);
     cfg.listen.health = Some(health_addr);
@@ -3255,6 +3361,20 @@ async fn node_listen_and_exit() {
     assert_eq!(count["result"], 0, "{count}");
     let mined = jsonrpc(rpc_addr, "generate", json!([1])).await;
     assert!(mined["result"].is_array(), "{mined}");
+    // --electrum-idle-timeout reaches the listener: the subscribed
+    // connection sends nothing more and is closed; the header push for the
+    // new block does not keep it open.
+    let closed = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut buf = [0u8; 4096];
+        loop {
+            match el.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the quiet Electrum connection stayed open");
     let ready_deadline = Instant::now() + Duration::from_secs(20);
     let ready = loop {
         let got = http_get(health_addr, "/readyz").await;

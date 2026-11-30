@@ -165,6 +165,7 @@ fn operator_conf_and_argv() {
         "--sv2-tp-idle-timeout",
         "--sv2-tp-fee-delta",
         "--sv2-tp-template-interval",
+        "--sv2-tp-netgroup-sessions",
         "--rpc",
         "--rpc-listen",
         "--rest",
@@ -705,6 +706,25 @@ fn sv2_tp_idle_timeout_argv_default_off() {
 }
 
 #[test]
+fn sv2_tp_netgroup_sessions_argv() {
+    assert_eq!(ready_config(["rbitcoin-node"]).sv2_tp_netgroup_sessions, 4);
+    assert_eq!(
+        ready_config(["rbitcoin-node", "--sv2-tp-netgroup-sessions", "8"]).sv2_tp_netgroup_sessions,
+        8
+    );
+    for bad in ["0", "9", "x"] {
+        assert!(
+            operator_config_from_args(
+                ["rbitcoin-node", "--sv2-tp-netgroup-sessions", bad],
+                &NodeEnv::default()
+            )
+            .is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
 fn electrum_max_sp_subs_cli_conf_and_bounds() {
     assert_eq!(
         ready_config(["rbitcoin-node"]).electrum_max_sp_subs,
@@ -727,6 +747,31 @@ fn electrum_max_sp_subs_cli_conf_and_bounds() {
     assert!(format!("{bad}").contains("electrum_max_sp_subs"), "{bad}");
     assert_eq!(
         c.electrum_max_sp_subs, 40,
+        "a refused value changes nothing"
+    );
+}
+
+#[test]
+fn electrum_idle_timeout_cli_conf_and_bounds() {
+    use std::time::Duration;
+    assert_eq!(
+        ready_config(["rbitcoin-node"]).electrum_idle_timeout,
+        Duration::from_secs(600)
+    );
+    assert_eq!(
+        ready_config(["rbitcoin-node", "--electrum-idle-timeout", "3600"]).electrum_idle_timeout,
+        Duration::from_secs(3600)
+    );
+    let mut c = NodeConfig::default();
+    c.apply_kv("electrum_idle_timeout", "86400").unwrap();
+    assert_eq!(c.electrum_idle_timeout, Duration::from_secs(86_400));
+    for bad in ["0", "86401", "nope"] {
+        let err = c.apply_kv("electrum_idle_timeout", bad).unwrap_err();
+        assert!(format!("{err}").contains("1 to 86400"), "{bad}: {err}");
+    }
+    assert_eq!(
+        c.electrum_idle_timeout,
+        Duration::from_secs(86_400),
         "a refused value changes nothing"
     );
 }
