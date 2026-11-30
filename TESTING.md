@@ -201,13 +201,14 @@ more than one cargo at a time is a tight machine. Local proof there is
 targeted `cargo test -p <crate> --test suite <filter>` plus clippy.
 GitHub Actions runs `cargo test --workspace`, coverage, and mutants.
 
-- One worktree and one `$PWD/target/dev` per concurrent cargo. Leave
-  `CARGO_TARGET_DIR` unset so the nix hook sets that path. Leave
+- One worktree and one dev silo per concurrent cargo. The silo is the
+  table above: `$PWD/target/dev`. Nix sets that path when
+  `CARGO_TARGET_DIR` is unset. Rustup users export it. Leave
   `CARGO_HOME` at `~/.cargo`.
-- On `git switch`, `rm -rf target/dev/debug/incremental`. `cargo clean`
-  that target when the dep graph, `RUSTFLAGS`, or hashed bins in
-  `debug/deps` changed. Do not `cargo clean` or delete another live
-  session's `target/`.
+- On `git switch`, remove `debug/incremental` inside that silo.
+  `cargo clean` that target when the dep graph, `RUSTFLAGS`, or hashed
+  bins in `debug/deps` changed. Do not `cargo clean` or delete another
+  live session's `target/`.
 - Before the first cargo, `df` the filesystem that holds the target.
   Skip tests that write multi-GiB files under `/tmp`.
 
