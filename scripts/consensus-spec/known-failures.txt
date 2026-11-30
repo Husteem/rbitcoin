@@ -114,17 +114,6 @@ pow proof-of-work.jsonl line 223
 pow proof-of-work.jsonl line 224
 pow proof-of-work.jsonl line 225
 
-# rbitcoin's regtest pow_target_timespan is rust-bitcoin's 14 days, not Core's
-# one day, so its difficulty period is 2016 blocks, not 144. Regtest never
-# retargets; only the minimum-difficulty walk reads the period, and it walks
-# past the start of Core's period when every header there is at the limit
-# (#1775).
-pow proof-of-work.jsonl line 1230
-pow proof-of-work.jsonl line 1231
-pow proof-of-work.jsonl line 1232
-pow proof-of-work.jsonl line 1233
-pow proof-of-work.jsonl line 1234
-
 # validate_signet_block_solution skips every block whose previous hash is
 # zero; Core skips only the genesis hash. Block processing never gets such a
 # block that far: it is the genesis block or has no parent (#1776).
@@ -137,9 +126,6 @@ params network-params.jsonl line 11
 params network-params.jsonl line 29
 params network-params.jsonl line 47
 params network-params.jsonl line 83
-
-# The regtest timespan above.
-params network-params.jsonl line 86
 
 # The mainnet BIP16 and taproot exception hashes apply on every network;
 # Core lists them for mainnet only. No block of another network has either

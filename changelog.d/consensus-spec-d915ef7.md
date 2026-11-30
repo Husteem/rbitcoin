@@ -9,6 +9,6 @@ Changed
   block's damaged copies before the block. The checks rbitcoin fails are
   named in `scripts/consensus-spec/known-failures.txt` with their reasons.
   None of them changes a verdict on a block that can exist: compact targets
-  that are negative, zero or overflowing, the regtest difficulty period, a
-  signet check skipped for a block with no parent, and the mainnet script
-  exceptions applying on every network.
+  that are negative, zero or overflowing, a signet check skipped for a block
+  with no parent, and the mainnet script exceptions applying on every
+  network.
