@@ -1,14 +1,14 @@
 {
   "new_base": "e25ad87e3b8383bbc28f4082c3a90d137000f313",
   "new_skip": 0,
-  "old_index": 2170,
-  "old_name": "crates/rbitcoin-consensus/src/script/interpreter.rs:1072:21: delete match arm 0xa4 in eval_script",
+  "old_index": 4382,
+  "old_name": "crates/rbitcoin-esplora/src/tx_json.rs:640:15: replace += with -= in last_push_data",
   "new_cap_used": false,
   "run_id": "46387022495",
   "new_len": 0,
   "old_len": 41665,
   "new_remaining": 0,
-  "old_remaining": 39495,
+  "old_remaining": 39453,
   "completed_new": 0,
-  "completed_old": 2170
+  "completed_old": 2212
 }
