@@ -223,7 +223,9 @@ file. Copy `peers` before rolling back.
 uses an explicit `=onion` bind when supplied. Otherwise it opens a dedicated
 marked listener on `127.0.0.1`. With automatic P2P listening this uses the
 network's default P2P port plus one (8334 on mainnet). If that port is occupied,
-startup fails and names the address. Set an ordinary `--listen ADDR:PORT`
+startup fails and names the address. If RPC, Electrum, Esplora, health, or
+SV2 is configured to overlap that TCP socket, the startup error names both
+listeners. Set an ordinary `--listen ADDR:PORT`
 to keep ordinary P2P listening. The OS then picks a free Tor port. To choose
 both ports, supply both the ordinary bind and `--listen ADDR:PORT=onion`.
 An explicit `=onion` bind by itself serves Tor only. With `--no-listen`,

@@ -34,24 +34,68 @@ fn native_tor_listener_port_follows_the_p2p_listen_mode() {
 }
 
 #[test]
-fn fixed_tor_backend_reports_a_configured_rpc_collision() {
+fn fixed_tor_backend_reports_configured_tcp_collisions() {
     let mut cfg = NodeConfig::default().with_network(Network::Regtest);
     cfg.apply_kv("listen_onion", "1").unwrap();
     cfg.apply_kv("tor_control", "127.0.0.1:9051").unwrap();
-    for rpc in ["127.0.0.1:18445", "0.0.0.0:18445"] {
-        cfg.apply_kv("rpc_listen", rpc).unwrap();
-        let error = cfg.validate().unwrap_err().to_string();
-        for part in ["implicit Tor listener 127.0.0.1:18445", rpc, "--rpc-listen", "--listen 127.0.0.1:18444"] {
-            assert!(error.contains(part), "{error}");
+    cfg.apply_kv("sv2_tp_authority_sec", &format!("{:064x}", 1))
+        .unwrap();
+    for flag in [
+        "rpc-listen",
+        "electrum-listen",
+        "esplora-listen",
+        "health-listen",
+        "sv2-tp-listen",
+    ] {
+        let mut cfg = cfg.clone();
+        for addr in ["127.0.0.1:18445", "0.0.0.0:18445"] {
+            cfg.apply_kv(flag, addr).unwrap();
+            let error = cfg.validate().expect_err(flag).to_string();
+            assert!(error.contains(&format!("--{flag} {addr}")), "{error}");
+            assert!(error.contains("implicit Tor listener 127.0.0.1:18445"), "{error}");
+            assert!(error.contains("--listen 127.0.0.1:18444"), "{error}");
         }
+
+        for addr in ["127.0.0.2:18445", "[::1]:18445", "127.0.0.1:0"] {
+            cfg.apply_kv(flag, addr).unwrap();
+            cfg.validate().unwrap();
+        }
+
+        cfg.apply_kv(flag, "127.0.0.1:18445").unwrap();
+        cfg.apply_kv("listen", "127.0.0.1:18444").unwrap();
+        cfg.validate().unwrap();
     }
 
-    cfg.apply_kv("rpc_listen", "127.0.0.2:18445").unwrap();
-    cfg.validate().unwrap();
+    #[cfg(unix)]
+    {
+        cfg.apply_kv("esplora_listen", "./18445.sock").unwrap();
+        cfg.validate().unwrap();
+    }
+}
 
-    cfg.apply_kv("rpc_listen", "127.0.0.1:18445").unwrap();
-    cfg.apply_kv("listen", "127.0.0.1:18444").unwrap();
-    cfg.validate().unwrap();
+#[tokio::test]
+async fn fixed_tor_backend_ipv6_wildcard_follows_the_socket_policy() {
+    use rbitcoin_net::listen::bind_tcp;
+
+    if tokio::net::TcpSocket::new_v6().is_err() {
+        return;
+    }
+    let wildcard = bind_tcp("[::]:0".parse().unwrap()).unwrap();
+    let port = wildcard.local_addr().unwrap().port();
+    let ipv4 = bind_tcp(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+
+    let mut cfg = NodeConfig::default().with_network(Network::Regtest);
+    cfg.apply_kv("listen_onion", "1").unwrap();
+    cfg.apply_kv("tor_control", "127.0.0.1:9051").unwrap();
+    cfg.apply_kv("rpc_listen", "[::]:18445").unwrap();
+    let result = cfg.validate();
+    if ipv4.is_err() {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("--rpc-listen [::]:18445"), "{error}");
+        assert!(error.contains("implicit Tor listener 127.0.0.1:18445"), "{error}");
+    } else {
+        result.unwrap();
+    }
 }
 
 fn proxy_onion_and_connects(c: &mut NodeConfig) {

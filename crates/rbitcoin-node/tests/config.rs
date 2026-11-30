@@ -950,6 +950,13 @@ fn v1_bind_is_its_own_listener_on_its_own_port() {
     );
     assert_eq!(c.listen.p2p_extra, [v1]);
     assert!(c.validate().is_ok(), "{:?}", c.validate());
+    c.apply_kv("tor_control", "127.0.0.1:9051").unwrap();
+    c.apply_kv("listen_onion", "1").unwrap();
+    let err = c.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("v1 needs its own port, not the --listen-onion port 18445"),
+        "{err}"
+    );
     c.apply_kv("listen", "127.0.0.1:18444").unwrap();
     assert_eq!(
         c.listen.p2p,

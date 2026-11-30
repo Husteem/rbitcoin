@@ -1063,6 +1063,7 @@ dependencies = [
  "rbitcoin-store",
  "rbitcoin-sv2",
  "serde_json",
+ "socket2",
  "tokio",
  "tower-http",
 ]

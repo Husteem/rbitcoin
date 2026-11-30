@@ -10,7 +10,7 @@ use rbitcoin_primitives::{
 
 use rbitcoin_store::HeadScale;
 use std::ffi::{OsStr, OsString};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -210,6 +210,13 @@ impl ListenOpts {
         self.p2p_bind_addr(network)
             .or(self.onion_bind)
             .or_else(|| self.implicit_onion_bind(network))
+    }
+
+    fn esplora_tcp_bind(&self) -> Option<SocketAddr> {
+        match self.esplora {
+            Some(EsploraListen::Tcp(addr)) => Some(addr),
+            _ => None,
+        }
     }
 
     #[doc(hidden)]
@@ -966,6 +973,7 @@ impl NodeConfig {
         self.validate_trust_peer()?;
         self.validate_hidden_inbound()?;
         self.validate_v1_bind()?;
+        self.validate_fixed_tor_bind()?;
         self.validate_wallet_overlays()?;
         self.validate_rpc_cookie()
     }
@@ -973,10 +981,6 @@ impl NodeConfig {
     /// Keep the wallet's v1 listener separate from node and API listeners
     /// that can receive traffic from overlay forwarders.
     fn validate_v1_bind(&self) -> Result<(), NodeError> {
-        let esplora = match &self.listen.esplora {
-            Some(EsploraListen::Tcp(a)) => Some(*a),
-            _ => None,
-        };
         let forwarded = [
             ("--listen", self.listen.p2p_bind_addr(self.network)),
             ("--listen=onion", self.listen.onion_bind),
@@ -987,7 +991,7 @@ impl NodeConfig {
                     .filter(|a| a.port() != 0),
             ),
             ("--electrum-listen", self.listen.electrum),
-            ("--esplora-listen", esplora),
+            ("--esplora-listen", self.listen.esplora_tcp_bind()),
         ];
         for g in &self.net_perms.whitebind {
             if !g.flags.has(rbitcoin_net::NetPermissionFlags::V1) {
@@ -1217,19 +1221,47 @@ impl NodeConfig {
                 ));
             }
         }
-        if let (Some(tor), Some(rpc)) = (
-            self.listen.implicit_onion_bind(self.network),
-            self.rpc.listen,
-        ) {
-            let rpc_ip = rpc.ip().to_canonical();
-            if tor.port() != 0
-                && tor.port() == rpc.port()
-                && (rpc_ip == tor.ip() || rpc_ip == IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-            {
-                let ordinary =
-                    SocketAddr::from((Ipv4Addr::LOCALHOST, self.network.default_p2p_port()));
+        Ok(())
+    }
+
+    fn validate_fixed_tor_bind(&self) -> Result<(), NodeError> {
+        let Some(tor) = self
+            .listen
+            .implicit_onion_bind(self.network)
+            .filter(|addr| addr.port() != 0)
+        else {
+            return Ok(());
+        };
+        let listeners = [
+            ("--rpc-listen", self.rpc.listen),
+            ("--electrum-listen", self.listen.electrum),
+            ("--esplora-listen", self.listen.esplora_tcp_bind()),
+            ("--health-listen", self.listen.health),
+            ("--sv2-tp-listen", self.sv2_tp_listen),
+        ];
+        for (flag, addr) in listeners {
+            let Some(addr) = addr.filter(|addr| addr.port() == tor.port()) else {
+                continue;
+            };
+            let overlaps = match addr.ip().to_canonical() {
+                IpAddr::V4(ip) => IpAddr::V4(ip) == tor.ip() || ip.is_unspecified(),
+                IpAddr::V6(ip) if ip.is_unspecified() => {
+                    // The listener uses the default TcpSocket IPv6 policy.
+                    let only_v6 = tokio::net::TcpSocket::new_v6()
+                        .and_then(|socket| socket2::SockRef::from(&socket).only_v6())
+                        .map_err(|e| {
+                            NodeError::Config(format!(
+                                "Cannot check {flag} {addr} against the implicit Tor listener {tor}: {e}"
+                            ))
+                        })?;
+                    !only_v6
+                }
+                IpAddr::V6(_) => false,
+            };
+            if overlaps {
+                let ordinary = SocketAddr::new(tor.ip(), self.network.default_p2p_port());
                 return Err(NodeError::Config(format!(
-                    "--rpc-listen {rpc} conflicts with the implicit Tor listener {tor}. Set --listen {ordinary} to keep ordinary P2P listening there and let the OS pick a free Tor port."
+                    "{flag} {addr} conflicts with the implicit Tor listener {tor}. Set --listen {ordinary} to keep ordinary P2P listening there and let the OS pick a free Tor port."
                 )));
             }
         }
