@@ -222,8 +222,9 @@ file. Copy `peers` before rolling back.
 `--listen=0` / `--no-listen` disables the regular P2P bind. `--listen-onion`
 uses an explicit `=onion` bind when supplied. Otherwise it opens a dedicated
 marked listener on `127.0.0.1`. With automatic P2P listening this uses the
-network's default P2P port plus one (8334 on mainnet). If that port is occupied,
-startup fails and names the address. If RPC, Electrum, Esplora, health, or
+network's default P2P port plus one (8334 on mainnet). Check that the port
+is free before upgrading. If it is occupied, the node stops at startup and
+names the address. If RPC, Electrum, Esplora, health, or
 SV2 is configured to overlap that TCP socket, the startup error names both
 listeners. A wildcard that includes IPv4 loopback overlaps the Tor socket
 even on systems that allow both binds. Set an ordinary `--listen ADDR:PORT`
@@ -286,6 +287,13 @@ them to every inbound peer on that listener, including a forwarded onion
 or I2P peer. Put the wallet grant on a listener the forwarder does not
 use. An onion `--external-ip` with no explicit `=onion` bind also withholds
 self-announcements from that loopback peer.
+
+Before upgrading, check where any separately managed Tor service forwards
+P2P traffic. Peers forwarded to ordinary loopback can receive the source-IP
+grants intended for local peers if rbitcoin has no configured external
+onion and SAM inbound is off. As part of the upgrade, move that forward to
+an explicit `=onion` listener and keep wallet grants on a separate ordinary
+listener.
 
 Unfinished handshakes on the marked listener use the shared `--max-inbound`
 limit and the normal handshake timeout. So do loopback handshakes on the

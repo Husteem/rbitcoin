@@ -16,6 +16,7 @@ LIST_NAMES=(
   tor_onion_comes_back_after_tor_restarts
   i2p_destination_comes_back_after_i2pd_restarts
   cjdns_listener_works_after_cjdroute_restarts
+  tor_automatic_listener_reports_an_occupied_backend
 )
 
 if [[ "${1:-}" == "--list" ]]; then
