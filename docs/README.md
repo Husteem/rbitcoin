@@ -74,7 +74,6 @@ into `AGENTS.md`.
 | [`OPERATOR.md`](../OPERATOR.md) | Task index into [`operator/`](./operator/). |
 | [`CONTRIBUTING.md`](../CONTRIBUTING.md) | Getting started (rustup; Linux / macOS / Windows) + human+agent principles + issue and review text + checklist. |
 | [`AGENTS.md`](../AGENTS.md) | Harness-injected agent contract (hard rules + pointers; not a second design book). |
-| [`rearden-vm-HOST.md`](../rearden-vm-HOST.md) | `rearden-grok[bot]` operator VM (per-session worktree and cargo target, bot push). Other identities ignore it. |
 | `crates/*/AGENTS.md` | Crate index: neighbors, read-first owners, verify command. Owns no facts. |
 | [`COMPAT.md`](../COMPAT.md) | Product surface. |
 | [`SECURITY.md`](../SECURITY.md) | Vulnerability reporting. |
