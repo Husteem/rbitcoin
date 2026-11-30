@@ -8,9 +8,9 @@ runbook. Flags and config keys are the other pages in this directory.
 [`OPERATOR.md`](../../OPERATOR.md) is the task index. The on-disk format
 stays in [`SCHEMA.md`](../../SCHEMA.md).
 
-This release is **0.10.0**. The patch line is **`v0.10.x`**. The previous
-published GitHub Release is **0.9.2** on **`v0.9.x`**. The container image
-and the Linux aarch64 binaries ship with this release ([`setup.md`](setup.md)).
+In-tree is **0.10.99**, toward 0.11.0. The published GitHub Release is
+**0.10.0**. The patch line is **`v0.10.x`**. The container image and the
+Linux aarch64 binaries ship with 0.10 ([`setup.md`](setup.md)).
 
 ## What you are running
 
