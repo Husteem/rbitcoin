@@ -1246,15 +1246,11 @@ impl NodeConfig {
             let overlaps = match addr.ip().to_canonical() {
                 IpAddr::V4(ip) => IpAddr::V4(ip) == tor.ip() || ip.is_unspecified(),
                 IpAddr::V6(ip) if ip.is_unspecified() => {
-                    // The listener uses the default TcpSocket IPv6 policy.
-                    let only_v6 = tokio::net::TcpSocket::new_v6()
-                        .and_then(|socket| socket2::SockRef::from(&socket).only_v6())
-                        .map_err(|e| {
-                            NodeError::Config(format!(
-                                "Cannot check {flag} {addr} against the implicit Tor listener {tor}: {e}"
-                            ))
-                        })?;
-                    !only_v6
+                    rbitcoin_net::listen::ipv6_wildcard_accepts_ipv4().map_err(|e| {
+                        NodeError::Config(format!(
+                            "Cannot check {flag} {addr} against the implicit Tor listener {tor}: {e}"
+                        ))
+                    })?
                 }
                 IpAddr::V6(_) => false,
             };
