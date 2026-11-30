@@ -18,7 +18,7 @@ Operator Linux binaries stay the musl path in [`README.md`](./README.md) /
 |------|-----|-----------------|
 | **Git** | Clone this repo. Do **not** `git clone --recurse-submodules` — that would pull all of Bitcoin Core. Consensus tests sparse-clone ~16 MiB via [`scripts/core-functional/init-submodule.sh`](./scripts/core-functional/init-submodule.sh). | [git-scm.com](https://git-scm.com) (Windows: Git for Windows, includes Git Bash) |
 | **Rust 1.95** via rustup | Workspace `rust-version` / CI. Distro `apt install rustc` / Homebrew `rust` will **not** honor `rust-toolchain.toml`. | [rustup.rs](https://rustup.rs) — then `cd` into the clone; `rustc --version` should print `1.95.0` |
-| **C compiler** | `rbitcoin-node` / `rbitcoin-cli` link **mimalloc** (`cc` crate). rust-bitcoin's secp256k1 also compiles C. | Linux: `gcc` or `clang` (`build-essential` on Debian/Ubuntu). macOS: `xcode-select --install`. Windows: MSVC **Build Tools** ("Desktop development with C++"); rustup's default host is `x86_64-pc-windows-msvc` |
+| **C compiler and CMake** | `rbitcoin-node` / `rbitcoin-cli` link **mimalloc** (`libmimalloc-sys2` uses CMake on Unix and the `cc` crate on Windows). rust-bitcoin's secp256k1 also compiles C. | Linux: `gcc` or `clang`, and `cmake` (`build-essential` and `cmake` on Debian/Ubuntu). macOS: `xcode-select --install` and `cmake`. Windows: MSVC **Build Tools** ("Desktop development with C++"); rustup's default host is `x86_64-pc-windows-msvc` |
 | **Bash** | Helper `scripts/*.sh` and the Windows/macOS CI smoke. | Linux/macOS: `/bin/bash`. Windows: **Git Bash** (same shell CI uses). PowerShell can `cargo build` but not those scripts |
 
 First `cargo` also fetches crates.io deps. Keep several **GiB** free for `target/`.
