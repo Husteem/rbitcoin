@@ -166,6 +166,7 @@ pub fn relay_floor(
 pub struct AcceptResult {
     pub txid: Txid,
     pub fee_sat: u64,
+    pub modified_fee_sat: u64,
     /// Sigop-adjusted weight; `vsize = ceil(weight / 4)` is Core's `m_vsize`.
     pub weight: u64,
     pub slot: u32,
@@ -1490,7 +1491,7 @@ impl ActiveMempool {
         let sigop_cost = block_fit_sigop_cost(tx, &prevouts, self.graph.block_reserved_sigops())?;
 
         let fee_sat = checked_fee_sat(tx, input_value)?;
-        let admit_fee = (i128::from(fee_sat).saturating_add(i128::from(fee_delta))).max(0) as u64;
+        let admit_fee = policy::modified_fee_sat(fee_sat, fee_delta);
 
         let floor = self.mempool_min_fee_sat_kvb();
         let min_relay = min_relay.unwrap_or(floor);
@@ -1880,6 +1881,7 @@ impl ActiveMempool {
         Ok(AcceptResult {
             txid,
             fee_sat,
+            modified_fee_sat: policy::modified_fee_sat(fee_sat, prep.fee_delta),
             weight: adj_weight,
             slot,
             began,
@@ -1935,6 +1937,7 @@ impl ActiveMempool {
         Ok(AcceptResult {
             txid: prep.txid,
             fee_sat,
+            modified_fee_sat: policy::modified_fee_sat(fee_sat, prep.fee_delta),
             weight,
             slot: 0,
             // Nothing was admitted, so no row belongs to this result.
@@ -2121,8 +2124,7 @@ impl ActiveMempool {
         let fee_sat = prep.fee_sat;
         let weight =
             sigops_adjusted_weight(prep.weight, prep.sigop_cost, self.graph.bytes_per_sigop());
-        let admit_fee =
-            (i128::from(fee_sat).saturating_add(i128::from(prep.fee_delta))).max(0) as u64;
+        let admit_fee = policy::modified_fee_sat(fee_sat, prep.fee_delta);
         let sibling = match self.check_truc(tx, weight.div_ceil(4), &scan, tested)? {
             Some(s)
                 if match prep.sibling_eviction {

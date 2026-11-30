@@ -2373,9 +2373,8 @@ fn announce_ready_txid(
     // lower feefilter does not announce it (`p2p_feefilter.py`).
     let peer_min = session.map(|s| s.minfeefilter_sat_kvb()).unwrap_or(0);
     if peer_min > 0 {
-        let modified = i128::from(view.fee_sat)
-            .saturating_add(i128::from(mp.fee_delta(&txid)))
-            .max(0) as u64;
+        let modified =
+            rbitcoin_consensus::policy::modified_fee_sat(view.fee_sat, mp.fee_delta(&txid));
         let rate = rbitcoin_consensus::policy::fee_rate_sat_per_kvb(modified, view.weight);
         if rate < peer_min {
             if let Some(s) = session {
@@ -2447,9 +2446,7 @@ pub fn announce_fee_rate_sat_kvb(
 ) -> Option<u64> {
     let (fee, weight) = mp.try_get_live_meta(txid)?;
     // `prioritisetransaction` changes what we relay, not the base fee.
-    let modified = i128::from(fee)
-        .saturating_add(i128::from(mp.fee_delta(txid)))
-        .max(0) as u64;
+    let modified = rbitcoin_consensus::policy::modified_fee_sat(fee, mp.fee_delta(txid));
     Some(rbitcoin_consensus::policy::fee_rate_sat_per_kvb(
         modified, weight,
     ))

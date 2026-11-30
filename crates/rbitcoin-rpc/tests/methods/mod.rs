@@ -8850,6 +8850,37 @@ fn testmempoolaccept_package_keeps_a_fee_delta() {
     )
     .unwrap();
     assert_eq!(rows[1]["allowed"], true, "{rows}");
+    let child_vsize = rbitcoin_consensus::policy::vbytes_ceil(child.weight().to_wu());
+    let expected_rate = ((2_234u64 * 1000) / child_vsize) as i64;
+    assert_eq!(rows[1]["fees"]["base"], sat_btc_json(1_000), "{rows}");
+    assert_eq!(
+        rows[1]["fees"]["effective-feerate"],
+        sat_btc_json(expected_rate),
+        "{rows}"
+    );
+    dispatch(
+        &ctx,
+        "prioritisetransaction",
+        vec![json!(child_id), json!(0), json!(i64::MAX - 1_234)],
+    )
+    .unwrap();
+    let max_rows = dispatch(
+        &ctx,
+        "testmempoolaccept",
+        vec![json!([parent_hex, hex(&child)])],
+    )
+    .unwrap();
+    assert_eq!(
+        max_rows[1]["fees"]["effective-feerate"],
+        sat_btc_json(i64::MAX),
+        "{max_rows}"
+    );
+    dispatch(
+        &ctx,
+        "prioritisetransaction",
+        vec![json!(child_id), json!(0), json!(-(i64::MAX - 1_234))],
+    )
+    .unwrap();
     let all = dispatch(&ctx, "getprioritisedtransactions", vec![]).unwrap();
     assert_eq!(all[&child_id]["fee_delta"], json!(1_234), "{all}");
     assert_eq!(all[&child_id]["in_mempool"], json!(false), "{all}");

@@ -7652,6 +7652,10 @@ impl MempoolHub {
         Some(AcceptResult {
             txid,
             fee_sat,
+            modified_fee_sat: rbitcoin_consensus::policy::modified_fee_sat(
+                fee_sat,
+                self.fee_delta(&txid),
+            ),
             weight,
             slot,
             began,

@@ -4,7 +4,9 @@
 //! and Esplora all need the same answer.
 
 use bitcoin::{OutPoint, Transaction, TxOut};
-use rbitcoin_consensus::policy::{fee_exceeds_max, feerate_exceeds_max, is_unspendable};
+use rbitcoin_consensus::policy::{
+    fee_exceeds_max, feerate_exceeds_max, is_unspendable, modified_fee_sat,
+};
 use rbitcoin_mempool::UtxoProvider;
 
 use crate::MempoolHub;
@@ -113,7 +115,7 @@ pub fn package_tx_fee_exceeds_max(
     // An overflowing or negative fee is over any cap but zero.
     Some(match fee {
         Some(fee) => feerate_exceeds_max(
-            fee.saturating_add_signed(hub.fee_delta(&tx.compute_txid())),
+            modified_fee_sat(fee, hub.fee_delta(&tx.compute_txid())),
             hub.sigops_adjusted_weight(tx, &prevouts),
             max_sat_kvb,
         ),

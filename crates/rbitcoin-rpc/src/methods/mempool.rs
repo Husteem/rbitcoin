@@ -77,17 +77,12 @@ pub fn getmempoolinfo(ctx: &RpcContext) -> Result<Value, Value> {
 }
 
 #[doc(hidden)]
-pub fn accept_fees_json(fee_sat: u64, weight: u64, wtxid: &str) -> Value {
-    accept_fees_parts(fee_sat, fee_sat, weight, &[wtxid.to_string()])
-}
-
-#[doc(hidden)]
 pub fn accept_fees_parts(base_sat: u64, eff_sat: u64, weight: u64, includes: &[String]) -> Value {
-    let vsize = rbitcoin_consensus::policy::vbytes_ceil(weight).max(1);
-    let sat_kvb = eff_sat.saturating_mul(1000).checked_div(vsize).unwrap_or(0);
+    let sat_kvb = rbitcoin_consensus::policy::fee_rate_sat_per_kvb(eff_sat, weight);
+    let rate_sat = i64::try_from(sat_kvb).unwrap_or(i64::MAX);
     json!({
         "base": sat_btc_json(base_sat as i64),
-        "effective-feerate": sat_btc_json(sat_kvb as i64),
+        "effective-feerate": sat_btc_json(rate_sat),
         "effective-includes": includes,
     })
 }
@@ -123,15 +118,13 @@ pub fn submit_fees_json(
         if inc.len() == ids.len() && vsize_sum > 0 {
             return accept_fees_parts(
                 base_fee,
-                eff.max(0) as u64,
+                eff.clamp(0, i128::from(u64::MAX)) as u64,
                 vsize_sum.saturating_mul(4),
                 &inc,
             );
         }
     }
-    let modified = i128::from(base_fee)
-        .saturating_add(i128::from(mp.fee_delta(txid)))
-        .max(0) as u64;
+    let modified = rbitcoin_consensus::policy::modified_fee_sat(base_fee, mp.fee_delta(txid));
     accept_fees_parts(base_fee, modified, weight, &[wtxid.to_string()])
 }
 
@@ -1078,6 +1071,7 @@ fn test_accept_row_json(row: &TestAcceptRow) -> Value {
     match &row.verdict {
         TestAcceptVerdict::Allowed {
             fee_sat,
+            modified_fee_sat,
             weight,
             vsize_bip141,
         } => json!({
@@ -1087,7 +1081,7 @@ fn test_accept_row_json(row: &TestAcceptRow) -> Value {
             "vsize": rbitcoin_consensus::policy::vbytes_ceil(*weight),
             "vsize_adjusted": rbitcoin_consensus::policy::vbytes_ceil(*weight),
             "vsize_bip141": vsize_bip141,
-            "fees": accept_fees_json(*fee_sat, *weight, &wtxid),
+            "fees": accept_fees_parts(*fee_sat, *modified_fee_sat, *weight, &[wtxid]),
         }),
         TestAcceptVerdict::Rejected { reason, details } => {
             let mut out = json!({
