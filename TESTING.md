@@ -192,9 +192,29 @@ backtraces still name the file and line. Release profiles are unchanged.
 
 Humans, CI, and `rearden-grok[bot]` keep `$PWD/target/dev` (this table,
 CONTRIBUTING, `shell.nix` / `flake.nix`). The nix hook sets that path when
-`CARGO_TARGET_DIR` is unset. `rearden-grok[bot]` on the operator VM, one
-worktree per session: [`rearden-vm-HOST.md`](rearden-vm-HOST.md). Other
-agents: ignore that file.
+`CARGO_TARGET_DIR` is unset.
+
+### Tight machines
+
+A machine with about 8 GiB of RAM, a root filesystem of about 40 GiB, or
+more than one cargo at a time is a tight machine. Local proof there is
+targeted `cargo test -p <crate> --test suite <filter>` plus clippy.
+GitHub Actions runs `cargo test --workspace`, coverage, and mutants.
+
+- One worktree and one `$PWD/target/dev` per concurrent cargo. Leave
+  `CARGO_TARGET_DIR` unset so the nix hook sets that path. Leave
+  `CARGO_HOME` at `~/.cargo`.
+- On `git switch`, `rm -rf target/dev/debug/incremental`. `cargo clean`
+  that target when the dep graph, `RUSTFLAGS`, or hashed bins in
+  `debug/deps` changed. Do not `cargo clean` or delete another live
+  session's `target/`.
+- Before the first cargo, `df` the filesystem that holds the target.
+  Skip tests that write multi-GiB files under `/tmp`.
+
+The operator VM is one tight machine. Its paths and the
+`rearden-grok[bot]` push procedure are
+`~/.config/rbitcoin-grok/HOST.md` on that VM. That file is not in this
+repo. Other clones ignore the missing path.
 
 **Default vs heavy tiers**
 
@@ -812,8 +832,7 @@ catalog journey that should catch it, then restore the expression. The
 journey fails while the mutant is applied and passes once the expression
 is restored. That is the local proof. A package-only `cargo mutants` run
 is not the gate: a journey outside the mutated crate must be able to catch
-the mutant. The operator VM never runs it; that disk rule is
-[`rearden-vm-HOST.md`](rearden-vm-HOST.md).
+the mutant. A tight machine never runs it (Tight machines, above).
 
 A new production behavior still needs a test that fails when that behavior
 is removed or inverted. Kill a `MISSED` mutant in this order:

@@ -28,7 +28,8 @@ Before the first edit in a crate, read `crates/<name>/AGENTS.md` when that file 
 | Kill missed mutants since the last kill | [`../.agents/skills/kill-nightly-mutants/SKILL.md`](../.agents/skills/kill-nightly-mutants/SKILL.md) |
 | Multi-step plan (Red → Green → Refactor) | [`how-we-plan.md`](./how-we-plan.md#agent-contract) (stop before Rationale) |
 | cargo / clippy / deny / rustc logs (do not load into the session) | [`how-we-plan.md`](./how-we-plan.md) (Agent RAM) |
-| `rearden-grok[bot]` operator VM (ignore unless that identity) | [`../rearden-vm-HOST.md`](../rearden-vm-HOST.md) |
+| Tight machine (about 8 GiB RAM, about 40 GiB disk, or concurrent cargo) | [`../TESTING.md`](../TESTING.md) (Tight machines) |
+| Operator VM disk and `rearden-grok[bot]` push | `~/.config/rbitcoin-grok/HOST.md` (not in this repo; absent means you are not on that VM) |
 | Intentional Core / Electrum / Esplora differences | [`../COMPAT.md`](../COMPAT.md) |
 | JSON-RPC surface | [`rpc.md`](./rpc.md) |
 | Which wallet or Lightning node connects | [`wallets.md`](./wallets.md), [`lightning.md`](./lightning.md) |
@@ -41,8 +42,9 @@ Before the first edit in a crate, read `crates/<name>/AGENTS.md` when that file 
 ## Ask first
 
 Hard stops in [`../AGENTS.md`](../AGENTS.md) are proceed-or-stop rules.
-`rearden-grok[bot]` also follows [`../rearden-vm-HOST.md`](../rearden-vm-HOST.md);
-other identities ignore that file.
+On the operator VM, every identity follows the disk section of
+`~/.config/rbitcoin-grok/HOST.md`. `rearden-grok[bot]` also follows
+the bot section. A missing file means you are not on that VM.
 
 Ask before any of these, including when the change looks locally justified:
 

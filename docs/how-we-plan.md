@@ -45,7 +45,8 @@ after the last step (optional):
 Edits inside Red and Green stay targeted: `cargo test -p <crate> …` and
 `cargo test -p <crate> --test suite <filter>`. Do not `cargo check --tests` after every
 edit. The workspace suite is step 3 (and again in step 5 if Refactor
-changed code).
+changed code). On a tight machine that step is the targeted proof in
+[`TESTING.md`](../TESTING.md) (Tight machines).
 
 ### Agent RAM
 
@@ -93,9 +94,10 @@ A sequence of gates can wrap that body in a `run` function (one call per
 command). Do not paste a second copy into ship-pr; that file lists the
 commands and links here.
 
-**Agent disk:** `rearden-grok[bot]` follows
-[`rearden-vm-HOST.md`](../rearden-vm-HOST.md). Other identities: ignore
-that file. Commands:
+**Agent disk:** on a tight machine, step 3 is the targeted proof in
+[`TESTING.md`](../TESTING.md) (Tight machines), and CI runs the workspace
+suite. `rearden-grok[bot]` on the operator VM reads
+`~/.config/rbitcoin-grok/HOST.md` (not in this repo). Commands:
 [`.agents/skills/ship-pr/SKILL.md`](../.agents/skills/ship-pr/SKILL.md).
 
 Pure docs, comments, or formatting skip Red, Green, and the workspace suite.
@@ -460,7 +462,8 @@ Before accepting a plan:
 - [ ] Out of scope is explicit
 
 Before closing a step: the [cycle](#the-cycle-red--green--refactor) ran
-(Red seen failing, Green, workspace suite, Refactor of production **and**
+(Red seen failing, Green, workspace suite or the tight-machine proof,
+Refactor of production **and**
 tests, local CI except coverage) and the slice is committed. No known red
 left for “later in the plan.”
 
