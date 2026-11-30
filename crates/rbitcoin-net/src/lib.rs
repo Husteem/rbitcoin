@@ -59,6 +59,8 @@ pub mod serve_perf;
 #[doc(hidden)]
 pub mod service;
 #[doc(hidden)]
+pub mod sha3_256;
+#[doc(hidden)]
 pub mod socks;
 #[doc(hidden)]
 pub mod test_accept;
