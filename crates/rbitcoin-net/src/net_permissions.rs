@@ -370,7 +370,7 @@ impl NetPermTable {
     }
 
     /// `apply_whitelist` is false for an inbound whose TCP address is the
-    /// Tor or I2P forwarder. `--net-permission-bind` still matches `bind`.
+    /// Tor or I2P forwarder. Bind grants can match configured listeners.
     pub fn flags_for_matched(
         &self,
         ip: IpAddr,
@@ -378,6 +378,9 @@ impl NetPermTable {
         bind: SocketAddr,
         apply_whitelist: bool,
     ) -> NetPermissionFlags {
+        if inbound && self.onion_bind_is_implicit && self.onion_bind == Some(bind) {
+            return NetPermissionFlags::NONE;
+        }
         let mut flags = NetPermissionFlags::NONE;
         if apply_whitelist {
             for g in &self.whitelist {

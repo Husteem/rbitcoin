@@ -33,6 +33,27 @@ fn native_tor_listener_port_follows_the_p2p_listen_mode() {
     assert_eq!(cfg.listen.implicit_onion_bind(cfg.network), None);
 }
 
+#[test]
+fn fixed_tor_backend_reports_a_configured_rpc_collision() {
+    let mut cfg = NodeConfig::default().with_network(Network::Regtest);
+    cfg.apply_kv("listen_onion", "1").unwrap();
+    cfg.apply_kv("tor_control", "127.0.0.1:9051").unwrap();
+    for rpc in ["127.0.0.1:18445", "0.0.0.0:18445"] {
+        cfg.apply_kv("rpc_listen", rpc).unwrap();
+        let error = cfg.validate().unwrap_err().to_string();
+        for part in ["implicit Tor listener 127.0.0.1:18445", rpc, "--rpc-listen", "--listen 127.0.0.1:18444"] {
+            assert!(error.contains(part), "{error}");
+        }
+    }
+
+    cfg.apply_kv("rpc_listen", "127.0.0.2:18445").unwrap();
+    cfg.validate().unwrap();
+
+    cfg.apply_kv("rpc_listen", "127.0.0.1:18445").unwrap();
+    cfg.apply_kv("listen", "127.0.0.1:18444").unwrap();
+    cfg.validate().unwrap();
+}
+
 fn proxy_onion_and_connects(c: &mut NodeConfig) {
     assert_eq!(c.listen.dialer(), rbitcoin_net::Dialer::Direct);
     assert!(c.listen.proxy_randomize);

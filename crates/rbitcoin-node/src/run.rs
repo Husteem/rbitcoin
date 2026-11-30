@@ -704,7 +704,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     }
     if let Some(addr) = requested_onion_bind.filter(|_| !onion_is_primary) {
         let bound = node.add_listen(addr).await.map_err(|e| {
-            if implicit_onion_bind.is_some() {
+            if implicit_onion_bind.is_some() && addr.port() != 0 {
                 NodeError::Init(format!(
                     "Unable to open implicit Tor listener {addr}: {e}. Set --listen {} to keep ordinary P2P listening there and let the OS pick a free Tor port. To choose the Tor port as well, add --listen ADDR:PORT=onion.",
                     node.local_addr,

@@ -239,7 +239,10 @@ A self-announce carries only the address of the link's own network. The
 onion goes to `.onion` peers and to outbound dials through `--proxy`.
 The native onion also goes to peers on the marked Tor listener. The I2P
 destination goes to I2P peers and to forwarded loopback inbound on the
-ordinary listener once SAM has published it. A clearnet `--external-ip` goes
+ordinary listener once SAM has published it. With an automatic native Tor
+listener, only the SAM target receives the I2P announcement. If both
+forwarders target the same marked socket, its loopback peers receive no
+self-announcement. A clearnet `--external-ip` goes
 to direct clearnet peers, and an `fc00::/8` address (`--external-ip` or the
 CJDNS listen) only to CJDNS peers. An explicit port overrides the default
 for the same host. With `--discover-from-peers` and no
@@ -266,7 +269,9 @@ non-loopback bind, enforce this restriction with a firewall or network policy.
 Inbound I2P uses a separate primary P2P listener reachable at `127.0.0.1`.
 With an implicit native Tor listener and `--no-listen`, SAM gets a separate
 ephemeral loopback listener.
-Source-IP permission rules skip the marked listener. Inbound peers there do
+Source-IP permission rules skip the marked listener. Bind grants apply to
+an explicit `=onion` listener when configured. The automatic Tor listener
+receives no bind grants. Inbound peers on the marked listener do
 not trigger IP discouragement or eviction group cooldowns. Every listener
 enforces existing refusals for the exact TCP source IP. Only ordinary
 listeners enforce eviction group cooldowns at admission.

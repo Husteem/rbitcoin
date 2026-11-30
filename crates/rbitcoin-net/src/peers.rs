@@ -12,7 +12,7 @@ use bitcoin::p2p::ServiceFlags;
 use bitcoin::{BlockHash, Txid, Wtxid};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use tokio::sync::{mpsc, watch, Notify};
@@ -1016,15 +1016,36 @@ impl LivePeer {
         if self.inbound {
             if let Some(source) = self.net.socket_addr() {
                 let table = hub.net_perms.lock().unwrap_or_else(|e| e.into_inner());
+                let source_ip = source.ip().to_canonical();
+                let sam_forward =
+                    source_ip.is_loopback() && hub.overlay_loopback_forward.load(Ordering::Relaxed);
+                let bind_ip = self.addrbind.ip().to_canonical();
+                // SAM forwards to IPv4 localhost on the primary P2P port.
+                // An IPv4 source on an IPv6 wildcard also reached a dual-stack socket.
+                let sam_target = sam_forward
+                    && source_ip.is_ipv4()
+                    && self.addrbind.port() == hub.listen_port.load(Ordering::Acquire)
+                    && (bind_ip == IpAddr::V4(Ipv4Addr::LOCALHOST) || bind_ip.is_unspecified());
                 if table.onion_bind == Some(self.addrbind) {
-                    return SelfAnnounceLink::Tor;
+                    return if sam_target {
+                        SelfAnnounceLink::Unknown
+                    } else {
+                        SelfAnnounceLink::Tor
+                    };
                 }
-                if source.ip().is_loopback() && hub.external_onion_may_share_loopback(&table) {
+                if source_ip.is_loopback() && hub.external_onion_may_share_loopback(&table) {
                     return SelfAnnounceLink::Unknown;
+                }
+                if sam_forward {
+                    return if table.onion_bind_is_implicit && !sam_target {
+                        SelfAnnounceLink::Unknown
+                    } else {
+                        SelfAnnounceLink::I2p
+                    };
                 }
             }
         }
-        let sock = match self.net {
+        match self.net {
             crate::NetAddr::Onion { .. } => return SelfAnnounceLink::Tor,
             crate::NetAddr::I2p { .. } => return SelfAnnounceLink::I2p,
             crate::NetAddr::Cjdns { .. } => return SelfAnnounceLink::Cjdns,
@@ -1040,8 +1061,8 @@ impl LivePeer {
                     SelfAnnounceLink::Unknown
                 };
             }
-            crate::NetAddr::Ip(sock) => sock,
-        };
+            crate::NetAddr::Ip(_) => {}
+        }
         if !self.inbound {
             let proxied = hub
                 .proxies()
@@ -1053,11 +1074,7 @@ impl LivePeer {
                 SelfAnnounceLink::Clearnet
             };
         }
-        if sock.ip().is_loopback() && hub.overlay_loopback_forward.load(Ordering::Relaxed) {
-            SelfAnnounceLink::I2p
-        } else {
-            SelfAnnounceLink::Clearnet
-        }
+        SelfAnnounceLink::Clearnet
     }
 
     pub fn queue_self_announce_if_due(&self) {

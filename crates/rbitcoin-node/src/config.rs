@@ -10,7 +10,7 @@ use rbitcoin_primitives::{
 
 use rbitcoin_store::HeadScale;
 use std::ffi::{OsStr, OsString};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -1215,6 +1215,22 @@ impl NodeConfig {
                 return Err(NodeError::Config(
                     "listen-onion requires --tor-control".into(),
                 ));
+            }
+        }
+        if let (Some(tor), Some(rpc)) = (
+            self.listen.implicit_onion_bind(self.network),
+            self.rpc.listen,
+        ) {
+            let rpc_ip = rpc.ip().to_canonical();
+            if tor.port() != 0
+                && tor.port() == rpc.port()
+                && (rpc_ip == tor.ip() || rpc_ip == IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+            {
+                let ordinary =
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, self.network.default_p2p_port()));
+                return Err(NodeError::Config(format!(
+                    "--rpc-listen {rpc} conflicts with the implicit Tor listener {tor}. Set --listen {ordinary} to keep ordinary P2P listening there and let the OS pick a free Tor port."
+                )));
             }
         }
         Ok(())

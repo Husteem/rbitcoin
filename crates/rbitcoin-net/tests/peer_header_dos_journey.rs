@@ -2168,6 +2168,15 @@ fn overlay_peer(
     net: rbitcoin_net::NetAddr,
     conn: rbitcoin_net::peers::PeerConnType,
 ) -> std::sync::Arc<rbitcoin_net::peers::LivePeer> {
+    overlay_peer_at(peers, net, conn, None)
+}
+
+fn overlay_peer_at(
+    peers: &std::sync::Arc<rbitcoin_net::peers::PeerHub>,
+    net: rbitcoin_net::NetAddr,
+    conn: rbitcoin_net::peers::PeerConnType,
+    bind: Option<SocketAddr>,
+) -> std::sync::Arc<rbitcoin_net::peers::LivePeer> {
     let addr = match net {
         rbitcoin_net::NetAddr::Ip(sock) => sock,
         other => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), other.port()),
@@ -2184,7 +2193,7 @@ fn overlay_peer(
         relay: true,
     };
     let inbound = conn == rbitcoin_net::peers::PeerConnType::Inbound;
-    let peer = peers.register_net(addr, net, addr, &ver, inbound, conn);
+    let peer = peers.register_net(addr, net, bind.unwrap_or(addr), &ver, inbound, conn);
     peer.set_wants_addrv2();
     peer
 }
@@ -2206,6 +2215,68 @@ fn self_announce_nets(peer: &rbitcoin_net::peers::LivePeer) -> Vec<&'static str>
             ref other => panic!("unexpected self-announce {other:?}"),
         })
         .collect()
+}
+
+#[test]
+fn implicit_tor_and_sam_announce_only_on_their_own_listeners() {
+    use rbitcoin_net::net_permissions::NetPermTable;
+    use rbitcoin_net::peers::PeerConnType::Inbound;
+    use rbitcoin_net::NetAddr;
+
+    let peers = rbitcoin_net::PeerHub::new();
+    peers.set_discover(true);
+    peers.set_clearnet_listen(true);
+    peers.set_listen_port(18444);
+    peers.set_external_endpoints(vec!["42.42.42.42:18444".parse().unwrap()]);
+    peers.set_p2p_onion(
+        "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion".into(),
+        18444,
+    );
+    peers.set_overlay_loopback_forward(true);
+    let tor = "127.0.0.1:18445".parse().unwrap();
+    let localhost = "127.0.0.1:18444".parse().unwrap();
+    peers.set_net_perms(NetPermTable {
+        onion_bind: Some(tor),
+        onion_bind_is_implicit: true,
+        ..Default::default()
+    });
+    let loopback = "127.0.0.1:51000".parse().unwrap();
+    let sam = overlay_peer_at(&peers, loopback, Inbound, Some(localhost));
+    assert!(sam.take_local_addr_due(1_000).is_none());
+    assert!(self_announce_nets(&sam).is_empty());
+
+    peers.set_p2p_i2p(NetAddr::I2p {
+        dest: [0x11; 32],
+        port: 0,
+    });
+    assert_eq!(self_announce_nets(&sam), ["i2p"]);
+    for bind in ["127.0.0.1:18446", "127.0.0.2:18444"] {
+        let direct = overlay_peer_at(&peers, loopback, Inbound, Some(bind.parse().unwrap()));
+        assert!(self_announce_nets(&direct).is_empty(), "{bind}");
+    }
+
+    let wildcard = overlay_peer_at(
+        &peers,
+        NetAddr::from_socket("[::ffff:127.0.0.1]:51000".parse().unwrap()),
+        Inbound,
+        Some("[::]:18444".parse().unwrap()),
+    );
+    assert!(wildcard.take_local_addr_due(1_000).is_none());
+    assert_eq!(self_announce_nets(&wildcard), ["i2p"]);
+
+    assert_eq!(
+        self_announce_nets(&overlay_peer_at(&peers, loopback, Inbound, Some(tor))),
+        ["onion"]
+    );
+
+    // Disjoint binds can share a port. SAM's IPv4 localhost target may
+    // resolve to the marked socket in that case, so neither identity is safe.
+    peers.set_net_perms(NetPermTable {
+        onion_bind: Some(localhost),
+        onion_bind_is_implicit: true,
+        ..Default::default()
+    });
+    assert!(self_announce_nets(&overlay_peer_at(&peers, loopback, Inbound, Some(localhost))).is_empty());
 }
 
 /// Onion, I2P and `--external-ip` all set. Each link announces only the
