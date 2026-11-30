@@ -102,8 +102,9 @@ def main():
     unknown = set(options) - {"testactivationheight", "test", "vbparams"}
     if unknown:
         fail("unsupported options: %s" % ", ".join(sorted(unknown)))
-    if options.get("test"):
-        fail("rbitcoin-node has no regtest switch for %s (Core -test=)" % options["test"])
+    other = [t for t in options.get("test", []) if t != "bip94"]
+    if other:
+        fail("rbitcoin-node --test takes only bip94, not %s" % ", ".join(other))
     if options.get("vbparams"):
         fail("rbitcoin-node has no -vbparams")
 
@@ -113,6 +114,8 @@ def main():
             "--max-tip-age", str(MAX_TIP_AGE)]
     for name, h in sorted(options.get("testactivationheight", {}).items()):
         args += ["--test-activation-height", "%s@%d" % (name, h)]
+    for t in options.get("test", []):
+        args += ["--test", t]
     env = dict(os.environ)
     env["RBITCOIN_RPC_WAIT_TIP_IDLE"] = "1"
     log = open(os.path.join(a.datadir, "node.log"), "wb")

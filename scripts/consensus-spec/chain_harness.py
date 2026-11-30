@@ -12,8 +12,9 @@ headers messages) are applied by that harness on top of the RPCs, so the corpus
 tests block validation, storage, chain selection, reorganization and
 invalidateblock. rbitcoin's own P2P handling is the interop suite's.
 
-Not listed: utxo_hash (rbitcoin keeps no UTXO set). Refused on chain_reset:
-`test` (rbitcoin has no regtest -test=bip94) and `vbparams`.
+Not listed: utxo_hash (rbitcoin keeps no UTXO set). `test: ["bip94"]` starts the
+node with `--test bip94`. Refused on chain_reset: any other `test` option and
+`vbparams`.
 
 Environment: BCS_SPEC (spec checkout), RBTC_NODE (rbitcoin-node), RBTC_WORK
 (parent of the datadirs, default the system temp dir), BCS_HARNESS_KEEP=1 keeps
@@ -48,8 +49,9 @@ class RNode(core.Node):
         unknown = set(options) - {"testactivationheight", "test", "vbparams"}
         if unknown:
             raise core.BadRequest("unsupported options: %s" % ", ".join(sorted(unknown)))
-        if options.get("test"):
-            raise core.BadRequest("rbitcoin-node has no regtest switch for %s (Core -test=)" % options["test"])
+        other = [t for t in options.get("test", []) if t != "bip94"]
+        if other:
+            raise core.BadRequest("rbitcoin-node --test takes only bip94, not %s" % ", ".join(other))
         if options.get("vbparams"):
             raise core.BadRequest("rbitcoin-node has no -vbparams")
         os.makedirs(WORK, exist_ok=True)
@@ -65,6 +67,8 @@ class RNode(core.Node):
                 "--no-listen", "--no-seeds", "--no-discover"]
         for name, h in sorted(options.get("testactivationheight", {}).items()):
             args += ["--test-activation-height", "%s@%d" % (name, h)]
+        for t in options.get("test", []):
+            args += ["--test", t]
         env = dict(os.environ)
         # As the Core functional shim does: tip reads wait for the tip-accept lane.
         env["RBITCOIN_RPC_WAIT_TIP_IDLE"] = "1"
