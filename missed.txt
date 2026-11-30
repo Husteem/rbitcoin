@@ -1,0 +1,15 @@
+# 46387022495 1 e25ad87e3b8383bbc28f4082c3a90d137000f313
+MISSED   crates/rbitcoin-cli/src/lib.rs:320:33: replace < with <= in connect_bound in 79s build + 14s test
+MISSED   crates/rbitcoin-cli/src/lib.rs:1084:27: replace < with <= in format_getinfo in 1s build + 14s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1455:22: replace > with >= in reject_one_create in 10s build + 73s test
+MISSED   crates/rbitcoin-consensus/src/params.rs:297:40: replace > with >= in ChainParams::bip54_period_last in 9s build + 72s test
+MISSED   crates/rbitcoin-consensus/src/script_pool.rs:98:5: replace pair_cap -> usize with 1 in 17s build + 74s test
+MISSED   crates/rbitcoin-consensus/src/sync.rs:37:5: replace lock -> loom::sync::MutexGuard<'_, T> with MutexGuard::new() in 96s build + 73s test
+MISSED   crates/rbitcoin-consensus/src/sync.rs:37:5: replace lock -> loom::sync::MutexGuard<'_, T> with MutexGuard::from_iter([Default::default()]) in 9s build + 73s test
+MISSED   crates/rbitcoin-consensus/src/sync.rs:37:5: replace lock -> loom::sync::MutexGuard<'_, T> with MutexGuard::new(Default::default()) in 9s build + 73s test
+MISSED   crates/rbitcoin-consensus/src/sync.rs:37:5: replace lock -> loom::sync::MutexGuard<'_, T> with MutexGuard::from(Default::default()) in 9s build + 73s test
+MISSED   crates/rbitcoin-consensus/src/sync.rs:44:5: replace lock -> shuttle::sync::MutexGuard<'_, T> with MutexGuard::new() in 9s build + 73s test
+MISSED   crates/rbitcoin-consensus/src/sync.rs:44:5: replace lock -> shuttle::sync::MutexGuard<'_, T> with MutexGuard::from_iter([Default::default()]) in 9s build + 72s test
+MISSED   crates/rbitcoin-consensus/src/sync.rs:44:5: replace lock -> shuttle::sync::MutexGuard<'_, T> with MutexGuard::new(Default::default()) in 8s build + 73s test
+MISSED   crates/rbitcoin-consensus/src/sync.rs:44:5: replace lock -> shuttle::sync::MutexGuard<'_, T> with MutexGuard::from(Default::default()) in 9s build + 73s test
+MISSED   crates/rbitcoin-consensus/src/script/interpreter.rs:114:9: delete match arm 65_536..= 4_294_967_295 in varint_len in 96s build + 73s test
