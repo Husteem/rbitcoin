@@ -4046,6 +4046,7 @@ async fn parked_headers_are_walked_once_per_message() {
     let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-walk-once");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
+    let genesis = hub.tip_hash().unwrap();
     hub.mine(1, op_true(), vec![]).unwrap();
     let have = hub.query.reconstruct_block_at_height(Height(1)).unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
@@ -4132,7 +4133,10 @@ async fn parked_headers_are_walked_once_per_message() {
     follow.send_cmpct = true;
     follow.cmpct_version = 2;
     let have_hash = have.block_hash();
-    follow.requested_blocks.ask(&hub, have_hash);
+    let unknown = BlockHash::from_byte_array([0x77; 32]);
+    for hash in [have_hash, genesis, unknown] {
+        follow.requested_blocks.ask(&hub, hash);
+    }
     let _ = take_msgs(&mut rx);
     let stored = HeaderAndShortIds::from_block(&have, 1, 2, &[0]).unwrap();
     let _ = hub.take_path_work_steps();
@@ -4148,7 +4152,7 @@ async fn parked_headers_are_walked_once_per_message() {
     .await;
     let steps = hub.take_path_work_steps();
     assert!(
-        steps < parked,
+        steps <= 8,
         "a compact block for a body we have scores no parked header: {steps} steps for {parked} parked"
     );
     assert_eq!(
@@ -4157,9 +4161,15 @@ async fn parked_headers_are_walked_once_per_message() {
         "a body we have takes no parked slot"
     );
     assert!(
-        !follow.requested_blocks.contains(&have_hash),
-        "the ask for a body we have is settled"
+        !follow.requested_blocks.contains(&have_hash)
+            && !follow.requested_blocks.contains(&genesis),
+        "an ask for a body we have is settled"
     );
+    assert!(
+        follow.requested_blocks.contains(&unknown),
+        "with no parked header reaching our chain, other asks stay"
+    );
+    follow.requested_blocks.remove(&unknown);
     assert_eq!(follow.ban_score, 0, "a compact block we have is not scored");
     assert!(
         take_msgs(&mut rx).is_empty(),
@@ -4187,6 +4197,225 @@ async fn parked_headers_are_walked_once_per_message() {
         "under the work floor a compact block scores each parked header once: {steps} steps"
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A compact block for a stored body releases asks without walking the parked
+/// headers. Once a parked ask or the peer's best block reaches our chain, an
+/// ask marked as having an unknown parent goes, and so does one whose header
+/// is neither parked nor stored. A stored header another session announced
+/// keeps its ask.
+#[tokio::test]
+async fn stored_cmpctblock_releases_asks_without_the_parked_walk() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("stored-cmpct-asks");
+    let hub = std::sync::Arc::new(hub);
+    hub.ensure_genesis().unwrap();
+    let genesis = hub.tip_hash().unwrap();
+    hub.mine(2, op_true(), vec![]).unwrap();
+    let tip = hub.tip_header().unwrap();
+    let have = hub.query.reconstruct_block_at_height(Height(1)).unwrap();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let peer = live_peer(&peers, 18631, 71, true);
+    let (out_tx, mut rx) = peer_out_channel();
+    let chain = regtest_headers_after(&tip, 3);
+    let [stored, parked] = [chain[0].block_hash(), chain[2].block_hash()];
+    let mut elsewhere = PeerFollowState::new();
+    push(
+        &hub,
+        &out_tx,
+        &mut elsewhere,
+        None,
+        NetworkMessage::Headers(chain[..2].to_vec()),
+    )
+    .await;
+    let mut follow = PeerFollowState::new();
+    follow.send_cmpct = true;
+    follow.cmpct_version = 2;
+    // Best known moves only along parked headers, so it needs a child of the
+    // tip that this session parked itself.
+    let mut near = regtest_headers_after(&tip, 1)[0];
+    near.merkle_root = bitcoin::TxMerkleNode::from_byte_array([0x40; 32]);
+    near.nonce = 0;
+    rbitcoin_consensus::grind_regtest_pow(&mut near);
+    let orphans = regtest_header_chain(BlockHash::from_byte_array([0xab; 32]), 3);
+    for headers in [chain[2..].to_vec(), vec![near], orphans.clone()] {
+        push(
+            &hub,
+            &out_tx,
+            &mut follow,
+            Some(peer.as_ref()),
+            NetworkMessage::Headers(headers),
+        )
+        .await;
+    }
+    let orphan = orphans[2].block_hash();
+    assert_eq!(peer.best_known(), Some(near.block_hash()));
+    assert!(!follow.pending_headers.contains_key(&stored));
+    assert!(follow.pending_headers.contains_key(&parked));
+    assert!(follow.pending_headers.contains_key(&orphan));
+    let unknown = BlockHash::from_byte_array([0x77; 32]);
+    let announce = NetworkMessage::CmpctBlock(CmpctBlock {
+        compact_block: HeaderAndShortIds::from_block(&have, 1, 2, &[0]).unwrap(),
+    });
+    for (why, session, asks, kept) in [
+        (
+            "a parked ask reaches our chain",
+            None,
+            vec![stored, parked, orphan, unknown, genesis, have.block_hash()],
+            vec![stored, parked],
+        ),
+        (
+            "only the best block reaches our chain",
+            Some(peer.as_ref()),
+            vec![stored, orphan, unknown],
+            vec![stored],
+        ),
+    ] {
+        follow.requested_blocks = RequestedBlocks::default();
+        for hash in asks {
+            follow.requested_blocks.ask(&hub, hash);
+        }
+        let _ = take_msgs(&mut rx);
+        let _ = hub.take_path_work_steps();
+        push(&hub, &out_tx, &mut follow, session, announce.clone()).await;
+        let steps = hub.take_path_work_steps();
+        assert!(steps <= 8, "{why}: no parked walk, {steps} steps");
+        assert_eq!(
+            *follow.requested_blocks.hashes(),
+            kept.into_iter().collect::<HashSet<_>>(),
+            "{why}"
+        );
+        assert!(take_msgs(&mut rx).is_empty(), "{why}: nothing is sent");
+        assert_eq!(follow.ban_score, 0, "{why}: nothing is scored");
+    }
+
+    // Parked headers that reach nothing are no path, even beside an ask for a
+    // header stored elsewhere, and neither is a marked ask among them.
+    let mut cut_off = PeerFollowState::new();
+    cut_off.send_cmpct = true;
+    cut_off.cmpct_version = 2;
+    push(
+        &hub,
+        &out_tx,
+        &mut cut_off,
+        None,
+        NetworkMessage::Headers(orphans.clone()),
+    )
+    .await;
+    cut_off.requested_blocks = RequestedBlocks::default();
+    for hash in [stored, orphan, unknown] {
+        cut_off.requested_blocks.ask(&hub, hash);
+    }
+    push(&hub, &out_tx, &mut cut_off, None, announce.clone()).await;
+    assert_eq!(
+        *cut_off.requested_blocks.hashes(),
+        HashSet::from([stored, orphan, unknown]),
+        "no parked header reaches our chain: every ask stays"
+    );
+
+    // A parked header whose block has since connected is no path to ask along.
+    let next = mine_child(&hub, 600, vec![]);
+    let mut late = PeerFollowState::new();
+    late.send_cmpct = true;
+    late.cmpct_version = 2;
+    push(
+        &hub,
+        &out_tx,
+        &mut late,
+        None,
+        NetworkMessage::Headers(vec![next.header]),
+    )
+    .await;
+    hub.accept_block(next.clone()).unwrap();
+    assert!(late.pending_headers.contains_key(&next.block_hash()));
+    late.requested_blocks = RequestedBlocks::default();
+    for hash in [next.block_hash(), unknown] {
+        late.requested_blocks.ask(&hub, hash);
+    }
+    push(&hub, &out_tx, &mut late, None, announce).await;
+    assert_eq!(
+        *late.requested_blocks.hashes(),
+        HashSet::from([unknown]),
+        "only the ask for the connected block goes"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A body another session stores while the header job waits is not
+/// reconstructed: its transactions have left the mempool by then.
+#[tokio::test]
+async fn cmpctblock_body_stored_during_the_header_job_asks_for_nothing() {
+    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    use std::future::Future as _;
+    let (_dir, hub) = open_tip_announce_hub("cmpct-stored-in-header-job");
+    // Only a shared hub runs the header job off the caller.
+    let hub = hub.into_arc();
+    let coinbase = hub
+        .query
+        .reconstruct_block_at_height(Height(1))
+        .unwrap()
+        .txdata[0]
+        .compute_txid();
+    let spend = Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: coinbase,
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(49_9999_0000),
+            script_pubkey: op_true(),
+        }],
+    };
+    let block = mine_child(&hub, 600, vec![spend]);
+    let hash = block.block_hash();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let peer = live_peer(&peers, 18632, 72, false);
+    let (out_tx, mut rx) = peer_out_channel();
+    let mut follow = hb_follow();
+    follow.requested_blocks.ask(&hub, hash);
+    let cmpct = CmpctBlock {
+        compact_block: HeaderAndShortIds::from_block(&block, 1, 2, &[0]).unwrap(),
+    };
+    let permits = u32::try_from(rbitcoin_net::msg_decode::ctrl_decode_permits()).unwrap();
+    let held = Arc::clone(rbitcoin_net::msg_decode::ctrl_decode_semaphore())
+        .acquire_many_owned(permits)
+        .await
+        .expect("hold every permit");
+    {
+        let mut handled = std::pin::pin!(on_cmpctblock(
+            &hub,
+            &out_tx,
+            &mut follow,
+            Some(peer.as_ref()),
+            &cmpct,
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(
+                handled.as_mut().poll(cx).is_pending(),
+                "the header job waits for a permit"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        hub.accept_received_block(block).unwrap();
+        drop(held);
+        handled.await.unwrap();
+    }
+    assert!(hub.has_block(&hash));
+    let msgs = take_msgs(&mut rx);
+    assert!(msgs.is_empty(), "a stored body asks for nothing: {msgs:?}");
+    assert!(
+        !follow.requested_blocks.contains(&hash),
+        "the ask is settled"
+    );
+    assert!(follow.pending_cmpct.is_empty());
+    assert!(!peer.has_failed_cmpct(&hash));
 }
 
 /// A parked chain that later connects becomes best known through `inv`, and
