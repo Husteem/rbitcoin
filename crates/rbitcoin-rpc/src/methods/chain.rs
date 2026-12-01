@@ -1531,10 +1531,26 @@ pub(crate) fn height_reached(tip: u32, want: i32) -> bool {
 }
 
 pub fn waitfornewblock(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
-    params.reject_unknown(&["timeout"])?;
+    params.reject_unknown(&["timeout", "current_tip"])?;
     let timeout_ms = wait_timeout_ms(params, 0, "timeout")?;
-    let (start_hash, _) = tip_hash_height(ctx)?;
+    let start_hash = match current_tip_baseline(params, 1)? {
+        Some(hash) => hash,
+        None => tip_hash_height(ctx)?.0,
+    };
     wait_for_tip(ctx, timeout_ms, |hash, _height| hash != start_hash)
+}
+
+/// Core `current_tip`: the block the caller last saw, so a block that arrived
+/// between two calls ends the wait instead of landing inside the baseline the
+/// node takes when the call starts.
+pub(crate) fn current_tip_baseline(
+    params: &RpcParams,
+    idx: usize,
+) -> Result<Option<String>, Value> {
+    match params.opt_str(idx, "current_tip")? {
+        Some(hex) => Ok(Some(hash_hex_display(&parse_hash32_display(hex)?))),
+        None => Ok(None),
+    }
 }
 
 /// `feature_shutdown.py`: stop must wake waiters so in-flight wait RPCs

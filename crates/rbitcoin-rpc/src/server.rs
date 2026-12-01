@@ -788,12 +788,22 @@ async fn satisfy_one_http_wait(
             WaitKind::Height(h)
         }
         "waitfornewblock" => {
-            let ctx_b = Arc::clone(ctx);
-            let start = rbitcoin_net::off_pool_budgeted(move || tip_hash_height(&ctx_b).ok()).await;
-            let Some((hash, _)) = start else {
-                return HttpWaitPrep::tip(ctx).await;
+            let Ok(baseline) = crate::methods::chain::current_tip_baseline(&params, 1) else {
+                return HttpWaitPrep::skip();
             };
-            WaitKind::New(hash)
+            let start = match baseline {
+                Some(hash) => hash,
+                None => {
+                    let ctx_b = Arc::clone(ctx);
+                    let start =
+                        rbitcoin_net::off_pool_budgeted(move || tip_hash_height(&ctx_b).ok()).await;
+                    let Some((hash, _)) = start else {
+                        return HttpWaitPrep::tip(ctx).await;
+                    };
+                    hash
+                }
+            };
+            WaitKind::New(start)
         }
         _ => return HttpWaitPrep::skip(),
     };
