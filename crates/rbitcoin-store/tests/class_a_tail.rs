@@ -7,6 +7,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 const PAGE: usize = 4096;
+#[cfg(debug_assertions)]
 const SECTOR: usize = 512;
 
 fn tmp() -> std::path::PathBuf {
@@ -140,6 +141,7 @@ fn a_stem_header_past_the_file_end_is_stored_clamped() {
 }
 
 /// The Class A stems an append writes row by row, one row per create.
+#[cfg(debug_assertions)]
 const APPENDED: [&str; 8] = [
     "txout.body",
     "seqsigwit.body",
@@ -152,6 +154,7 @@ const APPENDED: [&str; 8] = [
 ];
 
 /// A coinbase whose txid holds `i` and `tag`, so no two creates share one.
+#[cfg(debug_assertions)]
 fn create(i: u64, tag: u8) -> (TxRecord, Vec<InputRecord>, Vec<OutputRecord>) {
     let mut txid = [tag; 32];
     txid[..8].copy_from_slice(&i.to_le_bytes());
@@ -159,6 +162,7 @@ fn create(i: u64, tag: u8) -> (TxRecord, Vec<InputRecord>, Vec<OutputRecord>) {
 }
 
 /// [`create`] with 256 outputs: `n_out` takes a `create.loc.ovf` row.
+#[cfg(debug_assertions)]
 fn wide(i: u64, tag: u8) -> (TxRecord, Vec<InputRecord>, Vec<OutputRecord>) {
     let (mut tx, ins, _) = create(i, tag);
     tx.output_count = 256;
@@ -167,6 +171,7 @@ fn wide(i: u64, tag: u8) -> (TxRecord, Vec<InputRecord>, Vec<OutputRecord>) {
 
 /// `new` with each sector from the one holding `named` up taken from `old`
 /// where `old_sector` says so, and the length field set to `len`.
+#[cfg(debug_assertions)]
 fn torn(
     old: &[u8],
     new: &[u8],
