@@ -463,8 +463,9 @@ Block filters: --block-filter-index (default off) builds BIP158 basic filters. I
   --electrum-i2p / --esplora-i2p (default off) I2P destination and STREAM FORWARD for that listener. Need --i2p-sam and the same TCP listen.\n\
 Silent payments: --sp-tweaks (default off) writes/serves the thin BIP-352 tweak index.\n\
   With --prune-seqsigwit, turn it on before taproot, or later once every\n\
-  height from that origin through the dropped range is sealed or still in\n\
-  the last 288 blocks. Turning prune on after the index is built is allowed\n\
+  height from that origin through the dropped range is sealed or still inside\n\
+  the keep window (--prune-seqsigwit-keep-heights, default 288).\n\
+  Turning prune on after the index is built is allowed\n\
   when the index covers every height the cut will drop. Sealed rows stay served.\n\
   Omitting --sp-tweaks while those files exist and prune is on logs how many\n\
   blocks remain before the index cannot be enabled again.\n\

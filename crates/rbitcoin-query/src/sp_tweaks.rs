@@ -417,25 +417,40 @@ impl SpTweaksOmitWarning {
 /// Blocks that can still be confirmed with `--sp-tweaks` off.
 ///
 /// A caught-up index (`next = tip + 1`, prune height `tip - keep`) has `keep`
-/// blocks left. The next block after that makes `next <= pruneheight`. Nothing
-/// dropped (`pruneheight` none) stays resumable through tip `next + keep - 1`.
+/// blocks left. The next block after that makes `next <= pruneheight`. A
+/// larger keep does not lower a prune height that is already set, so the
+/// count is how far the tip can move before `tip - keep` reaches `next`,
+/// not the gap under the old watermark. Nothing dropped (`pruneheight`
+/// none) stays resumable through tip `next + keep - 1`.
 pub fn sp_tweaks_omit_warning(
     next: u32,
     tip: Option<u32>,
     pruneheight: Option<u32>,
     keep: u32,
 ) -> SpTweaksOmitWarning {
-    if let Some(ph) = pruneheight {
+    // `prune_seqsigwit_below` records `tip - keep` when that is at least the
+    // current watermark. Count from that height, which is where the next
+    // confirm leaves the index.
+    let ph = pruneheight.map(|ph| match tip {
+        Some(tip) if tip >= keep => ph.max(tip.saturating_sub(keep)),
+        _ => ph,
+    });
+    if let Some(ph) = ph {
         if next <= ph {
             return SpTweaksOmitWarning::Stranded;
         }
-        return SpTweaksOmitWarning::BlocksLeft(next - ph - 1);
+        if tip.is_none() {
+            return SpTweaksOmitWarning::BlocksLeft(next - ph - 1);
+        }
     }
     let Some(tip) = tip else {
         return SpTweaksOmitWarning::BlocksLeft(next.saturating_add(keep));
     };
-    let slack = keep.saturating_sub(1);
-    SpTweaksOmitWarning::BlocksLeft(next.saturating_add(slack).saturating_sub(tip))
+    SpTweaksOmitWarning::BlocksLeft(
+        next.saturating_add(keep)
+            .saturating_sub(tip)
+            .saturating_sub(1),
+    )
 }
 
 impl Query {

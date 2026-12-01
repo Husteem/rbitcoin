@@ -389,9 +389,23 @@ fn omitting_sp_tweaks_reports_blocks_left_before_the_index_is_stranded() {
         "{}",
         caught_up.log_line()
     );
+    // The prune height is still the old 288 cut. Keep 576 does not move it
+    // until the tip grows, so the index has 576 blocks left, not 288.
+    let wider = sp_tweaks_omit_warning(1001, Some(1000), Some(712), 576);
+    assert_eq!(wider, SpTweaksOmitWarning::BlocksLeft(576));
+    assert_eq!(
+        sp_tweaks_omit_warning(1, Some(keep), Some(0), keep),
+        SpTweaksOmitWarning::BlocksLeft(0)
+    );
+    // Tip is still inside the keep, so the old watermark does not strand
+    // the index on the next block.
     assert_eq!(
         sp_tweaks_omit_warning(6, Some(10), Some(5), keep),
-        SpTweaksOmitWarning::BlocksLeft(0)
+        SpTweaksOmitWarning::BlocksLeft(283)
+    );
+    assert_eq!(
+        sp_tweaks_omit_warning(100, Some(1000), Some(50), keep),
+        SpTweaksOmitWarning::Stranded
     );
     assert_eq!(
         sp_tweaks_omit_warning(5, Some(300), Some(5), keep),
