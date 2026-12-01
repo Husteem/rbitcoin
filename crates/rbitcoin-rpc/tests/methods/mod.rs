@@ -799,7 +799,10 @@ fn getindexinfo_scripthash_index_is_not_synced_while_reads_are_refused() {
 #[test]
 fn getindexinfo_scripthash_index_is_empty_before_the_tip_finalize() {
     let dir = TempDir::labeled("rpc-gen").expect("temp dir");
-    let hub = open_regtest_hub(dir.join("store"), rbitcoin_consensus::ChainParams::regtest());
+    let hub = open_regtest_hub(
+        dir.join("store"),
+        rbitcoin_consensus::ChainParams::regtest(),
+    );
     hub.query.enter_direct_index_mode().unwrap();
     hub.ensure_genesis().unwrap();
     let (ctx, _dir, _hub) = regtest_ctx(dir, hub, 300_000_000, true);
