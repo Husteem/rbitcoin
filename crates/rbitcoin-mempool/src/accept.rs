@@ -18,6 +18,10 @@ use std::time::Instant;
 
 #[doc(hidden)]
 pub const EXTRA_COMPACT_CAP: usize = 100;
+/// Serialized-byte cap for the extra-compact pool. A body larger than this
+/// is not inserted, and it does not evict the bodies already held.
+#[doc(hidden)]
+pub const EXTRA_COMPACT_BYTES: usize = 4_000_000;
 #[doc(hidden)]
 pub const RECENT_INVALID_CAP: usize = 4_096;
 
@@ -780,6 +784,8 @@ pub struct ActiveMempool {
     pub recent_invalid: HashSet<Txid>,
     /// Recent rejects / RBF replacements for compact fill and 1p1c.
     pub extra_compact: VecDeque<(Txid, Transaction)>,
+    /// Sum of `serialize(tx).len()` for [`Self::extra_compact`].
+    pub extra_compact_bytes: usize,
     /// Ids removed by the latest `finish_commit` when that commit returns
     /// `Err` (the success path carries them on [`AcceptResult::evicted`]).
     pub last_evicted: Vec<Txid>,
@@ -1008,6 +1014,7 @@ impl ActiveMempool {
             rolling_updated_ms: unix_ms(),
             recent_invalid: HashSet::new(),
             extra_compact: VecDeque::new(),
+            extra_compact_bytes: 0,
             last_evicted: Vec::new(),
             undone_replacements: Vec::new(),
             undone_accept_secs: std::collections::HashMap::new(),
@@ -3004,12 +3011,32 @@ impl ActiveMempool {
         if tx.is_coinbase() {
             return;
         }
+        let size = bitcoin::consensus::encode::serialize(tx).len();
+        if size > EXTRA_COMPACT_BYTES {
+            return;
+        }
         let txid = tx.compute_txid();
-        self.extra_compact.retain(|(id, _)| *id != txid);
-        if self.extra_compact.len() >= EXTRA_COMPACT_CAP {
-            self.extra_compact.pop_front();
+        let mut dropped = 0usize;
+        self.extra_compact.retain(|(id, old)| {
+            if *id != txid {
+                return true;
+            }
+            dropped = dropped.saturating_add(bitcoin::consensus::encode::serialize(old).len());
+            false
+        });
+        self.extra_compact_bytes = self.extra_compact_bytes.saturating_sub(dropped);
+        while self.extra_compact.len() >= EXTRA_COMPACT_CAP
+            || self.extra_compact_bytes.saturating_add(size) > EXTRA_COMPACT_BYTES
+        {
+            let Some((_, old)) = self.extra_compact.pop_front() else {
+                break;
+            };
+            self.extra_compact_bytes = self
+                .extra_compact_bytes
+                .saturating_sub(bitcoin::consensus::encode::serialize(&old).len());
         }
         self.extra_compact.push_back((txid, tx.clone()));
+        self.extra_compact_bytes = self.extra_compact_bytes.saturating_add(size);
     }
 
     #[doc(hidden)]

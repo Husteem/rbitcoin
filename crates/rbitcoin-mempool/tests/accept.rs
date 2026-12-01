@@ -1903,6 +1903,61 @@ fn remember_extra_compact_skips_coinbase() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn padded_spend(tag: u8, script_len: usize) -> Transaction {
+    let mut tx = spend_tx(
+        OutPoint {
+            txid: Txid::from_byte_array([tag; 32]),
+            vout: 0,
+        },
+        1_000,
+    );
+    tx.input[0].script_sig = ScriptBuf::from_bytes(vec![0x00; script_len]);
+    tx
+}
+
+fn serialized_len(tx: &Transaction) -> usize {
+    bitcoin::consensus::encode::serialize(tx).len()
+}
+
+/// The extra pool keeps at most [`EXTRA_COMPACT_BYTES`] of serialized
+/// transactions. A body larger than the cap is skipped and the pool stays.
+#[test]
+fn extra_compact_bounds_total_bytes() {
+    let dir = tmp_dir();
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let first = padded_spend(0x21, 2_000_000);
+    let second = padded_spend(0x22, 2_000_000);
+    let huge = padded_spend(0x23, EXTRA_COMPACT_BYTES);
+    mp.remember_extra_compact(&first);
+    mp.remember_extra_compact(&second);
+    let held: usize = mp.extra_compact_txs().map(serialized_len).sum();
+    assert!(
+        held <= EXTRA_COMPACT_BYTES,
+        "two bodies over the cap must evict the oldest"
+    );
+    assert!(mp.extra_by_txid(second.compute_txid()).is_some());
+    assert!(
+        mp.extra_by_txid(first.compute_txid()).is_none(),
+        "the older body is the one evicted"
+    );
+    let kept = mp.extra_compact_txs().count();
+    mp.remember_extra_compact(&huge);
+    assert!(mp.extra_by_txid(huge.compute_txid()).is_none());
+    assert_eq!(
+        mp.extra_compact_txs().count(),
+        kept,
+        "an oversized body must not empty the pool"
+    );
+    assert_eq!(
+        mp.extra_compact_bytes,
+        mp.extra_compact_txs().map(serialized_len).sum::<usize>()
+    );
+    mp.remember_extra_compact(&second);
+    assert_eq!(mp.extra_compact_txs().count(), 1);
+    assert_eq!(mp.extra_compact_bytes, serialized_len(&second));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Slot table growth under accept: legacy tiny sidecar must not fail as Durable corrupt.
 #[test]
 fn accept_grows_legacy_tiny_slot_table() {

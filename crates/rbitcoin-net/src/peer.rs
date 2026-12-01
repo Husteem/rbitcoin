@@ -7500,7 +7500,9 @@ pub async fn on_blocktxn(
 ) -> Result<(), NetError> {
     let hash = bt.block_hash;
     if let Some(mp) = hub.mempool() {
-        mp.try_note_extra_compact_txs(bt.transactions.iter());
+        if follow.pending_cmpct.contains_key(&hash) {
+            mp.try_note_extra_compact_txs(bt.transactions.iter());
+        }
     }
     if session.is_some_and(|s| s.has_failed_cmpct(&hash)) {
         rbitcoin_log::info!("p2p: previous compact block reconstruction attempt failed");
