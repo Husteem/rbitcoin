@@ -1564,61 +1564,6 @@ async fn partial_for_a_block_connected_elsewhere_frees_the_slot() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A `blocktxn` that does not answer a pending compact request is not stored.
-#[tokio::test]
-async fn unsolicited_blocktxn_does_not_enter_extra_compact() {
-    use bitcoin::absolute::LockTime;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
-
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("unsolicited-blocktxn");
-    hub.ensure_genesis().unwrap();
-    let mp =
-        rbitcoin_net::tx_relay::MempoolHub::open(dir.path().join("mp"), Arc::clone(&hub.query))
-            .unwrap();
-    assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
-    let tx = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: Txid::from_byte_array([0x44; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    let (out_tx, _out_rx) = peer_out_channel();
-    let mut follow = PeerFollowState::new();
-    on_blocktxn(
-        &hub,
-        &out_tx,
-        &mut follow,
-        None,
-        &BlockTransactions {
-            block_hash: BlockHash::from_byte_array([0xab; 32]),
-            transactions: vec![tx.clone()],
-        },
-    )
-    .await
-    .unwrap();
-    assert!(
-        mp.lock_read().extra_by_txid(tx.compute_txid()).is_none(),
-        "an unsolicited blocktxn must not enter the extra-compact pool"
-    );
-    assert!(
-        follow.ban_score >= 5,
-        "the unsolicited reply is still scored"
-    );
-    let _ = std::fs::remove_dir_all(dir);
-}
-
 async fn heartbeat_once(
     hub: &ChainHub,
     out_tx: &PeerOutTx,
@@ -1701,6 +1646,61 @@ async fn queued_decode_holds_block_requests_across_heartbeat() {
     );
     assert!(!hub.already_have_or_asked_block(&hash));
     let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// A `blocktxn` that does not answer a pending compact request is not stored.
+#[tokio::test]
+async fn unsolicited_blocktxn_does_not_enter_extra_compact() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("unsolicited-blocktxn");
+    hub.ensure_genesis().unwrap();
+    let mp =
+        rbitcoin_net::tx_relay::MempoolHub::open(dir.path().join("mp"), Arc::clone(&hub.query))
+            .unwrap();
+    assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
+    let tx = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: Txid::from_byte_array([0x44; 32]),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let (out_tx, _out_rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    on_blocktxn(
+        &hub,
+        &out_tx,
+        &mut follow,
+        None,
+        &BlockTransactions {
+            block_hash: BlockHash::from_byte_array([0xab; 32]),
+            transactions: vec![tx.clone()],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        mp.lock_read().extra_by_txid(tx.compute_txid()).is_none(),
+        "an unsolicited blocktxn must not enter the extra-compact pool"
+    );
+    assert!(
+        follow.ban_score >= 5,
+        "the unsolicited reply is still scored"
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A `blocktxn` queued behind a front held for the send budget is already
