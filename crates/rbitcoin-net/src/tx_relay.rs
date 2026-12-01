@@ -5434,16 +5434,18 @@ impl MempoolHub {
                 let evicted = parent_res.evicted;
                 let replaced = parent_res.replaced_txs;
                 let child_f = child.clone();
+                // Put the child's own conflicts back before dropping the
+                // parent. A spender of the parent that this commit evicted
+                // is what keeps the parent in. The sync arm does this too.
                 crate::reactor::off_pool(move || {
                     hub.note_if_accept_failure(&child_f, &e);
                     hub.unindex_evicted(&failed);
-                    hub.unlink_1p1c_parent(&txid, &evicted);
                 })
                 .await;
                 self.restore_replaced_async(undone).await;
+                let hub = Arc::clone(self);
+                crate::reactor::off_pool(move || hub.unlink_1p1c_parent(&txid, &evicted)).await;
                 self.restore_replaced_async(replaced).await;
-                // The floor is the pool after the conflicts are back, same as
-                // the sync child-reject path.
                 let hub = Arc::clone(self);
                 crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
                 Ok(None)
