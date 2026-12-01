@@ -1209,6 +1209,30 @@ fn startup_keep_depth_is_applied_before_the_prune_advance() {
     let tx = q.get_tx(genesis).unwrap();
     let input = q.tx_input_at_fk(genesis, &tx, 0).unwrap();
     assert_eq!(input.witness, vec![vec![0x11]]);
+    assert!(
+        dir.path().join("seqsigwit.window/0.bin").is_file(),
+        "genesis is inside the wider window"
+    );
+    let lower = ready_config([
+        "rbitcoin-node",
+        "--network",
+        "regtest",
+        "--prune-seqsigwit",
+        "--prune-seqsigwit-keep-heights",
+        "288",
+    ]);
+    rbitcoin_node::run::apply_startup_index_mode(&q, &lower, 0).unwrap();
+    assert_eq!(q.seqsigwit_keep_heights(), 288);
+    assert_eq!(q.pruneheight(), Some(Height(0)));
+    assert!(
+        !dir.path().join("seqsigwit.window/0.bin").exists(),
+        "lowering the depth at startup drops genesis"
+    );
+    let err = q.reconstruct_block_at_height(Height(0)).unwrap_err();
+    assert!(
+        matches!(err, rbitcoin_store::StoreError::Pruned { height: 0 }),
+        "{err:?}"
+    );
     drop(q);
     let _ = std::fs::remove_dir_all(dir.path());
 }
