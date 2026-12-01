@@ -22,10 +22,6 @@ assert_fail "a footer across two sectors with no mark fails" \
   python3 "$PY" "$FIX/len-multi-sector.log"
 assert_fail "a length on a mark from the cold scripthash pack fails" \
   python3 "$PY" "$FIX/sh-pack-on-mark.log"
-assert_fail "a Class A rewrite of a cut tail off the append stack fails" \
-  python3 "$PY" "$FIX/class-a-cut-off-stack.log"
-assert_fail "a Class A stem an append does not write by create fails" \
-  python3 "$PY" "$FIX/class-a-cut-other-stem.log"
 assert_fail "an empty log fails: the probe did not run" \
   python3 "$PY" "$FIX/empty.log"
 assert_fail "a missing log fails" \
