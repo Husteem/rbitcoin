@@ -794,15 +794,45 @@ fn getindexinfo_scripthash_index_is_not_synced_while_reads_are_refused() {
     assert_eq!(scripthash_index_info(&ctx), refused, "degraded");
 }
 
-/// Direct IBD indexes scripthash only at the tip finalize: no rows yet.
+/// Direct IBD indexes scripthash only at the tip finalize: no rows yet, not
+/// even at genesis.
 #[test]
 fn getindexinfo_scripthash_index_is_empty_before_the_tip_finalize() {
-    let (ctx, _dir, _hub) = ctx_regtest_hub();
-    ctx.query.enter_direct_index_mode().unwrap();
+    let dir = TempDir::labeled("rpc-gen").expect("temp dir");
+    let hub = open_regtest_hub(dir.join("store"), rbitcoin_consensus::ChainParams::regtest());
+    hub.query.enter_direct_index_mode().unwrap();
+    hub.ensure_genesis().unwrap();
+    let (ctx, _dir, _hub) = regtest_ctx(dir, hub, 300_000_000, true);
+    let empty = json!({ "synced": false, "best_block_height": 0 });
+    assert_eq!(dispatch(&ctx, "getblockcount", vec![]).unwrap(), json!(0));
+    assert_eq!(scripthash_index_info(&ctx), empty, "genesis");
     dispatch(&ctx, "generate", vec![json!(3)]).unwrap();
+    assert_eq!(scripthash_index_info(&ctx), empty, "three blocks on");
+}
+
+/// History reads join a block's queued write-behind records at the tip, so
+/// the index is synced there before the rows are durable.
+#[test]
+fn getindexinfo_scripthash_index_is_synced_from_queued_write_behind() {
+    let (ctx, _dir, _hub) = ctx_regtest_hub();
+    dispatch(&ctx, "generate", vec![json!(3)]).unwrap();
+    let block = dispatch(
+        &ctx,
+        "generateblock",
+        vec![json!("raw(51)"), json!([]), json!(false)],
+    )
+    .unwrap();
+    let accepted = dispatch(&ctx, "submitblock", vec![block["hex"].clone()]).unwrap();
+    assert_eq!(accepted, Value::Null);
+    assert_eq!(dispatch(&ctx, "getblockcount", vec![]).unwrap(), json!(4));
     assert_eq!(
-        dispatch(&ctx, "getindexinfo", vec![json!("scripthashindex")]).unwrap(),
-        json!({ "scripthashindex": { "synced": false, "best_block_height": 0 } })
+        ctx.query.sh_indexed_through_height(),
+        Some(3),
+        "height 4 is still queued"
+    );
+    assert_eq!(
+        scripthash_index_info(&ctx),
+        json!({ "synced": true, "best_block_height": 4 })
     );
 }
 
