@@ -1564,6 +1564,107 @@ async fn partial_for_a_block_connected_elsewhere_frees_the_slot() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A missing compact block does not wait on the reconstruct permit.
+#[tokio::test]
+async fn unknown_compact_getdata_does_not_take_a_decode_permit() {
+    let held = hold_decode_permits().await;
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("compact-miss-permit");
+    hub.ensure_genesis().unwrap();
+    let (out_tx, _out_rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    follow.cmpct_version = 2;
+    let inv = vec![Inventory::CompactBlock(BlockHash::from_byte_array(
+        [0x11; 32],
+    ))];
+    let served = tokio::time::timeout(
+        Duration::from_millis(500),
+        serve_getdata(&hub, &out_tx, &mut follow, None, inv),
+    )
+    .await;
+    assert!(
+        served.is_ok(),
+        "a missing compact getdata must not wait for a decode permit"
+    );
+    assert_eq!(follow.ban_score, 0);
+    drop(held);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Sixteen unknown compact items in one getdata are scored once. The rest
+/// of that message is not probed.
+#[tokio::test]
+async fn sixteen_unknown_compact_getdata_items_ban_once() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("compact-miss-ban");
+    hub.ensure_genesis().unwrap();
+    let (out_tx, _out_rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    follow.cmpct_version = 2;
+    let inv: Vec<Inventory> = (0..20u8)
+        .map(|i| {
+            let mut raw = [0x22u8; 32];
+            raw[0] = i;
+            Inventory::CompactBlock(BlockHash::from_byte_array(raw))
+        })
+        .collect();
+    serve_getdata(&hub, &out_tx, &mut follow, None, inv)
+        .await
+        .unwrap();
+    assert!(
+        follow.ban_score >= BAN_SCORE_THRESHOLD,
+        "sixteen compact misses score the peer once, score {}",
+        follow.ban_score
+    );
+    assert!(
+        follow.getdata_tail.is_empty(),
+        "the rest of that getdata is not probed later"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Full-block and getblocktxn reconstruction wait for a decode permit.
+#[tokio::test]
+async fn full_block_and_getblocktxn_wait_for_a_reconstruct_permit() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("reconstruct-permit");
+    hub.ensure_genesis().unwrap();
+    let hash = hub.tip_hash().unwrap();
+    let held = hold_decode_permits().await;
+    let (out_tx, _out_rx) = peer_out_channel();
+    let full = serve_getdata_full_block(&hub, &out_tx, &hash, true);
+    tokio::pin!(full);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut full)
+            .await
+            .is_err(),
+        "full-block serve waits for a reconstruct permit"
+    );
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(5), full)
+        .await
+        .expect("releasing a permit unblocks the full block")
+        .unwrap();
+
+    let held = hold_decode_permits().await;
+    let mut follow = PeerFollowState::new();
+    let req = BlockTransactionsRequest {
+        block_hash: hash,
+        indexes: vec![0],
+    };
+    let txn = serve_one_getblocktxn(&hub, &out_tx, &mut follow, None, req);
+    tokio::pin!(txn);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut txn)
+            .await
+            .is_err(),
+        "getblocktxn serve waits for a reconstruct permit"
+    );
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(5), txn)
+        .await
+        .expect("releasing a permit unblocks getblocktxn")
+        .unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 async fn heartbeat_once(
     hub: &ChainHub,
     out_tx: &PeerOutTx,

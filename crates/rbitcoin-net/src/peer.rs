@@ -4927,6 +4927,7 @@ pub async fn serve_getdata_tail(
     session: Option<&crate::peers::LivePeer>,
 ) -> Result<(), NetError> {
     let mut notfound: Vec<Inventory> = Vec::new();
+    let mut compact_misses = 0usize;
     while session.is_none_or(|s| s.has_serve_room()) {
         let Some(item) = follow.getdata_tail.pop_front() else {
             break;
@@ -4966,7 +4967,24 @@ pub async fn serve_getdata_tail(
                 }
             }
             Inventory::CompactBlock(h) => {
-                serve_getdata_compact(hub, out_tx, follow, h).await?;
+                match serve_getdata_compact(hub, out_tx, follow, h).await? {
+                    CompactServe::Missing => {
+                        compact_misses += 1;
+                        if compact_misses >= COMPACT_GETDATA_MISS_LIMIT {
+                            misbehaving(&mut follow.ban_score, session);
+                            follow.getdata_tail.clear();
+                            break;
+                        }
+                    }
+                    CompactServe::Full(block) => {
+                        out_tx.send(PeerOut::Served(NetworkMessage::Block(block)))?;
+                    }
+                    CompactServe::Cmpct(hsi) => {
+                        out_tx.send(PeerOut::Served(NetworkMessage::CmpctBlock(CmpctBlock {
+                            compact_block: hsi,
+                        })))?;
+                    }
+                }
             }
             Inventory::Transaction(txid) | Inventory::WitnessTransaction(txid) => {
                 let tx = hub.mempool().and_then(|mp| mp.try_get_tx(txid));
@@ -4997,8 +5015,10 @@ pub async fn serve_getdata_full_block(
     let query = Arc::clone(&hub.query);
     let cache = Arc::clone(&hub.cache);
     let hash = *h;
+    let permit = block_reconstruct_permit().await?;
     let served = tokio::task::spawn_blocking(move || -> Result<FullBlockServe, NetError> {
         let _g = crate::reactor::BlockingRegion::enter();
+        let _permit = permit;
         // A known stale body is not read. A header with no body is notfound.
         if header_outside_relay_window(query.as_ref(), &hash) {
             let have = cache.has_body(&hash)
@@ -5103,13 +5123,37 @@ async fn block_reconstruct_permit() -> Result<tokio::sync::OwnedSemaphorePermit,
         .map_err(|_| NetError::Protocol("decode semaphore closed"))
 }
 
+/// Unknown compact `getdata` items in one message before that message is
+/// dropped and the peer is scored once.
+const COMPACT_GETDATA_MISS_LIMIT: usize = 16;
+
+/// A compact `getdata` whose block is absent does not take a reconstruct
+/// permit. A block we will encode does.
 #[doc(hidden)]
 pub async fn serve_getdata_compact(
     hub: &ChainHub,
-    out_tx: &PeerOutTx,
+    _out_tx: &PeerOutTx,
     follow: &mut PeerFollowState,
     h: &bitcoin::BlockHash,
-) -> Result<(), NetError> {
+) -> Result<CompactServe, NetError> {
+    let cache = Arc::clone(&hub.cache);
+    let query = Arc::clone(&hub.query);
+    let hash = *h;
+    let absent = tokio::task::spawn_blocking(move || -> Result<bool, NetError> {
+        let _region = crate::reactor::BlockingRegion::enter();
+        if header_outside_relay_window(query.as_ref(), &hash) {
+            return Ok(true);
+        }
+        match block_for_peer(cache.as_ref(), query.as_ref(), &hash)? {
+            None => Ok(true),
+            Some(block) => Ok(!within_relay_window(query.as_ref(), &block)),
+        }
+    })
+    .await
+    .map_err(|_| NetError::Protocol("compact serve join failed"))??;
+    if absent {
+        return Ok(CompactServe::Missing);
+    }
     let permit = block_reconstruct_permit().await?;
     let cache = Arc::clone(&hub.cache);
     let query = Arc::clone(&hub.query);
@@ -5124,15 +5168,7 @@ pub async fn serve_getdata_compact(
     })
     .await
     .map_err(|_| NetError::Protocol("compact serve join failed"))??;
-    match outcome {
-        CompactServe::Missing => Ok(()),
-        CompactServe::Full(block) => out_tx.send(PeerOut::Served(NetworkMessage::Block(block))),
-        CompactServe::Cmpct(hsi) => {
-            out_tx.send(PeerOut::Served(NetworkMessage::CmpctBlock(CmpctBlock {
-                compact_block: hsi,
-            })))
-        }
-    }
+    Ok(outcome)
 }
 
 #[doc(hidden)]
@@ -5354,8 +5390,10 @@ pub async fn serve_one_getblocktxn(
 ) -> Result<(), NetError> {
     let query = Arc::clone(&hub.query);
     let cache = Arc::clone(&hub.cache);
+    let permit = block_reconstruct_permit().await?;
     let reply = tokio::task::spawn_blocking(move || {
         let _g = crate::reactor::BlockingRegion::enter();
+        let _permit = permit;
         let tip_h = query
             .tip_height()
             .map(|h| h.0)
@@ -5410,17 +5448,24 @@ pub fn getblocktxn_reply(
     if !within_relay_window(query, &block) {
         return Ok(None);
     }
-    let mut transactions = Vec::with_capacity(txs_request.indexes.len());
-    for idx in &txs_request.indexes {
-        match block.txdata.get(*idx as usize) {
-            Some(tx) => transactions.push(tx.clone()),
-            None => return Ok(Some(GetBlockTxnServe::BadIndex)),
-        }
+    // Bounds before any clone. A block past the depth is the full body, so
+    // the requested transactions are not copied first.
+    if txs_request
+        .indexes
+        .iter()
+        .any(|idx| block.txdata.get(*idx as usize).is_none())
+    {
+        return Ok(Some(GetBlockTxnServe::BadIndex));
     }
     let block_h = served_block_height(query, &block);
     if block_h.is_some_and(|h| tip_h.saturating_sub(h) > MAX_GETBLOCKTXN_DEPTH) {
         return Ok(Some(GetBlockTxnServe::Block(block)));
     }
+    let transactions = txs_request
+        .indexes
+        .iter()
+        .map(|idx| block.txdata[*idx as usize].clone())
+        .collect();
     Ok(Some(GetBlockTxnServe::Txns(BlockTransactions {
         block_hash: hash,
         transactions,
