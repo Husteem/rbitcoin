@@ -1,0 +1,3 @@
+PROBE MULTI_SECTOR <tmp>/txstat.blk rbitcoin_store::txstat::TxStat::put_overflows_for_headers#00000000000000dd end=4096 off=480 len=64
+    rbitcoin_store::tx_table::TxTable::put_full_batch_indexed_with_txstat::{{closure}}
+    rbitcoin_store::tx_table::TxTable::class_a_append

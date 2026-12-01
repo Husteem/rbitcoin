@@ -23,3 +23,13 @@ PROBE MULTI_SECTOR scripthash.ovf/ingest rbitcoin_store::scripthash::ScriptHashT
     rbitcoin_store::scripthash::ShDirty::mark_and_run
     rbitcoin_store::scripthash::ScriptHashTable::commit_staged_batch
     rbitcoin_store::scripthash::ScriptHashTable::put_create_batch_append
+PROBE MULTI_SECTOR <tmp>/txid.body <rbitcoin_store::txid_body::TxidBody>::append_batch#9f5f697bb1ce884f end=736 off=672 len=384
+    <rbitcoin_store::tx_table::TxTable>::put_pins_with_edges::<alloc::sync::Arc<rbitcoin_query::archive::CreatePinArc>, <rbitcoin_query::Query>::archive_commit_plan_defer_head_parents::{closure#2}>::{closure#1}
+    <rbitcoin_store::tx_table::TxTable>::class_a_append::<(alloc::vec::Vec<rbitcoin_primitives::Fk>, alloc::vec::Vec<rbitcoin_store::create_loc::CreateLocPair>), <rbitcoin_store::tx_table::TxTable>::put_pins_with_edges<alloc::sync::Arc<rbitcoin_query::archive::CreatePinArc>, <rbitcoin_query::Query>::archive_commit_plan_defer_head_parents::{closure#2}>::{closure#1}>
+    <rbitcoin_store::tx_table::TxTable>::put_pins_with_edges::<alloc::sync::Arc<rbitcoin_query::archive::CreatePinArc>, <rbitcoin_query::Query>::archive_commit_plan_defer_head_parents::{closure#2}>
+PROBE MULTI_SECTOR <tmp>/create.loc rbitcoin_store::loc_table::write_staged#eabd1af5a77df335 end=136 off=56 len=760
+    rbitcoin_store::create_loc::CreateLoc::write_staged
+    rbitcoin_store::tx_table::TxTable::commit_seq_wave
+    rbitcoin_store::tx_table::TxTable::append_stems_one_wave
+    rbitcoin_store::tx_table::TxTable::put_full_batch_indexed_with_txstat::{{closure}}
+    rbitcoin_store::tx_table::TxTable::class_a_append

@@ -28,6 +28,14 @@ CLASS_A = (r"(txout|seqsigwit|spent|txid|txstat|input)\.body|"
 RULES = [
     (r"LEN_BEFORE_SYNC", rf"/({CLASS_A})$", r".*",
      "Class A length: open keeps only the creates class_a.synced or a header_txs range names"),
+    # Open cuts each stem to the creates class_a.synced or a header_txs range
+    # names (repair_class_a_count_skew) and does not sync the shorter length
+    # before the next append writes that tail again. Open never keeps a
+    # create past that floor, so a torn rewrite there is a torn append. Only
+    # the stems an append writes a row per create into, on the append stack.
+    (r"MULTI_SECTOR", r"/((txout|seqsigwit|txid|txstat|input)\.body|(create|seqsigwit|input)\.loc)$",
+     r"TxTable::class_a_append",
+     "Class A append over a tail open cut: open keeps only the creates class_a.synced or a header_txs range names"),
     (r"MULTI_SECTOR", r"/spent\.body$", r"SpentFold|spend_delta::",
      "spent.body fold: open replays it from spent.delta"),
     (r"MULTI_SECTOR|LEN_BEFORE_SYNC", r"tx\.head/", r"AddressHead::write_snapshot",

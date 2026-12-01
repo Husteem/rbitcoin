@@ -1,0 +1,2 @@
+PROBE MULTI_SECTOR <tmp>/txid.body rbitcoin_store::txid_body::TxidBody::append_batch#00000000000000cc end=736 off=672 len=384
+    rbitcoin_store::txid_body::TxidBody::rewrite_for_test
