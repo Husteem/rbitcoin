@@ -1861,6 +1861,7 @@ impl TxTable {
             synced_named: std::sync::atomic::AtomicU64::new(synced_named),
             settled: std::sync::atomic::AtomicU64::new(n_bodies),
         };
+        t.sync_open_lengths()?;
         match input_open_tail(t.input.count(), n_bodies, t.seqsigwit.count()) {
             InputOpenTail::Backfill { from } => {
                 // Legacy inline prevouts (and a missing file, which starts at
@@ -4255,9 +4256,9 @@ impl TxTable {
         Ok(())
     }
 
-    fn sync_class_a_stems(&self, named: u64) -> Result<(), StoreError> {
-        use std::sync::atomic::Ordering;
-        let files: [&crate::file::TableFile; 16] = [
+    /// Every Class A stem file.
+    fn class_a_files(&self) -> [&crate::file::TableFile; 16] {
+        [
             &self.body.body,
             &self.seqsigwit.body,
             &self.spent.body,
@@ -4274,10 +4275,26 @@ impl TxTable {
             &self.input.loc,
             &self.input.off,
             &self.input.body,
-        ];
+        ]
+    }
+
+    /// Store and sync the lengths open left pending on the stems: the cuts
+    /// to the floor, the `txstat` fit, and a length clamped to a file shorter
+    /// than its header. The first append then writes past every durable end.
+    /// [`crate::file::TableFile::flush`] skips a file with nothing pending,
+    /// so an open that writes no length syncs nothing.
+    fn sync_open_lengths(&self) -> Result<(), StoreError> {
+        for file in self.class_a_files() {
+            file.flush()?;
+        }
+        Ok(())
+    }
+
+    fn sync_class_a_stems(&self, named: u64) -> Result<(), StoreError> {
+        use std::sync::atomic::Ordering;
         // An append writes past the committed end, so the sectors it shares
         // with committed rows land unchanged. The sync is the whole barrier.
-        crate::file::TableFile::sync_data_all_with(&files, &[])?;
+        crate::file::TableFile::sync_data_all_with(&self.class_a_files(), &[])?;
         // The sidecar moves even with an append in flight: a spend commit
         // or scripthash mark on this thread names `named`, and open keeps
         // those creates.
