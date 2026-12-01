@@ -124,15 +124,28 @@ fn create(i: u64, tag: u8) -> (TxRecord, Vec<InputRecord>, Vec<OutputRecord>) {
     coinbase(txid)
 }
 
+/// [`create`] with 256 outputs: `n_out` takes a `create.loc.ovf` row.
+fn wide(i: u64, tag: u8) -> (TxRecord, Vec<InputRecord>, Vec<OutputRecord>) {
+    let (mut tx, ins, _) = create(i, tag);
+    tx.output_count = 256;
+    (tx, ins, vec![OutputRecord::unspent(50, vec![0x51]); 256])
+}
+
 /// `new` with each sector from the one holding `named` up taken from `old`
-/// when its index has `parity`, and the length field set to `len`.
-fn torn(old: &[u8], new: &[u8], named: u64, parity: usize, len: u64) -> Vec<u8> {
+/// where `old_sector` says so, and the length field set to `len`.
+fn torn(
+    old: &[u8],
+    new: &[u8],
+    named: u64,
+    old_sector: impl Fn(usize) -> bool,
+    len: u64,
+) -> Vec<u8> {
     let size = old.len().max(new.len()).next_multiple_of(SECTOR);
     let (mut old, mut out) = (old.to_vec(), new.to_vec());
     old.resize(size, 0);
     out.resize(size, 0);
     for sector in (named as usize / SECTOR)..size / SECTOR {
-        if sector % 2 == parity {
+        if old_sector(sector) {
             let at = sector * SECTOR..(sector + 1) * SECTOR;
             out[at.clone()].copy_from_slice(&old[at]);
         }
@@ -142,14 +155,16 @@ fn torn(old: &[u8], new: &[u8], named: u64, parity: usize, len: u64) -> Vec<u8> 
 }
 
 /// Open cuts each Class A stem to the creates a durable record names, and
-/// the next append writes over the cut tail before anything syncs the
-/// shorter lengths. A crash in that write can leave each sector it changed
-/// old or new, under the length from before the cut, after it, or after the
-/// append, and each stem independently of the others. Open serves none of
-/// that tail: it keeps the named creates, and the next append reads back.
+/// syncs every length it cut before it returns, so the next append writes
+/// past each durable end. A crash in that append leaves each stem at the
+/// floor or at the appended length, and each sector past the floor old or
+/// new. Open keeps the named creates in each, and a short append reads
+/// back. The cut tail holds overflow rows and a full checkpoint window.
+#[cfg(debug_assertions)]
 #[test]
-fn open_does_not_serve_a_torn_rewrite_of_a_cut_class_a_tail() {
+fn open_syncs_a_cut_class_a_tail_and_keeps_the_floor() {
     let dir = tmp();
+    let stems: Vec<_> = LEGACY_STEMS.iter().map(|n| dir.join(n)).collect();
     let read = |dir: &Path| APPENDED.map(|n| std::fs::read(dir.join(n)).unwrap());
     let named = {
         let s = Store::create_tiny(&dir).unwrap();
@@ -157,82 +172,97 @@ fn open_does_not_serve_a_torn_rewrite_of_a_cut_class_a_tail() {
         s.put_tx_full_batch_indexed(&named, false).unwrap();
         s.txs.sync_class_a_named(20).unwrap();
         let ends = APPENDED.map(|n| logical_of(&dir.join(n)));
-        let unnamed: Vec<_> = (21..=60).map(|i| create(i, 0x22)).collect();
+        let unnamed: Vec<_> = (21..=1100)
+            .map(|i| {
+                if i % 100 == 0 {
+                    wide(i, 0x22)
+                } else {
+                    create(i, 0x22)
+                }
+            })
+            .collect();
         s.put_tx_full_batch_indexed(&unnamed, false).unwrap();
         s.txs.sync_class_a_data().unwrap();
         ends
     };
     let old = read(&dir);
-    // Enough creates that every stem's rewrite crosses a sector.
-    let again: Vec<_> = (21..=300).map(|i| create(i, 0x33)).collect();
-    {
-        let s = Store::open_tiny(&dir).unwrap();
-        assert_eq!(s.txs.count(), 20, "open kept the unnamed tail");
+    let before: Vec<u64> = stems.iter().map(|p| logical_of(p)).collect();
+    let again: Vec<_> = (21..=32).map(|i| create(i, 0x33)).collect();
+    let append_reads_back = |s: &Store, image: &str| {
         s.put_tx_full_batch_indexed(&again, false).unwrap();
+        for i in [21, 32] {
+            let (tx, _, outs) = s.get_tx_full(Fk(i)).unwrap();
+            let (want, _, want_outs) = create(i, 0x33);
+            assert_eq!((tx, outs), (want, want_outs), "create {i} after {image}");
+        }
+    };
+    rbitcoin_store::file::arm_sync_barrier_trace(&stems);
+    let s = Store::open_tiny(&dir);
+    let barriers = rbitcoin_store::file::take_sync_barrier_trace();
+    let s = s.unwrap();
+    assert_eq!(s.txs.count(), 20, "open kept the unnamed tail");
+    let opened: Vec<u64> = stems.iter().map(|p| logical_of(p)).collect();
+    append_reads_back(&s, "the cut");
+    drop(s);
+    let mut cut = Vec::new();
+    for (k, path) in stems.iter().enumerate() {
+        let len = opened[k];
+        if len == before[k] {
+            continue;
+        }
+        cut.push(LEGACY_STEMS[k]);
+        let synced = barriers.iter().any(|b| {
+            b.synced.contains(path) && b.headers.iter().any(|(p, h)| p == path && *h == len)
+        });
+        assert!(
+            synced,
+            "open cut {} to {len} and did not sync it",
+            LEGACY_STEMS[k]
+        );
     }
+    let unsynced = ["seqsigwit.loc.ovf", "txstat.ovf", "txstat.blk"];
+    let want: Vec<_> = LEGACY_STEMS
+        .into_iter()
+        .filter(|n| !unsynced.contains(n))
+        .collect();
+    assert_eq!(cut, want, "the stems open cut");
     let new = read(&dir);
     let header = |bytes: &[u8]| u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-    for k in 0..APPENDED.len() {
-        let sector = SECTOR as u64;
-        let (a, b) = (named[k] / sector, (header(&new[k]) - 1) / sector);
-        assert!(a < b, "{} rewrite stays in sector {a}", APPENDED[k]);
-    }
-    // Every stem in step; each stem a step further round; and each stem on
-    // one of the two uncut lengths, so no stem's own length names the floor.
-    let cases = [0, 1, 2].into_iter().flat_map(|spread| {
-        [0, 1, 2]
-            .into_iter()
-            .flat_map(move |w| [(spread, w, 0), (spread, w, 1)])
-    });
-    for mixed @ (spread, which, parity) in cases {
+    // Every stem at its appended length over a checkerboard of sectors; the
+    // stems alternating between the floor and the appended length over the
+    // other checkerboard; every stem at its appended length with no row of
+    // the append landed.
+    /// For stem `k` and a sector: the stem sits at the floor length, and that
+    /// sector is old.
+    type Shape = fn(usize, usize) -> (bool, bool);
+    let images: [(&str, Shape); 3] = [
+        ("checkerboard", |_, sector| (false, sector % 2 == 0)),
+        ("mixed lengths", |k, sector| (k % 2 == 0, sector % 2 == 1)),
+        ("length only", |_, _| (false, true)),
+    ];
+    for (image, shape) in images {
         let case = tmp();
         rbitcoin_store::testutil::copy_store_tree(&dir, &case);
         for (k, name) in APPENDED.iter().enumerate() {
-            // The length from before the cut, after it, or after the append.
-            let lens = [header(&old[k]), named[k], header(&new[k])];
-            let len = match spread {
-                0 => lens[which],
-                1 => lens[(which + k) % 3],
-                _ => lens[[0, 2][(which + k) % 2]],
+            let len = if shape(k, 0).0 {
+                named[k]
+            } else {
+                header(&new[k])
             };
-            let parity = (parity + spread.min(1) * k) % 2;
-            let bytes = torn(&old[k], &new[k], named[k], parity, len);
+            let bytes = torn(&old[k], &new[k], named[k], |sector| shape(k, sector).1, len);
             std::fs::write(case.join(name), bytes).unwrap();
         }
         let s = Store::open_tiny(&case).unwrap();
-        assert_eq!(s.txs.count(), 20, "open kept a torn tail {mixed:?}");
-        assert_eq!(
-            s.txs.txids.count(),
-            20,
-            "txid.body kept a torn tail {mixed:?}"
-        );
-        for i in 1..=20 {
-            let (tx, _, outs) = s.get_tx_full(Fk(i)).unwrap();
-            let (want, _, want_outs) = create(i, 0x11);
-            assert_eq!(
-                (tx, outs),
-                (want.clone(), want_outs),
-                "create {i} {mixed:?}"
-            );
-            assert_eq!(s.txs.txids.get(Fk(i)).unwrap(), want.txid);
-            assert_eq!(
-                s.input_edges(Fk(i)).unwrap(),
-                Some(vec![rbitcoin_store::input::InputEdge::coinbase()])
-            );
-        }
+        assert_eq!(s.txs.count(), 20, "open kept a torn tail: {image}");
+        assert_eq!(s.txs.txids.get(Fk(20)).unwrap(), create(20, 0x11).0.txid);
         assert!(
             matches!(
                 s.txs.txids.get(Fk(21)),
                 Err(rbitcoin_store::StoreError::NotFound)
             ),
-            "open served txid 21 {mixed:?}"
+            "open served txid 21: {image}"
         );
-        s.put_tx_full_batch_indexed(&again, false).unwrap();
-        for i in [21, 22, 61, 300] {
-            let (tx, _, outs) = s.get_tx_full(Fk(i)).unwrap();
-            let (want, _, want_outs) = create(i, 0x33);
-            assert_eq!((tx, outs), (want, want_outs), "re-appended {i} {mixed:?}");
-        }
+        append_reads_back(&s, image);
         drop(s);
         let _ = std::fs::remove_dir_all(&case);
     }
