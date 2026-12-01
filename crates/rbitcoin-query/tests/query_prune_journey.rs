@@ -231,6 +231,37 @@ fn assert_witness_stem_cut(q: &Query) {
     );
 }
 
+/// The prune sidecar can land before the stem cut. Reopen must not finish
+/// that cut at the 288 default when the operator's depth is wider than the tip.
+#[test]
+fn reopen_before_keep_is_set_does_not_cut_a_wider_window() {
+    let (dir, q) = temp_query("prune-keep-reopen");
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 300, &[0x51], &mut hashes);
+    let tip = q.tip_height().unwrap().0;
+    assert!((Query::SEQSIGWIT_KEEP_HEIGHTS..400).contains(&tip), "{tip}");
+    q.persist_pruneheight(u32::MAX).unwrap();
+    q.store().sync_spend_durable(tip).unwrap();
+    drop(q);
+
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert!(q.prune_seqsigwit());
+    assert_eq!(q.pruneheight(), None);
+    let body = std::fs::metadata(q.store().path().join("seqsigwit.body"))
+        .unwrap()
+        .len();
+    assert!(
+        body > rbitcoin_store::file::FILE_HEADER_LEN as u64,
+        "open cut the stem before the keep depth was set"
+    );
+    q.set_seqsigwit_keep_heights(400).unwrap();
+    assert_witness_stem_cut(&q);
+    assert_eq!(q.pruneheight(), None);
+    let genesis = q.block_tx_fks(Height(0)).unwrap()[0];
+    assert_eq!(witness_of(&q, genesis), vec![vec![0x51]]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A keep depth above 288 holds genesis at the tip where the default would drop it.
 /// Raising the depth after a drop does not lower the watermark. The decoded
 /// cache still evicts at 288 heights.
@@ -1202,6 +1233,8 @@ fn master_plaintext_window_is_rewritten_before_the_cut() {
     q.flush_for_shutdown().unwrap();
     drop(q);
     let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    q.set_seqsigwit_keep_heights(Query::SEQSIGWIT_KEEP_HEIGHTS)
+        .unwrap();
     assert_witness_stem_cut(&q);
     q.clear_seqsigwit_ram_window();
     let fk = q.block_tx_fks(Height(4)).unwrap()[0];

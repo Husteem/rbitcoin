@@ -1183,7 +1183,12 @@ impl Query {
             q.repair_sp_tweaks(t)?;
         }
         q.sweep_spill_at_or_below_pruneheight()?;
-        q.release_pruned_seqsigwit_stem()?;
+        // No watermark means nothing is declared dropped, and the keep
+        // depth is not on disk. Cutting here would use the 288 default.
+        // `set_seqsigwit_keep_heights` finishes that cut.
+        if q.pruneheight().is_some() {
+            q.release_pruned_seqsigwit_stem()?;
+        }
         Ok(q)
     }
 
@@ -1629,6 +1634,9 @@ impl Query {
         }
         self.seqsigwit_keep_heights
             .store(n, AtomicOrdering::Release);
+        // Startup sets this after open. A sidecar that still says nothing
+        // was dropped waits for this depth before the stem is cut.
+        self.release_pruned_seqsigwit_stem()?;
         Ok(())
     }
 
