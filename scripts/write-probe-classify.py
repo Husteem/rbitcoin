@@ -33,6 +33,7 @@ RULES = [
     # before the next append writes that tail again. Open never keeps a
     # create past that floor, so a torn rewrite there is a torn append. Only
     # the stems an append writes a row per create into, on the append stack.
+    # Overflow and checkpoint stems stay out: open reads them before the cut, so an entry there fails.
     (r"MULTI_SECTOR", r"/((txout|seqsigwit|txid|txstat|input)\.body|(create|seqsigwit|input)\.loc)$",
      r"TxTable::class_a_append",
      "Class A append over a tail open cut: open keeps only the creates class_a.synced or a header_txs range names"),
