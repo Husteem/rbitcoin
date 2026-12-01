@@ -145,8 +145,8 @@ fn torn(old: &[u8], new: &[u8], named: u64, parity: usize, len: u64) -> Vec<u8> 
 /// the next append writes over the cut tail before anything syncs the
 /// shorter lengths. A crash in that write can leave each sector it changed
 /// old or new, under the length from before the cut, after it, or after the
-/// append. Open serves none of that tail: it keeps the named creates, and
-/// the next append reads back.
+/// append, and each stem independently of the others. Open serves none of
+/// that tail: it keeps the named creates, and the next append reads back.
 #[test]
 fn open_does_not_serve_a_torn_rewrite_of_a_cut_class_a_tail() {
     let dir = tmp();
@@ -177,17 +177,29 @@ fn open_does_not_serve_a_torn_rewrite_of_a_cut_class_a_tail() {
         let (a, b) = (named[k] / sector, (header(&new[k]) - 1) / sector);
         assert!(a < b, "{} rewrite stays in sector {a}", APPENDED[k]);
     }
-    for (which, parity) in [0, 1, 2].into_iter().flat_map(|w| [(w, 0), (w, 1)]) {
+    // Every stem in step; each stem a step further round; and each stem on
+    // one of the two uncut lengths, so no stem's own length names the floor.
+    let cases = [0, 1, 2].into_iter().flat_map(|spread| {
+        [0, 1, 2]
+            .into_iter()
+            .flat_map(move |w| [(spread, w, 0), (spread, w, 1)])
+    });
+    for mixed @ (spread, which, parity) in cases {
         let case = tmp();
         rbitcoin_store::testutil::copy_store_tree(&dir, &case);
         for (k, name) in APPENDED.iter().enumerate() {
             // The length from before the cut, after it, or after the append.
-            let len = [header(&old[k]), named[k], header(&new[k])][which];
+            let lens = [header(&old[k]), named[k], header(&new[k])];
+            let len = match spread {
+                0 => lens[which],
+                1 => lens[(which + k) % 3],
+                _ => lens[[0, 2][(which + k) % 2]],
+            };
+            let parity = (parity + spread.min(1) * k) % 2;
             let bytes = torn(&old[k], &new[k], named[k], parity, len);
             std::fs::write(case.join(name), bytes).unwrap();
         }
         let s = Store::open_tiny(&case).unwrap();
-        let mixed = (which, parity);
         assert_eq!(s.txs.count(), 20, "open kept a torn tail {mixed:?}");
         assert_eq!(
             s.txs.txids.count(),
