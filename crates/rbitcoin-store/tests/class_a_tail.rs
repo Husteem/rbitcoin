@@ -105,6 +105,40 @@ fn a_write_past_the_committed_end_keeps_the_shared_sector() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A stem header that names more than its file holds (a shrink whose
+/// length write did not land) opens clamped to the file, with every count
+/// still in step, so open cuts nothing. The flush a node runs after open
+/// stores that clamped length.
+#[test]
+fn a_stem_header_past_the_file_end_is_stored_clamped() {
+    let dir = tmp();
+    {
+        let s = Store::create_tiny(&dir).unwrap();
+        let batch: Vec<_> = (1..=20u64).map(|i| coinbase([i as u8; 32])).collect();
+        s.put_tx_full_batch_indexed(&batch, false).unwrap();
+        s.txs.sync_class_a_named(20).unwrap();
+    }
+    let txid = dir.join("txid.body");
+    let end = logical_of(&txid);
+    {
+        let mut file = std::fs::OpenOptions::new().write(true).open(&txid).unwrap();
+        file.set_len(end).unwrap();
+        file.seek(SeekFrom::Start(8)).unwrap();
+        file.write_all(&(end + 64).to_le_bytes()).unwrap();
+        file.sync_all().unwrap();
+    }
+    let s = Store::open_tiny(&dir).unwrap();
+    assert_eq!(s.txs.txids.count(), 20);
+    s.flush().unwrap();
+    assert_eq!(
+        logical_of(&txid),
+        end,
+        "the header still names past the file"
+    );
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The Class A stems an append writes row by row, one row per create.
 const APPENDED: [&str; 8] = [
     "txout.body",

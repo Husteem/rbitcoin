@@ -4278,20 +4278,16 @@ impl TxTable {
         ]
     }
 
-    /// Sync the lengths open wrote to the stems: the cuts to the floor and
-    /// the `txstat` fit. The first append then writes past every durable
-    /// end. An open that wrote no length syncs nothing.
+    /// Store and sync the lengths open left pending on the stems: the cuts
+    /// to the floor, the `txstat` fit, and a length clamped to a file shorter
+    /// than its header. The first append then writes past every durable end.
+    /// [`crate::file::TableFile::flush`] skips a file with nothing pending,
+    /// so an open that writes no length syncs nothing.
     fn sync_open_lengths(&self) -> Result<(), StoreError> {
-        use std::sync::atomic::Ordering;
-        let written: Vec<_> = self
-            .class_a_files()
-            .into_iter()
-            .filter(|f| f.needs_sync.load(Ordering::Acquire))
-            .collect();
-        if written.is_empty() {
-            return Ok(());
+        for file in self.class_a_files() {
+            file.flush()?;
         }
-        crate::file::TableFile::sync_length_wave(&written)
+        Ok(())
     }
 
     fn sync_class_a_stems(&self, named: u64) -> Result<(), StoreError> {
