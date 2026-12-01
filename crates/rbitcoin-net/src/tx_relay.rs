@@ -5438,11 +5438,14 @@ impl MempoolHub {
                     hub.note_if_accept_failure(&child_f, &e);
                     hub.unindex_evicted(&failed);
                     hub.unlink_1p1c_parent(&txid, &evicted);
-                    hub.publish_fee_floor();
                 })
                 .await;
                 self.restore_replaced_async(undone).await;
                 self.restore_replaced_async(replaced).await;
+                // The floor is the pool after the conflicts are back, same as
+                // the sync child-reject path.
+                let hub = Arc::clone(self);
+                crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
                 Ok(None)
             }
         }
