@@ -800,6 +800,10 @@ pub struct Query {
     pub sealed_tip: connect::SealedTip,
     /// Highest spill height already unlinked (`u32::MAX` = none yet).
     pub spill_unlinked_through: AtomicU32,
+    /// Highest keep height this process has already found on disk
+    /// (`u32::MAX` = not checked yet). A flush does not stat the whole
+    /// keep depth again.
+    spill_required_through: AtomicU32,
     /// Operator `--prune-seqsigwit` (advertise NETWORK_LIMITED even before a drop).
     pub prune_seqsigwit: AtomicBool,
     /// Disk keep depth for that mode. Floor is [`Self::SEQSIGWIT_KEEP_HEIGHTS`].
@@ -1158,6 +1162,7 @@ impl Query {
             pruneheight: AtomicU32::new(ph),
             sealed_tip,
             spill_unlinked_through: AtomicU32::new(u32::MAX),
+            spill_required_through: AtomicU32::new(u32::MAX),
             prune_seqsigwit: AtomicBool::new(prune_on),
             seqsigwit_keep_heights: AtomicU32::new(Self::SEQSIGWIT_KEEP_HEIGHTS),
             seqsigwit_window_dir_fresh: AtomicBool::new(false),
@@ -1239,7 +1244,9 @@ impl Query {
     }
 
     /// Prune mode has no `seqsigwit.body` row for a new block. The tip flush
-    /// is the commit, so every keep-window file has to exist before it runs.
+    /// is the commit, so the keep file for a height has to exist before that
+    /// flush runs. The first call in this process walks the window. A later
+    /// call stats heights above that mark, and the current tip again.
     pub(crate) fn require_pruned_keep_spills(&self) -> Result<(), QueryError> {
         if !self.prune_seqsigwit() {
             return Ok(());
@@ -1251,12 +1258,25 @@ impl Query {
         if from > tip.0 {
             return Ok(());
         }
-        for h in from..=tip.0 {
+        let seen = self.spill_required_through.load(AtomicOrdering::Acquire);
+        let start = if seen == u32::MAX || tip.0 < seen {
+            from
+        } else if tip.0 == seen {
+            tip.0
+        } else {
+            seen.saturating_add(1).max(from)
+        };
+        if start > tip.0 {
+            return Ok(());
+        }
+        for h in start..=tip.0 {
             let path = self.seqsigwit_spill_file(h)?;
             if !path.is_file() {
                 return Err(StoreError::Corrupt("seqsigwit window miss"));
             }
         }
+        self.spill_required_through
+            .store(tip.0, AtomicOrdering::Release);
         Ok(())
     }
 

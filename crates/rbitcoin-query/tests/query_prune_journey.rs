@@ -270,6 +270,28 @@ fn reopen_before_keep_is_set_does_not_cut_a_wider_window() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The first flush walks the keep window. A later flush stats the tip file,
+/// not every height the operator asked to keep.
+#[test]
+fn a_later_flush_checks_the_tip_file_not_the_whole_window() {
+    let (dir, q) = temp_query("prune-flush-tip-only");
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 2, &[0x31], &mut hashes);
+    let tip = q.tip_height().unwrap().0;
+    assert_eq!(tip, 1);
+    q.flush_tip(None).unwrap();
+    let old = q.store().path().join("seqsigwit.window/0.bin");
+    let tip_file = q.store().path().join("seqsigwit.window/1.bin");
+    assert!(old.is_file() && tip_file.is_file());
+    std::fs::remove_file(&old).unwrap();
+    q.flush_tip(None).unwrap();
+    std::fs::remove_file(&tip_file).unwrap();
+    let err = q.flush_tip(None).unwrap_err();
+    assert!(err.to_string().contains("window miss"), "{err}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A keep depth above 288 holds genesis at the tip where the default would drop it.
 /// Raising the depth after a drop does not lower the watermark. The decoded
 /// cache still evicts at 288 heights.
