@@ -255,6 +255,14 @@ fn reopen_before_keep_is_set_does_not_cut_a_wider_window() {
         "open cut the stem before the keep depth was set"
     );
     q.set_seqsigwit_keep_heights(400).unwrap();
+    let still = std::fs::metadata(q.store().path().join("seqsigwit.body"))
+        .unwrap()
+        .len();
+    assert!(
+        still > rbitcoin_store::file::FILE_HEADER_LEN as u64,
+        "setting the depth cut the stem before prune startup accepted the run"
+    );
+    q.set_prune_seqsigwit(true).unwrap();
     assert_witness_stem_cut(&q);
     assert_eq!(q.pruneheight(), None);
     let genesis = q.block_tx_fks(Height(0)).unwrap()[0];
@@ -1235,6 +1243,7 @@ fn master_plaintext_window_is_rewritten_before_the_cut() {
     let q = Query::open_or_create_tiny(dir.path()).unwrap();
     q.set_seqsigwit_keep_heights(Query::SEQSIGWIT_KEEP_HEIGHTS)
         .unwrap();
+    q.set_prune_seqsigwit(true).unwrap();
     assert_witness_stem_cut(&q);
     q.clear_seqsigwit_ram_window();
     let fk = q.block_tx_fks(Height(4)).unwrap()[0];
