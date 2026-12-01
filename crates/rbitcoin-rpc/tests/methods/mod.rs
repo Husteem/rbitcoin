@@ -659,6 +659,7 @@ fn filter_header_hex(filter_hex: &str, parent_header_hex: &str) -> String {
 #[test]
 fn getindexinfo_lists_the_basic_filter_index_when_enabled() {
     let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+    ctx.query.set_sh_index_enabled(false);
     let tip = dispatch(&ctx, "getblockcount", vec![]).unwrap();
     let name = json!("basic block filter index");
 
@@ -710,6 +711,131 @@ fn getindexinfo_lists_the_basic_filter_index_when_enabled() {
     assert_eq!(
         dispatch(&ctx, "getindexinfo", vec![json!("txindex")]).unwrap(),
         json!({ "txindex": { "synced": true, "best_block_height": tip } })
+    );
+}
+
+#[test]
+fn getindexinfo_lists_the_scripthash_index_only_with_sh_index() {
+    let (ctx, _dir, _hub) = ctx_regtest_hub();
+    dispatch(&ctx, "generate", vec![json!(3)]).unwrap();
+    let tip = dispatch(&ctx, "getblockcount", vec![]).unwrap();
+    let txindex = json!({ "synced": true, "best_block_height": tip });
+    let name = json!("scripthashindex");
+
+    ctx.query.set_sh_index_enabled(false);
+    assert_eq!(
+        dispatch(&ctx, "getindexinfo", vec![]).unwrap(),
+        json!({ "txindex": txindex })
+    );
+    assert_eq!(
+        dispatch(&ctx, "getindexinfo", vec![name.clone()]).unwrap(),
+        json!({})
+    );
+
+    ctx.query.set_sh_index_enabled(true);
+    let built = json!({ "synced": true, "best_block_height": tip });
+    assert_eq!(
+        dispatch(&ctx, "getindexinfo", vec![]).unwrap(),
+        json!({ "txindex": txindex, "scripthashindex": built })
+    );
+    assert_eq!(
+        dispatch(&ctx, "getindexinfo", vec![name]).unwrap(),
+        json!({ "scripthashindex": built })
+    );
+    assert_eq!(
+        dispatch(&ctx, "getindexinfo", vec![json!("txindex")]).unwrap(),
+        json!({ "txindex": txindex })
+    );
+}
+
+fn scripthash_index_info(ctx: &RpcContext) -> Value {
+    let named = dispatch(ctx, "getindexinfo", vec![json!("scripthashindex")]).unwrap();
+    named["scripthashindex"].clone()
+}
+
+#[test]
+fn getindexinfo_scripthash_index_trails_blocks_connected_without_it() {
+    let (ctx, _dir, _hub) = ctx_regtest_hub();
+    dispatch(&ctx, "generate", vec![json!(3)]).unwrap();
+    let built = dispatch(&ctx, "getblockcount", vec![]).unwrap();
+    ctx.query.set_sh_index_enabled(false);
+    dispatch(&ctx, "generate", vec![json!(2)]).unwrap();
+    ctx.query.set_sh_index_enabled(true);
+    let tip = dispatch(&ctx, "getblockcount", vec![]).unwrap();
+
+    let all = dispatch(&ctx, "getindexinfo", vec![]).unwrap();
+    assert_eq!(
+        all["scripthashindex"],
+        json!({ "synced": false, "best_block_height": built }),
+        "{all}"
+    );
+    assert_eq!(
+        all["txindex"],
+        json!({ "synced": true, "best_block_height": tip })
+    );
+}
+
+/// While history reads are refused, nothing is readable: not synced, height 0.
+#[test]
+fn getindexinfo_scripthash_index_is_not_synced_while_reads_are_refused() {
+    let (ctx, _dir, _hub) = ctx_regtest_hub();
+    dispatch(&ctx, "generate", vec![json!(3)]).unwrap();
+    let tip = dispatch(&ctx, "getblockcount", vec![]).unwrap();
+    let refused = json!({ "synced": false, "best_block_height": 0 });
+    assert_eq!(
+        scripthash_index_info(&ctx),
+        json!({ "synced": true, "best_block_height": tip })
+    );
+
+    let unlink_batch = ctx.query.freeze_sh_readers();
+    assert_eq!(scripthash_index_info(&ctx), refused, "frozen");
+    drop(unlink_batch);
+    assert!(ctx.query.sh_degraded());
+    assert_eq!(scripthash_index_info(&ctx), refused, "degraded");
+}
+
+/// Direct IBD indexes scripthash only at the tip finalize: no rows yet, not
+/// even at genesis.
+#[test]
+fn getindexinfo_scripthash_index_is_empty_before_the_tip_finalize() {
+    let dir = TempDir::labeled("rpc-gen").expect("temp dir");
+    let hub = open_regtest_hub(
+        dir.join("store"),
+        rbitcoin_consensus::ChainParams::regtest(),
+    );
+    hub.query.enter_direct_index_mode().unwrap();
+    hub.ensure_genesis().unwrap();
+    let (ctx, _dir, _hub) = regtest_ctx(dir, hub, 300_000_000, true);
+    let empty = json!({ "synced": false, "best_block_height": 0 });
+    assert_eq!(dispatch(&ctx, "getblockcount", vec![]).unwrap(), json!(0));
+    assert_eq!(scripthash_index_info(&ctx), empty, "genesis");
+    dispatch(&ctx, "generate", vec![json!(3)]).unwrap();
+    assert_eq!(scripthash_index_info(&ctx), empty, "three blocks on");
+}
+
+/// History reads join a block's queued write-behind records at the tip, so
+/// the index is synced there before the rows are durable.
+#[test]
+fn getindexinfo_scripthash_index_is_synced_from_queued_write_behind() {
+    let (ctx, _dir, _hub) = ctx_regtest_hub();
+    dispatch(&ctx, "generate", vec![json!(3)]).unwrap();
+    let block = dispatch(
+        &ctx,
+        "generateblock",
+        vec![json!("raw(51)"), json!([]), json!(false)],
+    )
+    .unwrap();
+    let accepted = dispatch(&ctx, "submitblock", vec![block["hex"].clone()]).unwrap();
+    assert_eq!(accepted, Value::Null);
+    assert_eq!(dispatch(&ctx, "getblockcount", vec![]).unwrap(), json!(4));
+    assert_eq!(
+        ctx.query.sh_indexed_through_height(),
+        Some(3),
+        "height 4 is still queued"
+    );
+    assert_eq!(
+        scripthash_index_info(&ctx),
+        json!({ "synced": true, "best_block_height": 4 })
     );
 }
 
