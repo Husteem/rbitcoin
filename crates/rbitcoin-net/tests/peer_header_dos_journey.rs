@@ -4337,6 +4337,26 @@ async fn stored_cmpctblock_releases_asks_without_the_parked_walk() {
         HashSet::from([unknown]),
         "only the ask for the connected block goes"
     );
+
+    // The announced block has the work of the peer's parked best block, so it
+    // becomes the best one. The parked one is still the path to ask along.
+    assert_eq!(peer.best_known(), Some(near.block_hash()));
+    // `accept_block` leaves the tip's work uncached, which compares as unknown.
+    hub.chain_work().unwrap();
+    follow.requested_blocks = RequestedBlocks::default();
+    for hash in [stored, orphan, unknown] {
+        follow.requested_blocks.ask(&hub, hash);
+    }
+    let equal_work = NetworkMessage::CmpctBlock(CmpctBlock {
+        compact_block: HeaderAndShortIds::from_block(&next, 1, 2, &[0]).unwrap(),
+    });
+    push(&hub, &out_tx, &mut follow, Some(peer.as_ref()), equal_work).await;
+    assert_eq!(peer.best_known(), Some(next.block_hash()));
+    assert_eq!(
+        *follow.requested_blocks.hashes(),
+        HashSet::from([stored]),
+        "the best block before this message reaches our chain"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -4428,26 +4448,40 @@ async fn cmpctblock_body_stored_during_the_header_job_asks_for_nothing() {
     assert!(!peer.has_failed_cmpct(&hash));
 }
 
-/// A partial whose block another peer's copy connected stays parked when its
-/// own peer repeats the compact block: the `blocktxn` we asked for may still
-/// come, and one with no partial is scored. When none comes, the partial
-/// expires without asking for the body we have.
+/// A partial whose block another peer's copy connected stays parked: the
+/// `blocktxn` we asked for may still come, and one with no partial is scored.
+/// When none comes, the partial expires without a `getdata`, and the ask goes
+/// with it. A hash left in flight would time the peer out of the download
+/// window.
 #[tokio::test]
 async fn cmpct_partial_of_a_connected_block_expires_without_an_ask() {
     let (_dir, hub) = open_tip_announce_hub("cmpct-partial-connected");
     let hub = &hub;
     let peers = rbitcoin_net::peers::PeerHub::new();
-    let peer = live_peer(&peers, 18633, 73, false);
-    for (height, answers) in [(1, true), (2, false)] {
+    // A repeat of the compact block releases the ask on its own, so one
+    // expiry goes without it.
+    for (height, repeats, answers) in [(1, true, true), (2, false, false), (3, true, false)] {
+        let why = format!("repeats={repeats} answers={answers}");
+        let peer = live_peer(&peers, 18633 + height as u16, 73 + u64::from(height), false);
         let block = tip_child_spending(hub, 600, height);
         let hash = block.block_hash();
-        let (follow, msgs) = cmpct_from_peer(hub, &peer, hb_follow(), &block, true).await;
-        assert!(asks_blocktxn(&msgs), "a missing tx is asked for: {msgs:?}");
+        let (mut follow, msgs) = cmpct_from_peer(hub, &peer, hb_follow(), &block, true).await;
+        assert!(
+            asks_blocktxn(&msgs),
+            "{why}: a missing tx is asked for: {msgs:?}"
+        );
         assert!(follow.pending_cmpct.contains_key(&hash));
+        assert!(!peer.snapshot(peer.clock_now()).inflight.is_empty());
         hub.accept_received_block(block.clone()).unwrap();
         assert!(hub.is_connected(&hash));
-        let (mut follow, msgs) = cmpct_from_peer(hub, &peer, follow, &block, false).await;
-        assert!(msgs.is_empty(), "a repeat asks for nothing: {msgs:?}");
+        if repeats {
+            let (after, msgs) = cmpct_from_peer(hub, &peer, follow, &block, false).await;
+            assert!(
+                msgs.is_empty(),
+                "{why}: a repeat asks for nothing: {msgs:?}"
+            );
+            follow = after;
+        }
         let (out_tx, mut rx) = peer_out_channel();
         if answers {
             handle_peer_frame(
@@ -4475,13 +4509,26 @@ async fn cmpct_partial_of_a_connected_block_expires_without_an_ask() {
         let msgs = take_msgs(&mut rx);
         assert!(
             getdata_of(&msgs).is_empty() && !asks_blocktxn(&msgs),
-            "answers={answers}: a body we have is not asked for: {msgs:?}"
+            "{why}: a body we have is not asked for: {msgs:?}"
         );
         assert!(
             follow.pending_cmpct.is_empty(),
-            "answers={answers}: the partial is gone"
+            "{why}: the partial is gone"
         );
-        assert!(!follow.requested_blocks.contains(&hash));
+        assert!(
+            !follow.requested_blocks.contains(&hash),
+            "{why}: the ask is settled"
+        );
+        // The heartbeat's sync of the download window.
+        peer.sync_block_download(peer.clock_now(), |h| follow.block_in_flight(h));
+        assert!(
+            !peer.block_download_owns(&hash),
+            "{why}: the download window lets go"
+        );
+        if !answers {
+            let inflight = peer.snapshot(peer.clock_now()).inflight;
+            assert!(inflight.is_empty(), "{why}: in flight: {inflight:?}");
+        }
     }
 }
 

@@ -12,4 +12,5 @@ Fixed
   is neither parked nor stored.
 - **A compact block that times out waiting for `blocktxn` no longer asks for a
   block that has connected.** The node sent a full-block `getdata` to that
-  peer even when another peer's copy had already connected.
+  peer even when another peer's copy had already connected. `getpeerinfo` also
+  stops listing that block in the peer's `inflight`.
