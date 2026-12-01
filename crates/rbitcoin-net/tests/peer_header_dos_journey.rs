@@ -4340,18 +4340,17 @@ async fn stored_cmpctblock_releases_asks_without_the_parked_walk() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A body another session stores while the header job waits is not
-/// reconstructed: its transactions have left the mempool by then.
-#[tokio::test]
-async fn cmpctblock_body_stored_during_the_header_job_asks_for_nothing() {
+/// A tip child that spends the coinbase at `height`. The mempool does not
+/// have the spend, so a compact copy needs a `getblocktxn`.
+fn tip_child_spending(
+    hub: &rbitcoin_net::chain::ChainHub,
+    time_offset: u32,
+    height: u32,
+) -> bitcoin::Block {
     use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
-    use std::future::Future as _;
-    let (_dir, hub) = open_tip_announce_hub("cmpct-stored-in-header-job");
-    // Only a shared hub runs the header job off the caller.
-    let hub = hub.into_arc();
     let coinbase = hub
         .query
-        .reconstruct_block_at_height(Height(1))
+        .reconstruct_block_at_height(Height(height))
         .unwrap()
         .txdata[0]
         .compute_txid();
@@ -4372,7 +4371,18 @@ async fn cmpctblock_body_stored_during_the_header_job_asks_for_nothing() {
             script_pubkey: op_true(),
         }],
     };
-    let block = mine_child(&hub, 600, vec![spend]);
+    mine_child(hub, time_offset, vec![spend])
+}
+
+/// A body another session stores while the header job waits is not
+/// reconstructed: its transactions have left the mempool by then.
+#[tokio::test]
+async fn cmpctblock_body_stored_during_the_header_job_asks_for_nothing() {
+    use std::future::Future as _;
+    let (_dir, hub) = open_tip_announce_hub("cmpct-stored-in-header-job");
+    // Only a shared hub runs the header job off the caller.
+    let hub = hub.into_arc();
+    let block = tip_child_spending(&hub, 600, 1);
     let hash = block.block_hash();
     let peers = rbitcoin_net::peers::PeerHub::new();
     let peer = live_peer(&peers, 18632, 72, false);
@@ -4416,6 +4426,63 @@ async fn cmpctblock_body_stored_during_the_header_job_asks_for_nothing() {
     );
     assert!(follow.pending_cmpct.is_empty());
     assert!(!peer.has_failed_cmpct(&hash));
+}
+
+/// A partial whose block another peer's copy connected stays parked when its
+/// own peer repeats the compact block: the `blocktxn` we asked for may still
+/// come, and one with no partial is scored. When none comes, the partial
+/// expires without asking for the body we have.
+#[tokio::test]
+async fn cmpct_partial_of_a_connected_block_expires_without_an_ask() {
+    let (_dir, hub) = open_tip_announce_hub("cmpct-partial-connected");
+    let hub = &hub;
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let peer = live_peer(&peers, 18633, 73, false);
+    for (height, answers) in [(1, true), (2, false)] {
+        let block = tip_child_spending(hub, 600, height);
+        let hash = block.block_hash();
+        let (follow, msgs) = cmpct_from_peer(hub, &peer, hb_follow(), &block, true).await;
+        assert!(asks_blocktxn(&msgs), "a missing tx is asked for: {msgs:?}");
+        assert!(follow.pending_cmpct.contains_key(&hash));
+        hub.accept_received_block(block.clone()).unwrap();
+        assert!(hub.is_connected(&hash));
+        let (mut follow, msgs) = cmpct_from_peer(hub, &peer, follow, &block, false).await;
+        assert!(msgs.is_empty(), "a repeat asks for nothing: {msgs:?}");
+        let (out_tx, mut rx) = peer_out_channel();
+        if answers {
+            handle_peer_frame(
+                frame_for(NetworkMessage::BlockTxn(BlockTxn {
+                    transactions: BlockTransactions {
+                        block_hash: hash,
+                        transactions: vec![block.txdata[1].clone()],
+                    },
+                })),
+                hub,
+                &out_tx,
+                &mut follow,
+                Some(&peer),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                follow.ban_score, 0,
+                "the blocktxn we asked for is not scored"
+            );
+        } else {
+            let expired = std::time::Instant::now() + BLOCK_GETDATA_TIMEOUT;
+            maybe_expire_pending_cmpct(hub, &mut follow, Some(&peer), &out_tx, expired).unwrap();
+        }
+        let msgs = take_msgs(&mut rx);
+        assert!(
+            getdata_of(&msgs).is_empty() && !asks_blocktxn(&msgs),
+            "answers={answers}: a body we have is not asked for: {msgs:?}"
+        );
+        assert!(
+            follow.pending_cmpct.is_empty(),
+            "answers={answers}: the partial is gone"
+        );
+        assert!(!follow.requested_blocks.contains(&hash));
+    }
 }
 
 /// A parked chain that later connects becomes best known through `inv`, and

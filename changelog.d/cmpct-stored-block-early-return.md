@@ -10,3 +10,6 @@ Fixed
   or best header of the peer is parked, not yet connected, and reaches a
   header it has, it also releases asks whose header has an unknown parent or
   is neither parked nor stored.
+- **A compact block that times out waiting for `blocktxn` no longer asks for a
+  block that has connected.** The node sent a full-block `getdata` to that
+  peer even when another peer's copy had already connected.

@@ -3444,6 +3444,10 @@ pub fn maybe_expire_pending_cmpct(
     }
     for hash in stale {
         drop_pending_cmpct(follow, session, hash);
+        // Another peer's copy connected, so there is no body left to ask for.
+        if hub.is_connected(&hash) {
+            continue;
+        }
         queue_block_getdata(
             hub,
             out,
