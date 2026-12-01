@@ -14,7 +14,9 @@ loopback-only bind is convenient with a local proxy, but it is **not** the
 security model by itself.
 
 **`--sh-index` is required for scripthash/address history.** Without it those
-methods return `scripthash index disabled`; the listener still binds.
+methods return `scripthash index disabled`; the listener still binds. RPC
+`getindexinfo` lists the index as `scripthashindex` and says how far history
+reads reach ([`docs/rpc.md`](../rpc.md)).
 
 `server.version[0]` is `rbitcoin-electrs <ver> electrumx` so Cake Wallet
 `getNodeIsElectrs()` probes silent-payment tweaks, and Sparrow and
@@ -189,6 +191,7 @@ limits always on; terminate TLS at a reverse proxy.
 
 **`--sh-index` is required for `/address` and `/scripthash` history.** Without
 it those routes are 503 `scripthash index disabled`; the listener still binds.
+RPC `getindexinfo` reports it as `scripthashindex`.
 
 **Still out:** explorer search/`address-prefix`, Liquid, in-binary
 mempool.space `/api/v1/` catalogue. Opt-in `GET /block-template` is GBT
