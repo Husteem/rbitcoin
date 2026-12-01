@@ -1408,7 +1408,7 @@ fn live_pool_recent_accepts_and_1p1c_rollback() {
     assert!(hub.relay_seq_of(&sib_w).is_some());
     assert!(hub.accept_time_txid(&sib_id).is_some());
     // A 1p1c rollback keeps a parent that another admit's child spends.
-    hub.rollback_1p1c_parent(&lpid, &[]);
+    hub.rollback_1p1c_parent(&lpid, &[], &[]);
     assert!(hub.contains(&lpid));
     assert!(hub.contains(&sib_id));
     assert!(hub.relay_seq_of(&sib_w).is_some());
@@ -2321,6 +2321,47 @@ fn onep_rollback_unindexes_slot_eviction() {
     assert!(
         !hub.sh_index.lock().unwrap().by_tx.contains_key(&victim_id),
         "1p1c rollback must unindex the parent's eviction"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A child that fails after its parent replaced a conflict puts that
+/// conflict back, with its relay and scripthash rows. The failed parent
+/// leaves both indexes.
+#[test]
+fn child_failure_restores_the_replaced_conflict() {
+    use rbitcoin_store::script_hash;
+    let (_store, q, cbs) = pad_cbs(2);
+    let dir = tmp();
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let sh = script_hash(spk.as_bytes());
+    let hub = Arc::new(MempoolHub::open(&dir, q).unwrap());
+    hub.set_relay_enabled(true);
+    let victim = spend_true(cbs[0], 1_000, spk.clone());
+    let victim_id = victim.compute_txid();
+    hub.admit_from(&victim, TxOrigin::Local).expect("victim");
+    assert!(hub.scripthash_indexes_tx(&sh, &victim_id));
+    assert!(hub.relay_indexed(&victim_id));
+    assert!(hub.is_local_origin(&victim_id));
+
+    let parent = spend_true(cbs[0], 50_000, spk);
+    let parent_id = parent.compute_txid();
+    assert!(hub.try_note_extra_compact(&parent));
+    let child = spend_vout(OutPoint::new(parent_id, 0), 1);
+    let err = block_on(hub.broadcast_client_async(child)).expect_err("child over max fee");
+    assert_eq!(err, BroadcastReject::max_fee());
+    assert!(!hub.contains(&parent_id), "the failed parent rolls back");
+    assert!(!hub.scripthash_indexes_tx(&sh, &parent_id));
+    assert!(!hub.relay_indexed(&parent_id));
+    assert!(
+        hub.contains(&victim_id),
+        "the conflict the parent replaced is restored"
+    );
+    assert!(hub.scripthash_indexes_tx(&sh, &victim_id));
+    assert!(hub.relay_indexed(&victim_id));
+    assert!(
+        hub.is_local_origin(&victim_id),
+        "restoring the conflict keeps its local-origin mark"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

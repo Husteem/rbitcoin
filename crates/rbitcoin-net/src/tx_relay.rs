@@ -4137,7 +4137,11 @@ impl MempoolHub {
             Err(e) => {
                 self.note_if_accept_failure(child, &e);
                 self.meter_accept_stages(lock_us, stages);
-                self.rollback_1p1c_parent(&parent_res.txid, &parent_res.evicted);
+                self.rollback_1p1c_parent(
+                    &parent_res.txid,
+                    &parent_res.evicted,
+                    &parent_res.replaced_txs,
+                );
                 return None;
             }
         };
@@ -4172,7 +4176,11 @@ impl MempoolHub {
                 self.note_if_accept_failure(child, &e);
                 self.unindex_evicted(&child_commit.failed_evict);
                 self.restore_replaced(&child_commit.undone);
-                self.rollback_1p1c_parent(&parent_res.txid, &parent_res.evicted);
+                self.rollback_1p1c_parent(
+                    &parent_res.txid,
+                    &parent_res.evicted,
+                    &parent_res.replaced_txs,
+                );
                 self.publish_fee_floor();
                 None
             }
@@ -4181,8 +4189,22 @@ impl MempoolHub {
 
     /// Take back a 1p1c parent whose child did not commit. A spender of the
     /// parent that another admit committed meanwhile keeps the parent in.
+    ///
+    /// `replaced` are the conflicts that parent already unlinked. They are
+    /// admitted again. A victim that cannot re-enter loses its relay and
+    /// scripthash rows. One that re-enters keeps the rows it already had,
+    /// including a local-origin mark.
     #[doc(hidden)]
-    pub fn rollback_1p1c_parent(&self, txid: &Txid, evicted: &[Txid]) {
+    pub fn rollback_1p1c_parent(&self, txid: &Txid, evicted: &[Txid], replaced: &[Transaction]) {
+        self.unlink_1p1c_parent(txid, evicted);
+        self.restore_replaced(replaced);
+    }
+
+    /// Drop the 1p1c parent. Does not put its conflicts back. Callers that
+    /// still hold a store permit across this use [`Self::restore_replaced_async`]
+    /// afterwards.
+    #[doc(hidden)]
+    pub fn unlink_1p1c_parent(&self, txid: &Txid, evicted: &[Txid]) {
         let mut gone = evicted.to_vec();
         {
             let mut g = self.lock_write();
@@ -5350,13 +5372,15 @@ impl MempoolHub {
                 let lock_f = lock_us;
                 let txid = parent_res.txid;
                 let evicted = parent_res.evicted.clone();
+                let replaced = parent_res.replaced_txs.clone();
                 let child_f = child.clone();
                 crate::reactor::off_pool(move || {
                     hub.note_if_accept_failure(&child_f, &e);
                     hub.meter_accept_stages(lock_f, stages_f);
-                    hub.rollback_1p1c_parent(&txid, &evicted);
+                    hub.unlink_1p1c_parent(&txid, &evicted);
                 })
                 .await;
+                self.restore_replaced_async(replaced).await;
                 return Ok(None);
             }
         };
@@ -5367,11 +5391,13 @@ impl MempoolHub {
                 let lock_f = lock_us;
                 let txid = parent_res.txid;
                 let evicted = parent_res.evicted.clone();
+                let replaced = parent_res.replaced_txs.clone();
                 crate::reactor::off_pool(move || {
                     hub.meter_accept_stages(lock_f, stages_f);
-                    hub.rollback_1p1c_parent(&txid, &evicted);
+                    hub.unlink_1p1c_parent(&txid, &evicted);
                 })
                 .await;
+                self.restore_replaced_async(replaced).await;
                 return Err(AcceptError::Policy(crate::broadcast_reject::MAX_FEE_REASON));
             }
         }
@@ -5406,19 +5432,17 @@ impl MempoolHub {
                 let undone = child_commit.undone;
                 let txid = parent_res.txid;
                 let evicted = parent_res.evicted;
+                let replaced = parent_res.replaced_txs;
                 let child_f = child.clone();
                 crate::reactor::off_pool(move || {
                     hub.note_if_accept_failure(&child_f, &e);
                     hub.unindex_evicted(&failed);
-                })
-                .await;
-                self.restore_replaced_async(undone).await;
-                let hub = Arc::clone(self);
-                crate::reactor::off_pool(move || {
-                    hub.rollback_1p1c_parent(&txid, &evicted);
+                    hub.unlink_1p1c_parent(&txid, &evicted);
                     hub.publish_fee_floor();
                 })
                 .await;
+                self.restore_replaced_async(undone).await;
+                self.restore_replaced_async(replaced).await;
                 Ok(None)
             }
         }
