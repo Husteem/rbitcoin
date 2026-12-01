@@ -950,6 +950,13 @@ fn v1_bind_is_its_own_listener_on_its_own_port() {
     );
     assert_eq!(c.listen.p2p_extra, [v1]);
     assert!(c.validate().is_ok(), "{:?}", c.validate());
+    c.apply_kv("tor_control", "127.0.0.1:9051").unwrap();
+    c.apply_kv("listen_onion", "1").unwrap();
+    let err = c.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("v1 needs its own port, not the --listen-onion port 18445"),
+        "{err}"
+    );
     c.apply_kv("listen", "127.0.0.1:18444").unwrap();
     assert_eq!(
         c.listen.p2p,
@@ -1033,25 +1040,4 @@ fn v1_bind_needs_its_listener_and_inbound_slots() {
     c.apply_kv("max-inbound", "0").unwrap();
     let err = c.validate().unwrap_err().to_string();
     assert!(err.contains("--max-inbound greater than 0"), "{err}");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_overlays_count_as_loopback_forward() {
-        let listen = ListenOpts::default();
-        assert!(!listen.overlay_loopback_forward());
-        let onion = ListenOpts {
-            listen_onion: true,
-            ..ListenOpts::default()
-        };
-        assert!(onion.overlay_loopback_forward());
-        let i2p = ListenOpts {
-            i2p_accept_incoming: true,
-            ..ListenOpts::default()
-        };
-        assert!(i2p.overlay_loopback_forward());
-    }
 }

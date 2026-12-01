@@ -11,6 +11,31 @@ fn bind() -> SocketAddr {
 }
 
 #[test]
+fn implicit_onion_bind_does_not_take_a_bind_grant() {
+    let peers = rbitcoin_net::PeerHub::new();
+    let onion = "127.0.0.1:18445".parse().unwrap();
+    let source = "127.0.0.1:40000".parse().unwrap();
+    let mut table = NetPermTable {
+        onion_bind: Some(onion),
+        onion_bind_is_implicit: true,
+        whitebind: vec![parse_whitebind("relay@127.0.0.1:18445").unwrap()],
+        ..Default::default()
+    };
+    peers.set_net_perms(table.clone());
+    assert_eq!(
+        peers.permission_flags(source, true, onion),
+        NetPermissionFlags::NONE
+    );
+
+    table.onion_bind_is_implicit = false;
+    peers.set_net_perms(table);
+    assert_eq!(
+        peers.permission_flags(source, true, onion),
+        NetPermissionFlags::RELAY
+    );
+}
+
+#[test]
 fn loopback_forward_does_not_inherit_loopback_net_permission() {
     let peers = rbitcoin_net::peers::PeerHub::new();
     let mut t = NetPermTable::default();

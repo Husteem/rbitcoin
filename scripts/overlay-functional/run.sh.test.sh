@@ -30,6 +30,7 @@ assert_stdout() {
 }
 
 assert_stdout tor_list tor_onion_two_node_v2 "$RUN" --list
+assert_stdout tor_occupied_backend_list tor_automatic_listener_reports_an_occupied_backend "$RUN" --list
 assert_stdout wallet_list tor_wallet_hs_electrum_esplora "$RUN" --list
 assert_stdout i2p_list i2p_sam_two_node "$RUN" --list
 assert_stdout cjdns_list cjdns_tun_two_node "$RUN" --list

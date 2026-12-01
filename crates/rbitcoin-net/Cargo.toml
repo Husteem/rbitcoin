@@ -29,6 +29,7 @@ rbitcoin-mempool = { workspace = true }
 bitcoin = { workspace = true }
 bip324 = { workspace = true }
 tokio = { workspace = true }
+socket2 = { workspace = true }
 arc-swap = { workspace = true }
 serde_json = { workspace = true }
 getrandom = "0.4"

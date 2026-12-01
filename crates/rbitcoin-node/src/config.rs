@@ -10,7 +10,7 @@ use rbitcoin_primitives::{
 
 use rbitcoin_store::HeadScale;
 use std::ffi::{OsStr, OsString};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -122,7 +122,7 @@ pub struct ListenOpts {
     pub i2p_sam: Option<SocketAddr>,
     /// Persistent SAM destination + STREAM FORWARD to the P2P bind (`--i2p-accept-incoming`).
     pub i2p_accept_incoming: bool,
-    /// Tor `ADD_ONION` to the marked P2P bind, with a loopback fallback (`--listen-onion`).
+    /// Tor `ADD_ONION` to an explicit or implicit marked P2P bind (`--listen-onion`).
     pub listen_onion: bool,
     /// `--listen` or `--no-listen` was set. Default auto-listen is not explicit.
     pub p2p_explicit: bool,
@@ -168,11 +168,6 @@ impl ListenOpts {
         !self.connect.is_empty() || !self.connect_dns.is_empty()
     }
 
-    /// Forwarding through a P2P listener shared with ordinary peers.
-    pub fn overlay_loopback_forward(&self) -> bool {
-        (self.listen_onion && self.onion_bind.is_none()) || self.i2p_accept_incoming
-    }
-
     pub(crate) fn reset_p2p_listeners(&mut self, p2p: P2pListen) {
         self.p2p = p2p;
         self.p2p_extra.clear();
@@ -212,10 +207,28 @@ impl ListenOpts {
 
     /// Primary P2P bind, with a Tor-only listener as fallback.
     pub fn start_p2p_bind(&self, network: Network) -> Option<SocketAddr> {
-        self.p2p_bind_addr(network).or(self.onion_bind).or_else(|| {
-            self.listen_onion
-                .then_some(SocketAddr::from(([127, 0, 0, 1], 0)))
-        })
+        self.p2p_bind_addr(network)
+            .or(self.onion_bind)
+            .or_else(|| self.implicit_onion_bind(network))
+    }
+
+    fn esplora_tcp_bind(&self) -> Option<SocketAddr> {
+        match self.esplora {
+            Some(EsploraListen::Tcp(addr)) => Some(addr),
+            _ => None,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn implicit_onion_bind(&self, network: Network) -> Option<SocketAddr> {
+        if !self.listen_onion || self.onion_bind.is_some() {
+            return None;
+        }
+        let port = match self.p2p {
+            P2pListen::Auto => network.default_p2p_port() + 1,
+            P2pListen::Socket(_) | P2pListen::Off => 0,
+        };
+        Some(SocketAddr::from(([127, 0, 0, 1], port)))
     }
 }
 
@@ -960,6 +973,7 @@ impl NodeConfig {
         self.validate_trust_peer()?;
         self.validate_hidden_inbound()?;
         self.validate_v1_bind()?;
+        self.validate_fixed_tor_bind()?;
         self.validate_wallet_overlays()?;
         self.validate_rpc_cookie()
     }
@@ -967,15 +981,17 @@ impl NodeConfig {
     /// Keep the wallet's v1 listener separate from node and API listeners
     /// that can receive traffic from overlay forwarders.
     fn validate_v1_bind(&self) -> Result<(), NodeError> {
-        let esplora = match &self.listen.esplora {
-            Some(EsploraListen::Tcp(a)) => Some(*a),
-            _ => None,
-        };
         let forwarded = [
             ("--listen", self.listen.p2p_bind_addr(self.network)),
             ("--listen=onion", self.listen.onion_bind),
+            (
+                "--listen-onion",
+                self.listen
+                    .implicit_onion_bind(self.network)
+                    .filter(|a| a.port() != 0),
+            ),
             ("--electrum-listen", self.listen.electrum),
-            ("--esplora-listen", esplora),
+            ("--esplora-listen", self.listen.esplora_tcp_bind()),
         ];
         for g in &self.net_perms.whitebind {
             if !g.flags.has(rbitcoin_net::NetPermissionFlags::V1) {
@@ -1203,6 +1219,46 @@ impl NodeConfig {
                 return Err(NodeError::Config(
                     "listen-onion requires --tor-control".into(),
                 ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_fixed_tor_bind(&self) -> Result<(), NodeError> {
+        let Some(tor) = self
+            .listen
+            .implicit_onion_bind(self.network)
+            .filter(|addr| addr.port() != 0)
+        else {
+            return Ok(());
+        };
+        let listeners = [
+            ("--rpc-listen", self.rpc.listen),
+            ("--electrum-listen", self.listen.electrum),
+            ("--esplora-listen", self.listen.esplora_tcp_bind()),
+            ("--health-listen", self.listen.health),
+            ("--sv2-tp-listen", self.sv2_tp_listen),
+        ];
+        for (flag, addr) in listeners {
+            let Some(addr) = addr.filter(|addr| addr.port() == tor.port()) else {
+                continue;
+            };
+            let overlaps = match addr.ip().to_canonical() {
+                IpAddr::V4(ip) => IpAddr::V4(ip) == tor.ip() || ip.is_unspecified(),
+                IpAddr::V6(ip) if ip.is_unspecified() => {
+                    rbitcoin_net::listen::ipv6_wildcard_accepts_ipv4().map_err(|e| {
+                        NodeError::Config(format!(
+                            "Cannot check {flag} {addr} against the implicit Tor listener {tor}: {e}"
+                        ))
+                    })?
+                }
+                IpAddr::V6(_) => false,
+            };
+            if overlaps {
+                let ordinary = SocketAddr::new(tor.ip(), self.network.default_p2p_port());
+                return Err(NodeError::Config(format!(
+                    "{flag} {addr} conflicts with the implicit Tor listener {tor}. Set --listen {ordinary} to keep ordinary P2P listening there and let the OS pick a free Tor port."
+                )));
             }
         }
         Ok(())
