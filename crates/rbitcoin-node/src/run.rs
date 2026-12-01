@@ -2556,6 +2556,43 @@ fn api_surfaces(config: &NodeConfig) -> Vec<rbitcoin_query::ApiSurface> {
     .collect()
 }
 
+/// Store the keep depth, then refuse a witness cut this start must not make.
+///
+/// The tweak bit is still off. The stem cut cannot be undone, so the refusal
+/// runs before `set_prune_seqsigwit`. Prune still off is the first enable. A
+/// sidecar that says nothing was dropped, while the locator still names rows,
+/// is a crash between that write and the cut. A held prune has an empty
+/// locator and is not this gate.
+fn startup_seqsigwit_keep(
+    query: &Query,
+    config: &NodeConfig,
+    taproot_height: u32,
+) -> Result<(), NodeError> {
+    query.set_seqsigwit_keep_heights(config.prune_seqsigwit_keep_heights)?;
+    if config.prune_seqsigwit_keep_heights > rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS_WARN {
+        warn!(
+            "prune-seqsigwit keep heights {} is above {}; disk is the limit",
+            config.prune_seqsigwit_keep_heights,
+            rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS_WARN
+        );
+    }
+    if !config.prune_seqsigwit && query.prune_seqsigwit() {
+        return Err(NodeError::Config(
+            "datadir is pruned-seqsigwit; restart with --prune-seqsigwit enabled".into(),
+        ));
+    }
+    let stem_still_names_rows = query.store().txs.seqsigwit_loc.count() > 0;
+    if config.prune_seqsigwit
+        && config.sptweaks
+        && (!query.prune_seqsigwit() || stem_still_names_rows)
+    {
+        query
+            .refuse_adding_prune_with_tweaks(rbitcoin_primitives::Height(taproot_height))
+            .map_err(|e| NodeError::Config(e.to_string()))?;
+    }
+    Ok(())
+}
+
 #[doc(hidden)]
 pub fn apply_startup_index_mode(
     query: &Query,
@@ -2580,34 +2617,7 @@ pub fn apply_startup_index_mode(
     query.set_max_sh_creates(config.max_sh_creates);
     query.set_heavy_sh_creates(config.heavy_sh_creates);
     query.set_seqsigwit_ram_threshold_bytes(config.prune_seqsigwit_ram_threshold_bytes)?;
-    query.set_seqsigwit_keep_heights(config.prune_seqsigwit_keep_heights)?;
-    if config.prune_seqsigwit_keep_heights > rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS_WARN {
-        warn!(
-            "prune-seqsigwit keep heights {} is above {}; disk is the limit",
-            config.prune_seqsigwit_keep_heights,
-            rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS_WARN
-        );
-    }
-    if !config.prune_seqsigwit && query.prune_seqsigwit() {
-        return Err(NodeError::Config(
-            "datadir is pruned-seqsigwit; restart with --prune-seqsigwit enabled".into(),
-        ));
-    }
-    // The enabled bit is false until the call below, and the stem cut cannot
-    // be undone. Refuse before either write when this start wants tweaks and
-    // the cut has not finished. Prune still off is the first enable. A sidecar
-    // that says nothing was dropped, while the locator still names rows, is a
-    // crash between that write and the cut. A held prune has an empty locator
-    // and is not this gate.
-    let stem_still_names_rows = query.store().txs.seqsigwit_loc.count() > 0;
-    if config.prune_seqsigwit
-        && config.sptweaks
-        && (!query.prune_seqsigwit() || stem_still_names_rows)
-    {
-        query
-            .refuse_adding_prune_with_tweaks(rbitcoin_primitives::Height(taproot_height))
-            .map_err(|e| NodeError::Config(e.to_string()))?;
-    }
+    startup_seqsigwit_keep(query, config, taproot_height)?;
     if config.prune_seqsigwit {
         query.set_prune_seqsigwit(true)?;
     }
