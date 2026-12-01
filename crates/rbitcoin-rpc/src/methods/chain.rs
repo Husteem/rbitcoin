@@ -1370,6 +1370,9 @@ pub fn gettxout(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
 /// Core's name for the BIP158 basic filter index (`-blockfilterindex`).
 const BASIC_FILTER_INDEX: &str = "basic block filter index";
 
+/// Our name for the `--sh-index` scripthash history index. Core has none.
+const SCRIPTHASH_INDEX: &str = "scripthashindex";
+
 pub fn getindexinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["index_name"])?;
     let tip = ctx.query.tip_height().map(|h| h.0).unwrap_or(0);
@@ -1391,19 +1394,27 @@ pub fn getindexinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value
     } else {
         None
     };
+    // The tip is read after the served height, so a block that connects in
+    // between reads as not synced rather than as synced at a stale height.
+    let scripthash = ctx.query.sh_index_enabled().then(|| {
+        let through = ctx.query.sh_servable_through_height();
+        json!({
+            "synced": through.is_some() && through == ctx.query.tip_height().map(|h| h.0),
+            "best_block_height": through.unwrap_or(0),
+        })
+    });
+    let mut all = json!({ "txindex": txindex });
+    if let Some(f) = filters {
+        all[BASIC_FILTER_INDEX] = f;
+    }
+    if let Some(s) = scripthash {
+        all[SCRIPTHASH_INDEX] = s;
+    }
     match params.get(0, "index_name") {
-        None | Some(Value::Null) => {
-            let mut all = json!({ "txindex": txindex });
-            if let Some(f) = filters {
-                all[BASIC_FILTER_INDEX] = f;
-            }
-            Ok(all)
-        }
-        Some(Value::String(s)) if s == "txindex" => Ok(json!({ "txindex": txindex })),
-        Some(Value::String(s)) if s == BASIC_FILTER_INDEX => {
-            Ok(filters.map_or_else(|| json!({}), |f| json!({ BASIC_FILTER_INDEX: f })))
-        }
-        Some(Value::String(_)) => Ok(json!({})),
+        None | Some(Value::Null) => Ok(all),
+        Some(Value::String(name)) => Ok(all
+            .get(name)
+            .map_or_else(|| json!({}), |entry| json!({ name: entry }))),
         Some(_) => Err(rpc_error(ERR_INVALID_PARAMS, "index_name must be a string")),
     }
 }

@@ -2224,6 +2224,13 @@ impl Query {
         self.sh_index_enabled() && !self.sh_degraded() && !self.sh_frozen()
     }
 
+    /// Last height a scripthash history read sees now: the height Electrum
+    /// and Esplora pin. `None` while reads are refused or nothing is indexed.
+    pub fn sh_servable_through_height(&self) -> Option<u32> {
+        let visible = self.sh_visible_through_height()?;
+        self.sh_history_available().then_some(visible)
+    }
+
     /// Advance SH watermark only after Class C tip commit.
     pub fn set_sh_indexed_through_height(&self, height: Option<u32>) {
         let v = height.map(|h| h as u64).unwrap_or(u64::MAX);
