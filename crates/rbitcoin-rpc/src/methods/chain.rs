@@ -1394,13 +1394,14 @@ pub fn getindexinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value
     } else {
         None
     };
-    // The tip is read after the served height, so a block that connects in
-    // between reads as not synced rather than as synced at a stale height.
     let scripthash = ctx.query.sh_index_enabled().then(|| {
-        let through = ctx.query.sh_servable_through_height();
+        let served = ctx
+            .query
+            .sh_read_enter()
+            .and_then(|guard| ctx.query.sh_served_through(&guard));
         json!({
-            "synced": through.is_some() && through == ctx.query.tip_height().map(|h| h.0),
-            "best_block_height": through.unwrap_or(0),
+            "synced": served.is_some_and(|(_, at_tip)| at_tip),
+            "best_block_height": served.map_or(0, |(height, _)| height),
         })
     });
     let mut all = json!({ "txindex": txindex });

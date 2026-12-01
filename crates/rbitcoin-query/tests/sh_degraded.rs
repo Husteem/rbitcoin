@@ -882,6 +882,48 @@ fn readers_stay_out_until_the_strong_bits_are_cleared() {
     assert!(q.sh_read_enter().is_none(), "a failed batch stays refused");
 }
 
+/// The served height is answered only under a guard nothing outran. A
+/// disconnect or a degrade after the guard was taken, sampled mid-unlink, in
+/// the shrunk-tip window, or after the release, is refused.
+#[test]
+fn sh_served_through_refuses_a_guard_that_spanned_a_change() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let (_dir, q) = tiny_query_labeled("sh-served-guard");
+    let mut c = Chain::new();
+    for nonce in 0..3 {
+        c.block(&q, 1, nonce);
+    }
+    let tip = q.tip_height().unwrap().0;
+    let before = Rc::new(q.sh_read_enter().expect("healthy index admits a reader"));
+    assert_eq!(q.sh_served_through(&before), Some((tip, true)));
+
+    type Seen = Rc<RefCell<Vec<(&'static str, Option<(u32, bool)>)>>>;
+    let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+    let (s2, g2) = (seen.clone(), before.clone());
+    rbitcoin_query::set_sh_rebuild_hook_for_test(Some(Box::new(move |stage, q| {
+        let stage = match stage {
+            "unlink_frozen" => "unlink_frozen",
+            "before_unstrong" => "before_unstrong",
+            _ => return Ok(()),
+        };
+        s2.borrow_mut().push((stage, q.sh_served_through(&g2)));
+        Ok(())
+    })));
+    q.disconnect_tip().unwrap();
+    rbitcoin_query::set_sh_rebuild_hook_for_test(None);
+    assert_eq!(
+        *seen.borrow(),
+        vec![("unlink_frozen", None), ("before_unstrong", None)]
+    );
+    assert_eq!(q.sh_served_through(&before), None, "after the release");
+
+    let after = q.sh_read_enter().expect("readers return");
+    assert_eq!(q.sh_served_through(&after), Some((tip - 1, true)));
+    q.mark_sh_degraded("test fault");
+    assert_eq!(q.sh_served_through(&after), None, "degraded since");
+}
+
 /// A freeze that ends without `release` (the disconnect bailed out between the
 /// unlink and the strong-bit clear) leaves the index degraded.
 #[test]

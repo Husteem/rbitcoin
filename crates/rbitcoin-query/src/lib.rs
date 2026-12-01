@@ -2224,11 +2224,15 @@ impl Query {
         self.sh_index_enabled() && !self.sh_degraded() && !self.sh_frozen()
     }
 
-    /// Last height a scripthash history read sees now: the height Electrum
-    /// and Esplora pin. `None` while reads are refused or nothing is indexed.
-    pub fn sh_servable_through_height(&self) -> Option<u32> {
-        let visible = self.sh_visible_through_height()?;
-        self.sh_history_available().then_some(visible)
+    /// The height a history read admitted by `guard` sees (the height Electrum
+    /// and Esplora pin), and whether that height is the tip. `None` when
+    /// nothing is indexed or the index changed since `guard` was taken.
+    pub fn sh_served_through(&self, guard: &ShReadGuard) -> Option<(u32, bool)> {
+        let through = self.sh_visible_through_height()?;
+        let at_tip = self.tip_height() == Some(Height(through));
+        // A disconnect bumps the generation before the tip shrinks, and so does
+        // a degrade, so a valid guard means the tip only grew since `through`.
+        guard.still_valid().then_some((through, at_tip))
     }
 
     /// Advance SH watermark only after Class C tip commit.
