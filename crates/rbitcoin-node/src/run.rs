@@ -2593,9 +2593,17 @@ pub fn apply_startup_index_mode(
             "datadir is pruned-seqsigwit; restart with --prune-seqsigwit enabled".into(),
         ));
     }
-    if config.prune_seqsigwit && config.sptweaks && !query.prune_seqsigwit() {
-        // The enabled bit is false until the call below, and the stem cut
-        // cannot be undone. Refuse before either write.
+    // The enabled bit is false until the call below, and the stem cut cannot
+    // be undone. Refuse before either write when this start wants tweaks and
+    // the cut has not finished. Prune still off is the first enable. A sidecar
+    // that says nothing was dropped, while the locator still names rows, is a
+    // crash between that write and the cut. A held prune has an empty locator
+    // and is not this gate.
+    let stem_still_names_rows = query.store().txs.seqsigwit_loc.count() > 0;
+    if config.prune_seqsigwit
+        && config.sptweaks
+        && (!query.prune_seqsigwit() || stem_still_names_rows)
+    {
         query
             .refuse_adding_prune_with_tweaks(rbitcoin_primitives::Height(taproot_height))
             .map_err(|e| NodeError::Config(e.to_string()))?;

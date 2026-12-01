@@ -1398,6 +1398,145 @@ fn startup_without_prune_does_not_cut_an_unfinished_wider_window() {
     let _ = std::fs::remove_dir_all(&path);
 }
 
+/// The sidecar can say nothing was dropped while the witness stem still
+/// names every row: the process died after that write and before the cut.
+/// A later start with tweaks and a shorter keep has to refuse before it
+/// unlinks those rows.
+#[test]
+fn startup_refuses_a_lower_keep_before_cutting_an_uncut_stem() {
+    use rbitcoin_primitives::{Fk, Height};
+    use rbitcoin_query::testutil::FixtureChain;
+    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
+
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-keep-uncut");
+    q.enter_direct_index_mode_sh(false).unwrap();
+    q.set_sptweaks_enabled(true, Height(0)).unwrap();
+    let mut prev = Fk::NULL;
+    let mut parent_hash: Option<[u8; 32]> = None;
+    let tip = rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS;
+    for h in 0..=tip {
+        let version = 1i32;
+        let timestamp = h + 1;
+        let bits = 0x207fffff;
+        let nonce = h;
+        let mut merkle = [0u8; 32];
+        merkle[0..4].copy_from_slice(&h.to_le_bytes());
+        merkle[4] = 0xae;
+        let hash = match parent_hash {
+            None => merkle,
+            Some(ph) => {
+                rbitcoin_store::block_header_hash(version, &ph, &merkle, timestamp, bits, nonce)
+            }
+        };
+        let mut header = HeaderRecord {
+            prev_fk: prev,
+            version,
+            timestamp,
+            bits,
+            nonce,
+            merkle_root: merkle,
+            hash,
+            size: 0,
+            weight: 0,
+        };
+        if h > 0 {
+            header.merkle_root = {
+                let mut txid = [0u8; 32];
+                txid[0..4].copy_from_slice(&h.to_le_bytes());
+                txid[31] = 0xcf;
+                txid
+            };
+            let ph = parent_hash.expect("parent");
+            header.hash = rbitcoin_store::block_header_hash(
+                version,
+                &ph,
+                &header.merkle_root,
+                timestamp,
+                bits,
+                nonce,
+            );
+        }
+        let mut txid = [0u8; 32];
+        txid[0..4].copy_from_slice(&h.to_le_bytes());
+        txid[31] = 0xcf;
+        let ta = rbitcoin_query::TxApply {
+            tx: TxRecord {
+                txid,
+                version: 1,
+                locktime: 0,
+                input_count: 1,
+                output_count: 1,
+            },
+            inputs: vec![InputRecord {
+                prev_txid: [0u8; 32],
+                parent: rbitcoin_store::InputParent::Coinbase,
+                sequence: u32::MAX,
+                script_sig: h.to_le_bytes().to_vec(),
+                witness: vec![vec![0x31]],
+            }],
+            outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
+        };
+        parent_hash = Some(header.hash);
+        prev = q.connect_block(Height(h), &header, &[ta]).unwrap();
+    }
+    q.join_tip_flush().unwrap();
+    assert_eq!(q.tip_height(), Some(Height(tip)));
+    assert_eq!(q.tweak_index_next(), Some(0));
+    assert!(q.store().txs.seqsigwit_loc.count() > 0);
+    q.persist_pruneheight(u32::MAX).unwrap();
+    q.store().sync_spend_durable(tip).unwrap();
+    let path = dir.path().to_path_buf();
+    drop(q);
+
+    let q = rbitcoin_query::Query::open_or_create_tiny(&path).unwrap();
+    assert_eq!(q.pruneheight(), None);
+    assert!(q.prune_seqsigwit());
+    assert!(q.store().txs.seqsigwit_loc.count() > 0);
+    let before = std::fs::metadata(path.join("seqsigwit.body"))
+        .unwrap()
+        .len();
+    let cfg = ready_config([
+        "rbitcoin-node",
+        "--network",
+        "regtest",
+        "--prune-seqsigwit",
+        "--sp-tweaks",
+        "--prune-seqsigwit-keep-heights",
+        "288",
+    ]);
+    let err = rbitcoin_node::run::apply_startup_index_mode(&q, &cfg, 0).unwrap_err();
+    assert!(err.to_string().contains("does not cover"), "{err}");
+    let after = std::fs::metadata(path.join("seqsigwit.body"))
+        .unwrap()
+        .len();
+    assert_eq!(after, before, "the refused start cut the witness stem");
+    assert_eq!(q.pruneheight(), None);
+    let genesis = q.block_tx_fks(Height(0)).unwrap()[0];
+    let inputs = q.store().txs.seqsigwit_inputs_from_stem(genesis).unwrap();
+    assert_eq!(inputs[0].witness, vec![vec![0x31]]);
+    drop(q);
+
+    let q = rbitcoin_query::Query::open_or_create_tiny(&path).unwrap();
+    let wider = ready_config([
+        "rbitcoin-node",
+        "--network",
+        "regtest",
+        "--prune-seqsigwit",
+        "--sp-tweaks",
+        "--prune-seqsigwit-keep-heights",
+        "576",
+    ]);
+    rbitcoin_node::run::apply_startup_index_mode(&q, &wider, 0).unwrap();
+    assert_eq!(q.seqsigwit_keep_heights(), 576);
+    assert_eq!(q.pruneheight(), None);
+    let genesis = q.block_tx_fks(Height(0)).unwrap()[0];
+    let tx = q.get_tx(genesis).unwrap();
+    let input = q.tx_input_at_fk(genesis, &tx, 0).unwrap();
+    assert_eq!(input.witness, vec![vec![0x31]]);
+    drop(q);
+    let _ = std::fs::remove_dir_all(&path);
+}
+
 /// RPC binds only after catch-up, so a bad `--rpc-cookie-file` must fail
 /// the launch rather than surface as a warning after IBD.
 #[test]

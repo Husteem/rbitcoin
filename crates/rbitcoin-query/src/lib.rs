@@ -1455,9 +1455,10 @@ impl Query {
 
     pub fn set_prune_seqsigwit(&self, on: bool) -> Result<(), QueryError> {
         let was_on = self.prune_seqsigwit();
-        // First cut only. A later start of an already-pruned datadir does not
-        // shorten the stem here, and a lagging tweak index must not abort it.
-        // Enabling tweaks still checks the persisted prune height.
+        // First cut only, while prune is still off. A later start whose
+        // locator is already empty does not take this gate. An interrupted
+        // cut, locator still naming rows, is refused below when tweaks are
+        // already on. Enabling tweaks still checks the persisted prune height.
         if on
             && !was_on
             && (self.sptweaks_enabled()
@@ -1475,10 +1476,16 @@ impl Query {
             if self.pruneheight().is_none() {
                 // Record the real watermark before the stem cut. A crash
                 // in between used to reopen as "nothing dropped" with the
-                // witnesses already gone. Tip below 288 still drops nothing.
-                // A tweak hold leaves the sidecar unset on purpose and keeps
-                // the window file. Writing the predicted height here unlinks
-                // that file before startup can repair from it.
+                // witnesses already gone. Tip below the keep depth still
+                // drops nothing. A tweak hold leaves the sidecar unset on
+                // purpose and keeps the window file. That hold is only true
+                // once the locator is empty. Rows still in the locator are
+                // an interrupted cut, not a hold. Startup refuses that cut
+                // when tweaks are requested. A caller that already enabled
+                // tweaks is refused here, before the unlink.
+                if was_on && self.store.txs.seqsigwit_loc.count() > 0 && self.sptweaks_enabled() {
+                    self.refuse_adding_prune_with_tweaks(self.sptweaks_origin())?;
+                }
                 if let Some(h) = self.predicted_pruneheight() {
                     if self.unset_prune_is_held(h) {
                         self.persist_pruneheight(u32::MAX)?;
