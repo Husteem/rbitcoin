@@ -1,8 +1,8 @@
-//! A mark of whole 4 KiB images, and an append that stays off those pages.
+//! A mark of whole 4 KiB images.
 use rbitcoin_primitives::{SCHEMA_VERSION, STORE_MAGIC};
 use rbitcoin_store::page_guard::{
-    append_past_end, arm_page_guard_group, clear_page_guard, clear_page_guard_rel, clear_sh_marks,
-    guard_rel_name, restore_page_guard_group,
+    arm_page_guard_group, clear_page_guard, clear_page_guard_rel, clear_sh_marks, guard_rel_name,
+    restore_page_guard_group,
 };
 use rbitcoin_store::testutil::TempDir;
 use rbitcoin_store::StoreError;
@@ -312,36 +312,6 @@ fn arm_syncs_the_store_directory_when_guard_already_exists() {
     #[cfg(not(all(unix, debug_assertions)))]
     arm_page_guard_group(&mark, &[("live", 0, &page)]).unwrap();
     assert!(mark.is_file());
-}
-
-/// An append is every byte at or past the committed end, including bytes
-/// that share the committed tail block: those committed sectors are written
-/// back unchanged, so a tear cannot reach them. A byte below the end is not.
-#[test]
-fn append_past_end_takes_the_tail_block_past_the_end() {
-    let dir = TempDir::labeled("page-guard-append").unwrap();
-    let path = dir.path().join("live");
-    let file = open_rw(&path);
-    file.set_len(100).unwrap();
-
-    append_past_end(&file, &path, 100, 100, &[1, 2, 3]).unwrap();
-    let err = append_past_end(&file, &path, 100, 99, &[7, 7]).unwrap_err();
-    assert!(matches!(err, StoreError::Rejected(_)));
-    let err = append_past_end(&file, &path, 4096, 0, &fill(0x01)).unwrap_err();
-    assert!(matches!(err, StoreError::Rejected(_)));
-    append_past_end(&file, &path, 100, 50, &[]).unwrap();
-    append_past_end(&file, &path, 100, 4096, &[9u8; 16]).unwrap();
-    drop(file);
-    assert_eq!(read_bytes(&path, 100, 3), vec![1, 2, 3]);
-    assert_eq!(read_bytes(&path, 4096, 16), vec![9u8; 16]);
-    assert_eq!(read_bytes(&path, 0, 100), vec![0u8; 100]);
-
-    let path = dir.path().join("fresh");
-    let file = open_rw(&path);
-    let image = fill(0x66);
-    append_past_end(&file, &path, 0, 0, &image).unwrap();
-    drop(file);
-    assert_eq!(read_bytes(&path, 0, PAGE), image);
 }
 
 #[test]
