@@ -16,6 +16,7 @@ use rbitcoin_net::error::NetError;
 use rbitcoin_net::msg_decode::spawn_decode_then_with_err;
 use rbitcoin_net::peer::{
     connect_and_handshake_timed, HandshakePolicy, BAN_SCORE_THRESHOLD, HANDSHAKE_TIMEOUT,
+    MAX_ADDR_TO_SEND,
 };
 use rbitcoin_net::peer_dos::{PeerRateLimiter, RATE_LIMIT_BAN_SCORE};
 use rbitcoin_net::peers::PongSlot;
@@ -588,6 +589,7 @@ pub fn relay_addr(
     sinks: &PeerEventSinks,
     list: &[(u32, bitcoin::p2p::address::Address)],
 ) {
+    let list = &list[..list.len().min(MAX_ADDR_TO_SEND)];
     let addrs = net_addrs_from_addr(list);
     if !addrs.is_empty() {
         sinks.send_ctrl(PeerEvent::Addrs {
@@ -605,6 +607,7 @@ pub fn relay_addrv2(
     sinks: &PeerEventSinks,
     list: &[bitcoin::p2p::address::AddrV2Message],
 ) {
+    let list = &list[..list.len().min(MAX_ADDR_TO_SEND)];
     let addrs = net_addrs_from_addrv2(list);
     if !addrs.is_empty() {
         sinks.send_ctrl(PeerEvent::Addrs {
@@ -956,6 +959,18 @@ impl IbdReadCtx {
         let n = frame.payload.len();
         match try_light_decode_permit(&self.light_decode) {
             Some(permit) => {
+                // The permit was taken, so this frame is real work. Charge it
+                // once. `note` does not increment when the window is full, so
+                // a second note here would double-count a frame that fits.
+                if !self.rate.note(n) {
+                    drop(permit);
+                    self.ban_score = self.ban_score.saturating_add(RATE_LIMIT_BAN_SCORE);
+                    if self.ban_score >= BAN_SCORE_THRESHOLD {
+                        send_threshold_dead(&self.sinks, self.id);
+                        return true;
+                    }
+                    return false;
+                }
                 let sinks = self.sinks.clone();
                 let id = self.id;
                 let task = tokio::spawn(decode_light_frame(id, self.net, sinks, frame, permit));

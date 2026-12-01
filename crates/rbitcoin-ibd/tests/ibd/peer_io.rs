@@ -1436,3 +1436,90 @@ fn pong_written_while_a_ping_lands_is_not_lost() {
     reader.join().unwrap();
     assert_eq!(lost, 0, "{lost} of {ROUNDS} pings were never answered");
 }
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// A light frame that holds a decode permit is charged to the peer window.
+#[test]
+fn a_permitted_light_frame_is_charged_to_the_rate_window() {
+    rt().block_on(async {
+        let (mut ctx, _, _, _) = test_ctx(1);
+        let payload = vec![1u8, 2, 3, 4];
+        let n = payload.len() as u64;
+        assert!(!ctx.on_light(framed(*b"verack\0\0\0\0\0\0", payload)));
+        assert_eq!(ctx.rate.cur_msgs, 1);
+        assert_eq!(ctx.rate.cur_bytes, n);
+        assert_eq!(ctx.light.tasks.len(), 1);
+        assert_eq!(ctx.ban_score, 0);
+    });
+}
+
+/// Over budget, the permit is dropped and the frame is not decoded. The
+/// failed note is not repeated. The second strike reaches the disconnect.
+#[test]
+fn a_permitted_light_frame_over_budget_is_not_decoded() {
+    rt().block_on(async {
+        let (mut ctx, _, mut body_rx, _) = test_ctx(2);
+        ctx.rate.max_bytes = 4;
+        let frame = || framed(*b"verack\0\0\0\0\0\0", vec![0u8; 10]);
+        assert!(!ctx.on_light(frame()));
+        assert_eq!(ctx.rate.cur_msgs, 0);
+        assert_eq!(ctx.rate.cur_bytes, 0);
+        assert!(ctx.light.tasks.is_empty());
+        assert_eq!(ctx.ban_score, RATE_LIMIT_BAN_SCORE);
+        assert!(body_rx.try_recv().is_err(), "one strike stays connected");
+        assert!(ctx.on_light(frame()));
+        assert_eq!(ctx.ban_score, RATE_LIMIT_BAN_SCORE * 2);
+        match body_rx.try_recv() {
+            Ok(PeerEvent::Dead { reason, .. }) => {
+                assert!(reason.contains("misbehavior"), "{reason}");
+            }
+            Ok(_) => panic!("expected a threshold disconnect"),
+            Err(_) => panic!("expected a threshold disconnect"),
+        }
+    });
+}
+
+/// One addr or addrv2 message delivers at most [`MAX_ADDR_TO_SEND`] rows.
+#[test]
+fn one_addr_message_cannot_deliver_more_than_the_send_cap() {
+    use bitcoin::p2p::address::{AddrV2, AddrV2Message, Address};
+    use rbitcoin_net::peer::MAX_ADDR_TO_SEND;
+
+    let flags = ServiceFlags::NETWORK | ServiceFlags::P2P_V2;
+    let v1: Vec<(u32, Address)> = (0..MAX_ADDR_TO_SEND + 1)
+        .map(|i| {
+            let ip = Ipv4Addr::new(1, 2, (i / 200) as u8, (i % 200) as u8 + 1);
+            let sa = SocketAddr::new(IpAddr::V4(ip), 8333);
+            (1, Address::new(&sa, flags))
+        })
+        .collect();
+    let (_ctx, _, _, mut ctrl_rx) = test_ctx(1);
+    relay_addr(3, FROM, &_ctx.sinks, &v1);
+    match ctrl_rx.try_recv() {
+        Ok(PeerEvent::Addrs { addrs, .. }) => assert_eq!(addrs.len(), MAX_ADDR_TO_SEND),
+        Ok(_) => panic!("expected addr delivery"),
+        Err(_) => panic!("expected addr delivery"),
+    }
+
+    let v2: Vec<AddrV2Message> = (0..MAX_ADDR_TO_SEND + 1)
+        .map(|i| AddrV2Message {
+            time: 1,
+            services: flags,
+            addr: AddrV2::Ipv4(Ipv4Addr::new(3, 4, (i / 200) as u8, (i % 200) as u8 + 1)),
+            port: 8333,
+        })
+        .collect();
+    let (_ctx, _, _, mut ctrl_rx) = test_ctx(1);
+    relay_addrv2(3, FROM, &_ctx.sinks, &v2);
+    match ctrl_rx.try_recv() {
+        Ok(PeerEvent::Addrs { addrs, .. }) => assert_eq!(addrs.len(), MAX_ADDR_TO_SEND),
+        Ok(_) => panic!("expected addrv2 delivery"),
+        Err(_) => panic!("expected addrv2 delivery"),
+    }
+}
