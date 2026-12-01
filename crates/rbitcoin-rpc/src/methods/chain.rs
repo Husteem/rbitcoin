@@ -102,6 +102,7 @@ pub fn getblockchaininfo(ctx: &RpcContext) -> Result<Value, Value> {
         "chainwork": chainwork_hex(ctx, ctx.query.tip_height()),
         "size_on_disk": ctx.query.store().datadir_bytes(),
         "pruned": ctx.query.prune_seqsigwit(),
+        "seqsigwit_keep_heights": ctx.query.seqsigwit_keep_heights(),
         "warnings": rpc_warnings(ctx),
     });
     if let Some(challenge) = signet_challenge_hex(ctx) {

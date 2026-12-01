@@ -6562,6 +6562,13 @@ fn prune_life_getblock(ctx: &RpcContext) {
     let info = dispatch(ctx, "getblockchaininfo", vec![]).unwrap();
     assert_eq!(info["pruned"], true);
     assert_eq!(info["pruneheight"], 0);
+    assert_eq!(
+        info["seqsigwit_keep_heights"],
+        Query::SEQSIGWIT_KEEP_HEIGHTS
+    );
+    ctx.query.set_seqsigwit_keep_heights(576).unwrap();
+    let wider = dispatch(ctx, "getblockchaininfo", vec![]).unwrap();
+    assert_eq!(wider["seqsigwit_keep_heights"], 576);
     let err = dispatch(ctx, "getblock", vec![genesis_hash.clone(), json!(0)]).unwrap_err();
     assert_eq!(err["code"], ERR_MISC, "{err}");
     assert_eq!(err["message"], "Block not available (pruned data)", "{err}");

@@ -381,7 +381,8 @@ fn already_pruned_restart_ignores_a_tweak_hole() {
 /// already past the prune height.
 #[test]
 fn omitting_sp_tweaks_reports_blocks_left_before_the_index_is_stranded() {
-    let caught_up = sp_tweaks_omit_warning(1001, Some(1000), Some(712));
+    let keep = Query::SEQSIGWIT_KEEP_HEIGHTS;
+    let caught_up = sp_tweaks_omit_warning(1001, Some(1000), Some(712), keep);
     assert_eq!(caught_up, SpTweaksOmitWarning::BlocksLeft(288));
     assert!(
         caught_up.log_line().contains("288 more blocks"),
@@ -389,16 +390,20 @@ fn omitting_sp_tweaks_reports_blocks_left_before_the_index_is_stranded() {
         caught_up.log_line()
     );
     assert_eq!(
-        sp_tweaks_omit_warning(6, Some(10), Some(5)),
+        sp_tweaks_omit_warning(6, Some(10), Some(5), keep),
         SpTweaksOmitWarning::BlocksLeft(0)
     );
     assert_eq!(
-        sp_tweaks_omit_warning(5, Some(300), Some(5)),
+        sp_tweaks_omit_warning(5, Some(300), Some(5), keep),
         SpTweaksOmitWarning::Stranded
     );
     assert_eq!(
-        sp_tweaks_omit_warning(0, None, None),
+        sp_tweaks_omit_warning(0, None, None, keep),
         SpTweaksOmitWarning::BlocksLeft(288)
+    );
+    assert_eq!(
+        sp_tweaks_omit_warning(0, None, None, 576),
+        SpTweaksOmitWarning::BlocksLeft(576)
     );
 
     let (dir, q) = tmp_q();

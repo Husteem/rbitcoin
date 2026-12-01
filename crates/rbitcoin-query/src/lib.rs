@@ -802,6 +802,9 @@ pub struct Query {
     pub spill_unlinked_through: AtomicU32,
     /// Operator `--prune-seqsigwit` (advertise NETWORK_LIMITED even before a drop).
     pub prune_seqsigwit: AtomicBool,
+    /// Disk keep depth for that mode. Floor is [`Self::SEQSIGWIT_KEEP_HEIGHTS`].
+    /// The decoded RAM window does not grow with this.
+    pub seqsigwit_keep_heights: AtomicU32,
     /// This process created `seqsigwit.window` and has not synced `store/` since.
     seqsigwit_window_dir_fresh: AtomicBool,
     /// True while the net IBD engine is active.
@@ -1156,6 +1159,7 @@ impl Query {
             sealed_tip,
             spill_unlinked_through: AtomicU32::new(u32::MAX),
             prune_seqsigwit: AtomicBool::new(prune_on),
+            seqsigwit_keep_heights: AtomicU32::new(Self::SEQSIGWIT_KEEP_HEIGHTS),
             seqsigwit_window_dir_fresh: AtomicBool::new(false),
             ibd_mode: AtomicBool::new(false),
             seqsigwit_ram_threshold_bytes: AtomicU64::new(
@@ -1211,7 +1215,7 @@ impl Query {
             .unwrap_or_else(|_| self.store.txs.seqsigwit.body_logical_len());
         let keep = self
             .tip_height()
-            .map(|t| t.0.saturating_add(1).min(Self::SEQSIGWIT_KEEP_HEIGHTS))
+            .map(|t| t.0.saturating_add(1).min(self.seqsigwit_keep_heights()))
             .unwrap_or(0);
         rbitcoin_log::info!(
             "seqsigwit: cut the witness stem from {} to its header after keeping the last {keep} blocks",
@@ -1224,7 +1228,7 @@ impl Query {
     fn seqsigwit_keep_lo(&self, tip: u32) -> u32 {
         match self.pruneheight() {
             Some(ph) => ph.0.saturating_add(1),
-            None => tip.saturating_sub(Self::SEQSIGWIT_KEEP_HEIGHTS.saturating_sub(1)),
+            None => tip.saturating_sub(self.seqsigwit_keep_heights().saturating_sub(1)),
         }
     }
 
@@ -1605,13 +1609,35 @@ impl Query {
         Ok(())
     }
 
+    /// Floor and default disk keep, and the decoded RAM-window height cap.
     pub const SEQSIGWIT_KEEP_HEIGHTS: u32 = 288;
+    /// CLI warns above this many heights and still accepts the value.
+    pub const SEQSIGWIT_KEEP_HEIGHTS_WARN: u32 = 20160;
+
+    pub fn seqsigwit_keep_heights(&self) -> u32 {
+        self.seqsigwit_keep_heights
+            .load(AtomicOrdering::Acquire)
+            .max(Self::SEQSIGWIT_KEEP_HEIGHTS)
+    }
+
+    pub fn set_seqsigwit_keep_heights(&self, n: u32) -> Result<(), QueryError> {
+        if n < Self::SEQSIGWIT_KEEP_HEIGHTS {
+            return Err(StoreError::Layout(format!(
+                "prune-seqsigwit keep heights {n} is below {}",
+                Self::SEQSIGWIT_KEEP_HEIGHTS
+            )));
+        }
+        self.seqsigwit_keep_heights
+            .store(n, AtomicOrdering::Release);
+        Ok(())
+    }
 
     pub fn apply_prune_seqsigwit_tip(&self) -> Result<(), QueryError> {
         self.prune_seqsigwit_below(self.tip_height())
     }
 
-    /// Keep the last [`Self::SEQSIGWIT_KEEP_HEIGHTS`] heights at or below `tip`.
+    /// Keep the last [`Self::seqsigwit_keep_heights`] heights at or below `tip`.
+    /// A larger depth does not lower a watermark that already dropped witness.
     pub fn prune_seqsigwit_below(&self, tip: Option<Height>) -> Result<(), QueryError> {
         if !self.prune_seqsigwit() {
             return Ok(());
@@ -1619,12 +1645,13 @@ impl Query {
         let Some(tip) = tip else {
             return Ok(());
         };
-        // Tip 287 is heights 0..=287: the whole keep window, nothing dropped.
-        // Tip 288 is one past that, so height 0 is gone and the watermark is 0.
-        if tip.0 < Self::SEQSIGWIT_KEEP_HEIGHTS {
+        let keep = self.seqsigwit_keep_heights();
+        // Tip `keep - 1` is heights 0..=keep-1: the whole window, nothing dropped.
+        // Tip `keep` drops height 0 and the watermark is 0.
+        if tip.0 < keep {
             return Ok(());
         }
-        let next = tip.0 - Self::SEQSIGWIT_KEEP_HEIGHTS;
+        let next = tip.0 - keep;
         // A shorter fork must not ask for a spill that was already deleted.
         // Once a height is dropped it stays dropped.
         if self.pruneheight().is_some_and(|ph| next < ph.0) {

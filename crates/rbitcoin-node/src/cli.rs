@@ -383,7 +383,7 @@ pub fn operator_usage() -> String {
     [--i2p-sam [HOST:PORT]] [--i2p-accept-incoming] \\\n\
     [--electrum-listen ADDR] [--esplora-listen ADDR] [--electrum-onion[=0|1]] [--esplora-onion[=0|1]] [--electrum-i2p[=0|1]] [--esplora-i2p[=0|1]] [--health-listen [ADDR]] [--metrics] \\\n\
     [--sv2-tp-listen ADDR] [--sv2-tp-authority-sec KEY] [--sv2-tp-authority-sec-file PATH] [--sv2-tp-cert-validity SECS] [--sv2-tp-stale-grace SECS] [--sv2-tp-idle-timeout SECS] [--sv2-tp-fee-delta SATS] [--sv2-tp-template-interval SECS] [--sv2-tp-netgroup-sessions N] \\\n\
-    [--sh-index] [--block-filter-index] [--prune-seqsigwit] [--prune-seqsigwit-ram-threshold-bytes N] [--datadir-hdd] [--store-read-budget N] [--sp-tweaks] [--sp-tweaks-dust SATS] [--max-sh-creates N] [--heavy-sh-creates N] [--electrum-max-subs N] [--electrum-max-sp-subs N] [--electrum-idle-timeout SECS] [--esplora-max-inflight N] [--esplora-min-drain-rate BYTES] [--esplora-block-template] \\\n\
+    [--sh-index] [--block-filter-index] [--prune-seqsigwit] [--prune-seqsigwit-keep-heights N] [--prune-seqsigwit-ram-threshold-bytes N] [--datadir-hdd] [--store-read-budget N] [--sp-tweaks] [--sp-tweaks-dust SATS] [--max-sh-creates N] [--heavy-sh-creates N] [--electrum-max-subs N] [--electrum-max-sp-subs N] [--electrum-idle-timeout SECS] [--esplora-max-inflight N] [--esplora-min-drain-rate BYTES] [--esplora-block-template] \\\n\
     [--rpc] [--rpc-listen [ADDR]] [--rest] [--rpc-socket PATH] [--rpc-token-file PATH] [--rpc-cookie-file PATH] [--rpc-cookie-perms owner|group|all] [--rpc-work-queue N] [--rpc-client-version N] \\\n\
     [--milestone HEIGHT] \\\n\
     [--max-outbound N] [--max-inbound N] \\\n\
@@ -442,9 +442,12 @@ Trust-peer: --trust-peer ADDR (conf trustpeer=) dials only that address, the sam
 Scripthash: --sh-index (default off) builds Class B for Electrum/Esplora address history.\n\
 Block filters: --block-filter-index (default off) builds BIP158 basic filters. Independent of --sh-index.\n\
   Electrum/Esplora start without it; scripthash/address methods fail closed.\n\
-  --prune-seqsigwit keep witness only for the last 288 heights, in store/seqsigwit.window/{{height}}.bin plus a RAM cache.\n\
+  --prune-seqsigwit keep witness for a recent window, in store/seqsigwit.window/{{height}}.bin plus a RAM cache.\n\
     seqsigwit.body stays a header. Enabling the flag on an archive copies that window out and cuts the stem. Advertise NETWORK_LIMITED.\n\
     Unpruned nodes read seqsigwit.body. txout, input, txstat, and filters are not pruned.\n\
+  --prune-seqsigwit-keep-heights N how many recent heights stay (default 288, floor 288, no maximum;\n\
+    above 20160 warns and is still accepted). Growing N does not bring back a height already dropped.\n\
+    The decoded RAM cache stays at most 288 heights.\n\
   --prune-seqsigwit-ram-threshold-bytes N RAM cap for that cache (default 268435456; 0 keeps nothing in RAM).\n\
   --max-sh-creates N refuses an unpaged Electrum/Esplora join with more than N creates (default 10000; 0 = unlimited). A height-ascending page that closes before reading every create is still served, and so is a newest-first page of a script with no more creates than the page limit. Any other newest-first page, including the first page of a script above the cap, and a from_height window, take the cap: above it, Esplora answers 503.\n\
   --heavy-sh-creates N runs unpaged Electrum/Esplora joins with more than N creates one at a time across the node (default 10000; 0 = no limit). Lighter joins stay parallel.\n\
@@ -486,7 +489,7 @@ RPC: --rpc unix socket {{datadir}}/rpc.sock; --rpc-listen [ADDR] adds TCP (defau
 Cold files: --datadir-cold PATH puts append-only IBD files under PATH/store\n\
   (seqsigwit, txstat, input, and blockfilter / sp_tweaks once enabled).\n\
   Default (flag omitted): those files live under --datadir. --prune-seqsigwit\n\
-  is separate: witness lives only in the 288 hot height files, and seqsigwit.body stays a header.\n\
+  is separate: witness lives only in the hot height files, and seqsigwit.body stays a header.\n\
   --datadir-hdd says the main datadir is rotating media. The node does not probe the device. When --store-read-budget is omitted or 0, API store reads are limited to 1.\n\
   Default off keeps the SSD confirm schedule.\n\
 Conf: --conf FILE (snake_case key=value; CLI kebab overrides conf). See OPERATOR.md and docs/rpc.md.\n\

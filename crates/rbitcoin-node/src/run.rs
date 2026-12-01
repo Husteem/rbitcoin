@@ -2580,6 +2580,14 @@ pub fn apply_startup_index_mode(
     query.set_max_sh_creates(config.max_sh_creates);
     query.set_heavy_sh_creates(config.heavy_sh_creates);
     query.set_seqsigwit_ram_threshold_bytes(config.prune_seqsigwit_ram_threshold_bytes)?;
+    query.set_seqsigwit_keep_heights(config.prune_seqsigwit_keep_heights)?;
+    if config.prune_seqsigwit_keep_heights > rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS_WARN {
+        warn!(
+            "prune-seqsigwit keep heights {} is above {}; disk is the limit",
+            config.prune_seqsigwit_keep_heights,
+            rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS_WARN
+        );
+    }
     if !config.prune_seqsigwit && query.prune_seqsigwit() {
         return Err(NodeError::Config(
             "datadir is pruned-seqsigwit; restart with --prune-seqsigwit enabled".into(),

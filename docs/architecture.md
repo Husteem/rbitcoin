@@ -72,14 +72,14 @@ for unknown-height bodies (mark missing → re-getdata).
 | Concern | rbitcoin | Bitcoin Core (typical) |
 |---------|----------|------------------------|
 | Primary store | Class A/B/C tables. Bodies are pread/pwrite. `tx.head` open-tail lookup hops a private slot table. Sealed segments map `.fuse8` read-only. Page cache is the hot tier for bodies | `blocks/blk*.dat` + `undo` + LevelDB `chainstate` (UTXO) |
-| Historical block serve | **Reconstruct** from `txout` plus `seqsigwit`. `--prune-seqsigwit` keeps witness bytes only for the last 288 blocks ([`COMPAT.md`](../COMPAT.md)). Tip serve uses the body queue and peer wire | Serve raw blk files / undo |
+| Historical block serve | **Reconstruct** from `txout` plus `seqsigwit`. `--prune-seqsigwit` keeps witness bytes for the last `--prune-seqsigwit-keep-heights` blocks (default 288) ([`COMPAT.md`](../COMPAT.md)). Tip serve uses the body queue and peer wire | Serve raw blk files / undo |
 | Spentness | Annotations on create outputs (+ rare multi-list); no mutable UTXO set as truth | Coins view / UTXO mutations |
 | Concurrency during IBD | Fixed **roles** (one Class A appender, separate confirm pipeline); HWM publish order — **no map epochs** | More global chainstate coupling |
 | Transport | **BIP324 v2**; v1 only on a `--net-permission-bind v1@` listener for a local wallet indexer (own port, loopback or private address) | v1 + v2 |
 | Script verification | Pure Rust in-tree (`rbitcoin-consensus::script`) | libbitcoinconsensus / script interpreter in C++ |
 | Electrum | In-process and optional (`--sh-index`, default off). It can lag the tip | External (Fulcrum, ElectrumX, …) |
 | IBD vs “current” | Dedicated densify loop exits when the **connected work path** has no remainder and is at (or one chatter block from) the max peer height, or when a proved header walk has no connected peer that can extend it. Then `enter_tip_mode`. A restart whose confirmed tip is above genesis, already meets minimum chain work and `--max-tip-age` (default 24h), and whose header store has no heavier chain at any fork depth, enters tip follow without that loop. Peer-advertised height is not an input to that skip. After the switch, **relay-inhibited** is `--min-chain-work` + `--max-tip-age`. RPC `initialblockdownload` is the Core alias for that latch (not “still densifying”). The owner sentence is [`concurrency.md`](./concurrency.md). | Same header/block pipeline throughout. `IsInitialBlockDownload` latches false on min chain work + tip timestamp recency (`nMaxTipAge`). btcd and libbitcoin also latch on tip time, not an empty getdata set. |
-| Product scope | Full node plus Electrum and Esplora ([`COMPAT.md`](../COMPAT.md)). `--prune-seqsigwit` drops witness bytes outside a 288-block window. It is not Core `-prune`. No wallet and no GUI | Full Core product surface |
+| Product scope | Full node plus Electrum and Esplora ([`COMPAT.md`](../COMPAT.md)). `--prune-seqsigwit` drops witness bytes outside its keep window (default 288). It is not Core `-prune`. No wallet and no GUI | Full Core product surface |
 
 Product / wire intentional differences: [`COMPAT.md`](../COMPAT.md).
 

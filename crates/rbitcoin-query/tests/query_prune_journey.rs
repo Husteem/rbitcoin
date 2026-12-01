@@ -231,6 +231,41 @@ fn assert_witness_stem_cut(q: &Query) {
     );
 }
 
+/// A keep depth above 288 holds genesis at the tip where the default would drop it.
+/// Raising the depth after a drop does not lower the watermark. The decoded
+/// cache still evicts at 288 heights.
+#[test]
+fn keep_depth_above_the_floor_drops_later_and_does_not_restore() {
+    let err = {
+        let (_dir, q) = temp_query("prune-keep-floor");
+        q.set_seqsigwit_keep_heights(287).unwrap_err().to_string()
+    };
+    assert!(err.contains("below 288"), "{err}");
+
+    let (dir, q) = temp_query("prune-keep-wider");
+    q.set_seqsigwit_keep_heights(289).unwrap();
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 289, &[0x11], &mut hashes);
+    let tip = q.tip_height().unwrap().0;
+    assert_eq!(tip, 288);
+    assert_eq!(q.pruneheight(), None);
+    let genesis = q.block_tx_fks(Height(0)).unwrap()[0];
+    assert_eq!(witness_of(&q, genesis), vec![vec![0x11]]);
+    q.set_seqsigwit_keep_heights(288).unwrap();
+    q.apply_prune_seqsigwit_tip().unwrap();
+    let ph = q.pruneheight().unwrap().0;
+    assert_eq!(ph, 0);
+    let err = q.reconstruct_block_at_height(Height(0)).unwrap_err();
+    assert!(matches!(err, StoreError::Pruned { height: 0 }), "{err:?}");
+    q.set_seqsigwit_keep_heights(576).unwrap();
+    q.apply_prune_seqsigwit_tip().unwrap();
+    assert_eq!(q.pruneheight().unwrap().0, 0);
+    let err = q.reconstruct_block_at_height(Height(0)).unwrap_err();
+    assert!(matches!(err, StoreError::Pruned { height: 0 }), "{err:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Archive first, then enable prune. The keep window is copied out and the
 /// witness stem's allocated size returns to the header.
 #[test]

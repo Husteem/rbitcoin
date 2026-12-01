@@ -291,7 +291,7 @@ files the IBD pin path does not read under `PATH/store/` and writes
 and, once those indexes exist, `blockfilter.*` and `sp_tweaks.*`. Those
 are appends and keep no guard mark. Pin / SH /
 spend-annotate stay on the hot volume. `--prune-seqsigwit` is separate: witness
-for the last 288 heights is only `seqsigwit.window/{height}.bin` on the hot
+for the keep window (`--prune-seqsigwit-keep-heights`, default 288) is only `seqsigwit.window/{height}.bin` on the hot
 store, and the stem stays a header (an archive enable copies that window out
 and cuts it). `txout`, `txstat`, `input`, block filters, and tweaks are not pruned.
 

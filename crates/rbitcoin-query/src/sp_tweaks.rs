@@ -233,15 +233,17 @@ impl Query {
             next,
             self.tip_height().map(|h| h.0),
             self.pruneheight().map(|h| h.0),
+            self.seqsigwit_keep_heights(),
         ))
     }
 
     /// Height `prune_seqsigwit_below` will record for the current tip.
-    /// Tip 288 drops height 0. A shorter chain drops nothing.
+    /// Tip equal to the keep depth drops height 0. A shorter chain drops nothing.
     pub(crate) fn predicted_pruneheight(&self) -> Option<u32> {
         let tip = self.tip_height().map(|h| h.0)?;
-        if tip >= Self::SEQSIGWIT_KEEP_HEIGHTS {
-            Some(tip - Self::SEQSIGWIT_KEEP_HEIGHTS)
+        let keep = self.seqsigwit_keep_heights();
+        if tip >= keep {
+            Some(tip - keep)
         } else {
             None
         }
@@ -300,7 +302,7 @@ impl Query {
 
     /// Prune height the tweak gate should trust.
     ///
-    /// `None` after the stem is already cut, on a tip of at least 288, is
+    /// `None` after the stem is already cut, on a tip at least the keep depth, is
     /// the crash between that cut and the sidecar write when the window file
     /// is gone. Those heights are gone. A held prune keeps that file and has
     /// dropped nothing. A shorter chain really has dropped nothing.
@@ -312,11 +314,12 @@ impl Query {
             return None;
         }
         let tip = self.tip_height()?.0;
-        if tip < Self::SEQSIGWIT_KEEP_HEIGHTS {
+        let keep = self.seqsigwit_keep_heights();
+        if tip < keep {
             return None;
         }
         let txs = &self.store.txs;
-        let predicted = tip - Self::SEQSIGWIT_KEEP_HEIGHTS;
+        let predicted = tip - keep;
         if txs.seqsigwit_loc.count() < txs.count() && !self.unset_prune_is_held(predicted) {
             Some(predicted)
         } else {
@@ -349,10 +352,11 @@ impl Query {
         let Some(tip) = tip else {
             return Ok(false);
         };
-        if tip.0 < Self::SEQSIGWIT_KEEP_HEIGHTS {
+        let keep = self.seqsigwit_keep_heights();
+        if tip.0 < keep {
             return Ok(false);
         }
-        let next_ph = tip.0 - Self::SEQSIGWIT_KEEP_HEIGHTS;
+        let next_ph = tip.0 - keep;
         if self.pruneheight().is_some_and(|ph| next_ph < ph.0) {
             return Ok(false);
         }
@@ -412,13 +416,14 @@ impl SpTweaksOmitWarning {
 
 /// Blocks that can still be confirmed with `--sp-tweaks` off.
 ///
-/// A caught-up index (`next = tip + 1`, prune height `tip - 288`) has 288.
-/// The next block after that makes `next <= pruneheight`. Nothing dropped
-/// (`pruneheight` none) stays resumable through tip `next + 287`.
+/// A caught-up index (`next = tip + 1`, prune height `tip - keep`) has `keep`
+/// blocks left. The next block after that makes `next <= pruneheight`. Nothing
+/// dropped (`pruneheight` none) stays resumable through tip `next + keep - 1`.
 pub fn sp_tweaks_omit_warning(
     next: u32,
     tip: Option<u32>,
     pruneheight: Option<u32>,
+    keep: u32,
 ) -> SpTweaksOmitWarning {
     if let Some(ph) = pruneheight {
         if next <= ph {
@@ -427,9 +432,10 @@ pub fn sp_tweaks_omit_warning(
         return SpTweaksOmitWarning::BlocksLeft(next - ph - 1);
     }
     let Some(tip) = tip else {
-        return SpTweaksOmitWarning::BlocksLeft(next.saturating_add(288));
+        return SpTweaksOmitWarning::BlocksLeft(next.saturating_add(keep));
     };
-    SpTweaksOmitWarning::BlocksLeft(next.saturating_add(287).saturating_sub(tip))
+    let slack = keep.saturating_sub(1);
+    SpTweaksOmitWarning::BlocksLeft(next.saturating_add(slack).saturating_sub(tip))
 }
 
 impl Query {

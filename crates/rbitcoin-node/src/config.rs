@@ -477,8 +477,11 @@ pub struct NodeConfig {
     pub sh_auto_rebuild: bool,
     /// Build BIP158 basic block filters. Default **off**. Independent of `shindex`.
     pub block_filter_index: bool,
-    /// Drop Class A seqsigwit below a 288-height watermark (`NETWORK_LIMITED`).
+    /// Drop Class A seqsigwit below a keep-depth watermark (`NETWORK_LIMITED`).
     pub prune_seqsigwit: bool,
+    /// Heights of witness kept when [`Self::prune_seqsigwit`] is on.
+    /// Floor and default [`rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS`].
+    pub prune_seqsigwit_keep_heights: u32,
     /// Main datadir is rotating media (`--datadir-hdd`). Default off.
     pub datadir_hdd: bool,
     /// RAM cap for the prune witness window. `0` keeps nothing in RAM.
@@ -668,6 +671,7 @@ impl Default for NodeConfig {
             sh_auto_rebuild: true,
             block_filter_index: false,
             prune_seqsigwit: false,
+            prune_seqsigwit_keep_heights: rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS,
             datadir_hdd: false,
             prune_seqsigwit_ram_threshold_bytes: 256 * 1024 * 1024,
             bq_assign_stop_bytes: rbitcoin_query::BQ_ASSIGN_STOP_BYTES,
@@ -1700,6 +1704,18 @@ impl NodeConfig {
             "sh_index" => self.shindex = conf_bool("sh_index", val)?,
             "block_filter_index" => self.block_filter_index = conf_bool("block_filter_index", val)?,
             "prune_seqsigwit" => self.prune_seqsigwit = conf_bool("prune_seqsigwit", val)?,
+            "prune_seqsigwit_keep_heights" => {
+                let n: u32 = val.parse().map_err(|e| {
+                    NodeError::Config(format!("conf prune_seqsigwit_keep_heights: {e}"))
+                })?;
+                let floor = rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS;
+                if n < floor {
+                    return Err(NodeError::Config(format!(
+                        "conf prune_seqsigwit_keep_heights: {n} is below {floor}"
+                    )));
+                }
+                self.prune_seqsigwit_keep_heights = n;
+            }
             "datadir_hdd" => self.datadir_hdd = conf_bool("datadir_hdd", val)?,
             "prune_seqsigwit_ram_threshold_bytes" => {
                 self.prune_seqsigwit_ram_threshold_bytes = val.parse().map_err(|e| {

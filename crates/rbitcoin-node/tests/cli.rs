@@ -148,6 +148,7 @@ fn operator_conf_and_argv() {
         "--sh-index",
         "--block-filter-index",
         "--prune-seqsigwit",
+        "--prune-seqsigwit-keep-heights",
         "--datadir-hdd",
         "--prune-seqsigwit-ram-threshold-bytes",
         "--sp-tweaks",
@@ -483,6 +484,21 @@ fn operator_conf_and_argv() {
     ]);
     assert!(pruned.prune_seqsigwit);
     assert_eq!(pruned.prune_seqsigwit_ram_threshold_bytes, 4096);
+    assert_eq!(
+        pruned.prune_seqsigwit_keep_heights,
+        rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS
+    );
+    let wider = ready_config(["rbitcoin-node", "--prune-seqsigwit-keep-heights=576"]);
+    assert_eq!(wider.prune_seqsigwit_keep_heights, 576);
+    match operator_config_from_args(
+        ["rbitcoin-node", "--prune-seqsigwit-keep-heights=287"],
+        &NodeEnv::default(),
+    ) {
+        Err(code) => assert_exit(code, ExitCode::from(2)),
+        Ok(other) => panic!("keep heights below the floor assembled: {other:?}"),
+    }
+    let high = ready_config(["rbitcoin-node", "--prune-seqsigwit-keep-heights=20161"]);
+    assert_eq!(high.prune_seqsigwit_keep_heights, 20161);
     assert!(!ready_config(["rbitcoin-node"]).datadir_hdd);
     assert!(ready_config(["rbitcoin-node", "--datadir-hdd"]).datadir_hdd);
     let mut hdd_conf = NodeConfig::default();
