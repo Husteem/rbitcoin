@@ -1114,6 +1114,105 @@ fn restart_seals_a_pruned_tweak_gap_before_the_prune_height_advances() {
     let _ = std::fs::remove_dir_all(&path);
 }
 
+/// Startup has to apply the keep depth before it prunes. Tip 288 with the
+/// default depth drops genesis. Depth 576 still holds it.
+#[test]
+fn startup_keep_depth_is_applied_before_the_prune_advance() {
+    use rbitcoin_primitives::{Fk, Height};
+    use rbitcoin_query::testutil::FixtureChain;
+    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
+
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-keep-before-prune");
+    q.enter_direct_index_mode_sh(false).unwrap();
+    let mut prev = Fk::NULL;
+    let mut parent_hash: Option<[u8; 32]> = None;
+    let tip = rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS;
+    for h in 0..=tip {
+        let version = 1i32;
+        let timestamp = h + 1;
+        let bits = 0x207fffff;
+        let nonce = h;
+        let mut merkle = [0u8; 32];
+        merkle[0..4].copy_from_slice(&h.to_le_bytes());
+        merkle[4] = 0xab;
+        let hash = match parent_hash {
+            None => merkle,
+            Some(ph) => {
+                rbitcoin_store::block_header_hash(version, &ph, &merkle, timestamp, bits, nonce)
+            }
+        };
+        let mut header = HeaderRecord {
+            prev_fk: prev,
+            version,
+            timestamp,
+            bits,
+            nonce,
+            merkle_root: merkle,
+            hash,
+            size: 0,
+            weight: 0,
+        };
+        if h > 0 {
+            header.merkle_root = {
+                let mut txid = [0u8; 32];
+                txid[0..4].copy_from_slice(&h.to_le_bytes());
+                txid[31] = 0xcb;
+                txid
+            };
+            let ph = parent_hash.expect("parent");
+            header.hash = rbitcoin_store::block_header_hash(
+                version,
+                &ph,
+                &header.merkle_root,
+                timestamp,
+                bits,
+                nonce,
+            );
+        }
+        let mut txid = [0u8; 32];
+        txid[0..4].copy_from_slice(&h.to_le_bytes());
+        txid[31] = 0xcb;
+        let ta = rbitcoin_query::TxApply {
+            tx: TxRecord {
+                txid,
+                version: 1,
+                locktime: 0,
+                input_count: 1,
+                output_count: 1,
+            },
+            inputs: vec![InputRecord {
+                prev_txid: [0u8; 32],
+                parent: rbitcoin_store::InputParent::Coinbase,
+                sequence: u32::MAX,
+                script_sig: h.to_le_bytes().to_vec(),
+                witness: vec![vec![0x11]],
+            }],
+            outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
+        };
+        parent_hash = Some(header.hash);
+        prev = q.connect_block(Height(h), &header, &[ta]).unwrap();
+    }
+    q.join_tip_flush().unwrap();
+    assert_eq!(q.tip_height(), Some(Height(tip)));
+    let cfg = ready_config([
+        "rbitcoin-node",
+        "--network",
+        "regtest",
+        "--prune-seqsigwit",
+        "--prune-seqsigwit-keep-heights",
+        "576",
+    ]);
+    rbitcoin_node::run::apply_startup_index_mode(&q, &cfg, 0).unwrap();
+    assert_eq!(q.seqsigwit_keep_heights(), 576);
+    assert_eq!(q.pruneheight(), None);
+    let genesis = q.block_tx_fks(Height(0)).unwrap()[0];
+    let tx = q.get_tx(genesis).unwrap();
+    let input = q.tx_input_at_fk(genesis, &tx, 0).unwrap();
+    assert_eq!(input.witness, vec![vec![0x11]]);
+    drop(q);
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
 /// RPC binds only after catch-up, so a bad `--rpc-cookie-file` must fail
 /// the launch rather than surface as a warning after IBD.
 #[test]
