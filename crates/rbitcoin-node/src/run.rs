@@ -2570,7 +2570,9 @@ fn startup_seqsigwit_keep(
     taproot_height: u32,
 ) -> Result<(), NodeError> {
     query.set_seqsigwit_keep_heights(config.prune_seqsigwit_keep_heights)?;
-    if config.prune_seqsigwit_keep_heights > rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS_WARN {
+    if config.prune_seqsigwit
+        && config.prune_seqsigwit_keep_heights > rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS_WARN
+    {
         warn!(
             "prune-seqsigwit keep heights {} is above {}; disk is the limit",
             config.prune_seqsigwit_keep_heights,

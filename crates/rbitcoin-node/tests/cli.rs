@@ -1398,6 +1398,50 @@ fn startup_without_prune_does_not_cut_an_unfinished_wider_window() {
     let _ = std::fs::remove_dir_all(&path);
 }
 
+/// The disk warning is for a start that will prune. A keep flag with prune
+/// off is stored and reported, and it does not warn about disk.
+#[test]
+fn startup_warns_about_keep_disk_only_when_prune_is_on() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-keep-warn");
+    let high = (rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS_WARN + 1).to_string();
+    let off = ready_config([
+        "rbitcoin-node",
+        "--network",
+        "regtest",
+        "--prune-seqsigwit-keep-heights",
+        high.as_str(),
+    ]);
+    rbitcoin_log::capture_logs(true);
+    rbitcoin_node::run::apply_startup_index_mode(&q, &off, 0).unwrap();
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert!(
+        !logs
+            .iter()
+            .any(|(_, line)| line.contains("disk is the limit")),
+        "prune is off, so the keep is not using disk: {logs:?}"
+    );
+    let on = ready_config([
+        "rbitcoin-node",
+        "--network",
+        "regtest",
+        "--prune-seqsigwit",
+        "--prune-seqsigwit-keep-heights",
+        high.as_str(),
+    ]);
+    rbitcoin_log::capture_logs(true);
+    rbitcoin_node::run::apply_startup_index_mode(&q, &on, 0).unwrap();
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert!(
+        logs.iter()
+            .any(|(_, line)| line.contains("disk is the limit")),
+        "{logs:?}"
+    );
+    drop(q);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The sidecar can say nothing was dropped while the witness stem still
 /// names every row: the process died after that write and before the cut.
 /// A later start with tweaks and a shorter keep has to refuse before it
