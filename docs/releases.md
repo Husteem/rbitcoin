@@ -86,8 +86,7 @@ GitHub merge creates the ship SHA. The tag must point at **that** SHA, not
 the topic-branch tip (squash/rebase would move it). Closest sequence:
 
 1. Version-bump PR reaches required checks **plus** `release-extra`
-   (below). On a ship PR that includes `consensus-spec`: a tag that fails
-   it does not publish, and its version is then spent.
+   (below), including `consensus-spec` on a ship PR.
 2. Merge (`gh pr merge --merge` — merge commit, not squash).
 3. **Immediately** tag `vX.Y.Z` on `mergeCommit.oid` and push **only the
    tag** (`./scripts/release.sh --tag-only` or `./scripts/release-post.sh`).
@@ -161,6 +160,15 @@ emulation) and `sha256sum -c`s them first.
 `workflow_dispatch` without **nightly** runs both builds and both smoke
 legs and never publishes. If `docker-publish` fails after a good Release, rerun that job:
 the same tag gives the same platform manifests.
+
+If a gate fails after the tag is pushed, rerun the original tag workflow
+for a transient failure. If the fix needs a code change, keep the spent
+tag at its original commit and ship the fix under a higher version.
+`docker-tags.sh` ranks all Git release tags, including unpublished ones.
+A successful lower release still gets its exact `X.Y.Z` image tag. Only
+the highest tag overall can move `latest`, and only the highest patch on
+each line can move `X.Y`. Until an eligible version publishes, use the
+exact image tag for the release you need.
 
 ### Nightly image
 
