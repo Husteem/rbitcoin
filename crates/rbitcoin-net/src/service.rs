@@ -828,7 +828,7 @@ pub async fn prepare_outbound_session(
     }
     let connect = async {
         match &peer {
-            DialTarget::Socket(_) => dialer.connect_peer(peer_net).await,
+            DialTarget::Socket(_) => dialer.connect_net(peer_net).await,
             DialTarget::Domain { host, port } => dialer.connect_domain(host, *port).await,
         }
     };
@@ -850,8 +850,13 @@ pub async fn prepare_outbound_session(
         net: peer_net,
         addrbind: bind,
     };
+    let socket = stream.into_std()?;
+    socket.set_nonblocking(true)?;
+    let tcp_shutdown = socket.try_clone()?;
+    let stream = tokio::net::TcpStream::from_std(socket)?;
     let provisional = peers.register_connecting_endpoint(endpoint.clone(), false, typ);
     let provisional_id = provisional.id;
+    provisional.attach_tcp_shutdown(tcp_shutdown);
     let handshake = connect_and_handshake_timed(
         HANDSHAKE_TIMEOUT,
         stream,

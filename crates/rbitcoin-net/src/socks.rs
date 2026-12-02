@@ -121,13 +121,15 @@ impl NetProxies {
 /// queues inside Tor for longer than a clearnet RTT.
 const SOCKS_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// I2P STREAM CONNECT waits on tunnel + leaseset lookup.
-const I2P_CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
+const I2P_CONNECT_TIMEOUT: Duration = crate::i2p_sam::SAM_REPLY_TIMEOUT
+    .saturating_mul(2)
+    .saturating_add(crate::peer::HANDSHAKE_TIMEOUT);
 
 impl Dialer {
     /// Dial bound for `addr` over this dialer: `base` for a direct socket,
     /// at least the production SOCKS floor (30s) through a proxy, at least
-    /// 90s for I2P. A floor lowered under that 30s is the bound itself, so
+    /// the two SAM operation bounds plus BIP324 for I2P. A floor lowered
+    /// under that 30s is the bound itself, so
     /// a stalled-proxy test does not also wait out `base`.
     ///
     /// IBD `dial_batch` and tip-follow wrap connect and handshake in this one
@@ -265,7 +267,7 @@ impl Dialer {
                 let Some(proxy) = proxy else {
                     let mut addrs = tokio::net::lookup_host((host, port)).await?;
                     let addr = addrs.next().ok_or(NetError::Protocol("dns lookup empty"))?;
-                    return self.connect_peer(crate::NetAddr::from_socket(addr)).await;
+                    return self.connect_net(crate::NetAddr::from_socket(addr)).await;
                 };
                 let creds = Self::dial_creds(*randomize, shared_creds.as_ref());
                 socks5_connect_domain(*proxy, host, port, creds.as_ref()).await
@@ -300,12 +302,8 @@ impl Dialer {
         }
     }
 
-    pub async fn connect_net(&self, addr: crate::NetAddr) -> Result<PeerConnection, NetError> {
-        self.connect_peer(addr).await
-    }
-
     /// Dial a peer while retaining the authenticated SAM source when present.
-    pub async fn connect_peer(&self, addr: crate::NetAddr) -> Result<PeerConnection, NetError> {
+    pub async fn connect_net(&self, addr: crate::NetAddr) -> Result<PeerConnection, NetError> {
         let stream = match addr {
             crate::NetAddr::Ip(s) => self.connect(s).await,
             crate::NetAddr::Onion { port, .. } | crate::NetAddr::Name { port, .. } => {

@@ -1637,6 +1637,45 @@ async fn normal_i2p_outbound_owns_transient_control_through_session_exit() {
         "session exit closes transient control while its node keeper is still alive"
     );
     assert!(node.peers.get(id).is_none());
+    let preparing = tokio::spawn(prepare_outbound_session(
+        DialTarget::from_net(remote),
+        None,
+        Magic::REGTEST,
+        node.local_addr,
+        node.hub.clone(),
+        node.peers.clone(),
+        node.user_agent.clone(),
+        node.follow_live.clone(),
+        PeerConnType::Manual,
+        Dialer::Direct,
+    ));
+    let (mut control, _) = command(&router, "SESSION CREATE ").await;
+    session_ok(&mut control, &own_key).await;
+    let (mut data, _) = command(&router, "STREAM CONNECT ").await;
+    write_line(&mut data, "STREAM STATUS RESULT=OK")
+        .await
+        .unwrap();
+    let id = local_io(async {
+        loop {
+            if let Some(row) = node
+                .peers
+                .snapshot()
+                .into_iter()
+                .find(|row| row.net == remote)
+            {
+                assert!(!row.handshake_complete);
+                break row.id;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(node.peers.is_own_address(own));
+    assert!(node.peers.disconnect_id(id));
+    local_io(data.read_to_end(&mut Vec::new())).await.unwrap();
+    assert_eq!(local_io(control.read(&mut [0])).await.unwrap(), 0);
+    assert!(local_io(preparing).await.unwrap().is_err());
+    assert!(!node.peers.is_own_address(own));
     node.shutdown().await;
     drop(keeper);
     clear_installed();

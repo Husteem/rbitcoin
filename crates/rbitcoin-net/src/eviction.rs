@@ -251,8 +251,3 @@ pub fn evict_net(
         crate::NetAddr::Name { .. } => EvictNet::Other,
     }
 }
-
-/// Stable netgroup key for eviction: [`crate::netgroup::netgroup`] without asmap.
-pub fn eviction_netgroup(addr: std::net::SocketAddr) -> u64 {
-    crate::netgroup::netgroup(addr, None)
-}

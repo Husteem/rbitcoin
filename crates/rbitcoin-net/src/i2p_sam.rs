@@ -436,7 +436,7 @@ impl I2pKeeper {
 }
 
 /// SAM replies can take minutes while the router builds tunnels (Core's reply bound).
-const SAM_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+pub(crate) const SAM_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 /// Once an incoming header starts, a peer must finish that one line promptly.
 const SAM_PEER_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 

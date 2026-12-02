@@ -52,9 +52,9 @@ fn overlay_and_socks_connects_outlast_a_direct_one() {
     assert_eq!(proxied.connect_timeout(ip, base), socks);
     assert_eq!(onion_only.connect_timeout(onion, base), socks);
     assert_eq!(proxied.connect_timeout(onion, base), socks);
-    assert_eq!(direct.connect_timeout(i2p, base), Duration::from_secs(90));
-    assert_eq!(proxied.connect_timeout(i2p, base), Duration::from_secs(90));
-    let long = Duration::from_secs(120);
+    assert_eq!(direct.connect_timeout(i2p, base), Duration::from_secs(420));
+    assert_eq!(proxied.connect_timeout(i2p, base), Duration::from_secs(420));
+    let long = Duration::from_secs(600);
     assert_eq!(proxied.connect_timeout(ip, long), long);
     assert_eq!(proxied.connect_timeout(i2p, long), long);
     let lowered = proxied.with_connect_floor(Duration::from_secs(2));

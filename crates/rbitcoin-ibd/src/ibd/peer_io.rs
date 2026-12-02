@@ -1396,7 +1396,7 @@ pub async fn spawn_peer(
             return Err(NetError::Consensus(msg));
         }
     }
-    let connection = dialer.connect_peer(addr).await?;
+    let connection = dialer.connect_net(addr).await?;
     let sam_session = connection.session;
     let mut stream = connection.stream;
     let reporting = perms

@@ -3419,15 +3419,14 @@ async fn node_listen_and_exit() {
         assert!(err.contains(want), "{err}");
     }
 
-    // RPC binds after Electrum. Its failure still tears the run down, so the
-    // Electrum port is closed once run_p2p returns, and the run never counts
-    // as started for `--startup-notify`.
+    // A failed RPC bind leaves wallet ports closed and never reports startup.
     let electrum_published = dir.join("run").join("electrum.addr");
     let _ = std::fs::remove_file(&electrum_published);
     let notified = dir.join("startup-notified");
+    let electrum_addr = ephemeral_addr();
     let mut cfg = listen_and_exit_cfg(&dir);
     cfg.shindex = true;
-    cfg.listen.electrum = Some("127.0.0.1:0".parse().unwrap());
+    cfg.listen.electrum = Some(electrum_addr);
     cfg.rpc.listen = Some(taken);
     cfg.startup_notify = Some(format!("touch '{}'", notified.display()));
     let err = start_and_exit(cfg)
@@ -3435,7 +3434,7 @@ async fn node_listen_and_exit() {
         .expect_err("held rpc port")
         .to_string();
     assert!(err.contains("rpc start: rpc bind"), "{err}");
-    let electrum_addr = published_listener(&dir, "electrum").await;
+    assert!(!electrum_published.exists());
     assert!(
         TcpStream::connect(electrum_addr).await.is_err(),
         "electrum still accepts after the failed start"
@@ -4356,6 +4355,195 @@ async fn rpc_disconnect_closes_native_i2p_while_ibd_bip324_is_pending() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn native_i2p_rpc_stop_cancels_pending_ibd_setup_and_handshake() {
+    use rbitcoin_net::i2p_sam::{write_line, SamControl};
+
+    let _installed = P2P_SAM_GATE.lock().await;
+    for stage in ["hello", "session", "bip324", "disconnect"] {
+        let td = TestDatadir::new().unwrap();
+        rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
+        let router = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rpc = ephemeral_addr();
+        let mut cfg = listen_and_exit_cfg(&td.path());
+        cfg.apply_kv("listen", "0").unwrap();
+        cfg.listen.i2p_sam = Some(router.local_addr().unwrap());
+        cfg.listen.connect =
+            vec![rbitcoin_net::i2p_sam::i2p_addr_from_sam_b64(&fake_i2p_destination(2)).unwrap()];
+        if stage == "disconnect" {
+            cfg.listen.connect.clear();
+        }
+        cfg.rpc.listen = Some(rpc);
+        cfg.max_run_secs = None;
+        let mut node = spawn_run_p2p(cfg);
+        wait_listeners(&[rpc]).await;
+        if stage == "disconnect" {
+            let remote =
+                rbitcoin_net::i2p_sam::i2p_addr_from_sam_b64(&fake_i2p_destination(2)).unwrap();
+            let dialed = jsonrpc(rpc, "addnode", json!([remote.to_string(), "onetry"])).await;
+            assert!(dialed["error"].is_null(), "{dialed}");
+        }
+        let (mut control, _) = tokio::time::timeout(Duration::from_secs(5), router.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut lines = SamControl::default();
+        assert!(lines
+            .read_line(&mut control)
+            .await
+            .unwrap()
+            .starts_with("HELLO "));
+        let mut data = None;
+        if stage != "hello" {
+            write_line(&mut control, "HELLO REPLY RESULT=OK VERSION=3.3")
+                .await
+                .unwrap();
+            assert!(lines
+                .read_line(&mut control)
+                .await
+                .unwrap()
+                .starts_with("SESSION CREATE "));
+        }
+        if matches!(stage, "bip324" | "disconnect") {
+            write_line(
+                &mut control,
+                &format!(
+                    "SESSION STATUS RESULT=OK DESTINATION={}",
+                    fake_i2p_destination(1)
+                ),
+            )
+            .await
+            .unwrap();
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), router.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut lines = SamControl::default();
+            assert!(lines
+                .read_line(&mut stream)
+                .await
+                .unwrap()
+                .starts_with("HELLO "));
+            write_line(&mut stream, "HELLO REPLY RESULT=OK VERSION=3.3")
+                .await
+                .unwrap();
+            assert!(lines
+                .read_line(&mut stream)
+                .await
+                .unwrap()
+                .starts_with("STREAM CONNECT "));
+            write_line(&mut stream, "STREAM STATUS RESULT=OK")
+                .await
+                .unwrap();
+            native_i2p_peer(
+                rpc,
+                rbitcoin_net::i2p_sam::i2p_addr_from_sam_b64(&fake_i2p_destination(2)).unwrap(),
+                false,
+            )
+            .await;
+            data = Some(stream);
+        }
+        if stage == "disconnect" {
+            let remote =
+                rbitcoin_net::i2p_sam::i2p_addr_from_sam_b64(&fake_i2p_destination(2)).unwrap();
+            let row = native_i2p_peer(rpc, remote, false).await;
+            let disconnected = jsonrpc(rpc, "disconnectnode", json!(["", row["id"]])).await;
+            assert!(disconnected["error"].is_null(), "{disconnected}");
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                data.as_mut().unwrap().read_to_end(&mut Vec::new()),
+            )
+            .await
+            .expect("disconnectnode closes pending BIP324 data")
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), control.read_to_end(&mut Vec::new()))
+                .await
+                .expect("disconnectnode releases transient control")
+                .unwrap();
+            stop_run_p2p(rpc, node).await;
+            continue;
+        }
+        let stopped = jsonrpc(rpc, "stop", json!([])).await;
+        assert!(stopped["error"].is_null(), "{stopped}");
+        let exited = tokio::time::timeout(Duration::from_secs(3), &mut node).await;
+        if exited.is_err() {
+            // Release the failing implementation before asserting, so its node is reaped.
+            if let Some(stream) = data.as_mut() {
+                let _ = stream.shutdown().await;
+            }
+            let _ = write_line(&mut control, "SESSION STATUS RESULT=I2P_ERROR").await;
+            tokio::time::timeout(Duration::from_secs(5), &mut node)
+                .await
+                .expect("released failed node exits")
+                .unwrap()
+                .unwrap();
+        }
+        assert!(exited.is_ok(), "RPC stop must cancel pending I2P {stage}");
+        exited.unwrap().unwrap().unwrap();
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), control.read_to_end(&mut received))
+            .await
+            .expect("stop closes the SAM control socket")
+            .unwrap();
+        if let Some(mut stream) = data {
+            tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut Vec::new()))
+                .await
+                .expect("stop closes the BIP324 data socket")
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_i2p_rpc_precedes_capped_dials_and_durable_tip_restart() {
+    use rbitcoin_net::i2p_sam::{write_line, SamControl};
+
+    let _installed = P2P_SAM_GATE.lock().await;
+    for durable in [false, true] {
+        let td = TestDatadir::new().unwrap();
+        rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
+        let rpc = ephemeral_addr();
+        let mut cfg = listen_and_exit_cfg(&td.path());
+        cfg.apply_kv("listen", "0").unwrap();
+        cfg.shindex = durable;
+        cfg.rpc.listen = Some(rpc);
+        cfg.max_run_secs = Some(60);
+        if durable {
+            let node = spawn_run_p2p(cfg.clone());
+            wait_listeners(&[rpc]).await;
+            let generated = jsonrpc(rpc, "generatetodescriptor", json!([1, "raw(51)"])).await;
+            assert!(generated["error"].is_null(), "{generated}");
+            stop_run_p2p(rpc, node).await;
+            cfg.max_run_secs = None;
+        }
+        let router = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        cfg.listen.i2p_sam = Some(router.local_addr().unwrap());
+        cfg.listen.connect =
+            vec![rbitcoin_net::i2p_sam::i2p_addr_from_sam_b64(&fake_i2p_destination(2)).unwrap()];
+        let node = spawn_run_p2p(cfg);
+        let (mut control, _) = tokio::time::timeout(Duration::from_secs(5), router.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(SamControl::default()
+            .read_line(&mut control)
+            .await
+            .unwrap()
+            .starts_with("HELLO "));
+        let available = tokio::time::timeout(Duration::from_secs(3), wait_listeners(&[rpc])).await;
+        // Also let the pre-fix node reach cleanup after its missing early-RPC witness.
+        write_line(&mut control, "HELLO REPLY RESULT=I2P_ERROR")
+            .await
+            .unwrap();
+        wait_listeners(&[rpc]).await;
+        stop_run_p2p(rpc, node).await;
+        assert!(
+            available.is_ok(),
+            "SAM must not block RPC (durable tip={durable})"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn outgoing_only_i2p_does_not_wait_for_sam_before_rpc_startup() {
     use rbitcoin_net::i2p_sam::{write_line, SamControl};
 
@@ -4370,27 +4558,30 @@ async fn outgoing_only_i2p_does_not_wait_for_sam_before_rpc_startup() {
     cfg.listen.i2p_accept_incoming = false;
     cfg.rpc.listen = Some(rpc);
     cfg.max_run_secs = Some(60);
-    let mut node = spawn_run_p2p(cfg);
+    let node = spawn_run_p2p(cfg);
     let available = tokio::time::timeout(Duration::from_secs(3), wait_listeners(&[rpc])).await;
     if available.is_err() {
         // Release the old synchronous setup before reporting the behavioral failure.
-        let (mut control, _) = router.accept().await.unwrap();
-        let hello = SamControl::default().read_line(&mut control).await.unwrap();
-        assert!(hello.starts_with("HELLO VERSION "));
-        write_line(&mut control, "HELLO REPLY RESULT=I2P_ERROR")
-            .await
-            .unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(5), &mut node).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            let (mut control, _) = router.accept().await.unwrap();
+            let hello = SamControl::default().read_line(&mut control).await.unwrap();
+            assert!(hello.starts_with("HELLO VERSION "));
+            write_line(&mut control, "HELLO REPLY RESULT=I2P_ERROR")
+                .await
+                .unwrap();
+        })
+        .await;
     }
-    assert!(
-        available.is_ok(),
-        "outgoing-only SAM setup blocked ordinary RPC"
-    );
+    wait_listeners(&[rpc]).await;
     native_i2p_readiness(rpc, false).await;
     assert!(!td.path().join("i2p/p2p.priv").exists());
     tokio::time::timeout(Duration::from_secs(5), stop_run_p2p(rpc, node))
         .await
         .expect("outgoing-only SAM does not delay RPC shutdown");
+    assert!(
+        available.is_ok(),
+        "outgoing-only SAM setup blocked ordinary RPC"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5088,7 +5279,18 @@ async fn tor_control_onion_lifecycle() {
     cfg.max_run_secs = Some(60);
     let node = spawn_run_p2p(cfg);
     wait_listeners(&[electrum, esplora, rpc]).await;
-    let info = native_i2p_readiness(rpc, true).await;
+    native_i2p_readiness(rpc, true).await;
+    let info = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let info = jsonrpc(rpc, "getnetworkinfo", json!([])).await;
+            if info["result"]["localaddresses"].as_array().unwrap().len() == 4 {
+                break info;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("all wallet and P2P overlay addresses are published");
     let local: Vec<(String, u64)> = info["result"]["localaddresses"]
         .as_array()
         .unwrap_or_else(|| panic!("{info}"))

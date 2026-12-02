@@ -311,7 +311,7 @@ pub async fn dial_batch(
         overlay_live,
     ));
     out.attempted = candidates.clone();
-    let mut handles = Vec::new();
+    let mut handles = tokio::task::JoinSet::new();
     for addr in candidates {
         if cancelled() {
             break;
@@ -330,7 +330,7 @@ pub async fn dial_batch(
         let dialer = dialer.clone();
         let to = dialer.connect_timeout(addr, connect_timeout);
         let dial_perms = perms.clone();
-        handles.push(tokio::spawn(async move {
+        handles.spawn(async move {
             let fut = spawn_peer(
                 id, addr, magic, local_addr, tip_h, sinks, dialer, dial_perms, conn_type,
             );
@@ -347,14 +347,19 @@ pub async fn dial_batch(
                     format!("connect timeout ({to:?})"),
                 )),
             }
-        }));
+        });
     }
-    for h in handles {
+    while !handles.is_empty() {
         if cancelled() {
-            h.abort();
-            continue;
+            handles.abort_all();
+            while handles.join_next().await.is_some() {}
+            break;
         }
-        match h.await {
+        let result = tokio::select! {
+            result = handles.join_next() => result.expect("dial tasks remain"),
+            () = tokio::time::sleep(Duration::from_millis(50)), if cancel.is_some() => continue,
+        };
+        match result {
             Ok(Ok(slot)) => out.slots.push(slot),
             Ok(Err((id, addr, kind, reason))) => {
                 warn!("ibd: peer[{id}] {addr} failed: {reason}");

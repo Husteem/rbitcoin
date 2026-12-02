@@ -1142,16 +1142,14 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             .is_tip(),
         config.max_run_secs,
     );
-    // A peerless catch-up can wait indefinitely. Bring RPC up first so
-    // `stop`, `addnode`, and status calls still work while it waits.
-    if matches!(peerless, Peerless::Redial { .. }) && !shutdown.requested() {
+    if !shutdown.requested() {
         rpc_handle =
             shutdown.or_fail(start_rpc_listener(&config, &node, &mempool, &shared_peers).await);
         if let Some(h) = &rpc_handle {
             let stop = Arc::clone(&h.stop);
             let sd = Arc::clone(&shutdown);
             tokio::spawn(async move {
-                while !stop.load(Ordering::SeqCst) {
+                while !stop.load(Ordering::SeqCst) && !sd.requested() {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 sd.request();
@@ -1488,10 +1486,6 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     }
     if let Some(h) = esplora_handles.first() {
         publish_listener_addr(config.datadir.path(), "esplora", h.local_addr);
-    }
-    if rpc_handle.is_none() && !shutdown.requested() {
-        rpc_handle =
-            shutdown.or_fail(start_rpc_listener(&config, &node, &mempool, &shared_peers).await);
     }
     let sv2_tp = if shutdown.requested() {
         None

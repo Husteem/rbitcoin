@@ -550,3 +550,42 @@ async fn native_started_peer_header_has_a_completion_deadline() {
         "{error:?}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn outgoing_i2p_budget_allows_slow_setup_and_stream_connection() {
+    let _gate = INSTALL_GATE.lock().await;
+    clear_installed();
+    let router = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_stop, stopped) = watch::channel(false);
+    let (_keeper, _) =
+        I2pKeeper::spawn_p2p_for_node(router.local_addr().unwrap(), None, PeerHub::new(), stopped);
+    let peer = i2p_addr_from_sam_b64(&destination(11, false)).unwrap();
+    let dialer = rbitcoin_net::Dialer::Direct;
+    let budget = dialer.connect_timeout(peer, Duration::from_secs(8));
+    let dial = tokio::spawn(async move {
+        tokio::time::timeout(budget, dialer.connect_domain(&peer.host_str(), peer.port())).await
+    });
+    let (mut control, _) = command(&router, "SESSION CREATE ").await;
+    tokio::time::advance(Duration::from_secs(170)).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !dial.is_finished(),
+        "the production budget must allow a healthy 170s session setup"
+    );
+    session_ok(&mut control, &destination(13, true)).await;
+    let (mut stream, _) = command(&router, "STREAM CONNECT ").await;
+    tokio::time::advance(Duration::from_secs(170)).await;
+    write_line(&mut stream, "STREAM STATUS RESULT=OK")
+        .await
+        .unwrap();
+    let connection = local_io(dial)
+        .await
+        .unwrap()
+        .expect("both healthy SAM phases fit the production dial budget")
+        .unwrap();
+    assert!(connection.session.is_some());
+    drop(connection);
+    assert_eq!(local_io(control.read(&mut [0])).await.unwrap(), 0);
+}

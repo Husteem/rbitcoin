@@ -843,7 +843,7 @@ fn follow_connect_timeout_i2p_is_longer_than_clearnet() {
     );
     assert_eq!(
         follow_connect_timeout(&Dialer::Direct, i2p),
-        Duration::from_secs(90)
+        Duration::from_secs(420)
     );
 }
 

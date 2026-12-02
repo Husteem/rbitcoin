@@ -1535,7 +1535,10 @@ pub async fn ibd_cancellable(
         disconnect_all_peers(&mut st);
     }
     if let Some(h) = redial_handle.take() {
-        h.abort();
+        if !cancelled_exit {
+            h.abort();
+        }
+        let _ = h.await;
     }
     info!("ibd: peers disconnected in {:?}", t_teardown.elapsed());
     let _ = header_thread.join();
