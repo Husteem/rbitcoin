@@ -1992,54 +1992,6 @@ pub fn accept_script_page<T>(
     Ok(page.rows)
 }
 
-// `truncate(limit)` when the page is already `limit` long does not change it,
-// so `>=` matches `>`.
-#[cfg_attr(feature = "mutants", mutants::skip)]
-#[doc(hidden)]
-pub fn truncate_page(rows: &mut Vec<Value>, limit: usize) {
-    if rows.len() > limit {
-        rows.truncate(limit);
-    }
-}
-
-/// Higher block first, then the larger internal txid. The next page cuts
-/// on that key. Display hex is the byte reverse, so it would pick a
-/// different last row at the same height.
-#[doc(hidden)]
-pub fn newer_internal_txid(left_hex: &str, right_hex: &str) -> std::cmp::Ordering {
-    let left = parse_hash32(left_hex).unwrap_or([0u8; 32]);
-    let right = parse_hash32(right_hex).unwrap_or([0u8; 32]);
-    right.cmp(&left)
-}
-
-#[doc(hidden)]
-pub fn sort_confirmed_txs(rows: &mut [Value]) {
-    rows.sort_by(|a, b| {
-        let ha = a["status"]["block_height"].as_u64().unwrap_or(0);
-        let hb = b["status"]["block_height"].as_u64().unwrap_or(0);
-        hb.cmp(&ha).then_with(|| {
-            newer_internal_txid(
-                a["txid"].as_str().unwrap_or(""),
-                b["txid"].as_str().unwrap_or(""),
-            )
-        })
-    });
-}
-
-#[doc(hidden)]
-pub fn sort_summaries_newest(rows: &mut [Value]) {
-    rows.sort_by(|a, b| {
-        let ha = a["height"].as_i64().unwrap_or(0);
-        let hb = b["height"].as_i64().unwrap_or(0);
-        hb.cmp(&ha).then_with(|| {
-            newer_internal_txid(
-                a["txid"].as_str().unwrap_or(""),
-                b["txid"].as_str().unwrap_or(""),
-            )
-        })
-    });
-}
-
 #[doc(hidden)]
 pub fn multi_txs(
     st: &AppState,
@@ -2094,7 +2046,8 @@ pub fn multi_txs(
     let filter = multi_page_filter(chain_after, scripts.len());
     let limit = filter.limit.unwrap_or(25);
     let mut saw_cursor = chain_after.is_none();
-    let mut chain = Vec::new();
+    let mut seen_chain = HashSet::new();
+    let mut chain_items = Vec::new();
     for sh in &scripts {
         let (page, _) = match sh_at_view(
             st,
@@ -2114,18 +2067,22 @@ pub fn multi_txs(
             Ok(v) => v,
             Err(r) => return r,
         };
-        match history_items_to_tx_json(&st.query, &items, st.network) {
-            Ok(part) => chain.extend(part),
-            Err(e) => return store_err(e),
+        for item in items {
+            if seen_chain.insert(item.txid) {
+                chain_items.push(item);
+            }
         }
     }
     st.promote_bulk(client, bag);
     if !saw_cursor {
         return after_txid_not_found();
     }
-    let mut chain = dedup_txid(chain);
-    sort_confirmed_txs(&mut chain);
-    truncate_page(&mut chain, limit);
+    chain_items.sort_by(|a, b| b.height.cmp(&a.height).then_with(|| b.txid.cmp(&a.txid)));
+    chain_items.truncate(limit);
+    let chain = match history_items_to_tx_json(&st.query, &chain_items, st.network) {
+        Ok(part) => part,
+        Err(e) => return store_err(e),
+    };
     mempool_rows.extend(chain);
     json_reply_here(mempool_rows)
 }
@@ -2150,7 +2107,8 @@ pub fn multi_summary(
     let filter = multi_page_filter(after, scripts.len());
     let limit = filter.limit.unwrap_or(25);
     let mut saw_cursor = after.is_none();
-    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    let mut summary_items = Vec::new();
     for sh in &scripts {
         let (page, _) = match sh_at_view(
             st,
@@ -2170,20 +2128,22 @@ pub fn multi_summary(
             Ok(v) => v,
             Err(r) => return r,
         };
-        match summaries_json(&st.query, &items) {
-            Ok(Value::Array(v)) => rows.extend(v),
-            Ok(_) => {}
-            Err(e) => return store_err(e),
+        for item in items {
+            if seen.insert(item.txid) {
+                summary_items.push(item);
+            }
         }
     }
     st.promote_bulk(client, bag);
     if !saw_cursor {
         return after_txid_not_found();
     }
-    let mut rows = dedup_txid(rows);
-    sort_summaries_newest(&mut rows);
-    truncate_page(&mut rows, limit);
-    json_reply_here(rows)
+    summary_items.sort_by(|a, b| b.height.cmp(&a.height).then_with(|| b.txid.cmp(&a.txid)));
+    summary_items.truncate(limit);
+    match summaries_json(&st.query, &summary_items) {
+        Ok(v) => json_reply_here(v),
+        Err(e) => store_err(e),
+    }
 }
 
 #[doc(hidden)]
