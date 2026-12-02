@@ -105,48 +105,54 @@ fn disconnect_id_shuts_down_tcp_so_far_side_sees_eof() {
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let mut local = std::net::TcpStream::connect(addr).unwrap();
-    let (mut far, _) = listener.accept().unwrap();
-    far.set_read_timeout(Some(Duration::from_millis(200)))
-        .unwrap();
+    for disconnect_first in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut local = std::net::TcpStream::connect(addr).unwrap();
+        let (mut far, _) = listener.accept().unwrap();
+        far.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
 
-    let hub = PeerHub::new();
-    let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18444);
-    let b = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18445);
-    let p = hub.register(
-        a,
-        b,
-        &ver("/rbitcoin:0.1.0(testnode0)/"),
-        false,
-        PeerConnType::OutboundFullRelay,
-    );
-    let killer = local.try_clone().unwrap();
-    p.attach_tcp_shutdown(killer);
+        let hub = PeerHub::new();
+        let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18444);
+        let b = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18445);
+        let p = hub.register(
+            a,
+            b,
+            &ver("/rbitcoin:0.1.0(testnode0)/"),
+            false,
+            PeerConnType::OutboundFullRelay,
+        );
+        let killer = local.try_clone().unwrap();
+        if disconnect_first {
+            assert!(hub.disconnect_id(0));
+        }
+        p.attach_tcp_shutdown(killer);
+        if !disconnect_first {
+            assert!(hub.disconnect_id(0));
+        }
 
-    assert!(hub.disconnect_id(0));
-
-    let start = Instant::now();
-    let mut buf = [0u8; 1];
-    let n = far.read(&mut buf);
-    assert!(
-        start.elapsed() < Duration::from_secs(1),
-        "far side must observe close promptly, took {:?}",
-        start.elapsed()
-    );
-    match n {
-        Ok(0) => {}
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::UnexpectedEof
-            ) => {}
-        other => panic!("expected EOF/reset after disconnect_id, got {other:?}"),
+        let start = Instant::now();
+        let mut buf = [0u8; 1];
+        let n = far.read(&mut buf);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "far side must observe close promptly, took {:?}",
+            start.elapsed()
+        );
+        match n {
+            Ok(0) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::UnexpectedEof
+                ) => {}
+            other => panic!("expected EOF/reset after disconnect_id, got {other:?}"),
+        }
+        let _ = local.write(&[1]);
     }
-    let _ = local.write(&[1]);
 }
 
 #[test]

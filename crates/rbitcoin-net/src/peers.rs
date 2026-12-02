@@ -1093,7 +1093,12 @@ impl LivePeer {
     }
 
     pub fn attach_tcp_shutdown(&self, stream: std::net::TcpStream) {
-        *self.tcp_shutdown.lock().unwrap_or_else(|e| e.into_inner()) = Some(stream);
+        let mut attached = self.tcp_shutdown.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stop.load(Ordering::Acquire) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        } else {
+            *attached = Some(stream);
+        }
     }
 
     pub fn tcp_fin(&self) -> bool {

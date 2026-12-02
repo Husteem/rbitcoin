@@ -331,7 +331,18 @@ async fn i2p_sam_two_node() {
     let again = std::fs::read_to_string(b_dir.path().join("i2p").join("p2p.priv")).unwrap();
     assert_eq!(dest, again.trim(), "persistent dest round-trip");
     let b32 = i2p_b32_from_dest(&dest);
-    let info = jsonrpc(b_rpc, "getnetworkinfo", json!([])).await;
+    let info = wait_jsonrpc(
+        b_rpc,
+        "getnetworkinfo",
+        json!([]),
+        Duration::from_secs(180),
+        |info| {
+            localaddresses(info)
+                .iter()
+                .any(|row| row["address"] == b32 && row["port"] == 0)
+        },
+    )
+    .await;
     let published = localaddresses(&info)
         .iter()
         .find(|r| {
