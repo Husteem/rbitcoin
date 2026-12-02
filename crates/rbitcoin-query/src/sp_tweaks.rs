@@ -419,8 +419,10 @@ impl Query {
             None => self.witnessed_pruneheight()?,
         };
         Ok(match ph {
-            Some(ph) => next > ph,
-            // The keep window is still the whole chain.
+            Some(ph) if next > ph => true,
+            // A pin is not a hole and not an index. Every height the index
+            // has not sealed, through the drop, has to be pinned.
+            Some(ph) => self.seqsigwit_pins_cover(next, ph),
             None => true,
         })
     }

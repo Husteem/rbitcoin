@@ -239,6 +239,17 @@ pub enum ConfirmWriteMsg {
         hash: [u8; 32],
         reply: std::sync::mpsc::Sender<Result<bool, rbitcoin_store::StoreError>>,
     },
+    /// Publish a pin whose keep file is already durable. Applied on the
+    /// confirm-write thread during IBD. Not a block restore.
+    Pin {
+        height: u32,
+        hash: [u8; 32],
+        reply: std::sync::mpsc::Sender<Result<(), rbitcoin_store::StoreError>>,
+    },
+    Unpin {
+        height: u32,
+        reply: std::sync::mpsc::Sender<Result<bool, rbitcoin_store::StoreError>>,
+    },
 }
 
 /// Outcome of load: batch ready for scripts + pure work wall.

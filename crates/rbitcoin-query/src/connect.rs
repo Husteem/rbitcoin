@@ -909,7 +909,7 @@ impl Query {
             return Ok(());
         }
         for item in items {
-            self.note_seqsigwit_ram_for_confirmed(item.height, &item.tx_fks)?;
+            self.note_seqsigwit_ram_at(item.height, item.hash, &item.tx_fks)?;
         }
         // One directory sync for the batch, after every file is synced and
         // before the tip flush. `store/` is synced when this batch created
@@ -929,7 +929,7 @@ impl Query {
         let mut wrote = false;
         for item in items {
             if !self.pruned_spill_covers(item.header_fk)? {
-                self.note_seqsigwit_ram_for_confirmed(item.height, &item.tx_fks)?;
+                self.note_seqsigwit_ram_at(item.height, item.hash, &item.tx_fks)?;
                 wrote = true;
             }
         }
@@ -1614,8 +1614,15 @@ impl Query {
             }
         }
         shrunk?;
-        // The tip is already lower. A later step in this disconnect can
-        // still fail, and the next connect has to stat the window anyway.
+        // The tip is already lower. Drop a pin for this height here: sending
+        // it on the confirm-write channel deadlocks when that thread is the
+        // caller. The next connect writes a new keep file for an in-window
+        // height. A below-window file goes with the pin.
+        self.drop_seqsigwit_pin_for_disconnect(height.0)?;
+        self.keep_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.spill_required_through
             .store(u32::MAX, Ordering::Release);
         self.sealed_tip.shrunk_to(self.tip_height());

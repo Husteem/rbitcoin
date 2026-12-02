@@ -4911,7 +4911,7 @@ fn sp_pruned_chain_missing_height_1() -> (rbitcoin_query::testutil::TempDir, Arc
             .unwrap();
         prev = (fk, Some(hash));
     }
-    std::fs::remove_file(q.store().path().join("seqsigwit.window/1.bin")).unwrap();
+    std::fs::remove_file(q.store().path().join("seqsigwit.keep/1.ssw")).unwrap();
     q.clear_seqsigwit_ram_window();
     (dir, Arc::new(q))
 }

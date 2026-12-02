@@ -1,0 +1,354 @@
+fn encoded_coinbase(q: &Query, witness: &[u8]) -> Vec<u8> {
+    let ins = [InputRecord {
+        prev_txid: [0u8; 32],
+        parent: rbitcoin_store::InputParent::Coinbase,
+        sequence: u32::MAX,
+        script_sig: vec![],
+        witness: vec![witness.to_vec()],
+    }];
+    let mut enc = Vec::new();
+    rbitcoin_store::encode_seqsigwit_with_secret(
+        &ins,
+        &mut enc,
+        Some(q.store().txs.store_secret()),
+    );
+    enc
+}
+
+fn write_image(dir: &std::path::Path, name: &str, image: &[u8]) -> std::path::PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, image).unwrap();
+    path
+}
+
+fn roundtrip_slots(q: &Query, payloads: &[Vec<u8>], slot: u64) -> Vec<InputRecord> {
+    let hash = [0x11u8; 32];
+    let image = rbitcoin_query::build_image(&hash, payloads).unwrap();
+    let path = write_image(q.store().path(), "image-roundtrip.ssw", &image);
+    let n_tx = u32::try_from(payloads.len()).unwrap();
+    rbitcoin_query::arm_retained_read_trace();
+    let got = rbitcoin_query::read_slots(
+        &path,
+        &hash,
+        n_tx,
+        &[(slot, 1)],
+        Some(q.store().txs.store_secret()),
+    )
+    .unwrap()
+    .unwrap();
+    let _ = std::fs::remove_file(path);
+    got.into_iter().next().unwrap()
+}
+
+/// Locator boundaries: empty record, u16 stride, and the overflow stride.
+#[test]
+fn seqsigwit_pin_image_stride_boundaries_roundtrip() {
+    let (dir, q) = temp_query("pin-image-stride");
+    let secret_payload = encoded_coinbase(&q, b"pin-image");
+    let mut exact = secret_payload.clone();
+    let fit = 512 * 1024 - 8;
+    let overflow = 512 * 1024;
+    exact.resize(fit, 0);
+    let hash = [0x22u8; 32];
+    for (len, expect_ovf) in [(fit, 0u32), (overflow, 1), (overflow + 8, 1)] {
+        let mut payload = secret_payload.clone();
+        payload.resize(len, 0);
+        let image = rbitcoin_query::build_image(&hash, &[payload]).unwrap();
+        assert_eq!(u32::from_le_bytes(image[12..16].try_into().unwrap()), expect_ovf);
+        assert_eq!(u32::from_le_bytes(image[8..12].try_into().unwrap()), 1);
+        let path = write_image(q.store().path(), "boundary.ssw", &image);
+        let got = rbitcoin_query::read_slots(
+            &path,
+            &hash,
+            1,
+            &[(0, 1)],
+            Some(q.store().txs.store_secret()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(got[0][0].witness, vec![b"pin-image".to_vec()]);
+        let _ = std::fs::remove_file(path);
+    }
+    let empty = rbitcoin_query::build_image(&hash, &[Vec::new()]).unwrap();
+    assert_eq!(&empty[64..66], &1u16.to_le_bytes());
+    assert_eq!(&empty[empty.len() - 8..], &[0u8; 8]);
+    assert!(!empty.windows(8).any(|w| w == 7u64.to_le_bytes()));
+    let path = write_image(q.store().path(), "empty.ssw", &empty);
+    let got = rbitcoin_query::read_slots(&path, &hash, 1, &[(0, 0)], Some(q.store().txs.store_secret()))
+        .unwrap()
+        .unwrap();
+    assert!(got[0].is_empty());
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 1024, 1025, and 2049 transactions. One slot does not pread the whole body.
+#[test]
+fn seqsigwit_pin_locator_windows_and_one_tx_pread() {
+    let (dir, q) = temp_query("pin-image-windows");
+    let small = encoded_coinbase(&q, b"a");
+    let large = encoded_coinbase(&q, b"bbbb-larger-witness");
+    let hash = [0x33u8; 32];
+    for n in [1024usize, 1025, 2049] {
+        let mut payloads = vec![small.clone(); n];
+        payloads[n - 1] = large.clone();
+        let image = rbitcoin_query::build_image(&hash, &payloads).unwrap();
+        assert_eq!(u32::from_le_bytes(image[8..12].try_into().unwrap()) as usize, n);
+        let path = write_image(q.store().path(), "windows.ssw", &image);
+        rbitcoin_query::arm_retained_read_trace();
+        let one = rbitcoin_query::read_slots(
+            &path,
+            &hash,
+            n as u32,
+            &[(n as u64 - 1, 1)],
+            Some(q.store().txs.store_secret()),
+        )
+        .unwrap()
+        .unwrap();
+        let preads = rbitcoin_query::take_retained_body_preads();
+        assert_eq!(one[0][0].witness, vec![b"bbbb-larger-witness".to_vec()]);
+        let body_len = u64::from_le_bytes(image[16..24].try_into().unwrap());
+        assert_eq!(preads.len(), 1);
+        assert!(preads[0] < body_len, "one tx pread {preads:?} body {body_len}");
+        let _ = std::fs::remove_file(path);
+    }
+    let two = vec![small, large];
+    let got = roundtrip_slots(&q, &two, 0);
+    assert_eq!(got[0].witness, vec![b"a".to_vec()]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A header `n_tx` that is not the block, including `u32::MAX`, allocates no locator.
+#[test]
+fn seqsigwit_pin_bad_n_tx_does_not_allocate_the_locator() {
+    let (dir, q) = temp_query("pin-bad-ntx");
+    let payload = encoded_coinbase(&q, b"n");
+    let hash = [0x44u8; 32];
+    let image = rbitcoin_query::build_image(&hash, &[payload]).unwrap();
+    let path = write_image(q.store().path(), "bad-ntx.ssw", &image);
+    rbitcoin_query::arm_retained_read_trace();
+    let err = rbitcoin_query::read_slots(&path, &hash, 2, &[(0, 1)], None).unwrap_err();
+    assert!(err.to_string().contains("window miss"), "{err}");
+    assert_eq!(rbitcoin_query::take_retained_loc_alloc_bytes(), 0);
+
+    let mut huge = [0u8; 64];
+    huge[0..8].copy_from_slice(b"rbtcssw1");
+    huge[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    huge[24..56].copy_from_slice(&hash);
+    let huge_path = write_image(q.store().path(), "huge-ntx.ssw", &huge);
+    rbitcoin_query::arm_retained_read_trace();
+    let err = rbitcoin_query::read_slots(&huge_path, &hash, u32::MAX, &[(0, 1)], None).unwrap_err();
+    assert!(err.to_string().contains("window miss"), "{err}");
+    assert_eq!(rbitcoin_query::take_retained_loc_alloc_bytes(), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn legacy_bin(q: &Query, height: u32) -> Vec<u8> {
+    let mut raw = Vec::new();
+    for fk in q.block_tx_fks(Height(height)).unwrap() {
+        let (_tx, ins, _outs) = q.store().get_tx_full(fk).unwrap();
+        let mut enc = Vec::new();
+        rbitcoin_store::encode_seqsigwit_with_secret(
+            &ins,
+            &mut enc,
+            Some(q.store().txs.store_secret()),
+        );
+        raw.extend_from_slice(&fk.get().unwrap().to_le_bytes());
+        raw.extend_from_slice(&(enc.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&enc);
+    }
+    raw
+}
+
+/// A `seqsigwit.window` datadir migrates to `.ssw` and serves the same inputs.
+#[test]
+fn seqsigwit_pin_migrates_a_secret_window() {
+    let (dir, q) = temp_query("pin-migrate");
+    let witness: &[u8] = b"migrated-witness";
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 8, witness, &mut hashes);
+    let fk = q.block_tx_fks(Height(1)).unwrap()[0];
+    let tip = q.tip_height().unwrap().0;
+    for h in 0..=tip {
+        let path = q.store().path().join(format!("seqsigwit.window/{h}.bin"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, legacy_bin(&q, h)).unwrap();
+    }
+    q.store().sync_spend_durable(tip).unwrap();
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert!(!q.store().path().join("seqsigwit.window").exists());
+    let path = q.store().path().join("seqsigwit.keep/1.ssw");
+    assert!(path.is_file());
+    let got = rbitcoin_query::read_slots(
+        &path,
+        &hashes[1],
+        1,
+        &[(0, 1)],
+        Some(q.store().txs.store_secret()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(got[0][0].witness, vec![witness.to_vec()]);
+    let (_tx, ins, _outs) = q.store().get_tx_full(fk).unwrap();
+    assert_eq!(ins[0].witness, vec![witness.to_vec()]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// In-window and below-window pins use the keep file. An unpinned height stays pruned.
+#[test]
+fn seqsigwit_pin_serves_below_the_window_and_unpin_drops_it() {
+    let (dir, q) = temp_query("pin-serve");
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 2, b"pinned-witness", &mut hashes);
+    let loc_before = q.store().txs.seqsigwit_loc.count();
+    let head = q.store().path().join("tx.head");
+    let head_before = std::fs::metadata(&head).ok().map(|m| m.len());
+    let low = q.block_tx_fks(Height(0)).unwrap()[0];
+    let high = q.block_tx_fks(Height(1)).unwrap()[0];
+    let low_tx = q.get_tx(low).unwrap();
+    let served = vec![q.tx_input_at_fk(low, &low_tx, 0).unwrap()];
+    let (stats_h, stats_f, stats_b, stats_e) = q.seqsigwit_ram_window_stats();
+    q.set_pruneheight(Some(Height(0))).unwrap();
+    q.persist_seqsigwit_spill_height(Height(0), &[(low, served.as_slice())])
+        .unwrap();
+    q.publish_seqsigwit_pin(0, hashes[0]).unwrap();
+    q.publish_seqsigwit_pin(0, hashes[0]).unwrap();
+    assert_eq!(q.seqsigwit_pin_count(), 1);
+    q.publish_seqsigwit_pin(1, hashes[1]).unwrap();
+    assert_eq!(q.seqsigwit_pin_count(), 2);
+    assert_eq!(q.seqsigwit_pin_hashes(), vec![hashes[0], hashes[1]]);
+    let after = q.seqsigwit_ram_window_stats();
+    assert_eq!(after.0, stats_h);
+    assert_eq!(after.1, stats_f);
+    assert_eq!(after.2, stats_b);
+    assert_eq!(after.3, stats_e);
+    assert_eq!(q.store().txs.seqsigwit_loc.count(), loc_before);
+    assert_eq!(std::fs::metadata(&head).ok().map(|m| m.len()), head_before);
+    q.clear_seqsigwit_ram_window();
+    assert_eq!(witness_of(&q, low), vec![b"pinned-witness".to_vec()]);
+    assert_eq!(witness_of(&q, high), vec![b"pinned-witness".to_vec()]);
+    q.require_seqsigwit_at(Height(0)).unwrap();
+    assert!(q.unpin_seqsigwit_height(0).unwrap());
+    assert!(!q.store().path().join("seqsigwit.keep/0.ssw").exists());
+    assert!(q.store().path().join("seqsigwit.keep/1.ssw").is_file());
+    let err = q.tx_input_at_fk(low, &low_tx, 0).unwrap_err();
+    assert!(matches!(err, StoreError::Pruned { .. }), "{err:?}");
+    assert!(!q.unpin_seqsigwit_height(0).unwrap());
+    let err = q.require_seqsigwit_at(Height(0)).unwrap_err();
+    assert!(matches!(err, StoreError::Pruned { .. }), "{err:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A keep deeper than 288 still evicts the decoded cache at 288.
+#[test]
+fn seqsigwit_pin_depth_above_288_still_evicts_at_288() {
+    let (dir, q) = temp_query("pin-ram-cap");
+    q.set_prune_seqsigwit(true).unwrap();
+    q.set_seqsigwit_keep_heights(576).unwrap();
+    q.set_seqsigwit_ram_threshold_bytes(1 << 30).unwrap();
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 300, &[0x71], &mut hashes);
+    let (heights, _, _, evictions) = q.seqsigwit_ram_window_stats();
+    assert!(heights <= Query::SEQSIGWIT_KEEP_HEIGHTS as usize, "{heights}");
+    assert!(evictions > 0, "the cache must evict before the keep depth");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Every height in the tweak gap has to be pinned. One pin leaves the hole.
+#[test]
+fn seqsigwit_pin_covers_a_tweak_gap_only_when_every_height_is_pinned() {
+    let (dir, q) = temp_query("pin-tweak-gap");
+    q.set_sptweaks_enabled(true, Height(0)).unwrap();
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    let n = Query::SEQSIGWIT_KEEP_HEIGHTS + 2;
+    connect_range(&q, Fk::NULL, None, n, &[0x72], &mut hashes);
+    let tip = n - 1;
+    let drop = tip - Query::SEQSIGWIT_KEEP_HEIGHTS;
+    assert_eq!(drop, 1);
+    assert_eq!(q.pruneheight(), None);
+    let err = q.refuse_prune_advance_past_tweaks().unwrap_err();
+    assert!(err.to_string().contains("does not cover"), "{err}");
+    q.publish_seqsigwit_pin(1, hashes[1]).unwrap();
+    let err = q.refuse_prune_advance_past_tweaks().unwrap_err();
+    assert!(err.to_string().contains("does not cover"), "{err}");
+    q.publish_seqsigwit_pin(0, hashes[0]).unwrap();
+    q.refuse_prune_advance_past_tweaks()
+        .expect("both heights in the drop are pinned");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A file whose header hash is not the block is not served.
+#[test]
+fn seqsigwit_pin_wrong_header_hash_is_not_served() {
+    let (dir, q) = temp_query("pin-wrong-hash");
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 1, b"real-witness", &mut hashes);
+    let path = q.store().path().join("seqsigwit.keep/0.ssw");
+    let mut raw = std::fs::read(&path).unwrap();
+    raw[24] ^= 0xff;
+    std::fs::write(&path, &raw).unwrap();
+    q.clear_seqsigwit_ram_window();
+    let fk = q.block_tx_fks(Height(0)).unwrap()[0];
+    let tx = q.get_tx(fk).unwrap();
+    let err = q.tx_input_at_fk(fk, &tx, 0).unwrap_err();
+    assert!(err.to_string().contains("window miss"), "{err}");
+    assert!(!err.to_string().contains("real-witness"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Tip mode publishes on the caller. IBD sends the same publish to the
+/// confirm-write thread and waits for it.
+#[test]
+fn seqsigwit_pin_request_uses_the_confirm_write_channel() {
+    let (dir, q) = temp_query("pin-request-channel");
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 1, &[0x41], &mut hashes);
+    let hash = hashes[0];
+    assert!(!q.confirm_write_attached());
+    q.request_seqsigwit_pin(0, hash).unwrap();
+    assert_eq!(q.seqsigwit_pin_count(), 1);
+    assert!(q.unpin_seqsigwit_height(0).unwrap());
+    assert_eq!(q.seqsigwit_pin_count(), 0);
+
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    q.attach_confirm_write(tx);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| q.request_seqsigwit_pin(0, hash).unwrap());
+        let msg = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("pin is a confirm-write item");
+        let rbitcoin_query::ConfirmWriteMsg::Pin {
+            height,
+            hash: got,
+            reply,
+        } = msg
+        else {
+            panic!("pin request arrived as another confirm-write item");
+        };
+        assert_eq!((height, got), (0, hash));
+        reply.send(q.publish_seqsigwit_pin(height, got)).unwrap();
+        worker.join().unwrap();
+    });
+    assert_eq!(q.seqsigwit_pin_count(), 1);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| q.request_seqsigwit_unpin(0).unwrap());
+        let msg = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("unpin is a confirm-write item");
+        let rbitcoin_query::ConfirmWriteMsg::Unpin { height, reply } = msg else {
+            panic!("unpin request arrived as another confirm-write item");
+        };
+        assert_eq!(height, 0);
+        reply.send(q.unpin_seqsigwit_height(height)).unwrap();
+        assert!(worker.join().unwrap());
+    });
+    assert_eq!(q.seqsigwit_pin_count(), 0);
+    q.detach_confirm_write();
+    let _ = std::fs::remove_dir_all(dir);
+}

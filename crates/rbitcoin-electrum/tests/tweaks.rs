@@ -534,7 +534,7 @@ fn pruned_height_map_does_not_walk_a_hole() {
     let chain = ChainParams::regtest();
     let unsealed = height_map_json(&q, &chain, 6, false, 0).unwrap();
     assert_eq!(unsealed, empty_height_json(6), "a coinbase has no tweak");
-    std::fs::remove_file(q.store().path().join("seqsigwit.window/6.bin")).unwrap();
+    std::fs::remove_file(q.store().path().join("seqsigwit.keep/6.ssw")).unwrap();
     q.clear_seqsigwit_ram_window();
     let missed = height_map_json(&q, &chain, 6, false, 0).unwrap_err();
     assert!(

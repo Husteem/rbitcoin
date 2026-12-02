@@ -73,6 +73,7 @@ pub mod milestone_gate;
 
 #[doc(hidden)]
 pub mod regtest_pad;
+mod seqsigwit_keep;
 #[doc(hidden)]
 pub mod sp_read;
 pub mod versionbits;
@@ -165,14 +166,17 @@ use bitcoin::{
     Amount, Block, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
     TxMerkleNode, TxOut, Witness,
 };
-use rbitcoin_primitives::{le_u32, le_u64, Fk, Height};
-use rbitcoin_store::durability::Durable as _;
+use rbitcoin_primitives::{Fk, Height};
 
-fn spill_id_len(raw: &[u8], i: usize) -> (u64, usize) {
-    let mut hdr = [0u8; 12];
-    hdr.copy_from_slice(&raw[i..i + 12]);
-    (le_u64!(hdr, 0), le_u32!(hdr, 8) as usize)
-}
+use rbitcoin_store::durability::Durable as _;
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub use seqsigwit_keep::{
+    arm_retained_read_trace, take_retained_body_preads, take_retained_loc_alloc_bytes,
+};
+#[doc(hidden)]
+pub use seqsigwit_keep::{build_image, read_slots};
+
 use rbitcoin_store::{
     script_hash, HeaderRecord, InputRecord, OutputRecord, PointRecord, ScriptHashRecord,
     SpTweaksTable, Store, StoreError, StoreLayout, TxRecord,
@@ -812,7 +816,7 @@ pub struct Query {
     /// Cached keep-file floor. `u32::MAX` is unread. `u32::MAX - 1` is no floor.
     /// A lost sidecar reads the directory once per process, not on each serve.
     seqsigwit_window_floor_cache: AtomicU32,
-    /// This process created `seqsigwit.window` and has not synced `store/` since.
+    /// This process created `seqsigwit.keep` and has not synced `store/` since.
     seqsigwit_window_dir_fresh: AtomicBool,
     /// True while the net IBD engine is active.
     pub ibd_mode: AtomicBool,
@@ -822,6 +826,10 @@ pub struct Query {
     pub seqsigwit_ram_window: Mutex<SeqSigWitRamWindow>,
     /// Inputs from the most recent Class A append wave (fk-keyed).
     pub seqsigwit_append_cache: Mutex<U64Map<Vec<InputRecord>>>,
+    /// Durable pin sidecar, loaded at open. Height → block hash.
+    seqsigwit_pins: Mutex<seqsigwit_keep::PinSet>,
+    /// Heights whose keep file this process wrote and has not yet stat'd.
+    keep_pending: Mutex<Vec<u32>>,
     /// Header hashes on the best header path.
     ///
     /// Confirm threads look up two heights without the IBD state lock. While
@@ -1176,6 +1184,8 @@ impl Query {
             ),
             seqsigwit_ram_window: Mutex::new(SeqSigWitRamWindow::default()),
             seqsigwit_append_cache: Mutex::new(U64Map::default()),
+            seqsigwit_pins: Mutex::new(seqsigwit_keep::PinSet::default()),
+            keep_pending: Mutex::new(Vec::new()),
             milestone_path: Mutex::new(MilestonePath::default()),
         };
         if let Some(tip) = q.tip_height() {
@@ -1191,7 +1201,11 @@ impl Query {
         {
             q.repair_sp_tweaks(t)?;
         }
+        q.migrate_legacy_seqsigwit_window()?;
+        q.load_seqsigwit_pins()?;
+        q.reconcile_seqsigwit_pins()?;
         q.sweep_spill_at_or_below_pruneheight()?;
+        q.require_open_seqsigwit_keep()?;
         // No watermark means nothing is declared dropped, and the keep
         // depth is not on disk. Cutting here would use the 288 default.
         // A watermark while the locator still names rows is an interrupted
@@ -1287,38 +1301,39 @@ impl Query {
 
     /// Prune mode has no `seqsigwit.body` row for a new block. The tip flush
     /// is the commit, so the keep file for a height has to exist before that
-    /// flush runs. The first call in this process walks the window. A later
-    /// call stats heights above that mark, and the current tip again.
+    /// flush runs. Open checked the retained range once. A flush stats only
+    /// the heights sealed since that check.
     pub(crate) fn require_pruned_keep_spills(&self) -> Result<(), QueryError> {
         if !self.prune_seqsigwit() {
             return Ok(());
         }
-        let Some(tip) = self.tip_height() else {
-            return Ok(());
+        let pending = {
+            let mut g = self.keep_pending.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *g)
         };
-        let from = self.seqsigwit_keep_lo(tip.0);
-        if from > tip.0 {
-            return Ok(());
-        }
-        let seen = self.spill_required_through.load(AtomicOrdering::Acquire);
-        let start = if seen == u32::MAX || tip.0 < seen {
-            from
-        } else if tip.0 == seen {
-            tip.0
-        } else {
-            seen.saturating_add(1).max(from)
-        };
-        if start > tip.0 {
-            return Ok(());
-        }
-        for h in start..=tip.0 {
-            let path = self.seqsigwit_spill_file(h)?;
+        for (i, h) in pending.iter().copied().enumerate() {
+            let path = match self.seqsigwit_spill_file(h) {
+                Ok(path) => path,
+                Err(e) => {
+                    self.keep_pending
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .extend_from_slice(&pending[i..]);
+                    return Err(e);
+                }
+            };
             if !path.is_file() {
+                self.keep_pending
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .extend_from_slice(&pending[i..]);
                 return Err(StoreError::Corrupt("seqsigwit window miss"));
             }
         }
-        self.spill_required_through
-            .store(tip.0, AtomicOrdering::Release);
+        if let Some(tip) = self.tip_height() {
+            self.spill_required_through
+                .store(tip.0, AtomicOrdering::Release);
+        }
         Ok(())
     }
 
@@ -1345,7 +1360,8 @@ impl Query {
                 .iter()
                 .map(|(fk, ins)| (*fk, ins.as_slice()))
                 .collect();
-            self.write_synced_seqsigwit_spill(Height(h), &rows)?;
+            let hash = self.block_hash_at(h).unwrap_or([0u8; 32]);
+            self.write_retained_height(Height(h), hash, &rows)?;
         }
         Ok(())
     }
@@ -1587,44 +1603,11 @@ impl Query {
     }
 
     fn read_seqsigwit_window_floor(&self) -> Result<Option<u32>, QueryError> {
-        let dir = self.seqsigwit_spill_dir();
-        let rd = match std::fs::read_dir(&dir) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(StoreError::io(&dir, e)),
-        };
-        let mut present = std::collections::BTreeSet::new();
-        for ent in rd {
-            let ent = ent.map_err(|e| StoreError::io(&dir, e))?;
-            let path = ent.path();
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let Some(stem) = name.strip_suffix(".bin") else {
-                continue;
-            };
-            let Ok(h) = stem.parse::<u32>() else {
-                continue;
-            };
-            present.insert(h);
-        }
-        // The floor is one below the highest unbroken run at or below the
-        // tip. A missing tip file does not fall through to a stray name
-        // below a gap. A file at height 0 shows no drop.
-        if present.is_empty() {
-            return Ok(None);
-        }
-        let end = match self.tip_height().map(|h| h.0) {
-            Some(tip) => present.range(..=tip).next_back().copied(),
-            None => present.last().copied(),
-        };
-        let Some(mut h) = end else {
-            return Ok(None);
-        };
-        while h > 0 && present.contains(&(h - 1)) {
-            h -= 1;
-        }
-        Ok(if h == 0 { None } else { Some(h - 1) })
+        let names = seqsigwit_keep::heights_named(&self.seqsigwit_spill_dir(), ".ssw")?;
+        Ok(seqsigwit_keep::floor_from_names(
+            &names,
+            self.tip_height().map(|h| h.0),
+        ))
     }
 
     /// `{predicted}.bin` on an empty locator is a hold only when height 0 is
@@ -1711,7 +1694,9 @@ impl Query {
         }
         let mut h = start;
         loop {
-            self.unlink_spill_height(h)?;
+            if !self.seqsigwit_pin_contains(h) {
+                self.unlink_spill_height(h)?;
+            }
             if h == new_h {
                 break;
             }
@@ -1724,31 +1709,370 @@ impl Query {
 
     #[doc(hidden)]
     pub fn sweep_spill_at_or_below_pruneheight(&self) -> Result<(), QueryError> {
-        let Some(ph) = self.pruneheight() else {
-            return Ok(());
-        };
+        let ph = self.pruneheight().map(|h| h.0);
+        let tip = self.tip_height().map(|h| h.0);
         let dir = self.seqsigwit_spill_dir();
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            self.spill_unlinked_through
-                .store(ph.0, AtomicOrdering::Release);
-            return Ok(());
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(ph) = ph {
+                    self.spill_unlinked_through
+                        .store(ph, AtomicOrdering::Release);
+                }
+                return Ok(());
+            }
+            Err(e) => return Err(StoreError::io(&dir, e)),
         };
         for ent in rd {
             let ent = ent.map_err(|e| StoreError::io(&dir, e))?;
             let path = ent.path();
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".tmp") {
+                // A failed rename can leave a directory at the staging name.
+                // `remove_file` on that directory is `IsADirectory` and would
+                // fail open. The staging name is not a height.
+                let ft = ent.file_type().map_err(|e| StoreError::io(&path, e))?;
+                if ft.is_dir() {
+                    std::fs::remove_dir_all(&path).map_err(|e| StoreError::io(&path, e))?;
+                } else {
+                    std::fs::remove_file(&path).map_err(|e| StoreError::io(&path, e))?;
+                }
+                continue;
+            }
+            let Some(stem) = name.strip_suffix(".ssw") else {
                 continue;
             };
             let Ok(h) = stem.parse::<u32>() else {
                 continue;
             };
-            if h <= ph.0 {
-                std::fs::remove_file(&path).map_err(|e| StoreError::io(path, e))?;
+            if self.seqsigwit_pin_contains(h) {
+                continue;
+            }
+            // No recorded drop: the names are the floor. Do not delete them.
+            // A file above the tip is not that floor.
+            let above = tip.is_some_and(|t| h > t);
+            let below = ph.is_some_and(|p| h <= p);
+            if above || below {
+                std::fs::remove_file(&path).map_err(|e| StoreError::io(&path, e))?;
             }
         }
-        self.spill_unlinked_through
-            .store(ph.0, AtomicOrdering::Release);
+        if let Some(ph) = ph {
+            self.spill_unlinked_through
+                .store(ph, AtomicOrdering::Release);
+        }
         self.sync_spill_dir()
+    }
+
+    /// One-time copy of `seqsigwit.keep/{height}.ssw` into `seqsigwit.keep`.
+    /// The old directory is the unfinished marker: it is removed only after
+    /// the new files and `store/` are synced.
+    fn migrate_legacy_seqsigwit_window(&self) -> Result<(), QueryError> {
+        let legacy = seqsigwit_keep::legacy_dir(self.store.path());
+        if !legacy.is_dir() {
+            return Ok(());
+        }
+        let ph = self.pruneheight().map(|h| h.0);
+        let tip = self.tip_height().map(|h| h.0);
+        let mut bins = Vec::new();
+        for ent in std::fs::read_dir(&legacy).map_err(|e| StoreError::io(&legacy, e))? {
+            let ent = ent.map_err(|e| StoreError::io(&legacy, e))?;
+            bins.push(ent.path());
+        }
+        let mut wrote = false;
+        for path in &bins {
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".bin") else {
+                continue;
+            };
+            let Ok(h) = stem.parse::<u32>() else {
+                continue;
+            };
+            let keep = match (ph, tip) {
+                (_, None) => false,
+                (Some(ph), Some(tip)) => h > ph && h <= tip,
+                (None, Some(tip)) => h <= tip,
+            };
+            if !keep {
+                continue;
+            }
+            self.migrate_one_legacy_bin(path, h)?;
+            wrote = true;
+        }
+        if wrote {
+            self.sync_spill_dir()?;
+            self.sync_store_dir()?;
+        }
+        for path in &bins {
+            seqsigwit_keep::remove_file_ok(path)?;
+        }
+        seqsigwit_keep::remove_dir_ok(&legacy)?;
+        self.sync_store_dir()
+    }
+
+    fn migrate_one_legacy_bin(
+        &self,
+        path: &std::path::Path,
+        height: u32,
+    ) -> Result<(), QueryError> {
+        let (first, n_tx, hash) = self.block_span_at(height)?;
+        let raw = std::fs::read(path).map_err(|e| StoreError::io(path, e))?;
+        let rows = seqsigwit_keep::parse_legacy_bin(&raw)?;
+        let first_id = first.get().ok_or(StoreError::InvalidFk)?;
+        let payloads = seqsigwit_keep::payloads_in_block_order(first_id, n_tx, rows)?;
+        let image = seqsigwit_keep::build_image(&hash, &payloads)?;
+        let dest = self.seqsigwit_spill_file(height)?;
+        seqsigwit_keep::write_synced(&dest, &image)?;
+        Ok(())
+    }
+
+    fn sync_store_dir(&self) -> Result<(), QueryError> {
+        let path = self.store.path();
+        rbitcoin_store::file::fsync_parent_dir(path).map_err(|e| StoreError::io(path, e))
+    }
+
+    fn load_seqsigwit_pins(&self) -> Result<(), QueryError> {
+        let path = seqsigwit_keep::pins_path(self.store.path());
+        let pins = seqsigwit_keep::load_pins(&path)?;
+        *self
+            .seqsigwit_pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = pins;
+        Ok(())
+    }
+
+    /// Drop a pin whose height is off the tip or whose hash is not that block.
+    fn reconcile_seqsigwit_pins(&self) -> Result<(), QueryError> {
+        let mut pins = self
+            .seqsigwit_pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tip = self.tip_height().map(|h| h.0);
+        let stale: Vec<u32> = pins
+            .iter()
+            .filter_map(|(h, hash)| {
+                let Some(tip) = tip else {
+                    return Some(h);
+                };
+                if h > tip {
+                    return Some(h);
+                }
+                match self.block_hash_at(h) {
+                    Ok(got) if got == hash => None,
+                    _ => Some(h),
+                }
+            })
+            .collect();
+        if stale.is_empty() {
+            return Ok(());
+        }
+        for h in stale {
+            pins.remove(h);
+        }
+        self.write_seqsigwit_pins(&pins)
+    }
+
+    /// Pins always. The keep window only when the stem is already gone and a
+    /// prune height is recorded. A lost sidecar is a sparse window.
+    fn require_open_seqsigwit_keep(&self) -> Result<(), QueryError> {
+        let pins = self
+            .seqsigwit_pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for (h, hash) in pins.iter() {
+            self.require_keep_header(h, hash)?;
+        }
+        if self.store.txs.seqsigwit_loc.count() > 0 {
+            return Ok(());
+        }
+        let Some(ph) = self.pruneheight() else {
+            return Ok(());
+        };
+        let Some(tip) = self.tip_height() else {
+            return Ok(());
+        };
+        let start = ph.0.saturating_add(1);
+        if start > tip.0 {
+            return Ok(());
+        }
+        for h in start..=tip.0 {
+            if pins.contains(h) {
+                continue;
+            }
+            let hash = self.block_hash_at(h)?;
+            self.require_keep_header(h, hash)?;
+        }
+        Ok(())
+    }
+
+    fn require_keep_header(&self, height: u32, hash: [u8; 32]) -> Result<(), QueryError> {
+        let path = self.seqsigwit_spill_file(height)?;
+        let Some(header) = seqsigwit_keep::pread_header(&path)? else {
+            return Err(StoreError::Corrupt("seqsigwit window miss"));
+        };
+        if header.hash != hash {
+            return Err(StoreError::Corrupt("seqsigwit window miss"));
+        }
+        let len = std::fs::metadata(&path)
+            .map_err(|e| StoreError::io(&path, e))?
+            .len();
+        if seqsigwit_keep::image_len_of(header.n_tx, header.n_ovf, header.body_len) != Some(len) {
+            return Err(StoreError::Corrupt("seqsigwit window miss"));
+        }
+        Ok(())
+    }
+
+    fn write_seqsigwit_pins(&self, pins: &seqsigwit_keep::PinSet) -> Result<(), QueryError> {
+        let path = seqsigwit_keep::pins_path(self.store.path());
+        let bytes = seqsigwit_keep::encode_pins(pins);
+        rbitcoin_store::file::write_synced_tmp_rename(&path, &bytes)?;
+        Ok(())
+    }
+
+    fn pins_lock(&self) -> std::sync::MutexGuard<'_, seqsigwit_keep::PinSet> {
+        self.seqsigwit_pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[doc(hidden)]
+    pub fn seqsigwit_pin_contains(&self, height: u32) -> bool {
+        self.pins_lock().contains(height)
+    }
+
+    pub(crate) fn seqsigwit_pins_cover(&self, lo: u32, hi: u32) -> bool {
+        self.pins_lock().covers_inclusive(lo, hi)
+    }
+
+    #[doc(hidden)]
+    pub fn seqsigwit_pin_count(&self) -> u64 {
+        self.pins_lock().len()
+    }
+
+    /// Block hashes in height order.
+    #[doc(hidden)]
+    pub fn seqsigwit_pin_hashes(&self) -> Vec<[u8; 32]> {
+        self.pins_lock().hashes_by_height()
+    }
+
+    #[doc(hidden)]
+    pub fn seqsigwit_pin_height_of(&self, hash: &[u8; 32]) -> Option<u32> {
+        self.pins_lock().height_of(hash)
+    }
+
+    /// The keep file is already durable. The sidecar is rewritten, then the
+    /// RAM map. The same hash is a no-op.
+    #[doc(hidden)]
+    pub fn publish_seqsigwit_pin(&self, height: u32, hash: [u8; 32]) -> Result<(), QueryError> {
+        let confirmed = self.block_hash_at(height)?;
+        if confirmed != hash {
+            return Err(StoreError::Corrupt("seqsigwit window miss"));
+        }
+        let path = self.seqsigwit_spill_file(height)?;
+        if !path.is_file() {
+            return Err(StoreError::Corrupt("seqsigwit window miss"));
+        }
+        let mut pins = self.pins_lock();
+        if pins.hash_of(height) == Some(hash) {
+            return Ok(());
+        }
+        let mut next = pins.clone();
+        next.insert(height, hash);
+        self.write_seqsigwit_pins(&next)?;
+        *pins = next;
+        Ok(())
+    }
+
+    /// Sidecar first. A below-window file is deleted after that write. A
+    /// failed delete puts the pin back.
+    #[doc(hidden)]
+    pub fn unpin_seqsigwit_height(&self, height: u32) -> Result<bool, QueryError> {
+        let mut pins = self.pins_lock();
+        let Some(hash) = pins.hash_of(height) else {
+            return Ok(false);
+        };
+        let mut next = pins.clone();
+        next.remove(height);
+        self.write_seqsigwit_pins(&next)?;
+        if self.pruneheight().is_some_and(|ph| height <= ph.0) {
+            if let Err(e) = self.unlink_spill_height(height) {
+                let mut rolled = next.clone();
+                rolled.insert(height, hash);
+                self.write_seqsigwit_pins(&rolled)?;
+                return Err(e);
+            }
+        }
+        *pins = next;
+        Ok(true)
+    }
+
+    /// Disconnect already moved the tip. Drop the pin, and delete the file
+    /// only when this height is at or below the prune height.
+    fn drop_seqsigwit_pin_for_disconnect(&self, height: u32) -> Result<(), QueryError> {
+        {
+            let mut pins = self.pins_lock();
+            if pins.contains(height) {
+                let mut next = pins.clone();
+                next.remove(height);
+                self.write_seqsigwit_pins(&next)?;
+                *pins = next;
+            }
+        }
+        if self.pruneheight().is_some_and(|ph| height <= ph.0) {
+            self.unlink_spill_height(height)?;
+        }
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn confirm_write_attached(&self) -> bool {
+        self.confirm_write_sender().is_some()
+    }
+
+    fn confirm_write_sender(&self) -> Option<std::sync::mpsc::SyncSender<crate::ConfirmWriteMsg>> {
+        self.confirm_write
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// IBD applies this on the confirm-write thread. Tip mode calls
+    /// [`Self::publish_seqsigwit_pin`] on the tip-accept thread.
+    #[doc(hidden)]
+    pub fn request_seqsigwit_pin(&self, height: u32, hash: [u8; 32]) -> Result<(), QueryError> {
+        let Some(tx) = self.confirm_write_sender() else {
+            return self.publish_seqsigwit_pin(height, hash);
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        tx.send(crate::ConfirmWriteMsg::Pin {
+            height,
+            hash,
+            reply: reply_tx,
+        })
+        .map_err(|_| StoreError::Cancelled("confirm write stopped"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| StoreError::Cancelled("confirm write stopped"))?
+    }
+
+    #[doc(hidden)]
+    pub fn request_seqsigwit_unpin(&self, height: u32) -> Result<bool, QueryError> {
+        let Some(tx) = self.confirm_write_sender() else {
+            return self.unpin_seqsigwit_height(height);
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        tx.send(crate::ConfirmWriteMsg::Unpin {
+            height,
+            reply: reply_tx,
+        })
+        .map_err(|_| StoreError::Cancelled("confirm write stopped"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| StoreError::Cancelled("confirm write stopped"))?
     }
 
     #[doc(hidden)]
@@ -1831,21 +2155,21 @@ impl Query {
 
     /// `false` when this create's connected height is at/below [`Self::pruneheight`].
     pub fn seqsigwit_available(&self, fk: Fk) -> Result<bool, QueryError> {
-        let Some(ph) = self.pruneheight() else {
+        let Some(h) = self.store.tx_height_get(fk)? else {
             return Ok(true);
         };
-        match self.store.tx_height_get(fk)? {
-            None => Ok(true),
-            Some(h) => Ok(h > ph.0),
+        if self.pruneheight().is_none_or(|ph| h > ph.0) {
+            return Ok(true);
         }
+        Ok(self.seqsigwit_pin_contains(h))
     }
 
     #[doc(hidden)]
     pub fn require_seqsigwit_at(&self, height: Height) -> Result<(), QueryError> {
-        if let Some(ph) = self.pruneheight() {
-            if height.0 <= ph.0 {
-                return Err(StoreError::Pruned { height: height.0 });
-            }
+        if self.pruneheight().is_some_and(|ph| height.0 <= ph.0)
+            && !self.seqsigwit_pin_contains(height.0)
+        {
+            return Err(StoreError::Pruned { height: height.0 });
         }
         Ok(())
     }
@@ -1900,27 +2224,12 @@ impl Query {
 
     #[doc(hidden)]
     pub fn seqsigwit_spill_dir(&self) -> std::path::PathBuf {
-        self.store.path().join("seqsigwit.window")
+        seqsigwit_keep::keep_dir(self.store.path())
     }
 
     #[doc(hidden)]
     pub fn seqsigwit_spill_file(&self, height: u32) -> Result<std::path::PathBuf, QueryError> {
-        let dir = self.seqsigwit_spill_dir();
-        let name = format!("{height}.bin");
-        let stem_ok = name
-            .strip_suffix(".bin")
-            .and_then(|s| s.parse::<u32>().ok())
-            == Some(height);
-        if !stem_ok {
-            return Err(StoreError::Corrupt("invariant: seqsigwit spill name"));
-        }
-        let path = dir.join(&name);
-        if !path.starts_with(&dir) {
-            return Err(StoreError::Corrupt(
-                "invariant: seqsigwit spill path escaped window dir",
-            ));
-        }
-        Ok(path)
+        seqsigwit_keep::keep_file(self.store.path(), height)
     }
 
     #[doc(hidden)]
@@ -1929,17 +2238,21 @@ impl Query {
         height: Height,
         rows: &[(Fk, &[InputRecord])],
     ) -> Result<(), QueryError> {
-        self.write_synced_seqsigwit_spill(height, rows)?;
-        // One height, one directory sync. A confirm batch syncs once after
-        // every file instead of calling this.
+        let hash = self
+            .header_at_height(height)
+            .ok()
+            .flatten()
+            .map(|(_, rec)| rec.hash)
+            .unwrap_or([0u8; 32]);
+        self.write_retained_height(height, hash, rows)?;
         self.sync_spill_dir()
     }
 
-    /// Sync the spill file only. The caller fsyncs `seqsigwit.window` and
-    /// `store/` after the batch, before the tip flush.
-    fn write_synced_seqsigwit_spill(
+    /// One `{height}.ssw`, synced. The caller fsyncs `seqsigwit.keep` after the batch.
+    fn write_retained_height(
         &self,
         height: Height,
+        block_hash: [u8; 32],
         rows: &[(Fk, &[InputRecord])],
     ) -> Result<(), QueryError> {
         let dir = self.seqsigwit_spill_dir();
@@ -1949,27 +2262,40 @@ impl Query {
             self.seqsigwit_window_dir_fresh
                 .store(true, AtomicOrdering::Release);
         }
-        let path = self.seqsigwit_spill_file(height.0)?;
-        let mut out = Vec::new();
+        let mut payloads = Vec::with_capacity(rows.len());
+        let mut prev: Option<u64> = None;
         for (fk, ins) in rows {
-            let Some(id) = fk.get() else {
-                continue;
-            };
-            out.extend_from_slice(&id.to_le_bytes());
+            let id = fk.get().ok_or(StoreError::InvalidFk)?;
+            if let Some(prev) = prev {
+                if id != prev + 1 {
+                    return Err(StoreError::Corrupt("seqsigwit window miss"));
+                }
+            }
+            prev = Some(id);
             let mut enc = Vec::new();
             rbitcoin_store::encode_seqsigwit_with_secret(
                 ins,
                 &mut enc,
                 Some(self.store.txs.store_secret()),
             );
-            out.extend_from_slice(&(enc.len() as u32).to_le_bytes());
-            out.extend_from_slice(&enc);
+            payloads.push(enc);
         }
-        // Rename without a file sync is not a copy. This file is the only
-        // witness once the stem is cut or the tip flush commits the height.
-        rbitcoin_store::file::write_file_synced_tmp_rename(&path, &out)?;
+        let image = seqsigwit_keep::build_image(&block_hash, &payloads)?;
+        let path = self.seqsigwit_spill_file(height.0)?;
+        seqsigwit_keep::write_synced(&path, &image)?;
         note_keep_write();
+        self.keep_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(height.0);
         Ok(())
+    }
+
+    fn retained_for_height(&self, height: u32) -> Result<bool, QueryError> {
+        if self.pruneheight().is_none_or(|ph| height > ph.0) {
+            return Ok(true);
+        }
+        Ok(self.seqsigwit_pin_contains(height))
     }
 
     #[doc(hidden)]
@@ -1984,109 +2310,97 @@ impl Query {
         let Some(height) = self.store.tx_height_get(fk)? else {
             return Ok(None);
         };
-        if self.pruneheight().is_some_and(|ph| height <= ph.0) {
+        if !self.retained_for_height(height)? {
             return Ok(None);
         }
-        self.read_spill_row(height, fk, input_count)
+        let hash = self.block_hash_at(height)?;
+        self.read_retained_row(height, hash, fk, input_count)
     }
 
-    /// Bytes of `{height}.bin`, or `None` when the height file is absent.
-    fn read_spill_bytes(&self, height: u32) -> Result<Option<Vec<u8>>, QueryError> {
-        let path = self.seqsigwit_spill_file(height)?;
-        let canon = match path.canonicalize() {
-            Ok(p) => p,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(StoreError::io(&path, e)),
-        };
-        let root = self
-            .seqsigwit_spill_dir()
-            .canonicalize()
-            .map_err(|e| StoreError::io(self.seqsigwit_spill_dir(), e))?;
-        if !canon.starts_with(&root) {
-            return Err(StoreError::Corrupt(
-                "invariant: seqsigwit spill path escaped window dir",
-            ));
-        }
-        match std::fs::read(&canon) {
-            Ok(v) => Ok(Some(v)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(StoreError::io(&canon, e)),
-        }
+    fn block_hash_at(&self, height: u32) -> Result<[u8; 32], QueryError> {
+        self.header_at_height(Height(height))?
+            .map(|(_, rec)| rec.hash)
+            .ok_or(StoreError::Corrupt("seqsigwit window miss"))
     }
 
-    /// Every wanted tx in `{height}.bin`, one file read.
+    fn block_span_at(&self, height: u32) -> Result<(Fk, u32, [u8; 32]), QueryError> {
+        let (header_fk, rec) = self
+            .header_at_height(Height(height))?
+            .ok_or(StoreError::Corrupt("seqsigwit window miss"))?;
+        let (first, n) = self
+            .store
+            .header_txs
+            .get_range(header_fk)?
+            .ok_or(StoreError::Corrupt("seqsigwit window miss"))?;
+        Ok((first, n, rec.hash))
+    }
+
+    /// Wanted txs in one retained file. One open, coalesced body spans.
     fn read_spill_rows(
         &self,
         height: u32,
         wants: &[(Fk, u32)],
     ) -> Result<std::collections::HashMap<Fk, Vec<InputRecord>>, QueryError> {
         let mut out = std::collections::HashMap::new();
-        if wants.is_empty() || self.pruneheight().is_some_and(|ph| height <= ph.0) {
+        if wants.is_empty() || !self.retained_for_height(height)? {
             return Ok(out);
         }
-        let Some(raw) = self.read_spill_bytes(height)? else {
-            return Ok(out);
-        };
-        note_spill_file_read();
-        let mut need: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+        let (first, n_tx, hash) = self.block_span_at(height)?;
+        let mut slots = Vec::with_capacity(wants.len());
         for (fk, n_in) in wants {
-            if let Some(id) = fk.get() {
-                need.insert(id, *n_in);
-            }
+            slots.push((seqsigwit_keep::fk_slot(first, *fk)?, *n_in));
         }
-        let mut i = 0usize;
-        while i.saturating_add(12) <= raw.len() && !need.is_empty() {
-            let (id, n) = spill_id_len(&raw, i);
-            i += 12;
-            if i.saturating_add(n) > raw.len() {
-                return Err(StoreError::Corrupt("seqsigwit spill short row"));
-            }
-            if let Some(n_in) = need.remove(&id) {
-                let mut ins = rbitcoin_store::decode_seqsigwit_secret(
-                    &raw[i..i + n],
-                    n_in,
-                    Some(self.store.txs.store_secret()),
-                )?;
-                self.store.stamp_input_prevouts(Fk(id), &mut ins)?;
-                out.insert(Fk(id), ins);
-            }
-            i += n;
+        let path = self.seqsigwit_spill_file(height)?;
+        note_spill_file_read();
+        note_keep_read();
+        let Some(decoded) = seqsigwit_keep::read_slots(
+            &path,
+            &hash,
+            n_tx,
+            &slots,
+            Some(self.store.txs.store_secret()),
+        )?
+        else {
+            return Err(StoreError::Corrupt("seqsigwit window miss"));
+        };
+        for ((fk, _), ins) in wants.iter().zip(decoded) {
+            let mut ins = ins;
+            self.store.stamp_input_prevouts(*fk, &mut ins)?;
+            out.insert(*fk, ins);
         }
         Ok(out)
     }
 
-    /// One tx inside `{height}.bin`. The confirm height is known before the
-    /// fence publishes it, so a reconnect can read the file without `tx_height`.
-    fn read_spill_row(
+    /// One tx in `{height}.ssw`. `hash` is the confirmed block hash. A file
+    /// whose header names a different block is not served.
+    fn read_retained_row(
         &self,
         height: u32,
+        block_hash: [u8; 32],
         fk: Fk,
         input_count: u32,
     ) -> Result<Option<Vec<InputRecord>>, QueryError> {
-        let Some(raw) = self.read_spill_bytes(height)? else {
-            return Ok(None);
-        };
-        note_spill_file_read();
-        let mut i = 0usize;
-        let want = fk.get().ok_or(StoreError::InvalidFk)?;
-        while i.saturating_add(12) <= raw.len() {
-            let (id, n) = spill_id_len(&raw, i);
-            i += 12;
-            if i.saturating_add(n) > raw.len() {
-                return Err(StoreError::Corrupt("seqsigwit spill short row"));
-            }
-            if id == want {
-                let mut ins = rbitcoin_store::decode_seqsigwit_secret(
-                    &raw[i..i + n],
-                    input_count,
-                    Some(self.store.txs.store_secret()),
-                )?;
-                self.store.stamp_input_prevouts(fk, &mut ins)?;
-                return Ok(Some(ins));
-            }
-            i += n;
+        let (first, n_tx, confirmed) = self.block_span_at(height)?;
+        if confirmed != block_hash {
+            return Err(StoreError::Corrupt("seqsigwit window miss"));
         }
-        Ok(None)
+        let slot = seqsigwit_keep::fk_slot(first, fk)?;
+        let path = self.seqsigwit_spill_file(height)?;
+        note_spill_file_read();
+        note_keep_read();
+        let Some(mut decoded) = seqsigwit_keep::read_slots(
+            &path,
+            &block_hash,
+            n_tx,
+            &[(slot, input_count)],
+            Some(self.store.txs.store_secret()),
+        )?
+        else {
+            return Err(StoreError::Corrupt("seqsigwit window miss"));
+        };
+        let mut ins = decoded.pop().unwrap_or_default();
+        self.store.stamp_input_prevouts(fk, &mut ins)?;
+        Ok(Some(ins))
     }
 
     pub fn seqsigwit_cached_inputs(
@@ -2135,26 +2449,24 @@ impl Query {
         let Some(height) = self.store.tx_height_get(tx_fks[0])? else {
             return Ok(false);
         };
+        let path = self.seqsigwit_spill_file(height)?;
         note_keep_read();
-        let Some(raw) = self.read_spill_bytes(height)? else {
+        let Some(header) = seqsigwit_keep::pread_header(&path)? else {
             return Ok(false);
         };
-        let mut have = Vec::with_capacity(tx_fks.len());
-        let mut i = 0usize;
-        while i.saturating_add(12) <= raw.len() {
-            let (id, n) = spill_id_len(&raw, i);
-            i += 12;
-            if i.saturating_add(n) > raw.len() {
-                return Err(StoreError::Corrupt("seqsigwit spill short row"));
-            }
-            have.push(id);
-            i += n;
+        let hash = self.store.get_header(header_fk)?.hash;
+        if header.hash != hash {
+            return Ok(false);
         }
-        for fk in tx_fks {
-            let id = fk.get().ok_or(StoreError::InvalidFk)?;
-            if !have.contains(&id) {
-                return Ok(false);
-            }
+        if header.n_tx != tx_fks.len() as u32 {
+            return Err(StoreError::Corrupt("seqsigwit window miss"));
+        }
+        let len = std::fs::metadata(&path)
+            .map_err(|e| StoreError::io(&path, e))?
+            .len();
+        // A torn image is not a cover. Rewriting it would hide the tear.
+        if seqsigwit_keep::image_len_of(header.n_tx, header.n_ovf, header.body_len) != Some(len) {
+            return Err(StoreError::Corrupt("seqsigwit window miss"));
         }
         Ok(true)
     }
@@ -2162,6 +2474,16 @@ impl Query {
     pub fn note_seqsigwit_ram_for_confirmed(
         &self,
         height: Height,
+        tx_fks: &[Fk],
+    ) -> Result<(), QueryError> {
+        let hash = self.block_hash_at(height.0)?;
+        self.note_seqsigwit_ram_at(height, hash, tx_fks)
+    }
+
+    pub(crate) fn note_seqsigwit_ram_at(
+        &self,
+        height: Height,
+        block_hash: [u8; 32],
         tx_fks: &[Fk],
     ) -> Result<(), QueryError> {
         if !self.prune_seqsigwit() || tx_fks.is_empty() {
@@ -2194,7 +2516,7 @@ impl Query {
                 .iter()
                 .map(|(fk, ins, _)| (*fk, ins.as_slice()))
                 .collect();
-            self.write_synced_seqsigwit_spill(height, &spill_rows)?;
+            self.write_retained_height(height, block_hash, &spill_rows)?;
             Ok(())
         })();
         if let Err(e) = built {
@@ -2211,7 +2533,9 @@ impl Query {
             }
             return Err(e);
         }
-        if threshold == 0 {
+        // A below-window pin is disk only. The decoded cache stays the last
+        // 288 heights, and it does not grow to hold an older pin.
+        if threshold == 0 || self.pruneheight().is_some_and(|ph| height.0 <= ph.0) {
             return Ok(());
         }
         let mut g = self.seqsigwit_ram_window.lock().unwrap();
@@ -2252,10 +2576,13 @@ impl Query {
     /// height, which may not be on the fence yet.
     fn inputs_for_seal(&self, height: Height, fk: Fk) -> Result<Vec<InputRecord>, QueryError> {
         let tx = self.get_tx(fk)?;
-        if self.pruneheight().is_none_or(|ph| height.0 > ph.0) {
-            if let Some(ins) = self.read_spill_row(height.0, fk, tx.input_count)? {
-                return Ok(ins);
-            }
+        let kept = self.pruneheight().is_none_or(|ph| height.0 > ph.0)
+            || self.seqsigwit_pin_contains(height.0);
+        if kept {
+            let hash = self.block_hash_at(height.0)?;
+            return self
+                .read_retained_row(height.0, hash, fk, tx.input_count)?
+                .ok_or(StoreError::Corrupt("seqsigwit window miss"));
         }
         if self.store.prune_seqsigwit_mode() {
             return Err(StoreError::Corrupt("seqsigwit window miss"));
@@ -2656,9 +2983,9 @@ impl Query {
     /// Host-friendly process-exit flush (durability for open tables).
     ///
     /// See [`rbitcoin_store::Store::flush_for_shutdown`]. A failed IBD tip
-    /// flush, or a tip whose keep-window file is missing, must not become the
-    /// disk tip. Either one skips only the seal: the other steps still run,
-    /// and the first error is returned.
+    /// flush, or a height sealed since the last check whose keep file is
+    /// missing, must not become the disk tip. Either one skips only the seal:
+    /// the other steps still run, and the first error is returned.
     pub fn flush_for_shutdown(&self) -> Result<(), QueryError> {
         let _commit = self.tip_commit.lock().unwrap_or_else(|e| e.into_inner());
         let sealable = self

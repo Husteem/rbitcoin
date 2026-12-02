@@ -14,6 +14,59 @@ pub fn wait_chain_tip(ctx: &RpcContext) {
     }
 }
 
+/// `listseqsigwitpins` — block hashes in height order.
+pub fn listseqsigwitpins(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
+    params.reject_unknown(&[])?;
+    let hashes: Vec<String> = ctx
+        .query
+        .seqsigwit_pin_hashes()
+        .iter()
+        .map(hash_hex_display)
+        .collect();
+    Ok(json!(hashes))
+}
+
+/// One argument: a display-order block hash, or a decimal height that is
+/// not 64 characters. A missing pin is an error.
+pub fn unpinseqsigwit(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
+    params.reject_unknown(&["blockhash"])?;
+    let arg = params.req_str(0, "blockhash")?;
+    let height = pin_arg_height(ctx, arg)?;
+    let removed = if ctx.query.confirm_write_attached() {
+        ctx.query.request_seqsigwit_unpin(height)
+    } else {
+        rbitcoin_net::tip_accept::run_on_tip_accept(|| ctx.query.unpin_seqsigwit_height(height))
+    }
+    .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
+    if !removed {
+        return Err(rpc_error(
+            ERR_INVALID_ADDRESS_OR_KEY,
+            "Seqsigwit pin not found",
+        ));
+    }
+    Ok(json!(true))
+}
+
+fn pin_arg_height(ctx: &RpcContext, arg: &str) -> Result<u32, Value> {
+    let hash = arg.len() == 64 && arg.bytes().all(|b| b.is_ascii_hexdigit());
+    if hash {
+        let bytes = parse_hash32_display(arg)?;
+        return ctx
+            .query
+            .seqsigwit_pin_height_of(&bytes)
+            .ok_or_else(|| rpc_error(ERR_INVALID_ADDRESS_OR_KEY, "Seqsigwit pin not found"));
+    }
+    if !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_digit()) {
+        return arg
+            .parse::<u32>()
+            .map_err(|_| rpc_error(ERR_INVALID_PARAMETER, "Block height out of range"));
+    }
+    Err(rpc_error(
+        ERR_INVALID_PARAMETER,
+        "blockhash must be a block hash or a height",
+    ))
+}
+
 pub fn getblockcount(ctx: &RpcContext) -> Result<Value, Value> {
     wait_chain_tip(ctx);
     let h = ctx.query.tip_height().map(|h| h.0).unwrap_or(0);
@@ -103,6 +156,7 @@ pub fn getblockchaininfo(ctx: &RpcContext) -> Result<Value, Value> {
         "size_on_disk": ctx.query.store().datadir_bytes(),
         "pruned": ctx.query.prune_seqsigwit(),
         "seqsigwit_keep_heights": ctx.query.seqsigwit_keep_heights(),
+        "seqsigwit_pins": ctx.query.seqsigwit_pin_count(),
         "warnings": rpc_warnings(ctx),
     });
     if let Some(challenge) = signet_challenge_hex(ctx) {

@@ -378,7 +378,7 @@ height, on the confirm write thread. With `--prune-seqsigwit`, a new index
 can also start before taproot, or later once every height from that origin
 through the dropped range is sealed or still inside the keep window (`--prune-seqsigwit-keep-heights`, default 288). Prune can be turned on
 after the index is built when that index covers every height the cut drops.
-A restart reseals a tweak gap from `seqsigwit.window` (RAM, then one read of
+A restart reseals a tweak gap from `seqsigwit.keep` (RAM, then one read of
 each spill file) before it advances the prune height. If that repair still
 does not cover the height about to be dropped, startup refuses and leaves
 the prune height where it was. Turning prune on while the index is short

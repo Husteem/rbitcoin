@@ -1087,7 +1087,7 @@ fn restart_seals_a_pruned_tweak_gap_before_the_prune_height_advances() {
         q.pruneheight()
     );
     assert!(
-        dir.path().join("seqsigwit.window/1.bin").is_file(),
+        dir.path().join("seqsigwit.keep/1.ssw").is_file(),
         "the height startup would drop is still on disk"
     );
     q.store().sync_spend_durable(289).unwrap();
@@ -1210,7 +1210,7 @@ fn startup_keep_depth_is_applied_before_the_prune_advance() {
     let input = q.tx_input_at_fk(genesis, &tx, 0).unwrap();
     assert_eq!(input.witness, vec![vec![0x11]]);
     assert!(
-        dir.path().join("seqsigwit.window/0.bin").is_file(),
+        dir.path().join("seqsigwit.keep/0.ssw").is_file(),
         "genesis is inside the wider window"
     );
     let lower = ready_config([
@@ -1225,7 +1225,7 @@ fn startup_keep_depth_is_applied_before_the_prune_advance() {
     assert_eq!(q.seqsigwit_keep_heights(), 288);
     assert_eq!(q.pruneheight(), Some(Height(0)));
     assert!(
-        !dir.path().join("seqsigwit.window/0.bin").exists(),
+        !dir.path().join("seqsigwit.keep/0.ssw").exists(),
         "lowering the depth at startup drops genesis"
     );
     let err = q.reconstruct_block_at_height(Height(0)).unwrap_err();

@@ -197,7 +197,7 @@ fn prune_seqsigwit_and_sp_tweaks_follow_taproot() {
 
 /// Nothing is dropped until the tip reaches the keep window. A restart whose
 /// tweak watermark is still behind that tip has the witnesses in
-/// `seqsigwit.window` and must get through the startup gate.
+/// `seqsigwit.keep` and must get through the startup gate.
 #[test]
 fn pruned_restart_allows_a_tweak_gap_before_anything_is_dropped() {
     let (dir, q) = tmp_q();
@@ -299,7 +299,7 @@ fn adding_prune_after_the_tweak_index_is_built_keeps_serving() {
     q.apply_prune_seqsigwit_tip().unwrap();
     assert_eq!(q.pruneheight(), Some(Height(0)));
     assert!(q.store().txs.seqsigwit_loc.count() < before);
-    assert!(!q.store().path().join("seqsigwit.window/0.bin").exists());
+    assert!(!q.store().path().join("seqsigwit.keep/0.ssw").exists());
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
     let rows = q.load_thin_tweaks(Height(0)).unwrap().expect("sealed row");
     assert_eq!(rows.len(), 1);

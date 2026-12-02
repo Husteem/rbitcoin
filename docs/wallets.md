@@ -117,7 +117,7 @@ dropped range is sealed or still inside the keep window (`--prune-seqsigwit-keep
 confirm seals tweaks from the wire block. Once a taproot height has been
 dropped and was never sealed, the index cannot be built. Cake, Dana, and
 Sparrow still need the index, so a pruned wallet node has to cover those
-heights before they are dropped.
+heights before they are dropped. A seqsigwit pin is not that index: every height from the tweak watermark through the drop has to be sealed or pinned, and one pinned block does not rebuild the missing rows.
 
 ## Wasabi
 

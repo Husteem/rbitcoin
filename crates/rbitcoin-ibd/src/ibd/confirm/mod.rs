@@ -2132,6 +2132,7 @@ pub struct ArchivedBodyClear {
 
 #[doc(hidden)]
 pub fn drain_script_ok_write_queue(
+    query: &rbitcoin_query::Query,
     first: rbitcoin_query::ScriptOkBatch,
     rx: &std::sync::mpsc::Receiver<rbitcoin_query::ConfirmWriteMsg>,
     max_parts: usize,
@@ -2150,6 +2151,18 @@ pub fn drain_script_ok_write_queue(
             break;
         }
         match rx.try_recv() {
+            Ok(rbitcoin_query::ConfirmWriteMsg::Pin {
+                height,
+                hash,
+                reply,
+            }) => {
+                let _ = reply.send(query.publish_seqsigwit_pin(height, hash));
+                continue;
+            }
+            Ok(rbitcoin_query::ConfirmWriteMsg::Unpin { height, reply }) => {
+                let _ = reply.send(query.unpin_seqsigwit_height(height));
+                continue;
+            }
             Ok(rbitcoin_query::ConfirmWriteMsg::ClearArchived { hash, reply }) => {
                 return (batch, parts, None, Some(ArchivedBodyClear { hash, reply }));
             }
@@ -2437,6 +2450,14 @@ pub fn spawn_confirm_engine(
                             q_wb.note_write_recv(n, wire, parents);
                             b
                         }
+                        Ok(rbitcoin_query::ConfirmWriteMsg::Pin { height, hash, reply }) => {
+                            let _ = reply.send(hub_wb.query.publish_seqsigwit_pin(height, hash));
+                            continue;
+                        }
+                        Ok(rbitcoin_query::ConfirmWriteMsg::Unpin { height, reply }) => {
+                            let _ = reply.send(hub_wb.query.unpin_seqsigwit_height(height));
+                            continue;
+                        }
                         Ok(rbitcoin_query::ConfirmWriteMsg::ClearArchived { hash, reply }) => {
                             finish_archived_clear(
                                 &hub_wb.query,
@@ -2456,6 +2477,7 @@ pub fn spawn_confirm_engine(
                     },
                 };
                 let (batch, parts, next_left, clear) = drain_script_ok_write_queue(
+                    &hub_wb.query,
                     first,
                     &write_rx,
                     write_drain_max_parts(write_queue_cap()),
