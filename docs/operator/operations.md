@@ -247,7 +247,8 @@ ordinary listener once SAM has published it. With an automatic native Tor
 listener, only the SAM target receives the I2P announcement. If both
 forwarders target the same marked socket, its loopback peers receive no
 self-announcement. A clearnet `--external-ip` goes
-to direct clearnet peers, and an `fc00::/8` address (`--external-ip` or the
+to direct clearnet peers, preferring the link's own IP family (IPv4 or IPv6)
+before falling back to the other, and an `fc00::/8` address (`--external-ip` or the
 CJDNS listen) only to CJDNS peers. An explicit port overrides the default
 for the same host. With `--discover-from-peers` and no
 clearnet `--external-ip`, a direct outbound clearnet peer is told the IP
