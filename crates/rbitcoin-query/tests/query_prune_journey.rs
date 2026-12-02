@@ -410,6 +410,10 @@ fn wider_keep_refuses_tweaks_when_the_watermark_is_higher() {
         .refuse_adding_prune_with_tweaks(Height(0))
         .unwrap_err();
     assert!(err.to_string().contains("does not cover"), "{err}");
+    assert!(
+        !err.to_string().contains("wider"),
+        "a wider keep cannot lower the watermark already on disk: {err}"
+    );
     let after = std::fs::metadata(q.store().path().join("seqsigwit.body"))
         .unwrap()
         .len();

@@ -300,6 +300,25 @@ impl Query {
         }
     }
 
+    /// A wider keep can still save the index only when the stem names rows
+    /// and the recorded watermark is below this start's prediction. A
+    /// watermark that is already too high is not lowered by any keep.
+    fn uncut_wider_keep_can_repair(&self) -> Result<bool, QueryError> {
+        if !(self.prune_seqsigwit() && self.store.txs.seqsigwit_loc.count() > 0) {
+            return Ok(false);
+        }
+        let Some(ph) = self.pruneheight() else {
+            return Ok(true);
+        };
+        let Some(predicted) = self.predicted_pruneheight() else {
+            return Ok(false);
+        };
+        if ph.0 >= predicted {
+            return Ok(false);
+        }
+        self.tweak_watermark_covers(self.sptweaks_origin(), Some(ph.0))
+    }
+
     /// A missing index still has to start before taproot. An index that is
     /// already on disk, and does not cover the drop, is a hole. Prune cannot
     /// be turned off, so that datadir only hears the delete remedy.
@@ -309,10 +328,13 @@ impl Query {
                 Ok(on) => on,
                 Err(e) => return e,
             };
+        let wider = match self.uncut_wider_keep_can_repair() {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
         let msg = if !present {
             SP_TWEAKS_PRUNE_BEFORE_TAPROOT
-        } else if self.prune_seqsigwit() && self.store.txs.seqsigwit_loc.count() > 0 {
-            // The stem is still the archive. A wider keep keeps the index.
+        } else if wider {
             SP_TWEAKS_PRUNE_INDEX_SHORT_UNCUT
         } else if self.prune_seqsigwit() {
             SP_TWEAKS_PRUNE_INDEX_SHORT_ON
