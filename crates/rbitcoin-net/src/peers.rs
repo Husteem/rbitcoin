@@ -1014,6 +1014,17 @@ impl LivePeer {
         self.inbound && self.net.socket_addr().is_some() && onion_bind() == Some(self.addrbind)
     }
 
+    fn is_sam_forward_target(&self, hub: &PeerHub, source_ip: IpAddr) -> bool {
+        let bind_ip = self.addrbind.ip().to_canonical();
+        // SAM forwards to IPv4 localhost on the primary P2P port.
+        // An IPv4 source on an IPv6 wildcard also reached a dual-stack socket.
+        source_ip.is_ipv4()
+            && source_ip.is_loopback()
+            && hub.overlay_loopback_forward.load(Ordering::Relaxed)
+            && self.addrbind.port() == hub.listen_port.load(Ordering::Acquire)
+            && (bind_ip == IpAddr::V4(Ipv4Addr::LOCALHOST) || bind_ip.is_unspecified())
+    }
+
     /// Choose the network for self-announcements. An external onion that may
     /// share ordinary loopback makes the network of those peers ambiguous.
     fn self_announce_link(&self, hub: &PeerHub) -> SelfAnnounceLink {
@@ -1021,17 +1032,8 @@ impl LivePeer {
             if let Some(source) = self.net.socket_addr() {
                 let table = hub.net_perms.lock().unwrap_or_else(|e| e.into_inner());
                 let source_ip = source.ip().to_canonical();
-                let sam_forward =
-                    source_ip.is_loopback() && hub.overlay_loopback_forward.load(Ordering::Relaxed);
-                let bind_ip = self.addrbind.ip().to_canonical();
-                // SAM forwards to IPv4 localhost on the primary P2P port.
-                // An IPv4 source on an IPv6 wildcard also reached a dual-stack socket.
-                let sam_target = sam_forward
-                    && source_ip.is_ipv4()
-                    && self.addrbind.port() == hub.listen_port.load(Ordering::Acquire)
-                    && (bind_ip == IpAddr::V4(Ipv4Addr::LOCALHOST) || bind_ip.is_unspecified());
                 if self.is_inbound_onion(|| table.onion_bind) {
-                    return if sam_target {
+                    return if self.is_sam_forward_target(hub, source_ip) {
                         SelfAnnounceLink::Unknown
                     } else {
                         SelfAnnounceLink::Tor
@@ -1040,8 +1042,10 @@ impl LivePeer {
                 if source_ip.is_loopback() && hub.external_onion_may_share_loopback(&table) {
                     return SelfAnnounceLink::Unknown;
                 }
-                if sam_forward {
-                    return if table.onion_bind_is_implicit && !sam_target {
+                if source_ip.is_loopback() && hub.overlay_loopback_forward.load(Ordering::Relaxed) {
+                    return if table.onion_bind_is_implicit
+                        && !self.is_sam_forward_target(hub, source_ip)
+                    {
                         SelfAnnounceLink::Unknown
                     } else {
                         SelfAnnounceLink::I2p
@@ -1887,7 +1891,13 @@ impl LivePeer {
             (g.last_inv_sequence, g.inv_to_send)
         };
         let hub = self.owner.upgrade();
-        let network = if self.is_inbound_onion(|| hub.as_deref().and_then(PeerHub::onion_bind)) {
+        let inbound_onion = hub.as_deref().is_some_and(|hub| {
+            self.is_inbound_onion(|| hub.onion_bind())
+                && !self.net.socket_addr().is_some_and(|source| {
+                    self.is_sam_forward_target(hub, source.ip().to_canonical())
+                })
+        });
+        let network = if inbound_onion {
             crate::OnlyNet::Onion.label()
         } else {
             let cjdns_reportable = hub

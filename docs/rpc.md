@@ -53,7 +53,9 @@ this node already returns.
 
 A connection accepted on an implicit native Tor listener or an explicit
 `=onion` listener reports `onion` as soon as it appears in `getpeerinfo`,
-including before VERSION.
+including before VERSION. If a loopback connection arrives on a marked
+listener that is also the configured SAM forwarding target, it reports
+`not_publicly_routable`.
 `addr` and `addrbind` still report the TCP source and listening endpoint.
 
 IP peers use Bitcoin Core's connection classes. Private and loopback IPs
