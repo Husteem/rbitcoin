@@ -1048,6 +1048,8 @@ fn enabling_prune_syncs_the_window_dirent_before_the_cut() {
 #[cfg(unix)]
 fn spill_write_syncs_the_window_dirent() {
     let (dir, q) = temp_query("prune-fsync-spill");
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 1, &[0x49], &mut hashes);
     rbitcoin_store::file::arm_fsync_dir_trace();
     q.persist_seqsigwit_spill_height(Height(0), &[]).unwrap();
     let synced = rbitcoin_store::file::take_fsynced_dirs();
@@ -1068,6 +1070,8 @@ fn spill_write_syncs_the_window_dirent() {
 #[cfg(unix)]
 fn later_spill_sync_skips_the_store_directory() {
     let (dir, q) = temp_query("prune-fsync-later");
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 2, &[0x49], &mut hashes);
     q.persist_seqsigwit_spill_height(Height(0), &[]).unwrap();
     rbitcoin_store::file::arm_fsync_dir_trace();
     q.persist_seqsigwit_spill_height(Height(1), &[]).unwrap();

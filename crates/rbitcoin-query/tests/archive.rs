@@ -1,3 +1,4 @@
+use bitcoin::hashes::Hash;
 use rbitcoin_primitives::Fk;
 use rbitcoin_query::testutil::FixtureChain;
 use rbitcoin_query::{Query, TxApply, WirePlanNeed};
@@ -1327,6 +1328,21 @@ fn pruned_wire_commit_serves_seqsigwit_without_reread() {
     let fks = plan.planned_fks.clone();
     assert!(plan.packed.iter().all(|(_, ins)| ins.is_empty()));
     commit_stamped(&q, plan).expect("commit");
+    let hfk = q
+        .put_header(&rbitcoin_store::HeaderRecord {
+            prev_fk: Fk::NULL,
+            version: block.header.version.to_consensus(),
+            timestamp: block.header.time,
+            bits: block.header.bits.to_consensus(),
+            nonce: block.header.nonce,
+            merkle_root: block.header.merkle_root.to_byte_array(),
+            hash: block.block_hash().to_byte_array(),
+            ..rbitcoin_store::HeaderRecord::default()
+        })
+        .unwrap();
+    let write = rbitcoin_store::ClassCWrite::for_test();
+    q.store().confirmed.set(&write, Height(0), hfk).unwrap();
+    q.store().confirmed.set(&write, Height(1), hfk).unwrap();
 
     q.note_seqsigwit_ram_for_confirmed(Height(1), &fks)
         .expect("ram window from append cache");
