@@ -371,6 +371,11 @@ control health; it does not by itself rotate the session. Incoming retries
 wait one second, then one second longer per failure up to 300 seconds, and
 reset after an accepted connection. Waiting for an incoming peer is normal.
 
+The `:0` above is the I2P destination port, not the SAM TCP port. SAM 3.1 has
+no source/destination port fields. [Bitcoin Core's referenced implementation](https://github.com/bitcoin/bitcoin/blob/cc27c50e87f348c154512a15f53cd552d4cd8844/src/i2p.cpp#L222-L232)
+negotiates SAM 3.1 and refuses nonzero I2P destination ports. rbitcoin's current
+P2P `STREAM CONNECT` requests omit port options and use SAM's default port 0.
+
 With incoming disabled, each outgoing I2P connection owns a separate
 transient session with one inbound and one outbound tunnel. Its control
 session stays alive through the Bitcoin handshake and peer lifetime, and
