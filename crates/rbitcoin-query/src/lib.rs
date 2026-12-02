@@ -1360,7 +1360,7 @@ impl Query {
                 .iter()
                 .map(|(fk, ins)| (*fk, ins.as_slice()))
                 .collect();
-            let hash = self.block_hash_at(h).unwrap_or([0u8; 32]);
+            let hash = self.block_hash_at(h)?;
             self.write_retained_height(Height(h), hash, &rows)?;
         }
         Ok(())
@@ -1807,7 +1807,18 @@ impl Query {
             self.sync_store_dir()?;
         }
         for path in &bins {
-            seqsigwit_keep::remove_file_ok(path)?;
+            let meta = match std::fs::symlink_metadata(path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(StoreError::io(path, e)),
+            };
+            // A failed rename can leave a directory. `remove_file` on it is
+            // `IsADirectory`, and the old directory would fail every later open.
+            if meta.is_dir() {
+                std::fs::remove_dir_all(path).map_err(|e| StoreError::io(path, e))?;
+            } else {
+                seqsigwit_keep::remove_file_ok(path)?;
+            }
         }
         seqsigwit_keep::remove_dir_ok(&legacy)?;
         self.sync_store_dir()
@@ -1987,10 +1998,31 @@ impl Query {
         Ok(())
     }
 
+    /// The prune advance was allowed because this height is pinned and the
+    /// tweak index has not sealed it. Unpinning would delete that witness.
+    fn unpin_strands_tweak_index(&self, height: u32) -> Result<bool, QueryError> {
+        if !self.sptweaks_enabled() {
+            return Ok(false);
+        }
+        let Some(ph) = self.pruneheight() else {
+            return Ok(false);
+        };
+        if height > ph.0 {
+            return Ok(false);
+        }
+        let next = self.tweak_watermark(self.sptweaks_origin())?;
+        Ok(height >= next)
+    }
+
     /// Sidecar first. A below-window file is deleted after that write. A
     /// failed delete puts the pin back.
     #[doc(hidden)]
     pub fn unpin_seqsigwit_height(&self, height: u32) -> Result<bool, QueryError> {
+        if self.unpin_strands_tweak_index(height)? {
+            return Err(StoreError::Layout(
+                "unpin would drop witness the silent payment tweak index has not sealed".into(),
+            ));
+        }
         let mut pins = self.pins_lock();
         let Some(hash) = pins.hash_of(height) else {
             return Ok(false);
@@ -2238,12 +2270,7 @@ impl Query {
         height: Height,
         rows: &[(Fk, &[InputRecord])],
     ) -> Result<(), QueryError> {
-        let hash = self
-            .header_at_height(height)
-            .ok()
-            .flatten()
-            .map(|(_, rec)| rec.hash)
-            .unwrap_or([0u8; 32]);
+        let hash = self.block_hash_at(height.0)?;
         self.write_retained_height(height, hash, rows)?;
         self.sync_spill_dir()
     }
@@ -2502,10 +2529,10 @@ impl Query {
                         from_cache.push(id);
                         v
                     } else {
-                        self.inputs_for_seal(height, fk)?
+                        self.inputs_for_seal(height, block_hash, fk)?
                     }
                 } else {
-                    self.inputs_for_seal(height, fk)?
+                    self.inputs_for_seal(height, block_hash, fk)?
                 };
                 let bytes = ins.iter().map(|i| i.encoded_len() as u64).sum();
                 staged.push((fk, ins, bytes));
@@ -2572,16 +2599,21 @@ impl Query {
         Ok(())
     }
 
-    /// Witness for a height being sealed. The spill file is keyed by that
-    /// height, which may not be on the fence yet.
-    fn inputs_for_seal(&self, height: Height, fk: Fk) -> Result<Vec<InputRecord>, QueryError> {
+    /// Witness for a height being sealed. `block_hash` is the block being
+    /// sealed. The height may not be on the fence yet, and the fence may
+    /// still name the block this one replaces.
+    fn inputs_for_seal(
+        &self,
+        height: Height,
+        block_hash: [u8; 32],
+        fk: Fk,
+    ) -> Result<Vec<InputRecord>, QueryError> {
         let tx = self.get_tx(fk)?;
         let kept = self.pruneheight().is_none_or(|ph| height.0 > ph.0)
             || self.seqsigwit_pin_contains(height.0);
         if kept {
-            let hash = self.block_hash_at(height.0)?;
             return self
-                .read_retained_row(height.0, hash, fk, tx.input_count)?
+                .read_retained_row(height.0, block_hash, fk, tx.input_count)?
                 .ok_or(StoreError::Corrupt("seqsigwit window miss"));
         }
         if self.store.prune_seqsigwit_mode() {

@@ -192,7 +192,7 @@ impl Query {
     }
 
     /// Next height the table will accept, or `origin` when no table exists.
-    fn tweak_watermark(&self, origin: Height) -> Result<u32, QueryError> {
+    pub(crate) fn tweak_watermark(&self, origin: Height) -> Result<u32, QueryError> {
         if let Some(h) = self.sptweaks_next_height() {
             return Ok(h.0.max(origin.0));
         }

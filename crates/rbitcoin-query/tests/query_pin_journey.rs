@@ -278,6 +278,44 @@ fn seqsigwit_pin_covers_a_tweak_gap_only_when_every_height_is_pinned() {
     q.publish_seqsigwit_pin(0, hashes[0]).unwrap();
     q.refuse_prune_advance_past_tweaks()
         .expect("both heights in the drop are pinned");
+    q.apply_prune_seqsigwit_tip().unwrap();
+    assert_eq!(q.pruneheight(), Some(Height(drop)));
+    let err = q.unpin_seqsigwit_height(0).unwrap_err();
+    assert!(
+        err.to_string().contains("has not sealed"),
+        "{err}"
+    );
+    assert!(q.seqsigwit_pin_contains(0));
+    assert!(q.store().path().join("seqsigwit.keep/0.ssw").is_file());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A directory left in the old spill dir is not a height. Open still removes
+/// the directory and finishes the migration.
+#[test]
+fn seqsigwit_pin_migrates_past_a_legacy_directory() {
+    let (dir, q) = temp_query("pin-legacy-dir");
+    let legacy = q.store().path().join("seqsigwit.window");
+    std::fs::create_dir_all(legacy.join("0.bin.tmp")).unwrap();
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert!(!legacy.exists());
+    drop(q);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Planting a keep file for a height that is not confirmed is an error.
+/// A zero hash would make every later read miss.
+#[test]
+fn seqsigwit_pin_persist_without_a_header_is_an_error() {
+    let (dir, q) = temp_query("pin-persist-no-header");
+    q.set_prune_seqsigwit(true).unwrap();
+    let err = q
+        .persist_seqsigwit_spill_height(Height(3), &[])
+        .unwrap_err();
+    assert!(err.to_string().contains("window miss"), "{err}");
+    assert!(!q.store().path().join("seqsigwit.keep/3.ssw").exists());
     let _ = std::fs::remove_dir_all(dir);
 }
 
