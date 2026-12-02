@@ -1207,24 +1207,31 @@ impl Query {
         {
             q.repair_sp_tweaks(t)?;
         }
-        q.migrate_legacy_seqsigwit_window()?;
-        q.load_seqsigwit_pins()?;
-        q.reconcile_seqsigwit_pins()?;
-        q.sweep_spill_at_or_below_pruneheight()?;
-        q.require_open_seqsigwit_keep()?;
-        // No watermark means nothing is declared dropped, and the keep
-        // depth is not on disk. Cutting here would use the 288 default.
-        // A watermark while the locator still names rows is an interrupted
-        // copy. That height can be wider than this start's keep, which is
-        // not on disk yet. Startup sets the depth, then `set_prune_seqsigwit`
-        // finishes the copy. An empty locator with a real prune height has
-        // no stem left to read, so open finishes that leftover body cut. A
-        // sidecar that still says nothing was dropped is finished by
-        // `set_prune_seqsigwit`, which also applies a tweak hold.
-        if q.pruneheight().is_some() && q.store.txs.seqsigwit_loc.count() == 0 {
-            q.release_pruned_seqsigwit_stem()?;
-        }
+        q.open_seqsigwit_files()?;
         Ok(q)
+    }
+
+    /// Keep files, the pin sidecar, and a stem that is already only a header.
+    ///
+    /// No watermark means nothing is declared dropped, and the keep depth is
+    /// not on disk. Cutting here would use the 288 default. A watermark while
+    /// the locator still names rows is an interrupted copy. That height can
+    /// be wider than this start's keep, which is not on disk yet. Startup
+    /// sets the depth, then `set_prune_seqsigwit` finishes the copy. An empty
+    /// locator with a real prune height has no stem left to read, so open
+    /// finishes that leftover body cut. A sidecar that still says nothing was
+    /// dropped is finished by `set_prune_seqsigwit`, which also applies a
+    /// tweak hold.
+    fn open_seqsigwit_files(&self) -> Result<(), QueryError> {
+        self.migrate_legacy_seqsigwit_window()?;
+        self.load_seqsigwit_pins()?;
+        self.reconcile_seqsigwit_pins()?;
+        self.sweep_spill_at_or_below_pruneheight()?;
+        self.require_open_seqsigwit_keep()?;
+        if self.pruneheight().is_some() && self.store.txs.seqsigwit_loc.count() == 0 {
+            self.release_pruned_seqsigwit_stem()?;
+        }
+        Ok(())
     }
 
     /// Rewrite the keep window from the witness stem, then cut that stem
