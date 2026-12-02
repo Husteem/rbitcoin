@@ -44,11 +44,12 @@ pinned_bitcoind() {
   # suite() runs from the spec checkout.
   [[ "$bitcoind" == /* ]] || bitcoind="$PWD/$bitcoind"
   # bitcoind writes settings.json into its datadir even for --version.
-  local probe version
+  local probe version reported
   probe="$(mktemp -d "${TMPDIR:-/tmp}/rbtc-bcs-probe.XXXXXX")"
   version="$("$bitcoind" -datadir="$probe" --version | head -n 1)"
   rm -rf "$probe"
-  if [[ "$version" != *" $BCS_CORE_VERSION"* ]]; then
+  read -r reported _ <<< "${version#* version }"
+  if [[ "$reported" != "$BCS_CORE_VERSION" ]]; then
     echo "run.sh: $bitcoind is \"$version\", the spec is pinned to $BCS_CORE_VERSION" >&2
     exit 2
   fi

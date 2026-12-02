@@ -73,6 +73,7 @@ bitcoind_stub() {
 }
 bitcoind_stub "$WORKDIR/bitcoind-pinned" "$BCS_CORE_VERSION"
 bitcoind_stub "$WORKDIR/bitcoind-other" "v0.0.1"
+bitcoind_stub "$WORKDIR/bitcoind-rc" "${BCS_CORE_VERSION}rc1"
 chmod +x "$WORKDIR/bin/git" "$SPEC/target/release/bcs-conformance" "$TARGET/release/bcs-harness"
 
 export PATH="$WORKDIR/bin:$PATH"
@@ -115,6 +116,10 @@ run interop "$WORKDIR/bitcoind-other"
 assert_ok "a bitcoind of another release exits 2" test "$ec" -eq 2
 assert_ok "and names the pinned release" says "the spec is pinned to $BCS_CORE_VERSION"
 assert_ok "and the runner is not started" test ! -s "$STUB_ARGS"
+
+run interop "$WORKDIR/bitcoind-rc"
+assert_ok "a release candidate of the pinned version exits 2" test "$ec" -eq 2
+assert_ok "and the runner is not started for the release candidate" test ! -s "$STUB_ARGS"
 
 rel=0
 (cd "$WORKDIR" && run peer-sync bitcoind-pinned && exit "$ec") || rel=$?
