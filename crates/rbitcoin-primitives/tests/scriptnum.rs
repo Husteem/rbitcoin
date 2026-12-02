@@ -37,6 +37,10 @@ fn roundtrip_and_width() {
         scriptnum_decode_locktime(&[0, 0, 0, 0, 1], false).unwrap(),
         1 << 32
     );
+    assert!(matches!(
+        scriptnum_decode_locktime(&[0, 0, 0, 0, 0, 1], false),
+        Err(ScriptNumError::Overflow)
+    ));
 }
 
 #[test]

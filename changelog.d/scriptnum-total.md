@@ -7,4 +7,4 @@ Fixed
 - **Script number decoding has two widths.** `scriptnum_decode` reads an
   arithmetic operand of at most four bytes and `scriptnum_decode_locktime`
   reads a CLTV or CSV operand of at most five. The free width argument is
-  gone: a width above eight panicked.
+  gone: with a width above eight, an operand of nine bytes or more panicked.
