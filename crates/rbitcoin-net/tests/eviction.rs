@@ -171,15 +171,18 @@ fn eviction_network_and_local() {
     assert!(is_local_addr(&ip("[::ffff:127.0.0.1]:1")));
     assert!(!is_local_addr(&ip("1.2.3.4:1")));
     assert_eq!(
-        evict_net(&ip("127.0.0.1:1"), bind, Some(bind)),
+        evict_net(&ip("127.0.0.1:1"), NetAddr::from_socket(bind), Some(bind)),
         EvictNet::Onion,
         "the onion listener is onion"
     );
     assert_eq!(
-        evict_net(&ip("127.0.0.1:1"), other, Some(bind)),
+        evict_net(&ip("127.0.0.1:1"), NetAddr::from_socket(other), Some(bind)),
         EvictNet::Other
     );
-    assert_eq!(evict_net(&ip("[fc00::1]:1"), other, None), EvictNet::Cjdns);
+    assert_eq!(
+        evict_net(&ip("[fc00::1]:1"), NetAddr::from_socket(other), None),
+        EvictNet::Cjdns
+    );
 }
 
 #[test]

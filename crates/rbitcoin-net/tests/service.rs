@@ -801,7 +801,7 @@ async fn listener_cap_silent_inbound_releases_the_slot() {
 
 /// A node started with `hold_inbound` binds its listener but accepts
 /// nothing until `publish_local_endpoints` installs the permission table and
-/// endpoints. Tor or I2P inbound that arrives while start is still wiring
+/// endpoints. Tor inbound that arrives while start is still wiring
 /// forwarding comes from loopback; it must be judged as forwarded, not
 /// against the per-source handshake cap (#2099).
 #[tokio::test]
@@ -842,12 +842,16 @@ async fn held_inbound_waits_for_the_forwarding_facts() {
         "nothing is accepted before the endpoints are published"
     );
 
-    node.peers.set_overlay_loopback_forward(true);
     node.peers.publish_local_endpoints(
         node.local_addr.port(),
-        Vec::new(),
+        vec![
+            "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion:28333"
+                .parse()
+                .unwrap(),
+        ],
         NetPermTable {
             onion_bind: Some(onion),
+            onion_bind_is_implicit: true,
             ..Default::default()
         },
     );
@@ -1377,4 +1381,119 @@ async fn handshakes_refresh_only_outbound_rows() {
     );
 
     cli.shutdown().await;
+}
+
+#[tokio::test]
+async fn normal_i2p_outbound_keeps_logical_local_endpoint() {
+    use crate::i2p_native::{command, destination, local_io, session_ok};
+    use rbitcoin_net::i2p_sam::{clear_installed, i2p_addr_from_sam_b64, sam_kv, write_line};
+    use rbitcoin_net::peer::{connect_and_handshake_timed, HandshakePolicy};
+    use rbitcoin_net::peers::DialTarget;
+    use rbitcoin_net::socks::Dialer;
+
+    let _gate = crate::i2p_sam::INSTALL_GATE.lock().await;
+    clear_installed();
+    let router = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (dir, query) = rbitcoin_query::testutil::tiny_query_labeled("i2p-outbound-endpoint");
+    let mut node = P2PNode::start_outbound_only(
+        query,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        "/rbitcoin:i2p-outbound/".into(),
+        8,
+        Dialer::Direct,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .unwrap();
+    let keeper = node
+        .start_i2p(router.local_addr().unwrap(), dir.path().join("p2p.priv"))
+        .unwrap();
+    let saved = destination(31, true);
+    let own = i2p_addr_from_sam_b64(&saved).unwrap();
+    let remote = i2p_addr_from_sam_b64(&destination(47, false)).unwrap();
+    let (mut control, create) = command(&router, "SESSION CREATE ").await;
+    session_ok(&mut control, &saved).await;
+    let (mut accept, _) = command(&router, "STREAM ACCEPT ").await;
+    write_line(&mut accept, "STREAM STATUS RESULT=OK")
+        .await
+        .unwrap();
+
+    let target = DialTarget::from_net(remote);
+    assert!(matches!(target, DialTarget::Domain { .. }));
+    let prepared = tokio::spawn(prepare_outbound_session(
+        target,
+        None,
+        Magic::REGTEST,
+        node.local_addr,
+        node.hub.clone(),
+        node.peers.clone(),
+        node.user_agent.clone(),
+        node.follow_live.clone(),
+        PeerConnType::OutboundFullRelay,
+        Dialer::Direct,
+    ));
+    let (mut outgoing, connect) = command(&router, "STREAM CONNECT ").await;
+    assert_eq!(sam_kv(&connect, "ID"), sam_kv(&create, "ID"));
+    assert_eq!(
+        sam_kv(&connect, "DESTINATION"),
+        Some(remote.host_str().as_str())
+    );
+    write_line(&mut outgoing, "STREAM STATUS RESULT=OK")
+        .await
+        .unwrap();
+    let connecting = local_io(async {
+        loop {
+            if let Some(row) = node
+                .peers
+                .snapshot()
+                .into_iter()
+                .find(|row| row.net == remote)
+            {
+                break row;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(!connecting.handshake_complete);
+
+    let hint = std::net::SocketAddr::from(([0, 0, 0, 0], 0));
+    let handshake = connect_and_handshake_timed(
+        Duration::from_secs(5),
+        outgoing,
+        Magic::REGTEST,
+        hint,
+        hint,
+        0,
+        true,
+        "/rbitcoin:i2p-peer/",
+        HandshakePolicy::plain(),
+    )
+    .await
+    .unwrap();
+    let prepared = local_io(prepared)
+        .await
+        .unwrap()
+        .expect("I2P outbound handshake");
+    let completed = node.peers.get(prepared.id).unwrap().snapshot(1_000);
+    assert!(completed.handshake_complete);
+    assert_eq!(completed.transport.as_str(), "v2");
+    assert_eq!(connecting.id, completed.id);
+    node.peers.unregister(prepared.id);
+    drop(prepared);
+    drop(handshake);
+    node.shutdown().await;
+    drop(keeper);
+    clear_installed();
+    assert_eq!(
+        (
+            connecting.net,
+            connecting.addrbind,
+            completed.net,
+            completed.addrbind
+        ),
+        (remote, own, remote, own),
+        "normal I2P dialing retains its authenticated endpoints through handshake"
+    );
 }

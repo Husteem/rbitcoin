@@ -1,0 +1,415 @@
+use rbitcoin_net::i2p_sam::{
+    clear_installed, i2p_addr_from_sam_b64, i2p_b64_encode, load_p2p_address, sam_kv, write_line,
+    I2pKeeper, SamControl,
+};
+use rbitcoin_net::PeerHub;
+use std::future::Future;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+use super::i2p_sam::INSTALL_GATE;
+
+pub(super) async fn local_io<T>(future: impl Future<Output = T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    tokio::pin!(future);
+    loop {
+        assert!(Instant::now() < deadline, "local SAM I/O completes");
+        tokio::select! {
+            biased;
+            value = &mut future => return value,
+            () = tokio::task::yield_now() => {}
+        }
+    }
+}
+
+async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn line(socket: &mut TcpStream) -> String {
+    local_io(SamControl::default().read_line(socket))
+        .await
+        .unwrap()
+}
+
+pub(super) async fn command(listener: &TcpListener, prefix: &str) -> (TcpStream, String) {
+    let (mut socket, _) = local_io(listener.accept()).await.unwrap();
+    assert_eq!(line(&mut socket).await, "HELLO VERSION MIN=3.1 MAX=3.3");
+    write_line(&mut socket, "HELLO REPLY RESULT=OK VERSION=3.3")
+        .await
+        .unwrap();
+    let request = line(&mut socket).await;
+    assert!(request.starts_with(prefix), "{request}");
+    (socket, request)
+}
+
+pub(super) fn destination(seed: u8, private: bool) -> String {
+    let mut bytes = vec![seed; 387];
+    bytes[384..].fill(0);
+    if private {
+        bytes.extend_from_slice(&[seed.wrapping_add(1); 256]);
+    }
+    i2p_b64_encode(&bytes)
+}
+
+pub(super) async fn session_ok(control: &mut TcpStream, destination: &str) {
+    write_line(
+        control,
+        &format!("SESSION STATUS RESULT=OK DESTINATION={destination}"),
+    )
+    .await
+    .unwrap();
+}
+
+async fn ping(control: &mut TcpStream) {
+    write_line(control, "PING healthy control").await.unwrap();
+    assert_eq!(line(control).await, "PONG healthy control");
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_readiness_and_persistent_identity_recover_after_router_restart() {
+    let _gate = INSTALL_GATE.lock().await;
+    clear_installed();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = rbitcoin_store::testutil::TempDir::new().unwrap();
+    let key = dir.path().join("p2p.priv");
+    let peers = PeerHub::new();
+    let (_stop, stopped) = watch::channel(false);
+    let (_keeper, _incoming) = I2pKeeper::spawn_p2p_for_node(
+        listener.local_addr().unwrap(),
+        key.clone(),
+        peers.clone(),
+        stopped,
+    );
+    assert!(peers.announced_p2p_i2p().is_none());
+    let (mut control, first) = command(&listener, "SESSION CREATE ").await;
+    assert_eq!(sam_kv(&first, "DESTINATION"), Some("TRANSIENT"));
+    assert_eq!(sam_kv(&first, "inbound.quantity"), Some("3"));
+    assert_eq!(sam_kv(&first, "outbound.quantity"), Some("3"));
+    let saved = destination(7, true);
+    let own = i2p_addr_from_sam_b64(&saved).unwrap();
+    session_ok(&mut control, &saved).await;
+    let (mut accept, _) = command(&listener, "STREAM ACCEPT ").await;
+    assert_eq!(load_p2p_address(&key).unwrap(), Some(own));
+    assert!(peers.is_own_address(own));
+    assert!(peers.announced_p2p_i2p().is_none());
+    write_line(&mut accept, "STREAM STATUS RESULT=OK")
+        .await
+        .unwrap();
+    wait_for("ACK makes incoming I2P available", || {
+        peers.announced_p2p_i2p() == Some(own)
+    })
+    .await;
+
+    drop(control);
+    wait_for("dead control withdraws the announcement", || {
+        peers.announced_p2p_i2p().is_none()
+    })
+    .await;
+    assert!(peers.is_own_address(own));
+    assert_eq!(local_io(accept.read(&mut [0])).await.unwrap(), 0);
+    drop(accept);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let (mut control, fresh) = command(&listener, "SESSION CREATE ").await;
+    assert_ne!(sam_kv(&fresh, "ID"), sam_kv(&first, "ID"));
+    assert_eq!(sam_kv(&fresh, "DESTINATION"), Some(saved.as_str()));
+    assert_eq!(std::fs::read_to_string(&key).unwrap().trim(), saved);
+    write_line(&mut control, "SESSION STATUS RESULT=OK")
+        .await
+        .unwrap();
+    let (mut accept, request) = command(&listener, "STREAM ACCEPT ").await;
+    assert_eq!(sam_kv(&request, "ID"), sam_kv(&fresh, "ID"));
+    assert_eq!(sam_kv(&request, "SILENT"), Some("false"));
+    assert!(peers.announced_p2p_i2p().is_none());
+    write_line(&mut accept, "STREAM STATUS RESULT=OK")
+        .await
+        .unwrap();
+    wait_for("replacement ACK restores incoming I2P", || {
+        peers.announced_p2p_i2p() == Some(own)
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_metadata_and_failed_accepts_preserve_healthy_control_and_streams() {
+    let _gate = INSTALL_GATE.lock().await;
+    clear_installed();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = rbitcoin_store::testutil::TempDir::new().unwrap();
+    let key = dir.path().join("p2p.priv");
+    let saved = destination(9, true);
+    std::fs::write(&key, &saved).unwrap();
+    let own = i2p_addr_from_sam_b64(&saved).unwrap();
+    let peers = PeerHub::new();
+    let (_stop, stopped) = watch::channel(false);
+    let (_keeper, mut incoming) =
+        I2pKeeper::spawn_p2p_for_node(listener.local_addr().unwrap(), key, peers.clone(), stopped);
+    let (mut control, create) = command(&listener, "SESSION CREATE ").await;
+    session_ok(&mut control, &saved).await;
+    let public = destination(11, false);
+    let remote = i2p_addr_from_sam_b64(&public).unwrap();
+    let mut streams = Vec::new();
+    for metadata in ["", " FROM_PORT=8333 TO_PORT=0"] {
+        let (mut accept, request) = command(&listener, "STREAM ACCEPT ").await;
+        assert_eq!(sam_kv(&request, "ID"), sam_kv(&create, "ID"));
+        let mut bytes = format!("STREAM STATUS RESULT=OK\n{public}{metadata}\n").into_bytes();
+        bytes.extend_from_slice(b"\xfa\xbf\xb5\xda");
+        accept.write_all(&bytes).await.unwrap();
+        let mut accepted = local_io(incoming.recv()).await.unwrap();
+        assert_eq!(accepted.local, own);
+        assert_eq!(accepted.peer, remote);
+        let mut bitcoin = [0; 4];
+        local_io(accepted.stream.read_exact(&mut bitcoin))
+            .await
+            .unwrap();
+        assert_eq!(&bitcoin, b"\xfa\xbf\xb5\xda");
+        streams.push((accept, accepted));
+    }
+
+    for (retry, failure) in ["malformed peer", "EOF", "registration refusal"]
+        .into_iter()
+        .enumerate()
+    {
+        let (mut accept, request) = command(&listener, "STREAM ACCEPT ").await;
+        assert_eq!(sam_kv(&request, "ID"), sam_kv(&create, "ID"));
+        if failure == "registration refusal" {
+            write_line(&mut accept, "STREAM STATUS RESULT=I2P_ERROR")
+                .await
+                .unwrap();
+            assert_eq!(local_io(accept.read(&mut [0])).await.unwrap(), 0);
+        } else {
+            write_line(&mut accept, "STREAM STATUS RESULT=OK")
+                .await
+                .unwrap();
+            wait_for("registered incoming stream is ready", || {
+                peers.announced_p2p_i2p() == Some(own)
+            })
+            .await;
+            if failure == "malformed peer" {
+                write_line(&mut accept, "invalid peer destination")
+                    .await
+                    .unwrap();
+                assert_eq!(local_io(accept.read(&mut [0])).await.unwrap(), 0);
+            }
+        }
+        drop(accept);
+        wait_for("failed accept withdraws incoming readiness", || {
+            peers.announced_p2p_i2p().is_none()
+        })
+        .await;
+        ping(&mut control).await;
+        assert!(peers.is_own_address(own));
+        tokio::time::advance(Duration::from_secs(retry as u64 + 1)).await;
+    }
+    let (mut accept, request) = command(&listener, "STREAM ACCEPT ").await;
+    assert_eq!(sam_kv(&request, "ID"), sam_kv(&create, "ID"));
+    write_line(&mut accept, "STREAM STATUS RESULT=OK")
+        .await
+        .unwrap();
+    wait_for("healthy control recovers incoming readiness", || {
+        peers.announced_p2p_i2p() == Some(own)
+    })
+    .await;
+    for (mut router, mut accepted) in streams {
+        router.write_all(b"still connected").await.unwrap();
+        let mut bytes = [0; 15];
+        local_io(accepted.stream.read_exact(&mut bytes))
+            .await
+            .unwrap();
+        assert_eq!(&bytes, b"still connected");
+        accepted.stream.write_all(b"reply").await.unwrap();
+        let mut bytes = [0; 5];
+        local_io(router.read_exact(&mut bytes)).await.unwrap();
+        assert_eq!(&bytes, b"reply");
+    }
+}
+
+// Bitcoin Core's i2p_tests/listen_ok_accept_fail, using the shipped keeper.
+#[tokio::test(start_paused = true)]
+async fn listen_ok_accept_fail() {
+    let _gate = INSTALL_GATE.lock().await;
+    clear_installed();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = rbitcoin_store::testutil::TempDir::new().unwrap();
+    let key = dir.path().join("p2p.priv");
+    let saved = destination(13, true);
+    std::fs::write(&key, &saved).unwrap();
+    let own = i2p_addr_from_sam_b64(&saved).unwrap();
+    let peers = PeerHub::new();
+    let (_stop, stopped) = watch::channel(false);
+    let (_keeper, _incoming) =
+        I2pKeeper::spawn_p2p_for_node(listener.local_addr().unwrap(), key, peers.clone(), stopped);
+    let (mut control, mut create) = command(&listener, "SESSION CREATE ").await;
+    for (retry, result) in ["I2P_ERROR", "INVALID_ID"].into_iter().enumerate() {
+        session_ok(&mut control, &saved).await;
+        let (mut accept, _) = command(&listener, "STREAM ACCEPT ").await;
+        write_line(&mut accept, "STREAM STATUS RESULT=OK")
+            .await
+            .unwrap();
+        wait_for("listen succeeds before the accept failure", || {
+            peers.announced_p2p_i2p() == Some(own)
+        })
+        .await;
+        write_line(
+            &mut accept,
+            &format!("STREAM STATUS RESULT={result} MESSAGE=\"Session was closed\""),
+        )
+        .await
+        .unwrap();
+        wait_for("authoritative accept error withdraws readiness", || {
+            peers.announced_p2p_i2p().is_none()
+        })
+        .await;
+        assert!(peers.is_own_address(own));
+        assert_eq!(local_io(control.read(&mut [0])).await.unwrap(), 0);
+        tokio::time::advance(Duration::from_secs(retry as u64 + 1)).await;
+        let (replacement, next) = command(&listener, "SESSION CREATE ").await;
+        assert_ne!(sam_kv(&next, "ID"), sam_kv(&create, "ID"));
+        assert_eq!(sam_kv(&next, "DESTINATION"), Some(saved.as_str()));
+        control = replacement;
+        create = next;
+    }
+    session_ok(&mut control, &saved).await;
+    let (mut accept, _) = command(&listener, "STREAM ACCEPT ").await;
+    write_line(&mut accept, "STREAM STATUS RESULT=OK")
+        .await
+        .unwrap();
+    wait_for("recreated persistent session accepts again", || {
+        peers.announced_p2p_i2p() == Some(own)
+    })
+    .await;
+}
+
+// Bitcoin Core's i2p_tests/damaged_private_key, adapted to SAM base64 files.
+#[test]
+fn damaged_private_key() {
+    let dir = rbitcoin_store::testutil::TempDir::new().unwrap();
+    let key = dir.path().join("p2p.priv");
+    assert_eq!(load_p2p_address(&key).unwrap(), None);
+    let mut certificate = vec![0; 387];
+    certificate[386] = 1;
+    for damaged in [
+        String::new(),
+        " \n".to_string(),
+        "not a destination".to_string(),
+        i2p_b64_encode(&[0; 4]),
+        i2p_b64_encode(&[0; 386]),
+        i2p_b64_encode(&certificate),
+    ] {
+        std::fs::write(&key, &damaged).unwrap();
+        assert!(load_p2p_address(&key).is_err(), "{damaged:?}");
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), damaged);
+    }
+    std::fs::write(&key, [255]).unwrap();
+    assert!(load_p2p_address(&key).is_err());
+    assert!(load_p2p_address(dir.path()).is_err());
+    let saved = destination(17, true);
+    std::fs::write(&key, format!(" \n{saved}\n ")).unwrap();
+    assert_eq!(
+        load_p2p_address(&key).unwrap(),
+        Some(i2p_addr_from_sam_b64(&saved).unwrap())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_shutdown_cancels_session_setup_after_keepalives() {
+    let _gate = INSTALL_GATE.lock().await;
+    clear_installed();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = rbitcoin_store::testutil::TempDir::new().unwrap();
+    let peers = PeerHub::new();
+    let (stop, stopped) = watch::channel(false);
+    let (_keeper, mut incoming) = I2pKeeper::spawn_p2p_for_node(
+        listener.local_addr().unwrap(),
+        dir.path().join("p2p.priv"),
+        peers.clone(),
+        stopped,
+    );
+    let (mut control, _) = command(&listener, "SESSION CREATE ").await;
+    ping(&mut control).await;
+    stop.send(true).unwrap();
+    assert_eq!(local_io(control.read(&mut [0])).await.unwrap(), 0);
+    assert!(local_io(incoming.recv()).await.is_none());
+    assert!(peers.announced_p2p_i2p().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_idle_accept_waits_for_a_peer() {
+    let _gate = INSTALL_GATE.lock().await;
+    clear_installed();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = rbitcoin_store::testutil::TempDir::new().unwrap();
+    let peers = PeerHub::new();
+    let (_stop, stopped) = watch::channel(false);
+    let (_keeper, _incoming) = I2pKeeper::spawn_p2p_for_node(
+        listener.local_addr().unwrap(),
+        dir.path().join("p2p.priv"),
+        peers.clone(),
+        stopped,
+    );
+    let saved = destination(19, true);
+    let own = i2p_addr_from_sam_b64(&saved).unwrap();
+    let (mut control, _) = command(&listener, "SESSION CREATE ").await;
+    session_ok(&mut control, &saved).await;
+    let (mut accept, _) = command(&listener, "STREAM ACCEPT ").await;
+    write_line(&mut accept, "STREAM STATUS RESULT=OK")
+        .await
+        .unwrap();
+    wait_for("incoming is ready before a peer arrives", || {
+        peers.announced_p2p_i2p() == Some(own)
+    })
+    .await;
+    tokio::time::advance(Duration::from_secs(600)).await;
+    ping(&mut control).await;
+    assert_eq!(peers.announced_p2p_i2p(), Some(own));
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_started_peer_header_has_a_completion_deadline() {
+    use rbitcoin_net::error::NetError;
+    use rbitcoin_net::i2p_sam::{read_accepted_peer, AcceptFailure};
+    use std::task::Poll;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut sender = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (mut receiver, _) = listener.accept().await.unwrap();
+    sender.write_all(b"A").await.unwrap();
+    assert_eq!(receiver.peek(&mut [0]).await.unwrap(), 1);
+    let mut reader = std::pin::pin!(tokio::task::unconstrained(read_accepted_peer(
+        &mut receiver
+    )));
+    let pending = |cx: &mut std::task::Context<'_>| {
+        assert!(
+            reader.as_mut().poll(cx).is_pending(),
+            "the header has no terminator"
+        );
+        Poll::Ready(())
+    };
+    std::future::poll_fn(pending).await;
+    tokio::time::advance(Duration::from_secs(29)).await;
+    std::future::poll_fn(|cx| {
+        assert!(
+            reader.as_mut().poll(cx).is_pending(),
+            "completion deadline has not expired"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let error = tokio::time::timeout(Duration::from_secs(1), reader)
+        .await
+        .expect("the started-header bound expires")
+        .unwrap_err();
+    assert!(
+        matches!(error, AcceptFailure::Data(NetError::Timeout)),
+        "{error:?}"
+    );
+}

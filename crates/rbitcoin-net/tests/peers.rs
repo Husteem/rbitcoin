@@ -2156,6 +2156,53 @@ fn try_evict_inbound_disconnects_one_peer() {
     );
 }
 
+#[test]
+fn native_i2p_eviction_groups_remote_destinations_but_pauses_only_the_victim() {
+    use rbitcoin_net::NetAddr;
+    let hub = PeerHub::new();
+    let local = NetAddr::I2p {
+        dest: [0x11; 32],
+        port: 0,
+    };
+    let mut endpoints = Vec::new();
+    let mut group = None;
+    for n in 0..30u8 {
+        let mut dest = [0x22; 32];
+        dest[31] = n;
+        let endpoint = PeerEndpoint {
+            addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+            net: NetAddr::I2p { dest, port: 0 },
+            addrbind: local,
+        };
+        let peer = hub.register_connecting_endpoint(endpoint.clone(), true, PeerConnType::Inbound);
+        assert_eq!(
+            *group.get_or_insert(peer.netgroup()),
+            peer.netgroup(),
+            "Core groups I2P peers by the remote destination's high nibble"
+        );
+        assert_ne!(
+            peer.netgroup(),
+            rbitcoin_net::netgroup::netgroup_net(local, None),
+            "the local SAM destination is not the remote peer's eviction group"
+        );
+        endpoints.push((peer.id, endpoint));
+    }
+    assert!(hub.try_evict_inbound());
+    assert_eq!(hub.snapshot().len(), 29);
+    let (_, victim) = endpoints
+        .iter()
+        .find(|(id, _)| hub.get(*id).is_none())
+        .unwrap();
+    assert!(hub.inbound_endpoint_discouraged(victim));
+    assert!(
+        endpoints
+            .iter()
+            .filter(|(id, _)| hub.get(*id).is_some())
+            .all(|(_, endpoint)| !hub.inbound_endpoint_discouraged(endpoint)),
+        "slot eviction does not pause other destinations sharing the router or I2P group"
+    );
+}
+
 /// The netgroup protect orders peers by this hub's secret key, not by the
 /// raw group: 24 inbound peers, each alone in a /16 that rises with its id.
 /// By raw group the newest peer is always among the four protected; keyed,
@@ -2783,8 +2830,8 @@ fn pong_reads_eight_byte_nonce_and_rejects_short() {
     assert!(mismatch.contains("Nonce mismatch"), "{mismatch}");
 }
 
-/// `--i2p-accept-incoming`, and `--listen-onion` without its own bind,
-/// forward overlay peers from loopback onto the ordinary listen. They share
+/// An externally forwarded onion without its own bind delivers peers
+/// from loopback onto the ordinary listener. They share
 /// the forwarder's address, so as on the marked onion bind they skip the
 /// per-address handshake budget and the slot-eviction group cooldown there.
 /// Without forwarding, loopback is an ordinary source and keeps both.
@@ -2795,7 +2842,13 @@ fn forwarded_loopback_skips_the_address_budget_and_group_cooldown() {
     let lo = std::net::IpAddr::from([127, 0, 0, 1]);
     for forward in [true, false] {
         let hub = PeerHub::new();
-        hub.set_overlay_loopback_forward(forward);
+        if forward {
+            hub.set_external_endpoints(vec![
+                "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
+                    .parse()
+                    .unwrap(),
+            ]);
+        }
         let held: Vec<_> = (0..MAX_INCOMPLETE_INBOUND_PER_ADDR)
             .map(|_| hub.try_reserve_incomplete(lo, ordinary).unwrap())
             .collect();
@@ -2859,10 +2912,46 @@ fn forwarded_loopback_exemption_follows_the_forwarder_only() {
     );
     assert!(capped(lo, wallet), "the v1 wallet bind keeps its cap");
     assert!(capped(clear, ordinary), "a clearnet source keeps its cap");
-    hub.set_overlay_loopback_forward(true);
     assert!(capped(lo, wallet), "forwarding does not reach the v1 bind");
     assert!(
         capped(clear, ordinary),
         "forwarding does not exempt clearnet"
+    );
+}
+
+#[test]
+fn native_i2p_handshake_budget_uses_remote_destination() {
+    use rbitcoin_net::NetAddr;
+    let hub = PeerHub::new();
+    let local = NetAddr::I2p {
+        dest: [0x11; 32],
+        port: 0,
+    };
+    let remote = NetAddr::I2p {
+        dest: [0x22; 32],
+        port: 0,
+    };
+    let other = NetAddr::I2p {
+        dest: [0x33; 32],
+        port: 0,
+    };
+    let mut held: Vec<_> = (0..MAX_INCOMPLETE_INBOUND_PER_ADDR)
+        .map(|_| {
+            hub.try_reserve_incomplete_net(remote, local)
+                .expect("source slot")
+        })
+        .collect();
+    assert!(
+        hub.try_reserve_incomplete_net(remote, local).is_none(),
+        "one destination exhausts its unfinished-handshake budget"
+    );
+    assert!(
+        hub.try_reserve_incomplete_net(other, local).is_some(),
+        "another destination sharing SAM keeps its budget"
+    );
+    held.pop();
+    assert!(
+        hub.try_reserve_incomplete_net(remote, local).is_some(),
+        "closing a handshake releases its destination slot"
     );
 }

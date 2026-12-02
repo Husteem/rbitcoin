@@ -8,7 +8,7 @@ use crate::peer::{
     FollowSessionMeta, HandshakePolicy, HANDSHAKE_TIMEOUT,
 };
 use crate::peer_dos::{inbound_semaphore, DEFAULT_MAX_INBOUND};
-use crate::peers::{DialRequest, DialTarget, LivePeer, PeerConnType, PeerHub};
+use crate::peers::{DialRequest, DialTarget, LivePeer, PeerConnType, PeerEndpoint, PeerHub};
 use crate::v2::{V2Reader, V2Writer};
 use bitcoin::p2p::Magic;
 use bitcoin::Block;
@@ -19,7 +19,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
 /// Running P2P node handle (listen + optional outbound sync / tip follow).
@@ -335,6 +335,55 @@ impl P2PNode {
         Ok(local_addr)
     }
 
+    /// Start native I2P acceptance with the same admission/session path as TCP.
+    pub fn start_i2p(
+        &mut self,
+        sam_addr: SocketAddr,
+        dest_path: std::path::PathBuf,
+    ) -> Result<crate::i2p_sam::I2pKeeper, NetError> {
+        if self.max_inbound == 0 {
+            return Err(NetError::Protocol(
+                "incoming I2P requires positive inbound capacity",
+            ));
+        }
+        let (keeper, mut incoming) = crate::i2p_sam::I2pKeeper::spawn_p2p_for_node(
+            sam_addr,
+            dest_path,
+            self.peers.clone(),
+            self.stop_tx.subscribe(),
+        );
+        let service = InboundService {
+            hub: self.hub.clone(),
+            peers: self.peers.clone(),
+            user_agent: self.user_agent.clone(),
+            magic: self.magic,
+            max_inbound: self.max_inbound,
+            inbound_sem: self.inbound_sem.clone(),
+            shutdown: self.shutdown.clone(),
+            session_tasks: self.session_tasks.clone(),
+        };
+        let mut stop = self.stop_tx.subscribe();
+        self.tasks.push(tokio::spawn(async move {
+            tokio::select! {
+                _ = stop.wait_for(|stopped| *stopped) => return,
+                () = service.peers.wait_inbound_open() => {},
+            }
+            loop {
+                let connection = tokio::select! {
+                    _ = stop.wait_for(|stopped| *stopped) => break,
+                    connection = incoming.recv() => match connection { Some(c) => c, None => break },
+                };
+                let endpoint = PeerEndpoint {
+                    addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+                    net: connection.peer,
+                    addrbind: connection.local,
+                };
+                service.admit(connection.stream, endpoint).await;
+            }
+        }));
+        Ok(keeper)
+    }
+
     /// Number of live outbound tip-follow sessions.
     pub fn follow_live_count(&self) -> usize {
         self.follow_live.load(Ordering::SeqCst)
@@ -504,6 +553,124 @@ pub fn push_session_task(bag: &Mutex<Vec<JoinHandle<()>>>, h: JoinHandle<()>) {
     }
 }
 
+#[derive(Clone)]
+struct InboundService {
+    hub: Arc<ChainHub>,
+    peers: Arc<PeerHub>,
+    user_agent: String,
+    magic: Magic,
+    max_inbound: usize,
+    inbound_sem: Arc<tokio::sync::Semaphore>,
+    shutdown: Arc<AtomicBool>,
+    session_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+}
+
+impl InboundService {
+    async fn admit(&self, stream: TcpStream, endpoint: PeerEndpoint) {
+        let peer = endpoint.net;
+        if self.shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.peers.inbound_endpoint_discouraged(&endpoint) {
+            rbitcoin_log::info!("p2p: reject discouraged inbound {peer}");
+            return;
+        }
+        if !crate::listen::listener_fd_room() {
+            rbitcoin_log::warn_repeated(
+                rbitcoin_log::RepeatedInfo::DescriptorReserve,
+                format_args!("p2p: reject inbound {peer} (descriptor reserve)"),
+            );
+            return;
+        }
+        let Some(incomplete) = self
+            .peers
+            .try_reserve_incomplete_net(endpoint.net, endpoint.addrbind)
+        else {
+            rbitcoin_log::info!("p2p: reject inbound {peer} (incomplete handshakes)");
+            return;
+        };
+        let permit = match self.inbound_sem.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                if !self.peers.try_evict_inbound() {
+                    rbitcoin_log::warn!(
+                        "p2p: reject inbound {peer} (at max_inbound={})",
+                        self.max_inbound
+                    );
+                    return;
+                }
+                match tokio::time::timeout(
+                    Duration::from_millis(500),
+                    self.inbound_sem.clone().acquire_owned(),
+                )
+                .await
+                {
+                    Ok(Ok(permit)) => permit,
+                    _ => {
+                        rbitcoin_log::warn!("p2p: reject inbound {peer} (evict slot wait)");
+                        return;
+                    }
+                }
+            }
+        };
+        let service = self.clone();
+        let peer_hint = endpoint.addr;
+        let task = tokio::spawn(async move {
+            let _slot = permit;
+            let height = service.hub.tip_height().map(|h| h as i32).unwrap_or(0);
+            let tip_at_handshake = service.hub.tip_hash();
+            let tip_rx = service.hub.subscribe_tips();
+            let handshake = inbound_connect_and_handshake(
+                stream,
+                service.magic,
+                endpoint,
+                height,
+                &service.user_agent,
+                &service.peers,
+            )
+            .await;
+            drop(incomplete);
+            let (ver, reader, writer, tcp_shutdown, sess) = match handshake {
+                Ok(opened) => opened,
+                Err(error) => {
+                    rbitcoin_log::debug!(P2p, "inbound handshake {peer} failed: {error}");
+                    return;
+                }
+            };
+            sess.attach_tcp_shutdown(tcp_shutdown);
+            sess.set_wanted_services(crate::peer::has_all_desirable_service_flags(
+                ver.services,
+                crate::peer::approximate_best_block_depth(&service.hub),
+            ));
+            if !service
+                .peers
+                .make_room_for_tx_relay_inbound(&sess, service.max_inbound)
+            {
+                rbitcoin_log::debug!(P2p,
+                    "failed to find a tx-relaying eviction candidate - connection dropped after the handshake, peer={}", sess.id
+                );
+                service.peers.disconnect_id(sess.id);
+                service.peers.unregister(sess.id);
+                return;
+            }
+            if let Some(mp) = service.hub.mempool() {
+                sess.set_inv_gen_floor(mp.next_accept_gen());
+            }
+            let id = sess.id;
+            let meta = FollowSessionMeta {
+                peer: Some(peer_hint),
+                live: None,
+                session: Some(sess),
+                tip_at_handshake,
+            };
+            let _ =
+                peer_session_with(reader, writer, service.magic, service.hub, tip_rx, meta).await;
+            service.peers.unregister(id);
+        });
+        push_session_task(&self.session_tasks, task);
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // call-site args stay unbundled
 #[doc(hidden)]
 pub fn spawn_inbound_accept(
@@ -519,137 +686,47 @@ pub fn spawn_inbound_accept(
     session_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> JoinHandle<()> {
+    let service = InboundService {
+        hub,
+        peers,
+        user_agent,
+        magic,
+        max_inbound,
+        inbound_sem,
+        shutdown,
+        session_tasks,
+    };
     tokio::spawn(async move {
         tokio::select! {
             biased;
             _ = stop.changed() => return,
-            () = peers.wait_inbound_open() => {}
+            () = service.peers.wait_inbound_open() => {}
         }
         loop {
-            if shutdown.load(Ordering::SeqCst) {
+            if service.shutdown.load(Ordering::SeqCst) {
                 break;
             }
             let accept = tokio::select! {
                 biased;
                 _ = stop.changed() => break,
-                a = listener.accept() => a,
+                accept = listener.accept() => accept,
             };
             match accept {
                 Ok((stream, peer_addr)) => {
-                    // A `[::]` listener is dual-stack: an IPv4 client arrives
-                    // as `::ffff:a.b.c.d`. Every check and row keys it as IPv4.
-                    // A real IPv6 address keeps its flow info and scope id.
                     let peer_addr = crate::peers::canonical_bind(peer_addr);
-                    if peers.inbound_discouraged(peer_addr, local_addr) {
-                        rbitcoin_log::info!("p2p: reject discouraged inbound {peer_addr}");
-                        drop(stream);
-                        continue;
-                    }
-                    if !crate::listen::listener_fd_room() {
-                        rbitcoin_log::warn_repeated(
-                            rbitcoin_log::RepeatedInfo::DescriptorReserve,
-                            format_args!("p2p: reject inbound {peer_addr} (descriptor reserve)"),
-                        );
-                        drop(stream);
-                        continue;
-                    }
-                    let Some(incomplete) = peers.try_reserve_incomplete(peer_addr.ip(), local_addr)
-                    else {
-                        rbitcoin_log::info!(
-                            "p2p: reject inbound {peer_addr} (incomplete handshakes)"
-                        );
-                        drop(stream);
-                        continue;
+                    let endpoint = PeerEndpoint {
+                        addr: peer_addr,
+                        net: crate::NetAddr::from_socket(peer_addr),
+                        addrbind: crate::NetAddr::from_socket(local_addr),
                     };
-                    let permit = match inbound_sem.clone().try_acquire_owned() {
-                        Ok(p) => p,
-                        Err(_) => {
-                            if !peers.try_evict_inbound() {
-                                rbitcoin_log::warn!(
-                                    "p2p: reject inbound {peer_addr} (at max_inbound={max_inbound})"
-                                );
-                                drop(stream);
-                                continue;
-                            }
-                            match tokio::time::timeout(
-                                Duration::from_millis(500),
-                                inbound_sem.clone().acquire_owned(),
-                            )
-                            .await
-                            {
-                                Ok(Ok(p)) => p,
-                                _ => {
-                                    rbitcoin_log::warn!(
-                                        "p2p: reject inbound {peer_addr} (evict slot wait)"
-                                    );
-                                    drop(stream);
-                                    continue;
-                                }
-                            }
-                        }
-                    };
-                    let our = local_addr;
-                    let hub = hub.clone();
-                    let height = hub.tip_height().map(|h| h as i32).unwrap_or(0);
-                    let tip_at_handshake = hub.tip_hash();
-                    let tip_rx = hub.subscribe_tips();
-                    let peers = peers.clone();
-                    let ua = user_agent.clone();
-                    let sessions = session_tasks.clone();
-                    let h = tokio::spawn(async move {
-                        let _session_slot = permit;
-                        let handshake = inbound_connect_and_handshake(
-                            stream, magic, our, peer_addr, height, &ua, &peers, our,
-                        )
-                        .await;
-                        drop(incomplete);
-                        let (ver, reader, writer, tcp_shutdown, sess) = match handshake {
-                            Ok(x) => x,
-                            Err(e) => {
-                                rbitcoin_log::debug!(
-                                    P2p,
-                                    "inbound handshake {peer_addr} failed: {e}"
-                                );
-                                return;
-                            }
-                        };
-                        sess.attach_tcp_shutdown(tcp_shutdown);
-                        sess.set_wanted_services(crate::peer::has_all_desirable_service_flags(
-                            ver.services,
-                            crate::peer::approximate_best_block_depth(&hub),
-                        ));
-                        if !peers.make_room_for_tx_relay_inbound(&sess, max_inbound) {
-                            rbitcoin_log::debug!(P2p,
-                                "failed to find a tx-relaying eviction candidate - connection dropped after the handshake, peer={}",
-                                sess.id
-                            );
-                            peers.disconnect_id(sess.id);
-                            // Handshake finished, so disconnect_id leaves the
-                            // row. There is no session loop to unregister it.
-                            peers.unregister(sess.id);
-                            return;
-                        }
-                        if let Some(mp) = hub.mempool() {
-                            sess.set_inv_gen_floor(mp.next_accept_gen());
-                        }
-                        let id = sess.id;
-                        let meta = FollowSessionMeta {
-                            peer: Some(peer_addr),
-                            live: None,
-                            session: Some(sess),
-                            tip_at_handshake,
-                        };
-                        let _ = peer_session_with(reader, writer, magic, hub, tip_rx, meta).await;
-                        peers.unregister(id);
-                    });
-                    push_session_task(&sessions, h);
+                    service.admit(stream, endpoint).await;
                 }
-                Err(e) => {
-                    if accept_error_ends_listen(&e) {
-                        rbitcoin_log::warn!("p2p: accept ended: {e}");
+                Err(error) => {
+                    if accept_error_ends_listen(&error) {
+                        rbitcoin_log::warn!("p2p: accept ended: {error}");
                         break;
                     }
-                    rbitcoin_log::warn!("p2p: accept retry: {e}");
+                    rbitcoin_log::warn!("p2p: accept retry: {error}");
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
@@ -746,22 +823,35 @@ pub async fn prepare_outbound_session(
     }
     let connect = async {
         match &peer {
-            DialTarget::Socket(_) => dialer.connect_net(peer_net).await,
-            DialTarget::Domain { host, port } => dialer.connect_domain(host, *port).await,
+            DialTarget::Socket(_) => dialer.connect_peer(peer_net).await,
+            DialTarget::Domain { .. } if matches!(peer_net, crate::NetAddr::I2p { .. }) => {
+                dialer.connect_peer(peer_net).await
+            }
+            DialTarget::Domain { host, port } => {
+                let stream = dialer.connect_domain(host, *port).await?;
+                let local = crate::NetAddr::from_socket(stream.local_addr()?);
+                Ok(crate::socks::PeerConnection { stream, local })
+            }
         }
     };
-    let stream = tokio::time::timeout(
+    let connection = tokio::time::timeout(
         dialer.connect_timeout(peer_net, OUTBOUND_CONNECT_TIMEOUT),
         connect,
     )
     .await
     .map_err(|_| NetError::Timeout)??;
     let peer_hint = peer.version_socket();
-    let bind = stream.local_addr().unwrap_or(local);
+    let bind = connection.local;
+    let stream = connection.stream;
     let height = hub.tip_height().map(|h| h as i32).unwrap_or(0);
     // Core adds CNode before VERSION. Provisional row so getpeerinfo is non-empty
     // during handshake (p2p_handshake self-connect wait_until + assert_debug_log).
-    let provisional = peers.register_connecting_net(peer_hint, peer_net, bind, false, typ);
+    let endpoint = PeerEndpoint {
+        addr: peer_hint,
+        net: peer_net,
+        addrbind: bind,
+    };
+    let provisional = peers.register_connecting_endpoint(endpoint.clone(), false, typ);
     let provisional_id = provisional.id;
     let handshake = connect_and_handshake_timed(
         HANDSHAKE_TIMEOUT,
@@ -787,17 +877,7 @@ pub async fn prepare_outbound_session(
             return Err(e);
         }
     };
-    let sess = peers.register_handshaken_net(
-        &provisional,
-        crate::peers::PeerEndpoint {
-            addr: peer_hint,
-            net: peer_net,
-            addrbind: bind,
-        },
-        &ver,
-        typ,
-        wire,
-    );
+    let sess = peers.register_handshaken_net(&provisional, endpoint, &ver, typ, wire);
     sess.attach_tcp_shutdown(tcp_shutdown);
     if let Some(mp) = hub.mempool() {
         sess.set_inv_gen_floor(mp.next_accept_gen());

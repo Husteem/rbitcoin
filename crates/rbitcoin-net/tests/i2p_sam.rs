@@ -46,8 +46,15 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 
-const FAKE_DEST: &str = "fakeprivdest";
-static INSTALL_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const FAKE_DEST: &str = concat!(
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+);
+pub(super) static INSTALL_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn read_line(socket: &mut TcpStream) -> Result<String, NetError> {
     SamControl::default().read_line(socket).await
@@ -805,7 +812,7 @@ async fn stream_status_error_is_not_retried() {
 async fn clear_installed_drops_the_dialer() {
     let _gate = INSTALL_GATE.lock().await;
     let router = FakeRouter::start().await;
-    let sam = I2pSam::connect_session(router.addr, Some("savedkey"), SAM_RETRY_TEST)
+    let sam = I2pSam::connect_session(router.addr, Some(FAKE_DEST), SAM_RETRY_TEST)
         .await
         .unwrap();
     let _keeper = I2pKeeper::spawn(sam, I2pRole::Dial, FAST);
@@ -1002,7 +1009,6 @@ struct FakeRouter {
     live: Arc<Mutex<HashSet<String>>>,
     generation: Arc<tokio::sync::watch::Sender<u64>>,
     up: Arc<std::sync::atomic::AtomicBool>,
-    refuse_forwards: Arc<std::sync::atomic::AtomicBool>,
     refuse_creates: Arc<std::sync::atomic::AtomicBool>,
     refuse_streams: Arc<std::sync::atomic::AtomicBool>,
     flaps: Arc<std::sync::atomic::AtomicUsize>,
@@ -1020,7 +1026,6 @@ impl FakeRouter {
         let live = Arc::new(Mutex::new(HashSet::new()));
         let generation = Arc::new(tokio::sync::watch::Sender::new(0u64));
         let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let refuse_forwards = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let refuse_creates = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let refuse_streams = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flaps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1032,12 +1037,11 @@ impl FakeRouter {
             Arc::clone(&turned_away_at),
             Arc::clone(&seen),
         );
-        let (log_a, live_a, gen_a, up_a, refuse_a, flap_a) = (
+        let (log_a, live_a, gen_a, up_a, flap_a) = (
             Arc::clone(&log),
             Arc::clone(&live),
             Arc::clone(&generation),
             Arc::clone(&up),
-            Arc::clone(&refuse_forwards),
             Arc::clone(&flaps),
         );
         let (refuse_create_a, refuse_stream_a) =
@@ -1050,11 +1054,7 @@ impl FakeRouter {
                     continue;
                 }
                 let (log, live) = (Arc::clone(&log_a), Arc::clone(&live_a));
-                let (generation, refuse, flap) = (
-                    Arc::clone(&gen_a),
-                    Arc::clone(&refuse_a),
-                    Arc::clone(&flap_a),
-                );
+                let (generation, flap) = (Arc::clone(&gen_a), Arc::clone(&flap_a));
                 let (refuse_create, refuse_stream) =
                     (Arc::clone(&refuse_create_a), Arc::clone(&refuse_stream_a));
                 let (created, seen) = (Arc::clone(&created_a), Arc::clone(&seen_a));
@@ -1095,9 +1095,6 @@ impl FakeRouter {
                                 &format!("SESSION STATUS RESULT=OK DESTINATION={dest}"),
                             )
                             .await;
-                        } else if up.starts_with("STREAM FORWARD") && refuse.load(Ordering::SeqCst)
-                        {
-                            break;
                         } else if up.starts_with("STREAM CONNECT")
                             && refuse_stream.load(Ordering::SeqCst)
                         {
@@ -1129,7 +1126,6 @@ impl FakeRouter {
             live,
             generation,
             up,
-            refuse_forwards,
             refuse_creates,
             refuse_streams,
             flaps,
@@ -1165,102 +1161,11 @@ async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 async fn forwarding_session(router: &FakeRouter) -> I2pSam {
-    let mut sam = I2pSam::connect_session(router.addr, Some("savedkey"), SAM_RETRY_TEST)
+    let mut sam = I2pSam::connect_session(router.addr, Some(FAKE_DEST), SAM_RETRY_TEST)
         .await
         .unwrap();
     sam.stream_forward(18444).await.unwrap();
     sam
-}
-
-fn our_i2p() -> rbitcoin_net::NetAddr {
-    rbitcoin_net::NetAddr::I2p {
-        dest: [0x11; 32],
-        port: 0,
-    }
-}
-
-#[tokio::test]
-async fn i2pd_restart_brings_the_i2p_address_and_forward_back() {
-    let _gate = INSTALL_GATE.lock().await;
-    clear_installed();
-    let router = FakeRouter::start().await;
-    let sam = forwarding_session(&router).await;
-    let first = sam.session_id.clone();
-    let peers = rbitcoin_net::PeerHub::new();
-    peers.set_p2p_i2p(our_i2p());
-    let _keeper = I2pKeeper::spawn(sam, I2pRole::Listen(Arc::clone(&peers)), FAST);
-    assert_eq!(installed().unwrap().session_id, first);
-
-    router.set_up(false);
-    router.restart();
-    wait_for(
-        "a closed SAM session stops announcing the I2P address",
-        || peers.announced_p2p_i2p().is_none(),
-    )
-    .await;
-    assert!(peers.is_own_address(our_i2p()));
-
-    router.set_up(true);
-    wait_for(
-        "the I2P address is announced again once i2pd is back",
-        || peers.announced_p2p_i2p() == Some(our_i2p()),
-    )
-    .await;
-    let creates = router.lines("SESSION CREATE");
-    assert_eq!(creates.len(), 2, "{creates:?}");
-    assert!(
-        creates[1].contains("DESTINATION=savedkey"),
-        "{}",
-        creates[1]
-    );
-    let fresh = sam_kv(&creates[1], "ID").unwrap().to_string();
-    let forwards = router.lines("STREAM FORWARD");
-    assert_eq!(forwards.len(), 2, "{forwards:?}");
-    assert!(
-        forwards[1].contains(&format!("ID={fresh} ")) && forwards[1].contains("PORT=18444"),
-        "{}",
-        forwards[1]
-    );
-    assert!(forwards[1].contains("SILENT=true"), "{}", forwards[1]);
-    assert_eq!(
-        installed().unwrap().session_id,
-        fresh,
-        "dials use the new session"
-    );
-    clear_installed();
-}
-
-#[tokio::test]
-async fn a_half_rebuilt_i2p_session_is_not_announced() {
-    let _gate = INSTALL_GATE.lock().await;
-    clear_installed();
-    let router = FakeRouter::start().await;
-    let sam = forwarding_session(&router).await;
-    let peers = rbitcoin_net::PeerHub::new();
-    peers.set_p2p_i2p(our_i2p());
-    let _keeper = I2pKeeper::spawn(sam, I2pRole::Listen(Arc::clone(&peers)), FAST);
-
-    router
-        .refuse_forwards
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    router.restart();
-    wait_for("two rebuilds lose their forward", || {
-        router.lines("STREAM FORWARD").len() >= 3
-    })
-    .await;
-    assert_eq!(
-        peers.announced_p2p_i2p(),
-        None,
-        "a session without its forward must not be announced"
-    );
-    router
-        .refuse_forwards
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    wait_for("a rebuild with its forward brings the address back", || {
-        peers.announced_p2p_i2p() == Some(our_i2p())
-    })
-    .await;
-    clear_installed();
 }
 
 #[tokio::test]
@@ -1269,7 +1174,7 @@ async fn a_live_session_does_not_rebuild_on_i2p_error() {
     let _gate = INSTALL_GATE.lock().await;
     clear_installed();
     let router = FakeRouter::start().await;
-    let sam = I2pSam::connect_session(router.addr, Some("savedkey"), SAM_RETRY_TEST)
+    let sam = I2pSam::connect_session(router.addr, Some(FAKE_DEST), SAM_RETRY_TEST)
         .await
         .unwrap();
     let _keeper = I2pKeeper::spawn(sam, I2pRole::Dial, FAST);
@@ -1301,7 +1206,7 @@ async fn a_failed_rebuild_from_a_dead_dial_waits_the_backoff() {
     let _gate = INSTALL_GATE.lock().await;
     clear_installed();
     let router = FakeRouter::start().await;
-    let sam = I2pSam::connect_session(router.addr, Some("savedkey"), SAM_RETRY_TEST)
+    let sam = I2pSam::connect_session(router.addr, Some(FAKE_DEST), SAM_RETRY_TEST)
         .await
         .unwrap();
     let backoff = I2pBackoff {
@@ -1338,7 +1243,7 @@ async fn a_dial_on_a_forgotten_session_rebuilds_it_once() {
     let _gate = INSTALL_GATE.lock().await;
     clear_installed();
     let router = FakeRouter::start().await;
-    let sam = I2pSam::connect_session(router.addr, Some("savedkey"), SAM_RETRY_TEST)
+    let sam = I2pSam::connect_session(router.addr, Some(FAKE_DEST), SAM_RETRY_TEST)
         .await
         .unwrap();
     let _keeper = I2pKeeper::spawn(sam, I2pRole::Dial, FAST);
@@ -1363,7 +1268,7 @@ async fn a_dial_on_a_forgotten_session_rebuilds_it_once() {
     let creates = router.lines("SESSION CREATE");
     assert_eq!(creates.len(), 2, "one rebuild: {creates:?}");
     assert!(
-        creates[1].contains("DESTINATION=savedkey"),
+        creates[1].contains(&format!("DESTINATION={FAKE_DEST}")),
         "{}",
         creates[1]
     );

@@ -340,7 +340,7 @@ pub fn refusable_addr(
     let hub = s.peer_hub()?;
     if s.inbound
         && matches!(key, crate::peers::DiscourageKey::Ip(_))
-        && hub.onion_bind() == Some(s.addrbind)
+        && hub.onion_bind() == s.addrbind.socket_addr()
     {
         return None;
     }
@@ -1413,12 +1413,10 @@ pub fn inbound_handshake_limit(peer_timeout_secs: u64) -> Duration {
 pub async fn inbound_connect_and_handshake(
     stream: TcpStream,
     magic: Magic,
-    our_addr: SocketAddr,
-    their_addr: SocketAddr,
+    endpoint: crate::peers::PeerEndpoint,
     start_height: i32,
     user_agent: &str,
     peers: &std::sync::Arc<crate::peers::PeerHub>,
-    bind: SocketAddr,
 ) -> Result<
     (
         VersionMessage,
@@ -1429,20 +1427,28 @@ pub async fn inbound_connect_and_handshake(
     ),
     NetError,
 > {
+    let our_addr = endpoint
+        .addrbind
+        .socket_addr()
+        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+    let their_addr = endpoint.addr;
     let _ = stream.set_nodelay(true);
     let std = stream.into_std().map_err(NetError::Io)?;
     std.set_nonblocking(true).map_err(NetError::Io)?;
     let tcp_pre = std.try_clone().map_err(NetError::Io)?;
     let stream = TcpStream::from_std(std).map_err(NetError::Io)?;
-    let sess =
-        peers.register_connecting(their_addr, bind, true, crate::peers::PeerConnType::Inbound);
+    let sess = peers.register_connecting_endpoint(
+        endpoint.clone(),
+        true,
+        crate::peers::PeerConnType::Inbound,
+    );
     let wire = sess.new_wire();
     sess.attach_tcp_shutdown(tcp_pre);
     // One deadline from accept through key exchange and VERSION/VERACK.
     // A per-read deadline would reset on each drip byte.
     let limit = inbound_handshake_limit(peers.peer_timeout_secs());
     let opened = tokio::time::timeout(limit, async {
-        let perms = peers.permission_flags(their_addr, true, bind);
+        let perms = sess.net_perm_flags();
         let (mut reader, mut writer, wire, tcp_shutdown) =
             match open_inbound_with_wire(stream, magic, wire, perms).await {
                 Ok(x) => x,
@@ -1500,11 +1506,7 @@ pub async fn inbound_connect_and_handshake(
     };
     let sess = peers.register_handshaken_net(
         &sess,
-        crate::peers::PeerEndpoint {
-            addr: their_addr,
-            net: crate::NetAddr::from_socket(their_addr),
-            addrbind: bind,
-        },
+        endpoint,
         &their_version,
         crate::peers::PeerConnType::Inbound,
         wire,
@@ -8333,8 +8335,8 @@ pub fn on_getaddr(
         let _ = maybe_queue_local_addr(hub, s, out_tx);
     }
     let bind = session
-        .map(|s| s.addrbind)
-        .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+        .and_then(|s| s.addrbind.socket_addr())
+        .unwrap_or_else(|| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
     let v2 = session.is_some_and(|s| s.wants_addrv2());
     let addrs = match session.and_then(|s| s.peer_hub()) {
         Some(ph) => ph.addr_response_net(bind, v2),

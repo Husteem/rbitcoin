@@ -12,7 +12,7 @@ use bitcoin::p2p::ServiceFlags;
 use bitcoin::{BlockHash, Txid, Wtxid};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use tokio::sync::{mpsc, watch, Notify};
@@ -437,7 +437,7 @@ impl DialReady<'_> {
 pub struct PeerEndpoint {
     pub addr: SocketAddr,
     pub net: crate::NetAddr,
-    pub addrbind: SocketAddr,
+    pub addrbind: crate::NetAddr,
 }
 
 /// Queued `sendcmpct` to write on the next heartbeat (`AtomicU8` payload).
@@ -530,7 +530,7 @@ pub struct LivePeer {
     pub id: u64,
     pub addr: SocketAddr,
     pub net: crate::NetAddr,
-    pub addrbind: SocketAddr,
+    pub addrbind: crate::NetAddr,
     pub subver: String,
     pub inbound: bool,
     pub services: u64,
@@ -1012,18 +1012,12 @@ impl LivePeer {
     }
 
     fn is_inbound_onion(&self, onion_bind: impl FnOnce() -> Option<SocketAddr>) -> bool {
-        self.inbound && self.net.socket_addr().is_some() && onion_bind() == Some(self.addrbind)
-    }
-
-    fn is_sam_forward_target(&self, hub: &PeerHub, source_ip: IpAddr) -> bool {
-        let bind_ip = self.addrbind.ip().to_canonical();
-        // SAM forwards to IPv4 localhost on the primary P2P port.
-        // An IPv4 source on an IPv6 wildcard also reached a dual-stack socket.
-        source_ip.is_ipv4()
-            && source_ip.is_loopback()
-            && hub.overlay_loopback_forward.load(Ordering::Relaxed)
-            && self.addrbind.port() == hub.listen_port.load(Ordering::Acquire)
-            && (bind_ip == IpAddr::V4(Ipv4Addr::LOCALHOST) || bind_ip.is_unspecified())
+        self.inbound
+            && self.net.socket_addr().is_some()
+            && self
+                .addrbind
+                .socket_addr()
+                .is_some_and(|bind| onion_bind() == Some(bind))
     }
 
     /// Choose the network for self-announcements. An external onion that may
@@ -1032,25 +1026,13 @@ impl LivePeer {
         if self.inbound {
             if let Some(source) = self.net.socket_addr() {
                 let table = hub.net_perms.lock().unwrap_or_else(|e| e.into_inner());
-                let source_ip = source.ip().to_canonical();
                 if self.is_inbound_onion(|| table.onion_bind) {
-                    return if self.is_sam_forward_target(hub, source_ip) {
-                        SelfAnnounceLink::Unknown
-                    } else {
-                        SelfAnnounceLink::Tor
-                    };
+                    return SelfAnnounceLink::Tor;
                 }
-                if source_ip.is_loopback() && hub.external_onion_may_share_loopback(&table) {
+                if source.ip().to_canonical().is_loopback()
+                    && hub.external_onion_may_share_loopback(&table)
+                {
                     return SelfAnnounceLink::Unknown;
-                }
-                if source_ip.is_loopback() && hub.overlay_loopback_forward.load(Ordering::Relaxed) {
-                    return if table.onion_bind_is_implicit
-                        && !self.is_sam_forward_target(hub, source_ip)
-                    {
-                        SelfAnnounceLink::Unknown
-                    } else {
-                        SelfAnnounceLink::I2p
-                    };
                 }
             }
         }
@@ -1624,11 +1606,14 @@ impl LivePeer {
         let Some(h) = self.owner.upgrade() else {
             return crate::net_permissions::NetPermissionFlags::NONE;
         };
+        let Some(bind) = self.addrbind.socket_addr() else {
+            return crate::net_permissions::NetPermissionFlags::NONE;
+        };
         if let Some(addr) = self.net.socket_addr() {
-            return h.permission_flags(addr, self.inbound, self.addrbind);
+            return h.permission_flags(addr, self.inbound, bind);
         }
         let table = h.net_perms.lock().unwrap_or_else(|e| e.into_inner());
-        table.flags_for_net(self.net, self.inbound, self.addrbind)
+        table.flags_for_net(self.net, self.inbound, bind)
     }
 
     pub fn has_net_perm(&self, flag: crate::net_permissions::NetPermissionFlags) -> bool {
@@ -1911,12 +1896,9 @@ impl LivePeer {
             (g.last_inv_sequence, g.inv_to_send)
         };
         let hub = self.owner.upgrade();
-        let inbound_onion = hub.as_deref().is_some_and(|hub| {
-            self.is_inbound_onion(|| hub.onion_bind())
-                && !self.net.socket_addr().is_some_and(|source| {
-                    self.is_sam_forward_target(hub, source.ip().to_canonical())
-                })
-        });
+        let inbound_onion = hub
+            .as_deref()
+            .is_some_and(|hub| self.is_inbound_onion(|| hub.onion_bind()));
         let network = if inbound_onion {
             crate::OnlyNet::Onion.label()
         } else {
@@ -1959,14 +1941,18 @@ impl LivePeer {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
-            permissions: hub
-                .as_ref()
-                .map(|h| h.permission_strings(self.addr, self.inbound, self.addrbind))
-                .unwrap_or_default(),
-            mapped_as: hub.and_then(|h| {
-                h.asmap().and_then(|m| {
-                    let asn = m.mapped_as(self.addr.ip());
-                    (asn != 0).then_some(asn)
+            permissions: self
+                .net_perm_flags()
+                .to_strings()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            mapped_as: self.net.socket_addr().and_then(|addr| {
+                self.owner.upgrade().and_then(|h| {
+                    h.asmap().and_then(|m| {
+                        let asn = m.mapped_as(addr.ip());
+                        (asn != 0).then_some(asn)
+                    })
                 })
             }),
             handshake_complete: self.handshake_complete(),
@@ -2120,7 +2106,7 @@ pub struct PeerInfo {
     pub net: crate::NetAddr,
     /// Connection network reported by RPC and metrics.
     pub network: &'static str,
-    pub addrbind: SocketAddr,
+    pub addrbind: crate::NetAddr,
     pub subver: String,
     pub inbound: bool,
     pub services: u64,
@@ -2339,15 +2325,7 @@ pub struct PeerHub {
     pub mempool: Mutex<Option<Weak<crate::tx_relay::MempoolHub>>>,
     /// Core `-whitelist` / `-whitebind` grants (`getpeerinfo.permissions`).
     pub net_perms: Mutex<crate::net_permissions::NetPermTable>,
-    /// Tor `ADD_ONION` or I2P `STREAM FORWARD` delivers inbound TCP from
-    /// loopback. A `--net-permission` subnet that matches that address must
-    /// not apply to those peers. `--net-permission-bind` still matches the
-    /// listen address.
-    overlay_loopback_forward: AtomicBool,
-    /// Listeners accept only while this is `true`. A node that holds inbound
-    /// at start opens it in [`Self::publish_local_endpoints`], once the
-    /// forwarding facts above are set, so an early Tor or I2P peer on
-    /// loopback is not judged as an ordinary source.
+    /// Listeners accept only after startup publishes endpoints and permissions.
     inbound_open: tokio::sync::watch::Sender<bool>,
     /// Misbehavior keys → unix second the refusal ends. In memory only.
     pub discouraged_addrs: Mutex<HashMap<DiscourageKey, u64>>,
@@ -2363,8 +2341,8 @@ pub struct PeerHub {
     /// Per hub, not process-wide: one process runs many nodes in tests, and
     /// only the node whose filters reached the tip may advertise the bit.
     pub compact_filters: AtomicBool,
-    /// Inbound handshakes not yet VERSION/VERACK, by remote IP.
-    incomplete_inbound: Mutex<HashMap<IpAddr, usize>>,
+    /// Inbound handshakes not yet VERSION/VERACK, by logical remote identity.
+    incomplete_inbound: Mutex<HashMap<DiscourageKey, usize>>,
 }
 
 /// Why one outbound refill or stale-tip pass declined, or that it rotated
@@ -2559,7 +2537,7 @@ pub const MAX_INCOMPLETE_INBOUND_PER_ADDR: usize = 8;
 
 #[doc(hidden)]
 pub struct IncompleteInbound {
-    reservation: Option<(IpAddr, Weak<PeerHub>)>,
+    reservation: Option<(DiscourageKey, Weak<PeerHub>)>,
 }
 
 impl Drop for IncompleteInbound {
@@ -2647,7 +2625,6 @@ impl PeerHub {
             asmap: Mutex::new(None),
             mempool: Mutex::new(None),
             net_perms: Mutex::new(crate::net_permissions::NetPermTable::default()),
-            overlay_loopback_forward: AtomicBool::new(false),
             inbound_open: tokio::sync::watch::channel(true).0,
             discouraged_addrs: Mutex::new(HashMap::new()),
             discouraged_groups: Mutex::new(HashMap::new()),
@@ -2666,15 +2643,13 @@ impl PeerHub {
             && self.external_onion().is_some()
     }
 
-    /// Ordinary loopback may carry forwarded I2P or external Tor peers.
+    /// Ordinary loopback may carry externally forwarded Tor peers.
     fn loopback_forwarded(&self, table: &crate::net_permissions::NetPermTable, ip: IpAddr) -> bool {
-        ip.is_loopback()
-            && (self.overlay_loopback_forward.load(Ordering::Relaxed)
-                || self.external_onion_may_share_loopback(table))
+        ip.is_loopback() && self.external_onion_may_share_loopback(table)
     }
 
     /// An inbound `--net-permission` grant covers loopback while loopback
-    /// inbound is forwarded Tor or I2P traffic, so the shared P2P listener
+    /// inbound is forwarded Tor traffic, so the shared P2P listener
     /// drops it for every loopback peer. Startup warns on this.
     pub fn forwarded_loopback_drops_grants(&self) -> bool {
         let table = self.net_perms.lock().unwrap_or_else(|e| e.into_inner());
@@ -2685,7 +2660,7 @@ impl PeerHub {
                 .any(|g| g.inbound && g.subnet.overlaps_loopback())
     }
 
-    /// Inbound that a Tor or I2P forwarder delivers: the marked onion bind,
+    /// Inbound that a Tor forwarder delivers: the marked onion bind,
     /// or [`Self::loopback_forwarded`] on any bind but a `v1` wallet bind,
     /// which forwarders never reach. Every such peer shares the forwarder's
     /// address and netgroup.
@@ -2711,20 +2686,46 @@ impl PeerHub {
         ip: IpAddr,
         bind: SocketAddr,
     ) -> Option<IncompleteInbound> {
-        if self.forwarded_ingress(ip, bind) {
-            return Some(IncompleteInbound { reservation: None });
+        self.try_reserve_incomplete_net(
+            crate::NetAddr::from_socket(SocketAddr::new(ip, 0)),
+            crate::NetAddr::from_socket(bind),
+        )
+    }
+
+    /// Reserve an unfinished handshake using its authenticated logical source.
+    #[doc(hidden)]
+    pub fn try_reserve_incomplete_net(
+        self: &Arc<Self>,
+        net: crate::NetAddr,
+        bind: crate::NetAddr,
+    ) -> Option<IncompleteInbound> {
+        if let Some(addr) = net.socket_addr() {
+            if bind
+                .socket_addr()
+                .is_some_and(|bind| self.forwarded_ingress(addr.ip(), bind))
+            {
+                return Some(IncompleteInbound { reservation: None });
+            }
         }
+        // Local IPs skip discouragement, but still have a handshake budget.
+        let key = net
+            .socket_addr()
+            .map(|addr| DiscourageKey::Ip(addr.ip().to_canonical()))
+            .or_else(|| DiscourageKey::from_net(net));
+        let Some(key) = key else {
+            return Some(IncompleteInbound { reservation: None });
+        };
         let mut map = self
             .incomplete_inbound
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let n = map.entry(ip).or_insert(0);
+        let n = map.entry(key).or_insert(0);
         if *n >= MAX_INCOMPLETE_INBOUND_PER_ADDR {
             return None;
         }
         *n += 1;
         Some(IncompleteInbound {
-            reservation: Some((ip, Arc::downgrade(self))),
+            reservation: Some((key, Arc::downgrade(self))),
         })
     }
 
@@ -2747,11 +2748,6 @@ impl PeerHub {
         let _ = open.wait_for(|o| *o).await;
     }
 
-    /// Treat ordinary inbound loopback as possible SAM ingress, even before the destination is ready.
-    pub fn set_overlay_loopback_forward(&self, on: bool) {
-        self.overlay_loopback_forward.store(on, Ordering::Relaxed);
-    }
-
     pub(crate) fn onion_bind(&self) -> Option<SocketAddr> {
         self.net_perms
             .lock()
@@ -2769,19 +2765,6 @@ impl PeerHub {
         let apply_whitelist = !(inbound
             && (table.onion_bind == Some(bind) || self.loopback_forwarded(&table, addr.ip())));
         table.flags_for_matched(addr.ip(), inbound, bind, apply_whitelist)
-    }
-
-    pub fn permission_strings(
-        &self,
-        addr: SocketAddr,
-        inbound: bool,
-        bind: SocketAddr,
-    ) -> Vec<String> {
-        self.permission_flags(addr, inbound, bind)
-            .to_strings()
-            .into_iter()
-            .map(str::to_string)
-            .collect()
     }
 
     pub fn set_asmap(&self, m: Option<Arc<crate::asmap::AsMap>>) {
@@ -3709,6 +3692,27 @@ impl PeerHub {
             .is_some()
     }
 
+    /// Apply inbound admission policy to the logical remote and local endpoints.
+    #[doc(hidden)]
+    pub fn inbound_endpoint_discouraged(&self, endpoint: &PeerEndpoint) -> bool {
+        use std::hash::BuildHasher;
+        if let Some(addr) = endpoint.net.socket_addr() {
+            if let Some(bind) = endpoint.addrbind.socket_addr() {
+                return self.inbound_discouraged(addr, bind);
+            }
+        }
+        if self.net_discouraged(endpoint.net) {
+            return true;
+        }
+        let group = self
+            .netgroup_key
+            .hash_one(DiscourageKey::from_net(endpoint.net));
+        self.discouraged_groups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&group)
+    }
+
     pub fn now_secs(&self) -> u64 {
         let mock = self.mock_now.load(Ordering::Acquire);
         if mock != 0 {
@@ -3812,23 +3816,41 @@ impl PeerHub {
         inbound: bool,
         conn_type: PeerConnType,
     ) -> Arc<LivePeer> {
+        self.register_connecting_endpoint(
+            PeerEndpoint {
+                addr,
+                net,
+                addrbind: crate::NetAddr::from_socket(addrbind),
+            },
+            inbound,
+            conn_type,
+        )
+    }
+
+    /// Publish the logical endpoints before a peer starts its handshake.
+    #[doc(hidden)]
+    pub fn register_connecting_endpoint(
+        self: &Arc<Self>,
+        endpoint: PeerEndpoint,
+        inbound: bool,
+        conn_type: PeerConnType,
+    ) -> Arc<LivePeer> {
         use bitcoin::p2p::address::Address;
         use bitcoin::p2p::ServiceFlags;
+        let bind = endpoint
+            .addrbind
+            .socket_addr()
+            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
         let ver = VersionMessage {
             version: 0,
             services: ServiceFlags::NONE,
             timestamp: 0,
-            receiver: Address::new(&addr, ServiceFlags::NONE),
-            sender: Address::new(&addrbind, ServiceFlags::NONE),
+            receiver: Address::new(&endpoint.addr, ServiceFlags::NONE),
+            sender: Address::new(&bind, ServiceFlags::NONE),
             nonce: 0,
             user_agent: String::new(),
             start_height: -1,
             relay: false,
-        };
-        let endpoint = PeerEndpoint {
-            addr,
-            net,
-            addrbind,
         };
         self.register_with_id_net(
             self.next_id.fetch_add(1, Ordering::Relaxed),
@@ -3872,7 +3894,7 @@ impl PeerHub {
             PeerEndpoint {
                 addr,
                 net,
-                addrbind,
+                addrbind: crate::NetAddr::from_socket(addrbind),
             },
             ver,
             inbound,
@@ -3898,7 +3920,7 @@ impl PeerHub {
             PeerEndpoint {
                 addr,
                 net: crate::NetAddr::from_socket(addr),
-                addrbind,
+                addrbind: crate::NetAddr::from_socket(addrbind),
             },
             ver,
             inbound,
@@ -4025,7 +4047,7 @@ impl PeerHub {
             addr_rate_limited: AtomicU64::new(0),
             connected_at: AtomicU64::new(connected_at),
             conntime: AtomicU64::new(connected_at),
-            netgroup: crate::eviction::eviction_netgroup(endpoint.addr),
+            netgroup: crate::netgroup::netgroup_net(endpoint.net, None),
             inv_gen_floor: AtomicU64::new(0),
             writer_abort: Mutex::new(None),
             tcp_shutdown: Mutex::new(None),
@@ -4659,7 +4681,7 @@ impl PeerHub {
     pub fn is_target_live(&self, target: &DialTarget) -> bool {
         let peers = self.snapshot();
         match target {
-            DialTarget::Socket(addr) => peers.iter().any(|p| p.addr == *addr),
+            DialTarget::Socket(addr) => peers.iter().any(|p| p.net.socket_addr() == Some(*addr)),
             DialTarget::Domain { .. } => target
                 .known_net_addr()
                 .is_some_and(|net| peers.iter().any(|p| p.net == net)),
@@ -4995,11 +5017,14 @@ impl PeerHub {
         let Some(id) = crate::eviction::select_inbound_eviction(cands) else {
             return false;
         };
-        if let Some(p) = self
-            .get(id)
-            .filter(|p| p.net.socket_addr().is_none() || self.onion_bind() != Some(p.addrbind))
-        {
-            self.note_slot_evict(crate::netgroup::slot_pause_group(p.addr));
+        if let Some(p) = self.get(id).filter(|p| {
+            p.net.socket_addr().is_none() || self.onion_bind() != p.addrbind.socket_addr()
+        }) {
+            let group = p.net.socket_addr().map_or_else(
+                || self.netgroup_key.hash_one(DiscourageKey::from_net(p.net)),
+                crate::netgroup::slot_pause_group,
+            );
+            self.note_slot_evict(group);
         }
         rbitcoin_log::info!("p2p: evict inbound peer={id} ({why})");
         self.disconnect_id(id)

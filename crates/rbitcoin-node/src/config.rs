@@ -120,7 +120,7 @@ pub struct ListenOpts {
     pub only_net: Vec<rbitcoin_net::OnlyNet>,
     /// SAM v3 TCP port (`--i2p-sam`).
     pub i2p_sam: Option<SocketAddr>,
-    /// Persistent SAM destination + STREAM FORWARD to the P2P bind (`--i2p-accept-incoming`).
+    /// Persistent SAM destination + native STREAM ACCEPT (`--i2p-accept-incoming`).
     pub i2p_accept_incoming: bool,
     /// Tor `ADD_ONION` to an explicit or implicit marked P2P bind (`--listen-onion`).
     pub listen_onion: bool,
@@ -1203,17 +1203,9 @@ impl NodeConfig {
                     "i2p-accept-incoming requires SAM (--i2p-sam)".into(),
                 ));
             }
-            if self.listen.onion_bind.is_some() && self.listen.p2p_bind_addr(self.network).is_none()
-            {
+            if self.listen.max_inbound == 0 {
                 return Err(NodeError::Config(
-                    "i2p-accept-incoming needs a separate --listen address for SAM; the =onion listener is reserved for Tor"
-                        .into(),
-                ));
-            }
-            if self.listen.start_p2p_bind(self.network).is_none() {
-                return Err(NodeError::Config(
-                    "i2p-accept-incoming needs a P2P listener (--listen); --listen=0 has no loopback to STREAM FORWARD"
-                        .into(),
+                    "i2p-accept-incoming requires --max-inbound greater than 0".into(),
                 ));
             }
         }

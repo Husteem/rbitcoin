@@ -7336,12 +7336,14 @@ async fn read_peer_version_v2_drops_non_handshake_by_command() {
         inbound_connect_and_handshake(
             server_early,
             Magic::REGTEST,
-            bind_addr,
-            their_early,
+            rbitcoin_net::peers::PeerEndpoint {
+                addr: their_early,
+                net: rbitcoin_net::NetAddr::from_socket(their_early),
+                addrbind: rbitcoin_net::NetAddr::from_socket(bind_addr),
+            },
             0,
             "/rbitcoin:test/",
             &peers_early,
-            bind_addr,
         )
         .await
     });
@@ -7383,12 +7385,14 @@ async fn read_peer_version_v2_drops_non_handshake_by_command() {
         inbound_connect_and_handshake(
             server,
             Magic::REGTEST,
-            bind_addr,
-            their,
+            rbitcoin_net::peers::PeerEndpoint {
+                addr: their,
+                net: rbitcoin_net::NetAddr::from_socket(their),
+                addrbind: rbitcoin_net::NetAddr::from_socket(bind_addr),
+            },
             0,
             "/rbitcoin:test/",
             &peers_ok,
-            bind_addr,
         )
         .await
     });
@@ -13901,12 +13905,14 @@ mod peer_session_pins {
                 inbound_connect_and_handshake(
                     stream,
                     magic,
-                    our,
-                    their,
+                    rbitcoin_net::peers::PeerEndpoint {
+                        addr: their,
+                        net: rbitcoin_net::NetAddr::from_socket(their),
+                        addrbind: rbitcoin_net::NetAddr::from_socket(our),
+                    },
                     0,
                     "/rbitcoin:test/",
                     &peers_task,
-                    our,
                 )
                 .await
             });

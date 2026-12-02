@@ -86,6 +86,13 @@ pub struct NetProxies {
     pub i2p_sam: Option<SocketAddr>,
 }
 
+/// Connected stream with its logical source, distinct from a proxy TCP socket.
+#[derive(Debug)]
+pub struct PeerConnection {
+    pub stream: TcpStream,
+    pub local: crate::NetAddr,
+}
+
 impl NetProxies {
     pub fn proxy_for(&self, net: crate::OnlyNet) -> Option<(SocketAddr, bool)> {
         match net {
@@ -281,7 +288,14 @@ impl Dialer {
     }
 
     pub async fn connect_net(&self, addr: crate::NetAddr) -> Result<TcpStream, NetError> {
-        match addr {
+        self.connect_peer(addr)
+            .await
+            .map(|connection| connection.stream)
+    }
+
+    /// Dial a peer while retaining the authenticated SAM source when present.
+    pub async fn connect_peer(&self, addr: crate::NetAddr) -> Result<PeerConnection, NetError> {
+        let stream = match addr {
             crate::NetAddr::Ip(s) => self.connect(s).await,
             crate::NetAddr::Onion { port, .. } | crate::NetAddr::Name { port, .. } => {
                 let Some(socks) = self.proxy_for(crate::OnlyNet::of(addr)) else {
@@ -300,12 +314,18 @@ impl Dialer {
                 socks5_connect_domain(socks, &addr.host_str(), port, creds.as_ref()).await
             }
             crate::NetAddr::I2p { .. } => {
-                crate::i2p_sam::stream_connect_installed(&addr.host_str()).await
+                let connection = crate::i2p_sam::connect_installed(addr).await?;
+                return Ok(PeerConnection {
+                    stream: connection.stream,
+                    local: connection.local,
+                });
             }
             crate::NetAddr::Cjdns { ip, port } => {
                 Ok(TcpStream::connect(SocketAddr::from((ip, port))).await?)
             }
-        }
+        }?;
+        let local = crate::NetAddr::from_socket(stream.local_addr()?);
+        Ok(PeerConnection { stream, local })
     }
 }
 

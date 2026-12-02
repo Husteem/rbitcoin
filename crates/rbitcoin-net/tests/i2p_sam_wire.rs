@@ -13,6 +13,7 @@ const DEADLINE: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, Debug)]
 enum Request {
     Session,
+    Transient,
     Forward,
     Connect,
 }
@@ -41,7 +42,7 @@ async fn router_hello(socket: &mut TcpStream) {
         .unwrap();
 }
 
-async fn session_command(socket: &mut TcpStream) -> String {
+async fn session_command(socket: &mut TcpStream, destination: &str) -> String {
     let command = wire_line(socket).await;
     let (id, rest) = command
         .strip_prefix("SESSION CREATE STYLE=STREAM ID=")
@@ -49,10 +50,15 @@ async fn session_command(socket: &mut TcpStream) -> String {
         .split_once(' ')
         .expect("session id and destination");
     assert!(!id.is_empty(), "session id");
+    let signature = if destination == "TRANSIENT" {
+        " SIGNATURE_TYPE=7"
+    } else {
+        ""
+    };
     assert_eq!(
         rest,
         format!(
-            "DESTINATION={PRIVATE_DEST} i2cp.leaseSetEncType=6,4 inbound.quantity=1 outbound.quantity=1\n"
+            "DESTINATION={destination}{signature} i2cp.leaseSetEncType=6,4 inbound.quantity=1 outbound.quantity=1\n"
         )
     );
     id.to_owned()
@@ -64,8 +70,13 @@ async fn scripted_status(request: Request, reply: String) -> Result<(), NetError
     let router = tokio::spawn(async move {
         let (mut control, _) = listener.accept().await.unwrap();
         router_hello(&mut control).await;
-        let id = session_command(&mut control).await;
-        if matches!(request, Request::Session) {
+        let destination = if matches!(request, Request::Transient) {
+            "TRANSIENT"
+        } else {
+            PRIVATE_DEST
+        };
+        let id = session_command(&mut control, destination).await;
+        if matches!(request, Request::Session | Request::Transient) {
             control.write_all(reply.as_bytes()).await.unwrap();
             return;
         }
@@ -80,16 +91,16 @@ async fn scripted_status(request: Request, reply: String) -> Result<(), NetError
                 format!("STREAM FORWARD ID={id} PORT=9 HOST=127.0.0.1 SILENT=true\n")
             }
             Request::Connect => format!("STREAM CONNECT ID={id} DESTINATION={PEER}\n"),
-            Request::Session => unreachable!(),
+            Request::Session | Request::Transient => unreachable!(),
         };
         assert_eq!(wire_line(&mut stream).await, expected);
         stream.write_all(reply.as_bytes()).await.unwrap();
     });
     let result = tokio::time::timeout(DEADLINE, async {
-        let (sam, _) =
-            I2pSam::connect_session_dest_once(addr, Some(PRIVATE_DEST), SAM_RETRY_TEST).await?;
+        let destination = (!matches!(request, Request::Transient)).then_some(PRIVATE_DEST);
+        let (sam, _) = I2pSam::connect_session_dest_once(addr, destination, SAM_RETRY_TEST).await?;
         match request {
-            Request::Session => Ok(()),
+            Request::Session | Request::Transient => Ok(()),
             Request::Forward => sam.stream_forward_once(9).await.map(drop),
             Request::Connect => sam.dialer().stream_connect_once(PEER).await.map(drop),
         }
@@ -123,6 +134,13 @@ async fn hello_accepts_each_advertised_version() {
         hello(&mut socket).await.unwrap();
         router.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn persistent_session_does_not_require_its_known_private_key_to_be_echoed() {
+    scripted_status(Request::Session, "SESSION STATUS RESULT=OK\n".into())
+        .await
+        .expect("the saved private destination is authoritative, as in Core");
 }
 
 #[tokio::test]
@@ -203,7 +221,7 @@ async fn stream_status_requires_its_command_status_and_single_result() {
 async fn sam_reply_errors_never_expose_private_destination_material() {
     for request in [Request::Session, Request::Forward, Request::Connect] {
         let prefix = match request {
-            Request::Session => "SESSION STATUS",
+            Request::Session | Request::Transient => "SESSION STATUS",
             Request::Forward | Request::Connect => "STREAM STATUS",
         };
         for fields in [
@@ -224,7 +242,7 @@ async fn sam_reply_errors_never_expose_private_destination_material() {
         }
     }
     let error = scripted_status(
-        Request::Session,
+        Request::Transient,
         format!("SESSION STATUS RESULT=OK MESSAGE=\"{PRIVATE_DEST}\"\n"),
     )
     .await
@@ -273,7 +291,7 @@ async fn outbound_stream_preserves_bytes_coalesced_with_status() {
     let router = tokio::spawn(async move {
         let (mut control, _) = listener.accept().await.unwrap();
         router_hello(&mut control).await;
-        let id = session_command(&mut control).await;
+        let id = session_command(&mut control, PRIVATE_DEST).await;
         control
             .write_all(format!("SESSION STATUS RESULT=OK DESTINATION={PRIVATE_DEST}\n").as_bytes())
             .await
@@ -316,7 +334,7 @@ async fn wallet_forward_delivers_silent_loopback_bytes() {
     let router = tokio::spawn(async move {
         let (mut control, _) = listener.accept().await.unwrap();
         router_hello(&mut control).await;
-        let id = session_command(&mut control).await;
+        let id = session_command(&mut control, PRIVATE_DEST).await;
         control
             .write_all(format!("SESSION STATUS RESULT=OK DESTINATION={PRIVATE_DEST}\n").as_bytes())
             .await
