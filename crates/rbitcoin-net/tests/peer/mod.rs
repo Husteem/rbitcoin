@@ -1661,8 +1661,10 @@ async fn held_front_keeps_a_queued_blocktxn_pending() {
     hub.ensure_genesis().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
     let peer = outbound_test_peer(&peers, 18481);
-    let block = genesis_block(Network::Regtest);
+    let mut block = genesis_block(Network::Regtest);
+    block.header.time += 1;
     let hash = block.block_hash();
+    assert!(!hub.has_block(&hash));
     let mut follow = PeerFollowState::new();
     follow.pending_cmpct.insert(
         hash,

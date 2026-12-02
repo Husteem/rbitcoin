@@ -3444,6 +3444,15 @@ pub fn maybe_expire_pending_cmpct(
     }
     for hash in stale {
         drop_pending_cmpct(follow, session, hash);
+        // Another peer's copy connected, so there is no body left to ask for.
+        // The ask goes too: left in flight, it times the peer out.
+        if hub.is_connected(&hash) {
+            follow.requested_blocks.remove(&hash);
+            if let (Some(s), Some(h)) = (session, hub.header_height(&hash)) {
+                s.clear_block_inflight(h);
+            }
+            continue;
+        }
         queue_block_getdata(
             hub,
             out,
@@ -7091,7 +7100,13 @@ pub async fn on_cmpctblock(
 ) -> Result<(), NetError> {
     let hsi = cb.compact_block.clone();
     let hash = hsi.header.block_hash();
+    // The early rejects can move the peer's best block to this one.
+    let best_before = session.and_then(|s| s.best_known());
     if on_cmpctblock_reject_early(hub, follow, session, &hsi, hash)? {
+        return Ok(());
+    }
+    if hub.has_block(&hash) {
+        release_asks_on_stored_cmpct(hub, follow, best_before);
         return Ok(());
     }
     if hsi.header.prev_blockhash.to_byte_array() != [0u8; 32]
@@ -7161,6 +7176,8 @@ pub async fn on_cmpctblock(
             s.note_last_block_announcement();
         }
     }
+    // The header job awaits. A body another session stored meanwhile took its
+    // transactions out of the mempool, so a reconstruct would ask for them.
     if hub.has_block(&hash) {
         follow.requested_blocks.remove(&hash);
         return Ok(());
@@ -9359,6 +9376,40 @@ fn asks_off_path(requested: &HashSet<BlockHash>, path: &[BlockHash]) -> Vec<Bloc
 pub fn release_asks_off_path(requested: &mut RequestedBlocks, path: &[BlockHash]) {
     for h in asks_off_path(requested.hashes(), path) {
         requested.remove(&h);
+    }
+}
+
+/// A compact block for a body we have returns before the parked headers are
+/// scored, so asks are released here without that walk. Asks for bodies we
+/// have go. When an ask or `best_before`, the peer's best block before this
+/// message, is a parked, unconnected header that reaches a header we have,
+/// every ask that cannot be on such a path goes too: one parked under an
+/// unknown parent, or neither parked nor stored. A stored header this session
+/// did not park may be on the path, so it stays.
+fn release_asks_on_stored_cmpct(
+    hub: &ChainHub,
+    follow: &mut PeerFollowState,
+    best_before: Option<BlockHash>,
+) {
+    let off_path = |h: &BlockHash| {
+        if follow.pending_headers.contains_key(h) {
+            no_base_depth(hub, &follow.pending_no_base, h).is_some()
+        } else {
+            !hub.knows_header(h)
+        }
+    };
+    let requested = follow.requested_blocks.hashes();
+    let connects =
+        requested.iter().copied().chain(best_before).any(|h| {
+            follow.pending_headers.contains_key(&h) && !off_path(&h) && !hub.is_connected(&h)
+        });
+    let gone: Vec<BlockHash> = requested
+        .iter()
+        .copied()
+        .filter(|h| hub.has_block(h) || (connects && off_path(h)))
+        .collect();
+    for h in gone {
+        follow.requested_blocks.remove(&h);
     }
 }
 
