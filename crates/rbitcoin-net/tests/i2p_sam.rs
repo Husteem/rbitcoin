@@ -1,4 +1,4 @@
-use rbitcoin_net::error::NetError;
+use rbitcoin_net::error::{NetError, SamResult};
 use rbitcoin_net::i2p_sam::*;
 use std::net::SocketAddr;
 use std::sync::Mutex;
@@ -25,12 +25,19 @@ async fn refused_local_sam_dial_is_not_a_dead_session() {
         "a refused local SAM port must not rotate the installed session: {refused}"
     );
     assert!(
-        matches!(refused, NetError::Encode(ref s) if s.starts_with("i2p sam dial:")),
-        "the dial path must use sam_dial_error: {refused}"
+        matches!(refused, NetError::SamIo { operation: "dial", ref source }
+            if source.kind() == std::io::ErrorKind::ConnectionRefused),
+        "the dial path retains the socket error: {refused}"
     );
-    let reply = NetError::Encode("i2p sam stream: STREAM STATUS RESULT=CANT_REACH_PEER".into());
+    let reply = NetError::SamStatus {
+        command: "stream",
+        result: SamResult::CantReachPeer,
+    };
     assert!(!session_dead(&reply));
-    let invalid = NetError::Encode("i2p sam stream: SESSION STATUS RESULT=INVALID_ID".into());
+    let invalid = NetError::SamStatus {
+        command: "stream",
+        result: SamResult::InvalidId,
+    };
     assert!(session_dead(&invalid));
 }
 
@@ -41,6 +48,10 @@ use tokio::net::TcpListener;
 
 const FAKE_DEST: &str = "fakeprivdest";
 static INSTALL_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn read_line(socket: &mut TcpStream) -> Result<String, NetError> {
+    SamControl::default().read_line(socket).await
+}
 
 #[tokio::test(flavor = "current_thread")]
 async fn i2p_sam_hello_carries_its_newline() {
@@ -606,12 +617,9 @@ fn i2p_addr_hashes_public_destination_only() {
     assert!(i2p_addr_from_sam_b64(&i2p_b64_encode(&[1, 2, 3])).is_err());
 }
 
-fn enc(msg: &str) -> NetError {
-    NetError::Encode(msg.to_string())
-}
-
 #[test]
-fn sam_errors_name_the_socket_and_the_reply_that_retry() {
+fn sam_errors_classify_socket_kinds_and_router_results() {
+    use std::io::ErrorKind;
     let io = NetError::Io(std::io::Error::other("sam io"));
     assert!(session_dead(&io));
     assert!(session_dead(&NetError::Disconnected));
@@ -619,31 +627,42 @@ fn sam_errors_name_the_socket_and_the_reply_that_retry() {
     assert!(sam_retry(&NetError::Disconnected));
     assert!(stream_retry(&io));
     assert!(stream_retry(&NetError::Disconnected));
-    assert!(session_dead(&enc("STREAM CONNECT: refused")));
-    assert!(!session_dead(&enc("i2p sam dial: connection refused")));
-    for needle in [
-        "connection reset",
-        "connection closed",
-        "i2p sam connect",
-        "early eof",
-        "unexpected eof",
-        "broken pipe",
+    for kind in [
+        ErrorKind::ConnectionReset,
+        ErrorKind::ConnectionAborted,
+        ErrorKind::UnexpectedEof,
+        ErrorKind::BrokenPipe,
     ] {
-        assert!(sam_retry(&enc(needle)), "{needle}");
+        let error = NetError::SamIo {
+            operation: "read",
+            source: kind.into(),
+        };
+        assert!(sam_retry(&error), "{error}");
+        assert!(stream_retry(&error), "{error}");
     }
-    assert!(!sam_retry(&enc("i2p sam stream: RESULT=I2P_ERROR")));
-    for needle in [
-        "unexpected eof",
-        "broken pipe",
-        "connection reset",
-        "connection closed",
-        "cant_reach",
-        "early eof",
-        "timeout",
-    ] {
-        assert!(stream_retry(&enc(needle)), "{needle}");
+    let connect = NetError::SamIo {
+        operation: "connect",
+        source: ErrorKind::ConnectionRefused.into(),
+    };
+    assert!(sam_retry(&connect));
+    let timeout = NetError::SamIo {
+        operation: "read",
+        source: ErrorKind::TimedOut.into(),
+    };
+    assert!(stream_retry(&timeout));
+    for result in [SamResult::CantReachPeer, SamResult::Timeout] {
+        let error = NetError::SamStatus {
+            command: "stream",
+            result,
+        };
+        assert!(stream_retry(&error), "{error}");
     }
-    assert!(!stream_retry(&enc("i2p sam stream: RESULT=I2P_ERROR")));
+    let failed = NetError::SamStatus {
+        command: "stream",
+        result: SamResult::I2pError,
+    };
+    assert!(!sam_retry(&failed));
+    assert!(!stream_retry(&failed));
 }
 
 #[test]

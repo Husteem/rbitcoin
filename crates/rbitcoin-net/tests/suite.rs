@@ -32,6 +32,8 @@ mod eviction;
 mod fee_history;
 mod fee_history_file;
 mod i2p_sam;
+mod i2p_sam_control;
+mod i2p_sam_wire;
 mod inv_bucket;
 mod listen;
 mod log_burst;

@@ -344,6 +344,10 @@ a refusal from tor (or a bad key file) is an error.
 Omit ADDR for `127.0.0.1:7656`. Failed HELLO / `SESSION CREATE` is a start
 error. `session_create_line` does not set tunnel length. The router default
 applies. A stock i2pd uses three hops. Unset: I2P rows may still load from `peers` v2 but are not dialed.
+The client negotiates SAM 3.1–3.3 and answers control keepalives during
+session creation and while the session is kept alive. Failure diagnostics
+retain result codes without the router's raw reply, which can contain
+private destination keys.
 `--only-net i2p` without `--i2p-sam` is a start error. `--i2p-accept-incoming`
 creates a persistent local destination (`{datadir}/i2p/p2p.priv`, 0600) and
 `STREAM FORWARD`s to the P2P bind. `--electrum-i2p` and `--esplora-i2p` give

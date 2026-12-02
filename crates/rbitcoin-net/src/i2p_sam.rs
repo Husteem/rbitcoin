@@ -1,6 +1,6 @@
 //! I2P SAM v3 STREAM CONNECT / FORWARD (system router, not SOCKS).
 
-use crate::error::NetError;
+use crate::error::{NetError, SamResult};
 use bitcoin::hashes::{sha256, Hash};
 use rbitcoin_log::{debug, info, warn};
 use std::io::Write;
@@ -98,29 +98,20 @@ pub fn installed() -> Result<I2pDialer, NetError> {
         .ok_or_else(no_dialer)
 }
 
-/// Error from the SAM TCP connect that opens a stream. A refused local
-/// port uses this text. It must not contain `STREAM CONNECT:`, which
-/// `session_dead` treats as a dead installed session.
-#[doc(hidden)]
-pub fn sam_dial_error(err: &std::io::Error) -> NetError {
-    NetError::Encode(format!("i2p sam dial: {err}"))
-}
-
 #[doc(hidden)]
 pub fn session_dead(err: &NetError) -> bool {
     if stream_socket_dead(err) {
         return true;
     }
-    match err {
-        NetError::Io(_) | NetError::Disconnected => true,
-        NetError::Encode(s) => {
-            let up = s.to_ascii_uppercase();
-            up.contains("INVALID_ID")
-                || up.contains("CONNECTION CLOSED")
-                || up.contains("STREAM CONNECT:")
-        }
-        _ => false,
-    }
+    matches!(
+        err,
+        NetError::Io(_)
+            | NetError::Disconnected
+            | NetError::SamStatus {
+                result: SamResult::InvalidId,
+                ..
+            }
+    )
 }
 
 /// i2pd closed the SAM TCP socket. The session id is gone; retrying
@@ -128,10 +119,12 @@ pub fn session_dead(err: &NetError) -> bool {
 #[doc(hidden)]
 pub fn stream_socket_dead(err: &NetError) -> bool {
     match err {
-        NetError::Encode(s) => {
-            let l = s.to_ascii_lowercase();
-            l.contains("broken pipe") || l.contains("connection reset")
-        }
+        NetError::SamIo { source, .. } => matches!(
+            source.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+        ),
         _ => false,
     }
 }
@@ -140,15 +133,17 @@ pub fn stream_socket_dead(err: &NetError) -> bool {
 pub fn sam_retry(err: &NetError) -> bool {
     match err {
         NetError::Io(_) | NetError::Disconnected => true,
-        NetError::Encode(s) => {
-            let l = s.to_ascii_lowercase();
-            l.contains("broken pipe")
-                || l.contains("connection reset")
-                || l.contains("connection closed")
-                || l.contains("i2p sam connect")
-                || l.contains("early eof")
-                || l.contains("unexpected eof")
-        }
+        NetError::SamIo {
+            operation: "connect",
+            ..
+        } => true,
+        NetError::SamIo { source, .. } => matches!(
+            source.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::UnexpectedEof
+        ),
         _ => false,
     }
 }
@@ -157,16 +152,18 @@ pub fn sam_retry(err: &NetError) -> bool {
 pub fn stream_retry(err: &NetError) -> bool {
     match err {
         NetError::Io(_) | NetError::Disconnected => true,
-        NetError::Encode(s) => {
-            let l = s.to_ascii_lowercase();
-            l.contains("early eof")
-                || l.contains("unexpected eof")
-                || l.contains("broken pipe")
-                || l.contains("connection reset")
-                || l.contains("connection closed")
-                || l.contains("cant_reach")
-                || l.contains("timeout")
-        }
+        NetError::SamIo { source, .. } => matches!(
+            source.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::TimedOut
+        ),
+        NetError::SamStatus {
+            result: SamResult::CantReachPeer | SamResult::Timeout,
+            ..
+        } => true,
         _ => false,
     }
 }
@@ -249,18 +246,20 @@ impl I2pSam {
     ) -> Result<(Self, String), NetError> {
         let mut control = TcpStream::connect(sam_addr)
             .await
-            .map_err(|e| NetError::Encode(format!("i2p sam connect {sam_addr}: {e}")))?;
+            .map_err(|source| NetError::SamIo {
+                operation: "connect",
+                source,
+            })?;
         hello(&mut control).await?;
         let session_id = fresh_session_id();
         let dest_arg = dest.unwrap_or("TRANSIENT");
         write_line(&mut control, &session_create_line(&session_id, dest_arg)).await?;
-        let reply = read_line(&mut control).await?;
-        if !reply.to_ascii_uppercase().contains("RESULT=OK") {
-            return Err(NetError::Encode(format!("i2p sam session: {reply}")));
-        }
+        let reply = SamControl::default().reply(&mut control).await?;
+        require_status(&reply, ["SESSION", "STATUS"], "session")?;
         let destination = sam_kv(&reply, "DESTINATION")
+            .filter(|destination| !destination.is_empty())
             .ok_or_else(|| {
-                NetError::Encode(format!("i2p sam session missing DESTINATION: {reply}"))
+                NetError::Encode("i2p sam session: missing or invalid DESTINATION".into())
             })?
             .to_string();
         Ok((
@@ -296,23 +295,16 @@ impl I2pSam {
         i2p_addr_from_sam_b64(&self.destination)
     }
 
-    async fn closed(&mut self) {
+    async fn closed(&mut self, control_state: &mut SamControl, forward_state: &mut SamControl) {
         let (control, forward) = (&mut self._control, &mut self._forward);
-        let mut control_buf = [0u8; 256];
-        let mut forward_buf = [0u8; 256];
-        loop {
-            let open = tokio::select! {
-                read = control.read(&mut control_buf) => matches!(read, Ok(n) if n > 0),
-                read = async {
-                    match forward.as_mut() {
-                        Some(forward) => forward.read(&mut forward_buf).await,
-                        None => std::future::pending().await,
-                    }
-                } => matches!(read, Ok(n) if n > 0),
-            };
-            if !open {
-                return;
-            }
+        tokio::select! {
+            _ = control_state.reply(control) => {},
+            _ = async {
+                match forward.as_mut() {
+                    Some(forward) => forward_state.reply(forward).await,
+                    None => std::future::pending().await,
+                }
+            } => {},
         }
     }
 
@@ -348,7 +340,10 @@ impl I2pSam {
     pub async fn stream_forward_once(&self, port: u16) -> Result<TcpStream, NetError> {
         let mut s = TcpStream::connect(self.sam_addr)
             .await
-            .map_err(|e| NetError::Encode(format!("i2p sam forward connect: {e}")))?;
+            .map_err(|source| NetError::SamIo {
+                operation: "forward connect",
+                source,
+            })?;
         hello(&mut s).await?;
         write_line(
             &mut s,
@@ -358,10 +353,8 @@ impl I2pSam {
             ),
         )
         .await?;
-        let reply = read_line(&mut s).await?;
-        if !reply.to_ascii_uppercase().contains("RESULT=OK") {
-            return Err(NetError::Encode(format!("i2p sam forward: {reply}")));
-        }
+        let reply = SamControl::default().reply(&mut s).await?;
+        require_status(&reply, ["STREAM", "STATUS"], "forward")?;
         Ok(s)
     }
 }
@@ -386,7 +379,10 @@ impl I2pDialer {
     pub async fn stream_connect_once(&self, dest_b32: &str) -> Result<TcpStream, NetError> {
         let mut s = TcpStream::connect(self.sam_addr)
             .await
-            .map_err(|e| sam_dial_error(&e))?;
+            .map_err(|source| NetError::SamIo {
+                operation: "dial",
+                source,
+            })?;
         hello(&mut s).await?;
         write_line(
             &mut s,
@@ -396,10 +392,8 @@ impl I2pDialer {
             ),
         )
         .await?;
-        let reply = read_line(&mut s).await?;
-        if !reply.to_ascii_uppercase().contains("RESULT=OK") {
-            return Err(NetError::Encode(format!("i2p sam stream: {reply}")));
-        }
+        let reply = SamControl::default().reply(&mut s).await?;
+        require_status(&reply, ["STREAM", "STATUS"], "stream")?;
         Ok(s)
     }
 }
@@ -468,10 +462,12 @@ async fn keep(
     let mut up_since = tokio::time::Instant::now();
     let mut wait = backoff.first;
     let mut retry_at = up_since;
+    let mut control_state = SamControl::default();
+    let mut forward_state = SamControl::default();
     loop {
         let ask = match live.as_mut() {
             Some(sam) => tokio::select! {
-                () = sam.closed() => {
+                () = sam.closed(&mut control_state, &mut forward_state) => {
                     warn!("i2p sam {sam_addr}: session {} closed; rebuilding it", sam.session_id);
                     went_down(&role);
                     live = None;
@@ -484,6 +480,8 @@ async fn keep(
             },
             None => tokio::select! {
                 () = tokio::time::sleep_until(retry_at) => {
+                    control_state = SamControl::default();
+                    forward_state = SamControl::default();
                     live = restore(sam_addr, destination.clone(), forward_port, retry, &role, asks_tx.clone()).await;
                     if live.is_some() {
                         up_since = tokio::time::Instant::now();
@@ -514,6 +512,8 @@ async fn keep(
             wait = next_i2p_retry(sleep, backoff);
         }
         if live.is_none() {
+            control_state = SamControl::default();
+            forward_state = SamControl::default();
             live = restore(
                 sam_addr,
                 destination.clone(),
@@ -700,12 +700,63 @@ pub fn i2p_b64_encode(raw: &[u8]) -> String {
 
 #[doc(hidden)]
 pub fn sam_kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let prefix = format!("{key}=");
-    line.split_whitespace().find_map(|tok| {
-        // Router text: a char across the `=` index is no key, not a panic.
-        let (k, v) = tok.split_at_checked(prefix.len())?;
-        k.eq_ignore_ascii_case(&prefix).then_some(v)
-    })
+    let mut found = None;
+    for field in (SamFields { rest: line }) {
+        let (candidate, value) = field.ok()?;
+        if candidate.eq_ignore_ascii_case(key) && found.replace(value).is_some() {
+            return None;
+        }
+    }
+    found
+}
+
+struct SamFields<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Iterator for SamFields<'a> {
+    type Item = Result<(&'a str, &'a str), ()>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            self.rest = self.rest.trim_ascii_start();
+            if self.rest.is_empty() {
+                return None;
+            }
+            let mut quoted = false;
+            let mut escaped = false;
+            let mut end = self.rest.len();
+            for (index, byte) in self.rest.bytes().enumerate() {
+                if escaped {
+                    escaped = false;
+                } else if quoted && byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    quoted = !quoted;
+                } else if !quoted && byte.is_ascii_whitespace() {
+                    end = index;
+                    break;
+                }
+            }
+            if quoted {
+                self.rest = "";
+                return Some(Err(()));
+            }
+            let (field, rest) = self.rest.split_at(end);
+            self.rest = rest;
+            let Some((key, value)) = field.split_once('=') else {
+                continue;
+            };
+            let value = match value.strip_prefix('"') {
+                Some(quoted) => match quoted.strip_suffix('"') {
+                    Some(value) => value,
+                    None => return Some(Err(())),
+                },
+                None => value,
+            };
+            return Some(Ok((key, value)));
+        }
+    }
 }
 
 #[doc(hidden)]
@@ -742,12 +793,47 @@ pub fn fresh_session_id() -> String {
 
 pub async fn hello(s: &mut TcpStream) -> Result<(), NetError> {
     write_line(s, "HELLO VERSION MIN=3.1 MAX=3.3").await?;
-    let reply = read_line(s).await?;
-    let up = reply.to_ascii_uppercase();
-    if !up.starts_with("HELLO REPLY") || !up.contains("RESULT=OK") {
-        return Err(NetError::Encode(format!("i2p sam hello: {reply}")));
+    let reply = SamControl::default().reply(s).await?;
+    require_status(&reply, ["HELLO", "REPLY"], "hello")?;
+    if !matches!(sam_kv(&reply, "VERSION"), Some("3.1" | "3.2" | "3.3")) {
+        return Err(NetError::Encode(
+            "i2p sam hello: missing or unsupported VERSION".into(),
+        ));
     }
     Ok(())
+}
+
+fn require_status(reply: &str, prefix: [&str; 2], command: &'static str) -> Result<(), NetError> {
+    let mut words = reply.split_ascii_whitespace();
+    if !prefix.into_iter().all(|expected| {
+        words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case(expected))
+    }) {
+        return Err(NetError::Encode(format!(
+            "i2p sam {command}: unexpected reply"
+        )));
+    }
+    let Some(result) = sam_kv(reply, "RESULT") else {
+        return Err(NetError::Encode(format!(
+            "i2p sam {command}: missing, duplicate or malformed RESULT"
+        )));
+    };
+    let result = match result.to_ascii_uppercase().as_str() {
+        "OK" => return Ok(()),
+        "CANT_REACH_PEER" => SamResult::CantReachPeer,
+        "DUPLICATED_DEST" => SamResult::DuplicatedDest,
+        "DUPLICATED_ID" => SamResult::DuplicatedId,
+        "I2P_ERROR" => SamResult::I2pError,
+        "INVALID_ID" => SamResult::InvalidId,
+        "INVALID_KEY" => SamResult::InvalidKey,
+        "KEY_NOT_FOUND" => SamResult::KeyNotFound,
+        "PEER_NOT_FOUND" => SamResult::PeerNotFound,
+        "TIMEOUT" => SamResult::Timeout,
+        "NOVERSION" => SamResult::NoVersion,
+        _ => SamResult::Unknown,
+    };
+    Err(NetError::SamStatus { command, result })
 }
 
 pub async fn write_line(s: &mut TcpStream, line: &str) -> Result<(), NetError> {
@@ -759,28 +845,102 @@ pub async fn write_line(s: &mut TcpStream, line: &str) -> Result<(), NetError> {
     framed.push(b'\n');
     s.write_all(&framed)
         .await
-        .map_err(|e| NetError::Encode(format!("i2p sam write: {e}")))?;
-    s.flush()
-        .await
-        .map_err(|e| NetError::Encode(format!("i2p sam write: {e}")))
+        .map_err(|source| NetError::SamIo {
+            operation: "write",
+            source,
+        })?;
+    s.flush().await.map_err(|source| NetError::SamIo {
+        operation: "write",
+        source,
+    })
 }
 
-pub async fn read_line(s: &mut TcpStream) -> Result<String, NetError> {
-    let mut buf = Vec::new();
-    loop {
-        let mut b = [0u8; 1];
-        s.read_exact(&mut b)
-            .await
-            .map_err(|e| NetError::Encode(format!("i2p sam read: {e}")))?;
-        if b[0] == b'\n' {
-            break;
-        }
-        if b[0] != b'\r' {
-            buf.push(b[0]);
-        }
-        if buf.len() > 16 * 1024 {
-            return Err(NetError::Encode("i2p sam read: line too long".into()));
+/// Maximum bytes before the newline, including every byte of a keepalive payload.
+const SAM_LINE_LIMIT: usize = 16 * 1024;
+
+/// Bounded SAM framing state, retained when a keeper read or write is cancelled.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct SamControl {
+    line: Vec<u8>,
+    response: Vec<u8>,
+    written: usize,
+}
+
+impl SamControl {
+    /// Reads one newline-terminated line without consuming subsequent stream bytes.
+    #[doc(hidden)]
+    pub async fn read_line(&mut self, socket: &mut TcpStream) -> Result<String, NetError> {
+        loop {
+            let mut byte = [0];
+            let count = socket
+                .read(&mut byte)
+                .await
+                .map_err(|source| NetError::SamIo {
+                    operation: "read",
+                    source,
+                })?;
+            if count == 0 {
+                return Err(NetError::SamIo {
+                    operation: "read",
+                    source: std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+                });
+            }
+            if byte[0] == b'\n' {
+                return String::from_utf8(std::mem::take(&mut self.line))
+                    .map_err(|_| NetError::Encode("i2p sam read: invalid UTF-8".into()));
+            }
+            self.line.push(byte[0]);
+            if self.line.len() > SAM_LINE_LIMIT {
+                return Err(NetError::Encode("i2p sam read: line too long".into()));
+            }
         }
     }
-    String::from_utf8(buf).map_err(|e| NetError::Encode(format!("i2p sam read: {e}")))
+
+    async fn reply(&mut self, socket: &mut TcpStream) -> Result<String, NetError> {
+        loop {
+            self.flush_response(socket).await?;
+            let line = self.read_line(socket).await?;
+            if let Some(payload) = keepalive_payload(&line, "PING") {
+                self.response.extend_from_slice(b"PONG");
+                self.response.extend_from_slice(payload.as_bytes());
+                self.response.push(b'\n');
+                continue;
+            }
+            if keepalive_payload(&line, "PONG").is_some() {
+                continue;
+            }
+            return Ok(line);
+        }
+    }
+
+    async fn flush_response(&mut self, socket: &mut TcpStream) -> Result<(), NetError> {
+        while self.written < self.response.len() {
+            let count = socket
+                .write(&self.response[self.written..])
+                .await
+                .map_err(|source| NetError::SamIo {
+                    operation: "write",
+                    source,
+                })?;
+            if count == 0 {
+                return Err(NetError::SamIo {
+                    operation: "write",
+                    source: std::io::Error::from(std::io::ErrorKind::WriteZero),
+                });
+            }
+            self.written += count;
+        }
+        self.response.clear();
+        self.written = 0;
+        Ok(())
+    }
+}
+
+fn keepalive_payload<'a>(line: &'a str, command: &str) -> Option<&'a str> {
+    if !line.get(..command.len())?.eq_ignore_ascii_case(command) {
+        return None;
+    }
+    let payload = &line[command.len()..];
+    (payload.is_empty() || payload.starts_with(' ') || payload == "\r").then_some(payload)
 }
