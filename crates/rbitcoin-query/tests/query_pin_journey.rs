@@ -550,6 +550,29 @@ fn seqsigwit_pin_unpruned_availability_skips_the_height_fence() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A pin does not let a reorg pass the prune height.
+#[test]
+fn seqsigwit_pin_does_not_disconnect_at_or_below_the_prune_height() {
+    let (dir, q) = temp_query("pin-disconnect-prune");
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 2, b"pinned-reorg", &mut hashes);
+    let tip = q.tip_height().unwrap();
+    let fk = q.block_tx_fks(tip).unwrap()[0];
+    let tx = q.get_tx(fk).unwrap();
+    let served = vec![q.tx_input_at_fk(fk, &tx, 0).unwrap()];
+    q.set_pruneheight(Some(tip)).unwrap();
+    q.persist_seqsigwit_spill_height(tip, &[(fk, served.as_slice())])
+        .unwrap();
+    q.publish_seqsigwit_pin(tip.0, hashes[tip.0 as usize]).unwrap();
+    let err = q.disconnect_tip().unwrap_err();
+    assert!(matches!(err, StoreError::Pruned { height } if height == tip.0), "{err:?}");
+    assert_eq!(q.tip_height(), Some(tip));
+    assert!(q.seqsigwit_pin_contains(tip.0));
+    assert!(q.store().path().join(format!("seqsigwit.keep/{}.ssw", tip.0)).is_file());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A failed pin sidecar during disconnect still leaves the seal at the new tip.
 #[test]
 fn seqsigwit_pin_disconnect_shrinks_the_seal_when_the_sidecar_rename_fails() {

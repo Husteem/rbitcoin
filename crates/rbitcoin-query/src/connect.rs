@@ -1578,7 +1578,12 @@ impl Query {
             .tip_height()
             .ok_or(StoreError::Corrupt("no tip to disconnect"))?;
         self.forget_bip34_ancestor_if_reorged(height.0);
-        self.require_seqsigwit_at(height)?;
+        // A pin serves this height. It does not let a reorg pass the prune
+        // height. The replacement block would have no keep file, and the
+        // next open would delete the one this connect just wrote.
+        if self.pruneheight().is_some_and(|ph| height.0 <= ph.0) {
+            return Err(StoreError::Pruned { height: height.0 });
+        }
         self.drop_seqsigwit_ram_height(height.0);
         let _appender = self.sh.appender.lock().unwrap();
         let _bf_appender = self.bf_wb.lock_appender();
