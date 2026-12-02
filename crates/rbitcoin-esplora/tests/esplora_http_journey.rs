@@ -1550,6 +1550,9 @@ fn app_state(pad: &HttpPad) -> AppState {
         block_template: None,
         gbt_cache: Arc::new(Mutex::new(None)),
         gbt_build: Arc::new(tokio::sync::Mutex::new(())),
+        reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
+        mempool_txids_cache: Arc::new(Mutex::new(None)),
+        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
         send_stall: Duration::from_secs(120),
     }
 }

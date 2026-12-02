@@ -1,9 +1,10 @@
 //! Esplora route handlers beyond tip/header/basic tx.
 
 use crate::server::{
-    block_hash_hex, json_reply_here, json_reply_shared, maybe_attach_view, not_found, parse_hash32,
-    parse_scripthash, pin_or_reject, plain_ok, store_err, stored_tx_listing, tx_body_source,
-    AppState, AsOf, GbtCache, JoinClient, TxBody,
+    block_hash_hex, json_bytes_reply, json_reply_here, json_reply_shared, maybe_attach_view,
+    not_found, parse_hash32, parse_scripthash, pin_or_reject, plain_ok, shared_json_response,
+    store_err, stored_tx_listing, tx_body_source, AppState, AsOf, GbtCache, JoinClient,
+    SharedReply, TxBody, TxidsBuildResult, TxidsFlight, TxidsFlightGuard,
 };
 use crate::tx_json::{
     build_tx_json, build_tx_json_from_tx, confirmed_status_json_in, history_items_to_tx_json,
@@ -2363,21 +2364,241 @@ pub fn fee_estimates_sync(st: &AppState) -> Response {
     }
 }
 
-pub async fn mempool_txids(State(st): State<AppState>) -> Response {
-    spawn_join(move || mempool_txids_sync(&st)).await
+/// Encoded byte length of a JSON array of `count` 64-char hex txids.
+#[doc(hidden)]
+pub fn encoded_txids_len(count: usize) -> usize {
+    if count == 0 {
+        2
+    } else {
+        count.saturating_mul(67).saturating_add(1)
+    }
 }
 
+/// Encode `txids` directly into a compact JSON array of lowercase display-order
+/// hex strings (`["<64-hex>",...]`) with a single buffer allocation.
 #[doc(hidden)]
-pub fn mempool_txids_sync(st: &AppState) -> Response {
-    let Some(mp) = st.mempool.as_ref() else {
-        return json_reply_here(json!([]));
+pub fn encode_txid_array_json(txids: &[Txid]) -> Vec<u8> {
+    if txids.is_empty() {
+        return b"[]".to_vec();
+    }
+    let mut out = Vec::with_capacity(encoded_txids_len(txids.len()));
+    out.push(b'[');
+    for (i, txid) in txids.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.push(b'"');
+        out.extend_from_slice(&rbitcoin_primitives::display_hash_hex_bytes(
+            txid.to_byte_array(),
+        ));
+        out.push(b'"');
+    }
+    out.push(b']');
+    out
+}
+
+async fn sample_mempool_txids_len_seq(
+    mp: &Arc<MempoolHub>,
+) -> Result<(usize, u64), tokio::task::JoinError> {
+    let mp = Arc::clone(mp);
+    tokio::task::spawn_blocking(move || {
+        let _g = rbitcoin_net::BlockingRegion::enter();
+        mp.mempool_len_and_sequence()
+    })
+    .await
+}
+
+fn cached_mempool_txids(st: &AppState, seq: u64) -> Option<SharedReply> {
+    let g = st
+        .mempool_txids_cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    g.as_ref()
+        .filter(|c| c.seq == seq)
+        .and_then(|c| c.body.as_ref()?.get())
+}
+
+fn max_txids_for_bytes(bytes: usize) -> usize {
+    if bytes < 2 {
+        0
+    } else {
+        (bytes - 1) / 67
+    }
+}
+
+async fn encode_txids_body_with_holds(
+    txids: Vec<Txid>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    guard: TxidsFlightGuard,
+) -> Result<(Vec<u8>, tokio::sync::OwnedSemaphorePermit, TxidsFlightGuard), ()> {
+    if encoded_txids_len(txids.len()) < rbitcoin_electrum::JSON_CPU_MIN {
+        return Ok((encode_txid_array_json(&txids), permit, guard));
+    }
+    rbitcoin_consensus::script_pool::run_cpu(move || {
+        let body = encode_txid_array_json(&txids);
+        drop(txids);
+        (body, permit, guard)
+    })
+    .await
+    .ok_or(())
+}
+
+async fn scan_txids_within_permit(
+    st: &AppState,
+    mp: &Arc<MempoolHub>,
+    mut permit: tokio::sync::OwnedSemaphorePermit,
+    mut guard: TxidsFlightGuard,
+    mut seq: u64,
+    deadline: tokio::time::Instant,
+) -> Result<
+    (
+        Vec<Txid>,
+        u64,
+        tokio::sync::OwnedSemaphorePermit,
+        TxidsFlightGuard,
+    ),
+    (u64, StatusCode, Option<TxidsFlightGuard>),
+> {
+    loop {
+        let max_txs = if permit.num_permits() >= st.reply_bytes.total() {
+            usize::MAX
+        } else {
+            max_txids_for_bytes(permit.num_permits())
+        };
+        let mp_scan = Arc::clone(mp);
+        let Ok((res, returned_permit, returned_guard)) = tokio::task::spawn_blocking(move || {
+            let _g = rbitcoin_net::BlockingRegion::enter();
+            let res = mp_scan.try_live_txids_and_sequence(max_txs);
+            (res, permit, guard)
+        })
+        .await
+        else {
+            return Err((seq, StatusCode::INTERNAL_SERVER_ERROR, None));
+        };
+        permit = returned_permit;
+        guard = returned_guard;
+        match res {
+            Ok((txids, actual_seq)) => return Ok((txids, actual_seq, permit, guard)),
+            Err((actual_count, actual_seq)) => {
+                seq = actual_seq;
+                let Some(adjusted) = st
+                    .reply_bytes
+                    .adjust_until(permit, encoded_txids_len(actual_count), deadline, || {
+                        st.unpin_reply_caches()
+                    })
+                    .await
+                else {
+                    return Err((actual_seq, StatusCode::SERVICE_UNAVAILABLE, Some(guard)));
+                };
+                permit = adjusted;
+            }
+        }
+    }
+}
+
+async fn build_mempool_txids(
+    st: &AppState,
+    mp: &Arc<MempoolHub>,
+    count: usize,
+    seq: u64,
+    guard: TxidsFlightGuard,
+) -> TxidsBuildResult {
+    if let Some(hit) = cached_mempool_txids(st, seq) {
+        let res = Ok((seq, hit));
+        guard.finish(res.clone());
+        return res;
+    }
+    st.clear_stale_mempool_txids_cache(seq);
+    let deadline = st.reply_bytes.deadline();
+    let Some(permit) = st
+        .reply_bytes
+        .take_or_unpin_until(encoded_txids_len(count), deadline, || {
+            st.unpin_reply_caches()
+        })
+        .await
+    else {
+        guard.finish(Err((seq, StatusCode::SERVICE_UNAVAILABLE)));
+        return Err((seq, StatusCode::SERVICE_UNAVAILABLE));
     };
-    let ids: Vec<String> = mp
-        .list_live_meta()
-        .into_iter()
-        .map(|(txid, _, _)| block_hash_hex(&txid.to_byte_array()))
-        .collect();
-    json_reply_here(ids)
+    let (txids, actual_seq, mut permit, guard) =
+        match scan_txids_within_permit(st, mp, permit, guard, seq, deadline).await {
+            Ok(v) => v,
+            Err((err_seq, status, guard)) => {
+                if let Some(guard) = guard {
+                    guard.finish(Err((err_seq, status)));
+                }
+                return Err((err_seq, status));
+            }
+        };
+    st.reply_bytes
+        .shrink(&mut permit, encoded_txids_len(txids.len()));
+    #[cfg(debug_assertions)]
+    st.mempool_txids_flight.note_build();
+    let Ok((body, permit, guard)) = encode_txids_body_with_holds(txids, permit, guard).await else {
+        return Err((actual_seq, StatusCode::INTERNAL_SERVER_ERROR));
+    };
+    let shared = st.reply_bytes.share(body, permit);
+    st.publish_mempool_txids_cache(actual_seq, shared.clone());
+    let res = Ok((actual_seq, shared));
+    guard.finish(res.clone());
+    res
+}
+
+fn txids_flight_response(res: TxidsBuildResult) -> Response {
+    match res {
+        Ok((_, reply)) => shared_json_response(reply),
+        Err((_, status)) => {
+            let msg = if status == StatusCode::SERVICE_UNAVAILABLE {
+                "reply budget exceeded"
+            } else {
+                "mempool txids failed"
+            };
+            (status, msg).into_response()
+        }
+    }
+}
+
+pub async fn mempool_txids(State(st): State<AppState>) -> Response {
+    let Some(mp) = st.mempool.as_ref() else {
+        return json_bytes_reply(b"[]".to_vec());
+    };
+    loop {
+        let (count, seq) = match sample_mempool_txids_len_seq(mp).await {
+            Ok(v) => v,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
+        if count == 0 {
+            st.clear_stale_mempool_txids_cache(seq);
+            return json_bytes_reply(b"[]".to_vec());
+        }
+        if let Some(hit) = cached_mempool_txids(&st, seq) {
+            return shared_json_response(hit);
+        }
+        match st.mempool_txids_flight.enter() {
+            TxidsFlight::Wait(mut rx) => {
+                let res = rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|done| done.clone());
+                match res {
+                    Some(Ok((built_seq, reply))) if built_seq >= seq => {
+                        return shared_json_response(reply);
+                    }
+                    Some(Err((refused_seq, status)))
+                        if status != StatusCode::SERVICE_UNAVAILABLE || refused_seq >= seq =>
+                    {
+                        return txids_flight_response(Err((refused_seq, status)));
+                    }
+                    Some(Ok(_)) | Some(Err(_)) | None => continue,
+                }
+            }
+            TxidsFlight::Lead(guard) => {
+                let res = build_mempool_txids(&st, mp, count, seq, guard).await;
+                return txids_flight_response(res);
+            }
+        }
+    }
 }
 
 pub async fn mempool_recent(State(st): State<AppState>) -> Response {
