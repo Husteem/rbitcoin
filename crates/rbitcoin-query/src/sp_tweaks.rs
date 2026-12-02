@@ -311,6 +311,9 @@ impl Query {
             };
         let msg = if !present {
             SP_TWEAKS_PRUNE_BEFORE_TAPROOT
+        } else if self.prune_seqsigwit() && self.store.txs.seqsigwit_loc.count() > 0 {
+            // The stem is still the archive. A wider keep keeps the index.
+            SP_TWEAKS_PRUNE_INDEX_SHORT_UNCUT
         } else if self.prune_seqsigwit() {
             SP_TWEAKS_PRUNE_INDEX_SHORT_ON
         } else {
@@ -411,6 +414,11 @@ pub(crate) const SP_TWEAKS_PRUNE_BEFORE_TAPROOT: &str =
 /// the cut. Callers match `does not cover`. This text does not say `taproot`.
 pub(crate) const SP_TWEAKS_PRUNE_INDEX_SHORT: &str =
     "silent payment tweak index does not cover every height --prune-seqsigwit would drop; delete store/sp_tweaks.idx and store/sp_tweaks.body to prune without that index, or run without --prune-seqsigwit and with --sp-tweaks until the index catches up, then turn --prune-seqsigwit on";
+
+/// The stem still names rows. Restarting with a wider keep keeps the index.
+/// Deleting the index is the other remedy. Prune is already recorded.
+pub(crate) const SP_TWEAKS_PRUNE_INDEX_SHORT_UNCUT: &str =
+    "silent payment tweak index does not cover every height --prune-seqsigwit would drop; the witness stem is still the archive, so restart with a wider --prune-seqsigwit-keep-heights, or delete store/sp_tweaks.idx and store/sp_tweaks.body to prune without that index";
 
 /// Same hole on a datadir that is already pruned. Prune cannot be turned
 /// off, so the unpruned catch-up is not a remedy.

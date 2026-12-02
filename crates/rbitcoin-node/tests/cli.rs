@@ -1506,11 +1506,35 @@ fn startup_refuses_a_lower_keep_before_cutting_an_uncut_stem() {
     ]);
     let err = rbitcoin_node::run::apply_startup_index_mode(&q, &cfg, 0).unwrap_err();
     assert!(err.to_string().contains("does not cover"), "{err}");
+    assert!(
+        err.to_string().contains("wider"),
+        "the stem is still the archive, so the remedy is a wider keep: {err}"
+    );
     let after = std::fs::metadata(path.join("seqsigwit.body"))
         .unwrap()
         .len();
     assert_eq!(after, before, "the refused start cut the witness stem");
     assert_eq!(q.pruneheight(), None);
+    drop(q);
+
+    let q = rbitcoin_query::Query::open_or_create_tiny(&path).unwrap();
+    let omitted = ready_config([
+        "rbitcoin-node",
+        "--network",
+        "regtest",
+        "--prune-seqsigwit",
+        "--prune-seqsigwit-keep-heights",
+        "288",
+    ]);
+    let err = rbitcoin_node::run::apply_startup_index_mode(&q, &omitted, 0).unwrap_err();
+    assert!(err.to_string().contains("does not cover"), "{err}");
+    let omitted_len = std::fs::metadata(path.join("seqsigwit.body"))
+        .unwrap()
+        .len();
+    assert_eq!(
+        omitted_len, before,
+        "omitting --sp-tweaks cut the witness stem past the index"
+    );
     let genesis = q.block_tx_fks(Height(0)).unwrap()[0];
     let inputs = q.store().txs.seqsigwit_inputs_from_stem(genesis).unwrap();
     assert_eq!(inputs[0].witness, vec![vec![0x31]]);

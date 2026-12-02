@@ -2583,8 +2583,14 @@ fn startup_seqsigwit_keep(
         ));
     }
     let stem_still_names_rows = query.store().txs.seqsigwit_loc.count() > 0;
+    // An interrupted cut still has the archive. Tweak files on disk matter
+    // even when this start omitted `--sp-tweaks`: the first enable already
+    // refuses in that case, and this cut cannot be undone.
+    let tweak_files = rbitcoin_store::SpTweaksTable::files_present(query.store().cold_files_dir())
+        .map_err(|e| NodeError::Config(e.to_string()))?;
+    let tweaks_matter = config.sptweaks || (stem_still_names_rows && tweak_files);
     if config.prune_seqsigwit
-        && config.sptweaks
+        && tweaks_matter
         && (!query.prune_seqsigwit() || stem_still_names_rows)
     {
         query
