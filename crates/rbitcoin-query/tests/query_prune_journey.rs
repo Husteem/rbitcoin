@@ -664,6 +664,38 @@ fn unset_sidecar_keeps_the_file_floor_when_the_keep_grows() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The tip keep file is gone and stray files sit below a gap. The floor is
+/// the highest run that remains. The lowest name must not erase that drop.
+#[test]
+fn missing_tip_file_keeps_the_high_run_floor() {
+    let (dir, q) = temp_query("prune-missing-tip-floor");
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 300, &[0x4d], &mut hashes);
+    let tip = q.tip_height().unwrap().0;
+    q.set_prune_seqsigwit(true).unwrap();
+    q.apply_prune_seqsigwit_tip().unwrap();
+    let ph = q.pruneheight().unwrap().0;
+    assert_eq!(ph, tip - Query::SEQSIGWIT_KEEP_HEIGHTS);
+    q.persist_pruneheight(u32::MAX).unwrap();
+    q.store().sync_spend_durable(tip).unwrap();
+    drop(q);
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert_eq!(q.pruneheight(), None);
+    let window = q.store().path().join("seqsigwit.window");
+    std::fs::remove_file(window.join(format!("{tip}.bin"))).unwrap();
+    std::fs::write(window.join("0.bin"), b"stray").unwrap();
+    std::fs::write(window.join("1.bin"), b"stray").unwrap();
+    q.set_seqsigwit_keep_heights(Query::SEQSIGWIT_KEEP_HEIGHTS + 2)
+        .unwrap();
+    q.set_prune_seqsigwit(true).unwrap();
+    assert_eq!(
+        q.pruneheight(),
+        Some(Height(ph)),
+        "a missing tip file let a stray below the gap lower the drop"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A wider keep already dropped through its own watermark, then the sidecar
 /// was lost. The index covers that watermark and not the shorter keep.
 /// Restoring the sidecar must not delete the window the repair still needs.

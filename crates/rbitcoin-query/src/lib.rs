@@ -1567,10 +1567,10 @@ impl Query {
         }
     }
 
-    /// A keep file at height 0 does not show a drop. A higher first file
-    /// means every height below it is already gone. A missing directory is
-    /// no floor. Any other read error fails the caller: skipping it would
-    /// record a lower drop.
+    /// A keep file at height 0 does not show a drop. The floor is one below
+    /// the highest unbroken run at or below the tip, so a stray file under
+    /// a gap does not lower it. A missing directory is no floor. Any other
+    /// read error fails the caller: skipping it would record a lower drop.
     fn seqsigwit_window_floor(&self) -> Result<Option<u32>, QueryError> {
         const UNREAD: u32 = u32::MAX;
         const NONE: u32 = u32::MAX - 1;
@@ -1608,15 +1608,19 @@ impl Query {
             };
             present.insert(h);
         }
-        // The floor is one below the unbroken run of files that ends at the
-        // tip. A stray file below a gap does not lower it.
-        let Some(tip) = self.tip_height().map(|h| h.0) else {
-            return Ok(present.first().copied().filter(|h| *h > 0).map(|h| h - 1));
-        };
-        if !present.contains(&tip) {
-            return Ok(present.first().copied().filter(|h| *h > 0).map(|h| h - 1));
+        // The floor is one below the highest unbroken run at or below the
+        // tip. A missing tip file does not fall through to a stray name
+        // below a gap. A file at height 0 shows no drop.
+        if present.is_empty() {
+            return Ok(None);
         }
-        let mut h = tip;
+        let end = match self.tip_height().map(|h| h.0) {
+            Some(tip) => present.range(..=tip).next_back().copied(),
+            None => present.last().copied(),
+        };
+        let Some(mut h) = end else {
+            return Ok(None);
+        };
         while h > 0 && present.contains(&(h - 1)) {
             h -= 1;
         }
