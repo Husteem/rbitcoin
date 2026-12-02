@@ -634,3 +634,25 @@ fn seqsigwit_pin_disconnect_shrinks_the_seal_when_the_sidecar_rename_fails() {
     assert_eq!(q.sealed_tip.get(), q.tip_height());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A prune watermark does not cut `seqsigwit.body`. A height above it is
+/// still that stem. A height at the watermark is pruned.
+#[test]
+fn seqsigwit_pin_watermark_above_the_prune_height_reads_the_stem() {
+    let (dir, q) = temp_query("pin-watermark-stem");
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 2, &[0x71], &mut hashes);
+    q.set_pruneheight(Some(Height(0))).unwrap();
+    assert!(!q.store().prune_seqsigwit_mode());
+    q.clear_seqsigwit_ram_window();
+    let dropped = q.block_tx_fks(Height(0)).unwrap()[0];
+    let dropped_tx = q.get_tx(dropped).unwrap();
+    let err = q.tx_input_at_fk(dropped, &dropped_tx, 0).unwrap_err();
+    assert!(
+        matches!(err, StoreError::Pruned { height: 0 }),
+        "{err}"
+    );
+    let kept = q.block_tx_fks(Height(1)).unwrap()[0];
+    assert_eq!(witness_of(&q, kept), vec![vec![0x71]]);
+    let _ = std::fs::remove_dir_all(dir);
+}
