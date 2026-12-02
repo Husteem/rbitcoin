@@ -376,7 +376,9 @@ transient session with one inbound and one outbound tunnel. Its control
 session stays alive through the Bitcoin handshake and peer lifetime, and
 closes on connection failure, cancellation or disconnect. These transient
 destinations are not advertised as listening services. P2P SAM setup is lazy,
-so an unavailable router does not block ordinary RPC startup.
+so an unavailable router does not block ordinary RPC startup. With SAM configured,
+a saved persistent P2P identity remains excluded from learned and relayed own-address
+gossip even when incoming is disabled; it is not registered or advertised in that mode.
 `--electrum-i2p` and `--esplora-i2p` retain their separate persistent
 destinations and `STREAM FORWARD` paths (`i2p/electrum.priv`,
 `i2p/esplora.priv`). They need `--i2p-sam`, not `--i2p-accept-incoming`, and

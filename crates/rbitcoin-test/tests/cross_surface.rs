@@ -4544,6 +4544,101 @@ async fn native_i2p_rpc_precedes_capped_dials_and_durable_tip_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn outgoing_only_i2p_filters_saved_identity_from_gossip_and_getaddr() {
+    use bitcoin::p2p::address::AddrV2Message;
+    use bitcoin::p2p::message::NetworkMessage;
+    use bitcoin::p2p::ServiceFlags;
+    use rbitcoin_net::i2p_sam::i2p_addr_from_sam_b64;
+    use rbitcoin_net::peer::V2PlainSession;
+    use rbitcoin_net::v2::write_v2_msg;
+
+    let _installed = P2P_SAM_GATE.lock().await;
+    let td = TestDatadir::new().unwrap();
+    rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
+    let destination = fake_i2p_destination(1);
+    let key = td.path().join("i2p/p2p.priv");
+    std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+    std::fs::write(&key, &destination).unwrap();
+    let own = i2p_addr_from_sam_b64(&destination).unwrap();
+    let foreign = i2p_addr_from_sam_b64(&fake_i2p_destination(7)).unwrap();
+    let sam = FakeSam::start().await;
+    let rpc = ephemeral_addr();
+    let mut cfg = listen_and_exit_cfg(&td.path());
+    cfg.listen.i2p_sam = Some(sam.addr);
+    cfg.listen.i2p_accept_incoming = false;
+    cfg.rpc.listen = Some(rpc);
+    cfg.max_run_secs = Some(60);
+    cfg.apply_kv("net_permission", "addr@127.0.0.1").unwrap();
+    let node = spawn_run_p2p(cfg);
+    wait_listeners(&[rpc]).await;
+    native_i2p_readiness(rpc, false).await;
+    let p2p = published_listener(&td.path(), "p2p").await;
+    let mut sender = V2PlainSession::outbound_regtest(
+        TcpStream::connect(p2p).await.unwrap(),
+        "/saved-i2p-sender/",
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let mut receiver = V2PlainSession::outbound_regtest(
+        TcpStream::connect(p2p).await.unwrap(),
+        "/saved-i2p-receiver/",
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let rows = [own, foreign]
+        .into_iter()
+        .map(|addr| AddrV2Message {
+            time: now as u32,
+            services: ServiceFlags::NETWORK | ServiceFlags::P2P_V2,
+            addr: addr.to_addrv2(),
+            port: 0,
+        })
+        .collect();
+    write_v2_msg(&mut sender.writer, NetworkMessage::AddrV2(rows))
+        .await
+        .unwrap();
+    ibd_i2p_barrier(&mut sender.reader, &mut sender.writer, 973).await;
+    write_v2_msg(&mut receiver.writer, NetworkMessage::GetAddr)
+        .await
+        .unwrap();
+    let seen = ibd_i2p_barrier(&mut receiver.reader, &mut receiver.writer, 974).await;
+    drop(sender);
+    drop(receiver);
+    native_i2p_readiness(rpc, false).await;
+    stop_run_p2p(rpc, node).await;
+    assert!(
+        seen.contains(&foreign),
+        "foreign I2P gossip remains eligible: {seen:?}"
+    );
+    assert!(
+        !seen.contains(&own),
+        "saved own identity escaped through relay/GETADDR: {seen:?}"
+    );
+    let saved = rbitcoin_net::AddrMan::load(&td.path().join("peers")).unwrap();
+    assert!(saved.dial_order().contains(&foreign));
+    assert!(!saved.dial_order().contains(&own));
+    assert_eq!(std::fs::read_to_string(&key).unwrap(), destination);
+    let commands = sam.take_log();
+    assert!(
+        starts_with_any(&commands, "STREAM ACCEPT").is_empty(),
+        "{commands:?}"
+    );
+    for command in starts_with_any(&commands, "SESSION CREATE") {
+        assert_eq!(
+            rbitcoin_net::i2p_sam::sam_kv(&command, "DESTINATION"),
+            Some("TRANSIENT"),
+            "outgoing-only must not register the saved key: {command}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn outgoing_only_i2p_does_not_wait_for_sam_before_rpc_startup() {
     use rbitcoin_net::i2p_sam::{write_line, SamControl};
 
