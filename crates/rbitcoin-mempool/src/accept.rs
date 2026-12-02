@@ -1624,7 +1624,7 @@ impl ActiveMempool {
                 }
             }
         }
-        self.finish_commit(Arc::new(tx.clone()), prep, trim)
+        self.commit_after_script(Arc::new(tx.clone()), prep)
     }
 
     #[doc(hidden)]
@@ -2207,9 +2207,11 @@ impl ActiveMempool {
                 .filter(|id| self.graph.contains(id)),
         );
         self.last_evicted.clear();
-        // A spared restore is not refused for a trim that would not drop it.
+        // A spared insert (see the weight trim below) is not refused for a
+        // trim that would not drop it.
+        let spare = prep.restoring || !conflict_set.is_empty();
         let mut evicted = match self.ensure_free_slot(
-            (trim_now && !prep.restoring).then_some((fee_sat, adj_weight, weight)),
+            (trim_now && !spare).then_some((fee_sat, adj_weight, weight)),
             &protected,
         ) {
             Ok(evicted) => evicted,
@@ -2265,10 +2267,14 @@ impl ActiveMempool {
         self.vin_aux.insert(txid, aux);
 
         // Core `TrimToSize` does not spare the new tx: when it is the worst
-        // chunk, it goes and the admit fails as `mempool full` (#1923). A
-        // restored conflict is spared; see `PreparedAdmit::restoring`.
+        // chunk, it goes and the admit fails as `mempool full` (#1923).
+        // Two are spared when they are the worst chunk alone: a restored
+        // conflict (see `PreparedAdmit::restoring`), and a replacement. Its
+        // conflicts are already unlinked and their deaths synced, so refusing
+        // it here would leave them to a restore after the lock is released,
+        // which may not get them back. The next admit's trim takes it.
         if trim_now {
-            match self.evict_to_budget_sparing(prep.restoring.then_some(txid)) {
+            match self.evict_to_budget_sparing(spare.then_some(txid)) {
                 Ok(more) => evicted.extend(more),
                 Err(e) => {
                     self.last_evicted = evicted;

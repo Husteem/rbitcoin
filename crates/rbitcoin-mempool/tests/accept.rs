@@ -2715,6 +2715,35 @@ fn equal_feerate_chain_evicts_only_the_tail_chunk() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A replacement that is the worst chunk alone in a full pool is not refused
+/// by its own trim. Its conflict is already unlinked by then, and a refusal
+/// would leave neither tx in the pool.
+#[test]
+fn replacement_is_spared_by_its_own_trim() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let better = spend_tx(ops[1], 50_000);
+    let old = spend_tx(ops[0], 99_000);
+    mp.accept_tx(&better, &utxos, TIP_OK).unwrap();
+    mp.accept_tx(&old, &utxos, TIP_OK).unwrap();
+    mp.max_weight = better.weight().to_wu() + old.weight().to_wu();
+
+    // Heavier than `old`, so the pool goes over the cap, at a feerate above
+    // `old` and below `better`, so it is the worst chunk.
+    let fat_wu = fat_spend(ops[0], 100_000, 0).weight().to_wu();
+    let replacement = fat_spend(ops[0], 100_000, fee_at_least(fat_wu, 20_000));
+    assert!(replacement.weight().to_wu() > old.weight().to_wu());
+    let r = mp
+        .accept_tx(&replacement, &utxos, TIP_OK)
+        .expect("the replacement is not refused by its own trim");
+    assert_eq!(r.replaced, vec![old.compute_txid()]);
+    assert!(mp.graph.contains(&replacement.compute_txid()));
+    assert!(!mp.graph.contains(&old.compute_txid()));
+    assert!(mp.graph.contains(&better.compute_txid()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A conflict a failed replacement put back is spared by the weight trim
 /// when it is the worst chunk alone, so admissions that ran while it was out
 /// cannot cost it its place. The same tx as a new admit is trimmed, as in
