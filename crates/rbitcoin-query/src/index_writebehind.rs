@@ -148,7 +148,9 @@ pub fn index_tip_entry(query: &Query) -> IndexTipEntry {
 
 /// Before confirm: seal each enabled index whose gap through the tip fits
 /// [`INDEX_STARTUP_GAP_HEIGHTS`], then set [`Query::index_live`] when every
-/// enabled index is contiguous with the tip.
+/// enabled index is contiguous with the tip. Pruned tweaks whose gap through
+/// the tip does not fit still seal through the height this keep would drop,
+/// and write-behind finishes the rest of the window.
 pub fn prepare_live_indexes(query: &Query) -> Result<(), ConfirmError> {
     prepare_live_indexes_limited(query, INDEX_STARTUP_GAP_HEIGHTS)
 }
@@ -158,10 +160,8 @@ pub fn prepare_live_indexes_limited(query: &Query, max_heights: u32) -> Result<(
     refuse_pruned_tweak_gap(query, tip_h)?;
     if let Some(tip) = tip_h {
         let repair_f = repair_from(query.filter_index_next(), tip, max_heights);
-        let repair_t = repair_from(query.tweak_index_next(), tip, max_heights);
-        if repair_f.is_some() || repair_t.is_some() {
-            seal_through(query, repair_f, repair_t, tip)?;
-        }
+        let tweak = tweak_startup_repair(query, tip, max_heights);
+        seal_startup_repairs(query, repair_f, tip, tweak)?;
     }
     let tip_h = query.tip_height().map(|h| h.0);
     let any_on = query.filter_index_next().is_some() || query.tweak_index_next().is_some();
@@ -210,6 +210,50 @@ pub fn tweak_follow_for(query: &Query) -> bool {
     let next = query.tweak_index_next();
     let tip = query.tip_height().map(|h| h.0);
     next.is_some() && index_caught_up(next, tip)
+}
+
+/// Seal tweaks through the tip when that gap fits. Under prune, a gap that
+/// does not fit still seals through the height this keep would drop, so the
+/// advance can run and write-behind finishes the rest of the window.
+fn tweak_startup_repair(query: &Query, tip: u32, max_heights: u32) -> Option<(u32, u32)> {
+    let next = query.tweak_index_next()?;
+    if next > tip {
+        return None;
+    }
+    let through = |end: u32| end.saturating_add(1).saturating_sub(next);
+    if through(tip) <= max_heights {
+        return Some((next, tip));
+    }
+    if !query.prune_seqsigwit() {
+        return None;
+    }
+    let predicted = query.predicted_pruneheight()?;
+    if predicted >= tip || next > predicted {
+        return None;
+    }
+    (through(predicted) <= max_heights).then_some((next, predicted))
+}
+
+/// One pass when both indexes end at the tip. A prune advance that stops
+/// at the new drop seals tweaks first, then filters through the tip.
+fn seal_startup_repairs(
+    query: &Query,
+    filter_from: Option<u32>,
+    tip: u32,
+    tweak: Option<(u32, u32)>,
+) -> Result<(), ConfirmError> {
+    match (filter_from, tweak) {
+        (Some(f), Some((t, end))) if end == tip => seal_through(query, Some(f), Some(t), tip),
+        (filter_from, tweak) => {
+            if let Some((t, end)) = tweak {
+                seal_through(query, None, Some(t), end)?;
+            }
+            if let Some(f) = filter_from {
+                seal_through(query, Some(f), None, tip)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 #[doc(hidden)]

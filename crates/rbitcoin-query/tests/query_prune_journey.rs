@@ -482,6 +482,64 @@ fn a_later_flush_checks_the_tip_file_not_the_whole_window() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The startup cap is the gap through the tip. A shorter keep whose new
+/// drop is inside that cap still has to seal those rows before the advance.
+/// A cap that does not reach the new drop leaves the files and tells the
+/// operator to raise the keep.
+#[test]
+fn a_shorter_keep_seals_through_the_new_drop_before_it_advances() {
+    let _gate = rbitcoin_consensus::script_pool::steal_test_gate();
+    let (dir, q) = temp_query("prune-short-keep-repair");
+    let wide = Query::SEQSIGWIT_KEEP_HEIGHTS + 3;
+    q.set_seqsigwit_keep_heights(wide).unwrap();
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, wide, &[0x41], &mut hashes);
+    let tip = q.tip_height().unwrap().0;
+    assert_eq!(tip, wide - 1);
+    assert!(tip < wide);
+    assert_eq!(q.pruneheight(), None);
+    assert!(q.store().path().join("seqsigwit.window/0.bin").is_file());
+    q.set_sptweaks_enabled(true, Height(0)).unwrap();
+    assert_eq!(q.tweak_index_next(), Some(0));
+    q.set_seqsigwit_keep_heights(Query::SEQSIGWIT_KEEP_HEIGHTS)
+        .unwrap();
+    let predicted = tip - Query::SEQSIGWIT_KEEP_HEIGHTS;
+    assert!(predicted > 0, "{predicted}");
+
+    rbitcoin_query::index_writebehind::prepare_live_indexes_limited(&q, 1).unwrap();
+    assert_eq!(q.tweak_index_next(), Some(0));
+    let err = q.refuse_prune_advance_past_tweaks().unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("raise --prune-seqsigwit-keep-heights"),
+        "the files are still on disk, so a higher keep still saves the index: {err}"
+    );
+    assert!(q.store().path().join("seqsigwit.window/0.bin").is_file());
+    assert_eq!(q.pruneheight(), None);
+
+    rbitcoin_query::index_writebehind::prepare_live_indexes_limited(&q, predicted + 1).unwrap();
+    let next = q.tweak_index_next().unwrap();
+    assert!(
+        next > predicted,
+        "startup sealed through the new drop {predicted}, next {next}"
+    );
+    q.refuse_prune_advance_past_tweaks().unwrap();
+    q.apply_prune_seqsigwit_tip().unwrap();
+    assert_eq!(q.pruneheight(), Some(Height(predicted)));
+    assert!(!q
+        .store()
+        .path()
+        .join(format!("seqsigwit.window/{predicted}.bin"))
+        .exists());
+    assert!(q
+        .store()
+        .path()
+        .join(format!("seqsigwit.window/{}.bin", predicted + 1))
+        .is_file());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A disconnect clears the flush mark. The next connect stats the window
 /// again, including a keep file the reorg replaced.
 #[test]

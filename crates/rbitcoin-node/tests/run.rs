@@ -1946,6 +1946,88 @@ fn startup_reports_a_tweak_repair_that_cannot_read_the_keep_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Tweak-file metadata is not part of an unpruned start. A prune start that
+/// would cut the stem without `--sp-tweaks` still has to read it, and a
+/// stat error there stays fatal.
+#[cfg(unix)]
+#[test]
+fn startup_ignores_unreadable_tweak_metadata_unless_it_would_cut() {
+    use rbitcoin_primitives::{Fk, Height};
+    use rbitcoin_query::testutil::FixtureChain;
+    use rbitcoin_query::TxApply;
+    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
+    use std::os::unix::fs::PermissionsExt;
+
+    let hide = |dir: &std::path::Path| {
+        let idx = dir.join("sp_tweaks.idx");
+        std::fs::create_dir_all(&idx).unwrap();
+        std::fs::set_permissions(&idx, std::fs::Permissions::from_mode(0o000)).unwrap();
+        idx
+    };
+    let show = |idx: &std::path::Path| {
+        std::fs::set_permissions(idx, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+
+    let dir = scratch_dir("tweak-meta-unused");
+    let q = Query::open_or_create_tiny(&dir).unwrap();
+    let idx = hide(&dir);
+    apply_startup_index_mode(&q, &NodeConfig::default(), 0).unwrap();
+    show(&idx);
+    drop(q);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = scratch_dir("tweak-meta-cut");
+    let q = Query::open_or_create_tiny(&dir).unwrap();
+    let mut txid = [0u8; 32];
+    txid[31] = 0xcd;
+    let ta = TxApply {
+        tx: TxRecord {
+            txid,
+            version: 1,
+            locktime: 0,
+            input_count: 1,
+            output_count: 1,
+        },
+        inputs: vec![InputRecord::coinbase(
+            u32::MAX,
+            vec![0x04, 1],
+            vec![vec![0x22]],
+        )],
+        outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
+    };
+    let header = HeaderRecord {
+        prev_fk: Fk::NULL,
+        version: 1,
+        timestamp: 1,
+        bits: 0x207f_ffff,
+        nonce: 0,
+        merkle_root: txid,
+        hash: txid,
+        size: 0,
+        weight: 0,
+    };
+    q.connect_block(Height(0), &header, &[ta]).unwrap();
+    assert!(q.store().txs.seqsigwit_loc.count() > 0);
+    let body = dir.join("seqsigwit.body");
+    let before = std::fs::metadata(&body).unwrap().len();
+    let idx = hide(&dir);
+    let mut cfg = NodeConfig::default();
+    cfg.prune_seqsigwit = true;
+    let err = apply_startup_index_mode(&q, &cfg, 0).unwrap_err();
+    assert!(
+        err.to_string().contains("sp_tweaks.idx"),
+        "the cut has to know whether the index is there: {err}"
+    );
+    assert_eq!(
+        std::fs::metadata(&body).unwrap().len(),
+        before,
+        "a stat error cut the witness stem"
+    );
+    show(&idx);
+    drop(q);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A store flush that fails at exit fails the stop, so the process exits
 /// non-zero and a service manager sees it (#2144 review).
 #[test]

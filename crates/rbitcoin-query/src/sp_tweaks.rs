@@ -319,6 +319,29 @@ impl Query {
         self.tweak_watermark_covers(origin, Some(ph.0))
     }
 
+    /// The stem is already cut. A higher keep can still avoid this start's
+    /// drop when nothing is recorded yet, or when the index still covers the
+    /// recorded height and this start would raise it.
+    fn finished_cut_keep_can_still_save(&self, origin: Height) -> Result<bool, QueryError> {
+        if !(self.prune_seqsigwit() && self.store.txs.seqsigwit_loc.count() == 0) {
+            return Ok(false);
+        }
+        let Some(predicted) = self.predicted_pruneheight() else {
+            return Ok(false);
+        };
+        let ph = match self.pruneheight() {
+            Some(ph) => ph,
+            None => match self.witnessed_pruneheight()? {
+                Some(ph) => Height(ph),
+                None => return Ok(true),
+            },
+        };
+        if predicted <= ph.0 {
+            return Ok(false);
+        }
+        self.tweak_watermark_covers(origin, Some(ph.0))
+    }
+
     /// A missing index still has to start before taproot. An index that is
     /// already on disk, and does not cover the drop, is a hole. Prune cannot
     /// be turned off, so that datadir only hears the delete remedy.
@@ -332,10 +355,16 @@ impl Query {
             Ok(v) => v,
             Err(e) => return e,
         };
+        let raise = match self.finished_cut_keep_can_still_save(origin) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
         let msg = if !present {
             SP_TWEAKS_PRUNE_BEFORE_TAPROOT
         } else if wider {
             SP_TWEAKS_PRUNE_INDEX_SHORT_UNCUT
+        } else if raise {
+            SP_TWEAKS_PRUNE_INDEX_SHORT_ADVANCE
         } else if self.prune_seqsigwit() {
             SP_TWEAKS_PRUNE_INDEX_SHORT_ON
         } else {
@@ -446,6 +475,13 @@ pub(crate) const SP_TWEAKS_PRUNE_INDEX_SHORT_UNCUT: &str =
 /// off, so the unpruned catch-up is not a remedy.
 pub(crate) const SP_TWEAKS_PRUNE_INDEX_SHORT_ON: &str =
     "silent payment tweak index does not cover every height --prune-seqsigwit would drop; delete store/sp_tweaks.idx and store/sp_tweaks.body to prune without that index";
+
+/// The stem is already cut, and the witness this shorter keep would drop is
+/// still on disk. Raising the keep avoids that drop. Deleting the index is
+/// the other remedy. Witness the recorded prune height already dropped is
+/// not in this text: that datadir only hears [`SP_TWEAKS_PRUNE_INDEX_SHORT_ON`].
+pub(crate) const SP_TWEAKS_PRUNE_INDEX_SHORT_ADVANCE: &str =
+    "silent payment tweak index does not cover every height --prune-seqsigwit would drop; witness this keep would drop is still on disk, so raise --prune-seqsigwit-keep-heights until the index covers the drop and start again, or delete store/sp_tweaks.idx and store/sp_tweaks.body to prune without that index";
 
 /// What startup logs when prune is on, tweak files exist, and this start
 /// left `--sp-tweaks` off.

@@ -446,7 +446,9 @@ Block filters: --block-filter-index (default off) builds BIP158 basic filters. I
     seqsigwit.body stays a header. Enabling the flag on an archive copies that window out and cuts the stem. Advertise NETWORK_LIMITED.\n\
     Unpruned nodes read seqsigwit.body. txout, input, txstat, and filters are not pruned.\n\
   --prune-seqsigwit-keep-heights N how many recent heights stay (default 288, floor 288, no maximum;\n\
-    above 20160 warns and is still accepted). Growing N does not bring back a height already dropped.\n\
+    omitting the flag is 288; above 20160 warns when --prune-seqsigwit is also set, and is still accepted).\n\
+    Growing N does not bring back a height already dropped. Lowering N drops the extra heights at the next\n\
+    pruned start when that cut is allowed.\n\
     The decoded RAM cache stays at most 288 heights.\n\
   --prune-seqsigwit-ram-threshold-bytes N RAM cap for that cache (default 268435456; 0 keeps nothing in RAM).\n\
   --max-sh-creates N refuses an unpaged Electrum/Esplora join with more than N creates (default 10000; 0 = unlimited). A height-ascending page that closes before reading every create is still served, and so is a newest-first page of a script with no more creates than the page limit. Any other newest-first page, including the first page of a script above the cap, and a from_height window, take the cap: above it, Esplora answers 503.\n\
