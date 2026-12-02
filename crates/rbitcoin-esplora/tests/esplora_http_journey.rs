@@ -744,6 +744,261 @@ async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Bulk `/addresses/txs` and `/scripthashes/txs` deduplicate, sort, apply
+/// `after_txid`, and cap mempool rows at [`handlers::MEMPOOL_TX_PAGE`] before
+/// building any tx JSON.
+#[tokio::test(flavor = "current_thread")]
+async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::consensus::encode::serialize_hex;
+    use bitcoin::hashes::Hash;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+
+    let (dir, q) = temp_query("multi-mempool-cap");
+    let q = Arc::new(q);
+    let mp_dir = dir.join("mp");
+    std::fs::create_dir_all(&mp_dir).unwrap();
+    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
+        .await
+        .expect("listen");
+    let mut pad = HttpPad {
+        q,
+        hub,
+        addr: handle.local_addr,
+        cbs: Vec::new(),
+        hashes: Vec::new(),
+        tip_fk: Fk::NULL,
+    };
+
+    let shared_pairs: Vec<(String, ScriptBuf)> = (1u8..=20).map(regtest_p2wpkh_sk).collect();
+    let shared_addrs: Vec<String> = shared_pairs.iter().map(|(a, _)| a.clone()).collect();
+    let shared_shs: Vec<String> = shared_pairs
+        .iter()
+        .map(|(_, spk)| hex_encode(script_hash(spk.as_bytes())))
+        .collect();
+    let (_, spk_a) = regtest_p2wpkh_sk(21);
+    let (_, spk_b) = regtest_p2wpkh_sk(22);
+    let sh_a = hex_encode(script_hash(spk_a.as_bytes()));
+    let sh_b = hex_encode(script_hash(spk_b.as_bytes()));
+
+    let mut fan_txid = [0u8; 32];
+    fan_txid[0] = 0x40;
+    fan_txid[31] = 0xaa;
+    let fan_tx = TxApply {
+        tx: TxRecord {
+            txid: fan_txid,
+            version: 2,
+            locktime: 0,
+            input_count: 1,
+            output_count: 61,
+        },
+        inputs: vec![InputRecord {
+            prev_txid: [0u8; 32],
+            parent: rbitcoin_store::InputParent::Coinbase,
+            sequence: u32::MAX,
+            script_sig: vec![],
+            witness: vec![],
+        }],
+        outputs: (0..61)
+            .map(|_| OutputRecord::unspent(5_000_000, vec![0x51]))
+            .collect(),
+    };
+    pad.connect(Vec::new());
+    let c_old = two_script_pay(0x41, shared_pairs[0].1.clone());
+    let c_old_id = block_hash_hex(&c_old.tx.txid);
+    pad.connect(vec![fan_tx, c_old]);
+    let c_new = two_script_pay(0x42, shared_pairs[0].1.clone());
+    let c_new_id = block_hash_hex(&c_new.tx.txid);
+    pad.connect(vec![c_new]);
+
+    // One mempool batch tx paying all 20 distinct addresses.
+    let shared_mp_tx = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: bitcoin::Txid::from_byte_array(fan_txid),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        }],
+        output: shared_pairs
+            .iter()
+            .map(|(_, spk)| TxOut {
+                value: Amount::from_sat(249_900),
+                script_pubkey: spk.clone(),
+            })
+            .collect(),
+    };
+    let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&shared_mp_tx).as_bytes()).await;
+    assert_eq!(st, 200, "POST /tx shared: {body}");
+    let shared_mp_id = shared_mp_tx.compute_txid().to_string();
+
+    let shared_addrs_body = serde_json::to_vec(&shared_addrs).unwrap();
+    #[cfg(debug_assertions)]
+    let _ = pad.q.store().txs.sample_reset_body_decodes();
+    let (st, resp) = http_post(pad.addr, "/addresses/txs", &shared_addrs_body).await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(
+        txids_of(&resp),
+        vec![shared_mp_id.clone(), c_new_id.clone(), c_old_id.clone()]
+    );
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        pad.q.store().txs.sample_reset_body_decodes(),
+        3,
+        "20 scripts sharing 1 mempool tx + 2 confirmed txs must decode 3 bodies total"
+    );
+
+    let (st, resp) = http_post(
+        pad.addr,
+        &format!("/addresses/txs?after_txid={shared_mp_id}"),
+        &shared_addrs_body,
+    )
+    .await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(txids_of(&resp), vec![c_new_id.clone(), c_old_id.clone()]);
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        pad.q.store().txs.sample_reset_body_decodes(),
+        2,
+        "mempool cursor leaving 0 mempool rows must build 0 mempool txs"
+    );
+
+    let (st, resp) = http_post(
+        pad.addr,
+        &format!("/addresses/txs?after_txid={c_new_id}"),
+        &shared_addrs_body,
+    )
+    .await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(txids_of(&resp), vec![c_old_id.clone()]);
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        pad.q.store().txs.sample_reset_body_decodes(),
+        1,
+        "confirmed cursor must skip mempool builds entirely"
+    );
+
+    // 60 distinct mempool txs across two scripts (30 each).
+    let mut distinct_mp = Vec::with_capacity(60);
+    for i in 0..60usize {
+        let spk = if i < 30 { spk_a.clone() } else { spk_b.clone() };
+        let tx = Transaction {
+            version: TxVersion::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: bitcoin::Txid::from_byte_array(fan_txid),
+                    vout: (1 + i) as u32,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(5_000_000 - 2_000 - i as u64),
+                script_pubkey: spk,
+            }],
+        };
+        let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx).as_bytes()).await;
+        assert_eq!(st, 200, "POST /tx distinct {i}: {body}");
+        distinct_mp.push(tx.compute_txid().to_string());
+    }
+    distinct_mp.sort_by(|a, b| b.cmp(a));
+
+    let pair_body = serde_json::to_vec(&json!([&sh_a, &sh_b])).unwrap();
+    #[cfg(debug_assertions)]
+    let _ = pad.q.store().txs.sample_reset_body_decodes();
+    let (st, resp) = http_post(pad.addr, "/scripthashes/txs", &pair_body).await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(
+        txids_of(&resp),
+        distinct_mp[..handlers::MEMPOOL_TX_PAGE],
+        "merged mempool page must cap at MEMPOOL_TX_PAGE"
+    );
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        pad.q.store().txs.sample_reset_body_decodes(),
+        handlers::MEMPOOL_TX_PAGE as u64,
+        "capped mempool page must build only MEMPOOL_TX_PAGE txs"
+    );
+
+    let cursor_50 = &distinct_mp[handlers::MEMPOOL_TX_PAGE - 1];
+    let (st, resp) = http_post(
+        pad.addr,
+        &format!("/scripthashes/txs?after_txid={cursor_50}"),
+        &pair_body,
+    )
+    .await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(
+        txids_of(&resp),
+        distinct_mp[handlers::MEMPOOL_TX_PAGE..],
+        "after_txid at the 50th mempool row paginates the remaining 10"
+    );
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        pad.q.store().txs.sample_reset_body_decodes(),
+        10,
+        "second mempool page must build only the 10 surviving txs"
+    );
+
+    let last_mp = distinct_mp.last().unwrap();
+    let (st, resp) = http_post(
+        pad.addr,
+        &format!("/scripthashes/txs?after_txid={last_mp}"),
+        &pair_body,
+    )
+    .await;
+    assert_eq!(st, 200, "{resp}");
+    assert!(txids_of(&resp).is_empty(), "{resp}");
+    #[cfg(debug_assertions)]
+    assert_eq!(pad.q.store().txs.sample_reset_body_decodes(), 0);
+
+    // Mixed 61 mempool + 2 confirmed rows across three scripts.
+    let mut mixed_mp = distinct_mp.clone();
+    mixed_mp.push(shared_mp_id.clone());
+    mixed_mp.sort_by(|a, b| b.cmp(a));
+    let mut expected_mixed = mixed_mp[..handlers::MEMPOOL_TX_PAGE].to_vec();
+    expected_mixed.push(c_new_id.clone());
+    expected_mixed.push(c_old_id.clone());
+    let mixed_body = serde_json::to_vec(&json!([&sh_a, &sh_b, &shared_shs[0]])).unwrap();
+    let (st, resp) = http_post(pad.addr, "/scripthashes/txs", &mixed_body).await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(txids_of(&resp), expected_mixed);
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        pad.q.store().txs.sample_reset_body_decodes(),
+        handlers::MEMPOOL_TX_PAGE as u64 + 2,
+        "mixed page must build only 50 mempool + 2 confirmed txs"
+    );
+
+    let (st, resp) = http_post(
+        pad.addr,
+        &format!("/scripthashes/txs?after_txid={c_new_id}"),
+        &mixed_body,
+    )
+    .await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(txids_of(&resp), vec![c_old_id.clone()]);
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        pad.q.store().txs.sample_reset_body_decodes(),
+        1,
+        "confirmed cursor on mixed scripts must skip all 61 mempool txs"
+    );
+
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Position and outpoint output objects. Genesis and a mempool-only tx are
 /// absent. A mempool spend of a confirmed coin leaves `spent: false`.
 async fn confirmed_output_by_position(pad: &HttpPad) {
