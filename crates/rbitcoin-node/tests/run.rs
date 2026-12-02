@@ -1956,23 +1956,20 @@ fn startup_ignores_unreadable_tweak_metadata_unless_it_would_cut() {
     use rbitcoin_query::testutil::FixtureChain;
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
-    use std::os::unix::fs::PermissionsExt;
 
+    // A self-referencing `meta` makes `stat` return ELOOP for every uid,
+    // including a runner that ignores mode 000.
     let hide = |dir: &std::path::Path| {
         let idx = dir.join("sp_tweaks.idx");
         std::fs::create_dir_all(&idx).unwrap();
-        std::fs::set_permissions(&idx, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::os::unix::fs::symlink("meta", idx.join("meta")).unwrap();
         idx
-    };
-    let show = |idx: &std::path::Path| {
-        std::fs::set_permissions(idx, std::fs::Permissions::from_mode(0o755)).unwrap();
     };
 
     let dir = scratch_dir("tweak-meta-unused");
     let q = Query::open_or_create_tiny(&dir).unwrap();
-    let idx = hide(&dir);
+    hide(&dir);
     apply_startup_index_mode(&q, &NodeConfig::default(), 0).unwrap();
-    show(&idx);
     drop(q);
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -2010,7 +2007,7 @@ fn startup_ignores_unreadable_tweak_metadata_unless_it_would_cut() {
     assert!(q.store().txs.seqsigwit_loc.count() > 0);
     let body = dir.join("seqsigwit.body");
     let before = std::fs::metadata(&body).unwrap().len();
-    let idx = hide(&dir);
+    hide(&dir);
     let mut cfg = NodeConfig::default();
     cfg.prune_seqsigwit = true;
     let err = apply_startup_index_mode(&q, &cfg, 0).unwrap_err();
@@ -2023,7 +2020,6 @@ fn startup_ignores_unreadable_tweak_metadata_unless_it_would_cut() {
         before,
         "a stat error cut the witness stem"
     );
-    show(&idx);
     drop(q);
     let _ = std::fs::remove_dir_all(&dir);
 }
