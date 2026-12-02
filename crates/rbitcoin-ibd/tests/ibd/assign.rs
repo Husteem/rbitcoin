@@ -129,6 +129,7 @@ pub(crate) fn dummy_slot(id: usize) -> PeerSlot {
         .unwrap()
         .spawn(async {});
     PeerSlot {
+        rpc_id: None,
         id,
         addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18444 + id as u16),
         net: rbitcoin_net::NetAddr::from_socket(SocketAddr::new(

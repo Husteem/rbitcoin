@@ -348,6 +348,14 @@ needs no ordinary or marked Tor TCP listener. Explicit incoming with
 `--max-inbound 0` is rejected. Accepted peers use authenticated I2P local and
 remote destinations for admission, permissions and ordinary peer RPC;
 the SAM router's loopback address does not grant them local permissions.
+I2P catch-up peers also appear in ordinary peer RPC before and after the
+Bitcoin handshake, with logical endpoints and permissions. Connection totals
+count each reported catch-up peer once. RPC ping and disconnect reach that
+same connection, and traffic counters include its actual wire messages.
+Eligible catch-up peers receive the persistent self-announcement through
+readiness loss and restoration, just as ordinary I2P peers do. Detailed
+synchronization, in-flight-block, fee and compact-block fields keep their
+existing default or unknown values; they are not full IBD telemetry.
 The existing persistent key is retained. The P2P session requests three
 inbound and three outbound tunnels; normal outgoing I2P connections use
 that same destination while incoming is enabled.

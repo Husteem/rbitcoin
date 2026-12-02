@@ -2018,7 +2018,7 @@ pub fn requeue_later_pong(session: &crate::peers::LivePeer, written: u64) {
 /// `bytessent_per_msg`: contents plus the cipher expansion on a v2 writer,
 /// payload plus the v1 header on a v1 writer. Every frame the session sends
 /// goes through here.
-async fn write_counted(
+pub async fn write_counted(
     writer: &mut PeerWriter,
     session: Option<&crate::peers::LivePeer>,
     contents: Vec<u8>,
@@ -2048,39 +2048,48 @@ async fn write_msg_counted(
     write_counted(writer, session, contents).await
 }
 
+/// Write one charged queue item through the shared encoding and accounting path.
+pub async fn write_queued_peer_out(
+    writer: &mut PeerWriter,
+    session: Option<&crate::peers::LivePeer>,
+    queued: Queued,
+) -> Result<(), NetError> {
+    let (out, charge) = queued.into_parts();
+    let pong_written = match &out {
+        PeerOut::Msg(NetworkMessage::Pong(queued)) => Some(*queued),
+        _ => None,
+    };
+    // Heavy payloads encode on the existing scripts pool.
+    let contents = match out {
+        PeerOut::Msg(msg) | PeerOut::Served(msg) => crate::v2::encode_v2_payload(msg).await,
+        PeerOut::Encoded(bytes) => Ok(bytes),
+    };
+    let result = match contents {
+        Ok(contents) => write_counted(writer, session, contents).await,
+        Err(error) => Err(error),
+    };
+    // Core SocketSendData: release the charge after the socket took the bytes.
+    drop(charge);
+    result?;
+    if let (Some(session), Some(written)) = (session, pong_written) {
+        requeue_later_pong(session, written);
+    }
+    Ok(())
+}
+
 pub async fn run_writer_task(
     mut writer: PeerWriter,
     mut out_rx: PeerOutRx,
     writer_session: Option<Arc<crate::peers::LivePeer>>,
 ) {
     while let Some(first) = out_rx.recv().await {
-        // Write the nonce that was queued. A newer ping is queued again
-        // after this write, so it stays behind replies still on the channel.
+        // A newer ping stays behind replies already on the channel.
         for queued in take_outbound_write_batch(first, &mut out_rx) {
-            let (out, charge) = queued.into_parts();
-            let pong_written = match &out {
-                PeerOut::Msg(NetworkMessage::Pong(queued)) => Some(*queued),
-                _ => None,
-            };
-            // A heavy payload encodes on `rbtc-scripts-*`.
-            let contents = match out {
-                PeerOut::Msg(msg) | PeerOut::Served(msg) => crate::v2::encode_v2_payload(msg).await,
-                PeerOut::Encoded(bytes) => Ok(bytes),
-            };
-            let err = match contents {
-                Ok(contents) => write_counted(&mut writer, writer_session.as_deref(), contents)
-                    .await
-                    .is_err(),
-                Err(_) => true,
-            };
-            // Core `SocketSendData`: the bytes leave `nSendSize` once the
-            // socket took them, not when the writer picked them up.
-            drop(charge);
-            if err {
+            if write_queued_peer_out(&mut writer, writer_session.as_deref(), queued)
+                .await
+                .is_err()
+            {
                 return;
-            }
-            if let (Some(s), Some(written)) = (&writer_session, pong_written) {
-                requeue_later_pong(s, written);
             }
         }
     }

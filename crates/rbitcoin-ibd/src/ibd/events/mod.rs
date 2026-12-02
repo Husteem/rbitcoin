@@ -472,15 +472,24 @@ pub fn apply_peer_event(
                 }
             }
         }
-        PeerEvent::Addrs { peer, from, addrs } => {
+        PeerEvent::Addrs {
+            peer,
+            from,
+            rpc_id,
+            mut addrs,
+        } => {
             // The sender's netgroup bounds what it may replace. The event
             // names the sender: a redial installs its slots only after the
             // whole batch returns, and the peer's reader is already running.
-            let allow = take_addr_tokens(st, peer, addrs.len());
+            let allow = take_addr_tokens(st, peer, rpc_id, addrs.len());
+            addrs.truncate(allow);
+            if let Some(peers) = st.perms.as_ref() {
+                addrs.retain(|(_, addr)| !peers.is_own_address(*addr));
+            }
             learn_peer_addrs(
                 hub.query.trust_peer(),
                 peer_book,
-                &addrs[..allow],
+                &addrs,
                 local_addr,
                 from,
                 peer,
@@ -1229,17 +1238,39 @@ pub fn apply_notfound(st: &mut IbdWorkState, peer: usize, hashes: Vec<BlockHash>
     st.reopen_for_densify(&freed);
 }
 
-/// How many of `want` addresses from `peer` may enter the dial book. The
-/// bucket counts from the peer's connect on the IBD mono clock. A peer with
-/// the `addr` permission spends tokens but is never limited, as in tip-follow.
+fn unreported_peer_permissions(
+    peers: &rbitcoin_net::PeerHub,
+    net: rbitcoin_net::NetAddr,
+) -> rbitcoin_net::net_permissions::NetPermissionFlags {
+    net.socket_addr().map_or(
+        rbitcoin_net::net_permissions::NetPermissionFlags::NONE,
+        |addr| peers.permission_flags(addr, false, addr),
+    )
+}
+
+/// Charge advertised addresses to the reported peer's bucket, or the IBD bucket
+/// for an unreported slot. The `addr` permission exempts the logical peer from
+/// rate limits while its bucket still spends tokens.
 #[doc(hidden)]
-pub fn take_addr_tokens(st: &mut IbdWorkState, peer: usize, want: usize) -> usize {
-    let now = super::peer_io::ibd_mono_ms();
+pub fn take_addr_tokens(
+    st: &mut IbdWorkState,
+    peer: usize,
+    rpc_id: Option<u64>,
+    want: usize,
+) -> usize {
     let slot = st.slots.iter().find(|s| s.id == peer);
+    let rpc_id = rpc_id.or_else(|| slot.and_then(|s| s.rpc_id));
+    if let Some(reported) = st
+        .perms
+        .as_ref()
+        .and_then(|peers| rpc_id.and_then(|id| peers.get(id)))
+    {
+        return reported.take_addr_tokens(want, reported.clock_now().saturating_mul(1000));
+    }
+    let now = super::peer_io::ibd_mono_ms();
     let start = slot.map_or(now, |s| s.connected_ms);
-    // IBD dials outbound only, so the peer address fills the bind slot.
     let exempt = slot.zip(st.perms.as_ref()).is_some_and(|(s, p)| {
-        p.permission_flags(s.addr, false, s.addr)
+        unreported_peer_permissions(p, s.net)
             .has(rbitcoin_net::net_permissions::NetPermissionFlags::ADDR)
     });
     let took = st
@@ -1320,7 +1351,9 @@ pub fn inject_learned_addrs(
     }
     let mut added = 0usize;
     for &(time, a) in addrs {
-        if a.port() == 0 || rbitcoin_net::netaddr::netaddr_unroutable_gossip(a) {
+        if (a.port() == 0 && !matches!(a, rbitcoin_net::NetAddr::I2p { .. }))
+            || rbitcoin_net::netaddr::netaddr_unroutable_gossip(a)
+        {
             continue;
         }
         match a {
@@ -1989,11 +2022,11 @@ fn abandon_mutated(st: &mut IbdWorkState, hash: BlockHash) {
 /// re-get bound in [`note_mutated_copy`] exists for.
 #[doc(hidden)]
 pub fn punish_mutated_sender(st: &mut IbdWorkState, peer: usize, hash: BlockHash) -> bool {
-    let Some((addr, conn_type)) = st
+    let Some((net, rpc_id, conn_type)) = st
         .slots
         .iter()
         .find(|s| s.id == peer && s.alive)
-        .map(|s| (s.addr, s.conn_type))
+        .map(|s| (s.net, s.rpc_id, s.conn_type))
     else {
         // The slot is gone: this copy is a stale answer from a peer that is
         // no longer kept, so it does not count toward the abandon bound.
@@ -2003,12 +2036,12 @@ pub fn punish_mutated_sender(st: &mut IbdWorkState, peer: usize, hash: BlockHash
         warn!("ibd: peer[{peer}] sent mutated block {hash}; not punishing manually connected peer");
         return false;
     }
-    // IBD dials outbound only. A bind address only matters for inbound
-    // (`-whitebind`), so the peer address fills that slot.
-    let noban = st.perms.as_ref().is_some_and(|p| {
-        p.is_noban()
-            || p.permission_flags(addr, false, addr)
-                .has(rbitcoin_net::net_permissions::NetPermissionFlags::NOBAN)
+    let noban = st.perms.as_ref().is_some_and(|peers| {
+        let flags = rpc_id.and_then(|id| peers.get(id)).map_or_else(
+            || unreported_peer_permissions(peers, net),
+            |reported| reported.net_perm_flags(),
+        );
+        peers.is_noban() || flags.has(rbitcoin_net::net_permissions::NetPermissionFlags::NOBAN)
     });
     if noban {
         warn!("ibd: peer[{peer}] sent mutated block {hash}; not punishing noban peer");

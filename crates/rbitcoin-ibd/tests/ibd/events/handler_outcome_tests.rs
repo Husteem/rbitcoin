@@ -58,6 +58,7 @@ fn peer(id: usize, peer_height: u32) -> (PeerSlot, mpsc::UnboundedReceiver<PeerC
     let (requested, solicited_bytes, solicited_ms) = rbitcoin_ibd::ibd::peer_io::solicit_track();
     (
         PeerSlot {
+            rpc_id: None,
             id,
             addr,
             net: rbitcoin_net::NetAddr::from_socket(addr),

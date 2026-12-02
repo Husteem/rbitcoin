@@ -991,9 +991,18 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     let len_before_reach = addrman.len();
     // Reachability before `--only-net`, so a sweep does not drop a net this
     // process can dial and then forget the rows.
-    addrman.set_onion_reachable(config.listen.proxy.is_some() || config.listen.onion.is_some());
-    addrman.set_i2p_reachable(config.listen.i2p_sam.is_some());
-    addrman.set_cjdns_reachable(config.listen.cjdns_reachable);
+    let reachable: Vec<_> = [
+        (
+            rbitcoin_net::OnlyNet::Onion,
+            config.listen.proxy.is_some() || config.listen.onion.is_some(),
+        ),
+        (rbitcoin_net::OnlyNet::I2p, config.listen.i2p_sam.is_some()),
+        (rbitcoin_net::OnlyNet::Cjdns, config.listen.cjdns_reachable),
+    ]
+    .into_iter()
+    .filter_map(|(net, enabled)| enabled.then_some(net))
+    .collect();
+    addrman.set_reachable_networks(&reachable);
     addrman.set_only_net(config.listen.only_net.clone());
     let reachability_removed_rows = addrman.len() < len_before_reach;
     node.peers

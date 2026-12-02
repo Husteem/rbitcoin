@@ -852,6 +852,7 @@ fn apply_peer_event_body_and_control_surface() {
             .unwrap()
             .spawn(async {});
         PeerSlot {
+            rpc_id: None,
             id,
             addr: a,
             net: rbitcoin_net::NetAddr::from_socket(a),
@@ -920,6 +921,7 @@ fn apply_peer_event_body_and_control_surface() {
         ] {
             let fresh = rbitcoin_net::NetAddr::Ip(SocketAddr::from(([8, 8, 4, peer as u8], 8333)));
             let ev = PeerEvent::Addrs {
+                rpc_id: None,
                 peer,
                 from: rbitcoin_net::NetAddr::Ip(from),
                 addrs: vec![(1_700_000_000, fresh)],
@@ -942,6 +944,7 @@ fn apply_peer_event_body_and_control_surface() {
         let mut empty = AddrMan::new();
         let fresh = rbitcoin_net::NetAddr::Ip(SocketAddr::from(([8, 8, 4, 9], 8333)));
         let ev = PeerEvent::Addrs {
+            rpc_id: None,
             peer: 9,
             from: rbitcoin_net::NetAddr::Ip(SocketAddr::from(([10, 5, 0, 1], 18444))),
             addrs: vec![(1_700_000_000, fresh)],
@@ -1320,6 +1323,7 @@ fn apply_peer_event_block_framed_bq_horizon_and_headers_done() {
             .unwrap()
             .spawn(async {});
         PeerSlot {
+            rpc_id: None,
             id,
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 18444),
             net: rbitcoin_net::NetAddr::from_socket(SocketAddr::new(
@@ -1568,6 +1572,7 @@ fn apply_peer_event_block_framed_bq_horizon_and_headers_done() {
         .unwrap();
     ctrl_tx
         .send(PeerEvent::Addrs {
+            rpc_id: None,
             peer: 1,
             from: rbitcoin_net::NetAddr::Ip(local),
             addrs: vec![(
@@ -5130,6 +5135,7 @@ fn coord_loop_body_and_reject_apply_from_event_facts() {
             .unwrap()
             .spawn(async {});
         PeerSlot {
+            rpc_id: None,
             id,
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 18444),
             net: rbitcoin_net::NetAddr::from_socket(SocketAddr::new(

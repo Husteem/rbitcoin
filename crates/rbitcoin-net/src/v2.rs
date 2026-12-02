@@ -890,16 +890,6 @@ pub async fn write_v2_msg(writer: &mut V2Writer, payload: NetworkMessage) -> Res
     write_v2_contents(writer, contents).await
 }
 
-/// Like [`write_v2_msg`]. A heavy payload encodes on `rbtc-scripts-*`.
-/// A short header batch and an inv list of 64 or fewer stay on the caller.
-pub async fn write_v2_msg_offload(
-    writer: &mut V2Writer,
-    payload: NetworkMessage,
-) -> Result<(), NetError> {
-    let contents = encode_v2_payload(payload).await?;
-    write_v2_contents(writer, contents).await
-}
-
 /// Encode one v2 payload. Heavy messages hop to `rbtc-scripts-*`.
 #[doc(hidden)]
 pub async fn encode_v2_payload(payload: NetworkMessage) -> Result<Vec<u8>, NetError> {

@@ -3180,6 +3180,7 @@ impl PeerHub {
         list: &[bitcoin::p2p::address::AddrV2Message],
         now: u64,
     ) {
+        let own = self.own_addrs();
         let g = self.addrman.lock().unwrap_or_else(|e| e.into_inner());
         let Some(am) = g.as_ref() else {
             return;
@@ -3187,7 +3188,7 @@ impl PeerHub {
         let mut book = am.lock().unwrap_or_else(|e| e.into_inner());
         for a in list {
             if let Some(addr) = crate::NetAddr::from_addrv2(a) {
-                if crate::netaddr::netaddr_unroutable_gossip(addr) {
+                if own.contains(addr) || crate::netaddr::netaddr_unroutable_gossip(addr) {
                     continue;
                 }
                 book.add_gossiped_addr(addr, source, a.time, now, crate::seeds::MAX_ADDR_MAN);

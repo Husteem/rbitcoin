@@ -567,11 +567,16 @@ pub fn publish_status_snap(
     });
 }
 
-/// Live outbound full-relay slots. A `--connect` slot is manual.
-fn full_outbound_slots(slots: &[peer_io::PeerSlot]) -> usize {
+/// Live outbound full-relay slots not already represented in the peer hub.
+#[doc(hidden)]
+pub fn full_outbound_slots(slots: &[peer_io::PeerSlot]) -> usize {
     slots
         .iter()
-        .filter(|s| s.alive && s.conn_type == rbitcoin_net::peers::PeerConnType::OutboundFullRelay)
+        .filter(|s| {
+            s.alive
+                && s.rpc_id.is_none()
+                && s.conn_type == rbitcoin_net::peers::PeerConnType::OutboundFullRelay
+        })
         .count()
 }
 
@@ -637,6 +642,7 @@ pub async fn ibd_cancellable(
     let (body_tx, mut body_rx) = mpsc::unbounded_channel::<PeerEvent>();
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<PeerEvent>();
     let sinks = PeerEventSinks {
+        rpc_id: None,
         body: body_tx,
         ctrl: ctrl_tx,
     };

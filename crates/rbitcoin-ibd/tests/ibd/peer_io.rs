@@ -24,6 +24,7 @@ fn dummy_slot(id: usize) -> PeerSlot {
         .unwrap()
         .spawn(async {});
     PeerSlot {
+        rpc_id: None,
         id,
         addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 18444),
         net: rbitcoin_net::NetAddr::from_socket(SocketAddr::new(
@@ -624,6 +625,7 @@ fn test_ctx(
         net: FROM,
         out_tx,
         sinks: PeerEventSinks {
+            rpc_id: None,
             body: body_tx,
             ctrl: ctrl_tx,
         },
@@ -1045,6 +1047,7 @@ fn sinks() -> (
     let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
     (
         PeerEventSinks {
+            rpc_id: None,
             body: body_tx,
             ctrl: ctrl_tx,
         },
@@ -1159,6 +1162,7 @@ fn event_sinks_send_body_and_ctrl() {
     let (body_tx, mut body_rx) = mpsc::unbounded_channel();
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
     let sinks = PeerEventSinks {
+        rpc_id: None,
         body: body_tx,
         ctrl: ctrl_tx,
     };
@@ -1572,4 +1576,64 @@ fn expect_addr_prefix(
     };
     assert_eq!(socket(&addrs[0].1), first);
     assert_eq!(socket(&addrs[MAX_ADDR_TO_SEND - 1].1), last);
+}
+
+#[test]
+fn ibd_learns_i2p_addrv2_port_zero_without_accepting_ip_port_zero() {
+    use bitcoin::p2p::address::AddrV2Message;
+    use rbitcoin_ibd::ibd::events::inject_learned_addrs;
+    use rbitcoin_net::{AddrMan, NetAddr};
+
+    let now = 1_700_000_000u64;
+    let source = NetAddr::I2p {
+        dest: [0x11; 32],
+        port: 0,
+    };
+    let zero_port = NetAddr::I2p {
+        dest: [0x22; 32],
+        port: 0,
+    };
+    let nonzero_port = NetAddr::I2p {
+        dest: [0x33; 32],
+        port: 8333,
+    };
+    let ip_zero = NetAddr::Ip("9.9.9.9:0".parse().unwrap());
+    let rows: Vec<_> = [zero_port, nonzero_port, ip_zero]
+        .into_iter()
+        .map(|addr| AddrV2Message {
+            time: now as u32,
+            services: ServiceFlags::NETWORK | ServiceFlags::P2P_V2,
+            addr: addr.to_addrv2(),
+            port: addr.port(),
+        })
+        .collect();
+    let learned = net_addrs_from_addrv2(&rows);
+    assert_eq!(
+        learned,
+        vec![(now as u32, zero_port), (now as u32, nonzero_port)]
+    );
+    let mut book = AddrMan::new();
+    book.set_i2p_reachable(true);
+    inject_learned_addrs(
+        &mut book,
+        &learned,
+        "127.0.0.1:0".parse().unwrap(),
+        source,
+        1,
+        now,
+    );
+    assert!(
+        book.entry_of(&nonzero_port).is_some(),
+        "reachable I2P addresses enter the book"
+    );
+    assert!(
+        book.entry_of(&zero_port).is_some(),
+        "SAM's port-zero I2P address is a dial candidate"
+    );
+    assert!(book.entry_of(&ip_zero).is_none());
+    assert_eq!(
+        book.source_group_of(zero_port),
+        Some(rbitcoin_net::netgroup::netgroup_net(source, None)),
+        "the logical I2P sender is charged for its gossip"
+    );
 }

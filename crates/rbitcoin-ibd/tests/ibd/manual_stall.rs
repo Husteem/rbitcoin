@@ -274,6 +274,7 @@ fn reader_of(st: &IbdWorkState, id: usize) -> (IbdReadCtx, mpsc::UnboundedReceiv
         net: slot.net,
         out_tx,
         sinks: PeerEventSinks {
+            rpc_id: None,
             body: body_tx,
             ctrl: ctrl_tx,
         },
@@ -956,6 +957,7 @@ async fn ibd_dial_of_a_connect_target_is_manual() {
     let (body_tx, _body_rx) = mpsc::unbounded_channel();
     let (ctrl_tx, _ctrl_rx) = mpsc::unbounded_channel();
     let sinks = PeerEventSinks {
+        rpc_id: None,
         body: body_tx,
         ctrl: ctrl_tx,
     };

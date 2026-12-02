@@ -2955,3 +2955,48 @@ fn native_i2p_handshake_budget_uses_remote_destination() {
         "closing a handshake releases its destination slot"
     );
 }
+
+#[test]
+fn i2p_recycled_own_addresses_are_not_learned() {
+    use bitcoin::p2p::address::AddrV2Message;
+    use rbitcoin_net::NetAddr;
+
+    let hub = PeerHub::new();
+    let own = NetAddr::I2p {
+        dest: [17; 32],
+        port: 0,
+    };
+    let own_other_port = NetAddr::I2p {
+        dest: [17; 32],
+        port: 8333,
+    };
+    let other = NetAddr::I2p {
+        dest: [18; 32],
+        port: 0,
+    };
+    let source = NetAddr::I2p {
+        dest: [19; 32],
+        port: 0,
+    };
+    hub.set_p2p_i2p(own);
+    hub.set_p2p_i2p_down(true);
+    hub.set_i2p_reachable(true);
+    let book = Arc::new(Mutex::new(rbitcoin_net::seeds::AddrMan::new()));
+    hub.set_addrman(book.clone());
+    let now = 1_700_000_000;
+    let rows = [own, own_other_port, other]
+        .into_iter()
+        .map(|addr| AddrV2Message {
+            time: now as u32,
+            services: ServiceFlags::NETWORK | ServiceFlags::P2P_V2,
+            addr: addr.to_addrv2(),
+            port: addr.port(),
+        })
+        .collect::<Vec<_>>();
+    hub.learn_addrv2(source, &rows, now);
+    assert_eq!(
+        book.lock().unwrap().dial_order(),
+        vec![other],
+        "recycled own destinations never enter the dial book, even while unadvertised"
+    );
+}
