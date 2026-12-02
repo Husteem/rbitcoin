@@ -2020,6 +2020,9 @@ impl Query {
     /// failed delete puts the pin back.
     #[doc(hidden)]
     pub fn unpin_seqsigwit_height(&self, height: u32) -> Result<bool, QueryError> {
+        if !self.seqsigwit_pin_contains(height) {
+            return Ok(false);
+        }
         if self.unpin_strands_tweak_index(height)? {
             return Err(StoreError::Layout(
                 "unpin would drop witness the silent payment tweak index has not sealed".into(),

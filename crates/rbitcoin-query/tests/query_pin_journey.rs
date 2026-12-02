@@ -275,6 +275,18 @@ fn seqsigwit_pin_depth_above_288_still_evicts_at_288() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A height with no pin is not found, even when a tweak unpin would refuse it.
+#[test]
+fn seqsigwit_pin_missing_unpin_is_not_a_tweak_error() {
+    let (dir, q) = temp_query("pin-missing-unpin");
+    q.set_prune_seqsigwit(true).unwrap();
+    q.set_sptweaks_enabled(true, Height(0)).unwrap();
+    q.set_pruneheight(Some(Height(0))).unwrap();
+    assert!(!q.seqsigwit_pin_contains(0));
+    assert!(!q.unpin_seqsigwit_height(0).unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Every height in the tweak gap has to be pinned. One pin leaves the hole.
 #[test]
 fn seqsigwit_pin_covers_a_tweak_gap_only_when_every_height_is_pinned() {
