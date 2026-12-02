@@ -646,6 +646,7 @@ fn unset_sidecar_keeps_the_file_floor_when_the_keep_grows() {
     let q = Query::open_or_create_tiny(dir.path()).unwrap();
     assert_eq!(q.pruneheight(), None);
     std::fs::write(q.store().path().join("seqsigwit.window/0.tmp"), b"stray").unwrap();
+    std::fs::write(q.store().path().join("seqsigwit.window/1.bin"), b"stray").unwrap();
     q.set_seqsigwit_keep_heights(Query::SEQSIGWIT_KEEP_HEIGHTS + 288)
         .unwrap();
     q.set_prune_seqsigwit(true).unwrap();
@@ -654,6 +655,48 @@ fn unset_sidecar_keeps_the_file_floor_when_the_keep_grows() {
         Some(Height(ph)),
         "a wider keep lowered the drop the window files already show"
     );
+    let err = q.set_sptweaks_enabled(true, Height(0)).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("does not cover") || msg.contains("taproot"),
+        "{msg}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A wider keep already dropped through its own watermark, then the sidecar
+/// was lost. The next start's shorter keep still has that height's file,
+/// because the file sits inside the old window. That is not a tweak hold.
+#[test]
+fn lost_sidecar_smaller_keep_is_not_a_hold() {
+    let (dir, q) = temp_query("prune-lost-sidecar-narrower");
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 300, &[0x4c], &mut hashes);
+    let tip = q.tip_height().unwrap().0;
+    let wider = Query::SEQSIGWIT_KEEP_HEIGHTS + 2;
+    q.set_seqsigwit_keep_heights(wider).unwrap();
+    q.set_prune_seqsigwit(true).unwrap();
+    q.apply_prune_seqsigwit_tip().unwrap();
+    let old_ph = q.pruneheight().unwrap().0;
+    assert_eq!(old_ph, tip - wider);
+    let predicted = tip - Query::SEQSIGWIT_KEEP_HEIGHTS;
+    assert!(
+        q.store()
+            .path()
+            .join(format!("seqsigwit.window/{predicted}.bin"))
+            .is_file(),
+        "the shorter keep's predicted height is inside the old window"
+    );
+    q.persist_pruneheight(u32::MAX).unwrap();
+    q.store().sync_spend_durable(tip).unwrap();
+    drop(q);
+
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert_eq!(q.pruneheight(), None);
+    q.set_seqsigwit_keep_heights(Query::SEQSIGWIT_KEEP_HEIGHTS)
+        .unwrap();
+    q.set_prune_seqsigwit(true).unwrap();
+    assert_eq!(q.pruneheight(), Some(Height(predicted)));
     let err = q.set_sptweaks_enabled(true, Height(0)).unwrap_err();
     let msg = err.to_string();
     assert!(

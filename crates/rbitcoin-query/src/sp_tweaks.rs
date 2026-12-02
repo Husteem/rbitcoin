@@ -345,10 +345,8 @@ impl Query {
         if txs.seqsigwit_loc.count() >= txs.count() {
             return Ok(None);
         }
-        if let Some(h) = predicted {
-            if self.unset_prune_is_held(h) {
-                return Ok(None);
-            }
+        if self.finished_stem_is_held(predicted)? {
+            return Ok(None);
         }
         // The sidecar was lost after the cut. A wider keep must not claim
         // heights whose files are already gone.

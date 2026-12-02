@@ -1552,14 +1552,13 @@ impl Query {
     /// The stem is already a header and the sidecar says nothing was dropped.
     ///
     /// A tweak hold leaves that sidecar unset. Otherwise the recorded height
-    /// is the configured keep, raised to the lowest keep file already on disk.
+    /// is the configured keep, raised to the window the files still show.
     fn record_finished_stem_pruneheight(&self) -> Result<(), QueryError> {
-        if let Some(h) = self.predicted_pruneheight() {
-            if self.unset_prune_is_held(h) {
-                return self.persist_pruneheight(u32::MAX);
-            }
+        let predicted = self.predicted_pruneheight();
+        if self.finished_stem_is_held(predicted)? {
+            return self.persist_pruneheight(u32::MAX);
         }
-        match self.raise_to_window_floor(self.predicted_pruneheight())? {
+        match self.raise_to_window_floor(predicted)? {
             Some(h) => self.set_pruneheight(Some(Height(h))),
             None => self.persist_pruneheight(u32::MAX),
         }
@@ -1591,7 +1590,7 @@ impl Query {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(StoreError::io(&dir, e)),
         };
-        let mut lowest: Option<u32> = None;
+        let mut present = std::collections::BTreeSet::new();
         for ent in rd {
             let ent = ent.map_err(|e| StoreError::io(&dir, e))?;
             let path = ent.path();
@@ -1604,15 +1603,34 @@ impl Query {
             let Ok(h) = stem.parse::<u32>() else {
                 continue;
             };
-            lowest = Some(match lowest {
-                Some(lo) => lo.min(h),
-                None => h,
-            });
+            present.insert(h);
         }
-        Ok(match lowest {
-            Some(h) if h > 0 => Some(h - 1),
-            _ => None,
-        })
+        // The floor is one below the unbroken run of files that ends at the
+        // tip. A stray file below a gap does not lower it.
+        let Some(tip) = self.tip_height().map(|h| h.0) else {
+            return Ok(present.first().copied().filter(|h| *h > 0).map(|h| h - 1));
+        };
+        if !present.contains(&tip) {
+            return Ok(present.first().copied().filter(|h| *h > 0).map(|h| h - 1));
+        }
+        let mut h = tip;
+        while h > 0 && present.contains(&(h - 1)) {
+            h -= 1;
+        }
+        Ok(if h == 0 { None } else { Some(h - 1) })
+    }
+
+    /// `{predicted}.bin` on an empty locator is a hold only when height 0 is
+    /// still a keep file. A shorter keep's predicted height sits inside an
+    /// older wider window.
+    fn finished_stem_is_held(&self, predicted: Option<u32>) -> Result<bool, QueryError> {
+        let Some(h) = predicted else {
+            return Ok(false);
+        };
+        if !self.unset_prune_is_held(h) {
+            return Ok(false);
+        }
+        Ok(self.seqsigwit_window_floor()?.is_none())
     }
 
     fn raise_to_window_floor(&self, predicted: Option<u32>) -> Result<Option<u32>, QueryError> {
