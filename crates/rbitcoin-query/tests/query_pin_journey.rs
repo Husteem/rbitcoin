@@ -366,6 +366,9 @@ fn seqsigwit_pin_request_uses_the_confirm_write_channel() {
     assert!(!q.confirm_write_attached());
     q.request_seqsigwit_pin(0, hash).unwrap();
     assert_eq!(q.seqsigwit_pin_count(), 1);
+    let err = q.request_seqsigwit_unpin(0).unwrap_err();
+    assert!(matches!(err, StoreError::Cancelled(_)), "{err}");
+    assert_eq!(q.seqsigwit_pin_count(), 1);
     assert!(q.unpin_seqsigwit_height(0).unwrap());
     assert_eq!(q.seqsigwit_pin_count(), 0);
 

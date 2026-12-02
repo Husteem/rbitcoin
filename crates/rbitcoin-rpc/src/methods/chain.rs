@@ -32,12 +32,14 @@ pub fn unpinseqsigwit(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Val
     params.reject_unknown(&["blockhash"])?;
     let arg = params.req_str(0, "blockhash")?;
     let height = pin_arg_height(ctx, arg)?;
-    let removed = if ctx.query.confirm_write_attached() {
-        ctx.query.request_seqsigwit_unpin(height)
-    } else {
-        rbitcoin_net::tip_accept::run_on_tip_accept(|| ctx.query.unpin_seqsigwit_height(height))
-    }
-    .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
+    let removed = match ctx.query.request_seqsigwit_unpin(height) {
+        Ok(removed) => removed,
+        Err(rbitcoin_store::StoreError::Cancelled(_)) if !ctx.query.confirm_write_attached() => {
+            rbitcoin_net::tip_accept::run_on_tip_accept(|| ctx.query.unpin_seqsigwit_height(height))
+                .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
+        }
+        Err(e) => return Err(rpc_error(ERR_MISC, e.to_string())),
+    };
     if !removed {
         return Err(rpc_error(
             ERR_INVALID_ADDRESS_OR_KEY,

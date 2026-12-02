@@ -1624,7 +1624,7 @@ impl Query {
         // names this height would prune a file the new tip still keeps.
         // The drop stays on this thread: the confirm-write channel deadlocks
         // when that thread is the caller. The next connect writes a new keep
-        // file for an in-window height. A below-window file goes with the pin.
+        // file over this height.
         self.keep_pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())

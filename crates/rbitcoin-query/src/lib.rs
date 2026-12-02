@@ -2044,20 +2044,16 @@ impl Query {
         Ok(true)
     }
 
-    /// Disconnect already moved the tip. Drop the pin, and delete the file
-    /// only when this height is at or below the prune height.
+    /// Disconnect already moved the tip, and that tip is still above the
+    /// prune height. Drop the pin. The keep file stays. The next connect
+    /// replaces it.
     fn drop_seqsigwit_pin_for_disconnect(&self, height: u32) -> Result<(), QueryError> {
-        {
-            let mut pins = self.pins_lock();
-            if pins.contains(height) {
-                let mut next = pins.clone();
-                next.remove(height);
-                self.write_seqsigwit_pins(&next)?;
-                *pins = next;
-            }
-        }
-        if self.pruneheight().is_some_and(|ph| height <= ph.0) {
-            self.unlink_spill_height(height)?;
+        let mut pins = self.pins_lock();
+        if pins.contains(height) {
+            let mut next = pins.clone();
+            next.remove(height);
+            self.write_seqsigwit_pins(&next)?;
+            *pins = next;
         }
         Ok(())
     }
@@ -2093,10 +2089,13 @@ impl Query {
             .map_err(|_| StoreError::Cancelled("confirm write stopped"))?
     }
 
+    /// IBD sends this on the confirm-write channel. With no channel the
+    /// caller is not on that thread, so this does not unpin. Tip mode runs
+    /// [`Self::unpin_seqsigwit_height`] on the tip-accept thread.
     #[doc(hidden)]
     pub fn request_seqsigwit_unpin(&self, height: u32) -> Result<bool, QueryError> {
         let Some(tx) = self.confirm_write_sender() else {
-            return self.unpin_seqsigwit_height(height);
+            return Err(StoreError::Cancelled("confirm write stopped"));
         };
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         tx.send(crate::ConfirmWriteMsg::Unpin {
