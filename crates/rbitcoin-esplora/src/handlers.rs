@@ -2698,10 +2698,14 @@ fn test_accept_row_json(row: &rbitcoin_net::TestAcceptRow) -> Value {
     let wtxid = row.wtxid.to_string();
     match &row.verdict {
         rbitcoin_net::TestAcceptVerdict::Allowed {
-            fee_sat, weight, ..
+            fee_sat,
+            modified_fee_sat,
+            weight,
+            ..
         } => {
-            let vsize = rbitcoin_consensus::policy::vbytes_ceil(*weight).max(1);
-            let sat_kvb = fee_sat.saturating_mul(1000) / vsize;
+            let vsize = rbitcoin_consensus::policy::vbytes_ceil(*weight);
+            let sat_kvb =
+                rbitcoin_consensus::policy::fee_rate_sat_per_kvb(*modified_fee_sat, *weight);
             json!({
                 "txid": txid,
                 "wtxid": wtxid,

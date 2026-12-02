@@ -4148,6 +4148,40 @@ fn pin_maxfeerate_size_and_fee_basis(ctx: &RpcContext, height: u32) {
     assert_eq!(e["code"], ERR_VERIFY_ERROR, "BIP141 vsize: {e}");
     let tma = dispatch(ctx, "testmempoolaccept", vec![json!([hex]), rate.clone()]).unwrap();
     assert_eq!(tma[0]["allowed"], true, "adjusted vsize: {tma}");
+    assert_eq!(tma[0]["fees"]["base"], sat_btc_json(4_000), "{tma}");
+    assert_eq!(
+        tma[0]["fees"]["effective-feerate"],
+        sat_btc_json(1_000),
+        "{tma}"
+    );
+    // `prioritisetransaction` changes `effective-feerate` while `maxfeerate` stays on base fee.
+    dispatch(ctx, "prioritisetransaction", vec![json!(txid), json!(0), json!(8_000)]).unwrap();
+    let tma_hi = dispatch(ctx, "testmempoolaccept", vec![json!([hex]), rate.clone()]).unwrap();
+    assert_eq!(tma_hi[0]["allowed"], true, "maxfeerate uses base fee: {tma_hi}");
+    assert_eq!(tma_hi[0]["fees"]["base"], sat_btc_json(4_000), "{tma_hi}");
+    assert_eq!(
+        tma_hi[0]["fees"]["effective-feerate"],
+        sat_btc_json(3_000),
+        "{tma_hi}"
+    );
+    dispatch(ctx, "prioritisetransaction", vec![json!(txid), json!(0), json!(-10_000)]).unwrap();
+    let tma_lo = dispatch(ctx, "testmempoolaccept", vec![json!([hex])]).unwrap();
+    assert_eq!(tma_lo[0]["allowed"], true, "{tma_lo}");
+    assert_eq!(tma_lo[0]["fees"]["base"], sat_btc_json(4_000), "{tma_lo}");
+    assert_eq!(
+        tma_lo[0]["fees"]["effective-feerate"],
+        sat_btc_json(500),
+        "{tma_lo}"
+    );
+    let tma_cap = dispatch(
+        ctx,
+        "testmempoolaccept",
+        vec![json!([hex]), json_num("0.00000999")],
+    )
+    .unwrap();
+    assert_eq!(tma_cap[0]["allowed"], false, "maxfeerate uses base fee: {tma_cap}");
+    assert_eq!(tma_cap[0]["reject-reason"], "max-fee-exceeded", "{tma_cap}");
+    dispatch(ctx, "prioritisetransaction", vec![json!(txid), json!(0), json!(2_000)]).unwrap();
     let package = |delta: i64| {
         dispatch(ctx, "prioritisetransaction", vec![json!(txid), json!(0), json!(delta)]).unwrap();
         dispatch(ctx, "submitpackage", vec![json!([hex]), rate.clone()]).unwrap()
