@@ -22,7 +22,7 @@
 #   - push of tag v*.*.* (publishes the Release and the image)
 #   - schedule (nightly image from master)
 #   - workflow_dispatch with nightly (the same, on demand; master only)
-#   - workflow_dispatch without nightly (build and smoke only; no push)
+#   - workflow_dispatch without nightly (release checks, including conformance, without publishing)
 
 name: release
 

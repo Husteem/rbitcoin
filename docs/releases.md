@@ -157,8 +157,15 @@ aarch64 binary before it ships. `docker-publish` rebuilds the image in one
 call from the same staged binaries (the Dockerfile has no `RUN`, so no
 emulation) and `sha256sum -c`s them first.
 
-`workflow_dispatch` without **nightly** runs both builds and both smoke
-legs and never publishes. If `docker-publish` fails after a good Release, rerun that job:
+`workflow_dispatch` with **nightly** off rehearses the release checks,
+including vectors, corpus and interop, without publishing. For a tag
+that predates the conformance harness, select that tag's workflow. For
+example, `gh workflow run release.yml --ref v0.10.0` builds and smokes
+v0.10.0 with its own release workflow. The optional `-f ref=<sha>` input
+changes the source revision to build. The CLI's `--ref` selects the
+workflow revision.
+
+If `docker-publish` fails after a good Release, rerun that job:
 the same tag gives the same platform manifests.
 
 If a gate fails after the tag is pushed, rerun the original tag workflow
