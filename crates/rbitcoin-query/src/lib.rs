@@ -809,6 +809,9 @@ pub struct Query {
     /// Disk keep depth for that mode. Floor is [`Self::SEQSIGWIT_KEEP_HEIGHTS`].
     /// The decoded RAM window does not grow with this.
     pub seqsigwit_keep_heights: AtomicU32,
+    /// Cached keep-file floor. `u32::MAX` is unread. `u32::MAX - 1` is no floor.
+    /// A lost sidecar reads the directory once per process, not on each serve.
+    seqsigwit_window_floor_cache: AtomicU32,
     /// This process created `seqsigwit.window` and has not synced `store/` since.
     seqsigwit_window_dir_fresh: AtomicBool,
     /// True while the net IBD engine is active.
@@ -1165,6 +1168,7 @@ impl Query {
             spill_required_through: AtomicU32::new(u32::MAX),
             prune_seqsigwit: AtomicBool::new(prune_on),
             seqsigwit_keep_heights: AtomicU32::new(Self::SEQSIGWIT_KEEP_HEIGHTS),
+            seqsigwit_window_floor_cache: AtomicU32::new(u32::MAX),
             seqsigwit_window_dir_fresh: AtomicBool::new(false),
             ibd_mode: AtomicBool::new(false),
             seqsigwit_ram_threshold_bytes: AtomicU64::new(
@@ -1566,6 +1570,21 @@ impl Query {
     /// no floor. Any other read error fails the caller: skipping it would
     /// record a lower drop.
     fn seqsigwit_window_floor(&self) -> Result<Option<u32>, QueryError> {
+        const UNREAD: u32 = u32::MAX;
+        const NONE: u32 = u32::MAX - 1;
+        let cached = self
+            .seqsigwit_window_floor_cache
+            .load(AtomicOrdering::Acquire);
+        if cached != UNREAD {
+            return Ok(if cached == NONE { None } else { Some(cached) });
+        }
+        let floor = self.read_seqsigwit_window_floor()?;
+        self.seqsigwit_window_floor_cache
+            .store(floor.unwrap_or(NONE), AtomicOrdering::Release);
+        Ok(floor)
+    }
+
+    fn read_seqsigwit_window_floor(&self) -> Result<Option<u32>, QueryError> {
         let dir = self.seqsigwit_spill_dir();
         let rd = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
@@ -1576,7 +1595,10 @@ impl Query {
         for ent in rd {
             let ent = ent.map_err(|e| StoreError::io(&dir, e))?;
             let path = ent.path();
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".bin") else {
                 continue;
             };
             let Ok(h) = stem.parse::<u32>() else {

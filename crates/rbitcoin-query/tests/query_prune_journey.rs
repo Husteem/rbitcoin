@@ -645,6 +645,7 @@ fn unset_sidecar_keeps_the_file_floor_when_the_keep_grows() {
     drop(q);
     let q = Query::open_or_create_tiny(dir.path()).unwrap();
     assert_eq!(q.pruneheight(), None);
+    std::fs::write(q.store().path().join("seqsigwit.window/0.tmp"), b"stray").unwrap();
     q.set_seqsigwit_keep_heights(Query::SEQSIGWIT_KEEP_HEIGHTS + 288)
         .unwrap();
     q.set_prune_seqsigwit(true).unwrap();
@@ -662,9 +663,9 @@ fn unset_sidecar_keeps_the_file_floor_when_the_keep_grows() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A window directory that cannot be read must not look like "no floor".
-/// Startup fails instead of recording a lower drop.
-#[cfg(unix)]
+/// A window path that is not a directory must not look like "no floor".
+/// Startup fails instead of recording a lower drop. A regular file fails
+/// `read_dir` for every user, including root.
 #[test]
 fn unreadable_window_dir_does_not_drop_the_file_floor() {
     let (dir, q) = temp_query("prune-window-unreadable");
@@ -674,22 +675,13 @@ fn unreadable_window_dir_does_not_drop_the_file_floor() {
     assert_eq!(q.pruneheight(), None);
     assert_witness_stem_cut(&q);
     let window = q.store().path().join("seqsigwit.window");
-    assert!(window.join("0.bin").is_file());
-    let err = {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&window).unwrap().permissions();
-        perms.set_mode(0o000);
-        std::fs::set_permissions(&window, perms).unwrap();
-        q.set_seqsigwit_keep_heights(Query::SEQSIGWIT_KEEP_HEIGHTS + 288)
-            .unwrap();
-        let err = q.set_prune_seqsigwit(true).unwrap_err();
-        let mut perms = std::fs::metadata(&window).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&window, perms).unwrap();
-        err
-    };
+    std::fs::remove_dir_all(&window).unwrap();
+    std::fs::write(&window, b"not a directory").unwrap();
+    q.set_seqsigwit_keep_heights(Query::SEQSIGWIT_KEEP_HEIGHTS + 288)
+        .unwrap();
+    let err = q.set_prune_seqsigwit(true).unwrap_err();
     assert!(
-        err.to_string().contains("Permission denied") || err.to_string().contains("seqsigwit.window"),
+        err.to_string().contains("seqsigwit.window"),
         "{err}"
     );
     assert_eq!(q.pruneheight(), None);
