@@ -389,13 +389,14 @@ pub fn note_frame_rate(
     first_body || rate.note(frame.payload_len())
 }
 
-/// Heavy frames (`block`, `headers`, `notfound`) already read while a decode
-/// permit is held. Tip-follow asks for [`MAX_SERVE_BLOCKS`] bodies, and a
-/// Core versionbits test sends a period of unsolicited bodies (144), so the
-/// cap leaves room for both without treating that burst as a flood. Cheap
-/// frames (`tx`, `inv`, ping) use [`DECODE_Q_MAX_CHEAP_FRAMES`], so a burst
-/// behind one block is not a disconnect. Heavy bytes also share a process
-/// cap of the blocking-pool size times [`DECODE_Q_MAX_BYTES`].
+/// Heavy frames (`block`, `headers`, `notfound`, and `inv` / `getdata` larger
+/// than 64 entries) already read while a decode permit is held. Tip-follow asks
+/// for [`MAX_SERVE_BLOCKS`] bodies, and a Core versionbits test sends a period
+/// of unsolicited bodies (144), so the cap leaves room for both without
+/// treating that burst as a flood. Cheap frames (`tx`, small `inv`, ping) use
+/// [`DECODE_Q_MAX_CHEAP_FRAMES`], so a burst behind one block is not a
+/// disconnect. Heavy bytes also share a process cap of the blocking-pool size
+/// times [`DECODE_Q_MAX_BYTES`].
 pub const DECODE_Q_MAX_FRAMES: usize = 256;
 pub const DECODE_Q_MAX_CHEAP_FRAMES: usize = 1024;
 pub const DECODE_Q_MAX_BYTES: usize =
@@ -532,9 +533,11 @@ impl DecodeQueue {
         self.account(n, heavy);
     }
 
-    /// Queue one frame already taken off the socket. `heavy` matches the
-    /// spawn decision (`block`, `headers`, `notfound`). `true` when the peer
-    /// has now passed a cap and must be disconnected after a drain.
+    /// Queue one frame already taken off the socket. `heavy` matches
+    /// [`crate::codec::FramedMessage::decode_is_cpu_heavy`] (`block`,
+    /// `headers`, `notfound`, and `inv` / `getdata` larger than 64 entries).
+    /// `true` when the peer has now passed a cap and must be disconnected
+    /// after a drain.
     fn push(
         &mut self,
         rx: DecodeRx,

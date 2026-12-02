@@ -908,10 +908,10 @@ fn short_block_frames_score_like_other_frames() {
 fn light_permit_exhaustion_scores_like_other_frames() {
     let (mut ctx, _out, mut body_rx, _ctrl) = test_ctx(0);
     let n = (rbitcoin_net::peer_dos::DEFAULT_MAX_BYTES_PER_SEC as usize) + 1;
-    let frame = framed(*b"inv\0\0\0\0\0\0\0\0\0", vec![0u8; n]);
+    let frame = framed(*b"tx\0\0\0\0\0\0\0\0\0\0", vec![0u8; n]);
     assert!(!ctx.handle(Ok(frame)));
     assert!(body_rx.try_recv().is_err());
-    let frame = framed(*b"inv\0\0\0\0\0\0\0\0\0", vec![0u8; n]);
+    let frame = framed(*b"tx\0\0\0\0\0\0\0\0\0\0", vec![0u8; n]);
     assert!(ctx.handle(Ok(frame)));
     match recv_body(&mut body_rx) {
         PeerEvent::Dead { reason, .. } => assert_eq!(reason, "peer misbehavior threshold"),
