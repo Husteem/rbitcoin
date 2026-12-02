@@ -2561,8 +2561,9 @@ fn api_surfaces(config: &NodeConfig) -> Vec<rbitcoin_query::ApiSurface> {
 /// The tweak bit is still off. The stem cut cannot be undone, so the refusal
 /// runs before `set_prune_seqsigwit`. Prune still off is the first enable. A
 /// sidecar that says nothing was dropped, while the locator still names rows,
-/// is a crash between that write and the cut. A held prune has an empty
-/// locator and is not this gate.
+/// is a crash between that write and the cut. A real watermark is a floor: a
+/// wider keep does not lower it, and the tweak gate uses that floor. A held
+/// prune has an empty locator and is not this gate.
 fn startup_seqsigwit_keep(
     query: &Query,
     config: &NodeConfig,

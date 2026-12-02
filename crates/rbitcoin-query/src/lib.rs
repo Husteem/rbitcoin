@@ -1193,8 +1193,10 @@ impl Query {
         // A watermark while the locator still names rows is an interrupted
         // copy. That height can be wider than this start's keep, which is
         // not on disk yet. Startup sets the depth, then `set_prune_seqsigwit`
-        // finishes the copy. An empty locator has no stem left to shrink,
-        // so open cuts the leftover body.
+        // finishes the copy. An empty locator with a real prune height has
+        // no stem left to read, so open finishes that leftover body cut. A
+        // sidecar that still says nothing was dropped is finished by
+        // `set_prune_seqsigwit`, which also applies a tweak hold.
         if q.pruneheight().is_some() && q.store.txs.seqsigwit_loc.count() == 0 {
             q.release_pruned_seqsigwit_stem()?;
         }

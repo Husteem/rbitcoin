@@ -249,12 +249,31 @@ impl Query {
         }
     }
 
+    /// Height this cut would drop.
+    ///
+    /// While the locator still names rows, a watermark already on disk is a
+    /// floor. A wider keep does not lower it, so the gate cannot use the
+    /// prediction alone.
+    fn pruneheight_this_cut_would_drop(&self) -> Option<u32> {
+        let predicted = self.predicted_pruneheight();
+        if self.store.txs.seqsigwit_loc.count() == 0 {
+            return predicted;
+        }
+        match self.pruneheight() {
+            Some(ph) => Some(match predicted {
+                Some(p) => p.max(ph.0),
+                None => ph.0,
+            }),
+            None => predicted,
+        }
+    }
+
     /// Startup calls this before the first prune cut when this start also
     /// wants tweaks. The enabled bit is still false on a fresh process, and
     /// the stem cut cannot be undone. An index that already covers every
     /// height the cut will drop keeps serving from `sp_tweaks` and `txout`.
     pub fn refuse_adding_prune_with_tweaks(&self, origin: Height) -> Result<(), QueryError> {
-        let ph = self.predicted_pruneheight();
+        let ph = self.pruneheight_this_cut_would_drop();
         let present =
             self.sptweaks_enabled() || SpTweaksTable::files_present(self.store.cold_files_dir())?;
         if present {

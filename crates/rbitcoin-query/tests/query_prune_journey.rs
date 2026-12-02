@@ -371,6 +371,60 @@ fn interrupted_keep_watermark_does_not_widen() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The watermark from a narrower keep is already on disk and the stem is
+/// still the archive. A later start with tweaks and a wider keep must
+/// refuse before the cut. The wider keep's predicted height is below the
+/// watermark, and the index only covers that prediction.
+#[test]
+fn wider_keep_refuses_tweaks_when_the_watermark_is_higher() {
+    let (dir, q) = temp_query("prune-wider-tweak-floor");
+    let mut hashes = Vec::new();
+    let n = Query::SEQSIGWIT_KEEP_HEIGHTS + 3;
+    connect_range(&q, Fk::NULL, None, n, &[0x54], &mut hashes);
+    let tip = q.tip_height().unwrap().0;
+    let disk_ph = tip - Query::SEQSIGWIT_KEEP_HEIGHTS;
+    q.set_sptweaks_enabled(true, Height(0)).unwrap();
+    for h in 0..disk_ph {
+        let header = q.header_at_height(Height(h)).unwrap().unwrap().0;
+        q.put_sp_tweaks_block(Height(h), header, &[Some([0x02; 33])])
+            .unwrap();
+    }
+    assert_eq!(q.tweak_index_next(), Some(disk_ph));
+    let body_before = std::fs::metadata(q.store().path().join("seqsigwit.body"))
+        .unwrap()
+        .len();
+    q.persist_pruneheight(disk_ph).unwrap();
+    q.store().sync_spend_durable(tip).unwrap();
+    drop(q);
+
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    let body = std::fs::metadata(q.store().path().join("seqsigwit.body"))
+        .unwrap()
+        .len();
+    assert_eq!(body, body_before, "open cut an interrupted stem");
+    let wider = Query::SEQSIGWIT_KEEP_HEIGHTS + 1;
+    q.set_seqsigwit_keep_heights(wider).unwrap();
+    let predicted = tip - wider;
+    assert!(predicted < disk_ph, "{predicted} {disk_ph}");
+    let err = q
+        .refuse_adding_prune_with_tweaks(Height(0))
+        .unwrap_err();
+    assert!(err.to_string().contains("does not cover"), "{err}");
+    let after = std::fs::metadata(q.store().path().join("seqsigwit.body"))
+        .unwrap()
+        .len();
+    assert_eq!(after, body_before, "the refusal cut the witness stem");
+    assert_eq!(q.pruneheight(), Some(Height(disk_ph)));
+    let genesis = q.block_tx_fks(Height(0)).unwrap()[0];
+    let inputs = q
+        .store()
+        .txs
+        .seqsigwit_inputs_from_stem(genesis)
+        .unwrap();
+    assert_eq!(inputs[0].witness, vec![vec![0x54]]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The first flush walks the keep window. A later flush stats the tip file,
 /// not every height the operator asked to keep.
 #[test]
