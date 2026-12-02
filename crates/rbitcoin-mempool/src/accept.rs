@@ -678,6 +678,12 @@ pub struct PreparedAdmit {
     /// Accept time to persist instead of now. Set when a failed replacement
     /// puts an already-admitted conflict back, so it keeps its own time.
     pub keep_accept_secs: Option<u64>,
+    /// Set when a failed replacement puts an already-admitted conflict back.
+    /// The weight trim after its insert spares it when it is the worst chunk
+    /// alone, so a conflict removed for a replacement that did not stay is
+    /// not lost to admissions that ran while it was out (#1923). A new
+    /// admit leaves this off and is trimmed unprotected, as in Core.
+    pub restoring: bool,
     /// Warn-and-apply script faults. Logged only after [`ActiveMempool::finish_commit`]
     /// inserts the tx. Empty on the flag-off path.
     pub trust_warn: Option<Vec<String>>,
@@ -1618,7 +1624,7 @@ impl ActiveMempool {
                 }
             }
         }
-        self.commit_after_script(Arc::new(tx.clone()), prep)
+        self.finish_commit(Arc::new(tx.clone()), prep, trim)
     }
 
     #[doc(hidden)]
@@ -1874,6 +1880,7 @@ impl ActiveMempool {
             chain_coins,
             utxo_us,
             keep_accept_secs: None,
+            restoring: false,
             trust_warn: None,
             trust_structural,
             keep_mark: false,
@@ -2200,8 +2207,9 @@ impl ActiveMempool {
                 .filter(|id| self.graph.contains(id)),
         );
         self.last_evicted.clear();
+        // A spared restore is not refused for a trim that would not drop it.
         let mut evicted = match self.ensure_free_slot(
-            trim_now.then_some((fee_sat, adj_weight, weight)),
+            (trim_now && !prep.restoring).then_some((fee_sat, adj_weight, weight)),
             &protected,
         ) {
             Ok(evicted) => evicted,
@@ -2256,8 +2264,11 @@ impl ActiveMempool {
         self.bodies.insert(txid, Arc::clone(body));
         self.vin_aux.insert(txid, aux);
 
+        // Core `TrimToSize` does not spare the new tx: when it is the worst
+        // chunk, it goes and the admit fails as `mempool full` (#1923). A
+        // restored conflict is spared; see `PreparedAdmit::restoring`.
         if trim_now {
-            match self.evict_to_budget() {
+            match self.evict_to_budget_sparing(prep.restoring.then_some(txid)) {
                 Ok(more) => evicted.extend(more),
                 Err(e) => {
                     self.last_evicted = evicted;
@@ -2816,6 +2827,33 @@ impl ActiveMempool {
         self.evict_worst_chunks(EvictUntil::WeightBudget)
     }
 
+    /// [`Self::evict_to_budget`], but `spare` stays when it is the worst
+    /// chunk alone: the trim stops there, with the pool over its cap. Used
+    /// for a restored conflict; see `PreparedAdmit::restoring`.
+    fn evict_to_budget_sparing(&mut self, spare: Option<Txid>) -> Result<Vec<Txid>, AcceptError> {
+        let Some(spare) = spare else {
+            return self.evict_to_budget();
+        };
+        let mut gone = Vec::new();
+        while self.graph.total_weight() > self.max_weight {
+            if self
+                .graph
+                .worst_chunk()
+                .is_some_and(|(_, ch)| ch.txids.as_slice() == std::slice::from_ref(&spare))
+            {
+                break;
+            }
+            let n = self.evict_worst_chunk_once();
+            if n.is_empty() {
+                break;
+            }
+            gone.extend(n);
+        }
+        // One death sync for every chunk this pass dropped.
+        let _ = self.store.sync_deaths();
+        Ok(gone)
+    }
+
     #[doc(hidden)]
     pub fn evict_worst_chunks(&mut self, until: EvictUntil) -> Result<Vec<Txid>, AcceptError> {
         self.evict_worst_chunks_avoiding(until, &BTreeSet::new())
@@ -3246,6 +3284,7 @@ impl ActiveMempool {
         )?;
         prep.keep_mark = waive;
         prep.keep_accept_secs = accept_secs;
+        prep.restoring = true;
         if let Err(e) = verify_tx_scripts(tx, prep.prevouts.clone()) {
             match trust_script_reason(waive, &e) {
                 Some(reason) => push_trust_warn(&mut prep.trust_warn, reason),

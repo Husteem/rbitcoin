@@ -2715,6 +2715,42 @@ fn equal_feerate_chain_evicts_only_the_tail_chunk() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A conflict a failed replacement put back is spared by the weight trim
+/// when it is the worst chunk alone, so admissions that ran while it was out
+/// cannot cost it its place. The same tx as a new admit is trimmed, as in
+/// Core.
+#[test]
+fn restored_conflict_is_spared_by_the_weight_trim() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let better = spend_tx(ops[1], 90_000);
+    let restored = spend_tx(ops[0], 99_000);
+    mp.accept_tx(&better, &utxos, TIP_OK).unwrap();
+    mp.max_weight = better.weight().to_wu();
+
+    // A new admit in the same state is the worst chunk and is refused.
+    let fresh_dir = tmp_dir();
+    let mut fresh = ActiveMempool::open_or_create(&fresh_dir).unwrap();
+    fresh.accept_tx(&better, &utxos, TIP_OK).unwrap();
+    fresh.max_weight = better.weight().to_wu();
+    let err = fresh.accept_tx(&restored, &utxos, TIP_OK).unwrap_err();
+    assert!(
+        matches!(err, AcceptError::Policy("mempool full")),
+        "{err:?}"
+    );
+    assert!(!fresh.graph.contains(&restored.compute_txid()));
+
+    mp.reaccept_already_admitted(&restored, None, &utxos, TIP_OK)
+        .expect("a restored conflict is not trimmed");
+    assert!(
+        mp.graph.contains(&restored.compute_txid()),
+        "restored stays"
+    );
+    assert!(mp.graph.contains(&better.compute_txid()), "better stays");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Free-slot eviction. A session reaches it only when the slot table is
 /// at `MAX_SLOT_CAP` (1_048_576) and every row is live. The pin pretends
 /// the table is already there. Weight-budget eviction is the full-pool
