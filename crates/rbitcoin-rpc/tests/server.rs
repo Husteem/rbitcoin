@@ -1419,6 +1419,192 @@ async fn published_tip_wakes_waitfornewblock(
     assert!(body["result"]["height"].as_u64().unwrap() >= 1, "{body}");
 }
 
+/// A node whose tip has already moved past the hash its caller last saw, which
+/// is the state Core's `current_tip` argument exists for: the caller names the
+/// block it has seen, so a block that landed while it was reacting still ends
+/// the wait instead of being absorbed into the baseline.
+struct StaleTip {
+    _dir: rbitcoin_store::testutil::TempDir,
+    handle: RpcHandle,
+    /// The tip before the block was published: what the caller last saw.
+    last_seen: String,
+    /// The tip now.
+    tip: String,
+}
+
+/// Regtest, genesis published, then one block on top.
+async fn stale_tip_node(label: &str) -> StaleTip {
+    let dir = rbitcoin_store::testutil::TempDir::labeled(label).expect("dir");
+    let q = Query::open_or_create_tiny(dir.join("store")).unwrap();
+    let hub = rbitcoin_net::ChainHub::new(
+        q,
+        rbitcoin_consensus::ChainParams::regtest(),
+        rbitcoin_consensus::Milestone::NONE,
+    );
+    hub.ensure_genesis().unwrap();
+    let hub = Arc::new(hub);
+    let query = Arc::clone(&hub.query);
+    let handle = run_rpc(
+        regtest_rpc(dir.path()),
+        query,
+        None,
+        None,
+        None,
+        Some(Arc::clone(&hub)),
+        None,
+    )
+    .await
+    .unwrap();
+    let last_seen = tip_hash(&handle).await;
+    hub.mine(1, bitcoin::ScriptBuf::from_bytes(vec![0x51]), Vec::new())
+        .expect("publish a tip");
+    let tip = tip_hash(&handle).await;
+    StaleTip {
+        _dir: dir,
+        handle,
+        last_seen,
+        tip,
+    }
+}
+
+async fn tip_hash(handle: &RpcHandle) -> String {
+    let reply = post_rpc(
+        tcp_addr(handle),
+        &handle.auth,
+        "getbestblockhash",
+        serde_json::json!([]),
+    )
+    .await
+    .expect("getbestblockhash");
+    reply["result"].as_str().expect("tip hash").to_string()
+}
+
+#[tokio::test]
+async fn waitfornewblock_positional_current_tip_does_not_sleep() {
+    let node = stale_tip_node("rpc-wait-ct-pos").await;
+    let start = Instant::now();
+    let reply = post_rpc(
+        tcp_addr(&node.handle),
+        &node.handle.auth,
+        "waitfornewblock",
+        serde_json::json!([2_000, &node.last_seen]),
+    )
+    .await
+    .expect("waitfornewblock");
+    assert!(reply["error"].is_null(), "{reply}");
+    assert_eq!(reply["result"]["hash"], node.tip, "{reply}");
+    assert_eq!(reply["result"]["height"], 1, "{reply}");
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(1_000),
+        "current_tip {} was not the baseline: waited {:?}",
+        node.last_seen,
+        start.elapsed()
+    );
+    node.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn waitfornewblock_named_current_tip_is_accepted() {
+    let node = stale_tip_node("rpc-wait-ct-named").await;
+    let start = Instant::now();
+    let reply = post_rpc(
+        tcp_addr(&node.handle),
+        &node.handle.auth,
+        "waitfornewblock",
+        serde_json::json!({"timeout": 2_000, "current_tip": &node.last_seen}),
+    )
+    .await
+    .expect("waitfornewblock");
+    assert!(
+        reply["error"].is_null(),
+        "named current_tip refused: {reply}"
+    );
+    assert_eq!(reply["result"]["height"], 1, "{reply}");
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(1_000),
+        "named current_tip was accepted and ignored: waited {:?}",
+        start.elapsed()
+    );
+    node.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn waitfornewblock_current_tip_unknown_to_the_node_returns_the_tip() {
+    let node = stale_tip_node("rpc-wait-ct-unknown").await;
+    let start = Instant::now();
+    let reply = post_rpc(
+        tcp_addr(&node.handle),
+        &node.handle.auth,
+        "waitfornewblock",
+        serde_json::json!([2_000, "11".repeat(32)]),
+    )
+    .await
+    .expect("waitfornewblock");
+    assert!(reply["error"].is_null(), "{reply}");
+    assert_eq!(reply["result"]["hash"], node.tip, "{reply}");
+    assert_eq!(reply["result"]["height"], 1, "{reply}");
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(1_000),
+        "an unknown current_tip does not differ from the tip: waited {:?}",
+        start.elapsed()
+    );
+    node.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn waitfornewblock_uppercase_current_tip_naming_the_tip_still_waits() {
+    let node = stale_tip_node("rpc-wait-ct-upper").await;
+    let addr = tcp_addr(&node.handle);
+    let auth = node.handle.auth.clone();
+    let want = node.tip.clone();
+    let waiter = tokio::spawn(async move {
+        post_rpc(
+            addr,
+            &auth,
+            "waitfornewblock",
+            serde_json::json!([60_000, want.to_uppercase()]),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let info = post_rpc(addr, &node.handle.auth, "getrpcinfo", serde_json::json!([]))
+                .await
+                .unwrap();
+            if info["result"]["active_commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|cmd| cmd["method"] == "waitfornewblock")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("an uppercase current_tip naming the tip parks the wait");
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(30)).await;
+    tokio::time::resume();
+    tokio::task::yield_now().await;
+    assert!(
+        !waiter.is_finished(),
+        "an uppercase current_tip naming the tip returned before the deadline"
+    );
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(31)).await;
+    tokio::time::resume();
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+        .await
+        .expect("the deadline returns the tip")
+        .unwrap()
+        .unwrap();
+    assert!(reply["error"].is_null(), "{reply}");
+    assert_eq!(reply["result"]["hash"], node.tip, "{reply}");
+    node.handle.shutdown().await;
+}
+
 /// A 401 closes its connection, so an unauthenticated client does not keep
 /// a connection slot with keep-alive.
 #[tokio::test]
