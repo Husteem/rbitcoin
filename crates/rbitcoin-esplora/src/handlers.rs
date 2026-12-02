@@ -1,10 +1,10 @@
 //! Esplora route handlers beyond tip/header/basic tx.
 
 use crate::server::{
-    block_hash_hex, json_bytes_reply, json_reply_here, json_reply_shared, maybe_attach_view,
-    not_found, parse_hash32, parse_scripthash, pin_or_reject, plain_ok, shared_json_response,
-    store_err, stored_tx_listing, tx_body_source, AppState, AsOf, GbtCache, JoinClient,
-    SharedReply, TxBody, TxidsBuildResult, TxidsFlight, TxidsFlightGuard,
+    block_hash_hex, json_bytes_reply, json_reply_here, maybe_attach_view, not_found, parse_hash32,
+    parse_scripthash, pin_or_reject, plain_ok, shared_json_response, store_err, stored_tx_listing,
+    tx_body_source, AppState, AsOf, GbtCache, GbtFlightGuard, GbtFlightOutcome, GbtFlightSlot,
+    JoinClient, SharedReply, TxBody, TxidsBuildResult, TxidsFlight, TxidsFlightGuard,
 };
 use crate::tx_json::{
     build_tx_json, build_tx_json_from_tx, confirmed_status_json_in, history_items_to_tx_json,
@@ -1119,43 +1119,215 @@ pub async fn block_template(State(st): State<AppState>) -> Response {
         return not_found();
     }
     // A hit is answered under one store permit. A miss drops that permit,
-    // waits for the build in progress with none, then samples again and
-    // builds unless that build filled the cache.
-    if let Some(r) = block_template_step(&st, None).await {
-        return r;
+    // waits on the build in progress with none, then samples again and reads
+    // the cache unless that build hit the reply-byte budget timeout (in which
+    // case callers already waiting on it share the 503 immediately).
+    loop {
+        if let Some(r) = block_template_step(&st, None).await {
+            return r;
+        }
+        match st.gbt_build.enter() {
+            GbtFlightSlot::Wait(mut rx) => {
+                let done = rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|outcome| outcome.clone());
+                match done {
+                    Some(GbtFlightOutcome::Reply(reply)) => return gbt_bytes_response(reply),
+                    Some(GbtFlightOutcome::BudgetExceeded) => {
+                        return (StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded")
+                            .into_response();
+                    }
+                    Some(GbtFlightOutcome::Retry) | None => {}
+                }
+            }
+            GbtFlightSlot::Lead(guard) => {
+                return block_template_step(&st, Some(guard))
+                    .await
+                    .expect("a build step answers");
+            }
+        }
     }
-    let build = Arc::clone(&st.gbt_build).lock_owned().await;
-    // A step that holds the build lock always answers: a hit, an error, or
-    // the template it built.
-    block_template_step(&st, Some(build))
-        .await
-        .expect("a build step answers")
+}
+
+enum GbtStep {
+    Done(Response),
+    Miss,
+    Built {
+        built_at: Instant,
+        tip: [u8; 32],
+        updates: u64,
+        same_tip: bool,
+        value: Value,
+    },
+}
+
+fn json_number_len_bound(n: &serde_json::Number) -> usize {
+    if let Some(v) = n.as_u64() {
+        v.checked_ilog10().map_or(1, |d| d as usize + 1)
+    } else if let Some(v) = n.as_i64() {
+        v.unsigned_abs()
+            .checked_ilog10()
+            .map_or(1, |d| d as usize + 1)
+            + 1
+    } else {
+        24
+    }
+}
+
+fn json_string_len_bound(s: &str) -> usize {
+    let mut len = s.len().saturating_add(2);
+    for &b in s.as_bytes() {
+        if b == b'"' || b == b'\\' {
+            len = len.saturating_add(1);
+        } else if b < 32 {
+            len = len.saturating_add(5);
+        }
+    }
+    len
+}
+
+/// Zero-allocation upper bound on the compact `serde_json::to_vec` length of `v`.
+/// Exact for plain ASCII/hex strings and integers (typical block templates).
+#[doc(hidden)]
+pub fn json_encoded_len_bound(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(n) => json_number_len_bound(n),
+        Value::String(s) => json_string_len_bound(s),
+        Value::Array(items) => {
+            let mut len = 2usize.saturating_add(items.len().saturating_sub(1));
+            for item in items {
+                len = len.saturating_add(json_encoded_len_bound(item));
+            }
+            len
+        }
+        Value::Object(map) => {
+            let mut len = 2usize.saturating_add(map.len().saturating_sub(1));
+            for (k, item) in map {
+                len = len
+                    .saturating_add(json_string_len_bound(k))
+                    .saturating_add(1)
+                    .saturating_add(json_encoded_len_bound(item));
+            }
+            len
+        }
+    }
+}
+
+fn encode_compact_value(value: &Value, bound: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(bound);
+    if serde_json::to_writer(&mut bytes, value).is_err() {
+        return b"{}".to_vec();
+    }
+    bytes.shrink_to_fit();
+    bytes
+}
+
+async fn encode_value_with_holds(
+    value: Value,
+    bound: usize,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    build: Option<GbtFlightGuard>,
+) -> Result<
+    (
+        Vec<u8>,
+        tokio::sync::OwnedSemaphorePermit,
+        Option<GbtFlightGuard>,
+    ),
+    (),
+> {
+    if bound < rbitcoin_electrum::JSON_CPU_MIN {
+        return Ok((encode_compact_value(&value, bound), permit, build));
+    }
+    rbitcoin_consensus::script_pool::run_cpu(move || {
+        let bytes = encode_compact_value(&value, bound);
+        drop(value);
+        (bytes, permit, build)
+    })
+    .await
+    .ok_or(())
 }
 
 /// One cache check, and with `build` one build, on a fresh template-tip
 /// sample and its store permit. The sample is taken only after the build
-/// lock, so it is never older than the wait. The guard moves into the
-/// blocking task, so a dropped request still holds it until the build ends.
-async fn block_template_step(
-    st: &AppState,
-    build: Option<tokio::sync::OwnedMutexGuard<()>>,
-) -> Option<Response> {
+/// slot, so it is never older than the wait. The guard moves into the
+/// blocking task and into any off-thread `run_cpu` encode alongside the
+/// `ReplyBytes` permit, so a dropped request still holds both until the
+/// detached job finishes and concurrent waiters share the encoded cache entry
+/// or a reply-budget refusal.
+async fn block_template_step(st: &AppState, build: Option<GbtFlightGuard>) -> Option<Response> {
     let sample =
         rbitcoin_net::sample_template_prev_for_build(st.mempool.as_ref().map(Arc::clone)).await;
-    let st = st.clone();
-    match tokio::task::spawn_blocking(move || {
+    let st_blocking = st.clone();
+    let (step, bound, build) = match tokio::task::spawn_blocking(move || {
         let _g = rbitcoin_net::BlockingRegion::enter();
-        let _store = rbitcoin_net::hold_store_permit(sample.permit);
-        let _prev = sample.armed.map(rbitcoin_net::arm_template_prev_sample);
-        let _build = build.as_ref();
-        block_template_sync(&st, build.is_some())
+        let step = {
+            let _store = rbitcoin_net::hold_store_permit(sample.permit);
+            let _prev = sample.armed.map(rbitcoin_net::arm_template_prev_sample);
+            block_template_sync(&st_blocking, build.is_some())
+        };
+        let bound = match &step {
+            GbtStep::Built { value, .. } => json_encoded_len_bound(value),
+            GbtStep::Done(_) | GbtStep::Miss => 0,
+        };
+        (step, bound, build)
     })
     .await
     {
-        Ok(Some(r)) => Some(crate::server::ensure_json(r).await),
-        Ok(None) => None,
-        Err(e) => Some((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()),
+        Ok(triple) => triple,
+        Err(e) => return Some((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()),
+    };
+    let GbtStep::Built {
+        built_at,
+        tip,
+        updates,
+        same_tip,
+        value,
+    } = step
+    else {
+        return match step {
+            GbtStep::Done(resp) => Some(resp),
+            GbtStep::Miss => None,
+            GbtStep::Built { .. } => unreachable!(),
+        };
+    };
+    let prev = st
+        .gbt_cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    drop(prev);
+    let Some(permit) = st
+        .reply_bytes
+        .take_or_unpin(bound, || st.unpin_reply_caches())
+        .await
+    else {
+        if let Some(guard) = build {
+            guard.finish(GbtFlightOutcome::BudgetExceeded);
+        }
+        return Some((StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded").into_response());
+    };
+    let Ok((bytes, mut permit, build)) = encode_value_with_holds(value, bound, permit, build).await
+    else {
+        return Some(
+            (StatusCode::INTERNAL_SERVER_ERROR, "json encode join failed").into_response(),
+        );
+    };
+    st.reply_bytes.shrink(&mut permit, bytes.len());
+    let shared = st.reply_bytes.share(bytes, permit);
+    let outcome = if same_tip {
+        st.publish_gbt_cache(built_at, tip, updates, shared.clone());
+        GbtFlightOutcome::Reply(shared.clone())
+    } else {
+        GbtFlightOutcome::Retry
+    };
+    if let Some(guard) = build {
+        guard.finish(outcome);
     }
+    Some(gbt_bytes_response(shared))
 }
 
 // Exactly 15s is the same hit as the next instant for every tested session.
@@ -1173,20 +1345,22 @@ fn gbt_cache_hit(c: &GbtCache, tip: &[u8; 32], updates: u64) -> bool {
 }
 
 /// The cached template for the current tip, or with `build` a new one.
-/// `None` is a miss without `build`. A caller that builds holds
+/// [`GbtStep::Miss`] is a miss without `build`. A caller that builds holds
 /// [`AppState::gbt_build`], so concurrent misses share one build.
-fn block_template_sync(st: &AppState, build: bool) -> Option<Response> {
+fn block_template_sync(st: &AppState, build: bool) -> GbtStep {
     let Some(fun) = st.block_template.as_ref() else {
-        return Some(not_found());
+        return GbtStep::Done(not_found());
     };
     // The tip and pool generation the cache is checked against.
     let Some(h) = st.query.tip_height() else {
-        return Some((StatusCode::SERVICE_UNAVAILABLE, "no tip").into_response());
+        return GbtStep::Done((StatusCode::SERVICE_UNAVAILABLE, "no tip").into_response());
     };
     let tip = match st.query.header_at_height(h) {
         Ok(Some((_, rec))) => rec.hash,
-        Ok(None) => return Some((StatusCode::SERVICE_UNAVAILABLE, "no tip").into_response()),
-        Err(e) => return Some(store_err(e)),
+        Ok(None) => {
+            return GbtStep::Done((StatusCode::SERVICE_UNAVAILABLE, "no tip").into_response())
+        }
+        Err(e) => return GbtStep::Done(store_err(e)),
     };
     let updates = st
         .mempool
@@ -1196,40 +1370,40 @@ fn block_template_sync(st: &AppState, build: bool) -> Option<Response> {
     {
         // Not held across selection, so a hit never waits on a build.
         let cache = st.gbt_cache.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(c) = cache.as_ref().filter(|c| gbt_cache_hit(c, &tip, updates)) {
-            return Some(gbt_json(&c.body));
+        if let Some(hit) = cache
+            .as_ref()
+            .filter(|c| gbt_cache_hit(c, &tip, updates))
+            .and_then(|c| c.body.get())
+        {
+            return GbtStep::Done(gbt_bytes_response(hit));
         }
     }
     if !build {
-        return None;
+        return GbtStep::Miss;
     }
-    Some(match (fun.0)() {
-        Ok(body) => {
-            let body = Arc::new(body);
+    match (fun.0)() {
+        Ok(value) => {
+            let built_at = Instant::now();
             // The sample can be one connect behind the query tip. Do not
             // pin that body on the new tip for the rest of the 15s TTL.
-            let same_tip = match body.get("previousblockhash").and_then(Value::as_str) {
+            let same_tip = match value.get("previousblockhash").and_then(Value::as_str) {
                 Some(prev) => prev == block_hash_hex(&tip),
                 None => true,
             };
-            if same_tip {
-                let mut cache = st.gbt_cache.lock().unwrap_or_else(|p| p.into_inner());
-                *cache = Some(GbtCache {
-                    at: Instant::now(),
-                    tip,
-                    updates,
-                    body: Arc::clone(&body),
-                });
+            GbtStep::Built {
+                built_at,
+                tip,
+                updates,
+                same_tip,
+                value,
             }
-            gbt_json(&body)
         }
-        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e).into_response(),
-    })
+        Err(e) => GbtStep::Done((StatusCode::SERVICE_UNAVAILABLE, e).into_response()),
+    }
 }
 
-#[doc(hidden)]
-pub fn gbt_json(body: &Arc<Value>) -> Response {
-    let mut resp = json_reply_shared(Arc::clone(body));
+fn gbt_bytes_response(body: SharedReply) -> Response {
+    let mut resp = shared_json_response(body);
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp

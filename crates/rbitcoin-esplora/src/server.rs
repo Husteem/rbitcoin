@@ -169,28 +169,21 @@ pub fn json_reply_here(v: impl Serialize) -> Response {
                 .into_response();
         }
     };
-    json_reply_shared(Arc::new(v))
+    if !rbitcoin_electrum::json_is_cpu_heavy(&v) {
+        return json_bytes_reply(serde_json::to_vec(&v).unwrap_or_else(|_| b"{}".to_vec()));
+    }
+    let mut resp = Response::builder()
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::empty())
+        .expect("json response");
+    resp.extensions_mut().insert(HeavyJson(Arc::new(v)));
+    resp
 }
 
 /// A JSON body the handler already encoded.
 #[doc(hidden)]
 pub fn json_bytes_reply(body: Vec<u8>) -> Response {
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
-}
-
-/// Light bodies encode here. A heavy body moves the `Arc` into the response
-/// so [`ensure_json`] can hand it to `rbtc-scripts-*` without cloning.
-#[doc(hidden)]
-pub fn json_reply_shared(v: Arc<Value>) -> Response {
-    if !rbitcoin_electrum::json_is_cpu_heavy(&v) {
-        return json_bytes_reply(serde_json::to_vec(v.as_ref()).unwrap_or_else(|_| b"{}".to_vec()));
-    }
-    let mut resp = Response::builder()
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::empty())
-        .expect("json response");
-    resp.extensions_mut().insert(HeavyJson(v));
-    resp
 }
 
 /// Finish a [`json_reply_here`] body. A light reply is unchanged.
@@ -448,7 +441,7 @@ pub struct GbtCache {
     pub at: Instant,
     pub tip: [u8; 32],
     pub updates: u64,
-    pub body: Arc<Value>,
+    pub body: CachedReply,
 }
 
 /// Built bulk reply bytes still held by caches or waiting to be written, across
@@ -651,6 +644,95 @@ impl MempoolTxidsFlight {
     #[doc(hidden)]
     pub fn builds(&self) -> usize {
         self.builds.load(Ordering::Relaxed)
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn followers_joined(&self) -> usize {
+        self.followers.load(Ordering::SeqCst)
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn in_flight(&self) -> bool {
+        self.inflight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum GbtFlightOutcome {
+    Reply(SharedReply),
+    Retry,
+    BudgetExceeded,
+}
+
+pub(crate) enum GbtFlightSlot {
+    Lead(GbtFlightGuard),
+    Wait(tokio::sync::watch::Receiver<Option<GbtFlightOutcome>>),
+}
+
+pub(crate) struct GbtFlightGuard {
+    flight: Arc<GbtFlight>,
+    tx: Option<tokio::sync::watch::Sender<Option<GbtFlightOutcome>>>,
+}
+
+impl GbtFlightGuard {
+    pub(crate) fn finish(mut self, outcome: GbtFlightOutcome) {
+        if let Some(tx) = self.tx.take() {
+            {
+                let mut g = self
+                    .flight
+                    .inflight
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                *g = None;
+            }
+            let _ = tx.send(Some(outcome));
+        }
+    }
+}
+
+impl Drop for GbtFlightGuard {
+    fn drop(&mut self) {
+        if self.tx.is_some() {
+            let mut g = self
+                .flight
+                .inflight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *g = None;
+        }
+    }
+}
+
+/// Singleflight coordinator for `GET /block-template` builds. Concurrent misses
+/// wait with no store permit, read the newly published cache on success, and
+/// share a `ReplyBytes` budget refusal without stacking serial waits.
+#[derive(Default)]
+#[doc(hidden)]
+pub struct GbtFlight {
+    inflight: Mutex<Option<tokio::sync::watch::Receiver<Option<GbtFlightOutcome>>>>,
+    #[cfg(debug_assertions)]
+    followers: AtomicUsize,
+}
+
+impl GbtFlight {
+    pub(crate) fn enter(self: &Arc<Self>) -> GbtFlightSlot {
+        let mut g = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(rx) = g.as_ref() {
+            #[cfg(debug_assertions)]
+            self.followers.fetch_add(1, Ordering::SeqCst);
+            return GbtFlightSlot::Wait(rx.clone());
+        }
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        *g = Some(rx);
+        GbtFlightSlot::Lead(GbtFlightGuard {
+            flight: Arc::clone(self),
+            tx: Some(tx),
+        })
     }
 
     #[cfg(debug_assertions)]
@@ -1197,9 +1279,8 @@ pub struct AppState {
     pub block_template: Option<BlockTemplateFn>,
     pub gbt_cache: Arc<Mutex<Option<GbtCache>>>,
     /// Held for one `/block-template` build. Concurrent misses wait on it,
-    /// with no store permit, and then read the cache, so they share that
-    /// build.
-    pub gbt_build: Arc<tokio::sync::Mutex<()>>,
+    /// with no store permit, then read the cache or share a budget refusal.
+    pub gbt_build: Arc<GbtFlight>,
     /// Built bulk reply bytes held by caches or still draining to clients.
     pub reply_bytes: ReplyBytes,
     /// Cached `GET /mempool/txids` JSON body keyed by `mempool_sequence`.
@@ -1443,6 +1524,11 @@ impl AppState {
             g.as_mut().and_then(|c| c.body.as_mut()?.unpin())
         };
         drop(dropped_txids);
+        let dropped_gbt = {
+            let mut g = self.gbt_cache.lock().unwrap_or_else(|p| p.into_inner());
+            g.as_mut().and_then(|c| c.body.unpin())
+        };
+        drop(dropped_gbt);
     }
 
     /// Clear any cached `/mempool/txids` body older than `seq` and record
@@ -1482,6 +1568,29 @@ impl AppState {
                     body: Some(CachedReply::for_budget(reply, pin)),
                 })
             }
+        };
+        drop(prev);
+    }
+
+    /// Publish a freshly encoded `/block-template` reply, leaving it unpinned
+    /// when a `ReplyBytes` waiter is already queued so the waiter cannot stay
+    /// blocked behind an idle pin after its pressure callback ran.
+    pub(crate) fn publish_gbt_cache(
+        &self,
+        at: Instant,
+        tip: [u8; 32],
+        updates: u64,
+        reply: SharedReply,
+    ) {
+        let prev = {
+            let mut g = self.gbt_cache.lock().unwrap_or_else(|p| p.into_inner());
+            let pin = !self.reply_bytes.has_waiters();
+            g.replace(GbtCache {
+                at,
+                tip,
+                updates,
+                body: CachedReply::for_budget(reply, pin),
+            })
         };
         drop(prev);
     }
@@ -1873,7 +1982,7 @@ pub async fn run_esplora(
         },
         block_template: config.block_template,
         gbt_cache: Arc::new(Mutex::new(None)),
-        gbt_build: Arc::new(tokio::sync::Mutex::new(())),
+        gbt_build: Arc::new(GbtFlight::default()),
         reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
         mempool_txids_cache: Arc::new(Mutex::new(None)),
         mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
