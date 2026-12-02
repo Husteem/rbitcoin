@@ -218,7 +218,7 @@ impl Query {
         if self.tweak_watermark_covers(origin, self.witnessed_pruneheight()?)? {
             return Ok(());
         }
-        Err(self.tweak_prune_miss())
+        Err(self.tweak_prune_miss(origin))
     }
 
     /// Prune is on, this process is not sealing tweaks, and an index is loaded.
@@ -296,14 +296,14 @@ impl Query {
         if self.tweak_watermark_covers(origin, pruneheight)? {
             Ok(())
         } else {
-            Err(self.tweak_prune_miss())
+            Err(self.tweak_prune_miss(origin))
         }
     }
 
     /// A wider keep can still save the index only when the stem names rows
     /// and the recorded watermark is below this start's prediction. A
     /// watermark that is already too high is not lowered by any keep.
-    fn uncut_wider_keep_can_repair(&self) -> Result<bool, QueryError> {
+    fn uncut_wider_keep_can_repair(&self, origin: Height) -> Result<bool, QueryError> {
         if !(self.prune_seqsigwit() && self.store.txs.seqsigwit_loc.count() > 0) {
             return Ok(false);
         }
@@ -316,19 +316,19 @@ impl Query {
         if ph.0 >= predicted {
             return Ok(false);
         }
-        self.tweak_watermark_covers(self.sptweaks_origin(), Some(ph.0))
+        self.tweak_watermark_covers(origin, Some(ph.0))
     }
 
     /// A missing index still has to start before taproot. An index that is
     /// already on disk, and does not cover the drop, is a hole. Prune cannot
     /// be turned off, so that datadir only hears the delete remedy.
-    fn tweak_prune_miss(&self) -> QueryError {
+    fn tweak_prune_miss(&self, origin: Height) -> QueryError {
         let present = self.sptweaks_enabled()
             || match SpTweaksTable::files_present(self.store.cold_files_dir()) {
                 Ok(on) => on,
                 Err(e) => return e,
             };
-        let wider = match self.uncut_wider_keep_can_repair() {
+        let wider = match self.uncut_wider_keep_can_repair(origin) {
             Ok(v) => v,
             Err(e) => return e,
         };
@@ -424,7 +424,7 @@ impl Query {
         if self.tweak_watermark_covers(self.sptweaks_origin(), self.predicted_pruneheight())? {
             return Ok(());
         }
-        Err(self.tweak_prune_miss())
+        Err(self.tweak_prune_miss(self.sptweaks_origin()))
     }
 }
 
@@ -435,7 +435,7 @@ pub(crate) const SP_TWEAKS_PRUNE_BEFORE_TAPROOT: &str =
 /// Index files exist, prune is not on yet, and the next height is not past
 /// the cut. Callers match `does not cover`. This text does not say `taproot`.
 pub(crate) const SP_TWEAKS_PRUNE_INDEX_SHORT: &str =
-    "silent payment tweak index does not cover every height --prune-seqsigwit would drop; delete store/sp_tweaks.idx and store/sp_tweaks.body to prune without that index, or run without --prune-seqsigwit and with --sp-tweaks until the index catches up, then turn --prune-seqsigwit on";
+    "silent payment tweak index does not cover every height --prune-seqsigwit would drop; delete store/sp_tweaks.idx and store/sp_tweaks.body to prune without that index, or run without --prune-seqsigwit and with --sp-tweaks until the index catches up, then turn --prune-seqsigwit on, or raise --prune-seqsigwit-keep-heights until the index covers the drop";
 
 /// The stem still names rows. Restarting with a wider keep keeps the index.
 /// Deleting the index is the other remedy. Prune is already recorded.

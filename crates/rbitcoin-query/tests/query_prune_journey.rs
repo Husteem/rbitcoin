@@ -429,6 +429,37 @@ fn wider_keep_refuses_tweaks_when_the_watermark_is_higher() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The refusal's origin is the one startup passed. The table's stored origin
+/// is still the default on that path, and it must not pick the message.
+#[test]
+fn wider_keep_message_uses_the_caller_origin() {
+    let (dir, q) = temp_query("prune-wider-origin");
+    let mut hashes = Vec::new();
+    let n = Query::SEQSIGWIT_KEEP_HEIGHTS + 2;
+    connect_range(&q, Fk::NULL, None, n, &[0x61], &mut hashes);
+    let tip = q.tip_height().unwrap().0;
+    let ph = 0;
+    let predicted = tip - Query::SEQSIGWIT_KEEP_HEIGHTS;
+    assert!(ph < predicted, "{ph} {predicted}");
+    q.set_sptweaks_enabled(true, Height(0)).unwrap();
+    q.set_sptweaks_enabled(false, Height(0)).unwrap();
+    q.persist_pruneheight(ph).unwrap();
+    q.store().sync_spend_durable(tip).unwrap();
+    drop(q);
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert!(q.prune_seqsigwit());
+    assert!(q.store().txs.seqsigwit_loc.count() > 0);
+    assert_eq!(q.pruneheight(), Some(Height(ph)));
+    let err = q
+        .refuse_adding_prune_with_tweaks(Height(ph + 1))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("wider"),
+        "the caller's origin covers the watermark: {err}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The first flush walks the keep window. A later flush stats the tip file,
 /// not every height the operator asked to keep.
 #[test]

@@ -326,6 +326,10 @@ fn adding_prune_after_the_tweak_index_is_built_keeps_serving() {
         msg.contains("run without --prune-seqsigwit"),
         "prune is not on yet, so the catch-up is the remedy: {msg}"
     );
+    assert!(
+        msg.contains("raise --prune-seqsigwit-keep-heights"),
+        "a wider keep also saves an index that is not pruned yet: {msg}"
+    );
     assert!(!msg.contains("taproot"), "{msg}");
     assert_eq!(q.store().txs.seqsigwit_loc.count(), before);
     let err = q.set_prune_seqsigwit(true).unwrap_err();
