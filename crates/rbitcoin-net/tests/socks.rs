@@ -209,10 +209,12 @@ async fn dialer_connect_domain_covers_socks_and_direct() {
         s.read_exact(&mut b).await.unwrap();
         s.write_all(&b).await.unwrap();
     });
-    let mut stream = Dialer::Direct
+    let connection = Dialer::Direct
         .connect_domain("127.0.0.1", echo_addr.port())
         .await
         .unwrap();
+    let _sam_session = connection.session;
+    let mut stream = connection.stream;
     stream.write_all(&[0x42]).await.unwrap();
     let mut got = [0u8; 1];
     stream.read_exact(&mut got).await.unwrap();

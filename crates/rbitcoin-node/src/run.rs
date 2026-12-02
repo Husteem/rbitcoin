@@ -931,23 +931,14 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         node.peers.set_i2p_reachable(true);
     }
     let _i2p_keeper = if let Some(addr) = config.listen.i2p_sam.filter(|_| !shutdown.requested()) {
-        if config.listen.i2p_accept_incoming {
-            let destination = config.datadir.path().join("i2p/p2p.priv");
-            Some(
-                node.start_i2p(addr, destination)
-                    .map_err(|e| NodeError::Init(format!("i2p ingress {addr}: {e}")))?,
-            )
-        } else {
-            let sam = rbitcoin_net::I2pSam::connect(addr, rbitcoin_net::SAM_RETRY)
-                .await
-                .map_err(|e| NodeError::Init(format!("i2p sam {addr}: {e}")))?;
-            info!("i2p SAM session on {addr}");
-            Some(rbitcoin_net::I2pKeeper::spawn(
-                sam,
-                rbitcoin_net::I2pRole::Dial,
-                rbitcoin_net::I2pBackoff::CORE,
-            ))
-        }
+        let destination = config
+            .listen
+            .i2p_accept_incoming
+            .then(|| config.datadir.path().join("i2p/p2p.priv"));
+        Some(
+            node.start_i2p(addr, destination)
+                .map_err(|e| NodeError::Init(format!("i2p P2P {addr}: {e}")))?,
+        )
     } else {
         None
     };
@@ -3058,9 +3049,8 @@ async fn wallet_i2p_forward(
     }
     let sam =
         start_i2p_named_forward(sam_addr, config.datadir.path(), listener.name(), port).await?;
-    Ok(Some(rbitcoin_net::I2pKeeper::spawn(
+    Ok(Some(rbitcoin_net::I2pKeeper::spawn_wallet(
         sam,
-        rbitcoin_net::I2pRole::Wallet,
         rbitcoin_net::I2pBackoff::CORE,
     )))
 }

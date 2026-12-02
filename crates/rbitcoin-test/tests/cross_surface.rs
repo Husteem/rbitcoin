@@ -3923,6 +3923,43 @@ async fn native_i2p_peer(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn outgoing_only_i2p_does_not_wait_for_sam_before_rpc_startup() {
+    use rbitcoin_net::i2p_sam::{write_line, SamControl};
+
+    let td = TestDatadir::new().unwrap();
+    rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
+    let router = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc = ephemeral_addr();
+    let mut cfg = listen_and_exit_cfg(&td.path());
+    cfg.apply_kv("listen", "0").unwrap();
+    cfg.listen.i2p_sam = Some(router.local_addr().unwrap());
+    cfg.listen.i2p_accept_incoming = false;
+    cfg.rpc.listen = Some(rpc);
+    cfg.max_run_secs = Some(60);
+    let mut node = spawn_run_p2p(cfg);
+    let available = tokio::time::timeout(Duration::from_secs(3), wait_listeners(&[rpc])).await;
+    if available.is_err() {
+        // Release the old synchronous setup before reporting the behavioral failure.
+        let (mut control, _) = router.accept().await.unwrap();
+        let hello = SamControl::default().read_line(&mut control).await.unwrap();
+        assert!(hello.starts_with("HELLO VERSION "));
+        write_line(&mut control, "HELLO REPLY RESULT=I2P_ERROR")
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), &mut node).await;
+    }
+    assert!(
+        available.is_ok(),
+        "outgoing-only SAM setup blocked ordinary RPC"
+    );
+    native_i2p_readiness(rpc, false).await;
+    assert!(!td.path().join("i2p/p2p.priv").exists());
+    tokio::time::timeout(Duration::from_secs(5), stop_run_p2p(rpc, node))
+        .await
+        .expect("outgoing-only SAM does not delay RPC shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn native_i2p_ingress_without_tcp_reports_advertises_and_recovers() {
     use bitcoin::p2p::message::NetworkMessage;
     use bitcoin::p2p::Magic;

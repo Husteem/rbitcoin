@@ -335,23 +335,27 @@ impl P2PNode {
         Ok(local_addr)
     }
 
-    /// Start native I2P acceptance with the same admission/session path as TCP.
+    /// Configure native I2P dialing and optional acceptance through shared inbound admission.
     pub fn start_i2p(
         &mut self,
         sam_addr: SocketAddr,
-        dest_path: std::path::PathBuf,
+        dest_path: Option<std::path::PathBuf>,
     ) -> Result<crate::i2p_sam::I2pKeeper, NetError> {
-        if self.max_inbound == 0 {
+        if dest_path.is_some() && self.max_inbound == 0 {
             return Err(NetError::Protocol(
                 "incoming I2P requires positive inbound capacity",
             ));
         }
+        let incoming_enabled = dest_path.is_some();
         let (keeper, mut incoming) = crate::i2p_sam::I2pKeeper::spawn_p2p_for_node(
             sam_addr,
             dest_path,
             self.peers.clone(),
             self.stop_tx.subscribe(),
         );
+        if !incoming_enabled {
+            return Ok(keeper);
+        }
         let service = InboundService {
             hub: self.hub.clone(),
             peers: self.peers.clone(),
@@ -749,6 +753,7 @@ pub struct PreparedOutbound {
     pub follow_live: Arc<AtomicUsize>,
     pub reader: V2Reader,
     pub writer: V2Writer,
+    pub session: Option<crate::i2p_sam::I2pSession>,
     pub sess: Arc<LivePeer>,
     pub id: u64,
     /// Tip before the outbound handshake. A block mined while dialing is
@@ -824,14 +829,7 @@ pub async fn prepare_outbound_session(
     let connect = async {
         match &peer {
             DialTarget::Socket(_) => dialer.connect_peer(peer_net).await,
-            DialTarget::Domain { .. } if matches!(peer_net, crate::NetAddr::I2p { .. }) => {
-                dialer.connect_peer(peer_net).await
-            }
-            DialTarget::Domain { host, port } => {
-                let stream = dialer.connect_domain(host, *port).await?;
-                let local = crate::NetAddr::from_socket(stream.local_addr()?);
-                Ok(crate::socks::PeerConnection { stream, local })
-            }
+            DialTarget::Domain { host, port } => dialer.connect_domain(host, *port).await,
         }
     };
     let connection = tokio::time::timeout(
@@ -842,6 +840,7 @@ pub async fn prepare_outbound_session(
     .map_err(|_| NetError::Timeout)??;
     let peer_hint = peer.version_socket();
     let bind = connection.local;
+    let session = connection.session;
     let stream = connection.stream;
     let height = hub.tip_height().map(|h| h as i32).unwrap_or(0);
     // Core adds CNode before VERSION. Provisional row so getpeerinfo is non-empty
@@ -892,6 +891,7 @@ pub async fn prepare_outbound_session(
         follow_live,
         reader,
         writer,
+        session,
         sess,
         id,
         tip_at_handshake,
@@ -899,6 +899,7 @@ pub async fn prepare_outbound_session(
 }
 
 pub async fn run_prepared_outbound(prepared: PreparedOutbound) -> Result<(), NetError> {
+    let _sam_session = prepared.session;
     let tip_rx = prepared.hub.subscribe_tips();
     let meta = FollowSessionMeta {
         peer: Some(prepared.peer_hint),
@@ -943,7 +944,9 @@ pub async fn run_outbound_session(
         if peers.net_discouraged(peer_net) {
             return Err(NetError::Protocol("discouraged"));
         }
-        let stream = dialer.connect_net(peer_net).await?;
+        let connection = dialer.connect_net(peer_net).await?;
+        let _sam_session = connection.session;
+        let stream = connection.stream;
         let height = hub.tip_height().map(|h| h as i32).unwrap_or(0);
         return crate::peer::run_feeler(
             stream,

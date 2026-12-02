@@ -1,6 +1,6 @@
 use rbitcoin_net::i2p_sam::{
-    clear_installed, i2p_addr_from_sam_b64, i2p_b64_encode, load_p2p_address, sam_kv, write_line,
-    I2pKeeper, SamControl,
+    clear_installed, connect_installed, i2p_addr_from_sam_b64, i2p_b64_encode, load_p2p_address,
+    sam_kv, write_line, I2pKeeper, SamControl,
 };
 use rbitcoin_net::PeerHub;
 use std::future::Future;
@@ -83,7 +83,7 @@ async fn native_readiness_and_persistent_identity_recover_after_router_restart()
     let (_stop, stopped) = watch::channel(false);
     let (_keeper, _incoming) = I2pKeeper::spawn_p2p_for_node(
         listener.local_addr().unwrap(),
-        key.clone(),
+        Some(key.clone()),
         peers.clone(),
         stopped,
     );
@@ -148,8 +148,12 @@ async fn native_metadata_and_failed_accepts_preserve_healthy_control_and_streams
     let own = i2p_addr_from_sam_b64(&saved).unwrap();
     let peers = PeerHub::new();
     let (_stop, stopped) = watch::channel(false);
-    let (_keeper, mut incoming) =
-        I2pKeeper::spawn_p2p_for_node(listener.local_addr().unwrap(), key, peers.clone(), stopped);
+    let (_keeper, mut incoming) = I2pKeeper::spawn_p2p_for_node(
+        listener.local_addr().unwrap(),
+        Some(key),
+        peers.clone(),
+        stopped,
+    );
     let (mut control, create) = command(&listener, "SESSION CREATE ").await;
     session_ok(&mut control, &saved).await;
     let public = destination(11, false);
@@ -243,8 +247,12 @@ async fn listen_ok_accept_fail() {
     let own = i2p_addr_from_sam_b64(&saved).unwrap();
     let peers = PeerHub::new();
     let (_stop, stopped) = watch::channel(false);
-    let (_keeper, _incoming) =
-        I2pKeeper::spawn_p2p_for_node(listener.local_addr().unwrap(), key, peers.clone(), stopped);
+    let (_keeper, _incoming) = I2pKeeper::spawn_p2p_for_node(
+        listener.local_addr().unwrap(),
+        Some(key),
+        peers.clone(),
+        stopped,
+    );
     let (mut control, mut create) = command(&listener, "SESSION CREATE ").await;
     for (retry, result) in ["I2P_ERROR", "INVALID_ID"].into_iter().enumerate() {
         session_ok(&mut control, &saved).await;
@@ -327,7 +335,7 @@ async fn native_shutdown_cancels_session_setup_after_keepalives() {
     let (stop, stopped) = watch::channel(false);
     let (_keeper, mut incoming) = I2pKeeper::spawn_p2p_for_node(
         listener.local_addr().unwrap(),
-        dir.path().join("p2p.priv"),
+        Some(dir.path().join("p2p.priv")),
         peers.clone(),
         stopped,
     );
@@ -340,6 +348,135 @@ async fn native_shutdown_cancels_session_setup_after_keepalives() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn outgoing_only_connections_keep_separate_transient_sessions_until_they_end() {
+    let _gate = INSTALL_GATE.lock().await;
+    clear_installed();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peers = PeerHub::new();
+    let (_stop, stopped) = watch::channel(false);
+    let (_keeper, _incoming) =
+        I2pKeeper::spawn_p2p_for_node(listener.local_addr().unwrap(), None, peers.clone(), stopped);
+    let peer = i2p_addr_from_sam_b64(&destination(21, false)).unwrap();
+    let first_dial = tokio::spawn(connect_installed(peer));
+    let second_dial = tokio::spawn(connect_installed(peer));
+    let (mut first_control, first_create) = command(&listener, "SESSION CREATE ").await;
+    let (mut second_control, second_create) = command(&listener, "SESSION CREATE ").await;
+    let first_id = sam_kv(&first_create, "ID").unwrap();
+    let second_id = sam_kv(&second_create, "ID").unwrap();
+    assert_ne!(first_id, second_id);
+    for create in [&first_create, &second_create] {
+        assert_eq!(sam_kv(create, "DESTINATION"), Some("TRANSIENT"));
+        assert_eq!(sam_kv(create, "inbound.quantity"), Some("1"));
+        assert_eq!(sam_kv(create, "outbound.quantity"), Some("1"));
+    }
+    let first_key = destination(23, true);
+    let second_key = destination(25, true);
+    let first_local = i2p_addr_from_sam_b64(&first_key).unwrap();
+    let second_local = i2p_addr_from_sam_b64(&second_key).unwrap();
+    session_ok(&mut first_control, &first_key).await;
+    session_ok(&mut second_control, &second_key).await;
+    let (mut first_data, first_connect) = command(&listener, "STREAM CONNECT ").await;
+    let (mut second_data, second_connect) = command(&listener, "STREAM CONNECT ").await;
+    let first_connect_id = sam_kv(&first_connect, "ID").unwrap();
+    let second_connect_id = sam_kv(&second_connect, "ID").unwrap();
+    assert_ne!(first_connect_id, second_connect_id);
+    assert!([first_id, second_id].contains(&first_connect_id));
+    assert!([first_id, second_id].contains(&second_connect_id));
+    let target = peer.host_str();
+    for connect in [&first_connect, &second_connect] {
+        assert_eq!(sam_kv(connect, "DESTINATION"), Some(target.as_str()));
+    }
+    ping(&mut first_control).await;
+    ping(&mut second_control).await;
+    write_line(&mut first_data, "STREAM STATUS RESULT=OK")
+        .await
+        .unwrap();
+    write_line(&mut second_data, "STREAM STATUS RESULT=OK")
+        .await
+        .unwrap();
+    let first = local_io(first_dial).await.unwrap().unwrap();
+    let second = local_io(second_dial).await.unwrap().unwrap();
+    assert_ne!(first.local, second.local);
+    assert!(
+        peers.is_own_address(first.local),
+        "the active transient source is ours"
+    );
+    assert!(
+        peers.is_own_address(second.local),
+        "both active transient sources are ours"
+    );
+    assert!([first_local, second_local].contains(&first.local));
+    assert!([first_local, second_local].contains(&second.local));
+    assert_eq!(first.peer, peer);
+    assert_eq!(second.peer, peer);
+    let (first, mut second) = if first.local == first_local {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let (mut first_data, mut second_data) = if first_connect_id == first_id {
+        (first_data, second_data)
+    } else {
+        (second_data, first_data)
+    };
+
+    let failed_dial = tokio::spawn(connect_installed(peer));
+    let (mut failed_control, failed_create) = command(&listener, "SESSION CREATE ").await;
+    let failed_id = sam_kv(&failed_create, "ID").unwrap();
+    assert!(![first_id, second_id].contains(&failed_id));
+    session_ok(&mut failed_control, &destination(27, true)).await;
+    let (mut failed_data, failed_connect) = command(&listener, "STREAM CONNECT ").await;
+    assert_eq!(sam_kv(&failed_connect, "ID"), Some(failed_id));
+    write_line(&mut failed_data, "STREAM STATUS RESULT=I2P_ERROR")
+        .await
+        .unwrap();
+    assert!(local_io(failed_dial).await.unwrap().is_err());
+    assert_eq!(local_io(failed_control.read(&mut [0])).await.unwrap(), 0);
+    assert_eq!(local_io(failed_data.read(&mut [0])).await.unwrap(), 0);
+    ping(&mut first_control).await;
+    ping(&mut second_control).await;
+
+    let cancelled_dial = tokio::spawn(connect_installed(peer));
+    let (mut cancelled_control, cancelled_create) = command(&listener, "SESSION CREATE ").await;
+    let cancelled_id = sam_kv(&cancelled_create, "ID").unwrap();
+    assert!(![first_id, second_id, failed_id].contains(&cancelled_id));
+    session_ok(&mut cancelled_control, &destination(29, true)).await;
+    let (mut cancelled_data, cancelled_connect) = command(&listener, "STREAM CONNECT ").await;
+    assert_eq!(sam_kv(&cancelled_connect, "ID"), Some(cancelled_id));
+    cancelled_dial.abort();
+    let cancellation = match local_io(cancelled_dial).await {
+        Err(error) => error,
+        Ok(_) => panic!("the held STREAM CONNECT was cancelled"),
+    };
+    assert!(cancellation.is_cancelled());
+    assert_eq!(local_io(cancelled_control.read(&mut [0])).await.unwrap(), 0);
+    assert_eq!(local_io(cancelled_data.read(&mut [0])).await.unwrap(), 0);
+    ping(&mut first_control).await;
+    ping(&mut second_control).await;
+
+    drop(first);
+    assert!(
+        !peers.is_own_address(first_local),
+        "retired transient sources have no historical registry"
+    );
+    assert!(peers.is_own_address(second_local));
+    assert_eq!(local_io(first_control.read(&mut [0])).await.unwrap(), 0);
+    assert_eq!(local_io(first_data.read(&mut [0])).await.unwrap(), 0);
+    ping(&mut second_control).await;
+    second_data.write_all(b"still alive").await.unwrap();
+    let mut received = [0; 11];
+    local_io(second.stream.read_exact(&mut received))
+        .await
+        .unwrap();
+    assert_eq!(&received, b"still alive");
+    assert!(peers.announced_p2p_i2p().is_none());
+    assert!(peers.p2p_i2p().is_none());
+    drop(second);
+    assert_eq!(local_io(second_control.read(&mut [0])).await.unwrap(), 0);
+    assert_eq!(local_io(second_data.read(&mut [0])).await.unwrap(), 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn native_idle_accept_waits_for_a_peer() {
     let _gate = INSTALL_GATE.lock().await;
     clear_installed();
@@ -349,7 +486,7 @@ async fn native_idle_accept_waits_for_a_peer() {
     let (_stop, stopped) = watch::channel(false);
     let (_keeper, _incoming) = I2pKeeper::spawn_p2p_for_node(
         listener.local_addr().unwrap(),
-        dir.path().join("p2p.priv"),
+        Some(dir.path().join("p2p.priv")),
         peers.clone(),
         stopped,
     );

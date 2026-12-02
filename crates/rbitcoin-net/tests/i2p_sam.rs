@@ -21,8 +21,8 @@ async fn refused_local_sam_dial_is_not_a_dead_session() {
         .await
         .expect_err("closed SAM port");
     assert!(
-        !session_dead(&refused),
-        "a refused local SAM port must not rotate the installed session: {refused}"
+        !session_invalid(&refused),
+        "a refused local SAM port must not rotate the shared persistent session: {refused}"
     );
     assert!(
         matches!(refused, NetError::SamIo { operation: "dial", ref source }
@@ -33,12 +33,12 @@ async fn refused_local_sam_dial_is_not_a_dead_session() {
         command: "stream",
         result: SamResult::CantReachPeer,
     };
-    assert!(!session_dead(&reply));
+    assert!(!session_invalid(&reply));
     let invalid = NetError::SamStatus {
         command: "stream",
         result: SamResult::InvalidId,
     };
-    assert!(session_dead(&invalid));
+    assert!(session_invalid(&invalid));
 }
 
 use std::collections::HashSet;
@@ -82,16 +82,12 @@ async fn i2p_sam_hello_carries_its_newline() {
     server.await.unwrap();
 }
 
-async fn fake_sam(
-    ok_hello: bool,
-    dest_log: Arc<Mutex<Vec<String>>>,
-) -> (SocketAddr, Arc<Mutex<HashSet<String>>>) {
+async fn fake_sam(ok_hello: bool, dest_log: Arc<Mutex<Vec<String>>>) -> SocketAddr {
     fake_sam_opts(
         ok_hello,
         dest_log,
         Arc::new(Mutex::new(0)),
         Arc::new(Mutex::new(0)),
-        false,
         Arc::new(Mutex::new(0)),
     )
     .await
@@ -102,9 +98,8 @@ async fn fake_sam_opts(
     dest_log: Arc<Mutex<Vec<String>>>,
     stream_drops: Arc<Mutex<usize>>,
     forward_drops: Arc<Mutex<usize>>,
-    rst_unknown: bool,
     forward_rst: Arc<Mutex<usize>>,
-) -> (SocketAddr, Arc<Mutex<HashSet<String>>>) {
+) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let live = Arc::new(Mutex::new(HashSet::new()));
@@ -119,7 +114,6 @@ async fn fake_sam_opts(
             let drops = Arc::clone(&stream_drops);
             let fwd_drops = Arc::clone(&forward_drops);
             let ok = ok_hello;
-            let rst = rst_unknown;
             let fwd_rst = Arc::clone(&forward_rst);
             tokio::spawn(async move {
                 let mut created_id: Option<String> = None;
@@ -199,35 +193,6 @@ async fn fake_sam_opts(
                         let known = live.lock().unwrap().contains(id);
                         if known {
                             let _ = write_line(&mut s, "STREAM STATUS RESULT=OK").await;
-                        } else if rst {
-                            // i2pd drops the SAM socket instead of INVALID_ID
-                            // when the session is already gone.
-                            #[cfg(unix)]
-                            {
-                                if let Ok(std) = s.into_std() {
-                                    use std::os::fd::AsRawFd;
-                                    let linger = libc::linger {
-                                        l_onoff: 1,
-                                        l_linger: 0,
-                                    };
-                                    // SAFETY: fd is the accepted SAM socket; SO_LINGER 0 resets it.
-                                    unsafe {
-                                        libc::setsockopt(
-                                            std.as_raw_fd(),
-                                            libc::SOL_SOCKET,
-                                            libc::SO_LINGER,
-                                            &linger as *const libc::linger as *const libc::c_void,
-                                            std::mem::size_of::<libc::linger>() as libc::socklen_t,
-                                        );
-                                    }
-                                }
-                                return;
-                            }
-                            #[cfg(not(unix))]
-                            {
-                                let _ = rst;
-                                let _ = write_line(&mut s, "STREAM STATUS RESULT=INVALID_ID").await;
-                            }
                         } else {
                             let _ = write_line(&mut s, "STREAM STATUS RESULT=INVALID_ID").await;
                         }
@@ -242,7 +207,7 @@ async fn fake_sam_opts(
             });
         }
     });
-    (addr, live)
+    addr
 }
 
 fn stream_lines(log: &Arc<Mutex<Vec<String>>>, prefix: &str) -> Vec<String> {
@@ -258,12 +223,11 @@ fn stream_lines(log: &Arc<Mutex<Vec<String>>>, prefix: &str) -> Vec<String> {
 async fn i2p_sam_stream_connect_retries_early_eof() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let drops = Arc::new(Mutex::new(2));
-    let (addr, _live) = fake_sam_opts(
+    let addr = fake_sam_opts(
         true,
         Arc::clone(&log),
         drops,
         Arc::new(Mutex::new(0)),
-        false,
         Arc::new(Mutex::new(0)),
     )
     .await;
@@ -278,12 +242,11 @@ async fn i2p_sam_stream_connect_retries_early_eof() {
 async fn i2p_sam_stream_forward_retries_early_eof() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let drops = Arc::new(Mutex::new(2));
-    let (addr, _live) = fake_sam_opts(
+    let addr = fake_sam_opts(
         true,
         Arc::clone(&log),
         Arc::new(Mutex::new(0)),
         drops,
-        false,
         Arc::new(Mutex::new(0)),
     )
     .await;
@@ -302,12 +265,11 @@ async fn i2p_sam_stream_forward_retries_early_eof() {
 #[tokio::test]
 async fn i2p_sam_forward_recreates_session_on_reset() {
     let log = Arc::new(Mutex::new(Vec::new()));
-    let (addr, _live) = fake_sam_opts(
+    let addr = fake_sam_opts(
         true,
         Arc::clone(&log),
         Arc::new(Mutex::new(0)),
         Arc::new(Mutex::new(0)),
-        false,
         Arc::new(Mutex::new(1)),
     )
     .await;
@@ -351,7 +313,7 @@ fn rst_sam_socket(s: TcpStream) {
 #[tokio::test]
 async fn i2p_sam_stream_connect_fake() {
     let log = Arc::new(Mutex::new(Vec::new()));
-    let (addr, _live) = fake_sam(true, Arc::clone(&log)).await;
+    let addr = fake_sam(true, Arc::clone(&log)).await;
     let sam = I2pSam::connect(addr, SAM_RETRY_TEST).await.unwrap();
     let dest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.b32.i2p";
     sam.stream_connect(dest).await.unwrap();
@@ -367,7 +329,7 @@ async fn i2p_sam_stream_connect_fake() {
         assert!(!g.to_ascii_uppercase().contains("SILENT=TRUE"), "{g}");
     }
 
-    let (bad, _live) = fake_sam(false, Arc::new(Mutex::new(Vec::new()))).await;
+    let bad = fake_sam(false, Arc::new(Mutex::new(Vec::new()))).await;
     let err = match I2pSam::connect(bad, SAM_RETRY_TEST).await {
         Err(e) => e,
         Ok(_) => panic!("bad HELLO must fail"),
@@ -384,7 +346,7 @@ async fn dial_i2p_uses_sam() {
     let _gate = INSTALL_GATE.lock().await;
     clear_installed();
     let log = Arc::new(Mutex::new(Vec::new()));
-    let (addr, _live) = fake_sam(true, Arc::clone(&log)).await;
+    let addr = fake_sam(true, Arc::clone(&log)).await;
     let sam = I2pSam::connect(addr, SAM_RETRY_TEST).await.unwrap();
     let peer = rbitcoin_net::NetAddr::I2p {
         dest: [0u8; 32],
@@ -402,9 +364,9 @@ async fn dial_i2p_uses_sam() {
 }
 
 #[tokio::test]
-async fn i2p_accept_incoming_forwards_to_loopback() {
+async fn wallet_i2p_persistent_destination_forwards_to_loopback() {
     let log = Arc::new(Mutex::new(Vec::new()));
-    let (addr, _live) = fake_sam(true, Arc::clone(&log)).await;
+    let addr = fake_sam(true, Arc::clone(&log)).await;
     let dir = std::env::temp_dir().join(format!(
         "rbtc-i2p-{}-{}",
         std::process::id(),
@@ -413,7 +375,7 @@ async fn i2p_accept_incoming_forwards_to_loopback() {
             .unwrap()
             .as_nanos()
     ));
-    let dest_path = dir.join("i2p").join("p2p.priv");
+    let dest_path = dir.join("i2p").join("electrum.priv");
     let mut sam = I2pSam::connect_persistent(addr, &dest_path, SAM_RETRY_TEST)
         .await
         .unwrap();
@@ -457,121 +419,6 @@ async fn i2p_accept_incoming_forwards_to_loopback() {
         "{creates:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn i2p_sam_reconnects_after_invalid_id() {
-    let _gate = INSTALL_GATE.lock().await;
-    clear_installed();
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let (addr, live) = fake_sam(true, Arc::clone(&log)).await;
-    let sam = I2pSam::connect(addr, SAM_RETRY_TEST).await.unwrap();
-    let _keeper = I2pKeeper::spawn(sam, I2pRole::Dial, FAST);
-    let peer = rbitcoin_net::NetAddr::I2p {
-        dest: [0u8; 32],
-        port: 8333,
-    };
-    rbitcoin_net::socks::Dialer::Direct
-        .connect_net(peer)
-        .await
-        .unwrap();
-    assert_eq!(stream_lines(&log, "SESSION CREATE").len(), 1);
-
-    live.lock().unwrap().clear();
-    rbitcoin_net::socks::Dialer::Direct
-        .connect_net(peer)
-        .await
-        .expect("SAM INVALID_ID must recreate the session and retry");
-    let creates = stream_lines(&log, "SESSION CREATE");
-    assert_eq!(creates.len(), 2, "{creates:?}");
-    assert!(
-        creates[1].contains(&format!("DESTINATION={FAKE_DEST}")),
-        "{}",
-        creates[1]
-    );
-
-    rbitcoin_net::socks::Dialer::Direct
-        .connect_net(peer)
-        .await
-        .unwrap();
-    assert_eq!(
-        stream_lines(&log, "SESSION CREATE").len(),
-        2,
-        "published dialer must keep the new session id"
-    );
-    clear_installed();
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn i2p_sam_recreates_session_when_router_resets_stream() {
-    let _gate = INSTALL_GATE.lock().await;
-    clear_installed();
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let (addr, live) = fake_sam_opts(
-        true,
-        Arc::clone(&log),
-        Arc::new(Mutex::new(0)),
-        Arc::new(Mutex::new(0)),
-        true,
-        Arc::new(Mutex::new(0)),
-    )
-    .await;
-    let sam = I2pSam::connect(addr, SAM_RETRY_TEST).await.unwrap();
-    let _keeper = I2pKeeper::spawn(sam, I2pRole::Dial, FAST);
-    let peer = rbitcoin_net::NetAddr::I2p {
-        dest: [0u8; 32],
-        port: 0,
-    };
-    rbitcoin_net::socks::Dialer::Direct
-        .connect_net(peer)
-        .await
-        .unwrap();
-    assert_eq!(stream_lines(&log, "SESSION CREATE").len(), 1);
-
-    live.lock().unwrap().clear();
-    rbitcoin_net::socks::Dialer::Direct
-        .connect_net(peer)
-        .await
-        .expect("SAM reset must recreate the session and retry");
-    let creates = stream_lines(&log, "SESSION CREATE");
-    assert_eq!(creates.len(), 2, "{creates:?}");
-    assert_eq!(
-        stream_lines(&log, "STREAM CONNECT").len(),
-        3,
-        "a reset returns without another connect on the dead session"
-    );
-    clear_installed();
-}
-
-#[tokio::test]
-async fn i2p_sam_recreate_restores_forward() {
-    let _gate = INSTALL_GATE.lock().await;
-    clear_installed();
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let (addr, live) = fake_sam(true, Arc::clone(&log)).await;
-    let mut sam = I2pSam::connect(addr, SAM_RETRY_TEST).await.unwrap();
-    sam.stream_forward(18444).await.unwrap();
-    let _keeper = I2pKeeper::spawn(sam, I2pRole::Dial, FAST);
-    let peer = rbitcoin_net::NetAddr::I2p {
-        dest: [0u8; 32],
-        port: 0,
-    };
-    rbitcoin_net::socks::Dialer::Direct
-        .connect_net(peer)
-        .await
-        .unwrap();
-    assert_eq!(stream_lines(&log, "STREAM FORWARD").len(), 1);
-    live.lock().unwrap().clear();
-    rbitcoin_net::socks::Dialer::Direct
-        .connect_net(peer)
-        .await
-        .expect("INVALID_ID must recreate the session");
-    let fw = stream_lines(&log, "STREAM FORWARD");
-    assert_eq!(fw.len(), 2, "dropped session must FORWARD again: {fw:?}");
-    assert!(fw[1].contains("PORT=18444"), "{}", fw[1]);
-    assert!(fw[1].contains("SILENT=true"), "{}", fw[1]);
-    clear_installed();
 }
 
 #[test]
@@ -628,8 +475,8 @@ fn i2p_addr_hashes_public_destination_only() {
 fn sam_errors_classify_socket_kinds_and_router_results() {
     use std::io::ErrorKind;
     let io = NetError::Io(std::io::Error::other("sam io"));
-    assert!(session_dead(&io));
-    assert!(session_dead(&NetError::Disconnected));
+    assert!(!session_invalid(&io));
+    assert!(!session_invalid(&NetError::Disconnected));
     assert!(sam_retry(&io));
     assert!(sam_retry(&NetError::Disconnected));
     assert!(stream_retry(&io));
@@ -806,19 +653,6 @@ async fn stream_status_error_is_not_retried() {
         "a forward status error is returned, not slept on"
     );
     assert!(err.to_string().contains("i2p sam forward"), "{err}");
-}
-
-#[tokio::test]
-async fn clear_installed_drops_the_dialer() {
-    let _gate = INSTALL_GATE.lock().await;
-    let router = FakeRouter::start().await;
-    let sam = I2pSam::connect_session(router.addr, Some(FAKE_DEST), SAM_RETRY_TEST)
-        .await
-        .unwrap();
-    let _keeper = I2pKeeper::spawn(sam, I2pRole::Dial, FAST);
-    assert!(installed().is_ok());
-    clear_installed();
-    assert!(installed().is_err(), "clear_installed drops the dialer");
 }
 
 #[test]
@@ -1009,8 +843,6 @@ struct FakeRouter {
     live: Arc<Mutex<HashSet<String>>>,
     generation: Arc<tokio::sync::watch::Sender<u64>>,
     up: Arc<std::sync::atomic::AtomicBool>,
-    refuse_creates: Arc<std::sync::atomic::AtomicBool>,
-    refuse_streams: Arc<std::sync::atomic::AtomicBool>,
     flaps: Arc<std::sync::atomic::AtomicUsize>,
     created_at: Arc<Mutex<Vec<tokio::time::Instant>>>,
     turned_away_at: Arc<Mutex<Vec<tokio::time::Instant>>>,
@@ -1026,8 +858,6 @@ impl FakeRouter {
         let live = Arc::new(Mutex::new(HashSet::new()));
         let generation = Arc::new(tokio::sync::watch::Sender::new(0u64));
         let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let refuse_creates = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let refuse_streams = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flaps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let created_at = Arc::new(Mutex::new(Vec::new()));
         let turned_away_at = Arc::new(Mutex::new(Vec::new()));
@@ -1044,8 +874,6 @@ impl FakeRouter {
             Arc::clone(&up),
             Arc::clone(&flaps),
         );
-        let (refuse_create_a, refuse_stream_a) =
-            (Arc::clone(&refuse_creates), Arc::clone(&refuse_streams));
         tokio::spawn(async move {
             while let Ok((mut s, _)) = listener.accept().await {
                 if !up_a.load(Ordering::SeqCst) {
@@ -1055,12 +883,11 @@ impl FakeRouter {
                 }
                 let (log, live) = (Arc::clone(&log_a), Arc::clone(&live_a));
                 let (generation, flap) = (Arc::clone(&gen_a), Arc::clone(&flap_a));
-                let (refuse_create, refuse_stream) =
-                    (Arc::clone(&refuse_create_a), Arc::clone(&refuse_stream_a));
                 let (created, seen) = (Arc::clone(&created_a), Arc::clone(&seen_a));
                 let mut restarted = gen_a.subscribe();
                 restarted.borrow_and_update();
                 tokio::spawn(async move {
+                    let mut forward_pong = None;
                     loop {
                         let line = tokio::select! {
                             line = read_line(&mut s) => match line {
@@ -1074,15 +901,18 @@ impl FakeRouter {
                             let _ = write_line(&mut s, "HELLO REPLY RESULT=OK VERSION=3.1").await;
                             continue;
                         }
+                        if up.starts_with("PONG FORWARD ") {
+                            if forward_pong.as_deref() != Some(line.as_str()) {
+                                break;
+                            }
+                            log.lock().unwrap().push(line);
+                            continue;
+                        }
                         log.lock().unwrap().push(line.clone());
                         let id = sam_kv(&line, "ID").unwrap_or("").to_string();
                         if up.starts_with("SESSION CREATE") {
                             created.lock().unwrap().push(tokio::time::Instant::now());
                             seen.notify_one();
-                            if refuse_create.load(Ordering::SeqCst) {
-                                let _ = write_line(&mut s, "SESSION STATUS RESULT=I2P_ERROR").await;
-                                continue;
-                            }
                             live.lock().unwrap().insert(id);
                             let dest = sam_kv(&line, "DESTINATION").unwrap_or("TRANSIENT");
                             let dest = if dest.eq_ignore_ascii_case("TRANSIENT") {
@@ -1095,22 +925,22 @@ impl FakeRouter {
                                 &format!("SESSION STATUS RESULT=OK DESTINATION={dest}"),
                             )
                             .await;
-                        } else if up.starts_with("STREAM CONNECT")
-                            && refuse_stream.load(Ordering::SeqCst)
-                        {
-                            let _ = write_line(&mut s, "STREAM STATUS RESULT=I2P_ERROR").await;
-                            break;
                         } else if live.lock().unwrap().contains(&id) {
                             let _ = write_line(&mut s, "STREAM STATUS RESULT=OK").await;
-                            if up.starts_with("STREAM FORWARD")
-                                && flap
-                                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                                        n.checked_sub(1)
-                                    })
-                                    .is_ok()
+                            if !up.starts_with("STREAM FORWARD") {
+                                continue;
+                            }
+                            if flap
+                                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                                    n.checked_sub(1)
+                                })
+                                .is_ok()
                             {
                                 live.lock().unwrap().clear();
                                 generation.send_modify(|g| *g += 1);
+                            } else {
+                                forward_pong = Some(format!("PONG forward {id}"));
+                                let _ = write_line(&mut s, &format!("PING forward {id}")).await;
                             }
                         } else {
                             let _ = write_line(&mut s, "STREAM STATUS RESULT=INVALID_ID").await;
@@ -1126,8 +956,6 @@ impl FakeRouter {
             live,
             generation,
             up,
-            refuse_creates,
-            refuse_streams,
             flaps,
             created_at,
             turned_away_at,
@@ -1146,6 +974,18 @@ impl FakeRouter {
 
     fn lines(&self, prefix: &str) -> Vec<String> {
         stream_lines(&self.log, prefix)
+    }
+
+    async fn forward_ack(&self, session_id: &str) {
+        let expected = format!("PONG forward {session_id}");
+        let started = std::time::Instant::now();
+        while !self.lines("PONG").iter().any(|line| line == &expected) {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "the restored wallet forward answers its keepalive"
+            );
+            tokio::task::yield_now().await;
+        }
     }
 }
 
@@ -1169,129 +1009,32 @@ async fn forwarding_session(router: &FakeRouter) -> I2pSam {
 }
 
 #[tokio::test]
-async fn a_live_session_does_not_rebuild_on_i2p_error() {
-    use std::sync::atomic::Ordering;
-    let _gate = INSTALL_GATE.lock().await;
-    clear_installed();
-    let router = FakeRouter::start().await;
-    let sam = I2pSam::connect_session(router.addr, Some(FAKE_DEST), SAM_RETRY_TEST)
-        .await
-        .unwrap();
-    let _keeper = I2pKeeper::spawn(sam, I2pRole::Dial, FAST);
-    router.refuse_streams.store(true, Ordering::SeqCst);
-    let peer = rbitcoin_net::NetAddr::I2p {
-        dest: [0u8; 32],
-        port: 0,
-    };
-    let err = rbitcoin_net::socks::Dialer::Direct
-        .connect_net(peer)
-        .await
-        .expect_err("I2P_ERROR");
-    assert!(
-        err.to_string().to_ascii_uppercase().contains("I2P_ERROR"),
-        "{err}"
-    );
-    let creates = router.lines("SESSION CREATE");
-    assert_eq!(
-        creates.len(),
-        1,
-        "a reachable session is not rebuilt: {creates:?}"
-    );
-    clear_installed();
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_failed_rebuild_from_a_dead_dial_waits_the_backoff() {
-    use std::sync::atomic::Ordering;
-    let _gate = INSTALL_GATE.lock().await;
-    clear_installed();
-    let router = FakeRouter::start().await;
-    let sam = I2pSam::connect_session(router.addr, Some(FAKE_DEST), SAM_RETRY_TEST)
-        .await
-        .unwrap();
-    let backoff = I2pBackoff {
-        first: STEP,
-        max: STEP * 10,
-    };
-    let _keeper = I2pKeeper::spawn(sam, I2pRole::Dial, backoff);
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-    router.live.lock().unwrap().clear();
-    router.refuse_creates.store(true, Ordering::SeqCst);
-    let peer = rbitcoin_net::NetAddr::I2p {
-        dest: [0u8; 32],
-        port: 0,
-    };
-    let _ = rbitcoin_net::socks::Dialer::Direct.connect_net(peer).await;
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(
-        router.created_at.lock().unwrap().len(),
-        2,
-        "a failed rebuild must wait before the next try"
-    );
-    tokio::time::advance(STEP).await;
-    let created = tries(&router, &router.created_at, 3).await;
-    assert_eq!(created.len(), 3);
-    clear_installed();
-}
-
-#[tokio::test]
-async fn a_dial_on_a_forgotten_session_rebuilds_it_once() {
-    let _gate = INSTALL_GATE.lock().await;
-    clear_installed();
-    let router = FakeRouter::start().await;
-    let sam = I2pSam::connect_session(router.addr, Some(FAKE_DEST), SAM_RETRY_TEST)
-        .await
-        .unwrap();
-    let _keeper = I2pKeeper::spawn(sam, I2pRole::Dial, FAST);
-    let peer = rbitcoin_net::NetAddr::I2p {
-        dest: [0u8; 32],
-        port: 0,
-    };
-    rbitcoin_net::socks::Dialer::Direct
-        .connect_net(peer)
-        .await
-        .unwrap();
-
-    router.live.lock().unwrap().clear();
-    rbitcoin_net::socks::Dialer::Direct
-        .connect_net(peer)
-        .await
-        .expect("INVALID_ID makes the keeper rebuild the session, then the dial retries");
-    rbitcoin_net::socks::Dialer::Direct
-        .connect_net(peer)
-        .await
-        .unwrap();
-    let creates = router.lines("SESSION CREATE");
-    assert_eq!(creates.len(), 2, "one rebuild: {creates:?}");
-    assert!(
-        creates[1].contains(&format!("DESTINATION={FAKE_DEST}")),
-        "{}",
-        creates[1]
-    );
-    clear_installed();
-}
-
-#[tokio::test]
-async fn a_wallet_i2p_session_comes_back_without_a_dialer() {
-    let _gate = INSTALL_GATE.lock().await;
-    clear_installed();
+async fn a_wallet_i2p_session_recovers_its_destination_and_forward() {
     let router = FakeRouter::start().await;
     let sam = forwarding_session(&router).await;
-    let _keeper = I2pKeeper::spawn(sam, I2pRole::Wallet, FAST);
+    let _keeper = I2pKeeper::spawn_wallet(sam, FAST);
     router.restart();
     wait_for("the wallet forward is set up again", || {
         router.lines("STREAM FORWARD").len() == 2
     })
     .await;
+    let creates = router.lines("SESSION CREATE");
+    assert_eq!(creates.len(), 2, "{creates:?}");
     assert!(
-        installed().is_err(),
-        "a wallet session is not the dial session"
+        creates[1].contains(&format!("DESTINATION={FAKE_DEST}")),
+        "{}",
+        creates[1]
     );
-    clear_installed();
+    let restored = sam_kv(&creates[1], "ID").unwrap();
+    router.forward_ack(restored).await;
+    let forwards = router.lines("STREAM FORWARD");
+    assert!(
+        forwards[1].contains(&format!("ID={restored}")),
+        "{forwards:?}"
+    );
+    assert!(forwards[1].contains("PORT=18444"), "{forwards:?}");
+    assert!(forwards[1].contains("HOST=127.0.0.1"), "{forwards:?}");
+    assert!(forwards[1].contains("SILENT=true"), "{forwards:?}");
 }
 
 #[test]
@@ -1342,15 +1085,13 @@ fn steps(from: u32, to: u32) -> Vec<std::time::Duration> {
 
 #[tokio::test(start_paused = true)]
 async fn a_flapping_session_waits_one_step_longer_each_time() {
-    let _gate = INSTALL_GATE.lock().await;
-    clear_installed();
     let router = FakeRouter::start().await;
     let sam = forwarding_session(&router).await;
     let backoff = I2pBackoff {
         first: STEP,
         max: std::time::Duration::from_secs(3),
     };
-    let _keeper = I2pKeeper::spawn(sam, I2pRole::Dial, backoff);
+    let _keeper = I2pKeeper::spawn_wallet(sam, backoff);
     router
         .flaps
         .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
@@ -1358,40 +1099,34 @@ async fn a_flapping_session_waits_one_step_longer_each_time() {
     router.restart();
     let created = tries(&router, &router.created_at, 6).await;
     assert_eq!(gaps(restart, &created[1..]), steps(1, 5));
-    clear_installed();
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_router_that_stays_down_is_tried_one_step_later_each_time() {
-    let _gate = INSTALL_GATE.lock().await;
-    clear_installed();
     let router = FakeRouter::start().await;
     let sam = forwarding_session(&router).await;
     let backoff = I2pBackoff {
         first: STEP,
         max: std::time::Duration::from_secs(3),
     };
-    let _keeper = I2pKeeper::spawn(sam, I2pRole::Dial, backoff);
+    let _keeper = I2pKeeper::spawn_wallet(sam, backoff);
     router.set_up(false);
     let restart = tokio::time::Instant::now();
     router.restart();
     let turned_away = tries(&router, &router.turned_away_at, 5).await;
     assert_eq!(gaps(restart, &turned_away), steps(1, 5));
-    clear_installed();
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_session_that_stayed_up_starts_the_wait_again_and_flaps_grow_it() {
     use std::sync::atomic::Ordering;
-    let _gate = INSTALL_GATE.lock().await;
-    clear_installed();
     let router = FakeRouter::start().await;
     let sam = forwarding_session(&router).await;
     let backoff = I2pBackoff {
         first: STEP,
         max: STEP * 10,
     };
-    let _keeper = I2pKeeper::spawn(sam, I2pRole::Dial, backoff);
+    let _keeper = I2pKeeper::spawn_wallet(sam, backoff);
 
     router.flaps.store(2, Ordering::SeqCst);
     let first_restart = tokio::time::Instant::now();
@@ -1401,9 +1136,7 @@ async fn a_session_that_stayed_up_starts_the_wait_again_and_flaps_grow_it() {
     let kept = sam_kv(&router.lines("SESSION CREATE")[3], "ID")
         .unwrap()
         .to_string();
-    while installed().ok().map(|d| d.session_id) != Some(kept.clone()) {
-        tokio::task::yield_now().await;
-    }
+    router.forward_ack(&kept).await;
 
     tokio::time::advance(backoff.max).await;
     router.flaps.store(2, Ordering::SeqCst);
@@ -1415,7 +1148,6 @@ async fn a_session_that_stayed_up_starts_the_wait_again_and_flaps_grow_it() {
         steps(1, 3),
         "a session that stayed up starts the wait again; the flaps after it grow it"
     );
-    clear_installed();
 }
 
 #[test]
@@ -1438,43 +1170,4 @@ fn a_loss_sleeps_the_current_wait_unless_the_session_stayed_up() {
         core.first,
         "a session that stayed up the longest wait starts again at 1s"
     );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_session_rebuilt_for_a_dial_counts_as_new() {
-    use std::sync::atomic::Ordering;
-    let _gate = INSTALL_GATE.lock().await;
-    clear_installed();
-    let router = FakeRouter::start().await;
-    let sam = forwarding_session(&router).await;
-    let backoff = I2pBackoff {
-        first: STEP,
-        max: STEP * 10,
-    };
-    let _keeper = I2pKeeper::spawn(sam, I2pRole::Dial, backoff);
-    for _ in 0..4 {
-        tokio::task::yield_now().await;
-    }
-    tokio::time::advance(backoff.max).await;
-
-    router.live.lock().unwrap().clear();
-    let peer = rbitcoin_net::NetAddr::I2p {
-        dest: [0u8; 32],
-        port: 0,
-    };
-    rbitcoin_net::socks::Dialer::Direct
-        .connect_net(peer)
-        .await
-        .expect("the dial rebuilds the forgotten session");
-
-    router.flaps.store(1, Ordering::SeqCst);
-    let restart = tokio::time::Instant::now();
-    router.restart();
-    let created = tries(&router, &router.created_at, 4).await;
-    assert_eq!(
-        gaps(restart, &created[2..]),
-        steps(2, 3),
-        "the session the dial rebuilt is new, so losing it keeps the grown wait"
-    );
-    clear_installed();
 }

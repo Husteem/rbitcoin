@@ -91,6 +91,18 @@ pub struct NetProxies {
 pub struct PeerConnection {
     pub stream: TcpStream,
     pub local: crate::NetAddr,
+    pub session: Option<crate::i2p_sam::I2pSession>,
+}
+
+impl PeerConnection {
+    fn tcp(stream: TcpStream) -> Result<Self, NetError> {
+        let local = crate::NetAddr::from_socket(stream.local_addr()?);
+        Ok(Self {
+            stream,
+            local,
+            session: None,
+        })
+    }
 }
 
 impl NetProxies {
@@ -233,12 +245,12 @@ impl Dialer {
         }
     }
 
-    pub async fn connect_domain(&self, host: &str, port: u16) -> Result<TcpStream, NetError> {
+    pub async fn connect_domain(&self, host: &str, port: u16) -> Result<PeerConnection, NetError> {
         if host.ends_with(".onion") || host.ends_with(".b32.i2p") {
             let addr: crate::NetAddr = format!("{host}:{port}").parse()?;
             return self.connect_net(addr).await;
         }
-        match self {
+        let stream = match self {
             Dialer::Direct => {
                 let mut addrs = tokio::net::lookup_host((host, port)).await?;
                 let addr = addrs.next().ok_or(NetError::Protocol("dns lookup empty"))?;
@@ -253,12 +265,13 @@ impl Dialer {
                 let Some(proxy) = proxy else {
                     let mut addrs = tokio::net::lookup_host((host, port)).await?;
                     let addr = addrs.next().ok_or(NetError::Protocol("dns lookup empty"))?;
-                    return self.connect(addr).await;
+                    return self.connect_peer(crate::NetAddr::from_socket(addr)).await;
                 };
                 let creds = Self::dial_creds(*randomize, shared_creds.as_ref());
                 socks5_connect_domain(*proxy, host, port, creds.as_ref()).await
             }
-        }
+        }?;
+        PeerConnection::tcp(stream)
     }
 
     pub async fn connect_isolated_net(&self, addr: crate::NetAddr) -> Result<TcpStream, NetError> {
@@ -287,10 +300,8 @@ impl Dialer {
         }
     }
 
-    pub async fn connect_net(&self, addr: crate::NetAddr) -> Result<TcpStream, NetError> {
-        self.connect_peer(addr)
-            .await
-            .map(|connection| connection.stream)
+    pub async fn connect_net(&self, addr: crate::NetAddr) -> Result<PeerConnection, NetError> {
+        self.connect_peer(addr).await
     }
 
     /// Dial a peer while retaining the authenticated SAM source when present.
@@ -318,14 +329,14 @@ impl Dialer {
                 return Ok(PeerConnection {
                     stream: connection.stream,
                     local: connection.local,
+                    session: connection.session,
                 });
             }
             crate::NetAddr::Cjdns { ip, port } => {
                 Ok(TcpStream::connect(SocketAddr::from((ip, port))).await?)
             }
         }?;
-        let local = crate::NetAddr::from_socket(stream.local_addr()?);
-        Ok(PeerConnection { stream, local })
+        PeerConnection::tcp(stream)
     }
 }
 

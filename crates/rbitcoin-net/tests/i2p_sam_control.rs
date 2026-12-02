@@ -1,4 +1,4 @@
-use rbitcoin_net::i2p_sam::{I2pBackoff, I2pKeeper, I2pRole, I2pSam, SamControl, SAM_RETRY_TEST};
+use rbitcoin_net::i2p_sam::{I2pBackoff, I2pKeeper, I2pSam, SamControl, SAM_RETRY_TEST};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -97,7 +97,7 @@ async fn wallet_control_answers_keepalives_without_rebuilding() {
     let sam = I2pSam::connect_session(addr, Some("wallet-key"), SAM_RETRY_TEST)
         .await
         .unwrap();
-    let _keeper = I2pKeeper::spawn(sam, I2pRole::Wallet, I2pBackoff::CORE);
+    let _keeper = I2pKeeper::spawn_wallet(sam, I2pBackoff::CORE);
     begin.send(()).unwrap();
     let mut held_control = server.await.unwrap();
     held_control.write_all(b"PING final\n").await.unwrap();

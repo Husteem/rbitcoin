@@ -2299,6 +2299,8 @@ pub struct PeerHub {
     tor_wallet_onions: Mutex<Vec<(String, u16)>>,
     tor_onions_down: AtomicBool,
     pub p2p_i2p: Mutex<Option<crate::NetAddr>>,
+    /// Currently owned transient sources. Entries leave with their SAM session.
+    active_i2p: Arc<Mutex<HashMap<[u8; 32], usize>>>,
     p2p_i2p_down: AtomicBool,
     /// P2P listen port used with advertised external IPs.
     pub listen_port: AtomicU16,
@@ -2414,12 +2416,13 @@ pub fn addr_sample_seed(bind: SocketAddr, now: u64) -> u64 {
 #[doc(hidden)]
 pub const MAX_DISCOVERED_IPS: usize = 8;
 
-/// This node's own announced addresses. A peer can gossip one back into
+/// This node's own addresses. A peer can gossip one back into
 /// addrman or relay it in `addrv2`; neither a `getaddr` reply nor the relay
 /// fan-out passes one on, so it never crosses to a link of another network.
 pub(crate) struct OwnAddrs {
     onions: Vec<[u8; 32]>,
     i2p: Option<crate::NetAddr>,
+    active_i2p: Arc<Mutex<HashMap<[u8; 32], usize>>>,
     ips: Vec<IpAddr>,
     discovered: Vec<SocketAddr>,
 }
@@ -2430,6 +2433,11 @@ impl OwnAddrs {
             crate::NetAddr::Onion { pk, .. } => self.onions.contains(&pk),
             crate::NetAddr::I2p { dest, .. } => {
                 matches!(self.i2p, Some(crate::NetAddr::I2p { dest: own, .. }) if own == dest)
+                    || self
+                        .active_i2p
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains_key(&dest)
             }
             crate::NetAddr::Ip(sock) => {
                 let canon = SocketAddr::new(sock.ip().to_canonical(), sock.port());
@@ -2610,6 +2618,7 @@ impl PeerHub {
             tor_wallet_onions: Mutex::new(Vec::new()),
             tor_onions_down: AtomicBool::new(false),
             p2p_i2p: Mutex::new(None),
+            active_i2p: Arc::new(Mutex::new(HashMap::new())),
             p2p_i2p_down: AtomicBool::new(false),
             listen_port: AtomicU16::new(0),
             tor_only_public_port: AtomicU16::new(0),
@@ -3186,6 +3195,29 @@ impl PeerHub {
         }
     }
 
+    pub(crate) fn retain_i2p_source(&self, addr: crate::NetAddr) {
+        if let crate::NetAddr::I2p { dest, .. } = addr {
+            *self
+                .active_i2p
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(dest)
+                .or_default() += 1;
+        }
+    }
+
+    pub(crate) fn release_i2p_source(&self, addr: crate::NetAddr) {
+        if let crate::NetAddr::I2p { dest, .. } = addr {
+            let mut active = self.active_i2p.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = active.get_mut(&dest) {
+                *count -= 1;
+                if *count == 0 {
+                    active.remove(&dest);
+                }
+            }
+        }
+    }
+
     /// Whether `addr` is one of this node's own addresses, which `getaddr`
     /// and `addrv2` relay never pass on.
     #[doc(hidden)]
@@ -3217,6 +3249,7 @@ impl PeerHub {
         OwnAddrs {
             onions,
             i2p: self.p2p_i2p(),
+            active_i2p: self.active_i2p.clone(),
             ips: external.iter().filter_map(ExternalEndpoint::ip).collect(),
             discovered: self
                 .discovered

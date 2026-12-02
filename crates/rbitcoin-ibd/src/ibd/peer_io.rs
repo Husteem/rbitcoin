@@ -1278,7 +1278,9 @@ pub async fn spawn_peer(
             return Err(NetError::Consensus(msg));
         }
     }
-    let stream = dialer.connect_net(addr).await?;
+    let connection = dialer.connect_peer(addr).await?;
+    let session = connection.session;
+    let stream = connection.stream;
     let version_socket = addr
         .socket_addr()
         .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], addr.port())));
@@ -1325,6 +1327,7 @@ pub async fn spawn_peer(
     // Drop / stall disconnect) must abort both children — plain JoinHandle drop
     // only detaches.
     let task = tokio::spawn(async move {
+        let _sam_session = session;
         // Reader first: Core pipelines sendheaders/sendcmpct/… right after verack.
         // July 18 cold-start worked with **no** post-handshake getaddr/sendaddrv2
         // before getheaders; those writes raced Core's pipeline and peers closed

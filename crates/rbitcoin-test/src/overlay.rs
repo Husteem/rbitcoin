@@ -495,10 +495,12 @@ pub use crate::i2p_dest::i2p_b32_from_dest;
 
 pub async fn socks_http_get(proxy: SocketAddr, host: &str, port: u16, path: &str) -> (u16, String) {
     let dialer = rbitcoin_net::Dialer::socks(proxy, true);
-    let mut stream = dialer
+    let connection = dialer
         .connect_domain(host, port)
         .await
         .unwrap_or_else(|e| panic!("SOCKS {host}:{port}: {e}"));
+    let _sam_session = connection.session;
+    let mut stream = connection.stream;
     let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut buf = Vec::new();
@@ -526,10 +528,12 @@ pub async fn socks_electrum_rpc(
     params: Value,
 ) -> Value {
     let dialer = rbitcoin_net::Dialer::socks(proxy, true);
-    let mut stream = dialer
+    let connection = dialer
         .connect_domain(host, port)
         .await
         .unwrap_or_else(|e| panic!("SOCKS electrum {host}:{port}: {e}"));
+    let _sam_session = connection.session;
+    let mut stream = connection.stream;
     let req = serde_json::json!({"id":1,"jsonrpc":"2.0","method":method,"params":params})
         .to_string()
         + "\n";

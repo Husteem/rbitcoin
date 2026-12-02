@@ -363,13 +363,17 @@ control health; it does not by itself rotate the session. Incoming retries
 wait one second, then one second longer per failure up to 300 seconds, and
 reset after an accepted connection. Waiting for an incoming peer is normal.
 
-With incoming disabled, outgoing-only I2P retains its shared transient
-session and does not advertise it. Its initial SAM setup can still fail
-startup. `--electrum-i2p` and `--esplora-i2p` retain their separate persistent
+With incoming disabled, each outgoing I2P connection owns a separate
+transient session with one inbound and one outbound tunnel. Its control
+session stays alive through the Bitcoin handshake and peer lifetime, and
+closes on connection failure, cancellation or disconnect. These transient
+destinations are not advertised as listening services. P2P SAM setup is lazy,
+so an unavailable router does not block ordinary RPC startup.
+`--electrum-i2p` and `--esplora-i2p` retain their separate persistent
 destinations and `STREAM FORWARD` paths (`i2p/electrum.priv`,
 `i2p/esplora.priv`). They need `--i2p-sam`, not `--i2p-accept-incoming`, and
-the same `127.0.0.1` reach as the onion switches. Wallet and outgoing-only
-sessions retain their existing recovery rule: rebuild the same destination
+the same `127.0.0.1` reach as the onion switches. Wallet sessions retain
+their existing recovery rule: rebuild the same destination
 and any forward, with the wait growing from 1 to 300 seconds and resetting
 after 300 seconds of uptime.
 

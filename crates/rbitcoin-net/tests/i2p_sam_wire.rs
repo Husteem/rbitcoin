@@ -1,5 +1,5 @@
 use rbitcoin_net::error::NetError;
-use rbitcoin_net::i2p_sam::{hello, session_dead, stream_retry, I2pSam, SAM_RETRY_TEST};
+use rbitcoin_net::i2p_sam::{hello, session_invalid, stream_retry, I2pSam, SAM_RETRY_TEST};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -279,7 +279,7 @@ async fn stream_error_classification_uses_the_result_field() {
         let error = scripted_status(Request::Connect, format!("STREAM STATUS {fields}\n"))
             .await
             .unwrap_err();
-        assert_eq!(session_dead(&error), dead, "{fields}");
+        assert_eq!(session_invalid(&error), dead, "{fields}");
         assert_eq!(stream_retry(&error), retry, "{fields}");
     }
 }
