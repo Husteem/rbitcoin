@@ -49,16 +49,17 @@ pub fn scriptnum_is_minimal(vch: &[u8]) -> bool {
     true
 }
 
+/// An arithmetic operand: at most four bytes.
 pub fn scriptnum_decode(v: &[u8], require_minimal: bool) -> Result<i64, ScriptNumError> {
-    scriptnum_decode_width(v, 4, require_minimal)
+    decode(v, 4, require_minimal)
 }
 
-/// `max_len` 4 is arithmetic; CLTV/CSV use 5 so a full u32 encodes as positive.
-pub fn scriptnum_decode_width(
-    v: &[u8],
-    max_len: usize,
-    require_minimal: bool,
-) -> Result<i64, ScriptNumError> {
+/// A CLTV or CSV operand: at most five bytes, so a full u32 encodes as positive.
+pub fn scriptnum_decode_locktime(v: &[u8], require_minimal: bool) -> Result<i64, ScriptNumError> {
+    decode(v, 5, require_minimal)
+}
+
+fn decode(v: &[u8], max_len: usize, require_minimal: bool) -> Result<i64, ScriptNumError> {
     if v.len() > max_len {
         return Err(ScriptNumError::Overflow);
     }

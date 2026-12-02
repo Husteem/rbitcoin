@@ -4,3 +4,7 @@ Fixed
   panicked on the lowest 64-bit value. It now returns the nine bytes
   Bitcoin Core's `CScriptNum::serialize` returns. No script reaches that
   value: arithmetic operands are at most four bytes.
+- **Script number decoding has two widths.** `scriptnum_decode` reads an
+  arithmetic operand of at most four bytes and `scriptnum_decode_locktime`
+  reads a CLTV or CSV operand of at most five. The free width argument is
+  gone: a width above eight panicked.
