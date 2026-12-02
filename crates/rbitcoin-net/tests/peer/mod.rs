@@ -353,6 +353,20 @@ fn ignored_full_header_batch_does_not_page() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+fn run_on_inv(
+    hub: &ChainHub,
+    tx: &PeerOutTx,
+    follow: &mut PeerFollowState,
+    session: Option<&rbitcoin_net::peers::LivePeer>,
+    items: &[Inventory],
+) -> Result<(), NetError> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(on_inv(hub, tx, follow, session, items))
+}
+
 #[test]
 fn ibd_unknown_block_inv_does_not_getheaders() {
     use bitcoin::p2p::message_blockdata::Inventory;
@@ -363,7 +377,7 @@ fn ibd_unknown_block_inv_does_not_getheaders() {
     let (tx, mut rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
     let unknown = BlockHash::from_byte_array([0x44; 32]);
-    on_inv(&hub, &tx, &mut follow, None, &[Inventory::Block(unknown)]).unwrap();
+    run_on_inv(&hub, &tx, &mut follow, None, &[Inventory::Block(unknown)]).unwrap();
     assert!(
         matches!(
             rx.try_recv().unwrap().expect_msg(),
@@ -378,7 +392,7 @@ fn ibd_unknown_block_inv_does_not_getheaders() {
 
     hub.set_max_tip_age_secs(u64::MAX);
     assert!(!hub.in_ibd());
-    on_inv(
+    run_on_inv(
         &hub,
         &tx,
         &mut follow,
@@ -4721,7 +4735,7 @@ fn inv_of_a_pooled_tx_that_is_also_parked_is_not_requested() {
     let (out_tx, mut rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
     let unknown = bitcoin::Txid::from_byte_array([7; 32]);
-    on_inv(
+    run_on_inv(
         &hub,
         &out_tx,
         &mut follow,
@@ -4734,7 +4748,7 @@ fn inv_of_a_pooled_tx_that_is_also_parked_is_not_requested() {
         vec![Inventory::WitnessTransaction(unknown)],
         "this peer's inv of an unknown tx is requested"
     );
-    on_inv(
+    run_on_inv(
         &hub,
         &out_tx,
         &mut follow,
@@ -4749,7 +4763,7 @@ fn inv_of_a_pooled_tx_that_is_also_parked_is_not_requested() {
         vec![4],
         "an inv of a pooled tx adds no orphan announcer"
     );
-    on_inv(
+    run_on_inv(
         &hub,
         &out_tx,
         &mut follow,
@@ -7965,7 +7979,9 @@ async fn inv_and_getdata_at_cap_stay_one_past_disconnects() {
     let block = Inventory::CompactBlock(hub.tip_hash().unwrap());
     let at_cap = vec![block; MAX_INV_SIZE];
     let mut follow = PeerFollowState::new();
-    on_inv(&hub, &out_tx, &mut follow, None, &at_cap).unwrap();
+    on_inv(&hub, &out_tx, &mut follow, None, &at_cap)
+        .await
+        .unwrap();
     assert_eq!(
         follow.ban_score, 0,
         "exactly {MAX_INV_SIZE} inv items stay connected"
@@ -7973,7 +7989,9 @@ async fn inv_and_getdata_at_cap_stay_one_past_disconnects() {
     let mut over = at_cap;
     over.push(block);
     let mut follow = PeerFollowState::new();
-    on_inv(&hub, &out_tx, &mut follow, None, &over).unwrap();
+    on_inv(&hub, &out_tx, &mut follow, None, &over)
+        .await
+        .unwrap();
     assert!(
         follow.ban_score >= BAN_SCORE_THRESHOLD,
         "one past the inv cap disconnects"
@@ -8892,6 +8910,7 @@ async fn inbound_tx_inv_is_asked_after_the_nonpref_delay() {
         Some(&peer),
         &[Inventory::WTx(wtxid)],
     )
+    .await
     .unwrap();
     rbitcoin_net::peer::queue_due_parent_getdata(&hub, &peer, &out_tx);
     assert!(getdata(&mut rx).is_empty(), "an inbound announcer waits");
@@ -8921,7 +8940,9 @@ async fn inv_getdata_charges_send_budget() {
     let (out_tx, _rx) = peer.open_out();
     let mut follow = PeerFollowState::new();
     let tx = Inventory::WitnessTransaction(Txid::from_byte_array([0x42; 32]));
-    on_inv(&hub, &out_tx, &mut follow, Some(&peer), &[tx]).unwrap();
+    on_inv(&hub, &out_tx, &mut follow, Some(&peer), &[tx])
+        .await
+        .unwrap();
     assert!(
         peer.send_queued() > 0,
         "inv getdata must charge the send budget"
@@ -8976,6 +8997,7 @@ async fn inv_drops_repeated_tx_ids_within_one_message() {
             Inventory::WTx(w_same_bytes),
         ],
     )
+    .await
     .unwrap();
     assert_eq!(
         sole_getdata(&mut rx),
@@ -9004,7 +9026,9 @@ async fn inv_repeat_filter_resets_per_message() {
     let (out_tx, mut rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
     for round in 0..2 {
-        on_inv(&hub, &out_tx, &mut follow, None, &[Inventory::WTx(w)]).unwrap();
+        on_inv(&hub, &out_tx, &mut follow, None, &[Inventory::WTx(w)])
+            .await
+            .unwrap();
         assert_eq!(
             sole_getdata(&mut rx),
             vec![Inventory::WTx(w)],
@@ -9039,8 +9063,12 @@ async fn notfound_makes_the_waiting_wtxid_peer_due() {
     let (tx1, mut rx1) = peer_out_channel();
     let (tx2, _rx2) = peer_out_channel();
     let mut follow = PeerFollowState::new();
-    on_inv(&hub, &tx1, &mut follow, Some(&peer1), &inv).unwrap();
-    on_inv(&hub, &tx2, &mut follow, Some(&peer2), &inv).unwrap();
+    on_inv(&hub, &tx1, &mut follow, Some(&peer1), &inv)
+        .await
+        .unwrap();
+    on_inv(&hub, &tx2, &mut follow, Some(&peer2), &inv)
+        .await
+        .unwrap();
     assert!(matches!(
         rx1.try_recv().unwrap().expect_msg(),
         NetworkMessage::GetData(_)
@@ -9095,8 +9123,12 @@ async fn notfound_for_txid_inventory_wakes_the_waiter() {
         let (tx1, mut rx1) = peer_out_channel();
         let (tx2, _rx2) = peer_out_channel();
         let mut follow = PeerFollowState::new();
-        on_inv(&hub, &tx1, &mut follow, Some(&peer1), &[item]).unwrap();
-        on_inv(&hub, &tx2, &mut follow, Some(&peer2), &[item]).unwrap();
+        on_inv(&hub, &tx1, &mut follow, Some(&peer1), &[item])
+            .await
+            .unwrap();
+        on_inv(&hub, &tx2, &mut follow, Some(&peer2), &[item])
+            .await
+            .unwrap();
         assert!(matches!(
             rx1.try_recv().unwrap().expect_msg(),
             NetworkMessage::GetData(_)
@@ -9145,8 +9177,12 @@ async fn second_wtxid_inv_waits_while_first_request_is_inflight() {
     let (tx1, mut rx1) = peer_out_channel();
     let (tx2, mut rx2) = peer_out_channel();
     let mut follow = PeerFollowState::new();
-    on_inv(&hub, &tx1, &mut follow, Some(&peer1), &inv).unwrap();
-    on_inv(&hub, &tx2, &mut follow, Some(&peer2), &inv).unwrap();
+    on_inv(&hub, &tx1, &mut follow, Some(&peer1), &inv)
+        .await
+        .unwrap();
+    on_inv(&hub, &tx2, &mut follow, Some(&peer2), &inv)
+        .await
+        .unwrap();
     match rx1.try_recv().unwrap().expect_msg() {
         NetworkMessage::GetData(v) => {
             assert_eq!(v, vec![Inventory::WTx(wtxid)]);
@@ -9231,6 +9267,7 @@ async fn other_peers_rows_do_not_skip_a_fresh_announcement() {
         Some(&peer),
         &[block, kept, fresh],
     )
+    .await
     .unwrap();
     assert_eq!(
         follow.ban_score, 0,
@@ -9276,14 +9313,16 @@ fn enable_tx_inv(dir: &impl AsRef<std::path::Path>, hub: &ChainHub) {
 }
 
 /// The items `on_inv` puts in its getdata after `peer` announces `items`.
-fn getdata_after_inv(
+async fn getdata_after_inv(
     hub: &ChainHub,
     peer: &rbitcoin_net::peers::LivePeer,
     items: &[Inventory],
 ) -> Vec<Inventory> {
     let (out_tx, mut rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
-    on_inv(hub, &out_tx, &mut follow, Some(peer), items).unwrap();
+    on_inv(hub, &out_tx, &mut follow, Some(peer), items)
+        .await
+        .unwrap();
     let mut getdata = Vec::new();
     while let Ok(msg) = rx.try_recv() {
         if let NetworkMessage::GetData(v) = msg.expect_msg() {
@@ -9317,14 +9356,16 @@ async fn overloaded_peer_waits_before_it_is_asked_for_one_more() {
         .map(|i| Inventory::WTx(bitcoin::Wtxid::from_byte_array(announced_hash(i))))
         .collect();
     assert_eq!(
-        getdata_after_inv(&hub, &peer, &window),
+        getdata_after_inv(&hub, &peer, &window).await,
         window,
         "a peer with room in its window is asked at once"
     );
     let extra = announced_hash(MAX_PEER_TX_REQUEST_IN_FLIGHT as u32);
     let extra_inv = Inventory::WTx(bitcoin::Wtxid::from_byte_array(extra));
     assert!(
-        getdata_after_inv(&hub, &peer, &[extra_inv]).is_empty(),
+        getdata_after_inv(&hub, &peer, &[extra_inv])
+            .await
+            .is_empty(),
         "a peer with a full window is not asked at once"
     );
     assert!(
@@ -9354,12 +9395,12 @@ async fn relay_permitted_peer_is_asked_at_once_past_a_full_window() {
     let window: Vec<Inventory> = (0..MAX_PEER_TX_REQUEST_IN_FLIGHT as u32)
         .map(|i| Inventory::WTx(bitcoin::Wtxid::from_byte_array(announced_hash(i))))
         .collect();
-    assert_eq!(getdata_after_inv(&hub, &peer, &window), window);
+    assert_eq!(getdata_after_inv(&hub, &peer, &window).await, window);
     let extra = Inventory::WTx(bitcoin::Wtxid::from_byte_array(announced_hash(
         MAX_PEER_TX_REQUEST_IN_FLIGHT as u32,
     )));
     assert_eq!(
-        getdata_after_inv(&hub, &peer, &[extra]),
+        getdata_after_inv(&hub, &peer, &[extra]).await,
         vec![extra],
         "the relay permission keeps a full window from delaying the ask"
     );
@@ -9381,7 +9422,7 @@ async fn txid_announcement_waits_while_a_wtxid_relay_peer_is_connected() {
     let txid_peer = preferred_peer(&peers, 2);
     let alone = Inventory::WitnessTransaction(bitcoin::Txid::from_byte_array(announced_hash(1)));
     assert_eq!(
-        getdata_after_inv(&hub, &txid_peer, &[alone]),
+        getdata_after_inv(&hub, &txid_peer, &[alone]).await,
         vec![alone],
         "no wtxid-relay peer is connected: asked at once"
     );
@@ -9391,7 +9432,9 @@ async fn txid_announcement_waits_while_a_wtxid_relay_peer_is_connected() {
     let waits = announced_hash(2);
     let waits_inv = Inventory::WitnessTransaction(bitcoin::Txid::from_byte_array(waits));
     assert!(
-        getdata_after_inv(&hub, &txid_peer, &[waits_inv]).is_empty(),
+        getdata_after_inv(&hub, &txid_peer, &[waits_inv])
+            .await
+            .is_empty(),
         "a wtxid-relay peer is connected: the txid announcement waits"
     );
     assert!(mp
@@ -9404,7 +9447,7 @@ async fn txid_announcement_waits_while_a_wtxid_relay_peer_is_connected() {
 
     let by_wtxid = Inventory::WTx(bitcoin::Wtxid::from_byte_array(announced_hash(3)));
     assert_eq!(
-        getdata_after_inv(&hub, &wtxid_peer, &[by_wtxid]),
+        getdata_after_inv(&hub, &wtxid_peer, &[by_wtxid]).await,
         vec![by_wtxid],
         "a wtxid announcement never waits for the txid delay"
     );
@@ -11485,6 +11528,76 @@ fn compact_filter_requests_read_the_store_off_the_reactor() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Block `inv` lookups run on the blocking pool, not on `tokio-rt-worker`
+/// (`assert_not_reactor` panics there), with bounded header-store probes.
+#[test]
+fn block_inv_reads_the_header_store_off_the_reactor() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("inv-off-reactor");
+    hub.ensure_genesis().unwrap();
+    hub.set_max_tip_age_secs(u64::MAX);
+    let tip = hub.tip_header().unwrap();
+    let side = regtest_headers_after(&tip, 16);
+    hub.ensure_headers_batch(&side).unwrap();
+    let side_items: Vec<Inventory> = side
+        .iter()
+        .map(|h| Inventory::Block(h.block_hash()))
+        .collect();
+    let hub = hub.into_arc();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("tokio-rt-worker")
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        tokio::spawn(async move {
+            let (out_tx, mut out_rx) = peer_out_channel();
+            let mut follow = PeerFollowState::new();
+            let _ = hub.take_stored_header_lookups();
+            handle_peer_frame(
+                frame_for(NetworkMessage::Inv(side_items)),
+                &hub,
+                &out_tx,
+                &mut follow,
+                None,
+            )
+            .await
+            .expect("header-only inv");
+            assert_eq!(
+                hub.take_stored_header_lookups(),
+                MAX_INV_BLOCK_HEADER_PROBES as u64
+            );
+            assert!(out_rx.try_recv().is_err());
+
+            let flood: Vec<Inventory> = (0..MAX_INV_SIZE as u32)
+                .map(|i| {
+                    let mut b = [0x99; 32];
+                    b[..4].copy_from_slice(&i.to_le_bytes());
+                    Inventory::Block(BlockHash::from_byte_array(b))
+                })
+                .collect();
+            let _ = hub.take_stored_header_lookups();
+            handle_peer_frame(
+                frame_for(NetworkMessage::Inv(flood)),
+                &hub,
+                &out_tx,
+                &mut follow,
+                None,
+            )
+            .await
+            .expect("unknown block inv");
+            assert_eq!(hub.take_stored_header_lookups(), 1);
+            assert!(matches!(
+                out_rx.try_recv().expect("getheaders").expect_msg(),
+                NetworkMessage::GetHeaders(_)
+            ));
+        })
+        .await
+        .expect("reactor task")
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// [`on_compact_filters`] on a one-off runtime. A stack hub runs the
 /// filter read inline.
 fn serve_filters(
@@ -13126,7 +13239,7 @@ mod peer_session_pins {
         let (_peers, live) = peer(PeerConnType::OutboundFullRelay);
         let (tx, mut rx) = peer_out_channel();
         let mut follow = PeerFollowState::new();
-        on_inv(
+        run_on_inv(
             &hub,
             &tx,
             &mut follow,
@@ -13140,7 +13253,8 @@ mod peer_session_pins {
         assert_eq!(follow.ban_score, 0);
     }
 
-    /// A block already held as a pending header is not a new header walk.
+    /// A block already held as a pending header is not a new header walk and
+    /// does not hit the header store.
     #[test]
     fn peer_inv_pending_header_needs_no_headers() {
         let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("inv-pend");
@@ -13157,7 +13271,11 @@ mod peer_session_pins {
                 nonce: 0,
             },
         );
-        assert!(!on_inv_block_needs_headers(&hub, &follow, None, &hash));
+        let (tx, mut rx) = peer_out_channel();
+        let _ = hub.take_stored_header_lookups();
+        run_on_inv(&hub, &tx, &mut follow, None, &[Inventory::Block(hash)]).unwrap();
+        assert_eq!(hub.take_stored_header_lookups(), 0);
+        assert!(rx.try_recv().is_err());
     }
 
     fn mine_to(hub: &rbitcoin_net::chain::ChainHub, height: u32) {
