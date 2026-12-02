@@ -215,7 +215,7 @@ impl Query {
         if tip.is_none_or(|t| t < origin.0) {
             return Ok(());
         }
-        if self.tweak_watermark_covers(origin, self.witnessed_pruneheight())? {
+        if self.tweak_watermark_covers(origin, self.witnessed_pruneheight()?)? {
             return Ok(());
         }
         Err(self.tweak_prune_miss())
@@ -325,23 +325,29 @@ impl Query {
     /// the crash between that cut and the sidecar write when the window file
     /// is gone. Those heights are gone. A held prune keeps that file and has
     /// dropped nothing. A shorter chain really has dropped nothing.
-    pub(crate) fn witnessed_pruneheight(&self) -> Option<u32> {
+    pub(crate) fn witnessed_pruneheight(&self) -> Result<Option<u32>, QueryError> {
         if let Some(ph) = self.pruneheight() {
-            return Some(ph.0);
+            return Ok(Some(ph.0));
         }
         if !self.prune_seqsigwit() {
-            return None;
+            return Ok(None);
         }
-        let tip = self.tip_height()?.0;
+        let Some(tip) = self.tip_height() else {
+            return Ok(None);
+        };
         let keep = self.seqsigwit_keep_heights();
-        let predicted = if tip >= keep { Some(tip - keep) } else { None };
+        let predicted = if tip.0 >= keep {
+            Some(tip.0 - keep)
+        } else {
+            None
+        };
         let txs = &self.store.txs;
         if txs.seqsigwit_loc.count() >= txs.count() {
-            return None;
+            return Ok(None);
         }
         if let Some(h) = predicted {
             if self.unset_prune_is_held(h) {
-                return None;
+                return Ok(None);
             }
         }
         // The sidecar was lost after the cut. A wider keep must not claim
@@ -357,7 +363,7 @@ impl Query {
         let next = self.tweak_watermark(origin)?;
         let ph = match pruneheight {
             Some(ph) => Some(ph),
-            None => self.witnessed_pruneheight(),
+            None => self.witnessed_pruneheight()?,
         };
         Ok(match ph {
             Some(ph) => next > ph,

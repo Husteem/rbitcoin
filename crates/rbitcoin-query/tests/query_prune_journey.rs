@@ -662,6 +662,40 @@ fn unset_sidecar_keeps_the_file_floor_when_the_keep_grows() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A window directory that cannot be read must not look like "no floor".
+/// Startup fails instead of recording a lower drop.
+#[cfg(unix)]
+#[test]
+fn unreadable_window_dir_does_not_drop_the_file_floor() {
+    let (dir, q) = temp_query("prune-window-unreadable");
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 4, &[0x4b], &mut hashes);
+    q.set_prune_seqsigwit(true).unwrap();
+    assert_eq!(q.pruneheight(), None);
+    assert_witness_stem_cut(&q);
+    let window = q.store().path().join("seqsigwit.window");
+    assert!(window.join("0.bin").is_file());
+    let err = {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&window).unwrap().permissions();
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&window, perms).unwrap();
+        q.set_seqsigwit_keep_heights(Query::SEQSIGWIT_KEEP_HEIGHTS + 288)
+            .unwrap();
+        let err = q.set_prune_seqsigwit(true).unwrap_err();
+        let mut perms = std::fs::metadata(&window).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&window, perms).unwrap();
+        err
+    };
+    assert!(
+        err.to_string().contains("Permission denied") || err.to_string().contains("seqsigwit.window"),
+        "{err}"
+    );
+    assert_eq!(q.pruneheight(), None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Locator count is already 0 and the body is still the archive. Open
 /// must serve the synced spills and finish the cut, not drop the chain.
 #[test]

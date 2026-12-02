@@ -1555,22 +1555,26 @@ impl Query {
                 return self.persist_pruneheight(u32::MAX);
             }
         }
-        match self.raise_to_window_floor(self.predicted_pruneheight()) {
+        match self.raise_to_window_floor(self.predicted_pruneheight())? {
             Some(h) => self.set_pruneheight(Some(Height(h))),
             None => self.persist_pruneheight(u32::MAX),
         }
     }
 
     /// A keep file at height 0 does not show a drop. A higher first file
-    /// means every height below it is already gone.
-    fn seqsigwit_window_floor(&self) -> Option<u32> {
+    /// means every height below it is already gone. A missing directory is
+    /// no floor. Any other read error fails the caller: skipping it would
+    /// record a lower drop.
+    fn seqsigwit_window_floor(&self) -> Result<Option<u32>, QueryError> {
         let dir = self.seqsigwit_spill_dir();
-        let rd = std::fs::read_dir(&dir).ok()?;
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(StoreError::io(&dir, e)),
+        };
         let mut lowest: Option<u32> = None;
         for ent in rd {
-            let Ok(ent) = ent else {
-                continue;
-            };
+            let ent = ent.map_err(|e| StoreError::io(&dir, e))?;
             let path = ent.path();
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
@@ -1583,19 +1587,20 @@ impl Query {
                 None => h,
             });
         }
-        match lowest {
+        Ok(match lowest {
             Some(h) if h > 0 => Some(h - 1),
             _ => None,
-        }
+        })
     }
 
-    fn raise_to_window_floor(&self, predicted: Option<u32>) -> Option<u32> {
-        match (predicted, self.seqsigwit_window_floor()) {
+    fn raise_to_window_floor(&self, predicted: Option<u32>) -> Result<Option<u32>, QueryError> {
+        let floor = self.seqsigwit_window_floor()?;
+        Ok(match (predicted, floor) {
             (Some(p), Some(f)) => Some(p.max(f)),
             (Some(p), None) => Some(p),
             (None, Some(f)) => Some(f),
             (None, None) => None,
-        }
+        })
     }
 
     /// The sidecar still says nothing was dropped, the witness stem is already
