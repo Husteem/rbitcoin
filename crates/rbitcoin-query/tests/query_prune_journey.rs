@@ -584,6 +584,84 @@ fn startup_refills_missing_window_then_cuts() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Open finishes a leftover body cut before startup has stored the keep
+/// depth. The log has to count the window already on disk, not the 288
+/// default.
+#[test]
+fn open_cut_log_counts_the_watermark_window() {
+    let (dir, q) = temp_query("prune-open-cut-log");
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 300, &[0x49], &mut hashes);
+    let tip = q.tip_height().unwrap().0;
+    for h in 1..=tip {
+        let fks = q.block_tx_fks(Height(h)).unwrap();
+        let mut owned = Vec::new();
+        for fk in fks {
+            let tx = q.get_tx(fk).unwrap();
+            let mut ins = Vec::new();
+            for i in 0..tx.input_count {
+                ins.push(q.tx_input_at_fk(fk, &tx, i).unwrap());
+            }
+            owned.push((fk, ins));
+        }
+        let rows: Vec<(Fk, &[InputRecord])> = owned
+            .iter()
+            .map(|(fk, ins)| (*fk, ins.as_slice()))
+            .collect();
+        q.persist_seqsigwit_spill_height(Height(h), &rows).unwrap();
+    }
+    q.persist_pruneheight(0).unwrap();
+    q.store().txs.seqsigwit_loc.truncate_to_count(0).unwrap();
+    q.store().sync_spend_durable(tip).unwrap();
+    drop(q);
+    rbitcoin_log::capture_logs(true);
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert_witness_stem_cut(&q);
+    let kept = tip;
+    assert!(
+        logs.iter()
+            .any(|(_, line)| line.contains(&format!("keeping the last {kept} blocks"))),
+        "open logged the default keep, not the watermark window: {logs:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The stem is already cut and the sidecar was lost. Window files still
+/// show the old drop. A wider keep must not treat those heights as present.
+#[test]
+fn unset_sidecar_keeps_the_file_floor_when_the_keep_grows() {
+    let (dir, q) = temp_query("prune-file-floor");
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 300, &[0x4a], &mut hashes);
+    let tip = q.tip_height().unwrap().0;
+    q.set_prune_seqsigwit(true).unwrap();
+    q.apply_prune_seqsigwit_tip().unwrap();
+    let ph = q.pruneheight().unwrap().0;
+    assert_eq!(ph, tip - Query::SEQSIGWIT_KEEP_HEIGHTS);
+    q.persist_pruneheight(u32::MAX).unwrap();
+    q.store().sync_spend_durable(tip).unwrap();
+    drop(q);
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert_eq!(q.pruneheight(), None);
+    q.set_seqsigwit_keep_heights(Query::SEQSIGWIT_KEEP_HEIGHTS + 288)
+        .unwrap();
+    q.set_prune_seqsigwit(true).unwrap();
+    assert_eq!(
+        q.pruneheight(),
+        Some(Height(ph)),
+        "a wider keep lowered the drop the window files already show"
+    );
+    let err = q.set_sptweaks_enabled(true, Height(0)).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("does not cover") || msg.contains("taproot"),
+        "{msg}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Locator count is already 0 and the body is still the archive. Open
 /// must serve the synced spills and finish the cut, not drop the chain.
 #[test]

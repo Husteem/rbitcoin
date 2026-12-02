@@ -334,16 +334,19 @@ impl Query {
         }
         let tip = self.tip_height()?.0;
         let keep = self.seqsigwit_keep_heights();
-        if tip < keep {
+        let predicted = if tip >= keep { Some(tip - keep) } else { None };
+        let txs = &self.store.txs;
+        if txs.seqsigwit_loc.count() >= txs.count() {
             return None;
         }
-        let txs = &self.store.txs;
-        let predicted = tip - keep;
-        if txs.seqsigwit_loc.count() < txs.count() && !self.unset_prune_is_held(predicted) {
-            Some(predicted)
-        } else {
-            None
+        if let Some(h) = predicted {
+            if self.unset_prune_is_held(h) {
+                return None;
+            }
         }
+        // The sidecar was lost after the cut. A wider keep must not claim
+        // heights whose files are already gone.
+        self.raise_to_window_floor(predicted)
     }
 
     fn tweak_watermark_covers(

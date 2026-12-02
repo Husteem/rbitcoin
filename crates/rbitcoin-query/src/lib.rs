@@ -1237,7 +1237,10 @@ impl Query {
             .unwrap_or_else(|_| self.store.txs.seqsigwit.body_logical_len());
         let keep = self
             .tip_height()
-            .map(|t| t.0.saturating_add(1).min(self.seqsigwit_keep_heights()))
+            .map(|t| {
+                let lo = self.seqsigwit_keep_lo(t.0);
+                t.0.saturating_add(1).saturating_sub(lo)
+            })
             .unwrap_or(0);
         rbitcoin_log::info!(
             "seqsigwit: cut the witness stem from {} to its header after keeping the last {keep} blocks",
@@ -1520,16 +1523,10 @@ impl Query {
                 // leftover body is cut. A crash in between used to reopen as
                 // "nothing dropped" with the witnesses already gone. Tip
                 // below the keep depth still drops nothing. A tweak hold
-                // leaves the sidecar unset and keeps the window file.
-                if let Some(h) = self.predicted_pruneheight() {
-                    if self.unset_prune_is_held(h) {
-                        self.persist_pruneheight(u32::MAX)?;
-                    } else {
-                        self.set_pruneheight(Some(Height(h)))?;
-                    }
-                } else {
-                    self.persist_pruneheight(u32::MAX)?;
-                }
+                // leaves the sidecar unset and keeps the window file. A
+                // window that already starts above height 0 keeps that floor
+                // when this start's keep is wider.
+                self.record_finished_stem_pruneheight()?;
             }
             // Seed while the stem is still readable. Later confirms must not
             // append it.
@@ -1546,6 +1543,59 @@ impl Query {
             self.set_pruneheight(None)?;
         }
         Ok(())
+    }
+
+    /// The stem is already a header and the sidecar says nothing was dropped.
+    ///
+    /// A tweak hold leaves that sidecar unset. Otherwise the recorded height
+    /// is the configured keep, raised to the lowest keep file already on disk.
+    fn record_finished_stem_pruneheight(&self) -> Result<(), QueryError> {
+        if let Some(h) = self.predicted_pruneheight() {
+            if self.unset_prune_is_held(h) {
+                return self.persist_pruneheight(u32::MAX);
+            }
+        }
+        match self.raise_to_window_floor(self.predicted_pruneheight()) {
+            Some(h) => self.set_pruneheight(Some(Height(h))),
+            None => self.persist_pruneheight(u32::MAX),
+        }
+    }
+
+    /// A keep file at height 0 does not show a drop. A higher first file
+    /// means every height below it is already gone.
+    fn seqsigwit_window_floor(&self) -> Option<u32> {
+        let dir = self.seqsigwit_spill_dir();
+        let rd = std::fs::read_dir(&dir).ok()?;
+        let mut lowest: Option<u32> = None;
+        for ent in rd {
+            let Ok(ent) = ent else {
+                continue;
+            };
+            let path = ent.path();
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(h) = stem.parse::<u32>() else {
+                continue;
+            };
+            lowest = Some(match lowest {
+                Some(lo) => lo.min(h),
+                None => h,
+            });
+        }
+        match lowest {
+            Some(h) if h > 0 => Some(h - 1),
+            _ => None,
+        }
+    }
+
+    fn raise_to_window_floor(&self, predicted: Option<u32>) -> Option<u32> {
+        match (predicted, self.seqsigwit_window_floor()) {
+            (Some(p), Some(f)) => Some(p.max(f)),
+            (Some(p), None) => Some(p),
+            (None, Some(f)) => Some(f),
+            (None, None) => None,
+        }
     }
 
     /// The sidecar still says nothing was dropped, the witness stem is already
