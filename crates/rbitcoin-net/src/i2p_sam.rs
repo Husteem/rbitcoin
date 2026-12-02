@@ -47,7 +47,26 @@ pub async fn connect_installed(peer: crate::NetAddr) -> Result<I2pConnection, Ne
     native.ok_or_else(no_dialer)?.connect(peer).await
 }
 
+/// Native P2P follows Core's SAM 3.1 contract; wallet forwarding retains 3.1–3.3.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SamMode {
+    Wallet,
+    P2pPersistent,
+    P2pTransient,
+}
+
+impl SamMode {
+    fn tunnels(self) -> usize {
+        match self {
+            Self::P2pPersistent => 3,
+            Self::Wallet | Self::P2pTransient => 1,
+        }
+    }
+}
+
 pub struct I2pSam {
+    pub mode: SamMode,
     pub sam_addr: SocketAddr,
     pub session_id: String,
     pub destination: String,
@@ -60,6 +79,7 @@ pub struct I2pSam {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct I2pDialer {
+    pub mode: SamMode,
     pub sam_addr: SocketAddr,
     pub session_id: String,
     pub destination: String,
@@ -217,14 +237,14 @@ impl I2pSam {
         dest: Option<&str>,
         retry: std::time::Duration,
     ) -> Result<(Self, String), NetError> {
-        Self::create_session(sam_addr, dest, retry, 1).await
+        Self::create_session(sam_addr, dest, retry, SamMode::Wallet).await
     }
 
     async fn create_session(
         sam_addr: SocketAddr,
         dest: Option<&str>,
         retry: std::time::Duration,
-        tunnels: usize,
+        mode: SamMode,
     ) -> Result<(Self, String), NetError> {
         let mut control = TcpStream::connect(sam_addr)
             .await
@@ -232,12 +252,12 @@ impl I2pSam {
                 operation: "connect",
                 source,
             })?;
-        hello(&mut control).await?;
+        hello(&mut control, mode).await?;
         let session_id = fresh_session_id();
         let dest_arg = dest.unwrap_or("TRANSIENT");
         write_line(
             &mut control,
-            &session_create_line(&session_id, dest_arg, tunnels),
+            &session_create_line(&session_id, dest_arg, mode.tunnels()),
         )
         .await?;
         let reply = SamControl::default().reply(&mut control).await?;
@@ -260,6 +280,7 @@ impl I2pSam {
             .to_string();
         Ok((
             Self {
+                mode,
                 sam_addr,
                 session_id,
                 destination: destination.clone(),
@@ -278,6 +299,7 @@ impl I2pSam {
 
     pub fn dialer(&self) -> I2pDialer {
         I2pDialer {
+            mode: self.mode,
             sam_addr: self.sam_addr,
             session_id: self.session_id.clone(),
             destination: self.destination.clone(),
@@ -340,7 +362,7 @@ impl I2pSam {
                 operation: "forward connect",
                 source,
             })?;
-        hello(&mut s).await?;
+        hello(&mut s, self.mode).await?;
         write_line(
             &mut s,
             &format!(
@@ -379,7 +401,7 @@ impl I2pDialer {
                 operation: "dial",
                 source,
             })?;
-        hello(&mut s).await?;
+        hello(&mut s, self.mode).await?;
         write_line(
             &mut s,
             &format!(
@@ -569,7 +591,7 @@ impl NativeSession {
                 self.sam_addr,
                 stored.as_deref(),
                 SAM_RETRY,
-                3,
+                SamMode::P2pPersistent,
             ))
             .await?;
         let local = sam.local_netaddr()?;
@@ -629,7 +651,12 @@ impl NativeSession {
 
     async fn transient_session(&self) -> Result<Arc<NativeLive>, NetError> {
         let (mut sam, _) = self
-            .operation(I2pSam::create_session(self.sam_addr, None, SAM_RETRY, 1))
+            .operation(I2pSam::create_session(
+                self.sam_addr,
+                None,
+                SAM_RETRY,
+                SamMode::P2pTransient,
+            ))
             .await?;
         let local = sam.local_netaddr()?;
         let dialer = sam.dialer();
@@ -658,6 +685,9 @@ impl NativeSession {
     async fn connect(&self, peer: crate::NetAddr) -> Result<I2pConnection, NetError> {
         if !matches!(peer, crate::NetAddr::I2p { .. }) {
             return Err(NetError::Protocol("SAM requires an I2P destination"));
+        }
+        if peer.port() != 0 {
+            return Err(NetError::Protocol("I2P destination port must be 0"));
         }
         let transient = self.dest_path.is_none();
         let session = if transient {
@@ -691,7 +721,7 @@ impl NativeSession {
         let stream = self
             .operation(async {
                 let mut stream = TcpStream::connect(self.sam_addr).await?;
-                hello(&mut stream).await?;
+                hello(&mut stream, session.dialer.mode).await?;
                 write_line(
                     &mut stream,
                     &format!(
@@ -1150,11 +1180,19 @@ pub fn fresh_session_id() -> String {
     id
 }
 
-pub async fn hello(s: &mut TcpStream) -> Result<(), NetError> {
-    write_line(s, "HELLO VERSION MIN=3.1 MAX=3.3").await?;
+pub async fn hello(s: &mut TcpStream, mode: SamMode) -> Result<(), NetError> {
+    let max = match mode {
+        SamMode::Wallet => "3.3",
+        SamMode::P2pPersistent | SamMode::P2pTransient => "3.1",
+    };
+    write_line(s, &format!("HELLO VERSION MIN=3.1 MAX={max}")).await?;
     let reply = SamControl::default().reply(s).await?;
     require_status(&reply, ["HELLO", "REPLY"], "hello")?;
-    if !matches!(sam_kv(&reply, "VERSION"), Some("3.1" | "3.2" | "3.3")) {
+    let supported = match mode {
+        SamMode::Wallet => matches!(sam_kv(&reply, "VERSION"), Some("3.1" | "3.2" | "3.3")),
+        SamMode::P2pPersistent | SamMode::P2pTransient => sam_kv(&reply, "VERSION") == Some("3.1"),
+    };
+    if !supported {
         return Err(NetError::Encode(
             "i2p sam hello: missing or unsupported VERSION".into(),
         ));

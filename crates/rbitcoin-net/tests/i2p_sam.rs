@@ -10,6 +10,7 @@ async fn refused_local_sam_dial_is_not_a_dead_session() {
     let sam_addr = listener.local_addr().expect("addr");
     drop(listener);
     let dialer = I2pDialer {
+        mode: rbitcoin_net::i2p_sam::SamMode::Wallet,
         sam_addr,
         session_id: "refused".into(),
         destination: "dest".into(),
@@ -78,7 +79,9 @@ async fn i2p_sam_hello_carries_its_newline() {
         std::io::Write::write_all(&mut sock, b"HELLO REPLY RESULT=OK VERSION=3.1\n").unwrap();
     });
     let mut s = TcpStream::connect(addr).await.unwrap();
-    hello(&mut s).await.unwrap();
+    hello(&mut s, rbitcoin_net::i2p_sam::SamMode::Wallet)
+        .await
+        .unwrap();
     server.await.unwrap();
 }
 
@@ -566,16 +569,22 @@ async fn sam_reply(lines: &'static [&'static str]) -> SocketAddr {
 async fn hello_requires_the_reply_prefix_and_result_ok() {
     let ok = sam_reply(&["HELLO REPLY RESULT=OK VERSION=3.1"]).await;
     let mut sock = TcpStream::connect(ok).await.unwrap();
-    hello(&mut sock).await.unwrap();
+    hello(&mut sock, rbitcoin_net::i2p_sam::SamMode::Wallet)
+        .await
+        .unwrap();
 
     let missing = sam_reply(&["HELLO REPLY RESULT=NOVERSION"]).await;
     let mut sock = TcpStream::connect(missing).await.unwrap();
-    let err = hello(&mut sock).await.unwrap_err();
+    let err = hello(&mut sock, rbitcoin_net::i2p_sam::SamMode::Wallet)
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("i2p sam hello"), "{err}");
 
     let bare = sam_reply(&["RESULT=OK"]).await;
     let mut sock = TcpStream::connect(bare).await.unwrap();
-    let err = hello(&mut sock).await.unwrap_err();
+    let err = hello(&mut sock, rbitcoin_net::i2p_sam::SamMode::Wallet)
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("i2p sam hello"), "{err}");
 }
 
@@ -609,6 +618,7 @@ async fn stream_status_error_is_not_retried() {
     ])
     .await;
     let dialer = I2pDialer {
+        mode: rbitcoin_net::i2p_sam::SamMode::Wallet,
         sam_addr: addr,
         session_id: "once".into(),
         destination: "dest".into(),
@@ -638,6 +648,7 @@ async fn stream_status_error_is_not_retried() {
         (control, accepted)
     };
     let mut sam = I2pSam {
+        mode: rbitcoin_net::i2p_sam::SamMode::Wallet,
         sam_addr: forward_addr,
         session_id: "fwd".into(),
         destination: "dest".into(),
@@ -759,6 +770,7 @@ async fn stream_i2p_error_is_one_attempt() {
         }
     });
     let dialer = I2pDialer {
+        mode: rbitcoin_net::i2p_sam::SamMode::Wallet,
         sam_addr: addr,
         session_id: "once".into(),
         destination: "dest".into(),
@@ -805,6 +817,7 @@ async fn stream_i2p_error_is_one_attempt() {
     });
     let control = TcpStream::connect(hold_addr).await.unwrap();
     let mut sam = I2pSam {
+        mode: rbitcoin_net::i2p_sam::SamMode::Wallet,
         sam_addr: forward_addr,
         session_id: "fwd".into(),
         destination: "dest".into(),

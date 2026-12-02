@@ -131,7 +131,9 @@ async fn hello_accepts_each_advertised_version() {
         let (addr, router) =
             hello_reply(format!("HELLO REPLY RESULT=OK VERSION={version}\n")).await;
         let mut socket = TcpStream::connect(addr).await.unwrap();
-        hello(&mut socket).await.unwrap();
+        hello(&mut socket, rbitcoin_net::i2p_sam::SamMode::Wallet)
+            .await
+            .unwrap();
         router.await.unwrap();
     }
 }
@@ -163,7 +165,7 @@ async fn hello_rejects_spoofed_results_and_invalid_negotiation() {
     ] {
         let (addr, router) = hello_reply(reply.into()).await;
         let mut socket = TcpStream::connect(addr).await.unwrap();
-        let result = hello(&mut socket).await;
+        let result = hello(&mut socket, rbitcoin_net::i2p_sam::SamMode::Wallet).await;
         router.await.unwrap();
         assert!(result.is_err(), "accepted {reply:?}");
     }
@@ -254,7 +256,9 @@ async fn sam_reply_errors_never_expose_private_destination_material() {
     ))
     .await;
     let mut socket = TcpStream::connect(addr).await.unwrap();
-    let error = hello(&mut socket).await.unwrap_err();
+    let error = hello(&mut socket, rbitcoin_net::i2p_sam::SamMode::Wallet)
+        .await
+        .unwrap_err();
     router.await.unwrap();
     assert!(!error.to_string().contains(PRIVATE_DEST));
 }

@@ -4028,14 +4028,7 @@ async fn ibd_native_i2p_reports_controls_and_recovers_on_the_same_connection() {
     let destination = fake_i2p_destination(1);
     write_dest_file(&td.path().join("i2p/p2p.priv"), &destination).unwrap();
     let own = i2p_addr_from_sam_b64(&destination).unwrap();
-    let remote: rbitcoin_net::NetAddr = format!(
-        "{}:8333",
-        i2p_addr_from_sam_b64(&fake_i2p_destination(2))
-            .unwrap()
-            .host_str()
-    )
-    .parse()
-    .unwrap();
+    let remote = i2p_addr_from_sam_b64(&fake_i2p_destination(2)).unwrap();
     let learned = i2p_addr_from_sam_b64(&fake_i2p_destination(3)).unwrap();
     let mut book = rbitcoin_net::AddrMan::new();
     book.set_i2p_reachable(true);
@@ -4394,7 +4387,7 @@ async fn native_i2p_rpc_stop_cancels_pending_ibd_setup_and_handshake() {
             .starts_with("HELLO "));
         let mut data = None;
         if stage != "hello" {
-            write_line(&mut control, "HELLO REPLY RESULT=OK VERSION=3.3")
+            write_line(&mut control, "HELLO REPLY RESULT=OK VERSION=3.1")
                 .await
                 .unwrap();
             assert!(lines
@@ -4423,7 +4416,7 @@ async fn native_i2p_rpc_stop_cancels_pending_ibd_setup_and_handshake() {
                 .await
                 .unwrap()
                 .starts_with("HELLO "));
-            write_line(&mut stream, "HELLO REPLY RESULT=OK VERSION=3.3")
+            write_line(&mut stream, "HELLO REPLY RESULT=OK VERSION=3.1")
                 .await
                 .unwrap();
             assert!(lines

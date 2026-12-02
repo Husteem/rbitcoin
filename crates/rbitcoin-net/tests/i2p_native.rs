@@ -40,8 +40,8 @@ async fn line(socket: &mut TcpStream) -> String {
 
 pub(super) async fn command(listener: &TcpListener, prefix: &str) -> (TcpStream, String) {
     let (mut socket, _) = local_io(listener.accept()).await.unwrap();
-    assert_eq!(line(&mut socket).await, "HELLO VERSION MIN=3.1 MAX=3.3");
-    write_line(&mut socket, "HELLO REPLY RESULT=OK VERSION=3.3")
+    assert_eq!(line(&mut socket).await, "HELLO VERSION MIN=3.1 MAX=3.1");
+    write_line(&mut socket, "HELLO REPLY RESULT=OK VERSION=3.1")
         .await
         .unwrap();
     let request = line(&mut socket).await;
@@ -588,4 +588,94 @@ async fn outgoing_i2p_budget_allows_slow_setup_and_stream_connection() {
     assert!(connection.session.is_some());
     drop(connection);
     assert_eq!(local_io(control.read(&mut [0])).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn native_p2p_rejects_nonzero_i2p_ports_before_contacting_sam() {
+    let _gate = INSTALL_GATE.lock().await;
+    for domain in [false, true] {
+        clear_installed();
+        let router = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_stop, stopped) = watch::channel(false);
+        let (keeper, _) = I2pKeeper::spawn_p2p_for_node(
+            router.local_addr().unwrap(),
+            None,
+            PeerHub::new(),
+            stopped,
+        );
+        let peer = match i2p_addr_from_sam_b64(&destination(11, false)).unwrap() {
+            rbitcoin_net::NetAddr::I2p { dest, .. } => {
+                rbitcoin_net::NetAddr::I2p { dest, port: 8333 }
+            }
+            _ => unreachable!(),
+        };
+        let dial = tokio::spawn(async move {
+            if domain {
+                rbitcoin_net::Dialer::Direct
+                    .connect_domain(&peer.host_str(), peer.port())
+                    .await
+            } else {
+                rbitcoin_net::Dialer::Direct.connect_net(peer).await
+            }
+        });
+        let mut dial = dial;
+        let (contacted, result) = tokio::select! {
+            result = &mut dial => (false, result.unwrap()),
+            accepted = router.accept() => {
+                let (mut socket, _) = accepted.unwrap();
+                assert!(line(&mut socket).await.starts_with("HELLO VERSION "));
+                write_line(&mut socket, "HELLO REPLY RESULT=I2P_ERROR").await.unwrap();
+                (true, local_io(dial).await.unwrap())
+            }
+        };
+        drop(keeper);
+        clear_installed();
+        assert!(
+            !contacted,
+            "Core refuses a nonzero I2P peer port before any SAM connection (domain={domain})"
+        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("I2P destination port must be 0"));
+    }
+}
+
+#[tokio::test]
+async fn native_p2p_rejects_newer_versions_outside_core_negotiation() {
+    let _gate = INSTALL_GATE.lock().await;
+    for version in ["3.2", "3.3"] {
+        clear_installed();
+        let router = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_stop, stopped) = watch::channel(false);
+        let (keeper, _) = I2pKeeper::spawn_p2p_for_node(
+            router.local_addr().unwrap(),
+            None,
+            PeerHub::new(),
+            stopped,
+        );
+        let peer = i2p_addr_from_sam_b64(&destination(11, false)).unwrap();
+        let dial = tokio::spawn(connect_installed(peer));
+        let (mut control, _) = local_io(router.accept()).await.unwrap();
+        let _hello = line(&mut control).await;
+        write_line(
+            &mut control,
+            &format!("HELLO REPLY RESULT=OK VERSION={version}"),
+        )
+        .await
+        .unwrap();
+        let next = local_io(SamControl::default().read_line(&mut control)).await;
+        if next.is_ok() {
+            write_line(&mut control, "SESSION STATUS RESULT=I2P_ERROR")
+                .await
+                .unwrap();
+        }
+        assert!(local_io(dial).await.unwrap().is_err());
+        drop(keeper);
+        clear_installed();
+        assert!(
+            next.is_err(),
+            "P2P must reject SAM {version} before SESSION CREATE"
+        );
+    }
 }

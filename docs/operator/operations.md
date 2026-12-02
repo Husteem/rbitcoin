@@ -335,8 +335,10 @@ Electrum or Esplora onion asked for while tor is away is added on reconnect; onl
 a refusal from tor (or a bad key file) is an error.
 
 `--i2p-sam [HOST:PORT]` talks to **system i2pd** SAM v3 (not SOCKS, not Arti).
-Omit ADDR for `127.0.0.1:7656`. The client negotiates SAM 3.1–3.3 and answers
-control keepalives during setup and session use. Failure diagnostics retain
+Omit ADDR for `127.0.0.1:7656`. Native P2P uses SAM 3.1 and destination port 0
+only, aligned with the Bitcoin Core reference below. Wallet forwarding retains
+SAM 3.1–3.3 negotiation. The client answers control keepalives during setup and
+session use. Failure diagnostics retain
 result codes without raw router replies, which can contain private keys.
 Tunnel length stays at the router's setting (three hops on stock i2pd).
 Without SAM, I2P rows can load from the peer book but are not dialed.
@@ -373,8 +375,9 @@ reset after an accepted connection. Waiting for an incoming peer is normal.
 
 The `:0` above is the I2P destination port, not the SAM TCP port. SAM 3.1 has
 no source/destination port fields. [Bitcoin Core's referenced implementation](https://github.com/bitcoin/bitcoin/blob/cc27c50e87f348c154512a15f53cd552d4cd8844/src/i2p.cpp#L222-L232)
-negotiates SAM 3.1 and refuses nonzero I2P destination ports. rbitcoin's current
-P2P `STREAM CONNECT` requests omit port options and use SAM's default port 0.
+negotiates SAM 3.1 and refuses nonzero I2P destination ports. rbitcoin follows
+that P2P policy: a nonzero peer port is rejected before contacting SAM, and
+`STREAM CONNECT` requests use SAM's default port 0.
 
 With incoming disabled, each outgoing I2P connection owns a separate
 transient session with one inbound and one outbound tunnel. Its control
