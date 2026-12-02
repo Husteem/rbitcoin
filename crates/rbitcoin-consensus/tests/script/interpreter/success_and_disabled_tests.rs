@@ -849,7 +849,7 @@ fn cltv_empty_stack_is_invalid() {
 fn cltv_and_csv_negative_zero_is_not_negative() {
     // 0x80 is scriptnum negative-zero → 0, not < 0.
     assert_eq!(
-        rbitcoin_primitives::scriptnum_decode_width(&[0x80], 5, false).unwrap(),
+        rbitcoin_primitives::scriptnum_decode_locktime(&[0x80], false).unwrap(),
         0
     );
 

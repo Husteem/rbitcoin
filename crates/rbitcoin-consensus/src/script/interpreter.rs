@@ -30,7 +30,7 @@ use rbitcoin_primitives::script_opcode::{
     OP_LSHIFT, OP_MOD, OP_MUL, OP_OR, OP_PUSHBYTES_75, OP_PUSHDATA1, OP_PUSHDATA2, OP_PUSHDATA4,
     OP_RESERVED, OP_RIGHT, OP_RSHIFT, OP_SUBSTR, OP_VERIF, OP_VERNOTIF, OP_XOR,
 };
-use rbitcoin_primitives::{scriptnum_decode_width, scriptnum_encode};
+use rbitcoin_primitives::{scriptnum_decode_locktime, scriptnum_encode};
 
 /// Stack element cap (main + alt).
 pub const MAX_STACK_SIZE: usize = 1000;
@@ -1143,7 +1143,7 @@ pub fn eval_script(
                             continue;
                         }
                         // BIP65 locktime: 5-byte script integer, minimal encoding when required.
-                        let locktime = scriptnum_decode_width(stack_top(stack)?, 5, rm)?;
+                        let locktime = scriptnum_decode_locktime(stack_top(stack)?, rm)?;
                         if locktime < 0 {
                             return Err(ConsensusError::Script("CLTV negative".into()));
                         }
@@ -1166,7 +1166,7 @@ pub fn eval_script(
                         if !ctx.bip112_active {
                             continue;
                         }
-                        let csv = scriptnum_decode_width(stack_top(stack)?, 5, rm)?;
+                        let csv = scriptnum_decode_locktime(stack_top(stack)?, rm)?;
                         if csv < 0 {
                             return Err(ConsensusError::Script("CSV negative".into()));
                         }
