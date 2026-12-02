@@ -886,10 +886,11 @@ impl LivePeer {
         let hub = self.owner.upgrade()?;
         // A socket, as v1 ADDR carries it: clearnet only, since a CJDNS
         // address would re-encode as plain IPv6.
-        if self.self_announce_link(&hub) != SelfAnnounceLink::Clearnet {
+        let link = self.self_announce_link(&hub);
+        if !link.is_clearnet() {
             return None;
         }
-        let sock = SelfAnnounceLink::Clearnet.local_socket(&hub, self.reported_local_ip)?;
+        let sock = link.local_socket(&hub, self.reported_local_ip)?;
         let prev = self.next_local_addr_send.load(Ordering::Relaxed);
         if prev != 0 && now < prev {
             return None;
@@ -1045,7 +1046,7 @@ impl LivePeer {
                 }
             }
         }
-        match self.net {
+        let clearnet_link = match self.net {
             crate::NetAddr::Onion { .. } => return SelfAnnounceLink::Tor,
             crate::NetAddr::I2p { .. } => return SelfAnnounceLink::I2p,
             crate::NetAddr::Cjdns { .. } => return SelfAnnounceLink::Cjdns,
@@ -1061,8 +1062,14 @@ impl LivePeer {
                     SelfAnnounceLink::Unknown
                 };
             }
-            crate::NetAddr::Ip(_) => {}
-        }
+            crate::NetAddr::Ip(sock) => {
+                if sock.ip().to_canonical().is_ipv6() {
+                    SelfAnnounceLink::Ipv6
+                } else {
+                    SelfAnnounceLink::Ipv4
+                }
+            }
+        };
         if !self.inbound {
             let proxied = hub
                 .proxies()
@@ -1071,10 +1078,10 @@ impl LivePeer {
             return if proxied {
                 SelfAnnounceLink::Tor
             } else {
-                SelfAnnounceLink::Clearnet
+                clearnet_link
             };
         }
-        SelfAnnounceLink::Clearnet
+        clearnet_link
     }
 
     pub fn queue_self_announce_if_due(&self) {
@@ -2411,8 +2418,42 @@ impl OwnAddrs {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalSocketNet {
+    Ipv4,
+    Ipv6,
+    Cjdns,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SocketMatch {
+    Exact,
+    Fallback,
+}
+
+impl LocalSocketNet {
+    fn match_ip(self, ip: IpAddr) -> Option<SocketMatch> {
+        let is_cjdns = matches!(ip, IpAddr::V6(v) if crate::netaddr::is_cjdns_ip(v));
+        match (self, is_cjdns) {
+            (Self::Cjdns, true) => Some(SocketMatch::Exact),
+            (Self::Ipv4, false) => Some(if ip.is_ipv4() {
+                SocketMatch::Exact
+            } else {
+                SocketMatch::Fallback
+            }),
+            (Self::Ipv6, false) => Some(if ip.is_ipv6() {
+                SocketMatch::Exact
+            } else {
+                SocketMatch::Fallback
+            }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SelfAnnounceLink {
-    Clearnet,
+    Ipv4,
+    Ipv6,
     Cjdns,
     Tor,
     I2p,
@@ -2420,16 +2461,24 @@ enum SelfAnnounceLink {
 }
 
 impl SelfAnnounceLink {
-    /// The listen address this link may announce: a public IP on clearnet,
+    fn is_clearnet(self) -> bool {
+        matches!(self, Self::Ipv4 | Self::Ipv6)
+    }
+
+    /// The listen address this link may announce: a public IP on clearnet
+    /// (preferring the link's own IP family before falling back to the other),
     /// an `fc00::/8` address on CJDNS, none on an overlay. On clearnet with
     /// no `--external-ip`, `--discover-from-peers` uses the IP the peer
     /// reported (`reported`).
     fn local_socket(self, hub: &PeerHub, reported: Option<IpAddr>) -> Option<SocketAddr> {
         match self {
-            Self::Clearnet => hub
-                .advertise_local_socket_on(false)
+            Self::Ipv4 => hub
+                .advertise_local_socket_on(LocalSocketNet::Ipv4)
                 .or_else(|| hub.peer_reported_socket(reported?)),
-            Self::Cjdns => hub.advertise_local_socket_on(true),
+            Self::Ipv6 => hub
+                .advertise_local_socket_on(LocalSocketNet::Ipv6)
+                .or_else(|| hub.peer_reported_socket(reported?)),
+            Self::Cjdns => hub.advertise_local_socket_on(LocalSocketNet::Cjdns),
             Self::Tor | Self::I2p | Self::Unknown => None,
         }
     }
@@ -2951,22 +3000,21 @@ impl PeerHub {
     }
 
     pub fn advertise_local_socket(&self) -> Option<SocketAddr> {
-        self.local_socket_where(|_| true)
+        self.select_local_socket(|_| Some(SocketMatch::Exact))
     }
 
-    /// [`Self::advertise_local_socket`] limited to CJDNS (`fc00::/8`) or to
-    /// clearnet addresses, so each link announces only its own network.
-    pub(crate) fn advertise_local_socket_on(&self, cjdns: bool) -> Option<SocketAddr> {
-        self.local_socket_where(|ip| {
-            matches!(ip, IpAddr::V6(v) if crate::netaddr::is_cjdns_ip(*v)) == cjdns
-        })
+    /// [`Self::advertise_local_socket`] for one link network: `fc00::/8` on
+    /// CJDNS, or clearnet preferring the peer's IP family before falling back
+    /// to the other.
+    fn advertise_local_socket_on(&self, net: LocalSocketNet) -> Option<SocketAddr> {
+        self.select_local_socket(|ip| net.match_ip(ip))
     }
 
-    fn local_socket_where(&self, keep: impl Fn(&IpAddr) -> bool) -> Option<SocketAddr> {
-        if !self.discover.load(Ordering::Relaxed) {
-            return None;
-        }
-        if !self.clearnet_listen.load(Ordering::Relaxed) {
+    fn select_local_socket(
+        &self,
+        classify: impl Fn(IpAddr) -> Option<SocketMatch>,
+    ) -> Option<SocketAddr> {
+        if !self.discover.load(Ordering::Relaxed) || !self.clearnet_listen.load(Ordering::Relaxed) {
             return None;
         }
         let port = self.listen_port.load(Ordering::Acquire);
@@ -2978,10 +3026,25 @@ impl PeerHub {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let cjdns = self.cjdns_reachable.load(Ordering::Relaxed);
-        external
-            .iter()
-            .filter_map(|endpoint| endpoint.with_listen_port(port).socket_addr())
-            .find(|sock| keep(&sock.ip()) && ip_is_advertisable(&sock.ip(), cjdns))
+        let mut fallback = None;
+        for endpoint in external.iter() {
+            let Some(sock) = endpoint.with_listen_port(port).socket_addr() else {
+                continue;
+            };
+            let ip = sock.ip().to_canonical();
+            if !ip_is_advertisable(&ip, cjdns) {
+                continue;
+            }
+            let sock = SocketAddr::new(ip, sock.port());
+            match classify(ip) {
+                Some(SocketMatch::Exact) => return Some(sock),
+                Some(SocketMatch::Fallback) => {
+                    fallback.get_or_insert(sock);
+                }
+                None => {}
+            }
+        }
+        fallback
     }
 
     /// `ip`, as a clearnet peer reported it, at our listen port. Needs

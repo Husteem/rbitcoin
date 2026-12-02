@@ -2438,6 +2438,145 @@ fn self_announce_stays_on_the_link_network() {
     );
 }
 
+/// Dual-stack `--external-ip` advertises IPv4 to IPv4 peers and IPv6 to IPv6
+/// peers regardless of config order, falling back to the other clearnet family
+/// when only one is set and never leaking CJDNS onto clearnet.
+#[test]
+fn dual_stack_external_endpoints_announce_matching_ip_family() {
+    use rbitcoin_net::peers::PeerConnType::{Inbound, OutboundFullRelay as Out};
+
+    let v4_ext: SocketAddr = "42.42.42.42:8333".parse().unwrap();
+    let v6_ext: SocketAddr = "[2606:4700::1]:28333".parse().unwrap();
+    let cjdns_ext: SocketAddr = "[fc00::7]:8333".parse().unwrap();
+    let v4_peer: rbitcoin_net::NetAddr = "93.184.216.34:8333".parse().unwrap();
+    let v4_mapped_peer =
+        rbitcoin_net::NetAddr::from_socket("[::ffff:93.184.216.34]:51000".parse().unwrap());
+    let v6_peer: rbitcoin_net::NetAddr = "[2606:4700:4700::1111]:8333".parse().unwrap();
+    let cjdns_peer: rbitcoin_net::NetAddr = "[fc00::9]:8333".parse().unwrap();
+
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    peers.set_discover(true);
+    peers.set_clearnet_listen(true);
+    peers.set_cjdns_reachable(true);
+    peers.set_listen_port(8333);
+
+    let v1_announced = |sock: SocketAddr| {
+        let ver = VersionMessage::new(
+            ServiceFlags::NETWORK | ServiceFlags::WITNESS,
+            0,
+            Address::new(&sock, ServiceFlags::NONE),
+            Address::new(&sock, ServiceFlags::NONE),
+            0,
+            "/rbitcoin:test/".into(),
+            0,
+        );
+        let peer = peers.register(sock, sock, &ver, false, Out);
+        match peer.take_self_announce_msg().expect("v1 announce") {
+            NetworkMessage::Addr(rows) => {
+                assert_eq!(rows.len(), 1, "{rows:?}");
+                rows[0].1.socket_addr().unwrap()
+            }
+            other => panic!("expected v1 Addr, got {other:?}"),
+        }
+    };
+
+    for order in [
+        vec!["42.42.42.42", "[2606:4700::1]:28333", "fc00::7"],
+        vec!["[2606:4700::1]:28333", "42.42.42.42", "fc00::7"],
+        vec!["fc00::7", "[2606:4700::1]:28333", "42.42.42.42"],
+    ] {
+        peers.set_external_endpoints(order.iter().map(|s| s.parse().unwrap()).collect());
+        assert_eq!(
+            announced_ips(&overlay_peer(&peers, v4_peer, Out)),
+            [v4_ext],
+            "IPv4 outbound gets IPv4 for {order:?}"
+        );
+        assert_eq!(
+            announced_ips(&overlay_peer(&peers, v4_mapped_peer, Inbound)),
+            [v4_ext],
+            "IPv4-mapped dual-stack inbound gets IPv4 for {order:?}"
+        );
+        assert_eq!(
+            announced_ips(&overlay_peer(&peers, v6_peer, Out)),
+            [v6_ext],
+            "IPv6 outbound gets IPv6 for {order:?}"
+        );
+        assert_eq!(
+            announced_ips(&overlay_peer(&peers, v6_peer, Inbound)),
+            [v6_ext],
+            "IPv6 inbound gets IPv6 for {order:?}"
+        );
+        assert_eq!(
+            v1_announced(v4_peer.socket_addr().unwrap()),
+            v4_ext,
+            "v1 Addr on IPv4 peer gets IPv4 for {order:?}"
+        );
+        assert_eq!(
+            v1_announced(v6_peer.socket_addr().unwrap()),
+            v6_ext,
+            "v1 Addr on IPv6 peer gets IPv6 for {order:?}"
+        );
+        assert_eq!(
+            overlay_peer(&peers, v4_peer, Out).take_local_addr_due(1_000),
+            Some(v4_ext),
+            "v1 timer on IPv4 peer gets IPv4 for {order:?}"
+        );
+        assert_eq!(
+            overlay_peer(&peers, v6_peer, Out).take_local_addr_due(1_000),
+            Some(v6_ext),
+            "v1 timer on IPv6 peer gets IPv6 for {order:?}"
+        );
+        match overlay_peer(&peers, cjdns_peer, Out)
+            .take_self_announce_msg()
+            .expect("cjdns announce")
+        {
+            NetworkMessage::AddrV2(v) => {
+                assert_eq!(v.len(), 1);
+                assert_eq!(
+                    rbitcoin_net::NetAddr::from_addrv2(&v[0]).and_then(|a| a.socket_addr()),
+                    Some(cjdns_ext)
+                );
+            }
+            other => panic!("expected CJDNS AddrV2, got {other:?}"),
+        }
+    }
+
+    // IPv4-mapped external endpoint alongside native IPv6 encodes as IPv4 on IPv4 peers.
+    peers.set_external_endpoints(vec![
+        "[2606:4700::1]:28333".parse().unwrap(),
+        "[::ffff:42.42.42.42]:28333".parse().unwrap(),
+    ]);
+    match overlay_peer(&peers, v4_peer, Out)
+        .take_self_announce_msg()
+        .expect("mapped v4 addrv2")
+    {
+        NetworkMessage::AddrV2(v) => {
+            assert_eq!(v.len(), 1);
+            assert_eq!(v[0].addr, AddrV2::Ipv4(Ipv4Addr::new(42, 42, 42, 42)));
+            assert_eq!(v[0].port, 28333);
+        }
+        other => panic!("expected AddrV2 Ipv4, got {other:?}"),
+    }
+    assert_eq!(announced_ips(&overlay_peer(&peers, v6_peer, Out)), [v6_ext]);
+
+    // Only IPv4 (+ CJDNS): IPv6 peer falls back to IPv4 and never gets CJDNS.
+    peers.set_external_endpoints(vec!["fc00::7".parse().unwrap(), "42.42.42.42".parse().unwrap()]);
+    assert_eq!(announced_ips(&overlay_peer(&peers, v6_peer, Out)), [v4_ext]);
+
+    // Only IPv6 (+ unroutable IPv4): IPv4 peer falls back to IPv6, and explicit
+    // external IPv6 still wins over `--discover-from-peers`.
+    peers.set_discover_from_peers(true);
+    peers.set_external_endpoints(vec![
+        "127.0.0.1".parse().unwrap(),
+        "[2606:4700::1]:28333".parse().unwrap(),
+    ]);
+    let seen = IpAddr::V4(Ipv4Addr::new(81, 2, 69, 160));
+    assert_eq!(
+        announced_ips(&reporting_peer(&peers, v4_peer, Out, seen)),
+        [v6_ext]
+    );
+}
+
 #[test]
 fn external_onion_announcement_uses_the_configured_or_listen_port_on_tor() {
     use rbitcoin_net::peers::PeerConnType::{Inbound, OutboundFullRelay as Out};
