@@ -19,18 +19,16 @@ impl fmt::Display for ScriptNumError {
 
 impl std::error::Error for ScriptNumError {}
 
-pub fn scriptnum_encode(mut n: i64) -> Vec<u8> {
+pub fn scriptnum_encode(n: i64) -> Vec<u8> {
     if n == 0 {
         return vec![];
     }
     let neg = n < 0;
-    if neg {
-        n = -n;
-    }
+    let mut abs = n.unsigned_abs();
     let mut out = Vec::new();
-    while n > 0 {
-        out.push((n & 0xff) as u8);
-        n >>= 8;
+    while abs > 0 {
+        out.push((abs & 0xff) as u8);
+        abs >>= 8;
     }
     if out.last().map(|b| b & 0x80 != 0).unwrap_or(false) {
         out.push(if neg { 0x80 } else { 0x00 });

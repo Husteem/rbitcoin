@@ -38,3 +38,19 @@ fn roundtrip_and_width() {
         1 << 32
     );
 }
+
+#[test]
+fn encode_covers_the_whole_i64_range() {
+    assert_eq!(
+        scriptnum_encode(i64::MIN),
+        [0, 0, 0, 0, 0, 0, 0, 0x80, 0x80]
+    );
+    assert_eq!(
+        scriptnum_encode(-i64::MAX),
+        [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+    );
+    assert_eq!(
+        scriptnum_encode(i64::MAX),
+        [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]
+    );
+}
