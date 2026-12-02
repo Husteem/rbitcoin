@@ -1614,6 +1614,10 @@ impl Query {
             }
         }
         shrunk?;
+        // The tip is already lower. A later step in this disconnect can
+        // still fail, and the next connect has to stat the window anyway.
+        self.spill_required_through
+            .store(u32::MAX, Ordering::Release);
         self.sealed_tip.shrunk_to(self.tip_height());
         if !self.sh_degraded() {
             if let Err(e) = self.store.scripthash.commit_deferred_empty_heads() {
@@ -1640,10 +1644,6 @@ impl Query {
         }
         self.truncate_sp_tweaks_through_tip(self.tip_height())?;
         self.truncate_basic_filters_to_tip()?;
-        // The next flush has to stat heights this disconnect replaced.
-        // A reconnect can pass the old mark before that flush runs.
-        self.spill_required_through
-            .store(u32::MAX, Ordering::Release);
         if disconnected.is_some() {
             self.disconnected
                 .lock()
