@@ -1016,14 +1016,15 @@ pub struct HeightByHashIndex {
     pub map: TxidMap<u32>,
 }
 
-/// Debug tests fail every [`Query::header_at_height`] of this height.
+// Debug tests fail `header_at_height` of this height on this thread only.
 #[cfg(debug_assertions)]
-static HEADER_READ_FAIL_HEIGHT: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(u32::MAX);
+thread_local! {
+    static HEADER_READ_FAIL_HEIGHT: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+}
 
 #[cfg(debug_assertions)]
 pub(crate) fn header_read_failed_height(height: u32) -> bool {
-    HEADER_READ_FAIL_HEIGHT.load(std::sync::atomic::Ordering::SeqCst) == height
+    HEADER_READ_FAIL_HEIGHT.with(|slot| slot.get() == height)
 }
 
 impl Query {
@@ -2762,16 +2763,13 @@ impl Query {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Every [`Self::header_at_height`] of `height` returns an I/O error
-    /// until cleared with `None`. Open reconcile must fail instead of
-    /// dropping that pin.
+    /// Every [`Self::header_at_height`] of `height` on this thread returns
+    /// an I/O error until cleared with `None`. Other threads are not
+    /// affected. Open reconcile must fail instead of dropping that pin.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn fail_header_reads_at_height(height: Option<u32>) {
-        HEADER_READ_FAIL_HEIGHT.store(
-            height.unwrap_or(u32::MAX),
-            std::sync::atomic::Ordering::SeqCst,
-        );
+        HEADER_READ_FAIL_HEIGHT.with(|slot| slot.set(height.unwrap_or(u32::MAX)));
     }
 
     /// The next [`Self::lookup_tx_fk`] of `txid` returns
