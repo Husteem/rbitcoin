@@ -1740,7 +1740,7 @@ fn wire_reorg_restores_the_archived_witness() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Master wrote `seqsigwit.keep` in the clear. Enabling prune copies the
+/// Master wrote `seqsigwit.window` in the clear. Enabling prune copies the
 /// keep window from the stem again before it cuts that stem.
 #[test]
 fn master_plaintext_window_is_rewritten_before_the_cut() {

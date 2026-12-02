@@ -549,3 +549,23 @@ fn seqsigwit_pin_unpruned_availability_skips_the_height_fence() {
     assert!(q.seqsigwit_available(Fk::NULL).unwrap());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A failed pin sidecar during disconnect still leaves the seal at the new tip.
+#[test]
+fn seqsigwit_pin_disconnect_shrinks_the_seal_when_the_sidecar_rename_fails() {
+    let (dir, q) = temp_query("pin-disconnect-seal");
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 2, b"disconnect-pin", &mut hashes);
+    let tip = q.tip_height().unwrap();
+    assert_eq!(q.sealed_tip.get(), Some(tip));
+    q.publish_seqsigwit_pin(tip.0, hashes[tip.0 as usize]).unwrap();
+    let pins = q.store().path().join("seqsigwit.pins");
+    std::fs::remove_file(&pins).unwrap();
+    std::fs::create_dir(&pins).unwrap();
+    let err = q.disconnect_tip().unwrap_err();
+    assert!(matches!(err, StoreError::Io { .. }), "{err}");
+    assert_eq!(q.tip_height(), Some(Height(tip.0 - 1)));
+    assert_eq!(q.sealed_tip.get(), q.tip_height());
+    let _ = std::fs::remove_dir_all(dir);
+}

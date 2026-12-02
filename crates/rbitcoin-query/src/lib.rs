@@ -804,10 +804,6 @@ pub struct Query {
     pub sealed_tip: connect::SealedTip,
     /// Highest spill height already unlinked (`u32::MAX` = none yet).
     pub spill_unlinked_through: AtomicU32,
-    /// Highest keep height this process has already found on disk
-    /// (`u32::MAX` = not checked yet). A flush does not stat the whole
-    /// keep depth again.
-    spill_required_through: AtomicU32,
     /// Operator `--prune-seqsigwit` (advertise NETWORK_LIMITED even before a drop).
     pub prune_seqsigwit: AtomicBool,
     /// Disk keep depth for that mode. Floor is [`Self::SEQSIGWIT_KEEP_HEIGHTS`].
@@ -1183,7 +1179,6 @@ impl Query {
             pruneheight: AtomicU32::new(ph),
             sealed_tip,
             spill_unlinked_through: AtomicU32::new(u32::MAX),
-            spill_required_through: AtomicU32::new(u32::MAX),
             prune_seqsigwit: AtomicBool::new(prune_on),
             seqsigwit_keep_heights: AtomicU32::new(Self::SEQSIGWIT_KEEP_HEIGHTS),
             seqsigwit_window_floor_cache: AtomicU32::new(u32::MAX),
@@ -1233,10 +1228,11 @@ impl Query {
 
     /// Rewrite the keep window from the witness stem, then cut that stem
     /// down to its header. A file already in the window is replaced when
-    /// the locator still names the rows. Master wrote those files in the
-    /// clear, and skipping one would keep the wrong bytes after the stem
-    /// is gone. A locator that is already empty cannot be read. The window
-    /// files from the earlier sync stay, and the leftover body is cut. A
+    /// the locator still names the rows. Master wrote `seqsigwit.window`
+    /// in the clear, and a copy of that file would keep the wrong bytes
+    /// after the stem is gone. A locator that is already empty cannot be
+    /// read. The window files from the earlier sync stay, and the leftover
+    /// body is cut. A
     /// stem that is already only a header is left alone, including the
     /// create slack.
     pub fn release_pruned_seqsigwit_stem(&self) -> Result<(), QueryError> {
@@ -1310,9 +1306,8 @@ impl Query {
     }
 
     /// Prune mode has no `seqsigwit.body` row for a new block. The tip flush
-    /// is the commit, so the keep file for a height has to exist before that
-    /// flush runs. Open checked the retained range once. A flush stats only
-    /// the heights sealed since that check.
+    /// is the commit, so each height in the pending keep list has to exist
+    /// before that flush runs. A missing file puts the unchecked tail back.
     pub(crate) fn require_pruned_keep_spills(&self) -> Result<(), QueryError> {
         if !self.prune_seqsigwit() {
             return Ok(());
@@ -1339,10 +1334,6 @@ impl Query {
                     .extend_from_slice(&pending[i..]);
                 return Err(StoreError::Corrupt("seqsigwit window miss"));
             }
-        }
-        if let Some(tip) = self.tip_height() {
-            self.spill_required_through
-                .store(tip.0, AtomicOrdering::Release);
         }
         Ok(())
     }
@@ -1775,7 +1766,7 @@ impl Query {
         self.sync_spill_dir()
     }
 
-    /// One-time copy of `seqsigwit.keep/{height}.ssw` into `seqsigwit.keep`.
+    /// One-time copy of `seqsigwit.window/{height}.bin` into `seqsigwit.keep`.
     /// The old directory is the unfinished marker: it is removed only after
     /// the new files and `store/` are synced.
     fn migrate_legacy_seqsigwit_window(&self) -> Result<(), QueryError> {
@@ -2615,8 +2606,10 @@ impl Query {
     }
 
     /// Witness for a height being sealed. `block_hash` is the block being
-    /// sealed. The height may not be on the fence yet, and the fence may
-    /// still name the block this one replaces.
+    /// sealed. The first confirm reads the append cache. A kept height with
+    /// no retained row is corrupt. The stem is read only when this height is
+    /// not kept and prune mode is off. The height may not be on the fence
+    /// yet, and the fence may still name the block this one replaces.
     fn inputs_for_seal(
         &self,
         height: Height,

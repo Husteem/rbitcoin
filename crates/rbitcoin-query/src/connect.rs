@@ -1614,18 +1614,18 @@ impl Query {
             }
         }
         shrunk?;
-        // The tip is already lower. Drop a pin for this height here: sending
-        // it on the confirm-write channel deadlocks when that thread is the
-        // caller. The next connect writes a new keep file for an in-window
-        // height. A below-window file goes with the pin.
-        self.drop_seqsigwit_pin_for_disconnect(height.0)?;
+        // The tip is already lower. Clear the flush list and move the seal
+        // before the pin drop. That drop can fail, and a seal that still
+        // names this height would prune a file the new tip still keeps.
+        // The drop stays on this thread: the confirm-write channel deadlocks
+        // when that thread is the caller. The next connect writes a new keep
+        // file for an in-window height. A below-window file goes with the pin.
         self.keep_pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.spill_required_through
-            .store(u32::MAX, Ordering::Release);
         self.sealed_tip.shrunk_to(self.tip_height());
+        self.drop_seqsigwit_pin_for_disconnect(height.0)?;
         if !self.sh_degraded() {
             if let Err(e) = self.store.scripthash.commit_deferred_empty_heads() {
                 self.mark_sh_degraded(&format!("disconnect h={} empty heads: {e}", height.0));

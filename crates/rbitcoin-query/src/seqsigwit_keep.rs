@@ -702,7 +702,8 @@ pub fn take_retained_loc_alloc_bytes() -> u64 {
     LOC_ALLOCS.with(|c| c.replace(0))
 }
 
-/// Test hook: write `bytes` with a file sync and a rename, same as the store helper.
+/// Write `bytes` with a file sync and a rename. Keep writes and the
+/// legacy window migration both use this.
 pub(crate) fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| StoreError::io(parent, e))?;
