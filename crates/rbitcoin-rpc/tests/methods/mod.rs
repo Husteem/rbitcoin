@@ -7450,7 +7450,7 @@ fn getpeerinfo_and_disconnectnode_support_onion_addr() {
 
 #[test]
 fn getpeerinfo_uses_the_network_class_of_the_socket_address() {
-    use rbitcoin_net::{NetAddr, OnlyNet, PeerConnType, PeerHub};
+    use rbitcoin_net::{AddrMan, NetAddr, OnlyNet, PeerConnType, PeerHub};
 
     let (mut ctx, dir) = ctx_empty();
     let hub = PeerHub::new();
@@ -7506,18 +7506,36 @@ fn getpeerinfo_uses_the_network_class_of_the_socket_address() {
         assert_eq!(row["network"], class, "{addr}: {row}");
     }
 
-    for (only_net, class) in [
-        (&[][..], "cjdns"),
-        (&[OnlyNet::Cjdns][..], "cjdns"),
-        (&[OnlyNet::Ipv4][..], not_public),
+    let mut book = AddrMan::new();
+    book.set_cjdns_reachable(true);
+    ctx.addrman = Some(Arc::new(std::sync::Mutex::new(book)));
+    hub.set_cjdns_reporting(true);
+    for (only_net, reachable) in [
+        (&[][..], true),
+        (&[OnlyNet::Cjdns][..], true),
+        (&[OnlyNet::Ipv4][..], false),
     ] {
-        hub.set_cjdns_reporting(true, only_net);
+        ctx.addrman
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .set_only_net(only_net.to_vec());
         let info = dispatch(&ctx, "getpeerinfo", vec![]).unwrap();
         let rows = info.as_array().unwrap();
         for addr in [cjdns, plain_cjdns] {
             let row = rows.iter().find(|row| row["addr"] == addr).unwrap();
-            assert_eq!(row["network"], class, "{addr}: {row}");
+            assert_eq!(row["network"], "cjdns", "{addr}: {row}");
         }
+        let info = dispatch(&ctx, "getnetworkinfo", vec![]).unwrap();
+        let network = info["networks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "cjdns")
+            .unwrap();
+        assert_eq!(network["reachable"], reachable, "{network}");
+        assert_eq!(network["limited"], !reachable, "{network}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

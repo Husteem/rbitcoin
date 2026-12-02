@@ -487,11 +487,20 @@ async fn cjdns_tun_two_node() {
         info["result"][0].clone()
     })
     .await;
+    let info = jsonrpc(b_rpc, "getnetworkinfo", json!([])).await;
     b.stop().await;
     let row = inbound.expect("CJDNS inbound remains visible with --only-net=ipv4");
     assert_eq!(row["inbound"], true, "{row}");
     assert_eq!(row["version"], 0, "{row}");
-    assert_eq!(row["network"], "not_publicly_routable", "{row}");
+    assert_eq!(row["network"], "cjdns", "{row}");
+    let network = info["result"]["networks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|network| network["name"] == "cjdns")
+        .unwrap();
+    assert_eq!(network["reachable"], false, "{info}");
+    assert_eq!(network["limited"], true, "{info}");
 }
 
 #[test]

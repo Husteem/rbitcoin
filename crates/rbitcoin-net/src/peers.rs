@@ -2840,11 +2840,8 @@ impl PeerHub {
         self.cjdns_reachable.store(on, Ordering::Relaxed);
     }
 
-    pub fn set_cjdns_reporting(&self, on: bool, only_net: &[crate::OnlyNet]) {
-        self.cjdns_reportable.store(
-            on && crate::OnlyNet::Cjdns.allowed_by(only_net),
-            Ordering::Relaxed,
-        );
+    pub fn set_cjdns_reporting(&self, on: bool) {
+        self.cjdns_reportable.store(on, Ordering::Relaxed);
     }
 
     pub fn set_proxies(&self, proxies: crate::socks::NetProxies) {

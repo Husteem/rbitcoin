@@ -68,8 +68,11 @@ Inbound I2P peers forwarded by SAM appear as loopback TCP peers and report
 
 A routable IPv6 address with a linked IPv4 address reports `ipv4` even if
 its embedded IPv4 is private. TCP peers from `fc00::/8` report `cjdns` if
-`--cjdns-reachable` enables it and `--only-net` allows it. Otherwise they
-report `not_publicly_routable`.
+`--cjdns-reachable` is enabled, even when `--only-net` excludes CJDNS.
+Without that flag they report `not_publicly_routable`. `--only-net` still
+limits outbound selection and address learning, and the reachability fields
+in `getnetworkinfo` reflect that policy. An existing peer's label identifies
+its connection network.
 
 ## Operator knobs
 
