@@ -321,6 +321,13 @@ impl Query {
         &self,
         height: Height,
     ) -> Result<Option<(Fk, HeaderRecord)>, QueryError> {
+        #[cfg(debug_assertions)]
+        if crate::header_read_failed_height(height.0) {
+            return Err(StoreError::io(
+                self.store.path().join("header.body"),
+                std::io::Error::other("header read"),
+            ));
+        }
         // One-shot armed by tests. The IBD stop flag must not fail later reads.
         #[cfg(debug_assertions)]
         if self

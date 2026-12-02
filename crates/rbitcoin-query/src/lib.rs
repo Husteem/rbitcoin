@@ -1020,6 +1020,16 @@ pub struct HeightByHashIndex {
     pub map: TxidMap<u32>,
 }
 
+/// Debug tests fail every [`Query::header_at_height`] of this height.
+#[cfg(debug_assertions)]
+static HEADER_READ_FAIL_HEIGHT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
+
+#[cfg(debug_assertions)]
+pub(crate) fn header_read_failed_height(height: u32) -> bool {
+    HEADER_READ_FAIL_HEIGHT.load(std::sync::atomic::Ordering::SeqCst) == height
+}
+
 impl Query {
     pub const DEFAULT_SEQSIGWIT_RAM_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
     pub fn open_or_create(store_path: impl AsRef<Path>) -> Result<Self, QueryError> {
@@ -1856,27 +1866,31 @@ impl Query {
     }
 
     /// Drop a pin whose height is off the tip or whose hash is not that block.
+    /// A header read error fails open.
     fn reconcile_seqsigwit_pins(&self) -> Result<(), QueryError> {
         let mut pins = self
             .seqsigwit_pins
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let tip = self.tip_height().map(|h| h.0);
-        let stale: Vec<u32> = pins
-            .iter()
-            .filter_map(|(h, hash)| {
-                let Some(tip) = tip else {
-                    return Some(h);
-                };
-                if h > tip {
-                    return Some(h);
-                }
-                match self.block_hash_at(h) {
-                    Ok(got) if got == hash => None,
-                    _ => Some(h),
-                }
-            })
-            .collect();
+        let mut stale = Vec::new();
+        for (h, hash) in pins.iter() {
+            let Some(tip) = tip else {
+                stale.push(h);
+                continue;
+            };
+            if h > tip {
+                stale.push(h);
+                continue;
+            }
+            // A different block at this height is stale. Any read error fails
+            // open: dropping the pin lets the sweep delete the witness file.
+            match self.block_hash_at(h) {
+                Ok(got) if got == hash => {}
+                Ok(_) => stale.push(h),
+                Err(e) => return Err(e),
+            }
+        }
         if stale.is_empty() {
             return Ok(());
         }
@@ -1975,18 +1989,15 @@ impl Query {
         self.pins_lock().height_of(hash)
     }
 
-    /// The keep file is already durable. The sidecar is rewritten, then the
-    /// RAM map. The same hash is a no-op.
+    /// The keep file is already durable and its header names `hash`. The
+    /// sidecar is rewritten, then the RAM map. The same hash is a no-op.
     #[doc(hidden)]
     pub fn publish_seqsigwit_pin(&self, height: u32, hash: [u8; 32]) -> Result<(), QueryError> {
         let confirmed = self.block_hash_at(height)?;
         if confirmed != hash {
             return Err(StoreError::Corrupt("seqsigwit window miss"));
         }
-        let path = self.seqsigwit_spill_file(height)?;
-        if !path.is_file() {
-            return Err(StoreError::Corrupt("seqsigwit window miss"));
-        }
+        self.require_keep_header(height, hash)?;
         let mut pins = self.pins_lock();
         if pins.hash_of(height) == Some(hash) {
             return Ok(());
@@ -2750,6 +2761,18 @@ impl Query {
     pub fn fail_next_header_read_cancelled(&self) {
         self.header_read_cancel
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Every [`Self::header_at_height`] of `height` returns an I/O error
+    /// until cleared with `None`. Open reconcile must fail instead of
+    /// dropping that pin.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn fail_header_reads_at_height(height: Option<u32>) {
+        HEADER_READ_FAIL_HEIGHT.store(
+            height.unwrap_or(u32::MAX),
+            std::sync::atomic::Ordering::SeqCst,
+        );
     }
 
     /// The next [`Self::lookup_tx_fk`] of `txid` returns

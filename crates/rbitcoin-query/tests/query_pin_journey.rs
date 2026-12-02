@@ -54,7 +54,10 @@ fn seqsigwit_pin_image_stride_boundaries_roundtrip() {
         let mut payload = secret_payload.clone();
         payload.resize(len, 0);
         let image = rbitcoin_query::build_image(&hash, &[payload]).unwrap();
-        assert_eq!(u32::from_le_bytes(image[12..16].try_into().unwrap()), expect_ovf);
+        assert_eq!(
+            u32::from_le_bytes(image[12..16].try_into().unwrap()),
+            expect_ovf
+        );
         assert_eq!(u32::from_le_bytes(image[8..12].try_into().unwrap()), 1);
         let path = write_image(q.store().path(), "boundary.ssw", &image);
         let got = rbitcoin_query::read_slots(
@@ -74,9 +77,15 @@ fn seqsigwit_pin_image_stride_boundaries_roundtrip() {
     assert_eq!(&empty[empty.len() - 8..], &[0u8; 8]);
     assert!(!empty.windows(8).any(|w| w == 7u64.to_le_bytes()));
     let path = write_image(q.store().path(), "empty.ssw", &empty);
-    let got = rbitcoin_query::read_slots(&path, &hash, 1, &[(0, 0)], Some(q.store().txs.store_secret()))
-        .unwrap()
-        .unwrap();
+    let got = rbitcoin_query::read_slots(
+        &path,
+        &hash,
+        1,
+        &[(0, 0)],
+        Some(q.store().txs.store_secret()),
+    )
+    .unwrap()
+    .unwrap();
     assert!(got[0].is_empty());
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_dir_all(dir);
@@ -93,7 +102,10 @@ fn seqsigwit_pin_locator_windows_and_one_tx_pread() {
         let mut payloads = vec![small.clone(); n];
         payloads[n - 1] = large.clone();
         let image = rbitcoin_query::build_image(&hash, &payloads).unwrap();
-        assert_eq!(u32::from_le_bytes(image[8..12].try_into().unwrap()) as usize, n);
+        assert_eq!(
+            u32::from_le_bytes(image[8..12].try_into().unwrap()) as usize,
+            n
+        );
         let path = write_image(q.store().path(), "windows.ssw", &image);
         rbitcoin_query::arm_retained_read_trace();
         let one = rbitcoin_query::read_slots(
@@ -109,7 +121,10 @@ fn seqsigwit_pin_locator_windows_and_one_tx_pread() {
         assert_eq!(one[0][0].witness, vec![b"bbbb-larger-witness".to_vec()]);
         let body_len = u64::from_le_bytes(image[16..24].try_into().unwrap());
         assert_eq!(preads.len(), 1);
-        assert!(preads[0] < body_len, "one tx pread {preads:?} body {body_len}");
+        assert!(
+            preads[0] < body_len,
+            "one tx pread {preads:?} body {body_len}"
+        );
         let _ = std::fs::remove_file(path);
     }
     let two = vec![small, large];
@@ -252,7 +267,10 @@ fn seqsigwit_pin_depth_above_288_still_evicts_at_288() {
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 300, &[0x71], &mut hashes);
     let (heights, _, _, evictions) = q.seqsigwit_ram_window_stats();
-    assert!(heights <= Query::SEQSIGWIT_KEEP_HEIGHTS as usize, "{heights}");
+    assert!(
+        heights <= Query::SEQSIGWIT_KEEP_HEIGHTS as usize,
+        "{heights}"
+    );
     assert!(evictions > 0, "the cache must evict before the keep depth");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -281,10 +299,7 @@ fn seqsigwit_pin_covers_a_tweak_gap_only_when_every_height_is_pinned() {
     q.apply_prune_seqsigwit_tip().unwrap();
     assert_eq!(q.pruneheight(), Some(Height(drop)));
     let err = q.unpin_seqsigwit_height(0).unwrap_err();
-    assert!(
-        err.to_string().contains("has not sealed"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("has not sealed"), "{err}");
     assert!(q.seqsigwit_pin_contains(0));
     assert!(q.store().path().join("seqsigwit.keep/0.ssw").is_file());
     let _ = std::fs::remove_dir_all(dir);
@@ -388,5 +403,111 @@ fn seqsigwit_pin_request_uses_the_confirm_write_channel() {
     });
     assert_eq!(q.seqsigwit_pin_count(), 0);
     q.detach_confirm_write();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Two overflow rows at slots k and k+1. A repeated slot stays corrupt.
+#[test]
+fn seqsigwit_pin_consecutive_overflow_slots_roundtrip() {
+    let (dir, q) = temp_query("pin-ovf-pair");
+    let mut first = encoded_coinbase(&q, b"ovf-a");
+    let mut second = encoded_coinbase(&q, b"ovf-b");
+    let overflow = 512 * 1024;
+    first.resize(overflow, 0);
+    second.resize(overflow, 0);
+    let hash = [0x55u8; 32];
+    let image = rbitcoin_query::build_image(&hash, &[first, second]).unwrap();
+    assert_eq!(u32::from_le_bytes(image[12..16].try_into().unwrap()), 2);
+    let path = write_image(q.store().path(), "ovf-pair.ssw", &image);
+    let secret = q.store().txs.store_secret();
+    let got = rbitcoin_query::read_slots(&path, &hash, 2, &[(0, 1), (1, 1)], Some(secret))
+        .unwrap()
+        .unwrap();
+    assert_eq!(got[0][0].witness, vec![b"ovf-a".to_vec()]);
+    assert_eq!(got[1][0].witness, vec![b"ovf-b".to_vec()]);
+
+    let mut dup = image;
+    let row1 = 64 + 2 * 2 + 12;
+    dup[row1..row1 + 8].copy_from_slice(&0u64.to_le_bytes());
+    std::fs::write(&path, &dup).unwrap();
+    let err = rbitcoin_query::read_slots(&path, &hash, 2, &[(0, 1)], Some(secret)).unwrap_err();
+    assert!(err.to_string().contains("window miss"), "{err}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A torn file or a header for another block is not a pin. The sidecar stays.
+#[test]
+fn seqsigwit_pin_publish_refuses_a_bad_keep_header() {
+    let (dir, q) = temp_query("pin-publish-header");
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 1, b"publish-header", &mut hashes);
+    let path = q.store().path().join("seqsigwit.keep/0.ssw");
+    let original = std::fs::read(&path).unwrap();
+    let pins_path = q.store().path().join("seqsigwit.pins");
+    assert!(!pins_path.exists());
+
+    let mut torn = original.clone();
+    torn.truncate(32);
+    std::fs::write(&path, &torn).unwrap();
+    let err = q.publish_seqsigwit_pin(0, hashes[0]).unwrap_err();
+    assert!(err.to_string().contains("window miss"), "{err}");
+    assert!(!pins_path.exists());
+    assert_eq!(q.seqsigwit_pin_count(), 0);
+
+    let mut wrong = original.clone();
+    wrong[24] ^= 0xff;
+    std::fs::write(&path, &wrong).unwrap();
+    let err = q.publish_seqsigwit_pin(0, hashes[0]).unwrap_err();
+    assert!(err.to_string().contains("window miss"), "{err}");
+    assert!(!pins_path.exists());
+
+    std::fs::write(&path, &original).unwrap();
+    q.publish_seqsigwit_pin(0, hashes[0]).unwrap();
+    assert_eq!(q.seqsigwit_pin_count(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A header read error at open is not a stale pin. The sweep must not run.
+#[test]
+fn seqsigwit_pin_open_keeps_a_pin_when_the_header_read_fails() {
+    struct ClearHeaderFail;
+    impl Drop for ClearHeaderFail {
+        fn drop(&mut self) {
+            Query::fail_header_reads_at_height(None);
+        }
+    }
+
+    let (dir, q) = temp_query("pin-open-header-io");
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 8, b"open-pin", &mut hashes);
+    q.publish_seqsigwit_pin(0, hashes[0]).unwrap();
+    q.set_pruneheight(Some(Height(0))).unwrap();
+    let root = q.store().path().to_path_buf();
+    let pins_path = root.join("seqsigwit.pins");
+    let keep = root.join("seqsigwit.keep/0.ssw");
+    assert!(keep.is_file());
+    let pins_before = std::fs::read(&pins_path).unwrap();
+    let tip = q.tip_height().unwrap().0;
+    q.store().sync_spend_durable(tip).unwrap();
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+
+    let _clear = ClearHeaderFail;
+    Query::fail_header_reads_at_height(Some(0));
+    let opened = Query::open_or_create_tiny(dir.path());
+    Query::fail_header_reads_at_height(None);
+    let err = match opened {
+        Ok(_) => panic!("open treated the header read error as a stale pin"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, StoreError::Io { .. }), "{err}");
+    assert_eq!(std::fs::read(&pins_path).unwrap(), pins_before);
+    assert!(keep.is_file());
+
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert!(q.seqsigwit_pin_contains(0));
+    assert!(keep.is_file());
     let _ = std::fs::remove_dir_all(dir);
 }

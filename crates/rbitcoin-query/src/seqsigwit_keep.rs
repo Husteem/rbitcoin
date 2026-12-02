@@ -431,14 +431,14 @@ fn read_ovf(file: &File, path: &Path, header: KeepHeader) -> Result<Vec<(u64, u3
     let mut buf = vec![0u8; n * 12];
     pread_exact(file, at, &mut buf).map_err(|e| map_pread(path, e))?;
     let mut rows = Vec::with_capacity(n);
-    let mut prev = 0u64;
+    let mut prev: Option<u64> = None;
     for row in buf.chunks_exact(12) {
         let slot = u64::from_le_bytes(row[0..8].try_into().unwrap());
         let strides = u32::from_le_bytes(row[8..12].try_into().unwrap());
-        if prev != 0 && slot <= prev {
+        if prev.is_some_and(|p| slot <= p) {
             return Err(StoreError::Corrupt("seqsigwit window miss"));
         }
-        prev = slot.saturating_add(1);
+        prev = Some(slot);
         rows.push((slot, strides));
     }
     Ok(rows)
