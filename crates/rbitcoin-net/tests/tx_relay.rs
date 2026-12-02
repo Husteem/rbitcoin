@@ -1408,7 +1408,10 @@ fn live_pool_recent_accepts_and_1p1c_rollback() {
     assert!(hub.relay_seq_of(&sib_w).is_some());
     assert!(hub.accept_time_txid(&sib_id).is_some());
     // A 1p1c rollback keeps a parent that another admit's child spends.
-    hub.rollback_1p1c_parent(&lpid, &[], &[]);
+    let parent_res = hub
+        .live_accept_result(&lpid)
+        .expect("the parent is still live");
+    hub.rollback_1p1c_parent(&parent_res);
     assert!(hub.contains(&lpid));
     assert!(hub.contains(&sib_id));
     assert!(hub.relay_seq_of(&sib_w).is_some());
@@ -2362,6 +2365,46 @@ fn child_failure_restores_the_replaced_conflict() {
     assert!(
         hub.is_local_origin(&victim_id),
         "restoring the conflict keeps its local-origin mark"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A child that fails after its parent replaced a trust-marked conflict
+/// puts that conflict back with the mark. The parent did not stay, so the
+/// pool does not still say that parent replaced the conflict.
+#[test]
+fn child_failure_restores_a_trust_marked_conflict() {
+    use rbitcoin_mempool::RemovalReason;
+    let (_store, q, cbs) = pad_cbs(2);
+    let dir = tmp();
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let hub = Arc::new(MempoolHub::open(&dir, q).unwrap());
+    hub.set_relay_enabled(true);
+    let victim = spend_true(cbs[0], 1_000, spk.clone());
+    let victim_id = victim.compute_txid();
+    hub.admit_from(&victim, TxOrigin::Local).expect("victim");
+    hub.lock_write().trust_kept.insert(victim_id);
+
+    let parent = spend_true(cbs[0], 50_000, spk);
+    let parent_id = parent.compute_txid();
+    assert!(hub.try_note_extra_compact(&parent));
+    let child = spend_vout(OutPoint::new(parent_id, 0), 1);
+    let err = block_on(hub.broadcast_client_async(child)).expect_err("child over max fee");
+    assert_eq!(err, BroadcastReject::max_fee());
+    assert!(!hub.contains(&parent_id), "the failed parent rolls back");
+    assert!(
+        hub.contains(&victim_id),
+        "the conflict the parent replaced is restored"
+    );
+    assert!(
+        hub.lock_read().trust_kept.contains(&victim_id),
+        "restoring the conflict puts its trust mark back"
+    );
+    assert!(
+        !hub.removed_rows().rows.iter().any(|row| {
+            row.txid == victim_id && row.reason == RemovalReason::Replaced { by: parent_id }
+        }),
+        "a parent that did not stay replaced nothing"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
