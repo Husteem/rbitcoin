@@ -447,6 +447,40 @@ fn a_later_flush_checks_the_tip_file_not_the_whole_window() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A disconnect clears the flush mark. The next connect stats the window
+/// again, including a keep file the reorg replaced.
+#[test]
+fn a_reorg_past_the_flush_mark_rechecks_the_replaced_window() {
+    let (dir, q) = temp_query("prune-flush-reorg");
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 3, &[0x31], &mut hashes);
+    assert_eq!(q.tip_height().unwrap().0, 2);
+    q.flush_tip(None).unwrap();
+    let replaced = q.store().path().join("seqsigwit.window/0.bin");
+    assert!(replaced.is_file());
+    std::fs::remove_file(&replaced).unwrap();
+    q.disconnect_tip().unwrap();
+    hashes.pop();
+    let (prev, parent) = resume(&q, &mut hashes);
+    let h = hashes.len() as u32;
+    let (mut header, mut ta) = coinbase_block(h, prev, Some(parent));
+    ta.inputs[0].witness = vec![vec![0x32]];
+    bind_fixture_txid(&mut ta);
+    header.merkle_root = ta.tx.txid;
+    header.hash = rbitcoin_store::block_header_hash(
+        header.version,
+        &parent,
+        &header.merkle_root,
+        header.timestamp,
+        header.bits,
+        header.nonce,
+    );
+    let err = q.connect_block(Height(h), &header, &[ta]).unwrap_err();
+    assert!(err.to_string().contains("window miss"), "{err}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A keep depth above 288 holds genesis at the tip where the default would drop it.
 /// Raising the depth after a drop does not lower the watermark. The decoded
 /// cache still evicts at 288 heights.
