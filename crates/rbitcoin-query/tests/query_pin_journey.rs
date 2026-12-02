@@ -511,3 +511,41 @@ fn seqsigwit_pin_open_keeps_a_pin_when_the_header_read_fails() {
     assert!(keep.is_file());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// An overflow stride past the body is corrupt before any body allocation.
+#[test]
+fn seqsigwit_pin_overflow_stride_past_the_body_is_corrupt() {
+    let (dir, q) = temp_query("pin-ovf-stride");
+    let mut payload = encoded_coinbase(&q, b"ovf-bound");
+    payload.resize(512 * 1024, 0);
+    let hash = [0x66u8; 32];
+    let mut image = rbitcoin_query::build_image(&hash, &[payload]).unwrap();
+    assert_eq!(u32::from_le_bytes(image[12..16].try_into().unwrap()), 1);
+    let body_len = u64::from_le_bytes(image[16..24].try_into().unwrap());
+    let strides_at = 64 + 2 + 8;
+    let too_far = u32::try_from(body_len / 8).unwrap() + 1;
+    image[strides_at..strides_at + 4].copy_from_slice(&too_far.to_le_bytes());
+    let path = write_image(q.store().path(), "ovf-stride.ssw", &image);
+    let secret = q.store().txs.store_secret();
+    rbitcoin_query::arm_retained_read_trace();
+    let err = rbitcoin_query::read_slots(&path, &hash, 1, &[(0, 1)], Some(secret)).unwrap_err();
+    assert!(err.to_string().contains("window miss"), "{err}");
+    assert!(rbitcoin_query::take_retained_body_preads().is_empty());
+
+    image[strides_at..strides_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    std::fs::write(&path, &image).unwrap();
+    rbitcoin_query::arm_retained_read_trace();
+    let err = rbitcoin_query::read_slots(&path, &hash, 1, &[(0, 1)], Some(secret)).unwrap_err();
+    assert!(err.to_string().contains("window miss"), "{err}");
+    assert!(rbitcoin_query::take_retained_body_preads().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Prune is off, so availability does not touch the height fence.
+#[test]
+fn seqsigwit_pin_unpruned_availability_skips_the_height_fence() {
+    let (dir, q) = temp_query("pin-avail-unpruned");
+    assert!(q.pruneheight().is_none());
+    assert!(q.seqsigwit_available(Fk::NULL).unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}

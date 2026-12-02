@@ -291,6 +291,9 @@ pub fn read_slots(
         }
     }
     let located = locate_slots(&file, path, header, slots)?;
+    // A torn locator can name a span past the body, or a span that does not
+    // fit in u64. Reject that before coalescing or allocating the body.
+    ranges_fit_body(&located, header.body_len)?;
     let body_at = body_off(header).ok_or(StoreError::Corrupt("seqsigwit window miss"))?;
     let merged = coalesce(located.clone());
     let mut blobs: Vec<(u64, Vec<u8>)> = Vec::with_capacity(merged.len());
@@ -378,6 +381,18 @@ fn locate_slots(
         );
     }
     Ok(ranges)
+}
+
+fn ranges_fit_body(ranges: &[(u64, u64)], body_len: u64) -> Result<(), StoreError> {
+    for &(start, n) in ranges {
+        let end = start
+            .checked_add(n)
+            .ok_or(StoreError::Corrupt("seqsigwit window miss"))?;
+        if end > body_len {
+            return Err(StoreError::Corrupt("seqsigwit window miss"));
+        }
+    }
+    Ok(())
 }
 
 fn coalesce(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {

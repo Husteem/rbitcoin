@@ -2196,12 +2196,16 @@ impl Query {
         self.set_pruneheight(Some(Height(next)))
     }
 
-    /// `false` when this create's connected height is at/below [`Self::pruneheight`].
+    /// `false` when this create's connected height is at/below [`Self::pruneheight`]
+    /// and that height is not pinned. An unpruned chain does not read the fence.
     pub fn seqsigwit_available(&self, fk: Fk) -> Result<bool, QueryError> {
+        let Some(ph) = self.pruneheight() else {
+            return Ok(true);
+        };
         let Some(h) = self.store.tx_height_get(fk)? else {
             return Ok(true);
         };
-        if self.pruneheight().is_none_or(|ph| h > ph.0) {
+        if h > ph.0 {
             return Ok(true);
         }
         Ok(self.seqsigwit_pin_contains(h))
