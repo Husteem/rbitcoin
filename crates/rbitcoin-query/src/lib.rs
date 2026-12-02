@@ -1190,9 +1190,12 @@ impl Query {
         q.sweep_spill_at_or_below_pruneheight()?;
         // No watermark means nothing is declared dropped, and the keep
         // depth is not on disk. Cutting here would use the 288 default.
-        // Startup sets the depth, then `set_prune_seqsigwit` finishes the cut
-        // after it has accepted this run.
-        if q.pruneheight().is_some() {
+        // A watermark while the locator still names rows is an interrupted
+        // copy. That height can be wider than this start's keep, which is
+        // not on disk yet. Startup sets the depth, then `set_prune_seqsigwit`
+        // finishes the copy. An empty locator has no stem left to shrink,
+        // so open cuts the leftover body.
+        if q.pruneheight().is_some() && q.store.txs.seqsigwit_loc.count() == 0 {
             q.release_pruned_seqsigwit_stem()?;
         }
         Ok(q)
@@ -1210,12 +1213,18 @@ impl Query {
         if !self.prune_seqsigwit() || !self.store.txs.seqsigwit_stem_needs_release() {
             return Ok(());
         }
-        if self.store.txs.seqsigwit_loc.count() > 0 {
+        let stem_names_rows = self.store.txs.seqsigwit_loc.count() > 0;
+        if stem_names_rows {
             self.rewrite_keep_window_from_stem()?;
         }
         // A crash that keeps a truncated locator cannot read the stem.
         // The spill files have to be durable before that truncate.
         self.sync_keep_window_files()?;
+        // The copy is durable. Record the drop before the stem cut. Writing
+        // that height first forced a restart to recopy the whole range.
+        if stem_names_rows {
+            self.record_keep_pruneheight()?;
+        }
         // Current schema is on disk before the locator goes to zero. A crash
         // that leaves schema 26 and an empty locator is what a 26 binary wipes.
         rbitcoin_store::store::write_meta(self.store.path())?;
@@ -1237,9 +1246,33 @@ impl Query {
 
     /// First height whose scriptSig and witness must still be on disk.
     fn seqsigwit_keep_lo(&self, tip: u32) -> u32 {
+        let configured = tip.saturating_sub(self.seqsigwit_keep_heights().saturating_sub(1));
+        let Some(ph) = self.pruneheight() else {
+            return configured;
+        };
+        let dropped_through = ph.0.saturating_add(1);
+        // The stem still names the rows. Copy the configured window, and
+        // do not start below a height the sidecar already records as gone.
+        if self.store.txs.seqsigwit_loc.count() > 0 {
+            return configured.max(dropped_through);
+        }
+        dropped_through
+    }
+
+    /// Persist the height this keep drops, once the window files exist.
+    ///
+    /// A wider keep does not lower a watermark that is already on disk.
+    /// Tip below the keep depth drops nothing.
+    fn record_keep_pruneheight(&self) -> Result<(), QueryError> {
+        let Some(h) = self.predicted_pruneheight() else {
+            if self.pruneheight().is_none() {
+                self.persist_pruneheight(u32::MAX)?;
+            }
+            return Ok(());
+        };
         match self.pruneheight() {
-            Some(ph) => ph.0.saturating_add(1),
-            None => tip.saturating_sub(self.seqsigwit_keep_heights().saturating_sub(1)),
+            Some(ph) if ph.0 >= h => Ok(()),
+            _ => self.set_pruneheight(Some(Height(h))),
         }
     }
 
@@ -1473,19 +1506,19 @@ impl Query {
         }
         self.prune_seqsigwit.store(on, AtomicOrdering::Release);
         if on {
-            if self.pruneheight().is_none() {
-                // Record the real watermark before the stem cut. A crash
-                // in between used to reopen as "nothing dropped" with the
-                // witnesses already gone. Tip below the keep depth still
-                // drops nothing. A tweak hold leaves the sidecar unset on
-                // purpose and keeps the window file. That hold is only true
-                // once the locator is empty. Rows still in the locator are
-                // an interrupted cut, not a hold. Startup refuses that cut
-                // when tweaks are requested. A caller that already enabled
-                // tweaks is refused here, before the unlink.
-                if was_on && self.store.txs.seqsigwit_loc.count() > 0 && self.sptweaks_enabled() {
-                    self.refuse_adding_prune_with_tweaks(self.sptweaks_origin())?;
-                }
+            let stem_names_rows = self.store.txs.seqsigwit_loc.count() > 0;
+            // Rows still in the locator are an interrupted cut, not a hold.
+            // The watermark is recorded after the copy, inside the release.
+            // A caller that already enabled tweaks is refused before that copy.
+            if stem_names_rows && was_on && self.sptweaks_enabled() {
+                self.refuse_adding_prune_with_tweaks(self.sptweaks_origin())?;
+            }
+            if !stem_names_rows && self.pruneheight().is_none() {
+                // The stem is already a header. Record the drop before the
+                // leftover body is cut. A crash in between used to reopen as
+                // "nothing dropped" with the witnesses already gone. Tip
+                // below the keep depth still drops nothing. A tweak hold
+                // leaves the sidecar unset and keeps the window file.
                 if let Some(h) = self.predicted_pruneheight() {
                     if self.unset_prune_is_held(h) {
                         self.persist_pruneheight(u32::MAX)?;

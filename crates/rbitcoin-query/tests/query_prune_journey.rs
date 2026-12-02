@@ -270,6 +270,107 @@ fn reopen_before_keep_is_set_does_not_cut_a_wider_window() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A crash can persist a wide prune watermark before the keep-window copy
+/// finishes. The stem is still the archive. Open must leave it. The next
+/// start's keep chooses the copy, and a smaller keep must finish it.
+#[test]
+fn interrupted_keep_watermark_restarts_smaller() {
+    let (dir, q) = temp_query("prune-interrupted-wide");
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 300, &[0x52], &mut hashes);
+    let tip = q.tip_height().unwrap().0;
+    assert!(tip > Query::SEQSIGWIT_KEEP_HEIGHTS, "{tip}");
+    let body_path = q.store().path().join("seqsigwit.body");
+    let body_before = std::fs::metadata(&body_path).unwrap().len();
+    let header = rbitcoin_store::file::FILE_HEADER_LEN as u64;
+    assert!(body_before > header);
+    q.persist_pruneheight(0).unwrap();
+    q.store().sync_spend_durable(tip).unwrap();
+    drop(q);
+
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    let body = std::fs::metadata(q.store().path().join("seqsigwit.body"))
+        .unwrap()
+        .len();
+    assert_eq!(
+        body, body_before,
+        "open copied the persisted window and cut the stem"
+    );
+    q.set_seqsigwit_keep_heights(Query::SEQSIGWIT_KEEP_HEIGHTS)
+        .unwrap();
+    q.set_prune_seqsigwit(true).unwrap();
+    let ph = tip - Query::SEQSIGWIT_KEEP_HEIGHTS;
+    assert_eq!(q.pruneheight(), Some(Height(ph)));
+    assert_witness_stem_cut(&q);
+    assert!(
+        !q.store()
+            .path()
+            .join("seqsigwit.window/1.bin")
+            .exists(),
+        "the restart copied the wide window"
+    );
+    let err = q.reconstruct_block_at_height(Height(ph)).unwrap_err();
+    assert!(
+        matches!(err, StoreError::Pruned { height } if height == ph),
+        "{err:?}"
+    );
+    let kept = q.reconstruct_block_at_height(Height(ph + 1)).unwrap();
+    assert_eq!(
+        kept.txdata[0].input[0].witness.to_vec(),
+        vec![vec![0x52]]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An interrupted watermark already at the floor is not lowered when a
+/// later start asks for a wider keep. The stem is still readable.
+#[test]
+fn interrupted_keep_watermark_does_not_widen() {
+    let (dir, q) = temp_query("prune-interrupted-narrow");
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 300, &[0x53], &mut hashes);
+    let tip = q.tip_height().unwrap().0;
+    let ph = tip - Query::SEQSIGWIT_KEEP_HEIGHTS;
+    let wider = Query::SEQSIGWIT_KEEP_HEIGHTS + 2;
+    assert!(tip >= wider, "{tip}");
+    let body_before = std::fs::metadata(q.store().path().join("seqsigwit.body"))
+        .unwrap()
+        .len();
+    q.persist_pruneheight(ph).unwrap();
+    q.store().sync_spend_durable(tip).unwrap();
+    drop(q);
+
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    let body = std::fs::metadata(q.store().path().join("seqsigwit.body"))
+        .unwrap()
+        .len();
+    assert_eq!(body, body_before, "open cut an interrupted stem");
+    q.set_seqsigwit_keep_heights(wider).unwrap();
+    q.set_prune_seqsigwit(true).unwrap();
+    assert_eq!(q.pruneheight(), Some(Height(ph)));
+    assert_witness_stem_cut(&q);
+    let would_keep = tip - wider + 1;
+    assert!(would_keep < ph + 1, "{would_keep} {ph}");
+    assert!(
+        !q.store()
+            .path()
+            .join(format!("seqsigwit.window/{would_keep}.bin"))
+            .exists(),
+        "a wider keep resurrected a height below the watermark"
+    );
+    let err = q.reconstruct_block_at_height(Height(ph)).unwrap_err();
+    assert!(
+        matches!(err, StoreError::Pruned { height } if height == ph),
+        "{err:?}"
+    );
+    let kept = q.reconstruct_block_at_height(Height(ph + 1)).unwrap();
+    assert_eq!(
+        kept.txdata[0].input[0].witness.to_vec(),
+        vec![vec![0x53]]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The first flush walks the keep window. A later flush stats the tip file,
 /// not every height the operator asked to keep.
 #[test]
@@ -360,8 +461,8 @@ fn enabling_prune_cuts_seqsigwit_body() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Sidecar and a fat stem, one keep-window file absent. Open refills that
-/// height from the stem, then cuts the stem.
+/// Sidecar and a fat stem, one keep-window file absent. Open leaves the
+/// stem. `set_prune_seqsigwit` refills that height from the stem, then cuts.
 #[test]
 fn startup_refills_missing_window_then_cuts() {
     let (dir, q) = temp_query("prune-refill-cut");
@@ -399,6 +500,21 @@ fn startup_refills_missing_window_then_cuts() {
     q.store().sync_spend_durable(tip).unwrap();
     drop(q);
     let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    let body = std::fs::metadata(q.store().path().join("seqsigwit.body"))
+        .unwrap()
+        .len();
+    assert!(
+        body > rbitcoin_store::file::FILE_HEADER_LEN as u64,
+        "open cut a stem that still names rows"
+    );
+    assert!(
+        !q.store()
+            .path()
+            .join(format!("seqsigwit.window/{missing}.bin"))
+            .is_file(),
+        "open refilled before the keep depth was applied"
+    );
+    q.set_prune_seqsigwit(true).unwrap();
     assert!(q
         .store()
         .path()
@@ -1233,8 +1349,8 @@ fn wire_reorg_restores_the_archived_witness() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Master wrote `seqsigwit.window` in the clear. Open must copy the keep
-/// window from the stem again before it cuts that stem.
+/// Master wrote `seqsigwit.window` in the clear. Enabling prune copies the
+/// keep window from the stem again before it cuts that stem.
 #[test]
 fn master_plaintext_window_is_rewritten_before_the_cut() {
     let (dir, q) = temp_query("prune-master-plaintext");
