@@ -5,8 +5,6 @@
 //! because each file has its own page 0. [`restore_page_guard_group`] copies
 //! those images onto the live files and removes the mark. It does not read the
 //! live bytes.
-//! [`append_past_end`] writes only bytes at or past `committed_end`, which may
-//! share the committed tail block (crash-recovery.md, the sector rule).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -762,27 +760,6 @@ fn take_fail_dir_sync(list: &Mutex<Vec<PathBuf>>, dir: &Path) -> bool {
     };
     armed.remove(i);
     true
-}
-
-/// Writes `bytes` at `offset` when every byte is at or past `committed_end`.
-/// The write may share the committed tail block: those committed sectors go
-/// back to the device unchanged, so a tear cannot reach them. An empty write
-/// is `Ok`.
-#[doc(hidden)]
-pub fn append_past_end(
-    file: &File,
-    path: &Path,
-    committed_end: u64,
-    offset: u64,
-    bytes: &[u8],
-) -> Result<(), StoreError> {
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    if offset < committed_end {
-        return Err(StoreError::Rejected("append overwrites committed bytes"));
-    }
-    handle_pwrite_all(file, path, offset, bytes)
 }
 
 /// One file's part of [`commit_appends`].
