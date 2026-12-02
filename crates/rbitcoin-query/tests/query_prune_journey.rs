@@ -665,8 +665,8 @@ fn unset_sidecar_keeps_the_file_floor_when_the_keep_grows() {
 }
 
 /// A wider keep already dropped through its own watermark, then the sidecar
-/// was lost. The next start's shorter keep still has that height's file,
-/// because the file sits inside the old window. That is not a tweak hold.
+/// was lost. The index covers that watermark and not the shorter keep.
+/// Restoring the sidecar must not delete the window the repair still needs.
 #[test]
 fn lost_sidecar_smaller_keep_is_not_a_hold() {
     let (dir, q) = temp_query("prune-lost-sidecar-narrower");
@@ -674,19 +674,20 @@ fn lost_sidecar_smaller_keep_is_not_a_hold() {
     connect_range(&q, Fk::NULL, None, 300, &[0x4c], &mut hashes);
     let tip = q.tip_height().unwrap().0;
     let wider = Query::SEQSIGWIT_KEEP_HEIGHTS + 2;
+    let old_ph = tip - wider;
+    q.set_sptweaks_enabled(true, Height(0)).unwrap();
+    for h in 0..=old_ph {
+        let header = q.header_at_height(Height(h)).unwrap().unwrap().0;
+        q.put_sp_tweaks_block(Height(h), header, &[Some([0x02; 33])])
+            .unwrap();
+    }
+    assert_eq!(q.tweak_index_next(), Some(old_ph + 1));
     q.set_seqsigwit_keep_heights(wider).unwrap();
     q.set_prune_seqsigwit(true).unwrap();
     q.apply_prune_seqsigwit_tip().unwrap();
-    let old_ph = q.pruneheight().unwrap().0;
-    assert_eq!(old_ph, tip - wider);
-    let predicted = tip - Query::SEQSIGWIT_KEEP_HEIGHTS;
-    assert!(
-        q.store()
-            .path()
-            .join(format!("seqsigwit.window/{predicted}.bin"))
-            .is_file(),
-        "the shorter keep's predicted height is inside the old window"
-    );
+    assert_eq!(q.pruneheight(), Some(Height(old_ph)));
+    let repair = q.store().path().join(format!("seqsigwit.window/{}.bin", old_ph + 1));
+    assert!(repair.is_file());
     q.persist_pruneheight(u32::MAX).unwrap();
     q.store().sync_spend_durable(tip).unwrap();
     drop(q);
@@ -696,13 +697,17 @@ fn lost_sidecar_smaller_keep_is_not_a_hold() {
     q.set_seqsigwit_keep_heights(Query::SEQSIGWIT_KEEP_HEIGHTS)
         .unwrap();
     q.set_prune_seqsigwit(true).unwrap();
-    assert_eq!(q.pruneheight(), Some(Height(predicted)));
-    let err = q.set_sptweaks_enabled(true, Height(0)).unwrap_err();
-    let msg = err.to_string();
-    assert!(
-        msg.contains("does not cover") || msg.contains("taproot"),
-        "{msg}"
+    assert_eq!(
+        q.pruneheight(),
+        Some(Height(old_ph)),
+        "the shorter keep deleted the window before tweak repair"
     );
+    assert!(repair.is_file(), "the repair copy was unlinked");
+    q.set_sptweaks_enabled(true, Height(0))
+        .expect("the index covers the watermark the files show");
+    let err = q.refuse_prune_advance_past_tweaks().unwrap_err();
+    assert!(err.to_string().contains("does not cover"), "{err}");
+    assert!(repair.is_file(), "the advance refusal unlinked the repair copy");
     let _ = std::fs::remove_dir_all(dir);
 }
 

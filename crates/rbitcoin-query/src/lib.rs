@@ -1552,13 +1552,16 @@ impl Query {
     /// The stem is already a header and the sidecar says nothing was dropped.
     ///
     /// A tweak hold leaves that sidecar unset. Otherwise the recorded height
-    /// is the configured keep, raised to the window the files still show.
+    /// is the drop the window files already show. A shorter keep's prediction
+    /// is higher than that floor. Recording it here would unlink the repair
+    /// window before tweaks reseal. The later prune advance drops those
+    /// extra heights, after that repair and its refusal.
     fn record_finished_stem_pruneheight(&self) -> Result<(), QueryError> {
         let predicted = self.predicted_pruneheight();
         if self.finished_stem_is_held(predicted)? {
             return self.persist_pruneheight(u32::MAX);
         }
-        match self.raise_to_window_floor(predicted)? {
+        match self.window_floor_or_predicted(predicted)? {
             Some(h) => self.set_pruneheight(Some(Height(h))),
             None => self.persist_pruneheight(u32::MAX),
         }
@@ -1633,14 +1636,13 @@ impl Query {
         Ok(self.seqsigwit_window_floor()?.is_none())
     }
 
-    fn raise_to_window_floor(&self, predicted: Option<u32>) -> Result<Option<u32>, QueryError> {
+    /// The file floor when the window still shows one. The configured
+    /// prediction only when it does not. A wider keep's lower prediction
+    /// does not restore files. A shorter keep's higher prediction is an
+    /// advance, not this record.
+    fn window_floor_or_predicted(&self, predicted: Option<u32>) -> Result<Option<u32>, QueryError> {
         let floor = self.seqsigwit_window_floor()?;
-        Ok(match (predicted, floor) {
-            (Some(p), Some(f)) => Some(p.max(f)),
-            (Some(p), None) => Some(p),
-            (None, Some(f)) => Some(f),
-            (None, None) => None,
-        })
+        Ok(floor.or(predicted))
     }
 
     /// The sidecar still says nothing was dropped, the witness stem is already

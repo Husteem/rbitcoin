@@ -348,9 +348,10 @@ impl Query {
         if self.finished_stem_is_held(predicted)? {
             return Ok(None);
         }
-        // The sidecar was lost after the cut. A wider keep must not claim
-        // heights whose files are already gone.
-        self.raise_to_window_floor(predicted)
+        // The sidecar was lost after the cut. Trust the files: a wider keep
+        // must not claim heights already gone, and a shorter keep must not
+        // raise the drop before the advance.
+        self.window_floor_or_predicted(predicted)
     }
 
     fn tweak_watermark_covers(
