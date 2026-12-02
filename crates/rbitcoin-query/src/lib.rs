@@ -2343,6 +2343,11 @@ impl Query {
         if !self.prune_seqsigwit() {
             return Ok(None);
         }
+        // `set_pruneheight` records the watermark and leaves `seqsigwit.body`.
+        // The keep file is this reader only after that stem is cut.
+        if !self.store.prune_seqsigwit_mode() {
+            return Ok(None);
+        }
         let Some(height) = self.store.tx_height_get(fk)? else {
             return Ok(None);
         };
@@ -2408,9 +2413,7 @@ impl Query {
     }
 
     /// One tx in `{height}.ssw`. `hash` is the confirmed block hash. A file
-    /// whose header names a different block is not served. `None` when that
-    /// file is absent or names another block and the witness stem still
-    /// holds the row. After the stem cut, that miss is corrupt.
+    /// whose header names a different block is not served.
     fn read_retained_row(
         &self,
         height: u32,
@@ -2434,12 +2437,6 @@ impl Query {
             Some(self.store.txs.store_secret()),
         )?
         else {
-            // `set_pruneheight` turns the query flag on and leaves
-            // `seqsigwit.body` in place. The keep file is the only copy
-            // after that stem is cut.
-            if !self.store.prune_seqsigwit_mode() {
-                return Ok(None);
-            }
             return Err(StoreError::Corrupt("seqsigwit window miss"));
         };
         let mut ins = decoded.pop().unwrap_or_default();
