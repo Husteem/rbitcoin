@@ -1623,8 +1623,8 @@ fn ibd_learns_i2p_addrv2_port_zero_without_accepting_ip_port_zero() {
         now,
     );
     assert!(
-        book.entry_of(&nonzero_port).is_some(),
-        "reachable I2P addresses enter the book"
+        book.entry_of(&nonzero_port).is_none(),
+        "unsupported I2P ports must not enter the dial book"
     );
     assert!(
         book.entry_of(&zero_port).is_some(),

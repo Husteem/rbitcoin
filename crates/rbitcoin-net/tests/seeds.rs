@@ -1322,7 +1322,7 @@ fn onion() -> NetAddr {
 fn i2p() -> NetAddr {
     NetAddr::I2p {
         dest: [7u8; 32],
-        port: 8333,
+        port: 0,
     }
 }
 
@@ -1346,7 +1346,11 @@ fn startup_reachability_preserves_loaded_available_overlays() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("peers");
     let ip = NetAddr::from_socket(addr(1));
-    let rows = [onion(), i2p(), cjdns(), ip];
+    let unsupported_i2p = NetAddr::I2p {
+        dest: [8; 32],
+        port: 8333,
+    };
+    let rows = [onion(), i2p(), unsupported_i2p, cjdns(), ip];
     let mut saved = AddrMan::new();
     for row in rows {
         saved.remember(row, PeerFlags::empty());

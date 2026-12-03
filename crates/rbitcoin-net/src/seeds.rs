@@ -553,7 +553,9 @@ impl AddrMan {
 
     #[doc(hidden)]
     pub fn dialable(&self, addr: NetAddr) -> bool {
-        !matches!(addr, NetAddr::Name { .. }) && self.reachable(OnlyNet::of(addr))
+        !matches!(addr, NetAddr::Name { .. })
+            && !matches!(addr, NetAddr::I2p { port, .. } if port != 0)
+            && self.reachable(OnlyNet::of(addr))
     }
 
     #[doc(hidden)]

@@ -3138,6 +3138,10 @@ fn i2p_recycled_own_addresses_are_not_learned() {
         dest: [18; 32],
         port: 0,
     };
+    let other_nonzero_port = NetAddr::I2p {
+        dest: [18; 32],
+        port: 8333,
+    };
     let source = NetAddr::I2p {
         dest: [19; 32],
         port: 0,
@@ -3148,7 +3152,7 @@ fn i2p_recycled_own_addresses_are_not_learned() {
     let book = Arc::new(Mutex::new(rbitcoin_net::seeds::AddrMan::new()));
     hub.set_addrman(book.clone());
     let now = 1_700_000_000;
-    let rows = [own, own_other_port, other]
+    let rows = [own, own_other_port, other, other_nonzero_port]
         .into_iter()
         .map(|addr| AddrV2Message {
             time: now as u32,
@@ -3161,6 +3165,7 @@ fn i2p_recycled_own_addresses_are_not_learned() {
     assert_eq!(
         book.lock().unwrap().dial_order(),
         vec![other],
-        "recycled own destinations never enter the dial book, even while unadvertised"
+        "only foreign destinations with a SAM 3.1 port enter the dial book"
     );
+    assert!(!book.lock().unwrap().dialable(other_nonzero_port));
 }
