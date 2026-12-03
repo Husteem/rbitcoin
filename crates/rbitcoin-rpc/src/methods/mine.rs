@@ -496,10 +496,9 @@ pub fn parse_wrapped_multi(desc: &str) -> Option<ScriptBuf> {
         (true, true, rest.strip_suffix("))")?)
     } else if let Some(rest) = bare.strip_prefix("sh(") {
         (true, false, rest.strip_suffix(")")?)
-    } else if let Some(rest) = bare.strip_prefix("wsh(") {
-        (false, true, rest.strip_suffix(")")?)
     } else {
-        return None;
+        let rest = bare.strip_prefix("wsh(")?;
+        (false, true, rest.strip_suffix(")")?)
     };
     let multi = inner.strip_prefix("multi(")?.strip_suffix(")")?;
     let mut parts = multi.split(',');

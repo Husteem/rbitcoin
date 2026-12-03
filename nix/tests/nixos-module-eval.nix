@@ -537,7 +537,7 @@ let
         };
         ids.gids.tor = lib.mkOption {
           type = lib.types.int;
-          # nixos/modules/misc/ids.nix on nixos-26.05. The ids module is not
+          # nixos/modules/misc/ids.nix on nixos-26.11. The ids module is not
           # in this eval, so the default has to be the same number.
           default = 35;
         };

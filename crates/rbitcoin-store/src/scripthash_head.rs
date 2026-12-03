@@ -1044,7 +1044,7 @@ impl<'a> SlotPageCache<'a> {
             }
         }
         let mut writes = 0u32;
-        for (_, chunk) in self.chunks.iter_mut() {
+        for chunk in self.chunks.values_mut() {
             if chunk.dirty {
                 let off = ScriptHashHead::slot_file_off(chunk.base_slot);
                 self.head.file.write_at(off, &chunk.data)?;

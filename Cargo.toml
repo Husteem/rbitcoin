@@ -25,8 +25,8 @@ version = "0.10.99"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/rbitcoin-org/rbitcoin"
-# Matches CI + nixpkgs/crane pin (rustc 1.95). Not a lower “aspirational” MSRV.
-rust-version = "1.95"
+# Matches CI + nixpkgs/crane pin (rustc 1.99). Not a lower “aspirational” MSRV.
+rust-version = "1.99"
 
 [workspace.dependencies]
 rbitcoin-primitives = { path = "crates/rbitcoin-primitives" }
@@ -45,8 +45,6 @@ rbitcoin-esplora = { path = "crates/rbitcoin-esplora" }
 rbitcoin-sv2 = { path = "crates/rbitcoin-sv2" }
 rbitcoin-cli = { path = "crates/rbitcoin-cli" }
 rbitcoin-node = { path = "crates/rbitcoin-node" }
-rbitcoin-test = { path = "crates/rbitcoin-test" }
-rbitcoin-bench = { path = "crates/rbitcoin-bench" }
 
 # JSON for Electrum (and tests). No other serde derives in core crates.
 serde = { version = "1", features = ["derive"] }

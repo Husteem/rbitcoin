@@ -31,8 +31,9 @@ env:
 # nixos-module-eval wait for qc only. They read no suite artifact.
 # Balance: qc stays shorter than test, so it never holds that wait. The
 # release-profile check and rustdoc run in pread-release, and the fuzz-run
-# dry-run contract in toolchains: both finish well before coverage, the longest
-# job after the wait. Move a step out of qc before adding a runner.
+# dry-run contract plus the forward clippy/doc/doctest/suite in toolchains:
+# both finish well before coverage, the longest job after the wait. Move a
+# step out of qc before adding a runner.
 # The module eval runs beside pread-release and toolchains. It does not gate coverage.
 # It is not a Protected status check until the ruleset names nixos-module-eval.
 # pread-release runs the Linux libc backend (`RBITCOIN_IO=pread`) for store and query.
@@ -386,7 +387,9 @@ jobs:
   # the fuzz runner's nightly contract. It reads no suite artifact, so it
   # waits for qc only, beside pread-release.
   # Product MSRV stays rust-toolchain.toml. This job checks the dialect still
-  # builds on the channel in rust-forward.toml.
+  # builds, lints, documents, and tests on the channel in rust-forward.toml.
+  # Clippy is here because `cargo check` does not run it; doc and doctests
+  # cover the rustdoc lints and doc-code-block rules that check never sees.
   toolchains:
     name: toolchains
     runs-on: ubuntu-latest
@@ -394,6 +397,7 @@ jobs:
     needs: [qc]
     env:
       CARGO_TARGET_DIR: target/forward
+      RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -407,7 +411,7 @@ jobs:
         run: |
           channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-forward.toml)
           test -n "$channel"
-          rustup toolchain install --profile minimal "$channel"
+          rustup toolchain install --profile minimal --component clippy "$channel"
           echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -415,6 +419,14 @@ jobs:
           workspaces: ". -> target/forward"
       - name: cargo check
         run: cargo check --workspace --all-targets
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
+      - name: cargo doc
+        run: cargo doc --workspace --no-deps
+      - name: cargo test --doc
+        run: cargo test --workspace --doc
+      - name: cargo test
+        run: cargo test --workspace --exclude rbitcoin-bench --features skip-flushes
 
   # Line-coverage 92% floor + CRAP --fail-above 30 (allowlist in .cargo-crap.toml).
   # The test job already ran the suite and wrote lcov. This job checks

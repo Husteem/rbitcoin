@@ -40,7 +40,7 @@ consensus/script** path.
 | **Platform** | **Linux musl** (x86_64 and aarch64) is the operator path. The container image is `ghcr.io/rbitcoin-org/rbitcoin`. Windows / Darwin are published snapshots (no IoRing; Darwin not notarized) |
 | **Security** | [`SECURITY.md`](./SECURITY.md) — **0.10.x** is the published line; support window and signed binaries are 1.0 |
 | **Design** | [`docs/architecture.md`](./docs/architecture.md) — why this node is different |
-| **Develop** | rustup 1.95, no Nix — [`CONTRIBUTING.md`](./CONTRIBUTING.md) |
+| **Develop** | rustup 1.99, no Nix — [`CONTRIBUTING.md`](./CONTRIBUTING.md) |
 | **Coverage** | Production-file line coverage floor is 92% (`LH*100 >= LF*92`). [`TESTING.md`](./TESTING.md) |
 
 ## Why this node is different
@@ -84,7 +84,7 @@ constrained host: [`docs/operator/field-notes.md`](./docs/operator/field-notes.m
 
 ### Develop (any OS, Nix optional)
 
-**Nix is not required.** Rust **1.95** via [rustup](https://rustup.rs)
+**Nix is not required.** Rust **1.99** via [rustup](https://rustup.rs)
 ([`rust-toolchain.toml`](./rust-toolchain.toml)). Clone, first build, `--smoke`,
 and Windows/macOS notes: **[`CONTRIBUTING.md`](./CONTRIBUTING.md)** (Getting
 started).

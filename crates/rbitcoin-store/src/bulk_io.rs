@@ -452,11 +452,7 @@ pub fn pread_batch_on_session_inner(
             op.result = -5; // EIO
         }
     }
-    if session.drain_all().is_err() {
-        return false;
-    }
-
-    true
+    session.drain_all().is_ok()
 }
 
 /// Pipelined bulk pwrite — same fill/harvest shape as [`pread_batch_uring`].

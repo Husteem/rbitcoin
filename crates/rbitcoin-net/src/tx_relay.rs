@@ -256,7 +256,9 @@ pub fn load_unbroadcast_file(dir: &Path) -> HashSet<Txid> {
         return HashSet::new();
     };
     bytes
-        .chunks_exact(32)
+        .as_chunks::<32>()
+        .0
+        .iter()
         .map(|c| {
             let mut a = [0u8; 32];
             a.copy_from_slice(c);

@@ -20,7 +20,11 @@ pub fn merkle_root_mutated(leaves: &[[u8; 32]]) -> ([u8; 32], bool) {
     let mut mutated = false;
     let mut level: Vec<[u8; 32]> = leaves.to_vec();
     while level.len() > 1 {
-        mutated |= level.chunks_exact(2).any(|pair| pair[0] == pair[1]);
+        mutated |= level
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|pair| pair[0] == pair[1]);
         level = merkle_parent_level(level);
     }
     (level[0], mutated)
@@ -62,7 +66,9 @@ pub fn merkle_parent_level(mut level: Vec<[u8; 32]>) -> Vec<[u8; 32]> {
         level.push(level[level.len() - 1]);
     }
     level
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| hash256_concat(&pair[0], &pair[1]))
         .collect()
 }

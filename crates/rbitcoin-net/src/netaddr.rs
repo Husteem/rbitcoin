@@ -71,7 +71,7 @@ impl OnlyNet {
     }
 }
 
-/// Prefixes `Ipv6Addr` does not classify on 1.95.
+/// Prefixes `Ipv6Addr` does not classify on 1.99.
 ///
 /// `2001:db8::/32` and `3fff::/20` documentation, `2001:2::/48` benchmarking,
 /// `2001:10::/28` ORCHID, `2001:20::/28` ORCHIDv2, and `100::/64` discard.
@@ -177,21 +177,21 @@ pub fn ipv6_embedded_bogon(v: Ipv6Addr) -> bool {
     false
 }
 
-/// `100.64.0.0/10`. `Ipv4Addr::is_shared` is still unstable on 1.95.
+/// `100.64.0.0/10`. `Ipv4Addr::is_shared` is still unstable on 1.99.
 #[doc(hidden)]
 pub fn ipv4_shared(v: Ipv4Addr) -> bool {
     let o = v.octets();
     o[0] == 100 && (o[1] & 0xc0) == 64
 }
 
-/// `198.18.0.0/15`. `Ipv4Addr::is_benchmarking` is still unstable on 1.95.
+/// `198.18.0.0/15`. `Ipv4Addr::is_benchmarking` is still unstable on 1.99.
 #[doc(hidden)]
 pub fn ipv4_benchmarking(v: Ipv4Addr) -> bool {
     let o = v.octets();
     o[0] == 198 && (o[1] & 0xfe) == 18
 }
 
-/// `240.0.0.0/4`. `Ipv4Addr::is_reserved` is still unstable on 1.95.
+/// `240.0.0.0/4`. `Ipv4Addr::is_reserved` is still unstable on 1.99.
 #[doc(hidden)]
 pub fn ipv4_reserved(v: Ipv4Addr) -> bool {
     v.octets()[0] & 0xf0 == 240

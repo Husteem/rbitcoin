@@ -1330,14 +1330,14 @@ fn snapshot_create_ovf_as_v22_12b(dir: &Path) {
     if data.len().is_multiple_of(16)
         && (!data.len().is_multiple_of(12) || { data.len() >= 16 && data[10..12] == [0, 0] })
     {
-        for chunk in data.chunks_exact(16) {
+        for chunk in data.as_chunks::<16>().0 {
             let fk = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
             let st = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
             let n = u32::from_le_bytes(chunk[12..16].try_into().unwrap());
             rows.push((fk, st as u16, n as u16));
         }
     } else {
-        for chunk in data.chunks_exact(12) {
+        for chunk in data.as_chunks::<12>().0 {
             let fk = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
             let st = u16::from_le_bytes(chunk[8..10].try_into().unwrap());
             let n = u16::from_le_bytes(chunk[10..12].try_into().unwrap());

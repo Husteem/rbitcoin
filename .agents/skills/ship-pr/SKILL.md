@@ -40,7 +40,7 @@ the session ends. Do not delete a branch that still has an open PR. Do not
 
 ## Local tests
 
-From `nix-shell` (CI pins rustc 1.95.0). `CARGO_TARGET_DIR` as in Session
+From `nix-shell` (CI pins rustc 1.99.1). `CARGO_TARGET_DIR` as in Session
 worktree. Same **commands** as the required jobs, not the GitHub Actions
 `env:` (leave `CARGO_INCREMENTAL` unset; that is
 [`ci.yml`](../../../.github/workflows/ci.yml) only).
@@ -101,9 +101,10 @@ starts with the other jobs and is not a required check either. Poll with
 `pread-release` is GitHub Actions only:
 `RBITCOIN_IO=pread cargo test -p rbitcoin-store -p rbitcoin-query`, then
 `cargo check --release` and `cargo doc`, after `qc`. `toolchains` is the same wait: the fuzz-run self-test,
-then `cargo check --workspace --all-targets` on the channel in
+then `cargo check --workspace --all-targets`, `cargo clippy`, `cargo doc`,
+`cargo test --workspace --doc`, and the workspace suite on the channel in
 `rust-forward.toml`. Do not run either in the local gate list. The `test`
-job leaves `RBITCOIN_IO` unset and stays on rustc 1.95. Mutants run nightly
+job leaves `RBITCOIN_IO` unset and stays on rustc 1.99. Mutants run nightly
 with workspace tests (`mutants.yml`); they are not a required check.
 Structural scan is `./scripts/ast-grep.sh`. `windows` / `macos` are native
 store plus `--smoke`, not operator zips.

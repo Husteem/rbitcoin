@@ -400,7 +400,7 @@ It starts `tank1` first (`addnode=tank0`), waits until that RPC is up at
 height 0 with no peer, then starts `tank0`, mines one regtest block, and
 waits until `tank1` matches that height with a live peer whose
 `getpeerinfo` addr is the resolved address. CI builds the binary with
-`rust:1.95.0-bookworm`.
+`rust:1.99.1-bookworm`.
 
 `Dockerfile.test.sh` pins the image text and does not need Docker.
 
