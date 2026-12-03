@@ -680,14 +680,7 @@ fn bdz_mix_hash3_resident_and_rank_cells() {
     assert_eq!(popcount_bits(&[0xff], 1, 4), 3);
     assert_eq!(popcount_bits(&[0xff, 0xff], 6, 10), 4);
 
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-bdz-rank-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = rbitcoin_store::testutil::TempDir::labeled("bdz-rank").unwrap();
     let occ_path = dir.join("occ");
     std::fs::write(&occ_path, vec![0u8; 64]).unwrap();
     let map = rbitcoin_store::readonly_map::ReadonlyMap::map_path(&occ_path).unwrap();
@@ -716,5 +709,4 @@ fn bdz_mix_hash3_resident_and_rank_cells() {
             other => panic!("pread of a directory must be Io, got {other:?}"),
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }

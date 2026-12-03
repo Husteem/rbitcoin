@@ -203,7 +203,15 @@ pub fn unsorted_collect_workers() -> usize {
 
 /// `min(nCPU, max(1, free_RAM / 1.5 GiB))`. `RBITCOIN_SH_MERGE_WORKERS` overrides.
 pub fn sh_extract_workers() -> usize {
-    if let Ok(s) = std::env::var("RBITCOIN_SH_MERGE_WORKERS") {
+    let raw = std::env::var("RBITCOIN_SH_MERGE_WORKERS").ok();
+    sh_extract_worker_count(raw.as_deref())
+}
+
+/// Worker count for one override string. A missing or non-numeric value uses
+/// free RAM. Zero is one worker. A value above 256 is 256.
+#[doc(hidden)]
+pub fn sh_extract_worker_count(raw: Option<&str>) -> usize {
+    if let Some(s) = raw {
         if let Ok(n) = s.parse::<usize>() {
             return n.clamp(1, 256);
         }

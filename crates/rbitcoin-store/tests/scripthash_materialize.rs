@@ -742,17 +742,14 @@ fn chunk_ranges_empty_when_last_before_first() {
 
 #[test]
 fn sh_extract_workers_honors_env() {
-    static LOCK: Mutex<()> = Mutex::new(());
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let prev = std::env::var("RBITCOIN_SH_MERGE_WORKERS").ok();
-    std::env::set_var("RBITCOIN_SH_MERGE_WORKERS", "4");
-    assert_eq!(sh_extract_workers(), 4);
-    assert_eq!(unsorted_collect_workers(), 4);
-    assert_eq!(unsorted_pack_workers(), 4);
-    std::env::set_var("RBITCOIN_SH_MERGE_WORKERS", "0");
-    assert_eq!(sh_extract_workers(), 1);
-    match prev {
-        Some(v) => std::env::set_var("RBITCOIN_SH_MERGE_WORKERS", v),
-        None => std::env::remove_var("RBITCOIN_SH_MERGE_WORKERS"),
-    }
+    assert_eq!(sh_extract_worker_count(Some("4")), 4);
+    assert_eq!(sh_extract_worker_count(Some("0")), 1);
+    assert_eq!(sh_extract_worker_count(Some("9999")), 256);
+    assert_eq!(
+        sh_extract_worker_count(Some("nope")),
+        sh_extract_worker_count(None)
+    );
+    let n = sh_extract_workers();
+    assert_eq!(unsorted_collect_workers(), n);
+    assert_eq!(unsorted_pack_workers(), n);
 }

@@ -205,14 +205,7 @@ fn bulk_io_edges_empty_serial_rmw_workers() {
 /// A bad fd is negated errno (`n < 0`), not a zero-length success.
 #[test]
 fn pread_one_short_then_eof_and_bad_fd() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-bulk-short-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = rbitcoin_store::testutil::TempDir::labeled("bulk-short").unwrap();
 
     let short = dir.join("short");
     {
@@ -290,8 +283,6 @@ fn pread_one_short_then_eof_and_bad_fd() {
         let n = bad.pwrite(0, &payload);
         assert!(n < 0, "IoHandle::pwrite on fd -1 is negated errno, got {n}");
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -640,9 +640,8 @@ fn operator_conf_and_argv() {
             Ok(other) => panic!("{flag} assembled: {other:?}"),
         }
     }
-    let dir = tmp_datadir();
-    std::fs::create_dir_all(&dir).unwrap();
-    let conf = dir.join("replace.conf");
+    let dir = rbitcoin_store::testutil::TempDir::labeled("node-cli-replace").unwrap();
+    let conf = dir.path.join("replace.conf");
     std::fs::write(
         &conf,
         "connect=127.0.0.1:18445\n\
@@ -692,7 +691,6 @@ fn operator_conf_and_argv() {
         replaced.listen.p2p_extra,
         ["127.0.0.1:18449".parse().unwrap()]
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Neighborhood of `parse_cli_flag`'s meta-flag OR chain. `--conf=1` and

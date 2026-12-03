@@ -670,15 +670,8 @@ fn key_at_slot(want: u64, slots: u64, skip: &[[u8; 32]]) -> [u8; 32] {
 /// `(slot + 1) & (slots - 1)`.
 #[test]
 fn value_word_offset_and_clear_wrap_from_last_slot() {
-    let path = std::env::temp_dir().join(format!(
-        "rbitcoin-shhead-wrap-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(occ_sidecar_path(&path));
+    let dir = rbitcoin_store::testutil::TempDir::labeled("shhead-wrap").unwrap();
+    let path = dir.path.join("head");
     let slots = 8u64;
     let h = ScriptHashHead::create_with_slots(&path, slots).unwrap();
     let last = slots - 1;
@@ -699,21 +692,12 @@ fn value_word_offset_and_clear_wrap_from_last_slot() {
     assert!(h.clear_key(&b).unwrap());
     assert!(h.get(&b).unwrap().is_none());
     assert_eq!(h.get(&a).unwrap().unwrap(), va);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(occ_sidecar_path(&path));
 }
 
 #[test]
 fn scan_occupied_walks_the_second_1024_slot_chunk() {
-    let path = std::env::temp_dir().join(format!(
-        "rbitcoin-shhead-scan-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(occ_sidecar_path(&path));
+    let dir = rbitcoin_store::testutil::TempDir::labeled("shhead-scan").unwrap();
+    let path = dir.path.join("head");
     let slots = 2048u64;
     let h = ScriptHashHead::create_with_slots(&path, slots).unwrap();
     let mut keys = Vec::new();
@@ -732,22 +716,13 @@ fn scan_occupied_walks_the_second_1024_slot_chunk() {
     })
     .unwrap();
     assert_eq!(seen, 2);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(occ_sidecar_path(&path));
 }
 
 #[test]
 fn from_file_zero_and_short_body_are_head_size() {
     assert_eq!(OCC_SCAN_BYTE_CAP, 16 * 1024 * 1024);
-    let path = std::env::temp_dir().join(format!(
-        "rbitcoin-shhead-size-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(occ_sidecar_path(&path));
+    let dir = rbitcoin_store::testutil::TempDir::labeled("shhead-size").unwrap();
+    let path = dir.path.join("head");
     let h = ScriptHashHead::create_with_slots(&path, 8).unwrap();
     assert_eq!(h.room_before_seal(), 7);
     assert_eq!(h.load_ratio().unwrap(), 0.0);
@@ -772,6 +747,4 @@ fn from_file_zero_and_short_body_are_head_size() {
         Err(StoreError::Corrupt(m)) => assert!(m.contains("head size"), "{m}"),
         _ => panic!("short body must be head size"),
     }
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(occ_sidecar_path(&path));
 }

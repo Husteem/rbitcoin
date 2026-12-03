@@ -1200,14 +1200,9 @@ async fn user_agent_and_wait_height_neighborhood() {
     assert_ne!(default_user_agent(), "xyzzy");
     assert!(!default_user_agent().is_empty());
 
-    let n = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-ua-wait-{n}"));
-    let _ = std::fs::remove_dir_all(&dir);
+    let (_dir, query) = rbitcoin_query::testutil::tiny_query_labeled("ua-wait");
     let node = P2PNode::start_outbound_only(
-        Query::open_or_create_tiny(&dir).unwrap(),
+        query,
         ChainParams::regtest(),
         Milestone::NONE,
         "/rbitcoin:test/".into(),
@@ -1245,7 +1240,6 @@ async fn user_agent_and_wait_height_neighborhood() {
         assert!(matches!(wait.as_mut().await, Err(NetError::Timeout)));
     }
     node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// No IPv6 socket on this host: `socket(AF_INET6)` fails, or `[::]` is not
