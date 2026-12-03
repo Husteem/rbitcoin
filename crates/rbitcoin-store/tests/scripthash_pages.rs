@@ -130,6 +130,18 @@ fn layout_constants_pin_32b_slot_and_4k_page() {
 }
 
 #[test]
+fn page_index_past_the_header_is_rejected() {
+    // `page_last_and_next_roundtrip` writes small offsets. The 5-byte
+    // header holds an index below 2^39.
+    let mut page = [0u8; SH_PAGE_SIZE];
+    let page_len = SH_PAGE_SIZE as u64;
+    let bound = 1u64 << 39;
+    assert!(sh_page_write_packed(&mut page, false, (bound - 1) * page_len).is_ok());
+    assert!(sh_page_write_packed(&mut page, true, bound * page_len).is_err());
+    assert!(sh_page_write_packed(&mut page, false, (bound + 1) * page_len).is_err());
+}
+
+#[test]
 fn page_last_and_next_roundtrip() {
     let mut page = [0u8; SH_PAGE_SIZE];
     sh_page_init_empty(&mut page);

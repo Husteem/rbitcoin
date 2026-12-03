@@ -25,7 +25,7 @@ use crate::error::StoreError;
 use crate::scripthash_layout::SH_ENTRY_LEN;
 use crate::scripthash_slabs::{decode_fk_delta_stream_into, encode_fk_delta_stream_into};
 use rbitcoin_primitives::{
-    le_u16, le_u32, le_u64, read_uleb128, uleb128_len, write_uleb128_into, Fk,
+    le_u16, le_u32, le_u64, read_uleb128, uleb128_len, write_uleb128_into, DisjointBits, Fk,
 };
 
 /// Disk page size for SH FK chains (aligned allocations).
@@ -105,7 +105,7 @@ pub fn sh_page_write_packed(
     if idx >= (1u64 << 39) {
         return Err(StoreError::Corrupt("scripthash page index overflow"));
     }
-    let v = (idx << 1) | u64::from(last);
+    let v = DisjointBits::place_above(u64::from(last), idx, 1);
     let b = v.to_le_bytes();
     page[SH_PAGE_OFF_PACKED..SH_PAGE_OFF_PACKED + 5].copy_from_slice(&b[..5]);
     Ok(())

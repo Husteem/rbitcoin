@@ -546,11 +546,19 @@ fn head_scale_prefix_and_pack_helpers() {
     let p = head_key_prefix(&full);
     assert_eq!(&p[..], &full[..16]);
     assert_eq!(pack_sole(Fk(7)), 7);
+    // Multi-list journeys pack a small fk. Bit 56 is the low field those
+    // journeys never place; subtracting 128 from that byte clears bit 63.
     let pm = pack_multi(Fk(3));
-    assert_ne!(pm & MULTI_BIT, 0);
+    assert_eq!(pm, (1u64 << 63) | 3);
     let (multi, fk) = unpack_value(pm);
     assert!(multi);
     assert_eq!(fk, Fk(3));
+    let wide = Fk((1u64 << 56) | 3);
+    let pm = pack_multi(wide);
+    assert_eq!(pm, (1u64 << 63) | (1u64 << 56) | 3);
+    let (multi, fk) = unpack_value(pm);
+    assert!(multi);
+    assert_eq!(fk, wide);
     let (multi, fk) = unpack_value(42);
     assert!(!multi);
     assert_eq!(fk, Fk(42));

@@ -45,7 +45,7 @@
 use crate::error::StoreError;
 use crate::file::{TableFile, TRAILING_FOOTER_LEN};
 use crate::hashhead::HeadScale;
-use rbitcoin_primitives::{le_u16, le_u64, Fk, TableKind};
+use rbitcoin_primitives::{le_u16, le_u64, DisjointBits, Fk, TableKind};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -165,14 +165,15 @@ pub fn fingerprint(mixed: &[u8; 32], bits: u32) -> u32 {
     (w % u64::from(mask)) as u32 + 1
 }
 
-/// Slot word `rel | fp << bits`, or `None` when `rel` does not fit in `bits`:
-/// a wider rel would fold into the fingerprint and its own probe would skip it.
+/// Slot word with `rel` in the low `bits` and `fp` above them, or `None`
+/// when `rel` does not fit in `bits`: a wider rel would fold into the
+/// fingerprint and its own probe would skip it.
 #[inline]
 fn tag_entry(rel: u64, fp: u32, bits: u32) -> Option<u32> {
-    if rel >> bits != 0 {
+    if rel >= (1u64 << bits) {
         return None;
     }
-    Some((rel | (u64::from(fp) << bits)) as u32)
+    Some(DisjointBits::place_above(rel, u64::from(fp), bits) as u32)
 }
 
 /// First 8 bytes of txid as big-endian u64 (bit stream for page / h1).
