@@ -905,3 +905,30 @@ fn encode_v2_payload_keeps_a_short_message_on_the_caller() {
         encode_v2_contents(NetworkMessage::Block(genesis_block(Network::Regtest))).unwrap()
     );
 }
+
+#[test]
+fn encode_v2_contents_rejects_oversize_version_user_agent() {
+    use bitcoin::p2p::address::Address;
+    use bitcoin::p2p::message_network::VersionMessage;
+    use bitcoin::p2p::ServiceFlags;
+    use rbitcoin_net::codec::MAX_SUBVERSION_LENGTH;
+
+    let sock: std::net::SocketAddr = ([127, 0, 0, 1], 18444).into();
+    let ver = |len: usize| VersionMessage {
+        version: 70016,
+        services: ServiceFlags::NETWORK,
+        timestamp: 0,
+        receiver: Address::new(&sock, ServiceFlags::NONE),
+        sender: Address::new(&sock, ServiceFlags::NONE),
+        nonce: 1,
+        user_agent: "x".repeat(len),
+        start_height: 0,
+        relay: false,
+    };
+    encode_v2_contents(NetworkMessage::Version(ver(MAX_SUBVERSION_LENGTH)))
+        .expect("256-byte user_agent encodes");
+    assert!(matches!(
+        encode_v2_contents(NetworkMessage::Version(ver(MAX_SUBVERSION_LENGTH + 1))),
+        Err(NetError::MessageTooLarge(n)) if n == MAX_SUBVERSION_LENGTH + 1
+    ));
+}

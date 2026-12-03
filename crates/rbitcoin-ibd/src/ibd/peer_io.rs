@@ -891,6 +891,13 @@ impl IbdReadCtx {
         if frame.is_ping() {
             return self.on_ping(&frame);
         }
+        if frame.is_version() {
+            rbitcoin_log::debug!(Ibd, "redundant version message from peer[{}]", self.id);
+            return matches!(
+                self.charge_frame(frame.payload.len()),
+                RateCharge::Disconnect
+            );
+        }
         if frame.is_block() {
             return self.on_block(frame);
         }

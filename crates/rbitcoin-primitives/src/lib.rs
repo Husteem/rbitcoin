@@ -61,6 +61,9 @@ use std::fmt;
 /// Workspace schema / API version string for diagnostics.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Maximum byte length of a P2P `version` user-agent string (Bitcoin Core `MAX_SUBVERSION_LENGTH`).
+pub const MAX_SUBVERSION_LENGTH: usize = 256;
+
 /// BIP14 user-agent / `getnetworkinfo.subversion`.
 ///
 /// Core shape: `/rbitcoin:0.1.0/` or `/rbitcoin:0.1.0(testnode0; foo)/`.
@@ -89,9 +92,9 @@ pub fn rbitcoin_subversion(
             .join("; ");
         format!("/rbitcoin:{pkg_version}({joined})/")
     };
-    if s.len() > 256 {
+    if s.len() > MAX_SUBVERSION_LENGTH {
         return Err(format!(
-            "Total length of network version string ({}) exceeds maximum length (256). Reduce the number or size of uacomments.",
+            "Total length of network version string ({}) exceeds maximum length ({MAX_SUBVERSION_LENGTH}). Reduce the number or size of uacomments.",
             s.len()
         ));
     }

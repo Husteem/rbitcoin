@@ -136,9 +136,20 @@ fn subversion_comments_and_rejects() {
     assert!(rbitcoin_subversion("0.1.0", &["a/b"])
         .unwrap_err()
         .contains("unsafe"));
-    assert!(rbitcoin_subversion("0.1.0", &["a".repeat(256)])
-        .unwrap_err()
-        .contains("exceeds maximum"));
+    assert_eq!(MAX_SUBVERSION_LENGTH, 256);
+    let prefix_and_parens = "/rbitcoin:0.1.0()/".len();
+    let at_cap = rbitcoin_subversion(
+        "0.1.0",
+        &["a".repeat(MAX_SUBVERSION_LENGTH - prefix_and_parens)],
+    )
+    .expect("exact MAX_SUBVERSION_LENGTH");
+    assert_eq!(at_cap.len(), MAX_SUBVERSION_LENGTH);
+    assert!(rbitcoin_subversion(
+        "0.1.0",
+        &["a".repeat(MAX_SUBVERSION_LENGTH - prefix_and_parens + 1)]
+    )
+    .unwrap_err()
+    .contains("exceeds maximum"));
 }
 
 #[test]

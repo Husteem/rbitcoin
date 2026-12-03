@@ -147,6 +147,7 @@ fn core_limits_documented() {
     assert_eq!(HEADER_WIRE_BYTES, 81);
     assert_eq!(MAX_HEADERS_CONTENTS, 1 + 12 + 3 + 2_000 * 81);
     assert_eq!(MAX_LOCATOR_SZ, 101);
+    assert_eq!(MAX_SUBVERSION_LENGTH, 256);
     // Stricter than rust-bitcoin's 5MB
     const {
         assert!(MAX_PROTOCOL_MESSAGE_LENGTH < bitcoin::p2p::message::MAX_MSG_SIZE);
@@ -778,5 +779,85 @@ fn counted_messages_still_decode() {
             .try_decode()
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         assert_eq!(got.payload(), &msg, "{name}");
+    }
+}
+
+/// Codec neighborhood for `version.user_agent`: proves zero large allocation on
+/// oversize and `u64::MAX` declarations, and checks truncated / non-minimal wire tails.
+#[test]
+fn version_user_agent_rejects_oversize_before_allocating() {
+    use bitcoin::p2p::address::Address;
+    use bitcoin::p2p::message_network::VersionMessage;
+    use bitcoin::p2p::ServiceFlags;
+    use rbitcoin_net::error::NetError;
+
+    let sock: std::net::SocketAddr = ([127, 0, 0, 1], 18444).into();
+    let version_payload = |ua: String| {
+        serialize(&VersionMessage {
+            version: 70016,
+            services: ServiceFlags::NETWORK,
+            timestamp: 0,
+            receiver: Address::new(&sock, ServiceFlags::NONE),
+            sender: Address::new(&sock, ServiceFlags::NONE),
+            nonce: 7,
+            user_agent: ua,
+            start_height: 0,
+            relay: false,
+        })
+    };
+
+    let ua_cap = "a".repeat(MAX_SUBVERSION_LENGTH);
+    let ok_frame = frame(*b"version\0\0\0\0\0", version_payload(ua_cap.clone()));
+    match ok_frame
+        .try_decode()
+        .expect("256-byte user_agent")
+        .payload()
+    {
+        NetworkMessage::Version(v) => assert_eq!(v.user_agent, ua_cap),
+        other => panic!("expected Version, got {other:?}"),
+    }
+
+    for len in [MAX_SUBVERSION_LENGTH + 1, 1_000_000] {
+        let oversize = frame(*b"version\0\0\0\0\0", version_payload("b".repeat(len)));
+        let _ = crate::alloc_count::take_largest();
+        let res = oversize.try_decode();
+        let largest = crate::alloc_count::take_largest();
+        assert!(
+            matches!(res, Err(NetError::MessageTooLarge(n)) if n == len),
+            "len={len}: expected MessageTooLarge({len}), got {res:?}"
+        );
+        assert!(
+            largest < 1024,
+            "len={len}: try_decode must reject before allocating user_agent (largest={largest})"
+        );
+    }
+
+    let mut huge_decl = vec![0u8; 80];
+    huge_decl.push(0xff);
+    huge_decl.extend_from_slice(&u64::MAX.to_le_bytes());
+    let huge_frame = frame(*b"version\0\0\0\0\0", huge_decl);
+    let _ = crate::alloc_count::take_largest();
+    let res = huge_frame.try_decode();
+    let largest = crate::alloc_count::take_largest();
+    assert!(
+        matches!(res, Err(NetError::MessageTooLarge(usize::MAX))),
+        "u64::MAX declaration must fail as MessageTooLarge(usize::MAX), got {res:?}"
+    );
+    assert!(
+        largest < 1024,
+        "u64::MAX declaration allocated {largest} bytes"
+    );
+
+    let mut non_minimal = vec![0u8; 80];
+    non_minimal.extend_from_slice(&[0xfd, 0x05, 0x00]);
+    for bad in [vec![0u8; 79], vec![0u8; 80], non_minimal] {
+        let bad_frame = frame(*b"version\0\0\0\0\0", bad);
+        let _ = crate::alloc_count::take_largest();
+        let msg = bad_frame
+            .try_decode()
+            .expect("truncated/non-minimal version stays Unknown");
+        let largest = crate::alloc_count::take_largest();
+        assert!(matches!(msg.payload(), NetworkMessage::Unknown { .. }));
+        assert!(largest < 1024);
     }
 }

@@ -1506,6 +1506,26 @@ fn a_permitted_light_frame_over_budget_is_not_decoded() {
     });
 }
 
+/// A redundant `version` frame after IBD handshake is charged to the rate
+/// window and ignored without decoding or disconnecting the live peer.
+#[test]
+fn redundant_oversize_version_is_ignored_without_disconnecting() {
+    rt().block_on(async {
+        let (mut ctx, _, mut body_rx, _) = test_ctx(2);
+        let mut payload = vec![0u8; 80];
+        payload.push(0xfd);
+        payload.extend_from_slice(&257u16.to_le_bytes());
+        payload.resize(payload.len() + 257 + 5, b'a');
+        let n = payload.len() as u64;
+        assert!(!ctx.dispatch_frame(framed(*b"version\0\0\0\0\0", payload)));
+        assert_eq!(ctx.rate.cur_msgs, 1);
+        assert_eq!(ctx.rate.cur_bytes, n);
+        assert!(ctx.light.tasks.is_empty());
+        assert_eq!(ctx.ban_score, 0);
+        assert!(body_rx.try_recv().is_err());
+    });
+}
+
 /// One addr or addrv2 message delivers the first [`MAX_ADDR_TO_SEND`] rows.
 #[test]
 fn one_addr_message_cannot_deliver_more_than_the_send_cap() {

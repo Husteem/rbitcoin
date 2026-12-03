@@ -2121,3 +2121,245 @@ fn addrv2_relay_requires_timestamp_strictly_within_ten_minutes() {
         Some("4.2.3.6:8333".parse().unwrap())
     );
 }
+
+/// Inbound v2, inbound v1, and outbound handshakes enforce Bitcoin Core's
+/// `MAX_SUBVERSION_LENGTH` (256 bytes) on `version.user_agent`, while redundant
+/// `version` frames sent after the initial `version` are ignored without
+/// disconnecting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn version_user_agent_cap_journey() {
+    use rbitcoin_net::codec::MAX_SUBVERSION_LENGTH;
+    use rbitcoin_net::net_permissions::{parse_whitebind, NetPermTable};
+    use rbitcoin_net::v1::v1_frame;
+    use rbitcoin_net::v2::{open_v2, read_v2_frame, write_v2_contents, write_v2_msg};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = rbitcoin_query::testutil::TempDir::labeled("version-ua-cap").unwrap();
+    let q = Query::open_or_create_tiny(dir.path().join("store")).unwrap();
+    let mut node = rbitcoin_net::P2PNode::start_with_agent(
+        "127.0.0.1:0".parse().unwrap(),
+        q,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        "/rbitcoin:test/".into(),
+        rbitcoin_net::DEFAULT_MAX_INBOUND,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .unwrap();
+    let v1_bind = node
+        .add_listen("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let mut perms = NetPermTable::default();
+    perms
+        .whitebind
+        .push(parse_whitebind(&format!("v1,noban@{v1_bind}")).expect("v1 bind permission"));
+    node.peers.set_net_perms(perms);
+
+    let make_ver = |addr: SocketAddr, user_agent: String, nonce: u64| VersionMessage {
+        version: 70016,
+        services: ServiceFlags::NETWORK | ServiceFlags::WITNESS,
+        timestamp: 0,
+        receiver: Address::new(&addr, ServiceFlags::NONE),
+        sender: Address::new(&addr, ServiceFlags::NONE),
+        nonce,
+        user_agent,
+        start_height: 0,
+        relay: false,
+    };
+    let raw_v2_version = |ver: &VersionMessage| {
+        let body = serialize(ver);
+        let mut out = Vec::with_capacity(1 + 12 + body.len());
+        out.push(0);
+        out.extend_from_slice(b"version\0\0\0\0\0");
+        out.extend_from_slice(&body);
+        out
+    };
+    let ua_of = |len: usize, fill: char| {
+        let mut s = String::with_capacity(len);
+        s.push('/');
+        for _ in 0..len - 2 {
+            s.push(fill);
+        }
+        s.push('/');
+        assert_eq!(s.len(), len);
+        s
+    };
+    let wait_no_peers = |peers: Arc<rbitcoin_net::peers::PeerHub>| async move {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !peers.snapshot().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("rejected peer must not remain registered");
+    };
+
+    for (len, nonce) in [(MAX_SUBVERSION_LENGTH + 1, 101u64), (1_000_000, 102)] {
+        let stream = TcpStream::connect(node.local_addr).await.unwrap();
+        let (mut r, mut w, _, _) = open_v2(stream, Magic::REGTEST, false).await.unwrap();
+        let ver = make_ver(node.local_addr, ua_of(len, 'a'), nonce);
+        write_v2_contents(&mut w, raw_v2_version(&ver))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_v2_frame(&mut r, Magic::REGTEST),
+        )
+        .await
+        .expect("server must close on oversize user_agent");
+        assert!(
+            reply.is_err(),
+            "user_agent of {len} bytes must not receive handshake reply, got {reply:?}"
+        );
+        wait_no_peers(Arc::clone(&node.peers)).await;
+    }
+
+    let ua_cap = ua_of(MAX_SUBVERSION_LENGTH, 'b');
+    let stream = TcpStream::connect(node.local_addr).await.unwrap();
+    let (mut r, mut w, _, _) = open_v2(stream, Magic::REGTEST, false).await.unwrap();
+    let ver_cap = make_ver(node.local_addr, ua_cap.clone(), 103);
+    write_v2_contents(&mut w, raw_v2_version(&ver_cap))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = read_v2_frame(&mut r, Magic::REGTEST).await.unwrap();
+            if framed_cmd(&frame) == "verack" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("256-byte user_agent must receive verack");
+    let pre_verack_over = make_ver(node.local_addr, ua_of(MAX_SUBVERSION_LENGTH + 1, 'f'), 107);
+    write_v2_contents(&mut w, raw_v2_version(&pre_verack_over))
+        .await
+        .unwrap();
+    write_v2_msg(&mut w, NetworkMessage::Verack).await.unwrap();
+    write_v2_msg(&mut w, NetworkMessage::Ping(42)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = read_v2_frame(&mut r, Magic::REGTEST).await.unwrap();
+            if matches!(frame.decode().payload(), NetworkMessage::Pong(42)) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("256-byte peer must answer ping");
+    let live = node.peers.snapshot();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].subver, ua_cap);
+
+    let ver_over = make_ver(node.local_addr, ua_of(MAX_SUBVERSION_LENGTH + 1, 'c'), 104);
+    write_v2_contents(&mut w, raw_v2_version(&ver_over))
+        .await
+        .unwrap();
+    write_v2_msg(&mut w, NetworkMessage::Ping(43))
+        .await
+        .unwrap();
+    let got_pong = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match read_v2_frame(&mut r, Magic::REGTEST).await {
+                Ok(frame) => {
+                    if matches!(frame.decode().payload(), NetworkMessage::Pong(43)) {
+                        return true;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+    })
+    .await
+    .expect("server must keep answering after redundant oversize version");
+    assert!(
+        got_pong,
+        "oversize redundant version must be ignored and keep the live peer up"
+    );
+    let live = node.peers.snapshot();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].subver, ua_cap);
+    drop((r, w));
+    wait_no_peers(Arc::clone(&node.peers)).await;
+
+    let mut v1_conn = TcpStream::connect(v1_bind).await.unwrap();
+    let v1_bytes = v1_frame(
+        Magic::REGTEST,
+        *b"version\0\0\0\0\0",
+        &serialize(&make_ver(v1_bind, ua_of(MAX_SUBVERSION_LENGTH + 1, 'd'), 105)),
+    )
+    .unwrap();
+    v1_conn.write_all(&v1_bytes).await.unwrap();
+    v1_conn.flush().await.unwrap();
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(5), v1_conn.read(&mut buf))
+        .await
+        .expect("v1 listener must close on oversize user_agent")
+        .unwrap_or(0);
+    assert_eq!(
+        n, 0,
+        "v1 listener must close without reply on oversize user_agent"
+    );
+    wait_no_peers(Arc::clone(&node.peers)).await;
+
+    let fake_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_addr = fake_listener.local_addr().unwrap();
+    let fake_payload = raw_v2_version(&make_ver(
+        fake_addr,
+        ua_of(MAX_SUBVERSION_LENGTH + 1, 'e'),
+        106,
+    ));
+    let fake_peer = tokio::spawn(async move {
+        let (srv, _) = fake_listener.accept().await.unwrap();
+        let (mut r, mut w, _, _) = open_v2(srv, Magic::REGTEST, true).await.unwrap();
+        let _ = read_v2_frame(&mut r, Magic::REGTEST).await.unwrap();
+        write_v2_contents(&mut w, fake_payload).await.unwrap();
+        let _ = read_v2_frame(&mut r, Magic::REGTEST).await;
+    });
+    let out_stream = TcpStream::connect(fake_addr).await.unwrap();
+    let local_out = out_stream.local_addr().unwrap();
+    let out_peers = rbitcoin_net::peers::PeerHub::new();
+    let prov = out_peers.register_connecting(
+        fake_addr,
+        local_out,
+        false,
+        rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
+    );
+    let out_res = connect_and_handshake_timed(
+        Duration::from_secs(5),
+        out_stream,
+        Magic::REGTEST,
+        local_out,
+        fake_addr,
+        0,
+        false,
+        "/rbitcoin:test/",
+        HandshakePolicy {
+            hub: None,
+            peers: Some(out_peers.as_ref()),
+            session: Some(prov.as_ref()),
+            conn_type: rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
+        },
+    )
+    .await;
+    fake_peer.await.unwrap();
+    match out_res {
+        Err(NetError::MessageTooLarge(n)) if n == MAX_SUBVERSION_LENGTH + 1 => {}
+        Ok((v, ..)) => panic!(
+            "outbound handshake must reject oversize user_agent, accepted {} bytes",
+            v.user_agent.len()
+        ),
+        Err(e) => panic!(
+            "expected MessageTooLarge({}), got {e}",
+            MAX_SUBVERSION_LENGTH + 1
+        ),
+    }
+    assert!(
+        out_peers.snapshot().is_empty(),
+        "rejected outbound provisional session must be disconnected"
+    );
+
+    node.shutdown().await;
+}
