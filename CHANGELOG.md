@@ -12,7 +12,103 @@ before 1.0).
 ### Changed
 
 - **Workspace version 0.10.99:** in-tree toward 0.11.0.
-  Published GitHub Releases remain 0.10.0; `v0.10.x` is the patch branch.
+  Published GitHub Releases remain 0.10.1; `v0.10.x` is the patch branch.
+
+## [0.10.1] — 2026-12-03
+
+### Highlights
+
+- **A 0-fee transaction no longer replaces another 0-fee transaction.**
+  Non-zero replace-by-fee-rate checks are unchanged. When a package
+  child fails after its parent replaced a conflict, that conflict is
+  put back with the trust mark it had, and the pool does not still say
+  the failed parent replaced it. Its relay and scripthash rows match
+  the pool. The published fee floor includes that restored conflict.
+  This has been wrong since 0.8.0. 0.10.1 is the fix. There is no 0.9
+  patch.
+- **An unsolicited `blocktxn` is not stored for compact reconstruction.**
+  A `blocktxn` is the transactions a peer sends to finish a compact
+  block. One this node did not ask for is not kept. The extra-compact
+  pool is the side list of recent bodies used to fill a compact block.
+  It keeps at most 100 bodies and at most 4,000,000 bytes of BIP144
+  length (`Transaction::total_size`), so witness bytes count. A body
+  larger than that byte cap is ignored and does not drop what is
+  already held. The oldest bodies are dropped when the next body would
+  pass either cap. This has been wrong since 0.10.0.
+- **Unknown compact `getdata` no longer holds the block-decode permit.**
+  Sixteen unknown hashes in one message score the peer once, and the
+  rest of that message is dropped. A known header that is not relayed
+  is not a miss. Full-block and `getblocktxn` reconstruction take that
+  permit only when a body will be read, and `getblocktxn` decides the
+  depth before it copies the requested transactions. An empty `getdata`
+  does not take a place in the serve queue. This has been wrong since
+  0.10.0.
+- **An IBD light frame is charged once to that peer's rate window.**
+  A frame that does not fit is dropped instead of decoded. One `addr`
+  or `addrv2` message delivers at most 1,000 addresses. This has been
+  wrong since 0.9.0. 0.10.1 is the fix. There is no 0.9 patch.
+- **A crash during a block append no longer leaves a datadir that refuses to open.**
+  An append's length could reach the disk before its rows after power
+  loss, a kernel crash, or a VM reset. Open then read `create.loc.ovf`,
+  `seqsigwit.loc.ovf`, or `input.off` rows above the named creates and
+  refused on every start. Open now cuts those rows without serving
+  them, and it stores and syncs the shorter Class A lengths before the
+  next append. Copy the datadir before you upgrade. A lost synced
+  overflow row below the named creates still refuses when rows past it
+  survive.
+- **`waitfornewblock` reads Core's `current_tip` (position 1, or by name).**
+  The wait compares the tip against the hash the caller last saw, so a
+  block that arrived between two calls ends the wait at once instead of
+  sleeping a whole timeout and being reported with the next block. The
+  named argument was refused as unknown (`-8`) and the positional one
+  was accepted and ignored.
+- **A source build no longer fetches yanked `pin-project-lite` 0.2.17.**
+  crates.io no longer serves 0.2.17 or 0.2.18. The lock now uses
+  0.2.19, so `cargo deny` and a locked fetch succeed.
+
+Thanks to tcp-raw (https://github.com/tcp-raw) for the December 2026 review of mempool replacement, compact-block relay, block serving, and IBD peer handling.
+
+
+
+### Changed
+
+
+- **Open syncs the Class A lengths it cuts.** After a crash, open cuts each
+  Class A file back to the creates a durable record names. It now stores and
+  syncs those shorter lengths before the first append, so that append writes
+  past the durable end like any other. An open that writes no length syncs
+  nothing extra.
+
+
+### Fixed
+
+
+- **An unsolicited `blocktxn` is not stored for compact reconstruction.** The extra-compact pool keeps at most 100 bodies, and at most 4,000,000 bytes of BIP144 length (`Transaction::total_size`), so witness bytes count. A body larger than that byte cap is ignored and does not drop what is already held. The oldest bodies are dropped when the next body would pass either cap.
+
+
+- **Unknown compact `getdata` no longer holds the block-decode permit.** Sixteen unknown hashes in one message score the peer once and the rest of that message is dropped. A known header that is not relayed is not a miss. Full-block and `getblocktxn` reconstruction take that permit only when a body will be read, and `getblocktxn` decides the depth before it copies the requested transactions. An empty `getdata` does not take a place in the serve queue.
+
+
+- **An IBD light frame is charged once to that peer's rate window.** A frame that does not fit is dropped instead of decoded. One `addr` or `addrv2` message delivers at most 1,000 addresses.
+
+
+- **A crash during a block append no longer leaves a datadir that refuses to
+  open.** An append's length could reach the disk before its rows after power
+  loss, a kernel crash, or a VM reset. Open then read `create.loc.ovf`,
+  `seqsigwit.loc.ovf`, or `input.off` rows above the named creates and
+  refused on every start. Open now cuts those rows without serving them. A
+  lost synced overflow row below the named creates still refuses when rows
+  past it survive. (#2251)
+
+
+- **`waitfornewblock` reads Core's `current_tip` (position 1, or by name).**
+  The wait compares the tip against the hash the caller last saw, so a block
+  that arrived between two calls ends the wait at once instead of sleeping a
+  whole timeout and being reported with the next block. The named argument was
+  refused as unknown (`-8`) and the positional one was accepted and ignored.
+
+
+- **A 0-fee transaction no longer replaces another 0-fee transaction.** Non-zero replace-by-fee-rate checks are unchanged. When a package child fails after its parent replaced a conflict, that conflict is put back with the trust mark it had, and the pool does not still say the failed parent replaced it. Its relay and scripthash rows match the pool. The published fee floor includes that restored conflict.
 
 ## [0.10.0] — 2026-11-29
 
