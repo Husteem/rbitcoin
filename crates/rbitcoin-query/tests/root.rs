@@ -1859,6 +1859,7 @@ fn txstat_row_merges_overflow_via_header_blob() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 include!("query_prune_journey.rs");
+include!("query_pin_journey.rs");
 include!("query_chain_view_journey.rs");
 include!("query_resume_journey.rs");
 include!("query_sh_caps_journey.rs");

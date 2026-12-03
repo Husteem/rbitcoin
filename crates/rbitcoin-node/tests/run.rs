@@ -1932,7 +1932,7 @@ fn startup_reports_a_tweak_repair_that_cannot_read_the_keep_file() {
     q.connect_block(Height(0), &header, &[ta]).unwrap();
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
     q.clear_seqsigwit_ram_window();
-    let spill = q.store().path().join("seqsigwit.window/0.bin");
+    let spill = q.store().path().join("seqsigwit.keep/0.ssw");
     assert!(spill.is_file());
     std::fs::remove_file(&spill).unwrap();
     let mut cfg = NodeConfig::default();
@@ -2065,8 +2065,15 @@ fn a_failed_store_flush_at_exit_is_the_exit_error() {
         weight: 0,
     };
     q.connect_block(Height(0), &header, &[ta]).unwrap();
+    let fk = q.block_tx_fks(Height(0)).unwrap()[0];
+    let tx = q.get_tx(fk).unwrap();
+    let inp = q.tx_input_at_fk(fk, &tx, 0).unwrap();
     q.clear_seqsigwit_ram_window();
-    std::fs::remove_file(q.store().path().join("seqsigwit.window/0.bin")).unwrap();
+    // Connect already flushed height 0. Seal it again so the exit flush still
+    // has that height pending, then remove the file it has to stat.
+    q.persist_seqsigwit_spill_height(Height(0), &[(fk, std::slice::from_ref(&inp))])
+        .unwrap();
+    std::fs::remove_file(q.store().path().join("seqsigwit.keep/0.ssw")).unwrap();
 
     let shutdown = Shutdown::new();
     flush_store_for_exit(&q, &shutdown);

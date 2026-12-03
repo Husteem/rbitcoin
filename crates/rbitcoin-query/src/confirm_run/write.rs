@@ -166,7 +166,7 @@ pub fn finish_already_committed_write(
                 .map_err(ConfirmError::from)?
             {
                 query
-                    .note_seqsigwit_ram_for_confirmed(p.height, &p.tx_fks)
+                    .note_seqsigwit_ram_at(p.height, p.hash, &p.tx_fks)
                     .map_err(ConfirmError::from)?;
                 wrote = true;
             }

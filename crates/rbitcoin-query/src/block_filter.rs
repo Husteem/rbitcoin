@@ -240,7 +240,7 @@ impl Query {
     /// Read a window of blocks and the parents they spend (completion session).
     ///
     /// Prune mode does not pread `seqsigwit.body`. P2TR inputs come from the
-    /// keep window: RAM, then `seqsigwit.window`.
+    /// keep window: RAM, then `seqsigwit.keep`.
     pub fn read_index_window(&self, heights: &[IndexHeight]) -> Result<IndexWindow, QueryError> {
         let mut window = read_index_window(&self.store.txs, heights)?;
         if self.prune_seqsigwit() {
@@ -285,7 +285,7 @@ impl Query {
 
     fn pruned_tweak_witness_miss(&self, height: Height) -> QueryError {
         let dropped = self.pruneheight().is_some_and(|ph| height.0 <= ph.0);
-        if dropped {
+        if dropped && !self.seqsigwit_pin_contains(height.0) {
             return StoreError::Layout(crate::sp_tweaks::SP_TWEAKS_PRUNE_BEFORE_TAPROOT.into());
         }
         StoreError::Corrupt("seqsigwit window miss")

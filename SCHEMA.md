@@ -230,7 +230,8 @@ itself changed.
     txout.body / create.loc / create.off / create.loc.ovf   # Class A outs (hot loc)
     seqsigwit.body / seqsigwit.loc / seqsigwit.off / seqsigwit.loc.ovf       # Class A inputs+witness when unpruned (cold loc). With seqsigwit.prune these four stay at the file header
     seqsigwit.prune                  # optional: u32 LE pruneheight sidecar (`--prune-seqsigwit`; missing = off). Presence is prune mode
-    seqsigwit.window/                # prune window: one {height}.bin per kept height. The only witness payload while seqsigwit.prune exists
+    seqsigwit.keep/                # prune window and pins: one {height}.ssw per retained height. Not a TableFile. Header rbtcssw1, then a body-relative locator
+    seqsigwit.pins                   # optional pin sidecar: magic rbtcpin1, count, then height + hash. Torn when the byte length does not match the count, and a torn file fails open. A missing file means no pins: open then deletes keep files at or below the prune height. A pin lasts until unpin, or until a reorg disconnects that block. A pinned height whose keep file is missing or torn fails open. The keep file is synced, then this sidecar
     seqsigwit.reloc                  # optional: append-only files live under --datadir-cold/store
     class_a.synced                   # optional: u64 LE create count a spend commit or scripthash mark named after a Class A sync (missing = 0). Open keeps exactly max(this, the highest `header_txs` create). No SCHEMA_VERSION bump
     guard/class_c                    # schema 31 sidecar: forward 4 KiB images for confirmed[], header_txs first+count, and strong_tx. One mark per flush group. Open copies every named image before any Class C read. Published after meta 31. No SCHEMA_VERSION bump
@@ -291,7 +292,7 @@ files the IBD pin path does not read under `PATH/store/` and writes
 and, once those indexes exist, `blockfilter.*` and `sp_tweaks.*`. Those
 are appends and keep no guard mark. Pin / SH /
 spend-annotate stay on the hot volume. `--prune-seqsigwit` is separate: witness
-for the keep window (`--prune-seqsigwit-keep-heights`, default 288) is only `seqsigwit.window/{height}.bin` on the hot
+for the keep window (`--prune-seqsigwit-keep-heights`, default 288) is only `seqsigwit.keep/{height}.ssw` on the hot
 store, and the stem stays a header (an archive enable copies that window out
 and cuts it). `txout`, `txstat`, `input`, block filters, and tweaks are not pruned.
 

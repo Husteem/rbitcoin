@@ -402,7 +402,7 @@ fn pruned_tweak_repair_uses_the_keep_window() {
     let spill = q
         .store()
         .path()
-        .join(format!("seqsigwit.window/{origin}.bin"));
+        .join(format!("seqsigwit.keep/{origin}.ssw"));
     assert!(spill.is_file(), "eligible height spilled");
     q.clear_seqsigwit_ram_window();
     q.sp_tweaks

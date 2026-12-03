@@ -263,7 +263,7 @@ pub fn fsync_parent_dir(dir: &Path) -> std::io::Result<()> {
 /// table files [`TableFile::sync_data_only`] synced, in order.
 ///
 /// Debug tests use this to check that `store/` is synced after
-/// `seqsigwit.window` exists, or that a header is synced before its name.
+/// `seqsigwit.keep` exists, or that a header is synced before its name.
 /// A release build does not record.
 #[cfg(debug_assertions)]
 #[doc(hidden)]

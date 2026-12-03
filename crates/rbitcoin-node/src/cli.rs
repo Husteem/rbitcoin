@@ -435,7 +435,7 @@ Trust-peer: --trust-peer ADDR (conf trustpeer=) dials only that address, the sam
 Scripthash: --sh-index (default off) builds Class B for Electrum/Esplora address history.\n\
 Block filters: --block-filter-index (default off) builds BIP158 basic filters. Independent of --sh-index.\n\
   Electrum/Esplora start without it; scripthash/address methods fail closed.\n\
-  --prune-seqsigwit keep witness for a recent window, in store/seqsigwit.window/{{height}}.bin plus a RAM cache.\n\
+  --prune-seqsigwit keep witness for a recent window, in store/seqsigwit.keep/{{height}}.ssw plus a RAM cache.\n\
     seqsigwit.body stays a header. Enabling the flag on an archive copies that window out and cuts the stem. Advertise NETWORK_LIMITED.\n\
     Unpruned nodes read seqsigwit.body. txout, input, txstat, and filters are not pruned.\n\
   --prune-seqsigwit-keep-heights N how many recent heights stay (default 288, floor 288, no maximum;\n\

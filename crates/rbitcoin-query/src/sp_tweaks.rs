@@ -192,7 +192,7 @@ impl Query {
     }
 
     /// Next height the table will accept, or `origin` when no table exists.
-    fn tweak_watermark(&self, origin: Height) -> Result<u32, QueryError> {
+    pub(crate) fn tweak_watermark(&self, origin: Height) -> Result<u32, QueryError> {
         if let Some(h) = self.sptweaks_next_height() {
             return Ok(h.0.max(origin.0));
         }
@@ -419,8 +419,10 @@ impl Query {
             None => self.witnessed_pruneheight()?,
         };
         Ok(match ph {
-            Some(ph) => next > ph,
-            // The keep window is still the whole chain.
+            Some(ph) if next > ph => true,
+            // A pin is not a hole and not an index. Every height the index
+            // has not sealed, through the drop, has to be pinned.
+            Some(ph) => self.seqsigwit_pins_cover(next, ph),
             None => true,
         })
     }

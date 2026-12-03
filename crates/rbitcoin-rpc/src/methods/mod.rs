@@ -735,6 +735,8 @@ pub fn dispatch_inner(ctx: &RpcContext, method: &str, params: RpcParams) -> Resu
             params.reject_unknown(&[])?;
             getblockchaininfo(ctx)
         }
+        "listseqsigwitpins" => chain::listseqsigwitpins(ctx, &params),
+        "unpinseqsigwit" => chain::unpinseqsigwit(ctx, &params),
         "getblockcount" => {
             params.reject_unknown(&[])?;
             getblockcount(ctx)
@@ -934,6 +936,8 @@ pub const METHOD_LIST: &[&str] = &[
     "uptime",
     "stop",
     "getblockchaininfo",
+    "listseqsigwitpins",
+    "unpinseqsigwit",
     "getblockcount",
     "getbestblockhash",
     "getblockhash",
@@ -1022,7 +1026,19 @@ pub const NAMED_HELP: &[(&str, &str)] = &[
          max-tip-age), not still catching up. chainwork is summed header work\n\
          (regtest 2/block). size_on_disk is a walk of store file lengths (plus\n\
          the cold store when split). verificationprogress is blocks/headers (1.0 when\n\
-         headers is 0).",
+         headers is 0). seqsigwit_keep_heights is the configured keep depth.\n\
+         seqsigwit_pins is how many heights are pinned.",
+    ),
+    (
+        "listseqsigwitpins",
+        "listseqsigwitpins\n\
+         Block hashes with a seqsigwit pin, in height order.",
+    ),
+    (
+        "unpinseqsigwit",
+        "unpinseqsigwit blockhash\n\
+         Drop a seqsigwit pin. blockhash is a 64-character block hash or a\n\
+         decimal height. A missing pin is an error.",
     ),
     (
         "getblockstats",

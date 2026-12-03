@@ -909,7 +909,7 @@ impl Query {
             return Ok(());
         }
         for item in items {
-            self.note_seqsigwit_ram_for_confirmed(item.height, &item.tx_fks)?;
+            self.note_seqsigwit_ram_at(item.height, item.hash, &item.tx_fks)?;
         }
         // One directory sync for the batch, after every file is synced and
         // before the tip flush. `store/` is synced when this batch created
@@ -929,7 +929,7 @@ impl Query {
         let mut wrote = false;
         for item in items {
             if !self.pruned_spill_covers(item.header_fk)? {
-                self.note_seqsigwit_ram_for_confirmed(item.height, &item.tx_fks)?;
+                self.note_seqsigwit_ram_at(item.height, item.hash, &item.tx_fks)?;
                 wrote = true;
             }
         }
@@ -1578,7 +1578,12 @@ impl Query {
             .tip_height()
             .ok_or(StoreError::Corrupt("no tip to disconnect"))?;
         self.forget_bip34_ancestor_if_reorged(height.0);
-        self.require_seqsigwit_at(height)?;
+        // A pin serves this height. It does not let a reorg pass the prune
+        // height. The replacement block would have no keep file, and the
+        // next open would delete the one this connect just wrote.
+        if self.pruneheight().is_some_and(|ph| height.0 <= ph.0) {
+            return Err(StoreError::Pruned { height: height.0 });
+        }
         self.drop_seqsigwit_ram_height(height.0);
         let _appender = self.sh.appender.lock().unwrap();
         let _bf_appender = self.bf_wb.lock_appender();
@@ -1613,11 +1618,20 @@ impl Query {
                 self.mark_sh_degraded(&format!("disconnect h={} hold mark: {e}", height.0));
             }
         }
+        // A shrink can lower the tip and then fail the flush. Drop the pin
+        // when the tip has moved. A failure that leaves this height in place
+        // keeps it.
+        if shrunk.is_ok() || self.tip_height() != Some(height) {
+            self.forget_disconnected_seqsigwit_pin(height.0);
+        }
         shrunk?;
-        // The tip is already lower. A later step in this disconnect can
-        // still fail, and the next connect has to stat the window anyway.
-        self.spill_required_through
-            .store(u32::MAX, Ordering::Release);
+        // The tip is already lower. Clear the flush list and move the seal
+        // before any later error. A seal that still names this height would
+        // prune a file the new tip still keeps.
+        self.keep_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.sealed_tip.shrunk_to(self.tip_height());
         if !self.sh_degraded() {
             if let Err(e) = self.store.scripthash.commit_deferred_empty_heads() {
@@ -1649,6 +1663,20 @@ impl Query {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(hash);
+        }
+        // A sidecar error must not skip the strong-bit, tweak, filter, or
+        // disconnected-set updates above, and it must not fail this
+        // disconnect after those updates. The reorg caller would drop the
+        // transactions it already read. The flag stays set. Open drops a
+        // pin above the tip, and the next flush writes the live map. The
+        // write stays on this thread: the confirm-write channel deadlocks
+        // when that thread is the caller. The next connect writes a new
+        // keep file over this height. This drop does not unlink that file.
+        if let Err(e) = self.persist_dirty_seqsigwit_pins() {
+            rbitcoin_log::warn!(
+                "seqsigwit: disconnect at height {} left the pin sidecar dirty ({e})",
+                height.0
+            );
         }
         Ok(())
     }

@@ -6566,6 +6566,13 @@ fn prune_life_getblock(ctx: &RpcContext) {
         info["seqsigwit_keep_heights"],
         Query::SEQSIGWIT_KEEP_HEIGHTS
     );
+    assert_eq!(info["seqsigwit_pins"], 0);
+    assert_eq!(
+        dispatch(ctx, "listseqsigwitpins", vec![]).unwrap(),
+        json!([])
+    );
+    let missing = dispatch(ctx, "unpinseqsigwit", vec![json!("0")]).unwrap_err();
+    assert_eq!(missing["message"], "Seqsigwit pin not found", "{missing}");
     ctx.query.set_seqsigwit_keep_heights(576).unwrap();
     let wider = dispatch(ctx, "getblockchaininfo", vec![]).unwrap();
     assert_eq!(wider["seqsigwit_keep_heights"], 576);
