@@ -1436,3 +1436,140 @@ fn pong_written_while_a_ping_lands_is_not_lost() {
     reader.join().unwrap();
     assert_eq!(lost, 0, "{lost} of {ROUNDS} pings were never answered");
 }
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// A light frame that holds a decode permit is charged to the peer window.
+#[test]
+fn a_permitted_light_frame_is_charged_to_the_rate_window() {
+    rt().block_on(async {
+        let (mut ctx, _, _, _) = test_ctx(1);
+        let payload = vec![1u8, 2, 3, 4];
+        let n = payload.len() as u64;
+        assert!(!ctx.on_light(framed(*b"verack\0\0\0\0\0\0", payload)));
+        assert_eq!(ctx.rate.cur_msgs, 1);
+        assert_eq!(ctx.rate.cur_bytes, n);
+        assert_eq!(ctx.light.tasks.len(), 1);
+        assert_eq!(ctx.ban_score, 0);
+    });
+}
+
+/// A light frame that fits, with no decode permit left, is charged once and
+/// not decoded.
+#[test]
+fn a_light_frame_with_no_permit_is_charged_once() {
+    rt().block_on(async {
+        let (mut ctx, _, mut body_rx, _) = test_ctx(0);
+        let payload = vec![1u8, 2, 3, 4];
+        let n = payload.len() as u64;
+        assert!(!ctx.on_light(framed(*b"verack\0\0\0\0\0\0", payload)));
+        assert_eq!(ctx.rate.cur_msgs, 1);
+        assert_eq!(ctx.rate.cur_bytes, n);
+        assert!(ctx.light.tasks.is_empty());
+        assert_eq!(ctx.ban_score, 0);
+        assert_eq!(ctx.light_decode.available_permits(), 0);
+        assert!(body_rx.try_recv().is_err(), "no permit is not a ban");
+    });
+}
+
+/// Over budget, the frame is not decoded and its permit stays free. The
+/// failed charge is not repeated. The second strike reaches the disconnect.
+#[test]
+fn a_permitted_light_frame_over_budget_is_not_decoded() {
+    rt().block_on(async {
+        let (mut ctx, _, mut body_rx, _) = test_ctx(2);
+        let permits = ctx.light_decode.available_permits();
+        ctx.rate.max_bytes = 4;
+        let frame = || framed(*b"verack\0\0\0\0\0\0", vec![0u8; 10]);
+        assert!(!ctx.on_light(frame()));
+        assert_eq!(ctx.rate.cur_msgs, 0);
+        assert_eq!(ctx.rate.cur_bytes, 0);
+        assert!(ctx.light.tasks.is_empty());
+        assert_eq!(ctx.light_decode.available_permits(), permits);
+        assert_eq!(ctx.ban_score, RATE_LIMIT_BAN_SCORE);
+        assert!(body_rx.try_recv().is_err(), "one strike stays connected");
+        assert!(ctx.on_light(frame()));
+        assert_eq!(ctx.ban_score, RATE_LIMIT_BAN_SCORE * 2);
+        assert_eq!(ctx.light_decode.available_permits(), permits);
+        match body_rx.try_recv() {
+            Ok(PeerEvent::Dead { reason, .. }) => {
+                assert!(reason.contains("misbehavior"), "{reason}");
+            }
+            Ok(_) => panic!("expected a threshold disconnect"),
+            Err(_) => panic!("expected a threshold disconnect"),
+        }
+    });
+}
+
+/// One addr or addrv2 message delivers the first [`MAX_ADDR_TO_SEND`] rows.
+#[test]
+fn one_addr_message_cannot_deliver_more_than_the_send_cap() {
+    use bitcoin::p2p::address::{AddrV2, AddrV2Message, Address};
+    use rbitcoin_net::peer::MAX_ADDR_TO_SEND;
+
+    let nth = |a: u8, b: u8, i: usize| Ipv4Addr::new(a, b, (i / 200) as u8, (i % 200) as u8 + 1);
+    let flags = ServiceFlags::NETWORK | ServiceFlags::P2P_V2;
+    let v1: Vec<(u32, Address)> = (0..MAX_ADDR_TO_SEND + 1)
+        .map(|i| {
+            let sa = SocketAddr::new(IpAddr::V4(nth(1, 2, i)), 8333);
+            (1, Address::new(&sa, flags))
+        })
+        .collect();
+    let (_ctx, _, mut body_rx, mut ctrl_rx) = test_ctx(1);
+    relay_addr(3, FROM, &_ctx.sinks, &v1);
+    assert!(
+        body_rx.try_recv().is_err(),
+        "an oversized addr is truncated, not banned"
+    );
+    expect_addr_prefix(
+        &mut ctrl_rx,
+        SocketAddr::new(IpAddr::V4(nth(1, 2, 0)), 8333),
+        SocketAddr::new(IpAddr::V4(nth(1, 2, MAX_ADDR_TO_SEND - 1)), 8333),
+    );
+
+    let v2: Vec<AddrV2Message> = (0..MAX_ADDR_TO_SEND + 1)
+        .map(|i| AddrV2Message {
+            time: 1,
+            services: flags,
+            addr: AddrV2::Ipv4(nth(3, 4, i)),
+            port: 8333,
+        })
+        .collect();
+    let (_ctx, _, mut body_rx, mut ctrl_rx) = test_ctx(1);
+    relay_addrv2(3, FROM, &_ctx.sinks, &v2);
+    assert!(
+        body_rx.try_recv().is_err(),
+        "an oversized addrv2 is truncated, not banned"
+    );
+    expect_addr_prefix(
+        &mut ctrl_rx,
+        SocketAddr::new(IpAddr::V4(nth(3, 4, 0)), 8333),
+        SocketAddr::new(IpAddr::V4(nth(3, 4, MAX_ADDR_TO_SEND - 1)), 8333),
+    );
+}
+
+fn expect_addr_prefix(
+    rx: &mut mpsc::UnboundedReceiver<PeerEvent>,
+    first: SocketAddr,
+    last: SocketAddr,
+) {
+    use rbitcoin_net::peer::MAX_ADDR_TO_SEND;
+
+    let addrs = match rx.try_recv() {
+        Ok(PeerEvent::Addrs { addrs, .. }) => addrs,
+        Ok(_) => panic!("expected addr delivery"),
+        Err(_) => panic!("expected addr delivery"),
+    };
+    assert_eq!(addrs.len(), MAX_ADDR_TO_SEND);
+    let socket = |addr: &rbitcoin_net::NetAddr| match addr {
+        rbitcoin_net::NetAddr::Ip(sa) => *sa,
+        other => panic!("expected an ip address, got {other:?}"),
+    };
+    assert_eq!(socket(&addrs[0].1), first);
+    assert_eq!(socket(&addrs[MAX_ADDR_TO_SEND - 1].1), last);
+}

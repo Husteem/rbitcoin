@@ -16,6 +16,7 @@ use rbitcoin_net::error::NetError;
 use rbitcoin_net::msg_decode::spawn_decode_then_with_err;
 use rbitcoin_net::peer::{
     connect_and_handshake_timed, HandshakePolicy, BAN_SCORE_THRESHOLD, HANDSHAKE_TIMEOUT,
+    MAX_ADDR_TO_SEND,
 };
 use rbitcoin_net::peer_dos::{PeerRateLimiter, RATE_LIMIT_BAN_SCORE};
 use rbitcoin_net::peers::PongSlot;
@@ -559,13 +560,11 @@ pub fn try_light_decode_permit(sem: &Arc<Semaphore>) -> Option<OwnedSemaphorePer
     Arc::clone(sem).try_acquire_owned().ok()
 }
 
-#[doc(hidden)]
-pub fn misbehavior_disconnect(rate: &mut PeerRateLimiter, ban_score: &mut u32, n: usize) -> bool {
-    if rate.note(n) {
-        return false;
-    }
-    *ban_score = ban_score.saturating_add(RATE_LIMIT_BAN_SCORE);
-    *ban_score >= BAN_SCORE_THRESHOLD
+/// One charge of a frame against the peer window.
+enum RateCharge {
+    Fits,
+    Over,
+    Disconnect,
 }
 
 #[doc(hidden)]
@@ -588,6 +587,7 @@ pub fn relay_addr(
     sinks: &PeerEventSinks,
     list: &[(u32, bitcoin::p2p::address::Address)],
 ) {
+    let list = &list[..list.len().min(MAX_ADDR_TO_SEND)];
     let addrs = net_addrs_from_addr(list);
     if !addrs.is_empty() {
         sinks.send_ctrl(PeerEvent::Addrs {
@@ -605,6 +605,7 @@ pub fn relay_addrv2(
     sinks: &PeerEventSinks,
     list: &[bitcoin::p2p::address::AddrV2Message],
 ) {
+    let list = &list[..list.len().min(MAX_ADDR_TO_SEND)];
     let addrs = net_addrs_from_addrv2(list);
     if !addrs.is_empty() {
         sinks.send_ctrl(PeerEvent::Addrs {
@@ -805,9 +806,9 @@ pub struct IbdReadCtx {
     pub solicited_ms: Arc<AtomicU64>,
     pub light_decode: Arc<Semaphore>,
     pub light: LightDecodes,
-    /// Decoys, unknown types, short or unsolicited bodies, and heavy frames.
-    /// Requested block bodies and the reply to each `getheaders` stay off
-    /// this window so a fast peer is not clipped.
+    /// Decoys, unknown types, light frames, short or unsolicited bodies, and
+    /// heavy frames. Requested block bodies and the reply to each `getheaders`
+    /// stay off this window so a fast peer is not clipped.
     pub rate: PeerRateLimiter,
     pub logged_invalid_v2: bool,
     pub ban_score: u32,
@@ -894,7 +895,7 @@ impl IbdReadCtx {
             return self.on_block(frame);
         }
         // Headers and notfound stay on the heavy decode pool.
-        // Light frames take a permit without waiting.
+        // A light frame that fits takes a permit without waiting.
         if !frame.decode_is_cpu_heavy() {
             return self.on_light(frame);
         }
@@ -954,16 +955,19 @@ impl IbdReadCtx {
     #[doc(hidden)]
     pub fn on_light(&mut self, frame: FramedMessage) -> bool {
         let n = frame.payload.len();
-        match try_light_decode_permit(&self.light_decode) {
-            Some(permit) => {
-                let sinks = self.sinks.clone();
-                let id = self.id;
-                let task = tokio::spawn(decode_light_frame(id, self.net, sinks, frame, permit));
-                self.light.push(task);
-                false
-            }
-            None => self.score_overflow(n),
+        match self.charge_frame(n) {
+            RateCharge::Disconnect => return true,
+            RateCharge::Over => return false,
+            RateCharge::Fits => {}
         }
+        let Some(permit) = try_light_decode_permit(&self.light_decode) else {
+            return false;
+        };
+        let sinks = self.sinks.clone();
+        let id = self.id;
+        let task = tokio::spawn(decode_light_frame(id, self.net, sinks, frame, permit));
+        self.light.push(task);
+        false
     }
 
     /// Never await a decode permit on the reader (stalls TCP). A heavy frame
@@ -1018,12 +1022,21 @@ impl IbdReadCtx {
 
     #[doc(hidden)]
     pub fn score_overflow(&mut self, n: usize) -> bool {
-        if misbehavior_disconnect(&mut self.rate, &mut self.ban_score, n) {
-            send_threshold_dead(&self.sinks, self.id);
-            true
-        } else {
-            false
+        matches!(self.charge_frame(n), RateCharge::Disconnect)
+    }
+
+    /// Charge `n` payload bytes once. A frame that does not fit takes one
+    /// ban strike, and the reader stops at the misbehavior threshold.
+    fn charge_frame(&mut self, n: usize) -> RateCharge {
+        if self.rate.note(n) {
+            return RateCharge::Fits;
         }
+        self.ban_score = self.ban_score.saturating_add(RATE_LIMIT_BAN_SCORE);
+        if self.ban_score < BAN_SCORE_THRESHOLD {
+            return RateCharge::Over;
+        }
+        send_threshold_dead(&self.sinks, self.id);
+        RateCharge::Disconnect
     }
 }
 
