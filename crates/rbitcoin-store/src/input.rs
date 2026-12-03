@@ -110,6 +110,15 @@ impl Input {
     }
 
     pub fn open(dir: &Path) -> Result<Self, StoreError> {
+        Self::open_through(dir, None)
+    }
+
+    /// [`Self::open`] that reads nothing past `keep_through`, the highest
+    /// create a durable record names. Rows and checkpoints past it belong to
+    /// an append no sync covered: a checkpoint there can still read zero, and
+    /// would size the body below the named creates (#2251). They are cut
+    /// unread. `None` (a table opened alone) keeps every row the files cover.
+    pub fn open_through(dir: &Path, keep_through: Option<u64>) -> Result<Self, StoreError> {
         let loc = TableFile::open(dir.join("input.loc"), TableKind::InputLoc)?;
         let off = TableFile::open(dir.join("input.off"), TableKind::ArrayLink)?;
         let body = TableFile::open(dir.join("input.body"), TableKind::Input)?;
@@ -118,7 +127,8 @@ impl Input {
             return Err(StoreError::Corrupt("invariant: input.loc size"));
         }
         let full = loc_data / LOC_SLOT;
-        let Some(count) = checkpoint_prefix(full, off.data_len(), OFF_SLOT) else {
+        let kept = keep_through.map_or(full, |k| full.min(k));
+        let Some(count) = checkpoint_prefix(kept, off.data_len(), OFF_SLOT) else {
             return Err(StoreError::Corrupt("invariant: input.off size"));
         };
         let n_win = count / LOC_WINDOW;
