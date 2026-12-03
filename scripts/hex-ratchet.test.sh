@@ -23,6 +23,12 @@ assert_ok "an all-ones mask is not counted (u32::MAX names it)" \
   python3 "$PY" --root "$FIX/all-ones"
 assert_ok "a const or static definition is a name, not a use" \
   python3 "$PY" --root "$FIX/definition"
+assert_fail "a const whose value sits on the next line still names it" \
+  python3 "$PY" --root "$FIX/multiline-name"
+assert_ok "a literal on any line of a const or static body is not a use" \
+  python3 "$PY" --root "$FIX/multiline-def"
+assert_ok "a const fn body is a use, not a definition" \
+  python3 "$PY" --root "$FIX/const-fn"
 assert_ok "comments and strings are not counted" \
   python3 "$PY" --root "$FIX/comment"
 assert_ok "a use inside cfg(test) is not counted" \

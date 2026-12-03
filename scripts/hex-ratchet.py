@@ -11,7 +11,7 @@ Not counted:
   and a hash byte share those values, so a match there says nothing;
 - an all-ones mask of whole bytes (`0xffff`, `0xffff_ffff`), which
   `u16::MAX` / `u32::MAX` already name;
-- a `const` or `static` definition line, which is a name, not a use.
+- any line of a `const` or `static` item, which is a name, not a use.
 
 Files, comments, strings, and `#[cfg(test)]` items skip as in the unwrap
 ratchet: rbitcoin-test, rbitcoin-bench, tests/, benches/, *tests.rs. A
@@ -39,7 +39,43 @@ NAME_RE = re.compile(
     + INT_TYPE
     + r")?\s*;"
 )
-DEFINITION_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const|static)\b")
+# A const or static item with a type, not `const fn`.
+DEFINITION_RE = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const|static)\s+(?:mut\s+)?[A-Za-z_][A-Za-z0-9_]*\s*:"
+)
+OPEN, CLOSE = "([{", ")]}"
+
+
+def definition_spans(lines: list[str]) -> list[tuple[int, int]]:
+    """(first, last) line indexes of each const or static item.
+
+    An item runs to the `;` outside any bracket, so `[u32; 2]` in its type
+    and a table body across lines stay inside it. Lines are already blank
+    where comments and strings were.
+    """
+    spans = []
+    i = 0
+    while i < len(lines):
+        if not DEFINITION_RE.match(lines[i]):
+            i += 1
+            continue
+        depth = 0
+        end = len(lines) - 1
+        for j in range(i, len(lines)):
+            for ch in lines[j]:
+                if ch in OPEN:
+                    depth += 1
+                elif ch in CLOSE:
+                    depth = max(depth - 1, 0)
+                elif ch == ";" and depth == 0:
+                    end = j
+                    break
+            else:
+                continue
+            break
+        spans.append((i, end))
+        i = end + 1
+    return spans
 
 
 def hex_value(literal: str) -> int:
@@ -93,17 +129,19 @@ def production_lines(root: str, ratchet) -> dict[str, list[str]]:
 def scan(root: str, ratchet) -> tuple[dict[str, int], dict[str, list[str]]]:
     """Counts per file, and one `literal is NAME` note per counted use."""
     files = production_lines(root, ratchet)
+    spans = {path: definition_spans(lines) for path, lines in files.items()}
     names: dict[int, set[str]] = collections.defaultdict(set)
-    for lines in files.values():
-        for code in lines:
-            m = NAME_RE.match(code)
+    for path, lines in files.items():
+        for first, last in spans[path]:
+            m = NAME_RE.match(" ".join(lines[first : last + 1]))
             if m:
                 names[hex_value(m.group(2))].add(m.group(1))
     counts: dict[str, int] = {}
     uses: dict[str, list[str]] = {}
     for path, lines in files.items():
-        for code in lines:
-            if DEFINITION_RE.match(code):
+        inside = {i for first, last in spans[path] for i in range(first, last + 1)}
+        for i, code in enumerate(lines):
+            if i in inside:
                 continue
             for m in HEX_RE.finditer(code):
                 value = hex_value(m.group(0))
