@@ -371,10 +371,15 @@ available while the router is absent or setting up a session. The persistent
 ADDRV2 self-announcements only after the accept path is registered. This is
 independent of ordinary TCP listening and `--no-discover`. On readiness loss
 the address is withdrawn but remains recognized as own, including in recycled
-gossip. Recovery restores the same destination. A failed data socket checks
-control health; it does not by itself rotate the session. Incoming retries
-wait one second, then one second longer per failure up to 300 seconds, and
-reset after an accepted connection. Waiting for an incoming peer is normal.
+gossip. Recovery restores the same destination while `i2p/p2p.priv` remains
+available and unchanged. If that file is missing when a persistent SAM session
+is created, rbitcoin generates and saves a new destination, following
+[Bitcoin Core's missing-file behavior](https://github.com/bitcoin/bitcoin/blob/cc27c50e87f348c154512a15f53cd552d4cd8844/src/i2p.cpp#L432-L448).
+Other key-file read or parse errors fail that recovery attempt without
+replacing the file. A failed data socket checks control health; it does not
+by itself rotate the session. Incoming retries wait one second, then one second
+longer per failure up to 300 seconds, and reset after an accepted connection.
+Waiting for an incoming peer is normal.
 
 The `:0` above is the I2P destination port, not the SAM TCP port. SAM 3.1 has
 no source/destination port fields. [Bitcoin Core's referenced implementation](https://github.com/bitcoin/bitcoin/blob/cc27c50e87f348c154512a15f53cd552d4cd8844/src/i2p.cpp#L222-L232)
