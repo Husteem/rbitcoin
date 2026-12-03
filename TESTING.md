@@ -64,11 +64,14 @@ The `test` job does not set `RBITCOIN_IO`, so it stays on io_uring.
 `pread-release` is Actions-only. It is not part of the local gate list.
 It also runs `cargo check --release` and `cargo doc`.
 `toolchains` waits for `qc` only: `cargo check --workspace --all-targets`,
-`cargo clippy`, `cargo doc`, `cargo test --workspace --doc`, then the
-workspace suite, on the channel in `rust-forward.toml`, beside
+`cargo clippy`, `cargo doc`, and `cargo test --workspace --doc`, on the
+channel in `rust-forward.toml`, beside
 `pread-release`, after the fuzz-run dry-run contract. Product builds stay on
 rustc 1.99. It is not part of the local gate list. Those three steps left `qc` so that `qc` stays shorter than
-`test`. `coverage` still waits for the suite.
+`test`. `coverage` still waits for the suite. The workspace suite on the
+forward channel is nightly (`forward-suite.yml`, not a PR check). Label a
+PR `rust-forward` to run it there; the PR that bumps `rust-forward.toml`
+carries that label.
 
 When adding or folding a pin:
 
@@ -143,7 +146,7 @@ consensus / net) is a **fat** rustc unit — not the inner loop.
 [`docs/how-we-plan.md`](docs/how-we-plan.md) (Keep the tree compiling).
 
 Host forensics and `cargo bench` one-offs are **not** in the default compile
-graph (`scripts/check_default_targets.test.sh`). Optional **client** comparison
+graph (`scripts/check_default_targets.test.sh`, a `qc` step). Optional **client** comparison
 is `rbitcoin-bench` (`cargo run -p rbitcoin-bench --features cli --release`);
 not a musl product bin. Suites and packed `--corpus` lists:
 [`docs/operator/interfaces.md`](./docs/operator/interfaces.md) (Client benchmark). IBD progress/rejects belong in node logs (`ibd: confirm reject`,
@@ -393,12 +396,15 @@ Uses `cargo llvm-cov` with optional branch instrumentation. Local install if
 missing: `cargo install cargo-llvm-cov --locked`. On Nix, prefer
 `cargo-llvm-cov` from nixpkgs when available.
 
-**CI:** the `test` job installs prebuilt `cargo-llvm-cov@0.6.14` and
-`cargo-crap@0.4.3` via `taiki-e/install-action` pinned to a commit SHA (not a
-floating tag) and runs this script once, with the write probe on and
-`COVERAGE_HTML=0`. The `coverage` job downloads that lcov and runs the script
-again with `COVERAGE_SKIP_TESTS=1`: the floor and CRAP run, the suite does
-not. Neither job `cargo install`s from crates.io. Both are
+**CI:** the `test` job installs prebuilt `cargo-llvm-cov@0.6.14` via
+`taiki-e/install-action` pinned to a commit SHA (not a floating tag) and runs
+this script once, with the write probe on, `COVERAGE_HTML=0`, and
+`COVERAGE_SKIP_GATES=1`: the suite runs and writes the lcov, the gates do
+not. The `coverage` job installs `cargo-llvm-cov` and `cargo-crap@0.4.3`,
+downloads that lcov, and runs the script again with `COVERAGE_SKIP_TESTS=1`:
+the floor and CRAP run, the suite does not. So a red `test` is a failing
+test and a red `coverage` is a coverage or CRAP miss. The script refuses
+both switches together. Locally neither is set. Neither job `cargo install`s from crates.io. Both are
 `timeout-minutes: 20` (step 15; GNU `timeout` 12m around `llvm-cov test`,
 override `LLVM_COV_TEST_TIMEOUT`) so a hung instrumented binary cannot sit
 until the runner 6h default. Do not pass `--report-time` (stable rustc
@@ -471,11 +477,12 @@ matches scalar in default tests). Owner: [`docs/quality.md`](./docs/quality.md).
 |------|------------|----|
 | **ast-grep** | `./scripts/ast-grep.sh` (needs `ast-grep` on `PATH`; `nix-shell` / `nix develop` provide it). Fixture self-test: `./scripts/ast-grep.test.sh` | Step in required job `qc` |
 | **unwrap ratchet** | `./scripts/unwrap-ratchet.sh`. Ceiling: `lint/unwrap-baseline.txt`. Self-test: `./scripts/unwrap-ratchet.test.sh` | Step in required job `qc` |
-| **hex ratchet** | `./scripts/hex-ratchet.sh`. Ceiling: `lint/hex-baseline.txt`. Self-test: `./scripts/hex-ratchet.test.sh` | Step in required job `qc` |
+| **hex ratchet** | `./scripts/hex-ratchet.sh`. Counts production `0x` literals whose value a named integer `const` already holds (above one byte, not a whole-byte all-ones mask). Ceiling: `lint/hex-baseline.txt`. Self-test: `./scripts/hex-ratchet.test.sh` | Step in required job `qc` |
 | **page-write ratchet** | `./scripts/page-write-ratchet.sh`. Ceiling: `lint/page-write-baseline.txt`. Self-test: `./scripts/page-write-ratchet.test.sh`. Counts raw store and mempool page writes that bypass the `TableFile` write door (`pwrite`, `pwrite_batch`, `pwrite_exact`, `handle_pwrite_all`, `set_len`, `set_file_len`, `truncate`, `fs::write`, `WriteOp`, io_uring `opcode::Write`, any `FileExt` mention, import or path-qualified call). `write_all` counts in both crates; the store's frozen sites write a whole new file or a temp, or replay a synced ahead image at open. `write_at`, `pwrite_all`, `write_uncommitted`, `persist_hwm`, `write_trailer`, and `zero_range` are the door and are not counted. The ceiling is a per-file, per-token count: moving one call inside a file does not fail. A count that goes up fails, and so does a drop until that line is lowered in the same commit | Step in required job `qc` |
 | **cargo-crap** | After LCOV, `./scripts/coverage.sh` calls `./scripts/coverage-crap.sh` (skip if `cargo-crap` missing). `--fail-above --threshold 30`; `.cargo-crap.toml` allowlists today's production CRAP>30 functions (remove a name when it scores ≤30). A new failure is answered by deleting branches until one path remains, or by extending the catalog journey that owns the feature so those branches run. Allowlist additions follow [`docs/code-shape.md`](docs/code-shape.md): do not split a Core-faithful opcode loop or an io_uring machine to beat a score. A test whose only effect is to change the CRAP input is not the fix. Dry-run: `CRAP_DRY_RUN=1 ./scripts/coverage-crap.sh`. Self-test: `./scripts/coverage-crap.test.sh` | Rides required `coverage`. No `--fail-regression` (llvm-cov coverage % jitters per function) |
 | **coverage ignore / badge** | `./scripts/coverage.test.sh` (filename ignore, Tier A IBD not skipped, 92% floor, Shields JSON). Publish dry-run: `BADGE_DRY_RUN=1 ./scripts/publish-coverage-badge.sh` | `test` job self-test; `coverage` job writes `coverage/badge.json` and, on green `master`, pushes `badges/coverage.json` |
 | **Miri** | `./scripts/miri.sh` → `cargo +nightly miri test -p rbitcoin-primitives`. Dry-run: `MIRI_DRY_RUN=1 ./scripts/miri.sh`. Self-test: `./scripts/miri.test.sh` | Nightly `miri.yml` (not required). Never `--workspace` |
+| **Forward suite** | `cargo test --workspace --exclude rbitcoin-bench --features skip-flushes` on the channel in `rust-forward.toml` | Nightly `forward-suite.yml` (not required), `workflow_dispatch`, and PRs labeled `rust-forward` (the channel bump PR carries it) |
 | **cargo-mutants** | Nightly, not a PR check. `./scripts/mutants-nightly.sh` lists `--workspace` mutants, runs new diff lines first, then walks a cursor through the rest. `rbitcoin-bench` is excluded (`.cargo/mutants.toml` and `--exclude` on both invocations; CLI replaces the config glob). `#[mutants::skip]` on an expression is the won't-test list; those mutants are omitted, not `MISSED`. Each job starts with one green `cargo test --features mutants --workspace --exclude rbitcoin-bench` (build, then a timed run). That run does not warm the mutants copy. Its test time, times five, floored at 60 seconds and capped at 20 minutes, is the timeout for a dependent rerun. A failing baseline prints at most 40 matching failure lines and the last 80 lines of that log, then exits before any mutant and leaves the cursor where the job found it. Each file batch then runs only that crate's tests: `--test-package` for the crate, no `--baseline=skip`, no `--timeout`, so cargo-mutants times the unmutated crate suite and kills a mutant at five times that. `-j 1`. Test binaries stay on tmpfs; the mutants copy stays on disk. A name that comes back `MISSED` is run again, only if another package links this one, with `--baseline=skip` and that workspace timeout, against the reverse cone (normal and dev dependencies, not `rbitcoin-bench`, not build-dependencies). The cone does not advance the cursor. A dependent catch is dropped from `missed.txt`. A batch that does not start a dependent run keeps the crate misses. An older log at that offset is not a catch. A dependent timeout or unviable result keeps the crate miss. A requested miss the dependent run did not finish stays. A dependent run that prints no outcome leaves the cursor where it was, so the next night tries that batch again. 8 hour budget across two jobs of 4 hours (a hosted job dies at 6). While both the new queue and the backlog have mutants, a job starts new batches only until half of its own budget has elapsed, then walks the backlog. Time the new queue does not use goes to the backlog. The second job resumes the cursor and does not open another new window after that half is used. An empty side does not block the other. When the backlog walk finishes, the job sets `new_base` to that job's HEAD, clears `new_skip`, sets `old_index` to 0, sets `old_name` to the first listed mutant, and rebuilds the backlog as every listed mutant at that commit. It keeps walking that backlog for whatever budget remains. The published cursor records `new_len`, `old_len`, `new_remaining`, `old_remaining`, `completed_new`, and `completed_old` for that job. Cursor and `MISSED` lines are pushed to the `mutants-state` branch; that branch wins over the `mutants-cursor` artifact, which is still uploaded and expires after 14 days. Resume continues at the saved backlog mutant name, or at the saved index modulo the current backlog length when that name is gone. A failed push fails the run. `MISSED` is uploaded and does not fail the run. Each invocation passes `--file` for one source file and at most `MUTANTS_BATCH` queued names from that file (default 200). cargo-mutants 27.1.0 emits `..` struct-field deletes without applying `--re`; one file keeps that repeat inside the file under test instead of retesting every such delete in the workspace on every batch. Those extra deletes are not given the dependent run. The crate run writes `caught.txt` under `--output`, the script adds every other phase-1 name that is not a requested miss, and the dependent run passes `--iterate`, which skips that list. `..` deletes the crate tests already caught are not run again. A dependent catch of one that still runs is dropped from `missed.txt`. The miss list is `missed.txt` on the `mutants-state` branch. | `mutants.yml` daily `47 0 * * *` (17:47 Pacific during PDT) and `workflow_dispatch`. Each job timeout 270 minutes. |
 
 Artifact silos above are unchanged: ast-grep / Miri dry-run / crap dry-run do
