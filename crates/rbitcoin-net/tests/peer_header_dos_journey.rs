@@ -2264,19 +2264,22 @@ fn implicit_tor_and_sam_announce_only_on_their_own_listeners() {
     assert!(wildcard.take_local_addr_due(1_000).is_none());
     assert_eq!(self_announce_nets(&wildcard), ["i2p"]);
 
-    assert_eq!(
-        self_announce_nets(&overlay_peer_at(&peers, loopback, Inbound, Some(tor))),
-        ["onion"]
-    );
+    let tor_peer = overlay_peer_at(&peers, loopback, Inbound, Some(tor));
+    assert_eq!(self_announce_nets(&tor_peer), ["onion"]);
+    assert_eq!(tor_peer.snapshot(1_000).network, "onion");
 
     // Disjoint binds can share a port. SAM's IPv4 localhost target may
     // resolve to the marked socket in that case, so neither identity is safe.
-    peers.set_net_perms(NetPermTable {
-        onion_bind: Some(localhost),
-        onion_bind_is_implicit: true,
-        ..Default::default()
-    });
-    assert!(self_announce_nets(&overlay_peer_at(&peers, loopback, Inbound, Some(localhost))).is_empty());
+    for onion_bind_is_implicit in [false, true] {
+        peers.set_net_perms(NetPermTable {
+            onion_bind: Some(localhost),
+            onion_bind_is_implicit,
+            ..Default::default()
+        });
+        let shared = overlay_peer_at(&peers, loopback, Inbound, Some(localhost));
+        assert!(self_announce_nets(&shared).is_empty());
+        assert_eq!(shared.snapshot(1_000).network, "not_publicly_routable");
+    }
 }
 
 /// Onion, I2P and `--external-ip` all set. Each link announces only the

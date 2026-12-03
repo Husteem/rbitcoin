@@ -14,10 +14,10 @@ use rbitcoin_primitives::Network;
 use rbitcoin_test::jsonrpc::write_rpc_token;
 use rbitcoin_test::mine::spend_anyone_can_spend;
 use rbitcoin_test::overlay::{
-    base_node, control_gate, ephemeral_addr, i2p_b32_from_dest, jsonrpc, jsonrpc_try,
-    localaddresses, require_env, restart_daemon, socks_electrum_rpc, socks_http_get, spawn_node,
-    wait_file, wait_hs_desc_uploaded, wait_i2p_stream, wait_jsonrpc, wait_onion_port,
-    wait_p2p_onion, wait_peer_network, wait_socks_onion, OverlayEnv,
+    base_node, control_gate, ephemeral_addr, handshaken_peer_on_network, i2p_b32_from_dest,
+    jsonrpc, jsonrpc_try, localaddresses, require_env, restart_daemon, socks_electrum_rpc,
+    socks_http_get, spawn_node, wait_file, wait_hs_desc_uploaded, wait_i2p_stream, wait_jsonrpc,
+    wait_onion_port, wait_p2p_onion, wait_peer_network, wait_socks_onion, OverlayEnv,
 };
 use rbitcoin_test::TempDir;
 use serde_json::json;
@@ -25,7 +25,7 @@ use std::net::SocketAddr;
 use std::str::FromStr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 
 fn tor_b(env: &OverlayEnv, datadir: &std::path::Path, rpc: SocketAddr) -> NodeConfig {
     write_rpc_token(datadir);
@@ -205,13 +205,8 @@ async fn tor_onion_two_node_v2() {
         assert!(row["addr"].as_str().unwrap().contains(".onion"), "{peers}");
         assert_ne!(row["addr"], "0.0.0.0", "{peers}");
 
-        let bin = wait_peer_network(b_rpc, "ipv4", true, Duration::from_secs(30)).await;
-        let brow = bin["result"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["inbound"] == true)
-            .expect("B inbound");
+        let bin = wait_peer_network(b_rpc, "onion", true, Duration::from_secs(30)).await;
+        let brow = handshaken_peer_on_network(&bin, "onion", true).expect("B inbound");
         assert_eq!(brow["transport_protocol_type"], "v2", "{bin}");
         let tor_bind: SocketAddr = brow["addrbind"].as_str().unwrap().parse().unwrap();
         assert!(tor_bind.ip().is_loopback() && tor_bind.is_ipv4());
@@ -236,6 +231,7 @@ async fn tor_onion_two_node_v2() {
             .iter()
             .find(|p| p["addrbind"] == direct.to_string())
             .expect("ordinary inbound peer");
+        assert_eq!(direct_peer["network"], "not_publicly_routable", "{live}");
         assert_eq!(direct_peer["permissions"], json!(["relay"]), "{live}");
     })
     .await;
@@ -417,7 +413,7 @@ async fn cjdns_tun_two_node() {
     cfg_b.listen.discover = true;
     cfg_b.listen.only_net = vec![OnlyNet::Cjdns];
     cfg_b.rpc.listen = Some(b_rpc);
-    let b = spawn_node(cfg_b, b_rpc).await;
+    let b = spawn_node(cfg_b.clone(), b_rpc).await;
     generate_n(b_rpc, 3).await;
 
     write_rpc_token(a_dir.path());
@@ -469,6 +465,42 @@ async fn cjdns_tun_two_node() {
 
     a.stop().await;
     b.stop().await;
+
+    cfg_b.listen.only_net = vec![OnlyNet::Ipv4];
+    let b = spawn_node(cfg_b, b_rpc).await;
+    let inbound = tokio::spawn(async move {
+        let socket = TcpSocket::new_v6().unwrap();
+        socket.bind(SocketAddr::from((env.cjdns_a, 0))).unwrap();
+        let stream = tokio::time::timeout(Duration::from_secs(5), socket.connect(b_p2p))
+            .await
+            .expect("connect to restarted CJDNS listener")
+            .unwrap();
+        let source = stream.local_addr().unwrap().to_string();
+        let info = wait_jsonrpc(
+            b_rpc,
+            "getpeerinfo",
+            json!([]),
+            Duration::from_secs(5),
+            |info| info["result"][0]["addr"] == source,
+        )
+        .await;
+        info["result"][0].clone()
+    })
+    .await;
+    let info = jsonrpc(b_rpc, "getnetworkinfo", json!([])).await;
+    b.stop().await;
+    let row = inbound.expect("CJDNS inbound remains visible with --only-net=ipv4");
+    assert_eq!(row["inbound"], true, "{row}");
+    assert_eq!(row["version"], 0, "{row}");
+    assert_eq!(row["network"], "cjdns", "{row}");
+    let network = info["result"]["networks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|network| network["name"] == "cjdns")
+        .unwrap();
+    assert_eq!(network["reachable"], false, "{info}");
+    assert_eq!(network["limited"], true, "{info}");
 }
 
 #[test]

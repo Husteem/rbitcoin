@@ -1011,6 +1011,21 @@ impl LivePeer {
         }
     }
 
+    fn is_inbound_onion(&self, onion_bind: impl FnOnce() -> Option<SocketAddr>) -> bool {
+        self.inbound && self.net.socket_addr().is_some() && onion_bind() == Some(self.addrbind)
+    }
+
+    fn is_sam_forward_target(&self, hub: &PeerHub, source_ip: IpAddr) -> bool {
+        let bind_ip = self.addrbind.ip().to_canonical();
+        // SAM forwards to IPv4 localhost on the primary P2P port.
+        // An IPv4 source on an IPv6 wildcard also reached a dual-stack socket.
+        source_ip.is_ipv4()
+            && source_ip.is_loopback()
+            && hub.overlay_loopback_forward.load(Ordering::Relaxed)
+            && self.addrbind.port() == hub.listen_port.load(Ordering::Acquire)
+            && (bind_ip == IpAddr::V4(Ipv4Addr::LOCALHOST) || bind_ip.is_unspecified())
+    }
+
     /// Choose the network for self-announcements. An external onion that may
     /// share ordinary loopback makes the network of those peers ambiguous.
     fn self_announce_link(&self, hub: &PeerHub) -> SelfAnnounceLink {
@@ -1018,17 +1033,8 @@ impl LivePeer {
             if let Some(source) = self.net.socket_addr() {
                 let table = hub.net_perms.lock().unwrap_or_else(|e| e.into_inner());
                 let source_ip = source.ip().to_canonical();
-                let sam_forward =
-                    source_ip.is_loopback() && hub.overlay_loopback_forward.load(Ordering::Relaxed);
-                let bind_ip = self.addrbind.ip().to_canonical();
-                // SAM forwards to IPv4 localhost on the primary P2P port.
-                // An IPv4 source on an IPv6 wildcard also reached a dual-stack socket.
-                let sam_target = sam_forward
-                    && source_ip.is_ipv4()
-                    && self.addrbind.port() == hub.listen_port.load(Ordering::Acquire)
-                    && (bind_ip == IpAddr::V4(Ipv4Addr::LOCALHOST) || bind_ip.is_unspecified());
-                if table.onion_bind == Some(self.addrbind) {
-                    return if sam_target {
+                if self.is_inbound_onion(|| table.onion_bind) {
+                    return if self.is_sam_forward_target(hub, source_ip) {
                         SelfAnnounceLink::Unknown
                     } else {
                         SelfAnnounceLink::Tor
@@ -1037,8 +1043,10 @@ impl LivePeer {
                 if source_ip.is_loopback() && hub.external_onion_may_share_loopback(&table) {
                     return SelfAnnounceLink::Unknown;
                 }
-                if sam_forward {
-                    return if table.onion_bind_is_implicit && !sam_target {
+                if source_ip.is_loopback() && hub.overlay_loopback_forward.load(Ordering::Relaxed) {
+                    return if table.onion_bind_is_implicit
+                        && !self.is_sam_forward_target(hub, source_ip)
+                    {
                         SelfAnnounceLink::Unknown
                     } else {
                         SelfAnnounceLink::I2p
@@ -1889,10 +1897,26 @@ impl LivePeer {
             let g = self.tx_inv();
             (g.last_inv_sequence, g.inv_to_send)
         };
+        let hub = self.owner.upgrade();
+        let inbound_onion = hub.as_deref().is_some_and(|hub| {
+            self.is_inbound_onion(|| hub.onion_bind())
+                && !self.net.socket_addr().is_some_and(|source| {
+                    self.is_sam_forward_target(hub, source.ip().to_canonical())
+                })
+        });
+        let network = if inbound_onion {
+            crate::OnlyNet::Onion.label()
+        } else {
+            let cjdns_reportable = hub
+                .as_ref()
+                .is_some_and(|h| h.cjdns_reportable.load(Ordering::Relaxed));
+            self.net.peer_network_label(cjdns_reportable)
+        };
         PeerInfo {
             id: self.id,
             addr: self.addr,
             net: self.net,
+            network,
             addrbind: self.addrbind,
             subver: self.subver.clone(),
             inbound: self.inbound,
@@ -1922,12 +1946,11 @@ impl LivePeer {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
-            permissions: self
-                .owner
-                .upgrade()
+            permissions: hub
+                .as_ref()
                 .map(|h| h.permission_strings(self.addr, self.inbound, self.addrbind))
                 .unwrap_or_default(),
-            mapped_as: self.owner.upgrade().and_then(|h| {
+            mapped_as: hub.and_then(|h| {
                 h.asmap().and_then(|m| {
                     let asn = m.mapped_as(self.addr.ip());
                     (asn != 0).then_some(asn)
@@ -2082,6 +2105,8 @@ pub struct PeerInfo {
     pub id: u64,
     pub addr: SocketAddr,
     pub net: crate::NetAddr,
+    /// Connection network reported by RPC and metrics.
+    pub network: &'static str,
     pub addrbind: SocketAddr,
     pub subver: String,
     pub inbound: bool,
@@ -2278,6 +2303,7 @@ pub struct PeerHub {
     /// Clearnet P2P bind (not onion-only loopback). Needed to gossip `--external-ip`.
     pub clearnet_listen: AtomicBool,
     pub cjdns_reachable: AtomicBool,
+    cjdns_reportable: AtomicBool,
     proxies: Mutex<crate::socks::NetProxies>,
     /// Core `-i2psam`: I2P rows may enter addrman. Off, they are still relayed.
     i2p_reachable: AtomicBool,
@@ -2588,6 +2614,7 @@ impl PeerHub {
             discovered: Mutex::new(VecDeque::new()),
             clearnet_listen: AtomicBool::new(true),
             cjdns_reachable: AtomicBool::new(false),
+            cjdns_reportable: AtomicBool::new(false),
             proxies: Mutex::new(crate::socks::NetProxies::default()),
             i2p_reachable: AtomicBool::new(false),
             pruned: AtomicBool::new(false),
@@ -2860,6 +2887,10 @@ impl PeerHub {
 
     pub fn set_cjdns_reachable(&self, on: bool) {
         self.cjdns_reachable.store(on, Ordering::Relaxed);
+    }
+
+    pub fn set_cjdns_reporting(&self, on: bool) {
+        self.cjdns_reportable.store(on, Ordering::Relaxed);
     }
 
     pub fn set_proxies(&self, proxies: crate::socks::NetProxies) {

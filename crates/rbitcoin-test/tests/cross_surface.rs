@@ -357,7 +357,14 @@ async fn pin_metrics_equal_rpc(
         m["rbitcoin_tip_age_seconds"]
     );
     let peer_rows = peers.as_array().expect("getpeerinfo array");
-    for network in ["ipv4", "ipv6", "onion", "i2p", "cjdns"] {
+    for network in [
+        "ipv4",
+        "ipv6",
+        "onion",
+        "i2p",
+        "cjdns",
+        "not_publicly_routable",
+    ] {
         let want = peer_rows.iter().filter(|p| p["network"] == network).count() as f64;
         let series = format!("rbitcoin_peers{{network=\"{network}\"}}");
         assert_eq!(m.get(&series), Some(&want), "{series}: {m:?}");
@@ -3828,14 +3835,47 @@ async fn onion_listener_separates_source_ip_grants() {
     cfg.tor.control = Some(tor.addr);
     cfg.tor.password = Some(TOR_PASSWORD.into());
     cfg.rpc.listen = Some(rpc);
+    cfg.listen.health = Some("127.0.0.1:0".parse().unwrap());
+    cfg.metrics = true;
     cfg.max_run_secs = Some(60);
 
     let node = spawn_run_p2p(cfg);
     wait_listeners(&[rpc]).await;
+    let health = published_listener(&td.path(), "health").await;
+    let streams = [
+        TcpStream::connect(direct).await.unwrap(),
+        TcpStream::connect(onion).await.unwrap(),
+    ];
+    let sockets = streams
+        .each_ref()
+        .map(|stream| stream.local_addr().unwrap());
+    let wait_for_peers = |established| async move {
+        let sources = sockets.map(|socket| socket.to_string());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let info = jsonrpc(rpc, "getpeerinfo", json!([])).await;
+                if info["result"].as_array().is_some_and(|rows| {
+                    sources.iter().all(|source| {
+                        rows.iter().any(|row| {
+                            row["addr"] == source.as_str()
+                                && row["version"]
+                                    .as_u64()
+                                    .is_some_and(|version| (version > 0) == established)
+                        })
+                    })
+                }) {
+                    break info;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("both fixture peers with established={established}"))
+    };
+    let connecting = wait_for_peers(false).await;
+    let connecting_metrics = scrape_metrics(health).await;
     let mut connections = Vec::new();
-    for addr in [direct, onion] {
-        let stream = TcpStream::connect(addr).await.unwrap();
-        let local = stream.local_addr().unwrap();
+    for ((stream, addr), local) in streams.into_iter().zip([direct, onion]).zip(sockets) {
         let handshake = connect_and_handshake(
             stream,
             bitcoin::p2p::Magic::REGTEST,
@@ -3853,8 +3893,37 @@ async fn onion_listener_separates_source_ip_grants() {
                 .unwrap(),
         );
     }
-    let info = jsonrpc(rpc, "getpeerinfo", json!([])).await;
+    let info = wait_for_peers(true).await;
+    let metrics = scrape_metrics(health).await;
     stop_run_p2p(rpc, node).await;
+    for (established, snapshot, samples) in [
+        (false, &connecting, connecting_metrics),
+        (true, &info, metrics),
+    ] {
+        let rows = snapshot["result"].as_array().unwrap();
+        for ((bind, socket), network) in [direct, onion]
+            .into_iter()
+            .zip(sockets)
+            .zip(["not_publicly_routable", "onion"])
+        {
+            let row = rows
+                .iter()
+                .find(|row| row["addrbind"] == bind.to_string())
+                .unwrap();
+            assert_eq!(row["addr"], socket.to_string(), "{snapshot}");
+            assert_eq!(
+                row["version"].as_u64().unwrap() > 0,
+                established,
+                "{snapshot}"
+            );
+            assert_eq!(row["network"], network, "{snapshot}");
+            assert_eq!(
+                samples[&format!("rbitcoin_peers{{network=\"{network}\"}}")],
+                1.0
+            );
+        }
+        assert_eq!(samples["rbitcoin_peers{network=\"ipv4\"}"], 0.0);
+    }
     let rows = info["result"].as_array().unwrap();
     for (bind, expected) in [(direct, json!(["relay"])), (onion, json!(["addr"]))] {
         let row = rows
@@ -3962,9 +4031,14 @@ async fn check_native_tor_listener_permissions(
 
     let info = registered.expect("both inbound peers registered");
     let rows = info["result"].as_array().unwrap();
-    for (bind, permissions) in binds.iter().zip([ordinary_permissions, &[]]) {
+    for ((bind, permissions), network) in binds
+        .iter()
+        .zip([ordinary_permissions, &[]])
+        .zip(["not_publicly_routable", "onion"])
+    {
         let row = rows.iter().find(|row| row["addrbind"] == *bind).unwrap();
         assert_eq!(row["permissions"], json!(permissions), "{info}");
+        assert_eq!(row["network"], network, "{info}");
     }
 }
 

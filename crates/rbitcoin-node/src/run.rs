@@ -839,6 +839,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     node.peers.set_pruned(config.prune_seqsigwit);
     node.peers.set_asmap(asmap.clone());
     node.peers
+        .set_cjdns_reporting(config.listen.cjdns_reachable);
+    node.peers
         .publish_local_endpoints(node.local_addr.port(), external, table.clone());
     if p2p_inbound && node.peers.forwarded_loopback_drops_grants() {
         let onion_fix = if config.listen.i2p_accept_incoming {
