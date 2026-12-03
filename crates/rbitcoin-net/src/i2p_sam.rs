@@ -488,6 +488,39 @@ struct NativeSession {
     stop: watch::Sender<bool>,
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    static READY_PAUSE: std::cell::RefCell<Option<(
+        std::sync::mpsc::SyncSender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Pause this thread immediately before and after the next native readiness publication.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn pause_native_ready() -> (
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::SyncSender<()>,
+) {
+    let (entered, reached) = std::sync::mpsc::sync_channel(0);
+    let (resume, released) = std::sync::mpsc::sync_channel(0);
+    READY_PAUSE.with(|pause| *pause.borrow_mut() = Some((entered, released)));
+    (reached, resume)
+}
+
+#[cfg(debug_assertions)]
+fn native_ready_checkpoint() {
+    READY_PAUSE.with(|pause| {
+        let mut pause = pause.borrow_mut();
+        if let Some((entered, resume)) = pause.as_ref() {
+            if entered.send(()).is_err() || resume.recv().is_err() {
+                *pause = None;
+            }
+        }
+    });
+}
+
 /// Distinguishes an unusable session from a failed incoming data stream.
 #[doc(hidden)]
 #[derive(Debug)]
@@ -548,9 +581,12 @@ impl I2pKeeper {
 
 impl NativeSession {
     fn shutdown(self: &Arc<Self>) {
-        self.stop.send_replace(true);
-        self.peers.set_p2p_i2p_down(true);
-        *self.generation.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        {
+            let mut generation = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+            self.stop.send_replace(true);
+            self.peers.set_p2p_i2p_down(true);
+            *generation = None;
+        }
         let mut installed = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
         if installed.as_ref().is_some_and(|s| Arc::ptr_eq(s, self)) {
             *installed = None;
@@ -750,6 +786,8 @@ impl NativeSession {
             {
                 return Err(AcceptFailure::Session(NetError::Disconnected));
             }
+            #[cfg(debug_assertions)]
+            native_ready_checkpoint();
             let was_ready = self.peers.announced_p2p_i2p().is_some();
             self.peers.set_p2p_i2p_down(false);
             if !was_ready {
@@ -759,6 +797,8 @@ impl NativeSession {
                 );
             }
         }
+        #[cfg(debug_assertions)]
+        native_ready_checkpoint();
         Ok(stream)
     }
 

@@ -136,6 +136,81 @@ async fn native_readiness_and_persistent_identity_recover_after_router_restart()
     .await;
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn native_shutdown_wins_over_an_inflight_readiness_publication() {
+    let _gate = INSTALL_GATE.blocking_lock();
+    clear_installed();
+    let peers = PeerHub::new();
+    let runtime_peers = peers.clone();
+    let (setup, configured) = std::sync::mpsc::sync_channel(0);
+    let (finish, finished) = tokio::sync::oneshot::channel();
+    let runtime = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let dir = rbitcoin_store::testutil::TempDir::new().unwrap();
+                let (_stop, stopped) = watch::channel(false);
+                let (keeper, mut incoming) = I2pKeeper::spawn_p2p_for_node(
+                    listener.local_addr().unwrap(),
+                    Some(dir.path().join("p2p.priv")),
+                    runtime_peers.clone(),
+                    stopped,
+                );
+                let (mut control, _) = command(&listener, "SESSION CREATE ").await;
+                session_ok(&mut control, &destination(11, true)).await;
+                let (mut first, _) = command(&listener, "STREAM ACCEPT ").await;
+                write_line(&mut first, "STREAM STATUS RESULT=OK")
+                    .await
+                    .unwrap();
+                wait_for("first ACCEPT is ready", || {
+                    runtime_peers.announced_p2p_i2p().is_some()
+                })
+                .await;
+                write_line(&mut first, &destination(12, false))
+                    .await
+                    .unwrap();
+                drop(local_io(incoming.recv()).await.unwrap());
+                let (mut next, _) = command(&listener, "STREAM ACCEPT ").await;
+                let (entered, resume) = rbitcoin_net::i2p_sam::pause_native_ready();
+                setup.send((keeper, entered, resume)).unwrap();
+                write_line(&mut next, "STREAM STATUS RESULT=OK")
+                    .await
+                    .unwrap();
+                let _ = finished.await;
+            });
+    });
+    let (keeper, entered, resume) = configured.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (dropping, started) = std::sync::mpsc::sync_channel(0);
+    let shutdown = std::thread::spawn(move || {
+        dropping.send(()).unwrap();
+        drop(keeper);
+    });
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    // In the old ordering shutdown withdraws before it waits for the
+    // publication lock. The fixed ordering waits before changing readiness.
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while peers.announced_p2p_i2p().is_some() && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    resume.send(()).unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    shutdown.join().unwrap();
+    let announced_after_shutdown = peers.announced_p2p_i2p();
+    resume.send(()).unwrap();
+    let _ = finish.send(());
+    runtime.join().unwrap();
+    assert!(
+        announced_after_shutdown.is_none(),
+        "shutdown must stay withdrawn: {announced_after_shutdown:?}"
+    );
+    clear_installed();
+}
+
 #[tokio::test(start_paused = true)]
 async fn native_metadata_and_failed_accepts_preserve_healthy_control_and_streams() {
     let _gate = INSTALL_GATE.lock().await;
