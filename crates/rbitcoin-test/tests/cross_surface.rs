@@ -3761,9 +3761,10 @@ fn assert_sam_service_destinations(
     dir: &std::path::Path,
     electrum: SocketAddr,
     esplora: SocketAddr,
-) {
+) -> HashMap<&'static str, String> {
     use rbitcoin_net::i2p_sam::sam_kv;
 
+    let mut saved_destinations = HashMap::new();
     for (name, port) in [
         ("p2p", None),
         ("electrum", Some(electrum.port())),
@@ -3786,7 +3787,9 @@ fn assert_sam_service_destinations(
             Some(saved.trim()),
             "{name} uses the destination saved for that service"
         );
+        saved_destinations.insert(name, saved.trim().to_owned());
     }
+    saved_destinations
 }
 
 fn tor_reply_fields(replies: &[String], field: &str) -> Vec<String> {
@@ -5633,7 +5636,13 @@ async fn tor_control_onion_lifecycle() {
         }
     }
     let commands = sam.take_log();
-    assert_sam_service_destinations(&commands, &sam.take_destinations(), &dir, electrum, esplora);
+    let original_destinations = assert_sam_service_destinations(
+        &commands,
+        &sam.take_destinations(),
+        &dir,
+        electrum,
+        esplora,
+    );
     assert_eq!(
         starts_with_any(&commands, "STREAM ACCEPT").len(),
         1,
@@ -5676,7 +5685,17 @@ async fn tor_control_onion_lifecycle() {
         assert_eq!(*line, format!("ADD_ONION {key} {target}"));
     }
     let commands = sam.take_log();
-    assert_sam_service_destinations(&commands, &sam.take_destinations(), &dir, electrum, esplora);
+    let restarted_destinations = assert_sam_service_destinations(
+        &commands,
+        &sam.take_destinations(),
+        &dir,
+        electrum,
+        esplora,
+    );
+    assert_eq!(
+        restarted_destinations, original_destinations,
+        "each service keeps its original destination across restart"
+    );
     let creates = starts_with_any(&commands, "SESSION CREATE");
     assert_eq!(creates.len(), 3, "{creates:?}");
     for dest in &dests {
