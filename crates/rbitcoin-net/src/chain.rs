@@ -3991,6 +3991,7 @@ impl ChainHub {
             .lock_tip_commit()
             .map_err(|e| NetError::Store(e.to_string()))?;
         let Some(fh) = fork_height else {
+            self.refuse_disconnect_through_prune(None)?;
             while self.query.tip_height().is_some() {
                 self.query
                     .disconnect_tip_in_commit()
@@ -5048,10 +5049,26 @@ impl ChainHub {
     /// `DisconnectedBlockTransactions`). The caller puts them back and
     /// then calls [`Self::drop_above`].
     #[doc(hidden)]
+    /// A pin can make a body at or below the prune height readable. That
+    /// must not let a reorg disconnect down through the watermark. Refuse
+    /// before the first disconnect. `None` is a rewind to an empty chain.
+    fn refuse_disconnect_through_prune(&self, keep_height: Option<u32>) -> Result<(), NetError> {
+        let Some(ph) = self.query.pruneheight() else {
+            return Ok(());
+        };
+        if keep_height.is_some_and(|keep| keep >= ph.0) {
+            return Ok(());
+        }
+        Err(NetError::store(rbitcoin_store::StoreError::Pruned {
+            height: ph.0,
+        }))
+    }
+
     pub fn disconnect_harvest_in_commit(
         &self,
         keep_height: u32,
     ) -> Result<Vec<Transaction>, NetError> {
+        self.refuse_disconnect_through_prune(Some(keep_height))?;
         let mp = self.mempool().cloned();
         // Every body is read before the first disconnect, so a read fault or
         // a missing block leaves the chain where it was and no tx is lost

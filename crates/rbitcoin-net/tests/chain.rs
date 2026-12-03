@@ -2095,6 +2095,42 @@ fn has_block_follows_the_best_chain_across_rewind_and_restart() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A pin makes a below-fence body readable. Rewind still stops before any
+/// disconnect once the keep height is under the prune watermark.
+#[test]
+fn pinned_rewind_does_not_disconnect_above_the_prune_fence() {
+    let (dir, hub) = tmp_hub();
+    hub.query.set_prune_seqsigwit(true).unwrap();
+    hub.ensure_genesis().unwrap();
+    let mut prev = hub.tip_hash().unwrap();
+    let mut time = hub.tip_header().unwrap().time;
+    for h in 1..=3u32 {
+        time = time.saturating_add(1);
+        let b = mine(prev, time, h);
+        prev = b.block_hash();
+        hub.accept_block(b).unwrap();
+    }
+    let hash = hub
+        .query
+        .header_at_height(Height(1))
+        .unwrap()
+        .unwrap()
+        .1
+        .hash;
+    hub.query.publish_seqsigwit_pin(1, hash).unwrap();
+    hub.query.set_pruneheight(Some(Height(1))).unwrap();
+    let err = hub.rewind_to_height(0).unwrap_err();
+    assert!(err.to_string().contains("pruned"), "{err}");
+    assert_eq!(
+        hub.tip_height(),
+        Some(3),
+        "rewind crossed the prune fence before it was refused"
+    );
+    hub.rewind_to_height(1).unwrap();
+    assert_eq!(hub.tip_height(), Some(1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Drop the hub and open a new one on the same store, as a node restart does
 /// (`run.rs` sets prune on the query before the hub is built).
 fn restart_hub(dir: &rbitcoin_query::testutil::TempDir, hub: ChainHub) -> ChainHub {
