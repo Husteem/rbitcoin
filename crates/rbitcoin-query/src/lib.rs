@@ -865,9 +865,11 @@ pub struct Query {
     /// Durable pin sidecar, loaded at open. Height → block hash.
     seqsigwit_pins: Mutex<seqsigwit_keep::PinSet>,
     /// `seqsigwit.pins` and the live map disagree, in either direction.
-    /// The next persist writes the live map over the file: the end of a
-    /// disconnect whose shrink returned Ok, a prune unlink, a sweep, and
-    /// shutdown flush. A failed write leaves the flag set.
+    /// Any successful `write_seqsigwit_pins` clears the flag: open
+    /// reconcile, publish, unpin (including a rollback that lands), and
+    /// persist. Persist runs at the end of a disconnect whose shrink
+    /// returned Ok, before a prune unlink, at a sweep, and on shutdown
+    /// flush. A failed write leaves the flag set.
     seqsigwit_pins_dirty: AtomicBool,
     /// Heights whose keep file this process wrote and has not yet stat'd.
     keep_pending: Mutex<Vec<u32>>,
@@ -2224,8 +2226,10 @@ impl Query {
     /// The live map no longer lists `height`. A disconnect whose shrink
     /// returned Ok writes the sidecar after the rest of that disconnect.
     /// A shrink that moves the tip and then fails returns before that write
-    /// and leaves the dirty flag set. Shutdown and the next prune rewrite
-    /// the file from the live map.
+    /// and leaves the dirty flag set. Any later successful
+    /// `write_seqsigwit_pins` clears the flag from a map built off the live
+    /// set: shutdown, the open sweep, open reconcile, a prune unlink, or a
+    /// later publish or unpin.
     fn forget_disconnected_seqsigwit_pin(&self, height: u32) {
         let mut pins = self.pins_lock();
         if !pins.contains(height) {
