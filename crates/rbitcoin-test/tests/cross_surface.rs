@@ -4757,8 +4757,14 @@ async fn outgoing_only_i2p_does_not_wait_for_sam_before_rpc_startup() {
     cfg.rpc.listen = Some(rpc);
     cfg.max_run_secs = Some(60);
     let node = spawn_run_p2p(cfg);
-    let available = tokio::time::timeout(Duration::from_secs(3), wait_listeners(&[rpc])).await;
-    if available.is_err() {
+    let available = tokio::time::timeout(Duration::from_secs(3), async {
+        wait_listeners(&[rpc]).await;
+        rbitcoin_test::jsonrpc::try_jsonrpc(rpc, "getnetworkinfo", json!([])).await
+    })
+    .await;
+    let available_ok = matches!(&available, Ok(Ok(reply))
+        if reply["error"].is_null() && reply["result"]["version"].is_number());
+    if !available_ok {
         // Release the old synchronous setup before reporting the behavioral failure.
         let _ = tokio::time::timeout(Duration::from_secs(1), async {
             let (mut control, _) = router.accept().await.unwrap();
@@ -4777,8 +4783,8 @@ async fn outgoing_only_i2p_does_not_wait_for_sam_before_rpc_startup() {
         .await
         .expect("outgoing-only SAM does not delay RPC shutdown");
     assert!(
-        available.is_ok(),
-        "outgoing-only SAM setup blocked ordinary RPC"
+        available_ok,
+        "outgoing-only SAM setup blocked ordinary RPC: {available:?}"
     );
 }
 
