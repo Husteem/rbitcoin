@@ -283,8 +283,9 @@ the script self-tests, then clippy, on one runner. `pread-release` runs the
 Linux libc backend for `rbitcoin-store` and `rbitcoin-query`
 (`RBITCOIN_IO=pread`), then `cargo check --release` and `cargo doc`.
 `toolchains` is the fuzz-run self-test, then `cargo check --workspace --all-targets`,
-`cargo clippy`, `cargo doc`, `cargo test --workspace --doc`, and the workspace
-suite on the channel in [`rust-forward.toml`](./rust-forward.toml). `pread-release`,
+`cargo clippy`, `cargo doc`, and `cargo test --workspace --doc` on the channel in
+[`rust-forward.toml`](./rust-forward.toml); the workspace suite on that channel
+is nightly (`forward-suite.yml`). `pread-release`,
 `toolchains`, and `nixos-module-eval` wait for `qc` only. They read no suite
 artifact. `coverage` still waits for `qc` and `test`. The module eval does
 not gate `coverage`. It is not a Protected

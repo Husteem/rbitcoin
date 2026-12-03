@@ -31,7 +31,7 @@ env:
 # nixos-module-eval wait for qc only. They read no suite artifact.
 # Balance: qc stays shorter than test, so it never holds that wait. The
 # release-profile check and rustdoc run in pread-release, and the fuzz-run
-# dry-run contract plus the forward clippy/doc/doctest/suite in toolchains:
+# dry-run contract plus the forward clippy/doc/doctest in toolchains:
 # both finish well before coverage, the longest job after the wait. Move a
 # step out of qc before adding a runner.
 # The module eval runs beside pread-release and toolchains. It does not gate coverage.
@@ -389,9 +389,10 @@ jobs:
   # the fuzz runner's nightly contract. It reads no suite artifact, so it
   # waits for qc only, beside pread-release.
   # Product MSRV stays rust-toolchain.toml. This job checks the dialect still
-  # builds, lints, documents, and tests on the channel in rust-forward.toml.
+  # builds, lints, documents, and doctests on the channel in rust-forward.toml.
   # Clippy is here because `cargo check` does not run it; doc and doctests
   # cover the rustdoc lints and doc-code-block rules that check never sees.
+  # The forward workspace suite is nightly (forward-suite.yml), not per PR.
   toolchains:
     name: toolchains
     runs-on: ubuntu-latest
@@ -427,8 +428,6 @@ jobs:
         run: cargo doc --workspace --no-deps
       - name: cargo test --doc
         run: cargo test --workspace --doc
-      - name: cargo test
-        run: cargo test --workspace --exclude rbitcoin-bench --features skip-flushes
 
   # Line-coverage 92% floor + CRAP --fail-above 30 (allowlist in .cargo-crap.toml).
   # The test job already ran the suite and wrote lcov. This job checks
