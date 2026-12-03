@@ -63,10 +63,11 @@ The Linux `pread-release` job runs the same store and query suites with
 The `test` job does not set `RBITCOIN_IO`, so it stays on io_uring.
 `pread-release` is Actions-only. It is not part of the local gate list.
 It also runs `cargo check --release` and `cargo doc`.
-`toolchains` waits for `qc` only: `cargo check --workspace --all-targets`
-on the channel in `rust-forward.toml`, beside `pread-release`, after the fuzz-run
-dry-run contract. Product builds stay on rustc 1.95. It is not part of the
-local gate list. Those three steps left `qc` so that `qc` stays shorter than
+`toolchains` waits for `qc` only: `cargo check --workspace --all-targets`,
+`cargo clippy`, `cargo doc`, `cargo test --workspace --doc`, then the
+workspace suite, on the channel in `rust-forward.toml`, beside
+`pread-release`, after the fuzz-run dry-run contract. Product builds stay on
+rustc 1.99. It is not part of the local gate list. Those three steps left `qc` so that `qc` stays shorter than
 `test`. `coverage` still waits for the suite.
 
 When adding or folding a pin:
@@ -150,7 +151,7 @@ not a musl product bin. Suites and packed `--corpus` lists:
 
 ## Running tests
 
-Install rustc **1.95** and a first build: [`CONTRIBUTING.md`](./CONTRIBUTING.md)
+Install rustc **1.99** and a first build: [`CONTRIBUTING.md`](./CONTRIBUTING.md)
 (Getting started). **Nix is not required.**
 
 ```bash
@@ -401,7 +402,7 @@ not. Neither job `cargo install`s from crates.io. Both are
 `timeout-minutes: 20` (step 15; GNU `timeout` 12m around `llvm-cov test`,
 override `LLVM_COV_TEST_TIMEOUT`) so a hung instrumented binary cannot sit
 until the runner 6h default. Do not pass `--report-time` (stable rustc
-1.95.0 rejects it).
+1.99.1 rejects it).
 
 **Target dir:** the script sets `CARGO_TARGET_DIR` to **`target/cov`** (override
 with `CARGO_TARGET_DIR_COV`). Day-to-day `cargo test` / clippy use **`target/dev`**

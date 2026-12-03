@@ -785,7 +785,7 @@ fn undrained_set_cost_per_block() {
     }
     fn txid(i: u64) -> [u8; 32] {
         let mut t = [0u8; 32];
-        for (k, chunk) in t.chunks_exact_mut(8).enumerate() {
+        for (k, chunk) in t.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             chunk.copy_from_slice(&mix(i.wrapping_mul(4).wrapping_add(k as u64)).to_le_bytes());
         }
         t

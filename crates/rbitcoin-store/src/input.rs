@@ -219,9 +219,13 @@ impl Input {
     /// Body read `(abs, len)` for a plan whose locator bytes are filled.
     pub fn edges_body_read(&self, plan: &EdgesPlan) -> Result<(u64, u64), StoreError> {
         let n_in = |c: &[u8]| u64::from(u16::from_le_bytes([c[0], c[1]]));
-        let mut slots = plan.loc.chunks_exact(LOC_SLOT as usize);
-        let before: u64 = slots.by_ref().take(plan.skip).map(n_in).sum();
-        let span: u64 = slots.map(n_in).sum();
+        let mut slots = plan.loc.as_chunks::<{ LOC_SLOT as usize }>().0.iter();
+        let before: u64 = slots
+            .by_ref()
+            .take(plan.skip)
+            .map(|slot| n_in(slot.as_slice()))
+            .sum();
+        let span: u64 = slots.map(|slot| n_in(slot.as_slice())).sum();
         Ok((plan.base + before * REC_LEN, span * REC_LEN))
     }
 
@@ -248,7 +252,7 @@ impl Input {
         let mut raw = vec![0u8; n as usize * REC_LEN as usize];
         self.body.read_at(abs, &mut raw)?;
         let mut out = Vec::with_capacity(n as usize);
-        for chunk in raw.chunks_exact(REC_LEN as usize) {
+        for chunk in raw.as_chunks::<{ REC_LEN as usize }>().0 {
             let mut b = [0u8; 8];
             b.copy_from_slice(chunk);
             out.push(InputEdge::unpack(b)?);
@@ -449,7 +453,7 @@ impl Input {
         self.loc
             .read_at(FILE_HEADER_LEN as u64 + (first - 1) * LOC_SLOT, &mut raw)?;
         let mut n_in = 0u64;
-        for chunk in raw.chunks_exact(LOC_SLOT as usize) {
+        for chunk in raw.as_chunks::<{ LOC_SLOT as usize }>().0 {
             n_in += u64::from(u16::from_le_bytes([chunk[0], chunk[1]]));
         }
         Ok(base + n_in * REC_LEN)
@@ -493,7 +497,7 @@ impl Input {
         self.loc
             .read_at(FILE_HEADER_LEN as u64 + win_first * LOC_SLOT, &mut raw)?;
         let mut n = 0u64;
-        for chunk in raw.chunks_exact(LOC_SLOT as usize) {
+        for chunk in raw.as_chunks::<{ LOC_SLOT as usize }>().0 {
             n += u64::from(u16::from_le_bytes([chunk[0], chunk[1]]));
         }
         Ok(base + n * REC_LEN)
@@ -515,7 +519,13 @@ pub fn decode_edges_span(
 ) -> Result<Vec<Option<Vec<InputEdge>>>, StoreError> {
     let mut out = Vec::new();
     let mut off = 0usize;
-    for chunk in plan.loc.chunks_exact(LOC_SLOT as usize).skip(plan.skip) {
+    for chunk in plan
+        .loc
+        .as_chunks::<{ LOC_SLOT as usize }>()
+        .0
+        .iter()
+        .skip(plan.skip)
+    {
         let n_in = u16::from_le_bytes([chunk[0], chunk[1]]) as usize;
         if n_in == 0 {
             out.push(None);
@@ -526,7 +536,7 @@ pub fn decode_edges_span(
             .get(off..off + len)
             .ok_or(StoreError::Corrupt("invariant: input.body span short"))?;
         let mut edges = Vec::with_capacity(n_in);
-        for rec in slice.chunks_exact(REC_LEN as usize) {
+        for rec in slice.as_chunks::<{ REC_LEN as usize }>().0 {
             let mut b = [0u8; REC_LEN as usize];
             b.copy_from_slice(rec);
             edges.push(InputEdge::unpack(b)?);

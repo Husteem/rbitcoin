@@ -102,10 +102,9 @@ pub fn parse_operator_flags(args: &[OsString]) -> Result<OperatorFlagEnd, ExitCo
                 smoke = true;
                 i += 1;
             }
-            "--conf" => match take_arg(args, &mut i, "--conf") {
-                Ok(v) => conf_path = Some(PathBuf::from(v)),
-                Err(c) => return Err(c),
-            },
+            "--conf" => {
+                conf_path = Some(PathBuf::from(take_arg(args, &mut i, "--conf")?));
+            }
             other if other.starts_with("--conf=") => {
                 let v = &other["--conf=".len()..];
                 if v.is_empty() {
@@ -115,18 +114,12 @@ pub fn parse_operator_flags(args: &[OsString]) -> Result<OperatorFlagEnd, ExitCo
                 conf_path = Some(PathBuf::from(v));
                 i += 1;
             }
-            "--log-level" => match take_arg(args, &mut i, "--log-level") {
-                Ok(raw) => match parse_log_level(&raw) {
-                    Ok(v) => log_level_cli = Some(v),
-                    Err(c) => return Err(c),
-                },
-                Err(c) => return Err(c),
-            },
+            "--log-level" => {
+                let raw = take_arg(args, &mut i, "--log-level")?;
+                log_level_cli = Some(parse_log_level(&raw)?);
+            }
             other if other.starts_with("--log-level=") => {
-                match parse_log_level(&other["--log-level=".len()..]) {
-                    Ok(v) => log_level_cli = Some(v),
-                    Err(c) => return Err(c),
-                }
+                log_level_cli = Some(parse_log_level(&other["--log-level=".len()..])?);
                 i += 1;
             }
             other => match parse_cli_flag(args, &mut i, other) {

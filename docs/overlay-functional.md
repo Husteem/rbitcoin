@@ -34,7 +34,7 @@ proxy” by CONNECT to loopback.
 ./scripts/overlay-functional/run.sh --list
 ```
 
-`run.sh` enters `nix develop .#overlayFunctional` (same rustc 1.95 pin as
+`run.sh` enters `nix develop .#overlayFunctional` (same rustc 1.99 pin as
 the default flake shell, plus `tor` / `i2pd` / `cjdns` from `flake.lock`).
 Then:
 

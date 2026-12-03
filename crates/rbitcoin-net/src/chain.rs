@@ -395,7 +395,9 @@ fn parse_invalid_file(bytes: &[u8]) -> Option<Vec<BlockHash>> {
         return None;
     }
     Some(
-        rest.chunks_exact(32)
+        rest.as_chunks::<32>()
+            .0
+            .iter()
             .map(|c| {
                 let mut raw = [0u8; 32];
                 raw.copy_from_slice(c);

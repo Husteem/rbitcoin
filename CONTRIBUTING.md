@@ -3,7 +3,7 @@
 ## Getting started
 
 **Nix is not required** to clone, compile, run `--smoke`, or send a PR.
-CI pins **rustc 1.95.0**; [`rust-toolchain.toml`](./rust-toolchain.toml) makes
+CI pins **rustc 1.99.1**; [`rust-toolchain.toml`](./rust-toolchain.toml) makes
 [rustup](https://rustup.rs) install that channel (plus `rustfmt` and `clippy`)
 the first time you run `cargo` in this tree. [`rust-forward.toml`](./rust-forward.toml)
 is the newer compiler the `toolchains` job checks. It is not the compiler
@@ -17,7 +17,7 @@ Operator Linux binaries stay the musl path in [`README.md`](./README.md) /
 | Need | Why | Typical install |
 |------|-----|-----------------|
 | **Git** | Clone this repo. Do **not** `git clone --recurse-submodules` — that would pull all of Bitcoin Core. Consensus tests sparse-clone ~16 MiB via [`scripts/core-functional/init-submodule.sh`](./scripts/core-functional/init-submodule.sh). | [git-scm.com](https://git-scm.com) (Windows: Git for Windows, includes Git Bash) |
-| **Rust 1.95** via rustup | Workspace `rust-version` / CI. Distro `apt install rustc` / Homebrew `rust` will **not** honor `rust-toolchain.toml`. | [rustup.rs](https://rustup.rs) — then `cd` into the clone; `rustc --version` should print `1.95.0` |
+| **Rust 1.99** via rustup | Workspace `rust-version` / CI. Distro `apt install rustc` / Homebrew `rust` will **not** honor `rust-toolchain.toml`. | [rustup.rs](https://rustup.rs) — then `cd` into the clone; `rustc --version` should print `1.99.1` |
 | **C compiler and CMake** | `rbitcoin-node` / `rbitcoin-cli` link **mimalloc** (`libmimalloc-sys2` uses CMake on Unix and the `cc` crate on Windows). rust-bitcoin's secp256k1 also compiles C. | Linux: `gcc` or `clang`, and `cmake` (`build-essential` and `cmake` on Debian/Ubuntu). macOS: `xcode-select --install` and `cmake`. Windows: MSVC **Build Tools** ("Desktop development with C++"); rustup's default host is `x86_64-pc-windows-msvc` |
 | **Bash** | Helper `scripts/*.sh` and the Windows/macOS CI smoke. | Linux/macOS: `/bin/bash`. Windows: **Git Bash** (same shell CI uses). PowerShell can `cargo build` but not those scripts |
 
@@ -28,9 +28,9 @@ First `cargo` also fetches crates.io deps. Keep several **GiB** free for `target
 ```bash
 git clone https://github.com/rbitcoin-org/rbitcoin.git
 cd rbitcoin
-# rustup reads rust-toolchain.toml (1.95.0 + rustfmt + clippy)
+# rustup reads rust-toolchain.toml (1.99.1 + rustfmt + clippy)
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/dev}"   # matches CI; optional
-rustc --version   # expect 1.95.0
+rustc --version   # expect 1.99.1
 cargo build -p rbitcoin-node -p rbitcoin-cli
 ```
 
@@ -282,15 +282,16 @@ Required **jobs** match [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)
 the script self-tests, then clippy, on one runner. `pread-release` runs the
 Linux libc backend for `rbitcoin-store` and `rbitcoin-query`
 (`RBITCOIN_IO=pread`), then `cargo check --release` and `cargo doc`.
-`toolchains` is the fuzz-run self-test, then `cargo check --workspace --all-targets`
-on the channel in [`rust-forward.toml`](./rust-forward.toml). `pread-release`,
+`toolchains` is the fuzz-run self-test, then `cargo check --workspace --all-targets`,
+`cargo clippy`, `cargo doc`, `cargo test --workspace --doc`, and the workspace
+suite on the channel in [`rust-forward.toml`](./rust-forward.toml). `pread-release`,
 `toolchains`, and `nixos-module-eval` wait for `qc` only. They read no suite
 artifact. `coverage` still waits for `qc` and `test`. The module eval does
 not gate `coverage`. It is not a Protected
 status check until the ruleset names `nixos-module-eval`. `macos-test` runs
 the workspace suite on `macos-26` with `--features skip-flushes`. It starts
 with the other jobs, not after `qc` and `test`. It is not a Protected status check until the ruleset names
-`macos-test`. The `test` job does not set `RBITCOIN_IO` and stays on 1.95.
+`macos-test`. The `test` job does not set `RBITCOIN_IO` and stays on 1.99.
 Label **`nixos-module-runtime`** to run the NixOS module qemu test (not
 eval). That job is not required.
 
@@ -301,7 +302,7 @@ unclear, follow the agent contract in
 open or update a pull request. Humans use ordinary git. The bot host file
 does not apply to them.
 
-Humans who want the same gates offline (Nix optional; rustup 1.95 is enough):
+Humans who want the same gates offline (Nix optional; rustup 1.99 is enough):
 
 ```bash
 # nix develop   # Linux and aarch64-darwin — pin via flake.lock; or rustup + rust-toolchain.toml

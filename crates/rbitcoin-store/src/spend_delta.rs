@@ -759,9 +759,11 @@ fn entry_placed(e: &[u8]) -> Result<Placed, StoreError> {
 /// Nonzero slots in a whole page image.
 fn filled_in(page_off: u64, image: &[u8]) -> usize {
     image
-        .chunks_exact(SLOT)
+        .as_chunks::<SLOT>()
+        .0
+        .iter()
         .skip(first_rel(page_off))
-        .filter(|slot| *slot != ZERO.as_slice())
+        .filter(|slot| slot.as_slice() != ZERO.as_slice())
         .count()
 }
 
@@ -947,11 +949,15 @@ impl<'a> Record<'a> {
     }
 
     fn entries(self) -> impl Iterator<Item = (u16, Slot)> + 'a {
-        self.0[REC_HEAD..].chunks_exact(REC_ENTRY).map(|e| {
-            let mut meta = [0u8; SLOT];
-            meta.copy_from_slice(&e[2..]);
-            (rd_u16(e, 0), meta)
-        })
+        self.0[REC_HEAD..]
+            .as_chunks::<REC_ENTRY>()
+            .0
+            .iter()
+            .map(|e| {
+                let mut meta = [0u8; SLOT];
+                meta.copy_from_slice(&e[2..]);
+                (rd_u16(e, 0), meta)
+            })
     }
 
     /// [`Self::entries`], once every `rel` is checked ascending and inside
@@ -1302,7 +1308,7 @@ impl Idx {
             let n = (base_pages - page).min(LOAD_CHUNK_PAGES);
             buf.resize((n * DIR_ENTRY) as usize, 0);
             self.base.pread_all(HEAD + page * DIR_ENTRY, &mut buf)?;
-            entries.extend(buf.chunks_exact(DIR_ENTRY as usize).map(|e| {
+            entries.extend(buf.as_chunks::<{ DIR_ENTRY as usize }>().0.iter().map(|e| {
                 let mut entry = [0u8; DIR_ENTRY as usize];
                 entry.copy_from_slice(e);
                 entry
@@ -1337,7 +1343,7 @@ impl Idx {
             if crc32(&[&head, &buf]) != sum {
                 return Err(StoreError::Corrupt("spent.delta log batch checksum"));
             }
-            for e in buf.chunks_exact(LOG_ENTRY as usize) {
+            for e in buf.as_chunks::<{ LOG_ENTRY as usize }>().0 {
                 let page = rd_u32(e, 0) as usize;
                 if page >= entries.len() || rd_u32(e, 4) != generation {
                     return Err(StoreError::Corrupt("spent.delta log entry out of range"));
@@ -2338,20 +2344,32 @@ impl SpendPageLog {
                 let off = page_off + i as u64 * PAGE;
                 let mut slots = BTreeMap::new();
                 if let Some(image) = images.remove(&off) {
-                    for (rel, meta) in image.chunks_exact(SLOT).enumerate().skip(first_rel(off)) {
+                    for (rel, meta) in image
+                        .as_chunks::<SLOT>()
+                        .0
+                        .iter()
+                        .enumerate()
+                        .skip(first_rel(off))
+                    {
                         let at = rel * SLOT;
-                        if page.get(at..at + SLOT) != Some(meta) {
-                            slots.insert(rel as u16, meta.try_into().expect("one slot"));
+                        if page.get(at..at + SLOT) != Some(meta.as_slice()) {
+                            slots.insert(rel as u16, meta.as_slice().try_into().expect("one slot"));
                         }
                     }
                 }
                 let whole = off + PAGE <= end;
                 if !whole {
-                    for (rel, meta) in page.chunks_exact(SLOT).enumerate().skip(first_rel(off)) {
-                        if meta != ZERO.as_slice() {
+                    for (rel, meta) in page
+                        .as_chunks::<SLOT>()
+                        .0
+                        .iter()
+                        .enumerate()
+                        .skip(first_rel(off))
+                    {
+                        if meta.as_slice() != ZERO.as_slice() {
                             slots
                                 .entry(rel as u16)
-                                .or_insert_with(|| meta.try_into().expect("one slot"));
+                                .or_insert_with(|| meta.as_slice().try_into().expect("one slot"));
                         }
                     }
                 }
@@ -3232,12 +3250,14 @@ impl SpendPageLog {
                 let mut image = vec![0u8; (body_end - page_off) as usize];
                 body.read(page_off, &mut image)?;
                 for (rel, meta) in image
-                    .chunks_exact(SLOT)
+                    .as_chunks::<SLOT>()
+                    .0
+                    .iter()
                     .enumerate()
                     .skip(first_rel(page_off))
                 {
-                    if meta != ZERO.as_slice() {
-                        slots.insert(rel as u16, meta.try_into().expect("one slot"));
+                    if meta.as_slice() != ZERO.as_slice() {
+                        slots.insert(rel as u16, meta.as_slice().try_into().expect("one slot"));
                     }
                 }
             }
@@ -3556,7 +3576,10 @@ const FOLD_PAGE: usize = 8 + PAGE as usize;
 
 /// `(page_off, image)` for each page laid out back to back in `buf`.
 fn page_images(buf: &[u8]) -> impl Iterator<Item = (u64, &[u8])> + '_ {
-    buf.chunks_exact(FOLD_PAGE).map(|c| (rd_u64(c, 0), &c[8..]))
+    buf.as_chunks::<FOLD_PAGE>()
+        .0
+        .iter()
+        .map(|c| (rd_u64(c, 0), &c[8..]))
 }
 
 /// Whole composed pages a fold is copying over `spent.body` pages that

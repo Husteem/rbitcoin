@@ -1313,7 +1313,7 @@ const SPENT: [u8; 8] = [0xee, 0, 0, 0, 0, 0, 0, 1];
 /// left, so the fold rule folds it once the log has counted the append.
 fn spent_body(pages: u64) -> MemBody {
     let mut body = MemBody::new((pages * 4096) as usize);
-    for slot in body.bytes.chunks_exact_mut(8) {
+    for slot in body.bytes.as_chunks_mut::<8>().0.iter_mut() {
         slot.copy_from_slice(&SPENT);
     }
     for page in 0..pages {
@@ -2248,7 +2248,7 @@ fn a_checkpoint_that_carries_records_keeps_every_page() {
 fn a_page_over_zeroes_folds_without_the_page_before_it() {
     let d = dir();
     let mut body = MemBody::new(3 * 4096);
-    for slot in body.bytes[4096..2 * 4096].chunks_exact_mut(8) {
+    for slot in body.bytes[4096..2 * 4096].as_chunks_mut::<8>().0.iter_mut() {
         slot.copy_from_slice(&SPENT);
     }
     body.bytes[4096 + 16..4096 + 24].fill(0);

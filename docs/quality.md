@@ -123,7 +123,7 @@ checklist.
 - **Operator honesty:** experimental 0.x; milestone skip is loud; CLI/conf
   share `apply_kv`; dummy RPC numbers labeled or gone; COMPAT matches
   shipped surface (including Esplora `/txs/summary` as a dialect).
-- **Build:** rustc **1.95.0** in CI and Nix; `cargo deny`; no floating
+- **Build:** rustc **1.99.1** in CI and Nix; `cargo deny`; no floating
   `stable`. Musl operator binary is GitHub Release only.
 - **Fuse8 / leftover:** sealed `.fuse8` fingerprints are read-only mmap
   (heap `fuse8=0`); SH BDZ3 occupancy is the same class (prefix map;

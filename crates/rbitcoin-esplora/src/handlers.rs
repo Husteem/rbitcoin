@@ -733,7 +733,7 @@ pub async fn post_block_height_outs(
         let mut out = Vec::with_capacity(slots.len());
         for (height, index, vout) in slots {
             match output_at_height(&st, &view, height, index, vout) {
-                Ok(v) => out.push(v.map_or(Value::Null, |row| row)),
+                Ok(v) => out.push(v.unwrap_or(Value::Null)),
                 Err(e) => return store_err(e),
             }
         }
