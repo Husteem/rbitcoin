@@ -2564,22 +2564,29 @@ pub struct IncompleteInbound {
 
 impl Drop for IncompleteInbound {
     fn drop(&mut self) {
-        let Some((ip, hub)) = &self.reservation else {
+        let Some((ip, hub)) = self.reservation.take() else {
             return;
         };
-        let Some(hub) = hub.upgrade() else {
-            return;
+        let release = move || {
+            let Some(hub) = hub.upgrade() else {
+                return;
+            };
+            let mut map = hub
+                .incomplete_inbound
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(n) = map.get_mut(&ip) else {
+                return;
+            };
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&ip);
+            }
         };
-        let mut map = hub
-            .incomplete_inbound
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(n) = map.get_mut(ip) else {
-            return;
-        };
-        *n = n.saturating_sub(1);
-        if *n == 0 {
-            map.remove(ip);
+        if crate::reactor::on_tokio_worker() && !crate::reactor::in_blocking_region() {
+            crate::reactor::queue_off_pool(release);
+        } else {
+            release();
         }
     }
 }

@@ -8,7 +8,9 @@ use crate::peer::{
     FollowSessionMeta, HandshakePolicy, HANDSHAKE_TIMEOUT,
 };
 use crate::peer_dos::{inbound_semaphore, DEFAULT_MAX_INBOUND};
-use crate::peers::{DialRequest, DialTarget, LivePeer, PeerConnType, PeerEndpoint, PeerHub};
+use crate::peers::{
+    DialRequest, DialTarget, IncompleteInbound, LivePeer, PeerConnType, PeerEndpoint, PeerHub,
+};
 use crate::v2::{V2Reader, V2Writer};
 use bitcoin::p2p::Magic;
 use bitcoin::Block;
@@ -570,52 +572,73 @@ struct InboundService {
 }
 
 impl InboundService {
-    async fn admit(&self, stream: TcpStream, endpoint: PeerEndpoint) {
+    fn reserve_admission(
+        &self,
+        endpoint: &PeerEndpoint,
+    ) -> Option<(IncompleteInbound, Option<tokio::sync::OwnedSemaphorePermit>)> {
+        crate::reactor::assert_not_reactor("inbound admission policy");
         let peer = endpoint.net;
         if self.shutdown.load(Ordering::SeqCst) {
-            return;
+            return None;
         }
-        if self.peers.inbound_endpoint_discouraged(&endpoint) {
+        if self.peers.inbound_endpoint_discouraged(endpoint) {
             rbitcoin_log::info!("p2p: reject discouraged inbound {peer}");
-            return;
+            return None;
+        }
+        if self.shutdown.load(Ordering::SeqCst) {
+            return None;
         }
         if !crate::listen::listener_fd_room() {
             rbitcoin_log::warn_repeated(
                 rbitcoin_log::RepeatedInfo::DescriptorReserve,
                 format_args!("p2p: reject inbound {peer} (descriptor reserve)"),
             );
-            return;
+            return None;
         }
         let Some(incomplete) = self
             .peers
             .try_reserve_incomplete_net(endpoint.net, endpoint.addrbind)
         else {
             rbitcoin_log::info!("p2p: reject inbound {peer} (incomplete handshakes)");
+            return None;
+        };
+        let permit = self.inbound_sem.clone().try_acquire_owned().ok();
+        if permit.is_none() && !self.peers.try_evict_inbound() {
+            rbitcoin_log::warn!(
+                "p2p: reject inbound {peer} (at max_inbound={})",
+                self.max_inbound
+            );
+            return None;
+        }
+        Some((incomplete, permit))
+    }
+
+    async fn admit(&self, stream: TcpStream, endpoint: PeerEndpoint) {
+        let peer = endpoint.net;
+        let service = self.clone();
+        let policy_endpoint = endpoint.clone();
+        let Some((incomplete, permit)) =
+            crate::reactor::off_pool(move || service.reserve_admission(&policy_endpoint)).await
+        else {
             return;
         };
-        let permit = match self.inbound_sem.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                if !self.peers.try_evict_inbound() {
-                    rbitcoin_log::warn!(
-                        "p2p: reject inbound {peer} (at max_inbound={})",
-                        self.max_inbound
-                    );
+        if self.shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        let permit = match permit {
+            Some(permit) => permit,
+            None => match tokio::time::timeout(
+                Duration::from_millis(500),
+                self.inbound_sem.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => permit,
+                _ => {
+                    rbitcoin_log::warn!("p2p: reject inbound {peer} (evict slot wait)");
                     return;
                 }
-                match tokio::time::timeout(
-                    Duration::from_millis(500),
-                    self.inbound_sem.clone().acquire_owned(),
-                )
-                .await
-                {
-                    Ok(Ok(permit)) => permit,
-                    _ => {
-                        rbitcoin_log::warn!("p2p: reject inbound {peer} (evict slot wait)");
-                        return;
-                    }
-                }
-            }
+            },
         };
         let service = self.clone();
         let peer_hint = endpoint.addr;

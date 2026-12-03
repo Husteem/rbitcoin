@@ -9,6 +9,100 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 
+#[test]
+fn native_inbound_policy_does_not_block_the_reactor() {
+    use crate::i2p_native::{command, destination, local_io, session_ok};
+    use rbitcoin_net::i2p_sam::{clear_installed, i2p_addr_from_sam_b64, write_line};
+    use rbitcoin_net::peer::V2PlainSession;
+
+    let _gate = crate::i2p_sam::INSTALL_GATE.blocking_lock();
+    let progressed = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            clear_installed();
+            let router = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (dir, query) = rbitcoin_query::testutil::tiny_query_labeled("i2p-admission-lock");
+            let mut node = P2PNode::start_inner(
+                None,
+                query,
+                ChainParams::regtest(),
+                Milestone::NONE,
+                "/rbitcoin:admission/".into(),
+                8,
+                rbitcoin_net::socks::Dialer::Direct,
+                rbitcoin_net::REDIAL_INTERVAL_TEST,
+                true,
+            )
+            .await
+            .unwrap();
+            let keeper = node
+                .start_i2p(
+                    router.local_addr().unwrap(),
+                    Some(dir.path().join("p2p.priv")),
+                )
+                .unwrap();
+            let (mut control, _) = command(&router, "SESSION CREATE ").await;
+            session_ok(&mut control, &destination(41, true)).await;
+            let (mut incoming, _) = command(&router, "STREAM ACCEPT ").await;
+            write_line(&mut incoming, "STREAM STATUS RESULT=OK")
+                .await
+                .unwrap();
+            let remote = destination(42, false);
+            write_line(&mut incoming, &remote).await.unwrap();
+            // A second ACCEPT proves the first authenticated stream reached
+            // the handoff queue while admission is held closed.
+            let (_next, _) = command(&router, "STREAM ACCEPT ").await;
+
+            let peers = node.peers.clone();
+            let handle = tokio::runtime::Handle::current();
+            let (holding, held) = tokio::sync::oneshot::channel();
+            let (open, opened) = std::sync::mpsc::sync_channel(0);
+            let (observed, progress) = tokio::sync::oneshot::channel();
+            let controller = std::thread::spawn(move || {
+                let policy = peers.discouraged_addrs.lock().unwrap();
+                holding.send(()).unwrap();
+                opened.recv_timeout(Duration::from_secs(5)).unwrap();
+                let (pulse, pulsed) = std::sync::mpsc::sync_channel(1);
+                handle.spawn(async move {
+                    let _ = pulse.send(());
+                });
+                let progressed = pulsed.recv_timeout(Duration::from_secs(2)).is_ok();
+                drop(policy);
+                observed.send(progressed).unwrap();
+            });
+            held.await.unwrap();
+            node.peers
+                .publish_local_endpoints(0, Vec::new(), Default::default());
+            open.send(()).unwrap();
+            let progressed = progress.await.unwrap();
+            controller.join().unwrap();
+
+            let peer = V2PlainSession::outbound_regtest(
+                incoming,
+                "/admitted-i2p-peer/",
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            let row = local_io(first_handshaken(node.peers.clone(), true))
+                .await
+                .unwrap()
+                .expect("inbound peer completes after the policy lock is released");
+            assert_eq!(row.net, i2p_addr_from_sam_b64(&remote).unwrap());
+            drop(peer);
+            node.shutdown().await;
+            drop(keeper);
+            clear_installed();
+            progressed
+        });
+    assert!(
+        progressed,
+        "an admission policy lock stopped the Tokio reactor"
+    );
+}
+
 /// First handshaken row in the table, polled without sleeping so a row
 /// published before its fields are set is the one seen.
 fn first_handshaken(
