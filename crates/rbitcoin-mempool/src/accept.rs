@@ -3278,6 +3278,12 @@ pub fn pure_rbfr_pays(new_fee: u64, new_weight: u64, direct_fee: u64, direct_wei
     if new_v == 0 || old_v == 0 {
         return false;
     }
+    // A 0-fee parent compares as `0 >= 0` and would replace any other 0-fee
+    // direct conflict, deleting that conflict's children. Non-zero rates
+    // keep `>=`, including an exact 1.25× boundary.
+    if new_fee == 0 {
+        return false;
+    }
     u128::from(new_fee) * u128::from(RBFR_RATIO_DEN) * u128::from(old_v)
         >= u128::from(direct_fee) * u128::from(RBFR_RATIO_NUM) * u128::from(new_v)
 }

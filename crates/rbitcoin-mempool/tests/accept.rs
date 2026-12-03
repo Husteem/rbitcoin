@@ -1492,6 +1492,11 @@ fn pure_rbfr_1_25x_ratio() {
     // old fee 1000 @ 4000 WU → need new ≥ 1250 same weight.
     assert!(pure_rbfr_pays(1_250, 4000, 1_000, 4000));
     assert!(!pure_rbfr_pays(1_249, 4000, 1_000, 4000));
+    // Equal non-zero fees are not 1.25×. Two 0-fee parents are not either:
+    // `0 >= 0` must not count as paying.
+    assert!(!pure_rbfr_pays(0, 4000, 0, 4000));
+    assert!(!pure_rbfr_pays(0, 4000, 0, 8000));
+    assert!(!rbf_allows_replacement(0, 4000, 0, 4000, 0, 4000));
     assert!(!pure_rbfr_pays(1_250, 0, 1_000, 4000));
     assert!(!pure_rbfr_pays(1_250, 4000, 1_000, 0));
     // Higher rate, lower absolute fee vs a fat conflict set still passes pure RBFR
