@@ -631,7 +631,10 @@ impl AddrMan {
         let mut offered = Vec::new();
         for &addr in &pool {
             let net = OnlyNet::of(addr);
-            if offered.contains(&net) || self.recently_attempted_addr(addr, now) {
+            if offered.contains(&net)
+                || self.flags_of(&addr).dial_tier() >= 2
+                || self.recently_attempted_addr(addr, now)
+            {
                 continue;
             }
             offered.push(net);
@@ -663,6 +666,42 @@ impl AddrMan {
             }
         }
         out
+    }
+
+    /// One eligible missing-network probe, retaining ordinary candidate
+    /// rules but never bypassing cooldown or retrying incompatible peers.
+    pub fn missing_network_candidate(
+        &self,
+        exclude: &HashSet<NetAddr>,
+        occupied: &[SocketAddr],
+        represented: &[NetAddr],
+    ) -> Option<NetAddr> {
+        let now = Instant::now();
+        let mut candidates = Vec::new();
+        for net in OnlyNet::ALL {
+            if !self.reachable(net) || represented.iter().any(|a| OnlyNet::of(*a) == net) {
+                continue;
+            }
+            let mut excluded = exclude.clone();
+            excluded.extend(self.order.iter().copied().filter(|a| {
+                OnlyNet::of(*a) != net
+                    || self.recently_attempted_addr(*a, now)
+                    || self.flags_of(a).is_incompatible()
+            }));
+            if let Some(addr) = self
+                .take_dial_candidates_net(1, &excluded, occupied, represented)
+                .first()
+            {
+                candidates.push(*addr);
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).expect("CSPRNG for missing outbound network");
+        let index = (u64::from_ne_bytes(random) % candidates.len() as u64) as usize;
+        Some(candidates[index])
     }
 
     #[doc(hidden)]

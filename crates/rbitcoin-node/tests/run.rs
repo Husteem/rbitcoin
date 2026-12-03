@@ -2820,13 +2820,13 @@ fn stale_rotation_replacement_skips_occupied_groups() {
         "45.1.0.2:8333".parse().unwrap(),
     ]);
     assert!(
-        stale_follow_replacement(&peers, &shared, evicted.id).is_empty(),
+        stale_follow_replacement(&peers, &shared, evicted.id, 2).is_empty(),
         "every book row shares a /16 with a live outbound peer"
     );
     let free: SocketAddr = "45.3.0.1:8333".parse().unwrap();
     shared.lock().unwrap().add(free);
     assert_eq!(
-        stale_follow_replacement(&peers, &shared, evicted.id),
+        stale_follow_replacement(&peers, &shared, evicted.id, 2),
         vec![rbitcoin_net::NetAddr::Ip(free)]
     );
 }
@@ -3042,7 +3042,7 @@ fn stale_rotation_replaces_the_only_onion_peer_with_an_overlay() {
     book.add_addr(onion);
     let shared = Arc::new(std::sync::Mutex::new(book));
     assert_eq!(
-        stale_follow_replacement(&peers, &shared, evicted.id),
+        stale_follow_replacement(&peers, &shared, evicted.id, 2),
         vec![onion],
         "evicting the only onion peer frees the overlay slot, not its address"
     );
@@ -3453,4 +3453,394 @@ async fn class_a_sync_failure_stops_the_node() {
     );
     assert!(shutdown.result().is_err(), "the stop must exit non-zero");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn diversity_table() -> (
+    Arc<rbitcoin_net::PeerHub>,
+    Vec<Arc<rbitcoin_net::peers::LivePeer>>,
+) {
+    let peers = rbitcoin_net::PeerHub::new();
+    peers.set_mock_now(1_700_000_000);
+    let mut rows = Vec::new();
+    for i in 1..=15 {
+        let addr: SocketAddr = format!("45.{i}.0.1:8333").parse().unwrap();
+        rows.push(peers.register(
+            addr,
+            addr,
+            &version_for(addr),
+            false,
+            PeerConnType::OutboundFullRelay,
+        ));
+    }
+    let sock = "0.0.0.0:8333".parse().unwrap();
+    rows.push(peers.register_net(
+        sock,
+        rbitcoin_net::NetAddr::Onion {
+            pk: [51; 32],
+            port: 8333,
+        },
+        sock,
+        &version_for(sock),
+        false,
+        PeerConnType::OutboundFullRelay,
+    ));
+    (peers, rows)
+}
+
+/// The shipped refill pass must create room by connecting first. Held setup,
+/// failed setup and a held Bitcoin handshake each leave the old table intact.
+#[test]
+fn full_table_diversity_connects_before_pruning_and_bounds_attempts() {
+    use rbitcoin_net::NetAddr;
+    use std::sync::atomic::Ordering;
+    let (peers, rows) = diversity_table();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    peers.set_dialer(tx);
+    let shared = book_of(&[]);
+    let cfg = NodeConfig::default();
+    refill_outbound_full_relay(&cfg, &peers, &shared, 16);
+    assert!(rx.try_recv().is_err());
+    // Addresses learned after every normal slot is occupied still get a probe.
+    let failed = NetAddr::I2p {
+        dest: [52; 32],
+        port: 0,
+    };
+    {
+        let mut book = shared.lock().unwrap();
+        book.set_i2p_reachable(true);
+        book.add_addr(failed);
+    }
+    peers.set_mock_now(peers.now_secs() + 86_400);
+    refill_outbound_full_relay(&cfg, &peers, &shared, 16);
+    let held = rx
+        .try_recv()
+        .expect("full healthy table must try missing I2P");
+    assert_eq!(held.target.to_string(), failed.to_string());
+    assert!(
+        stale_follow_replacement(&peers, &shared, rows[0].id, 16).is_empty(),
+        "stale rotation shares the temporary allowance"
+    );
+    refill_outbound_full_relay(&cfg, &peers, &shared, 16);
+    assert!(
+        rx.try_recv().is_err(),
+        "one held setup owns the temporary allowance"
+    );
+    assert!(rows.iter().all(|p| !p.stop.load(Ordering::Relaxed)));
+    drop(held);
+    assert!(
+        peers.in_flight_nets().is_empty(),
+        "cancellation releases the dial guard"
+    );
+    shared
+        .lock()
+        .unwrap()
+        .note_connect_failed_addr(failed, false);
+    refill_outbound_full_relay(&cfg, &peers, &shared, 16);
+    assert!(rx.try_recv().is_err(), "failure does not bypass pacing");
+
+    let recovered = NetAddr::I2p {
+        dest: [53; 32],
+        port: 0,
+    };
+    shared.lock().unwrap().add_addr(recovered);
+    peers.set_mock_now(peers.now_secs() + 86_400);
+    refill_outbound_full_relay(&cfg, &peers, &shared, 16);
+    let held = rx
+        .try_recv()
+        .expect("a later eligible I2P candidate gets a retry");
+    assert_eq!(held.target.to_string(), recovered.to_string());
+    let sock = "0.0.0.0:8333".parse().unwrap();
+    let extra = peers.register_connecting_net(
+        sock,
+        recovered,
+        sock,
+        false,
+        PeerConnType::OutboundFullRelay,
+    );
+    peers.set_mock_now(peers.now_secs() + 31);
+    refill_outbound_full_relay(&cfg, &peers, &shared, 16);
+    assert!(
+        rows.iter().all(|p| !p.stop.load(Ordering::Relaxed)),
+        "setup is not a successful surplus"
+    );
+    assert!(rx.try_recv().is_err());
+    peers.disconnect_id(extra.id);
+    drop(held);
+    assert!(
+        rows.iter().all(|p| !p.stop.load(Ordering::Relaxed)),
+        "a failed Bitcoin handshake leaves healthy peers connected"
+    );
+    assert!(peers.in_flight_nets().is_empty());
+    let accepted = NetAddr::I2p {
+        dest: [58; 32],
+        port: 0,
+    };
+    shared.lock().unwrap().add_addr(accepted);
+    peers.set_mock_now(peers.now_secs() + 86_400);
+    refill_outbound_full_relay(&cfg, &peers, &shared, 16);
+    let held = rx.try_recv().expect("a later probe may succeed");
+    assert_eq!(held.target.to_string(), accepted.to_string());
+    let extra =
+        peers.register_connecting_net(sock, accepted, sock, false, PeerConnType::OutboundFullRelay);
+    extra.mark_handshake_complete();
+    peers.set_mock_now(peers.now_secs() + 45);
+    refill_outbound_full_relay(&cfg, &peers, &shared, 16);
+    assert!(
+        rows[14].stop.load(Ordering::Relaxed),
+        "newest tied redundant IPv4 loses"
+    );
+    assert!(!rows[15].stop.load(Ordering::Relaxed), "sole onion stays");
+    assert!(!extra.stop.load(Ordering::Relaxed), "sole I2P stays");
+    assert_eq!(
+        rows.iter()
+            .filter(|p| p.stop.load(Ordering::Relaxed))
+            .count(),
+        1
+    );
+    peers.set_mock_now(peers.now_secs() + 86_400);
+    refill_outbound_full_relay(&cfg, &peers, &shared, 16);
+    assert!(
+        rx.try_recv().is_err(),
+        "a departing row still occupies the hard bound"
+    );
+    drop(held);
+    peers.unregister(rows[14].id);
+    assert_eq!(peers.live_outbound_full_relay_nets().len(), 16);
+}
+
+/// Representation is about outbound full-relay/manual destination identities,
+/// not inbound or block-only service, and permissions still gate the probe.
+#[test]
+fn diversity_representation_permissions_and_small_budgets() {
+    use rbitcoin_net::{NetAddr, OnlyNet};
+    for typ in [
+        PeerConnType::Inbound,
+        PeerConnType::BlockRelay,
+        PeerConnType::AddrFetch,
+        PeerConnType::Feeler,
+        PeerConnType::Manual,
+    ] {
+        let (peers, _) = diversity_table();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        peers.set_dialer(tx);
+        let sock = "0.0.0.0:8333".parse().unwrap();
+        let other = NetAddr::I2p {
+            dest: [54; 32],
+            port: 0,
+        };
+        peers.register_net(
+            sock,
+            other,
+            sock,
+            &version_for(sock),
+            typ == PeerConnType::Inbound,
+            typ,
+        );
+        let candidate = NetAddr::I2p {
+            dest: [55; 32],
+            port: 0,
+        };
+        let shared = book_of(&[]);
+        let cfg = NodeConfig::default();
+        {
+            let mut book = shared.lock().unwrap();
+            book.set_i2p_reachable(true);
+            book.add_addr(candidate);
+        }
+        refill_outbound_full_relay(&cfg, &peers, &shared, 16);
+        peers.set_mock_now(peers.now_secs() + 86_400);
+        refill_outbound_full_relay(&cfg, &peers, &shared, 16);
+        assert_eq!(
+            rx.try_recv().is_ok(),
+            typ != PeerConnType::Manual,
+            "{typ:?}"
+        );
+    }
+    for mode in [
+        "only-net",
+        "unreachable",
+        "small",
+        "connect",
+        "trust",
+        "noban",
+        "recent",
+        "incompatible",
+    ] {
+        let (peers, rows) = diversity_table();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        peers.set_dialer(tx);
+        let candidate = NetAddr::I2p {
+            dest: [56; 32],
+            port: 0,
+        };
+        let shared = book_of(&[]);
+        let mut cfg = NodeConfig::default();
+        {
+            let mut book = shared.lock().unwrap();
+            book.set_i2p_reachable(true);
+            book.add_addr(candidate);
+            match mode {
+                "only-net" => book.set_only_net(vec![OnlyNet::Ipv4, OnlyNet::Onion]),
+                "unreachable" => book.set_i2p_reachable(false),
+                "recent" => book.note_attempt_addr(candidate),
+                "incompatible" => book.note_connect_failed_addr(candidate, true),
+                _ => {}
+            }
+        }
+        match mode {
+            "connect" => cfg.listen.connect.push(rows[0].net),
+            "trust" => cfg.trust_peer = Some(rows[0].net),
+            "noban" => peers.set_noban(true),
+            _ => {}
+        }
+        let target = if mode == "small" { 15 } else { 16 };
+        refill_outbound_full_relay(&cfg, &peers, &shared, target);
+        peers.set_mock_now(peers.now_secs() + 86_400);
+        refill_outbound_full_relay(&cfg, &peers, &shared, target);
+        assert!(rx.try_recv().is_err(), "{mode} must not create an extra");
+        assert!(
+            rows.iter()
+                .all(|p| !p.stop.load(std::sync::atomic::Ordering::Relaxed)),
+            "{mode}"
+        );
+    }
+}
+
+/// Neighboring victim protections for the surplus reached by the full-table
+/// journey. An unsafe best-ranked victim defers pruning rather than taking
+/// the second-best peer; other protected classes are never candidates.
+#[test]
+fn diversity_pruning_protects_networks_sync_age_and_downloads() {
+    use bitcoin::hashes::Hash;
+    use rbitcoin_net::NetAddr;
+    use std::sync::atomic::Ordering;
+    for protection in [
+        "sole-networks",
+        "manual",
+        "headers",
+        "young",
+        "download",
+        "inflight",
+        "useful",
+    ] {
+        let (peers, rows) = diversity_table();
+        let shared = book_of(&[]);
+        let cfg = NodeConfig::default();
+        let sock = "0.0.0.0:8333".parse().unwrap();
+        let i2p = NetAddr::I2p {
+            dest: [57; 32],
+            port: 0,
+        };
+        let extra = peers.register_net(
+            sock,
+            i2p,
+            sock,
+            &version_for(sock),
+            false,
+            PeerConnType::OutboundFullRelay,
+        );
+        // Make IPv6 and CJDNS sole representatives, too.
+        for (index, net) in [(12, "[2606:4700::1111]:8333"), (13, "[fc00::1234]:8333")] {
+            peers.unregister(rows[index].id);
+            let addr: NetAddr = net.parse().unwrap();
+            peers.register_net(
+                sock,
+                addr,
+                sock,
+                &version_for(sock),
+                false,
+                PeerConnType::OutboundFullRelay,
+            );
+        }
+        refill_outbound_full_relay(&cfg, &peers, &shared, 16);
+        peers.set_mock_now(peers.now_secs() + 86_400);
+        let best = &rows[14];
+        match protection {
+            "headers" => {
+                best.sync_started.store(true, Ordering::Relaxed);
+                best.note_awaiting_headers();
+            }
+            "young" => best
+                .conntime
+                .store(peers.now_secs() - 30, Ordering::Relaxed),
+            "download" => {
+                best.note_blocks_requested(&[bitcoin::BlockHash::from_byte_array([1; 32])])
+            }
+            "inflight" => best.inflight.lock().unwrap().push(1),
+            "useful" => best.note_last_block_announcement(),
+            "manual" => {
+                peers.unregister(best.id);
+                peers.register_net(
+                    sock,
+                    best.net,
+                    sock,
+                    &version_for(sock),
+                    false,
+                    PeerConnType::Manual,
+                );
+                // Restore a successful surplus using a redundant IPv4, so the
+                // manual peer's low announcement score is still challenged.
+                let a: SocketAddr = "45.99.0.1:8333".parse().unwrap();
+                let replacement = peers.register(
+                    a,
+                    a,
+                    &version_for(a),
+                    false,
+                    PeerConnType::OutboundFullRelay,
+                );
+                replacement
+                    .conntime
+                    .store(peers.now_secs() - 100, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        refill_outbound_full_relay(&cfg, &peers, &shared, 16);
+        let stopped: Vec<_> = peers
+            .live_peers()
+            .into_iter()
+            .filter(|p| p.stop.load(Ordering::Relaxed))
+            .collect();
+        if ["young", "download", "inflight"].contains(&protection) {
+            assert!(
+                stopped.is_empty(),
+                "{protection}: defer the unsafe best-ranked victim"
+            );
+            best.conntime
+                .store(peers.now_secs() - 31, Ordering::Relaxed);
+            best.end_block_download();
+            best.inflight.lock().unwrap().clear();
+            peers.set_mock_now(peers.now_secs() + 45);
+            refill_outbound_full_relay(&cfg, &peers, &shared, 16);
+            assert!(
+                best.stop.load(Ordering::Relaxed),
+                "{protection}: prune after protection ends"
+            );
+        } else {
+            assert_eq!(stopped.len(), 1, "{protection}");
+            if ["headers", "useful"].contains(&protection) {
+                assert_eq!(
+                    stopped[0].id, rows[11].id,
+                    "{protection}: preserve useful/sync peer"
+                );
+            }
+        }
+        assert!(
+            !extra.stop.load(Ordering::Relaxed),
+            "{protection}: sole I2P stays"
+        );
+        assert!(
+            !rows[15].stop.load(Ordering::Relaxed),
+            "{protection}: sole onion stays"
+        );
+        assert!(
+            peers
+                .live_peers()
+                .iter()
+                .filter(|p| matches!(p.net, NetAddr::Cjdns { .. })
+                    || p.net.network_label() == "ipv6"
+                    || p.conn_type == PeerConnType::Manual)
+                .all(|p| !p.stop.load(Ordering::Relaxed)),
+            "{protection}: sole IPv6/CJDNS and manual peers stay"
+        );
+    }
 }

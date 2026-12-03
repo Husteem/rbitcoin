@@ -1891,7 +1891,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 node.peers.note_outbound_pass(OutboundPass::NoSpare);
                 continue;
             };
-            let replacement = stale_follow_replacement(&node.peers, &shared_peers, evict_id);
+            let replacement =
+                stale_follow_replacement(&node.peers, &shared_peers, evict_id, max_out);
             if replacement.is_empty() {
                 node.peers.note_outbound_pass(OutboundPass::NoSpare);
                 continue;
@@ -3853,7 +3854,9 @@ pub async fn tip_follow_next_wake(
 }
 
 /// Dial `outbound-full-relay` until the live count plus in-flight dials
-/// reaches `max_out`. `--connect` and `--trust-peer` do not use the book.
+/// reaches `max_out`. At targets of at least 16, paced missing-network
+/// maintenance can hold one extra until successful surplus pruning.
+/// `--connect` and `--trust-peer` do not use the book.
 /// `--trusted` (noban) still fills. Stale rotation does not evict that hub:
 /// `outbound_full_relay_rows` is empty while noban is set.
 pub fn refill_outbound_full_relay(
@@ -3866,8 +3869,37 @@ pub fn refill_outbound_full_relay(
         peers.note_outbound_pass(OutboundPass::SkippedPinned);
         return;
     }
+    let maintenance =
+        if max_out >= rbitcoin_net::peers::OUTBOUND_DIVERSITY_MIN_FULL_RELAY && !peers.is_noban() {
+            peers.outbound_maintenance_due()
+        } else {
+            rbitcoin_net::peers::OutboundMaintenanceDue::default()
+        };
+    if maintenance.prune {
+        peers.evict_extra_full_relay(max_out);
+    }
     let slots = outbound_slots(peers);
     if slots.live >= max_out {
+        if maintenance.probe
+            && slots.live == max_out
+            && slots.pending == 0
+            && slots.successful == max_out
+        {
+            let exclude = slots.busy.iter().copied().collect();
+            let groups: Vec<_> = slots
+                .groups
+                .iter()
+                .filter_map(|a| a.socket_addr())
+                .collect();
+            let picked = shared_peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .missing_network_candidate(&exclude, &groups, &slots.represented);
+            if let Some(addr) = picked {
+                queue_outbound_full_relay(peers, shared_peers, &[addr]);
+                return;
+            }
+        }
         peers.note_outbound_pass(OutboundPass::NoSpare);
         return;
     }
@@ -3884,16 +3916,20 @@ pub fn refill_outbound_full_relay(
 
 /// One full-relay replacement for the stale-tip rotation, picked before
 /// `evict_id` is disconnected. The evicted net stays excluded, but it does
-/// not count as represented: a replacement on its network may be selected. Its netgroup still counts as
-/// taken, as every outbound peer's does when Core opens its extra outbound.
+/// not count as represented: a replacement on its network may be selected.
+/// Its netgroup stays taken, as when Core opens an extra outbound.
+/// A pending diversity attempt or surplus defers stale rotation.
 #[doc(hidden)]
 pub fn stale_follow_replacement(
     peers: &rbitcoin_net::PeerHub,
     shared_peers: &Arc<std::sync::Mutex<AddrMan>>,
     evict_id: u64,
+    max_out: usize,
 ) -> Vec<NetAddr> {
-    let slots = outbound_slots(peers);
-    let mut slots = slots;
+    let mut slots = outbound_slots(peers);
+    if slots.live.saturating_add(slots.pending) > max_out {
+        return Vec::new();
+    }
     if let Some(evicted) = peers.get(evict_id) {
         slots.represented.retain(|net| *net != evicted.net);
     }
@@ -3911,6 +3947,8 @@ struct OutboundSlots {
     represented: Vec<NetAddr>,
     /// Live outbound full-relay sessions: the quota count.
     live: usize,
+    /// Completed, non-disconnecting automatic full-relay sessions.
+    successful: usize,
     /// In-flight dials that are not already a live session.
     pending: usize,
 }
@@ -3918,7 +3956,17 @@ struct OutboundSlots {
 fn outbound_slots(peers: &rbitcoin_net::PeerHub) -> OutboundSlots {
     let mut busy = peers.live_outbound_full_relay_nets();
     let live = busy.len();
-    for peer in peers.live_peers() {
+    let rows = peers.live_peers();
+    let successful = rows
+        .iter()
+        .filter(|p| {
+            !p.inbound
+                && p.conn_type == PeerConnType::OutboundFullRelay
+                && p.handshake_complete()
+                && !p.stop.load(Ordering::Relaxed)
+        })
+        .count();
+    for peer in rows {
         if !busy.contains(&peer.net) {
             busy.push(peer.net);
         }
@@ -3935,6 +3983,7 @@ fn outbound_slots(peers: &rbitcoin_net::PeerHub) -> OutboundSlots {
         groups: peers.outbound_group_nets(),
         represented: peers.outbound_network_nets(),
         live,
+        successful,
         pending,
     }
 }

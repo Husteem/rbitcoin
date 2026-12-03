@@ -84,7 +84,7 @@ Clean smoke:
 | `--i2p-sam [HOST:PORT]` | `i2p_sam=` | unset — no SAM; omit ADDR → `127.0.0.1:7656` |
 | `--i2p-accept-incoming` | `i2p_accept_incoming=` | **off** — native SAM acceptance with persistent `{datadir}/i2p/p2p.priv`; works with `--listen=0` and requires positive inbound capacity |
 | `--milestone HEIGHT` | `milestone=` | mainnet anchor at 966143; testnet3 anchor at 5128859; signet 0; testnet4 0; testnet5 0; explicit height is height-only |
-| `--max-outbound N` | `max_outbound=` | 16 live download peers |
+| `--max-outbound N` | `max_outbound=` | 16 normal automatic full-relay peers; steady tip-follow can temporarily hold one extra for a missing network (see Outbound diversity below) |
 | `--max-inbound N` | `max_inbound=` | 200 inbound sessions. Peers that relay transactions hold at most half; the rest are for block-relay-only peers. **0** = no inbound slots (outbound-only) |
 | `--mempool-size-mb N` | `mempool_size_mb=` | **300** → 300e6 WU (`N × 1_000_000` weight, not MiB) |
 | `--conf FILE` | | none |
@@ -877,7 +877,26 @@ Do **not** wipe `store/` for mempool slot/full/schema errors.
   peers represent a network; inbound and block-only peers do not. Pending
   dials temporarily hold their opportunity. Tiers, cooldown, configured
   reachability and `--only-net` still apply; unavailable networks reserve
-  no normal slots. Live IBD and tip-follow peers also prefer unused
+  no normal slots. In steady tip-follow, once the normal automatic full-relay
+  table is healthy and full, a five-minute-mean exponential timer permits
+  one temporary extra full-relay connection to an eligible missing network.
+  The default normal target stays **16**. Configured targets below 16,
+  `--connect`, `--trust-peer` and `--trusted` do not use temporary extras.
+  At most **target + 1** automatic full-relay sessions/dials coexist,
+  including a disconnecting surplus until it drains. Normal refill has
+  priority; the temporary allowance is also shared with stale-tip rotation.
+  Failed setup or handshake never justifies removing a healthy old peer.
+  Every 45 seconds, successful surplus pruning protects manual peers and
+  sole full-relay/manual network representatives, plus peers with an active
+  headers request. It selects the least recent useful block announcer,
+  ties against the newer peer, and defers if that candidate is at most
+  30 seconds old or has blocks in flight. If no safe victim exists, the
+  single surplus stays and no further extra is opened.
+  Attempts retain address cooldown and routing permissions. Missing peers
+  are a best-effort objective: no availability deadline or incoming peer
+  is guaranteed. IBD uses the shared candidate selection but keeps its
+  separate dial waves and scheduler; this periodic full-table maintenance
+  applies only to tip-follow. Live IBD and tip-follow peers also prefer unused
   **netgroups**. With a Core `ip_asn.dat` (DecodeAsmap format) the group is
   **ASN**; without a file it is IPv4 `/16` or IPv6 `/32`. Place Core’s map at
   `{datadir}/ip_asn.dat` or pass `--asmap PATH` (relative paths are under

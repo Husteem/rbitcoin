@@ -2212,6 +2212,35 @@ pub enum InvHeadersGrant {
     PreSyncClaim(u64),
 }
 
+/// Temporary diversity connections require at least the normal 16-peer target.
+pub const OUTBOUND_DIVERSITY_MIN_FULL_RELAY: usize = 16;
+const OUTBOUND_NETWORK_PROBE_MEAN_SECS: f64 = 300.0;
+const OUTBOUND_SURPLUS_PRUNE_SECS: u64 = 45;
+const OUTBOUND_SURPLUS_MIN_AGE_SECS: u64 = 30;
+
+#[derive(Default)]
+struct OutboundMaintenance {
+    next_probe: Option<u64>,
+    next_prune: Option<u64>,
+}
+
+#[derive(Default)]
+#[doc(hidden)]
+pub struct OutboundMaintenanceDue {
+    pub probe: bool,
+    pub prune: bool,
+}
+
+fn next_network_probe(now: u64) -> u64 {
+    let mut random = [0; 8];
+    getrandom::fill(&mut random).expect("CSPRNG for outbound network probe");
+    let uniform = (u64::from_ne_bytes(random) as f64 + 1.0) / (u64::MAX as f64 + 1.0);
+    let delay = (-uniform.ln() * OUTBOUND_NETWORK_PROBE_MEAN_SECS)
+        .ceil()
+        .max(1.0) as u64;
+    now.saturating_add(delay)
+}
+
 #[derive(Default)]
 struct InvHeadersSyncState {
     last: Option<(BlockHash, u64)>,
@@ -2243,6 +2272,7 @@ pub struct PeerHub {
     /// Outbound dials still before session registration, by target. The
     /// redial pass skips these, so a slow connect is not stacked every 2 s.
     pub dials_in_flight: Arc<Mutex<HashMap<String, InFlightCount>>>,
+    outbound_maintenance: Mutex<OutboundMaintenance>,
     /// Addr-fetch `getaddr` replies (more than one address) learned into the
     /// book. A self-announce does not count.
     addrfetch_replies: AtomicU64,
@@ -2607,6 +2637,7 @@ impl PeerHub {
             trust_host: Mutex::new(None),
             host_sockets: Mutex::new(HashMap::new()),
             dials_in_flight: Arc::new(Mutex::new(HashMap::new())),
+            outbound_maintenance: Mutex::new(OutboundMaintenance::default()),
             addrfetch_replies: AtomicU64::new(0),
             addrfetch_learned: Notify::new(),
             dial_parked: Notify::new(),
@@ -5010,6 +5041,93 @@ impl PeerHub {
             .collect();
         nets.extend(self.in_flight_nets());
         nets
+    }
+
+    /// Persistent deadlines, sampled by tip-follow's ordinary refill wake.
+    /// A due probe is paced even when no eligible network can be attempted.
+    #[doc(hidden)]
+    pub fn outbound_maintenance_due(&self) -> OutboundMaintenanceDue {
+        let now = self.now_secs();
+        let mut state = self
+            .outbound_maintenance
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let probe = state.next_probe.is_some_and(|due| now >= due);
+        let prune = state.next_prune.is_some_and(|due| now >= due);
+        if probe || state.next_probe.is_none() {
+            state.next_probe = Some(next_network_probe(now));
+        }
+        if prune || state.next_prune.is_none() {
+            state.next_prune = Some(now.saturating_add(OUTBOUND_SURPLUS_PRUNE_SECS));
+        }
+        OutboundMaintenanceDue { probe, prune }
+    }
+
+    /// Prune only a successful automatic surplus. Sole full/manual network
+    /// representatives and active headers requests are protected. The least
+    /// useful candidate must be older than 30s and have no blocks in flight;
+    /// otherwise this pass defers rather than selecting another victim.
+    pub fn evict_extra_full_relay(&self, target: usize) -> Option<u64> {
+        if self.is_noban() {
+            return None;
+        }
+        let rows: Vec<_> = self
+            .live_peers()
+            .into_iter()
+            .filter(|p| !p.inbound && !p.stop.load(Ordering::Relaxed))
+            .collect();
+        let full: Vec<_> = rows
+            .iter()
+            .filter(|p| p.conn_type == PeerConnType::OutboundFullRelay && p.handshake_complete())
+            .collect();
+        if full.len() <= target {
+            return None;
+        }
+        let mut represented = HashMap::new();
+        for p in &rows {
+            if matches!(
+                p.conn_type,
+                PeerConnType::OutboundFullRelay | PeerConnType::Manual
+            ) {
+                *represented
+                    .entry(crate::OnlyNet::of(p.net))
+                    .or_insert(0usize) += 1;
+            }
+        }
+        let victim = full
+            .into_iter()
+            .filter(|p| {
+                !p.is_awaiting_headers()
+                    && represented
+                        .get(&crate::OnlyNet::of(p.net))
+                        .copied()
+                        .unwrap_or(0)
+                        > 1
+            })
+            .min_by_key(|p| {
+                (
+                    p.last_block_announcement.load(Ordering::Relaxed),
+                    std::cmp::Reverse(p.id),
+                )
+            })?;
+        let now = self.now_secs();
+        if now.saturating_sub(victim.conntime.load(Ordering::Relaxed))
+            <= OUTBOUND_SURPLUS_MIN_AGE_SECS
+            || !victim
+                .inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            || !victim
+                .block_download
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .queue
+                .is_empty()
+        {
+            return None;
+        }
+        self.disconnect_id(victim.id).then_some(victim.id)
     }
 
     /// Destination identities representing full-relay/manual networks.
