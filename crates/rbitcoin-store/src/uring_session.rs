@@ -1207,6 +1207,8 @@ pub const KIND_MPHF_G: u8 = 15;
 pub const KIND_INDEX_BUILD: u8 = 16;
 /// Batched `sync_data` ([`crate::bulk_io::sync_data_batch`]).
 pub const KIND_BULK_FSYNC: u8 = 17;
+/// `gettxoutsetinfo` membership and live-coin reads.
+pub const KIND_TXOUTSET: u8 = 18;
 
 /// Pack `(kind, epoch, slot)` into `user_data`.
 ///

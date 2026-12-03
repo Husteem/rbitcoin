@@ -38,6 +38,43 @@ pub type OutsByRangeOut = (
 );
 /// `spent.body` slot: spender fk + flags + vin.
 pub type SpenderSlot = (Fk, u8, u32);
+
+/// Spend slots already in the delta, the `spent.body` runs still to read,
+/// and the delta values that go back over those runs.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct TxoutsetHoles {
+    /// What the delta already knows, before any base page is read.
+    pub slots: Vec<Vec<(bool, Fk)>>,
+    /// Every slot whose page has a base. Delta overrides stay in `missing`
+    /// too, so one override does not split the base read.
+    pub missing: Vec<(usize, usize, u64)>,
+    /// `(create index, vout, raw slot)` to apply after the base reads land.
+    pub overrides: Vec<(usize, usize, [u8; 8])>,
+}
+
+/// One output from a `txout.body` record the txoutset scan kept.
+///
+/// `spender` is null when the output is unspent. `multi` means `spender` is a
+/// list head, not a sole spending transaction.
+#[derive(Clone, Debug)]
+pub struct SpanOutput {
+    pub vout: u32,
+    pub value: u64,
+    pub script: Vec<u8>,
+    pub multi: bool,
+    pub spender: Fk,
+    /// Left false. The scan omits outputs spent at the requested height.
+    pub spent: bool,
+}
+
+/// One create visited by [`crate::Store::for_each_live_create_at`].
+#[derive(Clone, Debug)]
+pub struct SpanCreate {
+    pub fk: Fk,
+    pub txid: [u8; 32],
+    pub outputs: Vec<SpanOutput>,
+}
 /// Slots at each asked offset, and what the `spent.body` peeks read.
 pub type SpendMetaRead = (Vec<Option<SpenderSlot>>, crate::idx_body_pipeline::PeekIo);
 
@@ -1496,6 +1533,121 @@ fn open_spend_delta(
         log.adopt_v29(images, tip, &SpentFold::at_open(spent))?;
     }
     Ok(log)
+}
+
+pub(crate) fn span_outs_from_raw(
+    raw: &[u8],
+    n_out: u32,
+    need: &[u32],
+    secret: &crate::store_secret::StoreSecret,
+) -> Result<Vec<SpanOutput>, StoreError> {
+    let (_meta, live, _) = decode_packed_tx_outs_exact(raw, n_out, need, Some(secret))?;
+    if live.len() != need.len() {
+        return Err(StoreError::Corrupt("txout span live vouts"));
+    }
+    let mut coins = Vec::with_capacity(live.len());
+    for (vout, rec) in live {
+        coins.push(SpanOutput {
+            vout,
+            value: rec.value,
+            script: rec.script,
+            multi: false,
+            spender: Fk::NULL,
+            spent: false,
+        });
+    }
+    Ok(coins)
+}
+
+fn spent_flag_field(raw: &[u8]) -> Result<(bool, Fk), StoreError> {
+    let (flags, field, _vin) = decode_spent_slot(raw)?;
+    Ok((flags & output_flags::MULTI_SPENDER != 0, field))
+}
+
+/// Exclusive end of the spent-body run that starts at `at`.
+///
+/// The next slot joins only when it is the next 8 bytes and the run stays
+/// within [`SCRIPT_HASH_COLLECT_SPAN`].
+pub(crate) fn spent_run_end(missing: &[(usize, usize, u64)], at: usize) -> usize {
+    let slot = OutputRecord::SPENT_SLOT_LEN as u64;
+    let max_end = at + (SCRIPT_HASH_COLLECT_SPAN / slot) as usize;
+    let mut end = at + 1;
+    while end < missing.len() && end < max_end && missing[end].2 == missing[end - 1].2 + slot {
+        end += 1;
+    }
+    end
+}
+
+pub(crate) fn apply_spent_buf(
+    buf: &[u8],
+    slots: &[(usize, usize, u64)],
+    group: &mut [Vec<(bool, Fk)>],
+) -> Result<(), StoreError> {
+    for (i, (k, v, _)) in slots.iter().enumerate() {
+        let rel = i * OutputRecord::SPENT_SLOT_LEN;
+        let end = rel + OutputRecord::SPENT_SLOT_LEN;
+        if end > buf.len() {
+            return Err(StoreError::Corrupt("spent span short"));
+        }
+        group[*k][*v] = spent_flag_field(&buf[rel..end])?;
+    }
+    Ok(())
+}
+
+fn check_answers(
+    index: &[(usize, usize)],
+    abs: &[u64],
+    logged: &[crate::spend_delta::SlotAt],
+) -> Result<(), StoreError> {
+    if logged.len() == index.len() && abs.len() == index.len() {
+        return Ok(());
+    }
+    Err(StoreError::Corrupt("txoutset slot answer length"))
+}
+
+/// Turn one delta answer per output into the base runs and their overrides.
+fn txoutset_holes_from(
+    locs: &[crate::create_loc::CreateLocPair],
+    abs: &[u64],
+    index: Vec<(usize, usize)>,
+    logged: Vec<crate::spend_delta::SlotAt>,
+) -> Result<TxoutsetHoles, StoreError> {
+    check_answers(&index, abs, &logged)?;
+    let mut group = locs
+        .iter()
+        .map(|pair| vec![(false, Fk::NULL); pair.n_out as usize])
+        .collect::<Vec<_>>();
+    let mut missing = Vec::new();
+    let mut overrides = Vec::new();
+    for (i, ((k, v), at)) in index.into_iter().zip(logged).enumerate() {
+        if at.body {
+            missing.push((k, v, abs[i]));
+            if let Some(raw) = at.value {
+                overrides.push((k, v, raw));
+            }
+            continue;
+        }
+        let Some(raw) = at.value else {
+            return Err(StoreError::Corrupt("txoutset slot without a body"));
+        };
+        group[k][v] = spent_flag_field(&raw)?;
+    }
+    Ok(TxoutsetHoles {
+        slots: group,
+        missing,
+        overrides,
+    })
+}
+
+/// Put the delta's values back over the base pages that were just read.
+pub(crate) fn apply_spent_overrides(
+    overrides: &[(usize, usize, [u8; 8])],
+    group: &mut [Vec<(bool, Fk)>],
+) -> Result<(), StoreError> {
+    for &(k, v, raw) in overrides {
+        group[k][v] = spent_flag_field(&raw)?;
+    }
+    Ok(())
 }
 
 impl TxTable {
@@ -3202,6 +3354,36 @@ impl TxTable {
     pub fn sample_reset_outputs_decoded(&self) -> u64 {
         self.outputs_decoded
             .swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Spend slots the delta already knows, and the `spent.body` pages to read.
+    ///
+    /// Does not read `txout.body`, `txid.body`, or `spent.body`. Every slot
+    /// on a page with a base goes into `missing`, including one the delta
+    /// already overrides, so an override does not split the base read. The
+    /// override is applied after that read.
+    #[doc(hidden)]
+    pub fn txoutset_missing_slots(
+        &self,
+        locs: &[crate::create_loc::CreateLocPair],
+    ) -> Result<TxoutsetHoles, StoreError> {
+        if locs.is_empty() {
+            return Ok(TxoutsetHoles {
+                slots: Vec::new(),
+                missing: Vec::new(),
+                overrides: Vec::new(),
+            });
+        }
+        let mut abs = Vec::new();
+        let mut index = Vec::new();
+        for (k, pair) in locs.iter().enumerate() {
+            for v in 0..pair.n_out {
+                abs.push(spent_abs(pair.spent.0, v));
+                index.push((k, v as usize));
+            }
+        }
+        let logged = self.spend_pages.slots_at_with_body(&abs)?;
+        txoutset_holes_from(locs, &abs, index, logged)
     }
 
     /// Walk create_fks `first..=last` from a coalesced `txout.body` span (one idx

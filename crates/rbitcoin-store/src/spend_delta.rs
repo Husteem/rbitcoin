@@ -414,7 +414,18 @@ const BASE_BITS: u32 = 7;
 /// A filled count is kept in units of this many slots, rounded up.
 const BASE_UNIT: u16 = 8;
 
-type Slot = [u8; SLOT];
+pub(crate) type Slot = [u8; SLOT];
+
+/// One delta lookup: the value this layer knows, and whether a
+/// `spent.body` page is the base under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlotAt {
+    /// `Some` is a note, an explicit zero, or a record entry. `None`
+    /// means the slot reads the page's `spent.body` base.
+    pub value: Option<Slot>,
+    /// True when the page has a base a fold wrote.
+    pub body: bool,
+}
 
 /// A note's key: the index of the slot holding byte `abs`, as
 /// [`page_of`] and [`rel_of`] place it.
@@ -1925,7 +1936,7 @@ impl SpendPageLog {
     /// The slot at `abs`. `None`: `spent.body` holds it, on a page a fold
     /// wrote. A page no fold wrote reads zero where the delta holds nothing.
     pub fn slot(&self, abs: u64) -> Result<Option<Slot>, StoreError> {
-        Ok(self.slots_at(&[abs])?[0])
+        Ok(self.slots_at_with_body(&[abs])?[0].value)
     }
 
     /// [`Self::slot`] for many slots.
@@ -1945,19 +1956,46 @@ impl SpendPageLog {
         abs: &[u64],
         backend: crate::io_backend::ReadIoBackend,
     ) -> Result<Vec<Option<Slot>>, StoreError> {
-        let mut out = vec![Some(ZERO); abs.len()];
+        Ok(self
+            .slots_at_with_body_backend(abs, backend)?
+            .into_iter()
+            .map(|at| at.value)
+            .collect())
+    }
+
+    /// [`Self::slot`] for many slots, plus whether each page has a
+    /// `spent.body` base. The caller that reads bases needs the flag even
+    /// when this layer already has an override for the slot.
+    pub(crate) fn slots_at_with_body(&self, abs: &[u64]) -> Result<Vec<SlotAt>, StoreError> {
+        self.slots_at_with_body_backend(abs, crate::io_backend::read_io_backend())
+    }
+
+    pub(crate) fn slots_at_with_body_backend(
+        &self,
+        abs: &[u64],
+        backend: crate::io_backend::ReadIoBackend,
+    ) -> Result<Vec<SlotAt>, StoreError> {
+        let mut out = vec![
+            SlotAt {
+                value: Some(ZERO),
+                body: false,
+            };
+            abs.len()
+        ];
         let mut misses: BTreeMap<u64, RecordMiss> = BTreeMap::new();
         {
             let g = self.lock();
             for (i, &off) in abs.iter().enumerate() {
                 let (page_off, rel) = (page_of(off), rel_of(off));
+                let placed = placed_at(&g, page_off).at();
+                out[i].body = at_has_body(&placed);
                 if let Some(meta) = g.note_at(off) {
-                    out[i] = Some(meta);
+                    out[i].value = Some(meta);
                     continue;
                 }
-                match placed_at(&g, page_off).at() {
+                match placed {
                     At::Zero => {}
-                    At::Body => out[i] = None,
+                    At::Body => out[i].value = None,
                     At::Rec {
                         seg,
                         offset,
@@ -1992,7 +2030,7 @@ impl SpendPageLog {
     fn read_record_misses(
         misses: BTreeMap<u64, RecordMiss>,
         backend: crate::io_backend::ReadIoBackend,
-        out: &mut [Option<Slot>],
+        out: &mut [SlotAt],
     ) -> Result<(), StoreError> {
         struct Page {
             page_off: u64,
@@ -2115,7 +2153,7 @@ impl SpendPageLog {
                 for rec in &span.recs {
                     let record = Record::check(&span.buf[rec.at..rec.at + rec.len], rec.page_off)?;
                     for &(rel, i) in &rec.wanted {
-                        out[i] = match record.get(rel) {
+                        out[i].value = match record.get(rel) {
                             Some(meta) => Some(meta),
                             None if rec.base.is_body() => None,
                             None => Some(ZERO),
@@ -3697,6 +3735,15 @@ fn placed_at(g: &Inner, page_off: u64) -> Placed {
         .get((page_off / PAGE) as usize)
         .copied()
         .unwrap_or_default()
+}
+
+/// True when a `spent.body` page is the base under this directory entry.
+fn at_has_body(at: &At) -> bool {
+    match at {
+        At::Body => true,
+        At::Rec { base, .. } => base.is_body(),
+        At::Zero => false,
+    }
 }
 
 /// What the directory scan learned about each segment it names.
