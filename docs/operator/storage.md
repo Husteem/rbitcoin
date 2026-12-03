@@ -376,7 +376,7 @@ walk). Flag on = persist + serve-from-index. Stream shape and Sparrow/Frigate:
 IBD seals the index from the taproot origin when the flag is on before that
 height, on the confirm write thread. With `--prune-seqsigwit`, a new index
 can also start before taproot, or later once every height from that origin
-through the dropped range is sealed or still in the last 288 blocks. Prune can be turned on
+through the dropped range is sealed or still inside the keep window (`--prune-seqsigwit-keep-heights`, default 288). Prune can be turned on
 after the index is built when that index covers every height the cut drops.
 A restart reseals a tweak gap from `seqsigwit.window` (RAM, then one read of
 each spill file) before it advances the prune height. If that repair still

@@ -1614,6 +1614,10 @@ impl Query {
             }
         }
         shrunk?;
+        // The tip is already lower. A later step in this disconnect can
+        // still fail, and the next connect has to stat the window anyway.
+        self.spill_required_through
+            .store(u32::MAX, Ordering::Release);
         self.sealed_tip.shrunk_to(self.tip_height());
         if !self.sh_degraded() {
             if let Err(e) = self.store.scripthash.commit_deferred_empty_heads() {

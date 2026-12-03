@@ -445,6 +445,10 @@ let
   ++ optional (cfg.electrum.enable && cfg.electrum.i2p) "--electrum-i2p"
   ++ optional (cfg.esplora.enable && cfg.esplora.i2p) "--esplora-i2p"
   ++ optional cfg.pruneSeqSigWit "--prune-seqsigwit"
+  ++ optional (cfg.pruneSeqSigwitKeepHeights != null) "--prune-seqsigwit-keep-heights"
+  ++ optional (cfg.pruneSeqSigwitKeepHeights != null) (
+    toString cfg.pruneSeqSigwitKeepHeights
+  )
   ++ optional (cfg.pruneSeqSigwitRamThresholdBytes != null) "--prune-seqsigwit-ram-threshold-bytes"
   ++ optional (cfg.pruneSeqSigwitRamThresholdBytes != null) (
     toString cfg.pruneSeqSigwitRamThresholdBytes
@@ -669,7 +673,19 @@ in
     pruneSeqSigWit = mkOption {
       type = types.bool;
       default = false;
-      description = "Drop Class A seqsigwit below tip-288 heights and advertise NETWORK_LIMITED. Not Core -prune of headers/txout.";
+      description = "Drop Class A seqsigwit below the keep window and advertise NETWORK_LIMITED. Not Core -prune of headers/txout.";
+    };
+
+    pruneSeqSigwitKeepHeights = mkOption {
+      type = types.nullOr (types.ints.between 288 4294967295);
+      default = null;
+      example = 2016;
+      description = ''
+        Pass `--prune-seqsigwit-keep-heights`. Null keeps the node default
+        (288). Values below 288 are refused. The node warns above 20160 and
+        still accepts the value. Raising it does not restore witness already
+        dropped.
+      '';
     };
 
     datadirHdd = mkOption {

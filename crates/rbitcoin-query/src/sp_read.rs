@@ -78,7 +78,7 @@ pub fn tweaks_from_pruned_keep(
     height: Height,
 ) -> Result<BTreeMap<[u8; 32], TxTweak>, ConfirmError> {
     if query
-        .witnessed_pruneheight()
+        .witnessed_pruneheight()?
         .is_some_and(|ph| height.0 <= ph)
     {
         return Err(StoreError::Layout(

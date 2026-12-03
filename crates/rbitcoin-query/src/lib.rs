@@ -800,8 +800,18 @@ pub struct Query {
     pub sealed_tip: connect::SealedTip,
     /// Highest spill height already unlinked (`u32::MAX` = none yet).
     pub spill_unlinked_through: AtomicU32,
+    /// Highest keep height this process has already found on disk
+    /// (`u32::MAX` = not checked yet). A flush does not stat the whole
+    /// keep depth again.
+    spill_required_through: AtomicU32,
     /// Operator `--prune-seqsigwit` (advertise NETWORK_LIMITED even before a drop).
     pub prune_seqsigwit: AtomicBool,
+    /// Disk keep depth for that mode. Floor is [`Self::SEQSIGWIT_KEEP_HEIGHTS`].
+    /// The decoded RAM window does not grow with this.
+    pub seqsigwit_keep_heights: AtomicU32,
+    /// Cached keep-file floor. `u32::MAX` is unread. `u32::MAX - 1` is no floor.
+    /// A lost sidecar reads the directory once per process, not on each serve.
+    seqsigwit_window_floor_cache: AtomicU32,
     /// This process created `seqsigwit.window` and has not synced `store/` since.
     seqsigwit_window_dir_fresh: AtomicBool,
     /// True while the net IBD engine is active.
@@ -1155,7 +1165,10 @@ impl Query {
             pruneheight: AtomicU32::new(ph),
             sealed_tip,
             spill_unlinked_through: AtomicU32::new(u32::MAX),
+            spill_required_through: AtomicU32::new(u32::MAX),
             prune_seqsigwit: AtomicBool::new(prune_on),
+            seqsigwit_keep_heights: AtomicU32::new(Self::SEQSIGWIT_KEEP_HEIGHTS),
+            seqsigwit_window_floor_cache: AtomicU32::new(u32::MAX),
             seqsigwit_window_dir_fresh: AtomicBool::new(false),
             ibd_mode: AtomicBool::new(false),
             seqsigwit_ram_threshold_bytes: AtomicU64::new(
@@ -1179,7 +1192,18 @@ impl Query {
             q.repair_sp_tweaks(t)?;
         }
         q.sweep_spill_at_or_below_pruneheight()?;
-        q.release_pruned_seqsigwit_stem()?;
+        // No watermark means nothing is declared dropped, and the keep
+        // depth is not on disk. Cutting here would use the 288 default.
+        // A watermark while the locator still names rows is an interrupted
+        // copy. That height can be wider than this start's keep, which is
+        // not on disk yet. Startup sets the depth, then `set_prune_seqsigwit`
+        // finishes the copy. An empty locator with a real prune height has
+        // no stem left to read, so open finishes that leftover body cut. A
+        // sidecar that still says nothing was dropped is finished by
+        // `set_prune_seqsigwit`, which also applies a tweak hold.
+        if q.pruneheight().is_some() && q.store.txs.seqsigwit_loc.count() == 0 {
+            q.release_pruned_seqsigwit_stem()?;
+        }
         Ok(q)
     }
 
@@ -1195,12 +1219,18 @@ impl Query {
         if !self.prune_seqsigwit() || !self.store.txs.seqsigwit_stem_needs_release() {
             return Ok(());
         }
-        if self.store.txs.seqsigwit_loc.count() > 0 {
+        let stem_names_rows = self.store.txs.seqsigwit_loc.count() > 0;
+        if stem_names_rows {
             self.rewrite_keep_window_from_stem()?;
         }
         // A crash that keeps a truncated locator cannot read the stem.
         // The spill files have to be durable before that truncate.
         self.sync_keep_window_files()?;
+        // The copy is durable. Record the drop before the stem cut. Writing
+        // that height first forced a restart to recopy the whole range.
+        if stem_names_rows {
+            self.record_keep_pruneheight()?;
+        }
         // Current schema is on disk before the locator goes to zero. A crash
         // that leaves schema 26 and an empty locator is what a 26 binary wipes.
         rbitcoin_store::store::write_meta(self.store.path())?;
@@ -1211,7 +1241,10 @@ impl Query {
             .unwrap_or_else(|_| self.store.txs.seqsigwit.body_logical_len());
         let keep = self
             .tip_height()
-            .map(|t| t.0.saturating_add(1).min(Self::SEQSIGWIT_KEEP_HEIGHTS))
+            .map(|t| {
+                let lo = self.seqsigwit_keep_lo(t.0);
+                t.0.saturating_add(1).saturating_sub(lo)
+            })
             .unwrap_or(0);
         rbitcoin_log::info!(
             "seqsigwit: cut the witness stem from {} to its header after keeping the last {keep} blocks",
@@ -1222,14 +1255,40 @@ impl Query {
 
     /// First height whose scriptSig and witness must still be on disk.
     fn seqsigwit_keep_lo(&self, tip: u32) -> u32 {
+        let configured = tip.saturating_sub(self.seqsigwit_keep_heights().saturating_sub(1));
+        let Some(ph) = self.pruneheight() else {
+            return configured;
+        };
+        let dropped_through = ph.0.saturating_add(1);
+        // The stem still names the rows. Copy the configured window, and
+        // do not start below a height the sidecar already records as gone.
+        if self.store.txs.seqsigwit_loc.count() > 0 {
+            return configured.max(dropped_through);
+        }
+        dropped_through
+    }
+
+    /// Persist the height this keep drops, once the window files exist.
+    ///
+    /// A wider keep does not lower a watermark that is already on disk.
+    /// Tip below the keep depth drops nothing.
+    fn record_keep_pruneheight(&self) -> Result<(), QueryError> {
+        let Some(h) = self.predicted_pruneheight() else {
+            if self.pruneheight().is_none() {
+                self.persist_pruneheight(u32::MAX)?;
+            }
+            return Ok(());
+        };
         match self.pruneheight() {
-            Some(ph) => ph.0.saturating_add(1),
-            None => tip.saturating_sub(Self::SEQSIGWIT_KEEP_HEIGHTS.saturating_sub(1)),
+            Some(ph) if ph.0 >= h => Ok(()),
+            _ => self.set_pruneheight(Some(Height(h))),
         }
     }
 
     /// Prune mode has no `seqsigwit.body` row for a new block. The tip flush
-    /// is the commit, so every keep-window file has to exist before it runs.
+    /// is the commit, so the keep file for a height has to exist before that
+    /// flush runs. The first call in this process walks the window. A later
+    /// call stats heights above that mark, and the current tip again.
     pub(crate) fn require_pruned_keep_spills(&self) -> Result<(), QueryError> {
         if !self.prune_seqsigwit() {
             return Ok(());
@@ -1241,12 +1300,25 @@ impl Query {
         if from > tip.0 {
             return Ok(());
         }
-        for h in from..=tip.0 {
+        let seen = self.spill_required_through.load(AtomicOrdering::Acquire);
+        let start = if seen == u32::MAX || tip.0 < seen {
+            from
+        } else if tip.0 == seen {
+            tip.0
+        } else {
+            seen.saturating_add(1).max(from)
+        };
+        if start > tip.0 {
+            return Ok(());
+        }
+        for h in start..=tip.0 {
             let path = self.seqsigwit_spill_file(h)?;
             if !path.is_file() {
                 return Err(StoreError::Corrupt("seqsigwit window miss"));
             }
         }
+        self.spill_required_through
+            .store(tip.0, AtomicOrdering::Release);
         Ok(())
     }
 
@@ -1425,9 +1497,10 @@ impl Query {
 
     pub fn set_prune_seqsigwit(&self, on: bool) -> Result<(), QueryError> {
         let was_on = self.prune_seqsigwit();
-        // First cut only. A later start of an already-pruned datadir does not
-        // shorten the stem here, and a lagging tweak index must not abort it.
-        // Enabling tweaks still checks the persisted prune height.
+        // First cut only, while prune is still off. A later start whose
+        // locator is already empty does not take this gate. An interrupted
+        // cut, locator still naming rows, is refused below when tweaks are
+        // already on. Enabling tweaks still checks the persisted prune height.
         if on
             && !was_on
             && (self.sptweaks_enabled()
@@ -1442,22 +1515,22 @@ impl Query {
         }
         self.prune_seqsigwit.store(on, AtomicOrdering::Release);
         if on {
-            if self.pruneheight().is_none() {
-                // Record the real watermark before the stem cut. A crash
-                // in between used to reopen as "nothing dropped" with the
-                // witnesses already gone. Tip below 288 still drops nothing.
-                // A tweak hold leaves the sidecar unset on purpose and keeps
-                // the window file. Writing the predicted height here unlinks
-                // that file before startup can repair from it.
-                if let Some(h) = self.predicted_pruneheight() {
-                    if self.unset_prune_is_held(h) {
-                        self.persist_pruneheight(u32::MAX)?;
-                    } else {
-                        self.set_pruneheight(Some(Height(h)))?;
-                    }
-                } else {
-                    self.persist_pruneheight(u32::MAX)?;
-                }
+            let stem_names_rows = self.store.txs.seqsigwit_loc.count() > 0;
+            // Rows still in the locator are an interrupted cut, not a hold.
+            // The watermark is recorded after the copy, inside the release.
+            // A caller that already enabled tweaks is refused before that copy.
+            if stem_names_rows && was_on && self.sptweaks_enabled() {
+                self.refuse_adding_prune_with_tweaks(self.sptweaks_origin())?;
+            }
+            if !stem_names_rows && self.pruneheight().is_none() {
+                // The stem is already a header. Record the drop before the
+                // leftover body is cut. A crash in between used to reopen as
+                // "nothing dropped" with the witnesses already gone. Tip
+                // below the keep depth still drops nothing. A tweak hold
+                // leaves the sidecar unset and keeps the window file. A
+                // window that already starts above height 0 keeps that floor
+                // when this start's keep is wider.
+                self.record_finished_stem_pruneheight()?;
             }
             // Seed while the stem is still readable. Later confirms must not
             // append it.
@@ -1474,6 +1547,106 @@ impl Query {
             self.set_pruneheight(None)?;
         }
         Ok(())
+    }
+
+    /// The stem is already a header and the sidecar says nothing was dropped.
+    ///
+    /// A tweak hold leaves that sidecar unset. Otherwise the recorded height
+    /// is the drop the window files already show. A shorter keep's prediction
+    /// is higher than that floor. Recording it here would unlink the repair
+    /// window before tweaks reseal. The later prune advance drops those
+    /// extra heights, after that repair and its refusal.
+    fn record_finished_stem_pruneheight(&self) -> Result<(), QueryError> {
+        let predicted = self.predicted_pruneheight();
+        if self.finished_stem_is_held(predicted)? {
+            return self.persist_pruneheight(u32::MAX);
+        }
+        match self.window_floor_or_predicted(predicted)? {
+            Some(h) => self.set_pruneheight(Some(Height(h))),
+            None => self.persist_pruneheight(u32::MAX),
+        }
+    }
+
+    /// A keep file at height 0 does not show a drop. The floor is one below
+    /// the highest unbroken run at or below the tip, so a stray file under
+    /// a gap does not lower it. A missing directory is no floor. Any other
+    /// read error fails the caller: skipping it would record a lower drop.
+    fn seqsigwit_window_floor(&self) -> Result<Option<u32>, QueryError> {
+        const UNREAD: u32 = u32::MAX;
+        const NONE: u32 = u32::MAX - 1;
+        let cached = self
+            .seqsigwit_window_floor_cache
+            .load(AtomicOrdering::Acquire);
+        if cached != UNREAD {
+            return Ok(if cached == NONE { None } else { Some(cached) });
+        }
+        let floor = self.read_seqsigwit_window_floor()?;
+        self.seqsigwit_window_floor_cache
+            .store(floor.unwrap_or(NONE), AtomicOrdering::Release);
+        Ok(floor)
+    }
+
+    fn read_seqsigwit_window_floor(&self) -> Result<Option<u32>, QueryError> {
+        let dir = self.seqsigwit_spill_dir();
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(StoreError::io(&dir, e)),
+        };
+        let mut present = std::collections::BTreeSet::new();
+        for ent in rd {
+            let ent = ent.map_err(|e| StoreError::io(&dir, e))?;
+            let path = ent.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".bin") else {
+                continue;
+            };
+            let Ok(h) = stem.parse::<u32>() else {
+                continue;
+            };
+            present.insert(h);
+        }
+        // The floor is one below the highest unbroken run at or below the
+        // tip. A missing tip file does not fall through to a stray name
+        // below a gap. A file at height 0 shows no drop.
+        if present.is_empty() {
+            return Ok(None);
+        }
+        let end = match self.tip_height().map(|h| h.0) {
+            Some(tip) => present.range(..=tip).next_back().copied(),
+            None => present.last().copied(),
+        };
+        let Some(mut h) = end else {
+            return Ok(None);
+        };
+        while h > 0 && present.contains(&(h - 1)) {
+            h -= 1;
+        }
+        Ok(if h == 0 { None } else { Some(h - 1) })
+    }
+
+    /// `{predicted}.bin` on an empty locator is a hold only when height 0 is
+    /// still a keep file. A shorter keep's predicted height sits inside an
+    /// older wider window.
+    fn finished_stem_is_held(&self, predicted: Option<u32>) -> Result<bool, QueryError> {
+        let Some(h) = predicted else {
+            return Ok(false);
+        };
+        if !self.unset_prune_is_held(h) {
+            return Ok(false);
+        }
+        Ok(self.seqsigwit_window_floor()?.is_none())
+    }
+
+    /// The file floor when the window still shows one. The configured
+    /// prediction only when it does not. A wider keep's lower prediction
+    /// does not restore files. A shorter keep's higher prediction is an
+    /// advance, not this record.
+    fn window_floor_or_predicted(&self, predicted: Option<u32>) -> Result<Option<u32>, QueryError> {
+        let floor = self.seqsigwit_window_floor()?;
+        Ok(floor.or(predicted))
     }
 
     /// The sidecar still says nothing was dropped, the witness stem is already
@@ -1605,13 +1778,35 @@ impl Query {
         Ok(())
     }
 
+    /// Floor and default disk keep, and the decoded RAM-window height cap.
     pub const SEQSIGWIT_KEEP_HEIGHTS: u32 = 288;
+    /// CLI warns above this many heights and still accepts the value.
+    pub const SEQSIGWIT_KEEP_HEIGHTS_WARN: u32 = 20160;
+
+    pub fn seqsigwit_keep_heights(&self) -> u32 {
+        self.seqsigwit_keep_heights
+            .load(AtomicOrdering::Acquire)
+            .max(Self::SEQSIGWIT_KEEP_HEIGHTS)
+    }
+
+    pub fn set_seqsigwit_keep_heights(&self, n: u32) -> Result<(), QueryError> {
+        if n < Self::SEQSIGWIT_KEEP_HEIGHTS {
+            return Err(StoreError::Layout(format!(
+                "prune-seqsigwit keep heights {n} is below {}",
+                Self::SEQSIGWIT_KEEP_HEIGHTS
+            )));
+        }
+        self.seqsigwit_keep_heights
+            .store(n, AtomicOrdering::Release);
+        Ok(())
+    }
 
     pub fn apply_prune_seqsigwit_tip(&self) -> Result<(), QueryError> {
         self.prune_seqsigwit_below(self.tip_height())
     }
 
-    /// Keep the last [`Self::SEQSIGWIT_KEEP_HEIGHTS`] heights at or below `tip`.
+    /// Keep the last [`Self::seqsigwit_keep_heights`] heights at or below `tip`.
+    /// A larger depth does not lower a watermark that already dropped witness.
     pub fn prune_seqsigwit_below(&self, tip: Option<Height>) -> Result<(), QueryError> {
         if !self.prune_seqsigwit() {
             return Ok(());
@@ -1619,12 +1814,13 @@ impl Query {
         let Some(tip) = tip else {
             return Ok(());
         };
-        // Tip 287 is heights 0..=287: the whole keep window, nothing dropped.
-        // Tip 288 is one past that, so height 0 is gone and the watermark is 0.
-        if tip.0 < Self::SEQSIGWIT_KEEP_HEIGHTS {
+        let keep = self.seqsigwit_keep_heights();
+        // Tip `keep - 1` is heights 0..=keep-1: the whole window, nothing dropped.
+        // Tip `keep` drops height 0 and the watermark is 0.
+        if tip.0 < keep {
             return Ok(());
         }
-        let next = tip.0 - Self::SEQSIGWIT_KEEP_HEIGHTS;
+        let next = tip.0 - keep;
         // A shorter fork must not ask for a spill that was already deleted.
         // Once a height is dropped it stays dropped.
         if self.pruneheight().is_some_and(|ph| next < ph.0) {
