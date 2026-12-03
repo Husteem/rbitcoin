@@ -729,6 +729,11 @@ fn load_ovf<const W: usize, R>(
 ///   unsynced tail never holds one: such a create's own synced row is in the
 ///   prefix, so a row an earlier cut left repeats a kept key or belongs to a
 ///   create with no overflow slot.
+///
+/// The scope is lost pages, not changed bytes. A synced key that reads the
+/// next kept row's key, or a last row whose key reads a later compact
+/// create's, passes: the slots below `last_kept` are not read, since that
+/// would read every locator slot below the floor on each open.
 pub(crate) fn refuse_ovf_hole(
     loc: &TableFile,
     kept: &[u64],

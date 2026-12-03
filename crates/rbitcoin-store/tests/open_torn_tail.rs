@@ -363,7 +363,9 @@ fn lost_last_synced_overflow_page_refuses() {
 }
 
 /// Row 100's key reads 300, the floor: the prefix ends on it, and the rows
-/// it lost come after it.
+/// it lost come after it. Only the dropped rows between it and the floor
+/// show the loss; a key that reads the very next row's passes (see
+/// `refuse_ovf_hole`).
 #[test]
 fn synced_overflow_key_damaged_upward_refuses() {
     lost_synced_overflow_refuses(|ovf| {
