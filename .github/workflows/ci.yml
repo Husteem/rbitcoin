@@ -199,7 +199,7 @@ jobs:
       - name: runner headroom
         run: |
           df -h /dev/shm && free -m
-          lscpu | grep -E '^(Model name|CPU\(s\)):'
+          lscpu | grep -E '^(Model name|CPU\(s\)):' || true
       - name: rustup llvm-tools-preview
         run: |
           rustup toolchain install --no-self-update

@@ -83,6 +83,16 @@ assert_ok "timing mode appends --report-time after the caller's args" \
 assert_ok "timing mode logs stdout under the crate and binary name" \
   grep -qx 'test a::b ... ok <0.250s>' "$TIMES/rbitcoin-x--suite-0123456789abcdef.log"
 
+# A child the binary leaves behind keeps its stdout open. The runner must
+# return when the binary exits, not when that child does.
+HOLD="$WORK/suite-holdsstdout0000"
+printf '#!/usr/bin/env bash\nsleep 20 &\necho "test a ... ok <0.001s>"\n' >"$HOLD"
+chmod +x "$HOLD"
+start=$SECONDS
+RBTC_TEST_TIMES_DIR="$TIMES" CARGO_PKG_NAME=rbitcoin-x \
+  RBTC_TEST_TMPFS="$BASE" RBTC_TEST_TMPFS_MIN_MB=0 "$RUN" "$HOLD" >/dev/null
+assert_ok "timing mode returns when the binary exits" test $((SECONDS - start)) -lt 10
+
 rc=0
 SEEN_ARGS="$WORK/args" env -u RUSTC_BOOTSTRAP -u RBTC_TEST_TIMES_DIR \
   RBTC_TEST_TMPFS="$BASE" RBTC_TEST_TMPFS_MIN_MB=0 "$RUN" "$BIN" --exact x >/dev/null || rc=$?

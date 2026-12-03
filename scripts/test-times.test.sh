@@ -22,6 +22,7 @@ test accept::fast ... ok <0.010s>
 test accept::slow ... ok <2.500s>
 test accept::skipped ... ignored
 test accept::broken ... FAILED <0.300s>
+test accept::panics - should panic ... ok <0.050s>
 some captured line that is not a result
 test result: FAILED. 2 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 2.51s
 EOF
@@ -39,11 +40,13 @@ assert_ok "TSV row names the crate, the binary without its hash, and the time" \
   grep -qxF "$(printf 'rbitcoin-store\tsuite\taccept::slow\t2.500\tok')" "$TSV"
 assert_ok "a failed test keeps its time" \
   grep -qxF "$(printf 'rbitcoin-store\tsuite\taccept::broken\t0.300\tFAILED')" "$TSV"
+assert_ok "a should_panic test is named without the suffix" \
+  grep -qxF "$(printf 'rbitcoin-store\tsuite\taccept::panics\t0.050\tok')" "$TSV"
 assert_ok "an ignored test has no row" bash -c '! grep -q skipped "$1"' _ "$TSV"
-assert_ok "TSV has one row per timed test" test "$(wc -l <"$TSV")" -eq 5
+assert_ok "TSV has one row per timed test" test "$(wc -l <"$TSV")" -eq 6
 assert_ok "summary lists the slowest test first" \
   bash -c 'sed -n "/^#### Slowest/,\$p" "$1" | grep -m1 "::" | grep -q "accept::slow"' _ "$MD"
-assert_ok "summary totals each crate" grep -q 'rbitcoin-store | 3 | 2.8' "$MD"
+assert_ok "summary totals each crate" grep -q 'rbitcoin-store | 4 | 2.9' "$MD"
 
 assert_fail "summarize fails when no test was timed" \
   python3 "$PY" summarize "$WORK/empty" --tsv "$WORK/none.tsv"

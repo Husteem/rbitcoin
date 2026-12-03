@@ -45,8 +45,10 @@ fi
 if [[ -n "${RBTC_TEST_TIMES_DIR:-}" ]]; then
   mkdir -p "$RBTC_TEST_TIMES_DIR" || exit 125
   log="$RBTC_TEST_TIMES_DIR/${CARGO_PKG_NAME:-unknown}--$(basename "$1").log"
-  RUSTC_BOOTSTRAP=1 "$@" -Z unstable-options --report-time | tee -a "$log"
-  exit "${PIPESTATUS[0]}"
+  # Process substitution, not a pipe: bash does not wait on tee, so a child
+  # the binary leaves holding stdout cannot hold this runner open.
+  RUSTC_BOOTSTRAP=1 "$@" -Z unstable-options --report-time > >(tee -a "$log")
+  exit $?
 fi
 
 "$@"

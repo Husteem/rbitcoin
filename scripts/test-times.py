@@ -26,7 +26,8 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-RESULT = re.compile(r"^test (\S+) \.\.\. (ok|FAILED)\s+<([0-9.]+)s>\s*$")
+# `#[should_panic]` tests print `test name - should panic ... ok <t>`.
+RESULT = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED)\s+<([0-9.]+)s>\s*$")
 LOG_NAME = re.compile(r"^(?P<crate>.+?)--(?P<binary>.+?)(-[0-9a-f]{16})?\.log$")
 HEADER = ("crate", "binary", "test", "seconds", "result")
 
