@@ -605,7 +605,7 @@ App `ServeLimits` always on (same model as Electrum).
 | Blocks list | done | `/blocks`, `/blocks/:start_height` (10 summaries, newest-first) |
 | Block | done | `/block/:hash` JSON, `/raw`, `/status`, `/header`, `/txids`, `/txid/:i`, `/txs[/:start]` and `/txs/summary` serve a block. Details follow. |
 | Tx | done | `/tx/:txid`, `/hex`, `/raw`, `/status`, `/merkle-proof`, `/merkleblock-proof` and `/outspend(s)` serve a transaction. Details follow. |
-| Output by position | done | `/block-height/:height/tx/:index`, `/out/:vout`, `/tx/:txid/out/:vout` and `POST /block-heights/txs/outs` serve a confirmed output. Details follow. |
+| Output by position | done | `GET /block-height/:height/tx/:index` returns the confirmed transaction. `/out/:vout`, `/tx/:txid/out/:vout` and `POST /block-heights/txs/outs` return one confirmed output. Details follow. |
 | Address / scripthash | done | `/address/`, `/scripthash/`, `/utxo`, `/txs`, `/txs/mempool`, `/txs/chain` and `/txs/summary` serve an address or scripthash. Details follow. |
 | `/txs/summary` | dialect | `/txs/summary` serves compact confirmed history. Details follow. |
 | `/block/:hash/txs/summary` | dialect | `/block/:hash/txs/summary` serves one compact row per block tx. Details follow. |
@@ -834,7 +834,7 @@ The public routes on the socket keep the cap.
 An unused scripthash such as 64 zeros is 200 with zero counters, so a client can probe for the route.
 `GET /internal/address/:address/history` and `GET /internal/scripthash/:hash/history` are served.
 `:hash` is `sha256(scriptPubKey)` hex in digest order, not Electrum's reversed scripthash, same as public `/scripthash/:hash`.
-Every confirmed tx of the script is a JSON array of `{"tx_hash", "height"}`, Electrum `get_history` rows and order: height, then txid bytes.
+The body is one JSON array of `{"tx_hash", "height"}` objects, one object per confirmed transaction. Order is Electrum `get_history`: height, then txid bytes.
 There is one row per confirmed instance, so a BIP30 duplicate coinbase is listed at both heights, as the stats' `tx_count` counts it, where `get_history` keeps only the first.
 The route accepts `?asof=` and the stats' chain-tip headers.
 It has no mempool rows.
