@@ -60,8 +60,12 @@ of every such run, plus every still-open line the merged through pull
 for that floor lists. A line stays on that list until a later pull
 records it as deleted, already gone, or pinned. A runner shutdown
 (exit 143) does not publish; do not invent those lines from a partial
-job log. If the user names a floor, use that. If no merged kill names
-a run id, stop and say so.
+job log. `mutants-a` and `mutants-b` share one run id, and `mutants-b`
+starts only after `mutants-a` has published. Do not read that run into
+the batch, and do not open its through pull, until the workflow run
+has finished and `missed.txt` has both phase blocks. A floor recorded
+on phase 1 alone drops phase 2. If the user names a floor, use that.
+If no merged kill names a run id, stop and say so.
 
 Read the lines against current `origin/master`.
 
@@ -124,9 +128,10 @@ as already gone, deleted, pinned, or still open. Already gone means
 the operator text is not in the file. A test that leaves the text in
 place is pinned, by test name, not already gone. A still-open line
 names the path, the operator, and the run id, and the next kill
-includes it. Until that pull merges, remaining work is the batch
-lines no merged piece names. Do not redo a line a merged piece already
-names.
+includes it. Until that pull merges, remaining work is any batch
+line that is not still deleted, already gone, or pinned on current
+master. A merged piece that was reverted does not keep its line
+closed: the operator text and the test have to still be on master.
 
 The test pull names the lines it pins and the count of lines still
 open. The deletion pull names the lines it deletes. Each type pull
