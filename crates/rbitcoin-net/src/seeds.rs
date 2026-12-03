@@ -516,6 +516,14 @@ impl AddrMan {
         self.retain_dialable();
     }
 
+    /// Apply startup reachability before pruning any restored overlay rows.
+    pub fn set_reachable_networks(&mut self, nets: &[OnlyNet]) {
+        self.onion_reachable = nets.contains(&OnlyNet::Onion);
+        self.i2p_reachable = nets.contains(&OnlyNet::I2p);
+        self.cjdns_reachable = nets.contains(&OnlyNet::Cjdns);
+        self.retain_dialable();
+    }
+
     pub fn set_onion_reachable(&mut self, on: bool) {
         self.onion_reachable = on;
         self.retain_dialable();
@@ -545,7 +553,9 @@ impl AddrMan {
 
     #[doc(hidden)]
     pub fn dialable(&self, addr: NetAddr) -> bool {
-        !matches!(addr, NetAddr::Name { .. }) && self.reachable(OnlyNet::of(addr))
+        !matches!(addr, NetAddr::Name { .. })
+            && !matches!(addr, NetAddr::I2p { port, .. } if port != 0)
+            && self.reachable(OnlyNet::of(addr))
     }
 
     #[doc(hidden)]

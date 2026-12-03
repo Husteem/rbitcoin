@@ -7332,12 +7332,14 @@ async fn read_peer_version_v2_drops_non_handshake_by_command() {
         inbound_connect_and_handshake(
             server_early,
             Magic::REGTEST,
-            bind_addr,
-            their_early,
+            rbitcoin_net::peers::PeerEndpoint {
+                addr: their_early,
+                net: rbitcoin_net::NetAddr::from_socket(their_early),
+                addrbind: rbitcoin_net::NetAddr::from_socket(bind_addr),
+            },
             0,
             "/rbitcoin:test/",
             &peers_early,
-            bind_addr,
         )
         .await
     });
@@ -7379,12 +7381,14 @@ async fn read_peer_version_v2_drops_non_handshake_by_command() {
         inbound_connect_and_handshake(
             server,
             Magic::REGTEST,
-            bind_addr,
-            their,
+            rbitcoin_net::peers::PeerEndpoint {
+                addr: their,
+                net: rbitcoin_net::NetAddr::from_socket(their),
+                addrbind: rbitcoin_net::NetAddr::from_socket(bind_addr),
+            },
             0,
             "/rbitcoin:test/",
             &peers_ok,
-            bind_addr,
         )
         .await
     });
@@ -8961,10 +8965,7 @@ fn inbound_netgroup_is_fixed_at_accept() {
         c.netgroup(),
         "a different /16 is another group"
     );
-    assert_eq!(
-        a.netgroup(),
-        rbitcoin_net::eviction::eviction_netgroup(a.addr)
-    );
+    assert_eq!(a.netgroup(), rbitcoin_net::netgroup::netgroup(a.addr, None));
 }
 
 const ORDINARY_BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8333);
@@ -9365,7 +9366,7 @@ fn evicted_netgroup_waits_less_than_a_day_and_the_set_is_capped() {
     let peers = rbitcoin_net::peers::PeerHub::new();
     let now = 1_800_000_000u64;
     peers.set_mock_now(now);
-    let group = rbitcoin_net::eviction::eviction_netgroup("8.8.1.1:1".parse().unwrap());
+    let group = rbitcoin_net::netgroup::netgroup("8.8.1.1:1".parse().unwrap(), None);
     peers.note_slot_evict(group);
     let same = "8.8.9.9:8333".parse().unwrap();
     assert!(
@@ -9389,10 +9390,10 @@ fn evicted_netgroup_waits_less_than_a_day_and_the_set_is_capped() {
         let a = (i / 256) as u8;
         let b = (i % 256) as u8;
         let slot = std::net::SocketAddr::from(([a, b, 1, 1], 1));
-        peers.note_slot_evict(rbitcoin_net::eviction::eviction_netgroup(slot));
+        peers.note_slot_evict(rbitcoin_net::netgroup::netgroup(slot, None));
     }
     let overflow = std::net::SocketAddr::from(([255, 255, 1, 1], 1));
-    peers.note_slot_evict(rbitcoin_net::eviction::eviction_netgroup(overflow));
+    peers.note_slot_evict(rbitcoin_net::netgroup::netgroup(overflow, None));
     assert!(
         peers.inbound_discouraged(overflow, ORDINARY_BIND),
         "a new netgroup past the cap is stored"
@@ -9404,7 +9405,7 @@ fn evicted_netgroup_waits_less_than_a_day_and_the_set_is_capped() {
     );
     peers.set_mock_now(now + 100);
     let refreshed = std::net::SocketAddr::from(([0, 1, 1, 1], 1));
-    peers.note_slot_evict(rbitcoin_net::eviction::eviction_netgroup(refreshed));
+    peers.note_slot_evict(rbitcoin_net::netgroup::netgroup(refreshed, None));
     peers.set_mock_now(now + 600);
     assert!(
         peers.inbound_discouraged(refreshed, ORDINARY_BIND),
@@ -14522,12 +14523,14 @@ mod peer_session_pins {
                 inbound_connect_and_handshake(
                     stream,
                     magic,
-                    our,
-                    their,
+                    rbitcoin_net::peers::PeerEndpoint {
+                        addr: their,
+                        net: rbitcoin_net::NetAddr::from_socket(their),
+                        addrbind: rbitcoin_net::NetAddr::from_socket(our),
+                    },
                     0,
                     "/rbitcoin:test/",
                     &peers_task,
-                    our,
                 )
                 .await
             });

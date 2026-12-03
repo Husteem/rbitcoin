@@ -2218,7 +2218,7 @@ fn self_announce_nets(peer: &rbitcoin_net::peers::LivePeer) -> Vec<&'static str>
 }
 
 #[test]
-fn implicit_tor_and_sam_announce_only_on_their_own_listeners() {
+fn native_i2p_and_tor_announce_on_logical_networks() {
     use rbitcoin_net::net_permissions::NetPermTable;
     use rbitcoin_net::peers::PeerConnType::Inbound;
     use rbitcoin_net::NetAddr;
@@ -2232,54 +2232,44 @@ fn implicit_tor_and_sam_announce_only_on_their_own_listeners() {
         "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion".into(),
         18444,
     );
-    peers.set_overlay_loopback_forward(true);
-    let tor = "127.0.0.1:18445".parse().unwrap();
-    let localhost = "127.0.0.1:18444".parse().unwrap();
-    peers.set_net_perms(NetPermTable {
-        onion_bind: Some(tor),
-        onion_bind_is_implicit: true,
-        ..Default::default()
-    });
-    let loopback = "127.0.0.1:51000".parse().unwrap();
-    let sam = overlay_peer_at(&peers, loopback, Inbound, Some(localhost));
-    assert!(sam.take_local_addr_due(1_000).is_none());
-    assert!(self_announce_nets(&sam).is_empty());
-
-    peers.set_p2p_i2p(NetAddr::I2p {
+    let local_i2p = NetAddr::I2p {
         dest: [0x11; 32],
         port: 0,
-    });
-    assert_eq!(self_announce_nets(&sam), ["i2p"]);
-    for bind in ["127.0.0.1:18446", "127.0.0.2:18444"] {
-        let direct = overlay_peer_at(&peers, loopback, Inbound, Some(bind.parse().unwrap()));
-        assert!(self_announce_nets(&direct).is_empty(), "{bind}");
-    }
-
-    let wildcard = overlay_peer_at(
-        &peers,
-        NetAddr::from_socket("[::ffff:127.0.0.1]:51000".parse().unwrap()),
-        Inbound,
-        Some("[::]:18444".parse().unwrap()),
-    );
-    assert!(wildcard.take_local_addr_due(1_000).is_none());
-    assert_eq!(self_announce_nets(&wildcard), ["i2p"]);
-
-    let tor_peer = overlay_peer_at(&peers, loopback, Inbound, Some(tor));
-    assert_eq!(self_announce_nets(&tor_peer), ["onion"]);
-    assert_eq!(tor_peer.snapshot(1_000).network, "onion");
-
-    // Disjoint binds can share a port. SAM's IPv4 localhost target may
-    // resolve to the marked socket in that case, so neither identity is safe.
-    for onion_bind_is_implicit in [false, true] {
+    };
+    peers.set_p2p_i2p(local_i2p);
+    let tor = "127.0.0.1:18445".parse().unwrap();
+    let localhost = "127.0.0.1:18444".parse().unwrap();
+    let loopback = "127.0.0.1:51000".parse().unwrap();
+    for onion_bind in [tor, localhost] {
         peers.set_net_perms(NetPermTable {
-            onion_bind: Some(localhost),
-            onion_bind_is_implicit,
+            onion_bind: Some(onion_bind),
+            onion_bind_is_implicit: true,
             ..Default::default()
         });
-        let shared = overlay_peer_at(&peers, loopback, Inbound, Some(localhost));
-        assert!(self_announce_nets(&shared).is_empty());
-        assert_eq!(shared.snapshot(1_000).network, "not_publicly_routable");
+        let native = overlay_peer(
+            &peers,
+            NetAddr::I2p {
+                dest: [0x22; 32],
+                port: 0,
+            },
+            Inbound,
+        );
+        assert_eq!(self_announce_nets(&native), ["i2p"]);
+        assert_eq!(native.snapshot(1_000).network, "i2p");
+        let tor_peer = overlay_peer_at(&peers, loopback, Inbound, Some(onion_bind));
+        assert_eq!(self_announce_nets(&tor_peer), ["onion"]);
+        assert_eq!(tor_peer.snapshot(1_000).network, "onion");
     }
+    peers.set_net_perms(NetPermTable {
+        onion_bind: Some(tor),
+        ..Default::default()
+    });
+    let wallet = overlay_peer_at(&peers, loopback, Inbound, Some(localhost));
+    assert_eq!(
+        self_announce_nets(&wallet),
+        ["ipv4"],
+        "I2P does not reclassify local TCP peers"
+    );
 }
 
 /// Onion, I2P and `--external-ip` all set. Each link announces only the
@@ -2309,7 +2299,6 @@ fn self_announce_stays_on_the_link_network() {
             peers.set_p2p_onion(onion.host_str(), onion.port());
         }
         if with_i2p {
-            peers.set_overlay_loopback_forward(true);
             peers.set_p2p_i2p(i2p);
         }
         peers
@@ -2318,11 +2307,17 @@ fn self_announce_stays_on_the_link_network() {
     let out = rbitcoin_net::peers::PeerConnType::OutboundFullRelay;
     let inbound = rbitcoin_net::peers::PeerConnType::Inbound;
     let starting = hub_with(true, false);
-    starting.set_overlay_loopback_forward(true);
-    let starting_peer = overlay_peer(&starting, loopback_inbound, inbound);
+    let starting_peer = overlay_peer(
+        &starting,
+        rbitcoin_net::NetAddr::I2p {
+            dest: [0x44; 32],
+            port: 0,
+        },
+        inbound,
+    );
     assert!(
         starting_peer.take_local_addr_due(1_000).is_none(),
-        "SAM ingress cannot announce a clearnet address while starting"
+        "native I2P cannot announce a clearnet address while starting"
     );
     assert!(self_announce_nets(&starting_peer).is_empty());
     starting.set_p2p_i2p(i2p);
@@ -2363,7 +2358,7 @@ fn self_announce_stays_on_the_link_network() {
     );
     assert_eq!(
         self_announce_nets(&overlay_peer(&peers, loopback_inbound, inbound)),
-        ["i2p"]
+        ["ipv4"]
     );
 
     let tor_only = hub_with(true, false);
@@ -2397,7 +2392,7 @@ fn self_announce_stays_on_the_link_network() {
     let i2p_only = hub_with(false, true);
     assert_eq!(
         self_announce_nets(&overlay_peer(&i2p_only, loopback_inbound, inbound)),
-        ["i2p"]
+        ["ipv4"]
     );
     assert_eq!(
         self_announce_nets(&overlay_peer(&i2p_only, clearnet_peer, out)),
@@ -2665,10 +2660,8 @@ fn external_onion_withholds_self_announcements_on_shared_loopback() {
     });
     assert!(inbound().take_local_addr_due(1_000).is_none());
     assert!(inbound().take_self_announce_msg().is_none());
-    let socket = loopback.socket_addr().unwrap();
-    assert!(peers.permission_strings(socket, true, socket).is_empty());
+    assert!(inbound().snapshot(1_000).permissions.is_empty());
 
-    peers.set_overlay_loopback_forward(true);
     peers.set_p2p_i2p(rbitcoin_net::NetAddr::I2p {
         dest: [0x11; 32],
         port: 0,
@@ -2760,10 +2753,9 @@ fn marked_tor_listener_announces_the_public_onion() {
         dest: [0x11; 32],
         port: 0,
     };
-    peers.set_overlay_loopback_forward(true);
     peers.set_p2p_i2p(i2p);
     assert_eq!(announce(tor_bind), public.parse().unwrap());
-    assert_eq!(announce(normal_bind), i2p);
+    assert_eq!(announce(normal_bind), ip.parse().unwrap());
 }
 
 #[test]
@@ -2819,7 +2811,6 @@ fn a_down_onion_is_not_advertised_but_stays_our_own() {
         "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion:8333"
             .parse()
             .unwrap();
-    let loopback_inbound = rbitcoin_net::NetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], 51000)));
     let out = rbitcoin_net::peers::PeerConnType::OutboundFullRelay;
     let inbound = rbitcoin_net::peers::PeerConnType::Inbound;
     let tor_wallet: rbitcoin_net::NetAddr =
@@ -2829,7 +2820,6 @@ fn a_down_onion_is_not_advertised_but_stays_our_own() {
     let external_onion = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion";
     let peers = rbitcoin_net::peers::PeerHub::new();
     peers.set_p2p_onion(onion.host_str(), onion.port());
-    peers.set_overlay_loopback_forward(true);
     peers.set_p2p_i2p(i2p);
     peers.set_tor_wallet_onion(tor_wallet.host_str(), tor_wallet.port());
     peers.set_listen_port(50002);
@@ -2857,7 +2847,14 @@ fn a_down_onion_is_not_advertised_but_stays_our_own() {
         "a down wallet onion is still filtered from address replies"
     );
     assert_eq!(
-        self_announce_nets(&overlay_peer(&peers, loopback_inbound, inbound)),
+        self_announce_nets(&overlay_peer(
+            &peers,
+            rbitcoin_net::NetAddr::I2p {
+                dest: [0x44; 32],
+                port: 0
+            },
+            inbound
+        )),
         ["i2p"],
         "the I2P announcement continues while native Tor is down"
     );

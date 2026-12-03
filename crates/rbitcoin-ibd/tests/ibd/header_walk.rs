@@ -147,6 +147,7 @@ fn slot(id: usize) -> (PeerSlot, mpsc::UnboundedReceiver<PeerCmd>) {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 9, 0, id as u8)), 8333);
     (
         PeerSlot {
+            rpc_id: None,
             id,
             addr,
             net: rbitcoin_net::NetAddr::from_socket(addr),

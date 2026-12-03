@@ -82,7 +82,7 @@ Clean smoke:
 | `--tor-control-cookie PATH` | `tor_control_cookie=` | `/run/tor/control.authcookie` when `--tor-control` is set and password is unset |
 | `--tor-control-password PASS` | `tor_control_password=` | unset — cookie AUTH unless set |
 | `--i2p-sam [HOST:PORT]` | `i2p_sam=` | unset — no SAM; omit ADDR → `127.0.0.1:7656` |
-| `--i2p-accept-incoming` | `i2p_accept_incoming=` | **off** — persist `{datadir}/i2p/p2p.priv` and STREAM FORWARD to the P2P bind |
+| `--i2p-accept-incoming` | `i2p_accept_incoming=` | **off** — native SAM acceptance with persistent `{datadir}/i2p/p2p.priv`; works with `--listen=0` and requires positive inbound capacity |
 | `--milestone HEIGHT` | `milestone=` | mainnet anchor at 966143; testnet3 anchor at 5128859; signet 0; testnet4 0; testnet5 0; explicit height is height-only |
 | `--max-outbound N` | `max_outbound=` | 16 live download peers |
 | `--max-inbound N` | `max_inbound=` | 200 inbound sessions. Peers that relay transactions hold at most half; the rest are for block-relay-only peers. **0** = no inbound slots (outbound-only) |
@@ -134,7 +134,7 @@ Clean smoke:
 | `--always-relay` | `always_relay=` | off — always announce inbound txs |
 | `--relay` | `relay=` | off — permit tx relay to inbound while `--blocks-only` |
 | `--net-permission SPEC` | `net_permission=` | empty — repeatable CIDR grant (`noban@1.2.3.4`, `noban@::1`, `noban@2001:db8::/32`, bare IP, …) |
-| `--net-permission-bind SPEC` | `net_permission_bind=` | empty — repeatable bind grant (`noban@127.0.0.1:8333`). `v1` (not Core) takes plain v1 P2P on that listener for a local wallet indexer: `v1,noban@127.0.0.1:8335`. It needs its own port, not the `--listen`, `--electrum-listen`, or `--esplora-listen` port, because those listeners can receive forwarded Tor or I2P traffic. The address must be loopback, RFC 1918, 100.64/10, or `fd00::/8`; prefer loopback, since v1 is plaintext and another address is reachable from its whole network. With `--listen=0` the v1 bind is the only listener and keeps `--max-inbound`; a v1 grant left without its listener, or with `--max-inbound 0`, fails at start. `--net-permission` refuses `v1` |
+| `--net-permission-bind SPEC` | `net_permission_bind=` | empty — repeatable bind grant (`noban@127.0.0.1:8333`). `v1` (not Core) takes plain v1 P2P on that listener for a local wallet indexer: `v1,noban@127.0.0.1:8335`. It needs its own port, not the `--listen`, `--electrum-listen`, or `--esplora-listen` port, because those ports serve other protocols or can receive forwarded Tor traffic. The address must be loopback, RFC 1918, 100.64/10, or `fd00::/8`; prefer loopback, since v1 is plaintext and another address is reachable from its whole network. With `--listen=0` the v1 bind is the only listener and keeps `--max-inbound`; a v1 grant left without its listener, or with `--max-inbound 0`, fails at start. `--net-permission` refuses `v1` |
 | `--net-permission-relay[=0\|1]` | `net_permission_relay=` | **on** — implicit relay on a bare CIDR grant |
 | `--net-permission-force-relay[=0\|1]` | `net_permission_force_relay=` | **off** — implicit forcerelay on a bare CIDR grant |
 | `--limit-cluster-count N` | `limit_cluster_count=` | unset — hub default |
@@ -243,11 +243,8 @@ be combined with `--listen-onion`.
 A self-announce carries only the address of the link's own network. The
 onion goes to `.onion` peers and to outbound dials through `--proxy`.
 The native onion also goes to peers on the marked Tor listener. The I2P
-destination goes to I2P peers and to forwarded loopback inbound on the
-ordinary listener once SAM has published it. With an automatic native Tor
-listener, only the SAM target receives the I2P announcement. If both
-forwarders target the same marked socket, its loopback peers receive no
-self-announcement. A clearnet `--external-ip` goes
+destination goes to regular I2P peers once native incoming acceptance is
+ready, including with `--listen=0`. A clearnet `--external-ip` goes
 to direct clearnet peers, preferring the link's own IP family (IPv4 or IPv6)
 before falling back to the other, and an `fc00::/8` address (`--external-ip` or the
 CJDNS listen) only to CJDNS peers. An explicit port overrides the default
@@ -256,9 +253,12 @@ clearnet `--external-ip`, a direct outbound clearnet peer is told the IP
 it reports reaching us at, with the listen port. If an external onion
 may share a loopback listener, inbound peers there receive no self-announcement.
 Neither a `getaddr` reply nor `addrv2` relay passes on the
-node's own onions (P2P and wallet), I2P, CJDNS or `--external-ip`
-addresses when a peer gossips them back, nor the last eight peer-reported
-addresses it announced (each at the listen port only).
+node's own onions (P2P and wallet), recognized P2P I2P destinations,
+CJDNS or `--external-ip` addresses when a peer gossips them back, nor the
+last eight peer-reported addresses it announced (each at the listen port
+only). I2P filtering covers currently owned transient P2P destinations and,
+when SAM is configured, a valid saved persistent P2P identity even with incoming
+disabled. With SAM disabled, that saved identity is not loaded for filtering.
 
 With discovery and P2P listening enabled, rbitcoin announces the first
 configured external onion ahead of its built-in onion on eligible Tor
@@ -272,9 +272,7 @@ use `listen=127.0.0.1:8334=onion`. On a container bridge, a forwarder with
 source IP `10.0.3.1` could connect to a node using `listen=10.0.3.2:8334=onion`.
 Restrict access to the marked listener to the Tor forwarder. For a
 non-loopback bind, enforce this restriction with a firewall or network policy.
-Inbound I2P uses a separate primary P2P listener reachable at `127.0.0.1`.
-With an implicit native Tor listener and `--no-listen`, SAM gets a separate
-ephemeral loopback listener.
+Native P2P I2P uses SAM streams directly and does not use a TCP callback listener.
 Source-IP permission rules skip the marked listener. Bind grants apply to
 an explicit `=onion` listener when configured. The automatic Tor listener
 receives no bind grants. Inbound peers on the marked listener do
@@ -282,25 +280,24 @@ not trigger IP discouragement or eviction group cooldowns. Every listener
 enforces existing refusals for the exact TCP source IP. Only ordinary
 listeners enforce eviction group cooldowns at admission.
 Inbound loopback skips source-IP grants, including
-`noban,relay,download@127.0.0.1`, when `--i2p-accept-incoming` is on or when
-an onion `--external-ip` has no explicit `=onion` bind. A
+`noban,relay,download@127.0.0.1`, when an onion `--external-ip` has no
+explicit `=onion` bind. A
 `--net-permission-bind` on that loopback port keeps them, and it applies
 them to every inbound peer on that listener, including a forwarded onion
-or I2P peer. Put the wallet grant on a listener the forwarder does not
+peer. Put the wallet grant on a listener the forwarder does not
 use. An onion `--external-ip` with no explicit `=onion` bind also withholds
 self-announcements from that loopback peer.
 
 Before upgrading, check where any separately managed Tor service forwards
 P2P traffic. Peers forwarded to ordinary loopback can receive the source-IP
 grants intended for local peers if rbitcoin has no configured external
-onion and SAM inbound is off. As part of the upgrade, move that forward to
+onion. As part of the upgrade, move that forward to
 an explicit `=onion` listener and keep wallet grants on a separate ordinary
 listener.
 
 Unfinished handshakes on the marked listener use the shared `--max-inbound`
 limit and the normal handshake timeout. So do loopback handshakes on the
-other P2P listeners with `--i2p-accept-incoming` or with an onion
-`--external-ip` and no explicit `=onion` bind:
+other P2P listeners with an onion `--external-ip` and no explicit `=onion` bind:
 every forwarded peer arrives from the forwarder's address. A `v1` wallet
 bind keeps the per-IP limit. Those peers also skip the ten-minute netgroup wait after an
 inbound eviction, as on the marked listener. Other TCP sources allow up to
@@ -341,31 +338,80 @@ Electrum or Esplora onion asked for while tor is away is added on reconnect; onl
 a refusal from tor (or a bad key file) is an error.
 
 `--i2p-sam [HOST:PORT]` talks to **system i2pd** SAM v3 (not SOCKS, not Arti).
-Omit ADDR for `127.0.0.1:7656`. Failed HELLO / `SESSION CREATE` is a start
-error. `session_create_line` does not set tunnel length. The router default
-applies. A stock i2pd uses three hops. Unset: I2P rows may still load from `peers` v2 but are not dialed.
-`--only-net i2p` without `--i2p-sam` is a start error. `--i2p-accept-incoming`
-creates a persistent local destination (`{datadir}/i2p/p2p.priv`, 0600) and
-`STREAM FORWARD`s to the P2P bind. `--electrum-i2p` and `--esplora-i2p` give
-that wallet listener its own destination and forward (`i2p/electrum.priv`,
-`i2p/esplora.priv`); they need `--i2p-sam`, not `--i2p-accept-incoming`, and
-the same `127.0.0.1` reach as the onion switches. The P2P destination is published as
-`{52}.b32.i2p:0` (SAM 3.1 has no ports; Core refuses any other I2P port)
-on `getnetworkinfo.localaddresses` and in addrv2, including with
-`--no-discover`. SAM needs an ordinary P2P listener. With `--listen=0`
-and an implicit native Tor listener, rbitcoin opens a separate loopback
-listener for SAM. An explicit `=onion` bind reserves that socket for Tor
-and requires a separate `--listen` address for SAM. NixOS:
-`services.rbitcoin.i2p.sam` / `i2p.acceptIncoming`; the unit `After`/`Wants`
-`i2pd.service` when SAM is set. Do not start i2pd from this module.
-If i2pd closes a SAM session (for example it restarts), or a dial gets a reply
-that the session is gone, the node rebuilds that session with the same
-destination and forward. Until it is back the P2P destination is not announced
-or listed in `getnetworkinfo.localaddresses`, but it stays an own address. A
-failed rebuild, or a rebuilt session that drops again soon, is tried again
-1 s later, then 1 s longer each time up to 300 s, as Core's I2P accept loop
-does. The wait starts again at 1 s only after a session stayed up for 300 s.
-This covers the P2P session and the Electrum and Esplora sessions.
+Omit ADDR for `127.0.0.1:7656`. Native P2P uses SAM 3.1 and destination port 0
+only, aligned with the Bitcoin Core reference below. Wallet forwarding retains
+SAM 3.1–3.3 negotiation. The client answers control keepalives during setup and
+session use. Failure diagnostics retain
+result codes without raw router replies, which can contain private keys.
+Tunnel length stays at the router's setting (three hops on stock i2pd).
+Without SAM, I2P rows can load from the peer book but are not dialed.
+`--only-net i2p` without `--i2p-sam` is a start error.
+
+`--i2p-accept-incoming` is opt-in. It persists `{datadir}/i2p/p2p.priv` (0600)
+and accepts P2P streams directly through SAM. It works with `--listen=0` and
+needs no ordinary or marked Tor TCP listener. Explicit incoming with
+`--max-inbound 0` is rejected. Accepted peers use authenticated I2P local and
+remote destinations for admission, permissions and ordinary peer RPC;
+the SAM router's loopback address does not grant them local permissions.
+I2P catch-up peers also appear in ordinary peer RPC before and after the
+Bitcoin handshake, with logical endpoints and permissions. Connection totals
+count each reported catch-up peer once. RPC ping and disconnect reach that
+same connection, and traffic counters include its actual wire messages.
+Eligible catch-up peers receive the persistent self-announcement through
+readiness loss and restoration, just as ordinary I2P peers do. Detailed
+synchronization, in-flight-block, fee and compact-block fields keep their
+existing default or unknown values; they are not full IBD telemetry.
+The existing persistent key is retained. The P2P session requests three
+inbound and three outbound tunnels; normal outgoing I2P connections use
+that same destination while incoming is enabled.
+
+Incoming setup and recovery run in the background, leaving ordinary RPC
+available while the router is absent or setting up a session. The persistent
+`{52}.b32.i2p:0` appears in `getnetworkinfo.localaddresses` and eligible
+ADDRV2 self-announcements only after the accept path is registered. This is
+independent of ordinary TCP listening and `--no-discover`. On readiness loss
+the address is withdrawn but remains recognized as own, including in recycled
+gossip. Recovery restores the same destination while `i2p/p2p.priv` remains
+available and unchanged. If that file is missing when a persistent SAM session
+is created, rbitcoin generates and saves a new destination, following
+[Bitcoin Core's missing-file behavior](https://github.com/bitcoin/bitcoin/blob/cc27c50e87f348c154512a15f53cd552d4cd8844/src/i2p.cpp#L432-L448).
+Other key-file read or parse errors fail that recovery attempt without
+replacing the file. A failed data socket checks control health; it does not
+by itself rotate the session. Incoming retries wait one second, then one second
+longer per failure up to 300 seconds, and reset after an accepted connection.
+Waiting for an incoming peer is normal.
+
+The `:0` above is the I2P destination port, not the SAM TCP port. SAM 3.1 has
+no source/destination port fields. [Bitcoin Core's referenced implementation](https://github.com/bitcoin/bitcoin/blob/cc27c50e87f348c154512a15f53cd552d4cd8844/src/i2p.cpp#L222-L232)
+negotiates SAM 3.1 and refuses nonzero I2P destination ports. rbitcoin follows
+that P2P policy: a nonzero peer port is rejected before contacting SAM, and
+`STREAM CONNECT` requests use SAM's default port 0. A bare valid
+`.b32.i2p` peer target also defaults to port 0, following
+[Core's network-specific default-port selection](https://github.com/bitcoin/bitcoin/blob/cc27c50e87f348c154512a15f53cd552d4cd8844/src/net.cpp#L3565-L3574).
+TCP, Tor and ordinary DNS targets retain the Bitcoin network's default port.
+
+With incoming disabled, each outgoing I2P connection owns a separate
+transient session with one inbound and one outbound tunnel. Its control
+session stays alive through the Bitcoin handshake and peer lifetime, and
+closes on connection failure, cancellation or disconnect. These transient
+destinations are not advertised as listening services. P2P SAM setup is lazy,
+so an unavailable router does not block ordinary RPC startup. With SAM configured,
+a valid saved persistent P2P identity remains excluded from learned addresses, GETADDR
+replies and relayed gossip even when incoming is disabled. It is not registered or
+advertised in that mode. If the saved file cannot be read or parsed, outgoing-only
+startup warns with its path and the cause, preserves the file, and continues
+without filtering that saved identity. Incoming-enabled startup refuses that
+file; it never silently replaces the destination.
+`--electrum-i2p` and `--esplora-i2p` retain their separate persistent
+destinations and `STREAM FORWARD` paths (`i2p/electrum.priv`,
+`i2p/esplora.priv`). They need `--i2p-sam`, not `--i2p-accept-incoming`, and
+the same `127.0.0.1` reach as the onion switches. Wallet sessions retain
+their existing recovery rule: rebuild the same destination
+and any forward, with the wait growing from 1 to 300 seconds and resetting
+after 300 seconds of uptime.
+
+NixOS: `services.rbitcoin.i2p.sam` / `i2p.acceptIncoming`; the unit
+`After`/`Wants` `i2pd.service` when SAM is set. Do not start i2pd from this module.
 
 `--cjdns-reachable` treats BIP155 `fc00::/8` as the kernel CJDNS overlay: dial
 with ordinary TCP (OS routing), advertise a `--listen` on that IPv6, keep

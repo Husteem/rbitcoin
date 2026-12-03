@@ -340,7 +340,7 @@ pub fn refusable_addr(
     let hub = s.peer_hub()?;
     if s.inbound
         && matches!(key, crate::peers::DiscourageKey::Ip(_))
-        && hub.onion_bind() == Some(s.addrbind)
+        && hub.onion_bind() == s.addrbind.socket_addr()
     {
         return None;
     }
@@ -1413,12 +1413,10 @@ pub fn inbound_handshake_limit(peer_timeout_secs: u64) -> Duration {
 pub async fn inbound_connect_and_handshake(
     stream: TcpStream,
     magic: Magic,
-    our_addr: SocketAddr,
-    their_addr: SocketAddr,
+    endpoint: crate::peers::PeerEndpoint,
     start_height: i32,
     user_agent: &str,
     peers: &std::sync::Arc<crate::peers::PeerHub>,
-    bind: SocketAddr,
 ) -> Result<
     (
         VersionMessage,
@@ -1429,20 +1427,28 @@ pub async fn inbound_connect_and_handshake(
     ),
     NetError,
 > {
+    let our_addr = endpoint
+        .addrbind
+        .socket_addr()
+        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+    let their_addr = endpoint.addr;
     let _ = stream.set_nodelay(true);
     let std = stream.into_std().map_err(NetError::Io)?;
     std.set_nonblocking(true).map_err(NetError::Io)?;
     let tcp_pre = std.try_clone().map_err(NetError::Io)?;
     let stream = TcpStream::from_std(std).map_err(NetError::Io)?;
-    let sess =
-        peers.register_connecting(their_addr, bind, true, crate::peers::PeerConnType::Inbound);
+    let sess = peers.register_connecting_endpoint(
+        endpoint.clone(),
+        true,
+        crate::peers::PeerConnType::Inbound,
+    );
     let wire = sess.new_wire();
     sess.attach_tcp_shutdown(tcp_pre);
     // One deadline from accept through key exchange and VERSION/VERACK.
     // A per-read deadline would reset on each drip byte.
     let limit = inbound_handshake_limit(peers.peer_timeout_secs());
     let opened = tokio::time::timeout(limit, async {
-        let perms = peers.permission_flags(their_addr, true, bind);
+        let perms = sess.net_perm_flags();
         let (mut reader, mut writer, wire, tcp_shutdown) =
             match open_inbound_with_wire(stream, magic, wire, perms).await {
                 Ok(x) => x,
@@ -1500,11 +1506,7 @@ pub async fn inbound_connect_and_handshake(
     };
     let sess = peers.register_handshaken_net(
         &sess,
-        crate::peers::PeerEndpoint {
-            addr: their_addr,
-            net: crate::NetAddr::from_socket(their_addr),
-            addrbind: bind,
-        },
+        endpoint,
         &their_version,
         crate::peers::PeerConnType::Inbound,
         wire,
@@ -2078,7 +2080,7 @@ pub fn requeue_later_pong(session: &crate::peers::LivePeer, written: u64) {
 /// `bytessent_per_msg`: contents plus the cipher expansion on a v2 writer,
 /// payload plus the v1 header on a v1 writer. Every frame the session sends
 /// goes through here.
-async fn write_counted(
+pub async fn write_counted(
     writer: &mut PeerWriter,
     session: Option<&crate::peers::LivePeer>,
     contents: Vec<u8>,
@@ -2108,39 +2110,48 @@ async fn write_msg_counted(
     write_counted(writer, session, contents).await
 }
 
+/// Write one charged queue item through the shared encoding and accounting path.
+pub async fn write_queued_peer_out(
+    writer: &mut PeerWriter,
+    session: Option<&crate::peers::LivePeer>,
+    queued: Queued,
+) -> Result<(), NetError> {
+    let (out, charge) = queued.into_parts();
+    let pong_written = match &out {
+        PeerOut::Msg(NetworkMessage::Pong(queued)) => Some(*queued),
+        _ => None,
+    };
+    // Heavy payloads encode on the existing scripts pool.
+    let contents = match out {
+        PeerOut::Msg(msg) | PeerOut::Served(msg) => crate::v2::encode_v2_payload(msg).await,
+        PeerOut::Encoded(bytes) => Ok(bytes),
+    };
+    let result = match contents {
+        Ok(contents) => write_counted(writer, session, contents).await,
+        Err(error) => Err(error),
+    };
+    // Core SocketSendData: release the charge after the socket took the bytes.
+    drop(charge);
+    result?;
+    if let (Some(session), Some(written)) = (session, pong_written) {
+        requeue_later_pong(session, written);
+    }
+    Ok(())
+}
+
 pub async fn run_writer_task(
     mut writer: PeerWriter,
     mut out_rx: PeerOutRx,
     writer_session: Option<Arc<crate::peers::LivePeer>>,
 ) {
     while let Some(first) = out_rx.recv().await {
-        // Write the nonce that was queued. A newer ping is queued again
-        // after this write, so it stays behind replies still on the channel.
+        // A newer ping stays behind replies already on the channel.
         for queued in take_outbound_write_batch(first, &mut out_rx) {
-            let (out, charge) = queued.into_parts();
-            let pong_written = match &out {
-                PeerOut::Msg(NetworkMessage::Pong(queued)) => Some(*queued),
-                _ => None,
-            };
-            // A heavy payload encodes on `rbtc-scripts-*`.
-            let contents = match out {
-                PeerOut::Msg(msg) | PeerOut::Served(msg) => crate::v2::encode_v2_payload(msg).await,
-                PeerOut::Encoded(bytes) => Ok(bytes),
-            };
-            let err = match contents {
-                Ok(contents) => write_counted(&mut writer, writer_session.as_deref(), contents)
-                    .await
-                    .is_err(),
-                Err(_) => true,
-            };
-            // Core `SocketSendData`: the bytes leave `nSendSize` once the
-            // socket took them, not when the writer picked them up.
-            drop(charge);
-            if err {
+            if write_queued_peer_out(&mut writer, writer_session.as_deref(), queued)
+                .await
+                .is_err()
+            {
                 return;
-            }
-            if let (Some(s), Some(written)) = (&writer_session, pong_written) {
-                requeue_later_pong(s, written);
             }
         }
     }
@@ -8395,8 +8406,8 @@ pub fn on_getaddr(
         let _ = maybe_queue_local_addr(hub, s, out_tx);
     }
     let bind = session
-        .map(|s| s.addrbind)
-        .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+        .and_then(|s| s.addrbind.socket_addr())
+        .unwrap_or_else(|| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
     let v2 = session.is_some_and(|s| s.wants_addrv2());
     let addrs = match session.and_then(|s| s.peer_hub()) {
         Some(ph) => ph.addr_response_net(bind, v2),

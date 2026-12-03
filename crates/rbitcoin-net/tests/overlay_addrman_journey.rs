@@ -304,7 +304,7 @@ fn only_net_dials_and_peers_file(am: &Mutex<rbitcoin_net::seeds::AddrMan>, overl
     let body = std::fs::read_to_string(&path).unwrap();
     assert!(body.starts_with("rbitcoin-peers-v3"), "{body}");
     assert!(
-        body.contains(".b32.i2p:8333") && body.contains("fc00:"),
+        body.contains(".b32.i2p:0") && body.contains("fc00:"),
         "{body}"
     );
     let loaded = rbitcoin_net::seeds::AddrMan::load(&path).unwrap();
@@ -347,7 +347,7 @@ fn overlay_config() {
         "unreachable I2P must not enter addrman"
     );
     hub.set_i2p_reachable(true);
-    let i2p = rbitcoin_net::NetAddr::I2p {
+    let unsupported_i2p = rbitcoin_net::NetAddr::I2p {
         dest: [0x11u8; 32],
         port: 8333,
     };
@@ -357,7 +357,7 @@ fn overlay_config() {
     };
     learn_overlay(&hub, AddrV2::I2p([0x11u8; 32]), 8333, 3);
     learn_overlay(&hub, AddrV2::I2p([0x22u8; 32]), 0, 4);
-    assert!(book_has(&am, i2p));
+    assert!(!book_has(&am, unsupported_i2p));
     assert!(book_has(&am, i2p0));
     let cjdns_ip = Ipv6Addr::new(0xfc00, 1, 2, 3, 4, 5, 6, 7);
     let cjdns = rbitcoin_net::NetAddr::Cjdns {
@@ -366,7 +366,7 @@ fn overlay_config() {
     };
     learn_overlay(&hub, AddrV2::Cjdns(cjdns_ip), 8333, 5);
     assert!(book_has(&am, cjdns));
-    only_net_dials_and_peers_file(&am, [onion, i2p, cjdns]);
+    only_net_dials_and_peers_file(&am, [onion, i2p0, cjdns]);
 
     let bind = SocketAddr::from(([127, 0, 0, 1], 18444));
     let v1 = hub.addr_response_for_bind(bind);
@@ -376,7 +376,7 @@ fn overlay_config() {
     );
     assert!(!v1.is_empty(), "v1 ADDR still serves the IPv4");
     let ip = rbitcoin_net::NetAddr::Ip(SocketAddr::from((Ipv4Addr::new(1, 2, 3, 4), 18444)));
-    for (i, addr) in [onion, i2p, i2p0, cjdns, ip].into_iter().enumerate() {
+    for (i, addr) in [onion, i2p0, cjdns, ip].into_iter().enumerate() {
         let mut one = rbitcoin_net::seeds::AddrMan::new();
         match addr {
             rbitcoin_net::NetAddr::Onion { .. } => one.set_onion_reachable(true),

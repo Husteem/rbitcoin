@@ -56,6 +56,7 @@ fn slot_at(id: usize, ip: Ipv4Addr, height: u32) -> (PeerSlot, mpsc::UnboundedRe
     let (requested, solicited_bytes, solicited_ms) = solicit_track();
     (
         PeerSlot {
+            rpc_id: None,
             id,
             addr,
             net: rbitcoin_net::NetAddr::from_socket(addr),

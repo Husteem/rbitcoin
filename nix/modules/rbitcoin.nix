@@ -51,7 +51,7 @@ let
   # systemd reads the secret as root and hands the service a private copy,
   # so the file need not be readable by the service user (/run/keys is not).
   sv2SecretCredential = "/run/credentials/rbitcoin.service/sv2-authority";
-  # A v1 listener on a port Tor or I2P inbound forwards to would serve them v1.
+  # A v1 listener on a TCP port Tor forwards to would serve those peers v1.
   v1BindPorts = lib.filter (p: p != null) (
     map whitebindPort (
       lib.filter (
@@ -1026,7 +1026,7 @@ in
       acceptIncoming = mkOption {
         type = types.bool;
         default = false;
-        description = "STREAM FORWARD to the P2P bind. Requires i2p.sam and (p2p.listen or p2p.listenOnion). Persists {dataDir}/i2p/p2p.priv.";
+        description = "Native incoming P2P I2P via SAM STREAM ACCEPT. Requires i2p.sam and p2p.maxInbound > 0; independent of P2P TCP and Tor listeners. Persists {dataDir}/i2p/p2p.priv.";
       };
     };
 
@@ -1180,8 +1180,7 @@ in
           Pass `--listen ADDR:PORT=onion`: a separate P2P listener for Tor forwarding.
           `listenOnion` publishes this listener. An operator's own onion service
           (an onion `externalIp`) can also forward to it. Source-IP permission
-          grants skip it. Ordinary inbound loopback keeps source-IP grants
-          unless `i2p.acceptIncoming` is enabled.
+          grants skip it. Ordinary inbound loopback keeps source-IP grants.
           Needs a specific IP and a nonzero port (`[ADDR]:PORT` for IPv6), its own port,
           and `maxInbound` > 0. Works with `listen = false` for Tor-only inbound.
           The firewall never opens it. On a non-loopback address, restrict it to the
@@ -1618,8 +1617,8 @@ in
         message = "services.rbitcoin.i2p.acceptIncoming requires i2p.sam";
       }
       {
-        assertion = !cfg.i2p.acceptIncoming || cfg.p2p.listen || cfg.p2p.listenOnion;
-        message = "services.rbitcoin.i2p.acceptIncoming requires p2p.listen or p2p.listenOnion (STREAM FORWARD needs a P2P bind)";
+        assertion = !cfg.i2p.acceptIncoming || cfg.p2p.maxInbound > 0;
+        message = "services.rbitcoin.i2p.acceptIncoming requires p2p.maxInbound > 0";
       }
       {
         assertion = !(builtins.elem "cjdns" cfg.onlyNet) || cfg.cjdns.reachable;
@@ -1714,10 +1713,6 @@ in
       {
         assertion = cfg.trustPeer == null || cfg.p2p.onionListen == null;
         message = "services.rbitcoin.trustPeer cannot be combined with p2p.onionListen";
-      }
-      {
-        assertion = !cfg.i2p.acceptIncoming || cfg.p2p.onionListen == null || cfg.p2p.listen;
-        message = "services.rbitcoin.i2p.acceptIncoming with p2p.onionListen requires p2p.listen (the onion listener is reserved for Tor)";
       }
       {
         assertion = v1BindPorts == [ ] || cfg.p2p.maxInbound > 0;

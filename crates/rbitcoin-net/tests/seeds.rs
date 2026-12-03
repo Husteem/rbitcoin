@@ -1322,7 +1322,7 @@ fn onion() -> NetAddr {
 fn i2p() -> NetAddr {
     NetAddr::I2p {
         dest: [7u8; 32],
-        port: 8333,
+        port: 0,
     }
 }
 
@@ -1331,6 +1331,66 @@ fn cjdns() -> NetAddr {
         ip: "fc00::1".parse().unwrap(),
         port: 8333,
     }
+}
+
+#[test]
+fn startup_reachability_preserves_loaded_available_overlays() {
+    let dir = std::env::temp_dir().join(format!(
+        "rbitcoin-peers-reachable-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("peers");
+    let ip = NetAddr::from_socket(addr(1));
+    let unsupported_i2p = NetAddr::I2p {
+        dest: [8; 32],
+        port: 8333,
+    };
+    let rows = [onion(), i2p(), unsupported_i2p, cjdns(), ip];
+    let mut saved = AddrMan::new();
+    for row in rows {
+        saved.remember(row, PeerFlags::empty());
+    }
+    saved.save(&path).unwrap();
+
+    let mut loaded = AddrMan::load(&path).unwrap();
+    assert_eq!(
+        loaded
+            .entries()
+            .iter()
+            .map(|e| e.addr)
+            .collect::<HashSet<_>>(),
+        HashSet::from(rows),
+        "restored rows remain until startup applies process reachability"
+    );
+    loaded.set_reachable_networks(&[OnlyNet::I2p, OnlyNet::Cjdns]);
+    let retained = HashSet::from([i2p(), cjdns(), ip]);
+    assert_eq!(
+        loaded
+            .entries()
+            .iter()
+            .map(|e| e.addr)
+            .collect::<HashSet<_>>(),
+        retained,
+        "available I2P and CJDNS rows survive while unavailable Tor is removed"
+    );
+
+    loaded.save(&path).unwrap();
+    assert_eq!(
+        AddrMan::load(&path)
+            .unwrap()
+            .entries()
+            .iter()
+            .map(|e| e.addr)
+            .collect::<HashSet<_>>(),
+        retained,
+        "the retained rows survive another restart"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

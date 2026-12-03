@@ -204,7 +204,7 @@ async fn p2p_v1_wallet_sync_listener() {
             .find(|p| p.subver == AGENT)
             .expect("the wallet is a live peer");
         assert!(row.inbound);
-        assert_eq!(row.addrbind, v1_bind);
+        assert_eq!(row.addrbind, rbitcoin_net::NetAddr::from_socket(v1_bind));
         assert_eq!(row.transport, rbitcoin_net::v1::Transport::V1);
         assert!(
             row.permissions.iter().any(|p| p == "v1")

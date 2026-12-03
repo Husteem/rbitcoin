@@ -52,9 +52,9 @@ fn overlay_and_socks_connects_outlast_a_direct_one() {
     assert_eq!(proxied.connect_timeout(ip, base), socks);
     assert_eq!(onion_only.connect_timeout(onion, base), socks);
     assert_eq!(proxied.connect_timeout(onion, base), socks);
-    assert_eq!(direct.connect_timeout(i2p, base), Duration::from_secs(90));
-    assert_eq!(proxied.connect_timeout(i2p, base), Duration::from_secs(90));
-    let long = Duration::from_secs(120);
+    assert_eq!(direct.connect_timeout(i2p, base), Duration::from_secs(420));
+    assert_eq!(proxied.connect_timeout(i2p, base), Duration::from_secs(420));
+    let long = Duration::from_secs(600);
     assert_eq!(proxied.connect_timeout(ip, long), long);
     assert_eq!(proxied.connect_timeout(i2p, long), long);
     let lowered = proxied.with_connect_floor(Duration::from_secs(2));
@@ -78,6 +78,7 @@ fn dummy_slot(id: usize, a: SocketAddr, alive: bool) -> PeerSlot {
         .unwrap()
         .spawn(async {});
     PeerSlot {
+        rpc_id: None,
         id,
         addr: a,
         net: rbitcoin_net::NetAddr::from_socket(a),
@@ -1004,6 +1005,7 @@ fn dial_batch_exempts_connect_targets_from_the_group_rule() {
     let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
     let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
     let sinks = PeerEventSinks {
+        rpc_id: None,
         body: body_tx,
         ctrl: ctrl_tx,
     };
@@ -1094,6 +1096,7 @@ fn dial_batch_empty_count_or_book() {
     let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
     let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
     let sinks = PeerEventSinks {
+        rpc_id: None,
         body: body_tx,
         ctrl: ctrl_tx,
     };
@@ -1156,6 +1159,7 @@ async fn ibd_dial_refuses_a_discouraged_net() {
     let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
     let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
     let sinks = PeerEventSinks {
+        rpc_id: None,
         body: body_tx,
         ctrl: ctrl_tx,
     };
@@ -2293,4 +2297,19 @@ fn kick_cooldown_escalates_on_repeat_strikes() {
         t0 + STALL_ADDR_COOLDOWN_3 + Duration::from_secs(1),
     );
     assert!(!cooldown.contains_key(&a));
+}
+
+#[test]
+fn full_outbound_slots_excludes_reported_sessions() {
+    let unreported = dummy_slot(1, addr(1), true);
+    let mut reported = dummy_slot(2, addr(2), true);
+    reported.rpc_id = Some(42);
+    let mut manual = dummy_slot(3, addr(3), true);
+    manual.conn_type = PeerConnType::Manual;
+    let dead = dummy_slot(4, addr(4), false);
+    assert_eq!(
+        rbitcoin_ibd::ibd::full_outbound_slots(&[unreported, reported, manual, dead]),
+        1,
+        "IBD publishes only full-relay sessions that the live peer table does not already count"
+    );
 }

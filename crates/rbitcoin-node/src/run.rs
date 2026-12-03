@@ -671,6 +671,26 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     )
     .await
     .map_err(|e| p2p_start_err("p2p start", e))?;
+    if config.listen.i2p_sam.is_some() {
+        node.peers.set_p2p_i2p_down(true);
+        let destination = config.datadir.path().join("i2p/p2p.priv");
+        match rbitcoin_net::i2p_sam::load_p2p_address(&destination) {
+            Ok(Some(own)) => node.peers.set_p2p_i2p(own),
+            Ok(None) => {}
+            Err(error) if config.listen.i2p_accept_incoming => {
+                return Err(NodeError::Init(format!(
+                    "i2p destination {}: {error}",
+                    destination.display()
+                )));
+            }
+            Err(error) => {
+                warn!(
+                    "i2p destination {}: {error}; incoming disabled, continuing without saved identity filtering",
+                    destination.display()
+                );
+            }
+        }
+    }
     node.peers
         .set_trust_peer(config.trust_peer, config.trust_peer_host.clone());
     if config.trust_peer_set() {
@@ -681,13 +701,14 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             .unwrap_or_default();
         info!("node: trust-peer {who} is the only dial target");
     }
-    publish_listener_addr(config.datadir.path(), "p2p", node.local_addr);
+    if p2p_inbound {
+        publish_listener_addr(config.datadir.path(), "p2p", node.local_addr);
+    }
     let spend_sync = SpendSync::spawn(std::sync::Arc::clone(&node.hub.query));
     status.attach_p2p(&node.hub, &node.peers);
     let implicit_onion_bind = config.listen.implicit_onion_bind(config.network);
     let requested_onion_bind = config.listen.onion_bind.or(implicit_onion_bind);
-    // With --no-listen and SAM enabled, the primary loopback socket is SAM's.
-    let onion_is_primary = !clearnet_listen && !config.listen.i2p_accept_incoming;
+    let onion_is_primary = !clearnet_listen;
     let mut onion_bind = requested_onion_bind
         .filter(|_| onion_is_primary)
         .map(|_| node.local_addr);
@@ -809,8 +830,6 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     if proxy_or_onion_without_trust(&config) {
         mempool.set_isolated_broadcast(true);
     }
-    node.peers
-        .set_overlay_loopback_forward(config.listen.i2p_accept_incoming);
     if let Some(secs) = config.listen.peer_timeout_secs {
         node.peers.set_peer_timeout_secs(secs);
     }
@@ -843,13 +862,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     node.peers
         .publish_local_endpoints(node.local_addr.port(), external, table.clone());
     if p2p_inbound && node.peers.forwarded_loopback_drops_grants() {
-        let onion_fix = if config.listen.i2p_accept_incoming {
-            ""
-        } else {
-            ", or mark the Tor bind with --listen <addr>:<port>=onion"
-        };
         warn!(
-            "--net-permission grants for loopback do not apply on the P2P listener {}: Tor or I2P peers arrive from loopback there. Give local clients --net-permission-bind=<perms>@127.0.0.1:<port> on a port the forwarder does not use{onion_fix}",
+            "--net-permission grants for loopback do not apply on the P2P listener {}: Tor peers arrive from loopback there. Give local clients --net-permission-bind=<perms>@127.0.0.1:<port> on a port the forwarder does not use, or mark the Tor bind with --listen <addr>:<port>=onion",
             node.local_addr
         );
     }
@@ -927,42 +941,18 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     if config.listen.i2p_sam.is_some() {
         node.peers.set_i2p_reachable(true);
     }
-    let mut i2p_sam = if let Some(addr) = config.listen.i2p_sam.filter(|_| !shutdown.requested()) {
-        let s = if config.listen.i2p_accept_incoming {
-            let dest = config.datadir.path().join("i2p").join("p2p.priv");
-            rbitcoin_net::I2pSam::connect_persistent(addr, &dest, rbitcoin_net::SAM_RETRY).await
-        } else {
-            rbitcoin_net::I2pSam::connect(addr, rbitcoin_net::SAM_RETRY).await
-        }
-        .map_err(|e| NodeError::Init(format!("i2p sam {addr}: {e}")))?;
-        info!("i2p SAM session on {addr}");
-        Some(s)
+    let _i2p_keeper = if let Some(addr) = config.listen.i2p_sam.filter(|_| !shutdown.requested()) {
+        let destination = config
+            .listen
+            .i2p_accept_incoming
+            .then(|| config.datadir.path().join("i2p/p2p.priv"));
+        Some(
+            node.start_i2p(addr, destination)
+                .map_err(|e| NodeError::Init(format!("i2p P2P {addr}: {e}")))?,
+        )
     } else {
         None
     };
-    if config.listen.i2p_accept_incoming && !shutdown.requested() {
-        let port = node.local_addr.port();
-        let sam = i2p_sam
-            .as_mut()
-            .expect("validate requires --i2p-sam with --i2p-accept-incoming");
-        sam.stream_forward(port)
-            .await
-            .map_err(|e| NodeError::Init(format!("i2p STREAM FORWARD {port}: {e}")))?;
-        let local = sam
-            .local_netaddr()
-            .map_err(|e| NodeError::Init(format!("i2p address: {e}")))?;
-        info!("i2p address {local}");
-        node.peers.set_p2p_i2p(local);
-        info!("i2p STREAM FORWARD to {}", node.local_addr);
-    }
-    let _i2p_keeper = i2p_sam.map(|sam| {
-        let role = if config.listen.i2p_accept_incoming {
-            rbitcoin_net::I2pRole::Listen(Arc::clone(&node.peers))
-        } else {
-            rbitcoin_net::I2pRole::Dial
-        };
-        rbitcoin_net::I2pKeeper::spawn(sam, role, rbitcoin_net::I2pBackoff::CORE)
-    });
     // Joined at shutdown. A durable Tip head starts now, before catch-up.
     // Direct stays down until materialize enters Tip.
     let mut sh_writebehind = None;
@@ -1012,9 +1002,18 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     let len_before_reach = addrman.len();
     // Reachability before `--only-net`, so a sweep does not drop a net this
     // process can dial and then forget the rows.
-    addrman.set_onion_reachable(config.listen.proxy.is_some() || config.listen.onion.is_some());
-    addrman.set_i2p_reachable(config.listen.i2p_sam.is_some());
-    addrman.set_cjdns_reachable(config.listen.cjdns_reachable);
+    let reachable: Vec<_> = [
+        (
+            rbitcoin_net::OnlyNet::Onion,
+            config.listen.proxy.is_some() || config.listen.onion.is_some(),
+        ),
+        (rbitcoin_net::OnlyNet::I2p, config.listen.i2p_sam.is_some()),
+        (rbitcoin_net::OnlyNet::Cjdns, config.listen.cjdns_reachable),
+    ]
+    .into_iter()
+    .filter_map(|(net, enabled)| enabled.then_some(net))
+    .collect();
+    addrman.set_reachable_networks(&reachable);
     addrman.set_only_net(config.listen.only_net.clone());
     let reachability_removed_rows = addrman.len() < len_before_reach;
     node.peers
@@ -1154,16 +1153,14 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             .is_tip(),
         config.max_run_secs,
     );
-    // A peerless catch-up can wait indefinitely. Bring RPC up first so
-    // `stop`, `addnode`, and status calls still work while it waits.
-    if matches!(peerless, Peerless::Redial { .. }) && !shutdown.requested() {
+    if !shutdown.requested() {
         rpc_handle =
             shutdown.or_fail(start_rpc_listener(&config, &node, &mempool, &shared_peers).await);
         if let Some(h) = &rpc_handle {
             let stop = Arc::clone(&h.stop);
             let sd = Arc::clone(&shutdown);
             tokio::spawn(async move {
-                while !stop.load(Ordering::SeqCst) {
+                while !stop.load(Ordering::SeqCst) && !sd.requested() {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 sd.request();
@@ -1500,10 +1497,6 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     }
     if let Some(h) = esplora_handles.first() {
         publish_listener_addr(config.datadir.path(), "esplora", h.local_addr);
-    }
-    if rpc_handle.is_none() && !shutdown.requested() {
-        rpc_handle =
-            shutdown.or_fail(start_rpc_listener(&config, &node, &mempool, &shared_peers).await);
     }
     let sv2_tp = if shutdown.requested() {
         None
@@ -3070,9 +3063,8 @@ async fn wallet_i2p_forward(
     }
     let sam =
         start_i2p_named_forward(sam_addr, config.datadir.path(), listener.name(), port).await?;
-    Ok(Some(rbitcoin_net::I2pKeeper::spawn(
+    Ok(Some(rbitcoin_net::I2pKeeper::spawn_wallet(
         sam,
-        rbitcoin_net::I2pRole::Wallet,
         rbitcoin_net::I2pBackoff::CORE,
     )))
 }
