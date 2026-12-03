@@ -822,6 +822,47 @@ fn seqsigwit_pin_disconnect_shrinks_the_seal_when_the_sidecar_rename_fails() {
     assert_eq!(q.sealed_tip.get(), q.tip_height());
     assert!(q.was_disconnected(&hashes[tip.0 as usize]));
     assert!(!q.store().is_confirmed_strong(fk).unwrap());
+    assert!(
+        !q.seqsigwit_pin_contains(tip.0),
+        "a disconnected pin stays listed after the sidecar write fails"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Unpin between the retention check and the keep open is absence, not damage.
+/// A missing file at a height that is still pinned stays corrupt.
+#[cfg(debug_assertions)]
+#[test]
+fn seqsigwit_pin_spill_read_after_unpin_is_absent() {
+    let (dir, q) = temp_query("pin-spill-race");
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 2, b"race-witness", &mut hashes);
+    q.set_prune_seqsigwit(true).unwrap();
+    let low = q.block_tx_fks(Height(0)).unwrap()[0];
+    let tx = q.get_tx(low).unwrap();
+    q.publish_seqsigwit_pin(0, hashes[0]).unwrap();
+    q.set_pruneheight(Some(Height(0))).unwrap();
+    q.clear_seqsigwit_ram_window();
+    let path = q.store().path().join("seqsigwit.keep/0.ssw");
+    let ins = q
+        .seqsigwit_spill_inputs_with_count(low, tx.input_count)
+        .unwrap()
+        .expect("pinned keep row");
+    std::fs::remove_file(&path).unwrap();
+    let err = q
+        .seqsigwit_spill_inputs_with_count(low, tx.input_count)
+        .unwrap_err();
+    assert!(err.to_string().contains("window miss"), "{err}");
+    q.persist_seqsigwit_spill_height(Height(0), &[(low, ins.as_slice())])
+        .unwrap();
+    rbitcoin_query::set_seqsigwit_spill_read_hook_for_test(Some(|q| {
+        assert!(q.unpin_seqsigwit_height(0).unwrap());
+    }));
+    let got = q.seqsigwit_spill_inputs_with_count(low, tx.input_count);
+    rbitcoin_query::set_seqsigwit_spill_read_hook_for_test(None);
+    assert!(got.unwrap().is_none(), "unpin during the read is still retained data");
+    assert!(!q.seqsigwit_pin_contains(0));
+    assert!(!path.exists());
     let _ = std::fs::remove_dir_all(dir);
 }
 

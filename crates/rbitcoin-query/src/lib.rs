@@ -131,11 +131,31 @@ pub fn set_take_disconnect_hook_for_test(hook: Option<fn(&Query)>) {
     TAKE_DISCONNECT_HOOK.with(|slot| slot.set(hook));
 }
 
+/// One-shot hook after a spill read has decided the height is retained and
+/// before it opens the keep file, on this thread. Tests unpin in that window.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn set_seqsigwit_spill_read_hook_for_test(hook: Option<fn(&Query)>) {
+    SEQSIGWIT_SPILL_READ_HOOK.with(|slot| slot.set(hook));
+}
+
 #[cfg(debug_assertions)]
 thread_local! {
     static TAKE_DISCONNECT_HOOK: std::cell::Cell<Option<fn(&Query)>> =
         const { std::cell::Cell::new(None) };
+    static SEQSIGWIT_SPILL_READ_HOOK: std::cell::Cell<Option<fn(&Query)>> =
+        const { std::cell::Cell::new(None) };
 }
+
+#[cfg(debug_assertions)]
+fn note_seqsigwit_spill_read_hook(q: &Query) {
+    if let Some(hook) = SEQSIGWIT_SPILL_READ_HOOK.with(std::cell::Cell::take) {
+        hook(q);
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn note_seqsigwit_spill_read_hook(_q: &Query) {}
 
 pub use rbitcoin_consensus::{
     block_wire_len_from_pres, decode_block_precomputes, pres_for_tip, IdMap, OutPointHasher,
@@ -2271,14 +2291,19 @@ impl Query {
     /// Disconnect already moved the tip, and that tip is still above the
     /// prune height. Drop the pin. The keep file stays. The next connect
     /// replaces it.
+    ///
+    /// The live map drops the height before the sidecar write. The tip has
+    /// already moved, so a failed write must not keep listing that block.
+    /// Open reconcile removes the row the file still holds.
     fn drop_seqsigwit_pin_for_disconnect(&self, height: u32) -> Result<(), QueryError> {
         let mut pins = self.pins_lock();
-        if pins.contains(height) {
-            let mut next = pins.clone();
-            next.remove(height);
-            self.write_seqsigwit_pins(&next)?;
-            *pins = next;
+        if !pins.contains(height) {
+            return Ok(());
         }
+        let mut next = pins.clone();
+        next.remove(height);
+        *pins = next;
+        self.write_seqsigwit_pins(&pins)?;
         Ok(())
     }
 
@@ -2575,10 +2600,17 @@ impl Query {
         if !self.retained_for_height(height)? {
             return Ok(None);
         }
+        note_seqsigwit_spill_read_hook(self);
         let (first, n_tx, hash) = self.block_span_at(height)?;
-        self.read_keep_slot(height, &hash, first, n_tx, fk, input_count)?
-            .ok_or(StoreError::Corrupt("seqsigwit window miss"))
-            .map(Some)
+        if let Some(ins) = self.read_keep_slot(height, &hash, first, n_tx, fk, input_count)? {
+            return Ok(Some(ins));
+        }
+        // Unpin can unlink between the retention check and this open.
+        // A height this process still retains, with no file, is damage.
+        if self.retained_for_height(height)? {
+            return Err(StoreError::Corrupt("seqsigwit window miss"));
+        }
+        Ok(None)
     }
 
     fn block_hash_at(&self, height: u32) -> Result<[u8; 32], QueryError> {
@@ -2609,6 +2641,7 @@ impl Query {
         if wants.is_empty() || !self.retained_for_height(height)? {
             return Ok(out);
         }
+        note_seqsigwit_spill_read_hook(self);
         let (first, n_tx, hash) = self.block_span_at(height)?;
         let mut slots = Vec::with_capacity(wants.len());
         for (fk, n_in) in wants {
@@ -2625,7 +2658,10 @@ impl Query {
             Some(self.store.txs.store_secret()),
         )?
         else {
-            return Err(StoreError::Corrupt("seqsigwit window miss"));
+            if self.retained_for_height(height)? {
+                return Err(StoreError::Corrupt("seqsigwit window miss"));
+            }
+            return Ok(out);
         };
         for ((fk, _), ins) in wants.iter().zip(decoded) {
             let mut ins = ins;
