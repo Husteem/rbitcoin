@@ -648,11 +648,11 @@ fn gettxoutsetinfo_waits_for_a_held_muhash_batch() {
     dispatch(&ctx, "generate", vec![json!(1)]).unwrap();
 
     rbitcoin_rpc::txoutset::hold_hash_worker_for_test(true);
-    let _release = Release;
     let cancel = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     let hook_cancel = Arc::clone(&cancel);
     std::thread::scope(|scope| {
+        let _release = Release;
         let scan = scope.spawn(|| {
             rbitcoin_rpc::txoutset::set_after_hash_batch_for_test(Some(Box::new(move || {
                 hook_cancel.store(true, Ordering::Relaxed);
