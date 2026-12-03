@@ -14,6 +14,93 @@ pub fn wait_chain_tip(ctx: &RpcContext) {
     }
 }
 
+/// The block a `hash_or_height` argument names.
+pub(crate) enum HashOrHeight {
+    /// On the active chain. `hash` is set when the caller named a hash.
+    Active {
+        height: Height,
+        hash: Option<[u8; 32]>,
+    },
+    /// A known header that is not on the active chain.
+    OffChain,
+}
+
+/// Core v32.1 `ParseHashOrHeight`, shared by `getblockstats` and
+/// `gettxoutsetinfo`. A JSON number is an `int` height at or below `tip`;
+/// anything else is a block hash read the way `ParseHashV` reads one.
+pub(crate) fn parse_hash_or_height(
+    ctx: &RpcContext,
+    v: &Value,
+    tip: u32,
+) -> Result<HashOrHeight, Value> {
+    if v.is_number() {
+        let height = core_json_int::<i32>(v)?;
+        let Ok(height) = u32::try_from(height) else {
+            return Err(rpc_error(
+                ERR_INVALID_PARAMETER,
+                format!("Target block height {height} is negative"),
+            ));
+        };
+        if height > tip {
+            return Err(rpc_error(
+                ERR_INVALID_PARAMETER,
+                format!("Target block height {height} after current tip {tip}"),
+            ));
+        }
+        return Ok(HashOrHeight::Active {
+            height: Height(height),
+            hash: None,
+        });
+    }
+    let hash = parse_hash_or_height_hex(v)?;
+    let query_err = |e| map_query(e, ERR_MISC, "header read failed");
+    if let Some(height) = ctx.query.height_of_hash(&hash).map_err(query_err)? {
+        return Ok(HashOrHeight::Active {
+            height,
+            hash: Some(hash),
+        });
+    }
+    if ctx
+        .query
+        .get_header_by_hash(&hash)
+        .map_err(query_err)?
+        .is_some()
+    {
+        return Ok(HashOrHeight::OffChain);
+    }
+    Err(rpc_error(ERR_INVALID_ADDRESS_OR_KEY, "Block not found"))
+}
+
+/// Core `ParseHashV(v, "hash_or_height")`: a string of exactly 64 hex
+/// characters in either case, with no `0x` prefix. The length is in bytes.
+fn parse_hash_or_height_hex(v: &Value) -> Result<[u8; 32], Value> {
+    let Value::String(s) = v else {
+        return Err(rpc_error(
+            ERR_TYPE_ERROR,
+            format!(
+                "JSON value of type {} is not of expected type string",
+                json_type_name(v)
+            ),
+        ));
+    };
+    if s.len() != 64 {
+        return Err(rpc_error(
+            ERR_INVALID_PARAMETER,
+            format!(
+                "hash_or_height must be of length 64 (not {}, for '{s}')",
+                s.len()
+            ),
+        ));
+    }
+    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(rpc_error(
+            ERR_INVALID_PARAMETER,
+            format!("hash_or_height must be hexadecimal string (not '{s}')"),
+        ));
+    }
+    parse_hash32_display(s)
+}
+
 /// `listseqsigwitpins` — block hashes in height order.
 pub fn listseqsigwitpins(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&[])?;

@@ -11,7 +11,7 @@ use bitcoin::transaction::Version as TxVersion;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
 use rbitcoin_primitives::{display_hash_hex, hex_decode, hex_encode, parse_display_hash32};
 use rbitcoin_rpc::methods::{
-    ERR_INVALID_ADDRESS_OR_KEY, ERR_INVALID_PARAMETER, ERR_METHOD_NOT_FOUND, ERR_MISC,
+    ERR_INTERNAL, ERR_INVALID_ADDRESS_OR_KEY, ERR_INVALID_PARAMETER, ERR_METHOD_NOT_FOUND, ERR_MISC,
 };
 use serde_json::{json, Value};
 
@@ -554,14 +554,8 @@ fn gettxoutsetinfo_reports_tip_and_hash_or_height() {
         named(json!({"hash_or_height": side})),
     )
     .unwrap_err();
-    assert_eq!(stale["code"], ERR_INVALID_PARAMETER, "{stale}");
-    assert!(
-        stale["message"]
-            .as_str()
-            .unwrap()
-            .contains("not an ancestor"),
-        "{stale}"
-    );
+    assert_eq!(stale["code"], ERR_INTERNAL, "{stale}");
+    assert_eq!(stale["message"], "Unable to read UTXO set", "{stale}");
 }
 
 /// Dense creates cross the membership output budget without losing rows.
@@ -985,11 +979,13 @@ fn assert_rejected_queries(ctx: &rbitcoin_rpc::methods::RpcContext, before: u32,
         string_height["code"], ERR_INVALID_PARAMETER,
         "{string_height}"
     );
-    assert!(
-        string_height["message"]
-            .as_str()
-            .unwrap()
-            .contains("Invalid hash_or_height"),
+    let digits = before.to_string();
+    assert_eq!(
+        string_height["message"],
+        format!(
+            "hash_or_height must be of length 64 (not {}, for '{digits}')",
+            digits.len()
+        ),
         "{string_height}"
     );
 

@@ -648,6 +648,37 @@ pub fn core_json_int<T: TryFrom<i64>>(v: &Value) -> Result<T, Value> {
         .ok_or_else(|| rpc_error(ERR_MISC, "JSON integer out of range"))
 }
 
+/// Core v32.1 `RPCMethod::HandleRequest` type check, run before the handler
+/// reads any value. `args` is each positional name with the JSON type it must
+/// have, or `None` for Core's `skip_type_check`. Every wrong position goes in
+/// one `-3` object. Null passes: each argument checked this way is optional.
+pub(crate) fn core_arg_types(
+    params: &RpcParams,
+    args: &[(&str, Option<&str>)],
+) -> Result<(), Value> {
+    let wrong: Vec<String> = args
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &(name, want))| {
+            let want = want?;
+            let got = json_type_name(params.get(i, name)?);
+            (got != "null" && got != want).then(|| {
+                format!(
+                    "    \"Position {} ({name})\": \"JSON value of type {got} is not of expected type {want}\"",
+                    i + 1
+                )
+            })
+        })
+        .collect();
+    if wrong.is_empty() {
+        return Ok(());
+    }
+    Err(rpc_error(
+        ERR_TYPE_ERROR,
+        format!("Wrong type passed:\n{{\n{}\n}}", wrong.join(",\n")),
+    ))
+}
+
 pub fn json_i64(v: &Value) -> Option<i64> {
     v.as_i64()
         .or_else(|| v.as_u64().and_then(|n| i64::try_from(n).ok()))

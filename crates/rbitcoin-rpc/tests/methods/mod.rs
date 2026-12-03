@@ -10432,14 +10432,16 @@ fn shipped_rpc_reads_cover_fallback_and_reject_arms() {
     );
 
     let stats_type = dispatch(&ctx, "getblockstats", vec![json!(1), json!({})]).unwrap_err();
-    assert!(
-        rpc_message(&stats_type).contains("expected array"),
-        "{stats_type}"
+    assert_eq!(stats_type["code"], ERR_TYPE_ERROR, "{stats_type}");
+    assert_eq!(
+        rpc_message(&stats_type),
+        "Wrong type passed:\n{\n    \"Position 2 (stats)\": \"JSON value of type object is not of expected type array\"\n}"
     );
     let stats_hash = dispatch(&ctx, "getblockstats", vec![json!(true)]).unwrap_err();
-    assert!(
-        rpc_message(&stats_hash).contains("hash string or height"),
-        "{stats_hash}"
+    assert_eq!(stats_hash["code"], ERR_TYPE_ERROR, "{stats_hash}");
+    assert_eq!(
+        rpc_message(&stats_hash),
+        "JSON value of type bool is not of expected type string"
     );
     ctx.query.set_block_filter_index(true).unwrap();
     let tip_filter = dispatch(
