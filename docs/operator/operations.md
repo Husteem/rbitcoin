@@ -871,7 +871,13 @@ Do **not** wipe `store/` for mempool slot/full/schema errors.
   and adds the fixed seeds of the overlays it can reach.
   As in Core, it asks no seed with `--connect` or on a custom signet.
   Regtest has no seed in this node, so start-up does not wait for one.
-- **Outbound diversity:** live IBD and tip-follow peers prefer unused
+- **Outbound diversity:** normal automatic filling gives fresh candidates
+  from missing IPv4, IPv6, onion, I2P and CJDNS networks independent
+  opportunities within the available slots. Full-relay and manual outbound
+  peers represent a network; inbound and block-only peers do not. Pending
+  dials temporarily hold their opportunity. Tiers, cooldown, configured
+  reachability and `--only-net` still apply; unavailable networks reserve
+  no normal slots. Live IBD and tip-follow peers also prefer unused
   **netgroups**. With a Core `ip_asn.dat` (DecodeAsmap format) the group is
   **ASN**; without a file it is IPv4 `/16` or IPv6 `/32`. Place Core’s map at
   `{datadir}/ip_asn.dat` or pass `--asmap PATH` (relative paths are under

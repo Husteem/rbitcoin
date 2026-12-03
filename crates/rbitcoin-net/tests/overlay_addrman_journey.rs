@@ -168,7 +168,7 @@ fn only_net_dials_and_peers_file(am: &Mutex<rbitcoin_net::seeds::AddrMan>, overl
     let mut only = book.clone();
     only.set_only_net(vec![OnlyNet::Onion]);
     assert_eq!(
-        only.take_dial_candidates_net(8, &HashSet::new(), &[], false),
+        only.take_dial_candidates_net(8, &HashSet::new(), &[], &[]),
         vec![onion]
     );
     assert!(only
@@ -177,7 +177,7 @@ fn only_net_dials_and_peers_file(am: &Mutex<rbitcoin_net::seeds::AddrMan>, overl
 
     let mut only = book.clone();
     only.set_only_net(vec![OnlyNet::I2p]);
-    let got = only.take_dial_candidates_net(8, &HashSet::new(), &[], false);
+    let got = only.take_dial_candidates_net(8, &HashSet::new(), &[], &[]);
     assert!(got.contains(&i2p), "{got:?}");
     assert!(
         got.iter().all(|a| matches!(a, rbitcoin_net::NetAddr::I2p { .. })),
@@ -201,7 +201,7 @@ fn only_net_dials_and_peers_file(am: &Mutex<rbitcoin_net::seeds::AddrMan>, overl
         mixed.add(SocketAddr::from((Ipv4Addr::new(10, 0, 0, i), 8333)));
     }
     mixed.add_addr(onion);
-    let got = mixed.take_dial_candidates_net(8, &HashSet::new(), &[], false);
+    let got = mixed.take_dial_candidates_net(8, &HashSet::new(), &[], &[]);
     assert_eq!(got.len(), 8, "{got:?}");
     assert!(
         got.contains(&onion),
@@ -214,7 +214,7 @@ fn only_net_dials_and_peers_file(am: &Mutex<rbitcoin_net::seeds::AddrMan>, overl
         port: 8333,
     };
     failed.add_addr(fresh);
-    let got = failed.take_dial_candidates_net(8, &HashSet::new(), &[], false);
+    let got = failed.take_dial_candidates_net(8, &HashSet::new(), &[], &[]);
     assert!(
         got.contains(&fresh) && !got.contains(&onion),
         "a failed onion loses to a fresh one: {got:?}"
@@ -245,7 +245,7 @@ fn only_net_dials_and_peers_file(am: &Mutex<rbitcoin_net::seeds::AddrMan>, overl
     fresh_ip.note_connect_failed_addr(tired_onion, false);
     fresh_ip.add_addr(bad_onion);
     fresh_ip.note_connect_failed_addr(bad_onion, true);
-    let got = fresh_ip.take_dial_candidates_net(8, &HashSet::new(), &[], false);
+    let got = fresh_ip.take_dial_candidates_net(8, &HashSet::new(), &[], &[]);
     assert!(
         !got.contains(&tired_onion) && !got.contains(&bad_onion),
         "a fresh clearnet drops last-resort and incompatible overlays: {got:?}"
@@ -258,7 +258,7 @@ fn only_net_dials_and_peers_file(am: &Mutex<rbitcoin_net::seeds::AddrMan>, overl
     tired_ip.note_connect_failed_addr(rbitcoin_net::NetAddr::from_socket(tired_clear), false);
     tired_ip.add_addr(tired_onion);
     tired_ip.note_connect_failed_addr(tired_onion, false);
-    let got = tired_ip.take_dial_candidates_net(4, &HashSet::new(), &[], false);
+    let got = tired_ip.take_dial_candidates_net(4, &HashSet::new(), &[], &[]);
     assert!(
         got.contains(&tired_onion),
         "a last-resort clearnet is not a fresh batch: {got:?}"
@@ -268,7 +268,7 @@ fn only_net_dials_and_peers_file(am: &Mutex<rbitcoin_net::seeds::AddrMan>, overl
     only_bad.set_onion_reachable(true);
     only_bad.add_addr(bad_onion);
     only_bad.note_connect_failed_addr(bad_onion, true);
-    let got = only_bad.take_dial_candidates_net(4, &HashSet::new(), &[], false);
+    let got = only_bad.take_dial_candidates_net(4, &HashSet::new(), &[], &[]);
     assert!(
         got.contains(&bad_onion),
         "an incompatible overlay is still dialed when nothing else is: {got:?}"
@@ -283,7 +283,7 @@ fn only_net_dials_and_peers_file(am: &Mutex<rbitcoin_net::seeds::AddrMan>, overl
     mix.add_addr(good_onion);
     mix.add_addr(bad_onion);
     mix.note_connect_failed_addr(bad_onion, true);
-    let got = mix.take_dial_candidates_net(4, &HashSet::new(), &[], false);
+    let got = mix.take_dial_candidates_net(4, &HashSet::new(), &[], &[]);
     assert!(
         got.contains(&good_onion) && !got.contains(&bad_onion),
         "without a fresh clearnet, incompatible overlays lose to a compatible one: {got:?}"
@@ -292,7 +292,7 @@ fn only_net_dials_and_peers_file(am: &Mutex<rbitcoin_net::seeds::AddrMan>, overl
     sole_recent.set_onion_reachable(true);
     sole_recent.add_addr(good_onion);
     sole_recent.note_attempt_addr(good_onion);
-    let got = sole_recent.take_dial_candidates_net(4, &HashSet::new(), &[], false);
+    let got = sole_recent.take_dial_candidates_net(4, &HashSet::new(), &[], &[]);
     assert!(
         got.contains(&good_onion),
         "a sole recent overlay is still dialed: {got:?}"

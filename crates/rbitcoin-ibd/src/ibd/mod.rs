@@ -684,7 +684,7 @@ pub async fn ibd_cancellable(
             initial_dial_n,
             tried.clone(),
             &alive_dial_addrs(&[], perms.as_deref()),
-            false,
+            &[],
             magic,
             local_addr,
             hub.tip_height(),
@@ -1222,7 +1222,8 @@ pub async fn ibd_cancellable(
                 let mut already = dial_blocked_addrs(&st.slots, &st.addr_cooldown, Instant::now());
                 let occupied = alive_dial_addrs(&st.slots, st.perms.as_deref());
                 let live: HashSet<_> = st.slots.iter().map(|s| s.net).collect();
-                let overlay_live = st.slots.iter().any(|s| s.alive && s.net.is_overlay());
+                let represented: Vec<_> =
+                    st.slots.iter().filter(|s| s.alive).map(|s| s.net).collect();
                 if let Some(addr) = admit_cooldown_fallback(
                     peer_sess.book(),
                     &mut already,
@@ -1253,7 +1254,7 @@ pub async fn ibd_cancellable(
                         want,
                         already,
                         &occupied,
-                        overlay_live,
+                        &represented,
                         magic,
                         local_addr,
                         tip_h,

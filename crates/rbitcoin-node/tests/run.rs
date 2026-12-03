@@ -110,7 +110,7 @@ fn trust_peer_dials_only_that_peer() {
         unresolved.is_empty(),
         "unresolved trust-peer must not dial the peers file"
     );
-    let open = follow_dial_targets(&[], &book, 8, &[], false);
+    let open = follow_dial_targets(&[], &book, 8, &[], &[]);
     assert!(
         !open.is_empty(),
         "the peers file is still a dial target when trust-peer is off"
@@ -118,15 +118,14 @@ fn trust_peer_dials_only_that_peer() {
     let shared = std::sync::Arc::new(std::sync::Mutex::new(book));
     let pinned = rbitcoin_net::NetAddr::Ip(addr.parse().unwrap());
     let trust_book = rbitcoin_ibd::PeerBookSession::new(ibd_shared_peers(true, &shared), &[pinned]);
-    let trust_cands =
-        trust_book
-            .book()
-            .take_dial_candidates_net(8, &Default::default(), &[], false);
+    let trust_cands = trust_book
+        .book()
+        .take_dial_candidates_net(8, &Default::default(), &[], &[]);
     assert_eq!(trust_cands, vec![pinned], "{trust_cands:?}");
     let open_book = rbitcoin_ibd::PeerBookSession::new(ibd_shared_peers(false, &shared), &[]);
     let open_cands = open_book
         .book()
-        .take_dial_candidates_net(8, &Default::default(), &[], false);
+        .take_dial_candidates_net(8, &Default::default(), &[], &[]);
     assert!(
         open_cands
             .iter()
@@ -154,10 +153,7 @@ fn follow_dial_targets_connect_bypasses_diversity() {
         IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
         8333,
     ))];
-    assert_eq!(
-        follow_dial_targets(&connect, &am, 8, &occupied, false),
-        want
-    );
+    assert_eq!(follow_dial_targets(&connect, &am, 8, &occupied, &[]), want);
     // Core reports `-connect` peers as `manual`; addrman picks are full relay.
     assert_eq!(follow_dial_type(&connect), PeerConnType::Manual);
     assert_eq!(follow_dial_type(&[]), PeerConnType::OutboundFullRelay);
@@ -422,7 +418,7 @@ fn follow_dial_targets_keeps_i2p_connect() {
         port: 8333,
     };
     let connect = vec![i2p];
-    let got = follow_dial_targets(&connect, &am, 8, &[], false);
+    let got = follow_dial_targets(&connect, &am, 8, &[], &[]);
     assert_eq!(got, vec![i2p]);
 }
 
@@ -438,7 +434,7 @@ fn follow_dial_targets_skips_occupied_group() {
         IpAddr::V4(Ipv4Addr::new(1, 2, 0, 9)),
         8333,
     ))];
-    let got = follow_dial_targets(&[], &am, 1, &occupied, false);
+    let got = follow_dial_targets(&[], &am, 1, &occupied, &[]);
     assert_eq!(got, vec![rbitcoin_net::NetAddr::Ip(other)]);
 }
 
@@ -452,9 +448,9 @@ fn follow_dial_targets_picks_addrman_onion() {
     am.set_onion_reachable(true);
     am.set_only_net(vec![rbitcoin_net::OnlyNet::Onion]);
     am.add_addr(onion);
-    assert_eq!(follow_dial_targets(&[], &am, 1, &[], false), vec![onion]);
+    assert_eq!(follow_dial_targets(&[], &am, 1, &[], &[]), vec![onion]);
     assert!(
-        follow_dial_targets(&[], &am, 1, &[onion], true).is_empty(),
+        follow_dial_targets(&[], &am, 1, &[onion], &[onion]).is_empty(),
         "live onion net must not be re-dialed via 0.0.0.0 hint"
     );
 }
@@ -2924,6 +2920,83 @@ fn single_slot_refill_stays_clearnet_while_an_onion_peer_is_live() {
         vec![a.to_string()],
         "a live onion outbound keeps the single slot on clearnet"
     );
+}
+
+/// Tor and inbound I2P must not satisfy the automatic I2P objective.
+#[test]
+fn refill_gives_i2p_its_own_network_opportunity() {
+    use rbitcoin_net::NetAddr;
+    let peers = rbitcoin_net::PeerHub::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    peers.set_dialer(tx);
+    let sock: SocketAddr = "45.6.0.1:8333".parse().unwrap();
+    let tor = NetAddr::Onion {
+        pk: [51; 32],
+        port: 8333,
+    };
+    let incoming = NetAddr::I2p {
+        dest: [52; 32],
+        port: 0,
+    };
+    let i2p = NetAddr::I2p {
+        dest: [53; 32],
+        port: 0,
+    };
+    peers.register(
+        sock,
+        sock,
+        &version_for(sock),
+        false,
+        PeerConnType::OutboundFullRelay,
+    );
+    peers.register_net(
+        sock,
+        tor,
+        sock,
+        &version_for(sock),
+        false,
+        PeerConnType::OutboundFullRelay,
+    );
+    peers.register_net(
+        sock,
+        incoming,
+        sock,
+        &version_for(sock),
+        true,
+        PeerConnType::Inbound,
+    );
+    let shared = book_of(&["45.7.0.1:8333".parse().unwrap()]);
+    {
+        let mut book = shared.lock().unwrap();
+        book.set_i2p_reachable(true);
+        book.add_addr(i2p);
+    }
+    refill_outbound_full_relay(&NodeConfig::default(), &peers, &shared, 3);
+    let held = rx
+        .try_recv()
+        .expect("missing I2P must receive the free slot");
+    assert_eq!(held.target.to_string(), i2p.to_string());
+    refill_outbound_full_relay(&NodeConfig::default(), &peers, &shared, 3);
+    assert!(rx.try_recv().is_err(), "pending I2P owns its slot");
+    drop(held);
+
+    let manual = peers.register_net(
+        sock,
+        i2p,
+        sock,
+        &version_for(sock),
+        false,
+        PeerConnType::Manual,
+    );
+    refill_outbound_full_relay(&NodeConfig::default(), &peers, &shared, 3);
+    assert_eq!(dial_strings(&mut rx), vec!["45.7.0.1:8333"]);
+    peers.unregister(manual.id);
+    {
+        let mut book = shared.lock().unwrap();
+        book.set_only_net(vec![rbitcoin_net::OnlyNet::Ipv4]);
+    }
+    refill_outbound_full_relay(&NodeConfig::default(), &peers, &shared, 3);
+    assert_eq!(dial_strings(&mut rx), vec!["45.7.0.1:8333"]);
 }
 
 /// Stale rotation picks its replacement before it disconnects the evicted

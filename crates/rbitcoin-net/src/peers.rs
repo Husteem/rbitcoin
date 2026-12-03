@@ -5012,6 +5012,27 @@ impl PeerHub {
         nets
     }
 
+    /// Destination identities representing full-relay/manual networks.
+    /// Pending dials temporarily suppress duplicate probes; inbound and
+    /// block-only sessions do not satisfy the connectivity objective.
+    pub fn outbound_network_nets(&self) -> Vec<crate::NetAddr> {
+        let mut nets: Vec<_> = self
+            .live_peers()
+            .into_iter()
+            .filter(|p| {
+                !p.inbound
+                    && !p.stop.load(Ordering::Relaxed)
+                    && matches!(
+                        p.conn_type,
+                        PeerConnType::OutboundFullRelay | PeerConnType::Manual
+                    )
+            })
+            .map(|p| p.net)
+            .collect();
+        nets.extend(self.in_flight_nets());
+        nets
+    }
+
     /// Overlay identity of live outbound full-relay peers (exclude for redial).
     pub fn live_outbound_full_relay_nets(&self) -> Vec<crate::NetAddr> {
         let mut rows: Vec<(u64, crate::NetAddr)> = self

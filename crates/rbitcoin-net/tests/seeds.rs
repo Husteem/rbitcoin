@@ -348,13 +348,13 @@ fn take_dial_net_paced_ip_adds_one_overlay_row() {
             port: 8333,
         });
     }
-    let got = am.take_dial_candidates_net(8, &HashSet::new(), &[], false);
+    let got = am.take_dial_candidates_net(8, &HashSet::new(), &[], &[]);
     assert_eq!(got.len(), 2, "{got:?}");
     assert_eq!(got[0], NetAddr::from_socket(b));
     assert!(got[1].is_overlay());
 
     am.inject([slash16(45, 3, 1)]);
-    let got = am.take_dial_candidates_net(8, &HashSet::new(), &[], false);
+    let got = am.take_dial_candidates_net(8, &HashSet::new(), &[], &[]);
     assert_eq!(got.len(), 5, "a fresh IP row and every onion row: {got:?}");
 }
 
@@ -1464,7 +1464,7 @@ fn full_clearnet_batch_does_not_reserve_an_unreachable_overlay() {
     }
     am.add_addr(onion());
     am.add_addr(i2p());
-    let got = am.take_dial_candidates_net(8, &HashSet::new(), &[], false);
+    let got = am.take_dial_candidates_net(8, &HashSet::new(), &[], &[]);
     assert_eq!(got.len(), 8, "{got:?}");
     assert!(
         got.iter().all(|a| matches!(a, NetAddr::Ip(_))),
@@ -1480,11 +1480,11 @@ fn one_peer_batch_takes_the_overlay_slot_only_without_a_live_overlay() {
     am.add(addr(2));
     am.add_addr(onion());
     assert_eq!(
-        am.take_dial_candidates_net(1, &HashSet::new(), &[], false),
+        am.take_dial_candidates_net(1, &HashSet::new(), &[], &[]),
         vec![onion()],
         "no live overlay outbound: the single redial replaces it"
     );
-    let got = am.take_dial_candidates_net(1, &HashSet::new(), &[], true);
+    let got = am.take_dial_candidates_net(1, &HashSet::new(), &[], &[onion()]);
     assert!(matches!(got.as_slice(), [NetAddr::Ip(_)]), "{got:?}");
 }
 
@@ -1500,7 +1500,7 @@ fn one_peer_batch_skips_a_recently_attempted_overlay() {
     am.add_addr(onion());
     am.note_attempt_addr(onion());
     am.note_connect_failed_addr(onion(), false);
-    let got = am.take_dial_candidates_net(1, &HashSet::new(), &[], false);
+    let got = am.take_dial_candidates_net(1, &HashSet::new(), &[], &[]);
     assert_eq!(got, vec![NetAddr::Ip(addr(1))], "{got:?}");
 }
 
@@ -1690,10 +1690,34 @@ fn onion_only_fixed_seed_fallback_never_offers_clearnet() {
     am.set_only_net(vec![OnlyNet::Onion]);
     assert_eq!(am.add_fixed_seeds(Network::Mainnet), 512);
     assert_eq!(per_net(am.dial_order().iter().copied()), [0, 0, 512, 0, 0]);
-    let got = am.take_dial_candidates_net(16, &HashSet::new(), &[], false);
+    let got = am.take_dial_candidates_net(16, &HashSet::new(), &[], &[]);
     assert_eq!(got.len(), 16);
     assert!(
         got.iter().all(|a| matches!(a, NetAddr::Onion { .. })),
         "{got:?}"
     );
+}
+
+/// Network opportunities do not collapse IPv6, CJDNS, Tor and I2P into IPv4
+/// or a single privacy bucket. Existing journey owns the dial behavior.
+#[test]
+fn full_batch_offers_each_distinct_reachable_network() {
+    let mut am = AddrMan::new();
+    am.set_reachable_networks(&OnlyNet::ALL);
+    for i in 1..=16 {
+        am.add(slash16(45, i, 1));
+    }
+    let ipv6: NetAddr = "[2606:4700::1111]:8333".parse().unwrap();
+    let cjdns: NetAddr = "[fc00::1234]:8333".parse().unwrap();
+    for addr in [ipv6, cjdns, onion(), i2p()] {
+        am.add_addr(addr);
+    }
+    let got = am.take_dial_candidates_net(16, &HashSet::new(), &[], &[]);
+    assert_eq!(got.len(), 16);
+    for net in OnlyNet::ALL {
+        assert!(
+            got.iter().any(|a| OnlyNet::of(*a) == net),
+            "missing {net:?}: {got:?}"
+        );
+    }
 }
