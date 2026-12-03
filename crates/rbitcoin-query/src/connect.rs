@@ -1618,6 +1618,12 @@ impl Query {
                 self.mark_sh_degraded(&format!("disconnect h={} hold mark: {e}", height.0));
             }
         }
+        // A shrink can lower the tip and then fail the flush. Drop the pin
+        // when the tip has moved. A failure that leaves this height in place
+        // keeps it.
+        if shrunk.is_ok() || self.tip_height() != Some(height) {
+            self.forget_disconnected_seqsigwit_pin(height.0);
+        }
         shrunk?;
         // The tip is already lower. Clear the flush list and move the seal
         // before any later error. A seal that still names this height would
@@ -1627,10 +1633,6 @@ impl Query {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.sealed_tip.shrunk_to(self.tip_height());
-        // The tip is already this height's parent. Drop the live pin before
-        // any later error. The sidecar write stays last so its failure does
-        // not skip the cleanup below.
-        self.forget_disconnected_seqsigwit_pin(height.0);
         if !self.sh_degraded() {
             if let Err(e) = self.store.scripthash.commit_deferred_empty_heads() {
                 self.mark_sh_degraded(&format!("disconnect h={} empty heads: {e}", height.0));

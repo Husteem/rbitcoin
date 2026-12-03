@@ -901,6 +901,62 @@ fn seqsigwit_pin_stale_sidecar_does_not_fail_open_after_reconnect() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A tip shrink that lowers the chain and then fails still drops the pin.
+#[cfg(debug_assertions)]
+#[test]
+fn seqsigwit_pin_drops_when_the_tip_shrink_flush_fails() {
+    let (dir, q) = temp_query("pin-shrink-flush");
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 2, b"shrink-flush", &mut hashes);
+    let tip = q.tip_height().unwrap();
+    q.publish_seqsigwit_pin(tip.0, hashes[tip.0 as usize])
+        .unwrap();
+    rbitcoin_store::io_handle::arm_fail_flush(q.store().confirmed.arr.file.io_handle(), 1);
+    let err = q.disconnect_tip().unwrap_err();
+    assert_ne!(q.tip_height(), Some(tip), "{err}");
+    assert!(
+        !q.seqsigwit_pin_contains(tip.0),
+        "pin listed after the tip moved: {err}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Unlink fails and the rollback write fails. The live pin stays, and the
+/// next flush puts it back in the sidecar.
+#[cfg(debug_assertions)]
+#[test]
+fn seqsigwit_pin_rollback_failure_keeps_the_sidecar_pin() {
+    let (dir, q) = temp_query("pin-rollback-dirty");
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 2, b"rollback-pin", &mut hashes);
+    q.publish_seqsigwit_pin(0, hashes[0]).unwrap();
+    q.set_pruneheight(Some(Height(0))).unwrap();
+    let pins = q.store().path().join("seqsigwit.pins");
+    let saved = std::fs::read(&pins).unwrap();
+    let keep = q.store().path().join("seqsigwit.keep/0.ssw");
+    std::fs::remove_file(&keep).unwrap();
+    std::fs::create_dir(&keep).unwrap();
+    rbitcoin_query::set_seqsigwit_pin_rollback_hook_for_test(Some(|q| {
+        let tmp = q.store().path().join("seqsigwit.pins.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+    }));
+    let err = q.unpin_seqsigwit_height(0).unwrap_err();
+    rbitcoin_query::set_seqsigwit_pin_rollback_hook_for_test(None);
+    assert!(matches!(err, StoreError::Io { .. }), "{err}");
+    assert!(q.seqsigwit_pin_contains(0));
+    let tmp = q.store().path().join("seqsigwit.pins.tmp");
+    std::fs::remove_dir_all(&tmp).unwrap();
+    q.flush_for_shutdown().unwrap();
+    assert_eq!(
+        std::fs::read(&pins).unwrap(),
+        saved,
+        "a failed rollback left the pin out of the sidecar"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Unpin between the retention check and the keep open is absence, not damage.
 /// A missing file at a height that is still pinned stays corrupt.
 #[cfg(debug_assertions)]

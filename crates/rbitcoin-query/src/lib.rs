@@ -139,11 +139,21 @@ pub fn set_seqsigwit_spill_read_hook_for_test(hook: Option<fn(&Query)>) {
     SEQSIGWIT_SPILL_READ_HOOK.with(|slot| slot.set(hook));
 }
 
+/// One-shot hook after an unpin unlink fails and before the sidecar rollback,
+/// on this thread. Tests make that rollback write fail.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn set_seqsigwit_pin_rollback_hook_for_test(hook: Option<fn(&Query)>) {
+    SEQSIGWIT_PIN_ROLLBACK_HOOK.with(|slot| slot.set(hook));
+}
+
 #[cfg(debug_assertions)]
 thread_local! {
     static TAKE_DISCONNECT_HOOK: std::cell::Cell<Option<fn(&Query)>> =
         const { std::cell::Cell::new(None) };
     static SEQSIGWIT_SPILL_READ_HOOK: std::cell::Cell<Option<fn(&Query)>> =
+        const { std::cell::Cell::new(None) };
+    static SEQSIGWIT_PIN_ROLLBACK_HOOK: std::cell::Cell<Option<fn(&Query)>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -156,6 +166,16 @@ fn note_seqsigwit_spill_read_hook(q: &Query) {
 
 #[cfg(not(debug_assertions))]
 fn note_seqsigwit_spill_read_hook(_q: &Query) {}
+
+#[cfg(debug_assertions)]
+fn note_seqsigwit_pin_rollback_hook(q: &Query) {
+    if let Some(hook) = SEQSIGWIT_PIN_ROLLBACK_HOOK.with(std::cell::Cell::take) {
+        hook(q);
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn note_seqsigwit_pin_rollback_hook(_q: &Query) {}
 
 pub use rbitcoin_consensus::{
     block_wire_len_from_pres, decode_block_precomputes, pres_for_tip, IdMap, OutPointHasher,
@@ -2312,9 +2332,15 @@ impl Query {
         self.write_seqsigwit_pins(&next)?;
         if self.pruneheight().is_some_and(|ph| height <= ph.0) {
             if let Err(e) = self.unlink_spill_height(height) {
+                note_seqsigwit_pin_rollback_hook(self);
                 let mut rolled = next.clone();
                 rolled.insert(height, hash);
-                self.write_seqsigwit_pins(&rolled)?;
+                // The first write already dropped the pin. RAM still has it.
+                // A failed rollback has to be repaired from that map.
+                if self.write_seqsigwit_pins(&rolled).is_err() {
+                    self.seqsigwit_pins_dirty
+                        .store(true, AtomicOrdering::Release);
+                }
                 return Err(e);
             }
         }
