@@ -1027,6 +1027,20 @@ pub(crate) fn header_read_failed_height(height: u32) -> bool {
     HEADER_READ_FAIL_HEIGHT.with(|slot| slot.get() == height)
 }
 
+fn seqsigwit_material_eq(left: &[InputRecord], right: &[InputRecord]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(a, b)| {
+            a.sequence == b.sequence && a.script_sig == b.script_sig && a.witness == b.witness
+        })
+}
+
+fn coinbase_script_has_bip34(inputs: &[InputRecord], expect: &[u8]) -> bool {
+    let Some(script) = inputs.first().map(|inp| inp.script_sig.as_slice()) else {
+        return false;
+    };
+    script.len() >= expect.len() && &script[..expect.len()] == expect
+}
+
 impl Query {
     pub const DEFAULT_SEQSIGWIT_RAM_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
     pub fn open_or_create(store_path: impl AsRef<Path>) -> Result<Self, QueryError> {
@@ -1843,10 +1857,113 @@ impl Query {
         let rows = seqsigwit_keep::parse_legacy_bin(&raw)?;
         let first_id = first.get().ok_or(StoreError::InvalidFk)?;
         let payloads = seqsigwit_keep::payloads_in_block_order(first_id, n_tx, rows)?;
-        let image = seqsigwit_keep::build_image(&hash, &payloads)?;
+        // Clear rows and secret rows parse the same way. Copying either
+        // straight into the image leaves the reader to XOR the wrong bytes.
+        // The stem is the check while it still names the rows. After the
+        // cut, the coinbase scriptSig has to be that height's BIP34 push.
+        // Two different readings, or no match, refuses the file. The image
+        // is secret-encoded.
+        let was_secret = self.legacy_payloads_were_secret(height, first, &payloads)?;
+        let encoded = self.reencode_legacy_payloads(first, &payloads, was_secret)?;
+        let image = seqsigwit_keep::build_image(&hash, &encoded)?;
         let dest = self.seqsigwit_spill_file(height)?;
         seqsigwit_keep::write_synced(&dest, &image)?;
         Ok(())
+    }
+
+    fn legacy_payloads_were_secret(
+        &self,
+        height: u32,
+        first: Fk,
+        payloads: &[Vec<u8>],
+    ) -> Result<bool, QueryError> {
+        if payloads.is_empty() {
+            return Ok(false);
+        }
+        if self.store.txs.seqsigwit_loc.count() > 0 {
+            return self.legacy_secret_matches_stem(first, payloads);
+        }
+        self.legacy_secret_matches_bip34(height, first, payloads)
+    }
+
+    fn legacy_secret_matches_stem(
+        &self,
+        first: Fk,
+        payloads: &[Vec<u8>],
+    ) -> Result<bool, QueryError> {
+        let secret = self.store.txs.store_secret();
+        let first_id = first.get().ok_or(StoreError::InvalidFk)?;
+        let mut was_secret = None;
+        for (slot, raw) in payloads.iter().enumerate() {
+            let fk = Fk(first_id + slot as u64);
+            let stem = self.store.txs.seqsigwit_inputs_from_stem(fk)?;
+            let clear = self.decode_legacy_row(fk, raw, None)?;
+            let hidden = self.decode_legacy_row(fk, raw, Some(secret))?;
+            let row_secret = match (
+                seqsigwit_material_eq(&clear, &stem),
+                seqsigwit_material_eq(&hidden, &stem),
+            ) {
+                (false, true) => true,
+                (true, false) | (true, true) => false,
+                (false, false) => return Err(StoreError::Corrupt("seqsigwit window miss")),
+            };
+            if was_secret.is_some_and(|prev| prev != row_secret) {
+                return Err(StoreError::Corrupt("seqsigwit window miss"));
+            }
+            was_secret = Some(row_secret);
+        }
+        Ok(was_secret.unwrap_or(false))
+    }
+
+    fn legacy_secret_matches_bip34(
+        &self,
+        height: u32,
+        first: Fk,
+        payloads: &[Vec<u8>],
+    ) -> Result<bool, QueryError> {
+        let secret = self.store.txs.store_secret();
+        let clear = self.decode_legacy_row(first, &payloads[0], None)?;
+        let hidden = self.decode_legacy_row(first, &payloads[0], Some(secret))?;
+        let expect = rbitcoin_consensus::bip34_height_script(height);
+        match (
+            coinbase_script_has_bip34(&clear, &expect),
+            coinbase_script_has_bip34(&hidden, &expect),
+        ) {
+            (true, false) => Ok(false),
+            (false, true) => Ok(true),
+            (true, true) if seqsigwit_material_eq(&clear, &hidden) => Ok(false),
+            _ => Err(StoreError::Corrupt("seqsigwit window miss")),
+        }
+    }
+
+    fn decode_legacy_row(
+        &self,
+        fk: Fk,
+        raw: &[u8],
+        secret: Option<&rbitcoin_store::StoreSecret>,
+    ) -> Result<Vec<InputRecord>, QueryError> {
+        let tx = self.store.txs.get(fk)?;
+        rbitcoin_store::decode_seqsigwit_secret(raw, tx.input_count, secret)
+    }
+
+    fn reencode_legacy_payloads(
+        &self,
+        first: Fk,
+        payloads: &[Vec<u8>],
+        was_secret: bool,
+    ) -> Result<Vec<Vec<u8>>, QueryError> {
+        let secret = self.store.txs.store_secret();
+        let decode_secret = was_secret.then_some(secret);
+        let first_id = first.get().ok_or(StoreError::InvalidFk)?;
+        let mut encoded = Vec::with_capacity(payloads.len());
+        for (slot, raw) in payloads.iter().enumerate() {
+            let fk = Fk(first_id + slot as u64);
+            let clear = self.decode_legacy_row(fk, raw, decode_secret)?;
+            let mut enc = Vec::new();
+            rbitcoin_store::encode_seqsigwit_with_secret(&clear, &mut enc, Some(secret));
+            encoded.push(enc);
+        }
+        Ok(encoded)
     }
 
     fn sync_store_dir(&self) -> Result<(), QueryError> {

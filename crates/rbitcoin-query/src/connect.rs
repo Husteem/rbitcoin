@@ -1620,17 +1620,13 @@ impl Query {
         }
         shrunk?;
         // The tip is already lower. Clear the flush list and move the seal
-        // before the pin drop. That drop can fail, and a seal that still
-        // names this height would prune a file the new tip still keeps.
-        // The drop stays on this thread: the confirm-write channel deadlocks
-        // when that thread is the caller. The next connect writes a new keep
-        // file over this height.
+        // before any later error. A seal that still names this height would
+        // prune a file the new tip still keeps.
         self.keep_pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.sealed_tip.shrunk_to(self.tip_height());
-        self.drop_seqsigwit_pin_for_disconnect(height.0)?;
         if !self.sh_degraded() {
             if let Err(e) = self.store.scripthash.commit_deferred_empty_heads() {
                 self.mark_sh_degraded(&format!("disconnect h={} empty heads: {e}", height.0));
@@ -1662,6 +1658,12 @@ impl Query {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(hash);
         }
+        // A sidecar error must not skip the strong-bit, tweak, filter, or
+        // disconnected-set updates above. The drop stays on this thread: the
+        // confirm-write channel deadlocks when that thread is the caller.
+        // The next connect writes a new keep file over this height. This
+        // drop does not unlink that file.
+        self.drop_seqsigwit_pin_for_disconnect(height.0)?;
         Ok(())
     }
 
