@@ -4970,6 +4970,39 @@ fn drop_front_getdata_message(follow: &mut PeerFollowState) {
     follow.compact_unknown_misses = 0;
 }
 
+/// Serve one compact `getdata` item.
+///
+/// Returns `true` when that item's message was dropped and the serve loop
+/// must stop. A known header that we will not relay is not a miss.
+async fn note_compact_getdata(
+    hub: &ChainHub,
+    out_tx: &PeerOutTx,
+    follow: &mut PeerFollowState,
+    session: Option<&crate::peers::LivePeer>,
+    hash: &bitcoin::BlockHash,
+) -> Result<bool, NetError> {
+    match serve_getdata_compact(hub, follow, hash).await? {
+        CompactServe::Missing => {}
+        CompactServe::Unknown => {
+            follow.compact_unknown_misses = follow.compact_unknown_misses.saturating_add(1);
+            if follow.compact_unknown_misses >= COMPACT_GETDATA_MISS_LIMIT {
+                misbehaving(&mut follow.ban_score, session);
+                drop_front_getdata_message(follow);
+                return Ok(true);
+            }
+        }
+        CompactServe::Full(block) => {
+            out_tx.send(PeerOut::Served(NetworkMessage::Block(block)))?;
+        }
+        CompactServe::Cmpct(hsi) => {
+            out_tx.send(PeerOut::Served(NetworkMessage::CmpctBlock(CmpctBlock {
+                compact_block: hsi,
+            })))?;
+        }
+    }
+    Ok(false)
+}
+
 /// Core `ProcessGetData`: serve queued getdata items in order until the
 /// writer has no serve room (`fPauseSend`). The rest stays in
 /// `follow.getdata_tail` for the session loop to resume. The `notfound`
@@ -5019,28 +5052,10 @@ pub async fn serve_getdata_tail(
                     FullBlockReply::Queued => {}
                 }
             }
-            Inventory::CompactBlock(h) => {
-                match serve_getdata_compact(hub, follow, h).await? {
-                    // A known header that we will not relay is not a miss.
-                    CompactServe::Missing => {}
-                    CompactServe::Unknown => {
-                        follow.compact_unknown_misses =
-                            follow.compact_unknown_misses.saturating_add(1);
-                        if follow.compact_unknown_misses >= COMPACT_GETDATA_MISS_LIMIT {
-                            misbehaving(&mut follow.ban_score, session);
-                            drop_front_getdata_message(follow);
-                            break;
-                        }
-                    }
-                    CompactServe::Full(block) => {
-                        out_tx.send(PeerOut::Served(NetworkMessage::Block(block)))?;
-                    }
-                    CompactServe::Cmpct(hsi) => {
-                        out_tx.send(PeerOut::Served(NetworkMessage::CmpctBlock(CmpctBlock {
-                            compact_block: hsi,
-                        })))?;
-                    }
-                }
+            Inventory::CompactBlock(h)
+                if note_compact_getdata(hub, out_tx, follow, session, h).await? =>
+            {
+                break;
             }
             Inventory::Transaction(txid) | Inventory::WitnessTransaction(txid) => {
                 let tx = hub.mempool().and_then(|mp| mp.try_get_tx(txid));
