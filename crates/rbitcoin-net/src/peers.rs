@@ -4529,7 +4529,12 @@ impl PeerHub {
             return Ok(());
         }
         let pinned = *self.trust_addr.lock().unwrap_or_else(|e| e.into_inner());
-        if pinned.is_some_and(|addr| spec.parse::<crate::NetAddr>().ok() == Some(addr)) {
+        if pinned.is_some_and(|addr| {
+            ensure_host_port(spec, None)
+                .ok()
+                .and_then(|spec| spec.parse::<crate::NetAddr>().ok())
+                == Some(addr)
+        }) {
             return Ok(());
         }
         Err(format!("trust-peer allows only {label}"))

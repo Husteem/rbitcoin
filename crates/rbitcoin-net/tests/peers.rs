@@ -1360,6 +1360,26 @@ fn bare_i2p_manual_targets_use_zero_without_changing_other_default_ports() {
         }
     }
 
+    let pinned = PeerHub::new();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    pinned.set_dialer(tx);
+    pinned.set_trust_peer(Some(i2p), None);
+    for spec in [host.clone(), i2p.to_string()] {
+        pinned.addnode_host(&spec, "onetry", 18444).unwrap();
+        let dial = take_dials(&mut rx);
+        assert_eq!(dial.len(), 1, "the pinned I2P spelling is allowed: {spec}");
+        assert_eq!(dial[0].target, expected);
+        drop(dial);
+    }
+    let foreign = NetAddr::I2p {
+        dest: [28; 32],
+        port: 0,
+    };
+    for spec in [foreign.host_str(), format!("{host}:8333")] {
+        assert!(pinned.addnode_host(&spec, "onetry", 18444).is_err());
+        assert!(take_dials(&mut rx).is_empty());
+    }
+
     let hub = PeerHub::new();
     assert_eq!(
         hub.host_dial_target(&host).unwrap(),
