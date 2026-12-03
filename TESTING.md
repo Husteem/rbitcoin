@@ -230,15 +230,20 @@ repo. Other clones ignore the missing path.
 **tmpfs:** Linux CI (`test`, `pread-release`, `coverage`, `mutants`) sets
 `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER` to
 [`scripts/tmpfs-test-runner.sh`](scripts/tmpfs-test-runner.sh). Each test
-binary gets a private `TMPDIR` under `/dev/shm`, removed when it exits.
-Store fsyncs dominate suite wall on disk; tmpfs runs the same syscalls for
-free (local workspace suite 141–299 s on disk, 79 s on tmpfs). With less than
-`RBTC_TEST_TMPFS_MIN_MB` (2048) free, it keeps the caller's `TMPDIR`.
+binary gets a private `TMPDIR` under `/dev/shm` (`RBTC_TEST_TMPFS`), removed
+when it exits. Store fsyncs dominate suite wall on disk; tmpfs runs the same
+syscalls for free (local workspace suite 141–299 s on disk, 79 s on tmpfs).
+With less than `RBTC_TEST_TMPFS_MIN_MB` (1024) free, it keeps the caller's
+`TMPDIR`; `RBTC_TEST_TMPFS_REQUIRED=1` makes that a failure instead. The
+`test` job runs on a 1 GiB tmpfs with `REQUIRED` set, so a test that needs
+more fails there.
 The same wrapper sets the child's address space to `RBTC_TEST_AS_MB`
 (6144, 6 GiB) so a mutant that allocates without bound dies in the test
 process. `RBTC_TEST_AS_MB=0` leaves the caller's limit. `windows` and the required `macos` smoke job stay on real disk. Local
 opt-in: export the same variable with an absolute path. Keep default-tier
-fixtures small: on tmpfs, test bytes are RAM.
+fixtures small: on tmpfs, test bytes are RAM. A test that stretches a file
+with a sparse `set_len` leaves sparse room past the bytes it then writes: a
+grow `fallocate`s from offset 0 and reserves the whole stretched file.
 
 **Per-test times:** the `test` job sets `RBTC_TEST_TIMES_DIR`, and the same
 wrapper runs each binary with libtest `--report-time` (stable libtest takes

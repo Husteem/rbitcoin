@@ -175,8 +175,13 @@ jobs:
     env:
       # The suite runs only through coverage.sh, which builds in target/cov.
       CARGO_TARGET_DIR: target/cov
-      # Test binaries get a private TMPDIR on /dev/shm (TESTING.md).
+      # Test binaries get a private TMPDIR on a 1 GiB tmpfs (TESTING.md). A
+      # test that outgrows it fails here instead of on a small machine.
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ github.workspace }}/scripts/tmpfs-test-runner.sh
+      RBTC_TEST_TMPFS: /mnt/rbtc-test-tmpfs
+      RBTC_TEST_TMPFS_REQUIRED: "1"
+      # The mount is this job's alone; 1024 free would sit on its edge.
+      RBTC_TEST_TMPFS_MIN_MB: "512"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -194,11 +199,15 @@ jobs:
         with:
           shared-key: ci-coverage
           workspaces: ". -> target/cov"
+      - name: capped test tmpfs
+        run: |
+          sudo mkdir -p "$RBTC_TEST_TMPFS"
+          sudo mount -t tmpfs -o size=1G,mode=1777 tmpfs "$RBTC_TEST_TMPFS"
       # Hosted runners come in more than one CPU model, and suite wall moves
       # with it. Log which one this run got.
       - name: runner headroom
         run: |
-          df -h /dev/shm && free -m
+          df -h /dev/shm "$RBTC_TEST_TMPFS" && free -m
           lscpu | grep -E '^(Model name|CPU\(s\)):' || true
       - name: rustup llvm-tools-preview
         run: |
