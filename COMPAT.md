@@ -605,7 +605,7 @@ App `ServeLimits` always on (same model as Electrum).
 | Blocks list | done | `/blocks`, `/blocks/:start_height` (10 summaries, newest-first) |
 | Block | done | `/block/:hash` JSON, `/raw`, `/status`, `/header`, `/txids`, `/txid/:i`, `/txs[/:start]` and `/txs/summary` serve a block. Details follow. |
 | Tx | done | `/tx/:txid`, `/hex`, `/raw`, `/status`, `/merkle-proof`, `/merkleblock-proof` and `/outspend(s)` serve a transaction. Details follow. |
-| Output by position | done | `GET /block-height/:height/tx/:index` returns the confirmed transaction. `/out/:vout`, `/tx/:txid/out/:vout` and `POST /block-heights/txs/outs` return one confirmed output. Details follow. |
+| Output by position | done | `GET /block-height/:height/tx/:index` returns the confirmed transaction. `/out/:vout` and `/tx/:txid/out/:vout` return one confirmed output. `POST /block-heights/txs/outs` returns one array slot per requested position. Details follow. |
 | Address / scripthash | done | `/address/`, `/scripthash/`, `/utxo`, `/txs`, `/txs/mempool`, `/txs/chain` and `/txs/summary` serve an address or scripthash. Details follow. |
 | `/txs/summary` | dialect | `/txs/summary` serves compact confirmed history. Details follow. |
 | `/block/:hash/txs/summary` | dialect | `/block/:hash/txs/summary` serves one compact row per block tx. Details follow. |
@@ -692,7 +692,8 @@ The error is for a longer hold or one that starts during the read.
 `GET /block-height/:height/tx/:index` is the same JSON as `GET /tx/:txid` for that confirmed tx, including a pruned partial and the genesis coinbase.
 A missing height or index is **404**.
 A non-integer segment is **400**.
-`GET /block-height/:height/tx/:index/out/:vout`, `GET /tx/:txid/out/:vout`, and `POST /block-heights/txs/outs` return one confirmed output: Esplora vout fields plus boolean `spent` and `status` of the creating transaction.
+`GET /block-height/:height/tx/:index/out/:vout` and `GET /tx/:txid/out/:vout` return one confirmed output: Esplora vout fields plus boolean `spent` and `status` of the creating transaction.
+`POST /block-heights/txs/outs` returns a JSON array of those outputs, one element per requested position.
 `spent: true` is **200** and still includes the script and value (`gettxout` returns null once spent).
 A mempool spend stays `spent: false` with the script present.
 Genesis coinbase outputs, a mempool-only tx, a header with no body, and a missing vout are **404** on a GET and JSON `null` in a batch slot.

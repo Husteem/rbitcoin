@@ -6,7 +6,8 @@ Changed
   interfaces keep the same flags, numbers, and limits. The long
   Electrum and Esplora notes in `COMPAT.md` are subsections, including
   Electrum `testmempoolaccept`. `GET /block-height/:height/tx/:index`
-  returns the transaction. An internal history body is one array of
+  returns the transaction. `POST /block-heights/txs/outs` returns one
+  array element per requested position. An internal history body is one array of
   `{tx_hash, height}` objects. An Esplora
   as-of response stamps the requested hash, and an empty chain omits
   the chain-tip headers. A fee target whose history is still loading
