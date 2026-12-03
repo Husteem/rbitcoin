@@ -204,13 +204,14 @@ jobs:
       # The suite runs once, instrumented, so target/cov is the only tree
       # this job builds. The key is the one the coverage job used when it
       # re-ran the tests. The cargo-llvm-cov version decides how
-      # dependencies build, so it is part of the key.
+      # dependencies build, so it is part of the key. With shared-key set,
+      # rust-cache ignores `key`; env-vars hashes the variable instead.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Only master saves; other refs restore master's cache.
           save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: ci-coverage
-          key: ${{ env.LLVM_COV_TOOL }}
+          env-vars: LLVM_COV_TOOL
           workspaces: ". -> target/cov"
       - name: capped test tmpfs
         run: |

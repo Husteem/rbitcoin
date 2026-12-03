@@ -8,8 +8,9 @@
 # The coverage build cache must also miss when the cargo-llvm-cov version
 # changes: 0.7.0 stopped instrumenting dependencies, the rust-cache key did
 # not move, and every run rebuilt them under a full-match restore that never
-# saves. The version lives once, in the workflow env LLVM_COV_TOOL, and both
-# the install-action tool and that rust-cache key read it.
+# saves. The version lives once, in the workflow env LLVM_COV_TOOL. The
+# install-action tool reads it, and that rust-cache step names it in
+# env-vars (with shared-key set, rust-cache ignores `key`).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -66,7 +67,6 @@ assert_ok "every cache step saves only on master" test -z "$bad"
 scan_cov() {
   python3 - "$1" <<'PY'
 import pathlib, re, sys
-ref = "${{ env.LLVM_COV_TOOL }}"
 bad = []
 cov_keys = []
 for path in sorted(pathlib.Path(sys.argv[1]).glob("*.yml")):
@@ -97,12 +97,14 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob("*.yml")):
                 k, v = stripped.split(":", 1)
                 keys[k.strip()] = v.strip()
         if keys.get("shared-key") == "ci-coverage":
-            cov_keys.append((f"{path.name}:{i + 1}", keys.get("key")))
+            cov_keys.append((f"{path.name}:{i + 1}", keys.get("env-vars")))
 if not cov_keys:
     bad.append("no rust-cache step with shared-key ci-coverage")
-for where, key in cov_keys:
-    if key is None or ref not in key:
-        bad.append(f"{where} ci-coverage cache key={key} lacks {ref}")
+# rust-cache ignores `key` when `shared-key` is set. `env-vars` names
+# variables it hashes into the key either way.
+for where, env_vars in cov_keys:
+    if "LLVM_COV_TOOL" not in (env_vars or "").split():
+        bad.append(f"{where} ci-coverage cache env-vars={env_vars} lacks LLVM_COV_TOOL")
 print("\n".join(bad))
 PY
 }
@@ -173,7 +175,7 @@ jobs:
       - uses: Swatinem/rust-cache@pin
         with:
           shared-key: ci-coverage
-          key: ${{ env.LLVM_COV_TOOL }}
+          env-vars: CC_X LLVM_COV_TOOL
       - uses: taiki-e/install-action@pin
         with:
           tool: ${{ env.LLVM_COV_TOOL }},cargo-crap@0.4.3
@@ -187,7 +189,7 @@ jobs:
       - uses: Swatinem/rust-cache@pin
         with:
           shared-key: ci-coverage
-          key: ${{ env.LLVM_COV_TOOL }}
+          env-vars: LLVM_COV_TOOL
       - uses: taiki-e/install-action@pin
         with:
           tool: cargo-llvm-cov@1.0.0
@@ -202,9 +204,20 @@ jobs:
         with:
           shared-key: ci-coverage
         env:
-          key: ${{ env.LLVM_COV_TOOL }}
+          env-vars: LLVM_COV_TOOL
 YML
 assert_ok "a coverage cache without the version key fails" test -n "$(scan_cov "$WORK")"
+
+fixture <<'YML'
+jobs:
+  a:
+    steps:
+      - uses: Swatinem/rust-cache@pin
+        with:
+          shared-key: ci-coverage
+          key: ${{ env.LLVM_COV_TOOL }}
+YML
+assert_ok "key beside shared-key (ignored by rust-cache) fails" test -n "$(scan_cov "$WORK")"
 
 echo "workflow-cache-save: $PASS passed, $FAIL failed"
 ((FAIL == 0))
