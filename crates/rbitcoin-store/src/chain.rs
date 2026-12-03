@@ -23,6 +23,20 @@ const HEADER_TXS_COUNT_AHEAD: &str =
 const HEADER_TXS_SPLIT_TIERS: &str =
     "header_txs_first and header_txs_count lengths straddle the in-RAM cap; reindex";
 
+fn bit_on(words: &[AtomicU64], n_bits: u64, fk: Fk) -> bool {
+    let Some(id) = fk.get() else {
+        return false;
+    };
+    let bit = id - 1;
+    if bit >= n_bits {
+        return false;
+    }
+    let Some(word) = words.get((bit / 64) as usize) else {
+        return false;
+    };
+    (word.load(Ordering::Relaxed) >> (bit % 64)) & 1 == 1
+}
+
 /// Best-chain height → header fk. Length = tip_height + 1 when non-empty.
 pub struct ConfirmedTable {
     pub arr: ArrayTable,
@@ -448,6 +462,22 @@ impl StrongTxTable {
     pub fn is_strong(&self, tx_fk: Fk) -> Result<bool, StoreError> {
         let id = tx_fk.get().ok_or(StoreError::InvalidFk)?;
         self.get_bit(id - 1)
+    }
+
+    /// Strong bit of each fk, one sequence read of the resident image.
+    pub fn strong_bits(&self, fks: &[Fk]) -> Result<Vec<bool>, StoreError> {
+        if fks.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(seq_read(&self.table.seq, || {
+            let n = self.n_bits.load(Ordering::Relaxed);
+            let words = if n == 0 {
+                &[][..]
+            } else {
+                self.table.slots.try_slots(((n - 1) / 64) as usize + 1)?
+            };
+            Some(fks.iter().copied().map(|fk| bit_on(words, n, fk)).collect())
+        }))
     }
 
     /// Allocated bit count (covers create fks `1..=n`).

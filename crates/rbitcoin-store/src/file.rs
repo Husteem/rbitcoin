@@ -472,6 +472,9 @@ pub enum GrowPolicy {
     Sparse = 3,
 }
 
+#[cfg(windows)]
+pub(crate) const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+
 #[doc(hidden)]
 pub fn table_open_opts() -> OpenOptions {
     let mut o = OpenOptions::new();
@@ -479,7 +482,6 @@ pub fn table_open_opts() -> OpenOptions {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
         o.custom_flags(FILE_FLAG_OVERLAPPED);
     }
     o

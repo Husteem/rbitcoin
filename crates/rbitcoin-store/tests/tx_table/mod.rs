@@ -5487,3 +5487,96 @@ fn a_populated_store_without_its_spend_delta_refuses_open() {
     assert!(err.to_string().contains("wipe datadir"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `n_out` outputs on one create, as an integration test row.
+fn n_out_batch(txid_byte: u8, n_out: u16) -> Vec<(TxRecord, Vec<InputRecord>, Vec<OutputRecord>)> {
+    let mut txid = [0u8; 32];
+    txid[0] = txid_byte;
+    vec![(
+        TxRecord {
+            txid,
+            version: 1,
+            locktime: 0,
+            input_count: 1,
+            output_count: u32::from(n_out),
+        },
+        vec![InputRecord::coinbase(u32::MAX, vec![txid_byte], vec![])],
+        vec![OutputRecord::unspent(50, vec![0x51]); n_out as usize],
+    )]
+}
+
+fn two_out_batch(txid_byte: u8) -> Vec<(TxRecord, Vec<InputRecord>, Vec<OutputRecord>)> {
+    n_out_batch(txid_byte, 2)
+}
+
+/// A note over a page a fold wrote stays in the base run and is applied
+/// afterwards.
+#[cfg(unix)]
+#[test]
+fn a_txoutset_override_does_not_split_the_base_run() {
+    let dir = tempfile_dir("txoutset-base");
+    let t = create_tiny(&dir);
+    // Page 0 never folds, and a page past the published end is a record
+    // over zeroes. Keep the target on a whole page 1.
+    let fks = t.put_full_batch_indexed(&coinbases(1100), true).unwrap();
+    let (off, _) = t.spent_range(fks[601]).unwrap();
+    // One slot on the page is spent, so open adopts the page as a base.
+    as_an_older_schema_body(&dir, t, off, encode_spent_slot(0, Fk(7), 0).unwrap());
+    let t = TxTable::open_tiny(&dir).unwrap();
+    let s = rbitcoin_store::spender_table::SpenderTable::create(&dir).unwrap();
+    let fk = fks[600];
+    let pair = t.create_loc.range_batch(&[fk]).unwrap()[0].unwrap();
+    let abs = spent_abs(pair.spent.0, 0);
+    let known = t.get_spender_meta_at_abs_batch(&[abs]).unwrap()[0].unwrap();
+    t.put_spend_batch_by_abs_meta_known(&s, &[(abs, fk, 0, Fk(99), 0)], &[known])
+        .unwrap();
+    let holes = t.txoutset_missing_slots(&[pair]).unwrap();
+    assert_eq!(holes.missing.len(), 1, "{holes:?}");
+    assert_eq!(
+        holes.overrides,
+        vec![(0, 0, encode_spent_slot(0, Fk(99), 0).unwrap())]
+    );
+    drop(t);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A second spender on one slot is reported as multi, so the scan defers it.
+#[test]
+fn a_txoutset_slot_can_report_a_multi_spender() {
+    let dir = tempfile_dir("txoutset-multi");
+    let t = create_tiny(&dir);
+    let fk = t
+        .put_full_batch_indexed(&two_out_batch(0x22), true)
+        .unwrap()[0];
+    let pair = t.create_loc.range_batch(&[fk]).unwrap()[0].unwrap();
+    let s = rbitcoin_store::spender_table::SpenderTable::create(&dir).unwrap();
+    let abs = spent_abs(pair.spent.0, 0);
+    let known = t.get_spender_meta_at_abs_batch(&[abs]).unwrap()[0].unwrap();
+    t.put_spend_batch_by_abs_meta_known(&s, &[(abs, fk, 0, Fk(7), 0)], &[known])
+        .unwrap();
+    let known = t.get_spender_meta_at_abs_batch(&[abs]).unwrap()[0].unwrap();
+    t.put_spend_batch_by_abs_meta_known(&s, &[(abs, fk, 0, Fk(8), 0)], &[known])
+        .unwrap();
+    let holes = t.txoutset_missing_slots(&[pair]).unwrap();
+    assert!(holes.slots[0][0].0, "{holes:?}");
+    assert!(!holes.slots[0][0].1.is_null(), "{holes:?}");
+    drop(t);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cancelled scan stops before it opens a chunk and reports the cooperative
+/// error, so the HTTP caller can release its store permit.
+#[test]
+fn a_cancelled_txoutset_scan_returns_cancelled() {
+    use rbitcoin_store::error::StoreError;
+    use std::sync::atomic::AtomicBool;
+
+    let (_dir, store) = rbitcoin_store::testutil::tiny_store();
+    let cancel = AtomicBool::new(true);
+    let err = store
+        .for_each_live_create_at_cancellable(1, 1, None, &cancel, |_| Ok(()))
+        .expect_err("cancel flag was set");
+    assert!(matches!(err, StoreError::Cancelled(_)), "{err:?}");
+}

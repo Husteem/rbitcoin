@@ -152,6 +152,22 @@ fn param_tokens_json_or_string() {
         param_value("getblockstats", 0, "abc").unwrap(),
         serde_json::json!("abc")
     );
+    assert_eq!(
+        param_value("gettxoutsetinfo", 2, "false").unwrap(),
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        param_value("gettxoutsetinfo", 2, "true").unwrap(),
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        param_value("gettxoutsetinfo", 1, &"ab".repeat(32)).unwrap(),
+        serde_json::json!("ab".repeat(32))
+    );
+    assert_eq!(
+        param_value("gettxoutsetinfo", 1, "100").unwrap(),
+        serde_json::json!(100)
+    );
 }
 
 #[test]

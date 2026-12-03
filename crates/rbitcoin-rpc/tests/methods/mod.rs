@@ -9157,6 +9157,7 @@ fn http_request_task_methods_mine_and_accept_a_package() {
         auth: rbitcoin_rpc::RpcAuth::new("test-token"),
         cookie: None,
         work_queue: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+        scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
         rest_queue: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
         rest_reply_bytes: rbitcoin_rpc::server::ReplyBytes::new(
             rbitcoin_rpc::server::REST_REPLY_BYTES,
@@ -9312,6 +9313,7 @@ fn http_request_task_methods_mine_and_accept_a_package() {
                 auth: rbitcoin_rpc::RpcAuth::new("test-token"),
                 cookie: None,
                 work_queue: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+                scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
                 rest_queue: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
                 rest_reply_bytes: rbitcoin_rpc::server::ReplyBytes::new(
                     rbitcoin_rpc::server::REST_REPLY_BYTES,
@@ -10703,6 +10705,7 @@ mod decode;
 mod logging;
 mod mempool;
 mod submit_spent_race;
+mod txoutset;
 
 /// A tx the active chain holds is `txn-already-known`, as a package member
 /// and alone. A spent output does not end it, nor do all of them. Every

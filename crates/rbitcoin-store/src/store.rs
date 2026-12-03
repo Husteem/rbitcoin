@@ -2,13 +2,151 @@ use crate::chain::{flush_class_c_tables, ConfirmedTable, HeaderTxsTable, StrongT
 use crate::error::StoreError;
 use crate::hashhead::{HeadOpenOpts, HeadScale};
 use crate::header_table::{HeaderRecord, HeaderTable};
-use crate::height_fence::{HeightFence, MtpRing};
+use crate::height_fence::{FenceRun, HeightFence, MtpRing};
 use crate::point_table::{self, PointRecord};
 use crate::scripthash::ScriptHashTable;
 use crate::spender_table::SpenderTable;
 use crate::tx_table::{InputRecord, OutputRecord, TxRecord, TxTable};
 use rbitcoin_primitives::{schema_file_openable, Fk, Height, SCHEMA_VERSION, STORE_MAGIC};
 use std::path::{Path, PathBuf};
+
+/// Drop strong bits whose create is not on the best chain at or below `limit`.
+///
+/// `fks` that are already false stay false. The true ones are walked in fk
+/// order against the fence, which is sorted by `first_fk`.
+fn keep_confirmed(runs: &[FenceRun], fks: &[Fk], limit: u32, bits: &mut [bool]) {
+    let mut order: Vec<usize> = (0..fks.len())
+        .filter(|&i| bits.get(i) == Some(&true))
+        .collect();
+    order.sort_unstable_by_key(|&i| fks[i].0);
+    // Runs are sorted by first_fk and disjoint, so their ends are monotone
+    // too. Find the first run once; the loop then advances that cursor, so a
+    // chunk with one spender does not walk from genesis and a full chunk
+    // does not binary-search the fence per fk.
+    let mut ri = order.first().map_or(0, |&i| {
+        runs.partition_point(|run| run.first_fk.saturating_add(u64::from(run.count)) <= fks[i].0)
+    });
+    for i in order {
+        let id = fks[i].0;
+        while ri < runs.len() && runs[ri].first_fk.saturating_add(u64::from(runs[ri].count)) <= id {
+            ri += 1;
+        }
+        let on = runs
+            .get(ri)
+            .is_some_and(|run| run.contains(id) && run.height <= limit);
+        bits[i] = on;
+    }
+}
+
+fn defer_multi(group: &[(bool, Fk)]) -> bool {
+    group
+        .iter()
+        .any(|&(multi, field)| multi && !field.is_null())
+}
+
+fn sole_fks_live(slots: &[Vec<(bool, Fk)>]) -> Vec<Fk> {
+    let mut fks = Vec::new();
+    for group in slots {
+        if defer_multi(group) {
+            continue;
+        }
+        push_sole_fks(&mut fks, group);
+    }
+    fks
+}
+
+fn push_sole_fks(fks: &mut Vec<Fk>, group: &[(bool, Fk)]) {
+    for &(multi, field) in group {
+        if multi || field.is_null() {
+            continue;
+        }
+        fks.push(field);
+    }
+}
+
+struct SoleCursor<'a> {
+    at: &'a mut usize,
+    strong: &'a [bool],
+    tip: Option<u32>,
+}
+
+fn sole_vouts(
+    store: &Store,
+    create: Fk,
+    group: &[(bool, Fk)],
+    at: &mut usize,
+    strong: &[bool],
+    tip: Option<u32>,
+) -> Result<Option<Vec<u32>>, StoreError> {
+    if defer_multi(group) {
+        return Ok(None);
+    }
+    let mut vouts = Vec::new();
+    let mut cur = SoleCursor { at, strong, tip };
+    for (vout, &slot) in group.iter().enumerate() {
+        push_unspent(store, create, vout, slot, &mut cur, &mut vouts)?;
+    }
+    Ok(Some(vouts))
+}
+
+fn push_unspent(
+    store: &Store,
+    create: Fk,
+    vout: usize,
+    slot: (bool, Fk),
+    cur: &mut SoleCursor<'_>,
+    vouts: &mut Vec<u32>,
+) -> Result<(), StoreError> {
+    let vout = u32::try_from(vout)
+        .map_err(|_| StoreError::Corrupt("invariant: vout overflow in txout span"))?;
+    if !store.slot_spent(create, vout, slot, cur.at, cur.strong, cur.tip)? {
+        vouts.push(vout);
+    }
+    Ok(())
+}
+
+fn live_rows(
+    store: &Store,
+    first: u64,
+    slots: &[Vec<(bool, Fk)>],
+    at: &mut usize,
+    strong: &[bool],
+    tip: Option<u32>,
+) -> Result<Vec<Vec<u32>>, StoreError> {
+    let mut out = Vec::with_capacity(slots.len());
+    for (ci, group) in slots.iter().enumerate() {
+        out.push(live_row(
+            store,
+            Fk(first + ci as u64),
+            group,
+            at,
+            strong,
+            tip,
+        )?);
+    }
+    Ok(out)
+}
+
+/// Unspent vouts of one create, including a multi-spender output.
+///
+/// A multi slot is resolved here. That can read `spent.ovf`, so the scan
+/// calls this only after its ring is down. [`sole_vouts`] leaves that create
+/// for this path instead.
+fn live_row(
+    store: &Store,
+    create: Fk,
+    group: &[(bool, Fk)],
+    at: &mut usize,
+    strong: &[bool],
+    tip: Option<u32>,
+) -> Result<Vec<u32>, StoreError> {
+    let mut vouts = Vec::new();
+    let mut cur = SoleCursor { at, strong, tip };
+    for (vout, &slot) in group.iter().enumerate() {
+        push_unspent(store, create, vout, slot, &mut cur, &mut vouts)?;
+    }
+    Ok(vouts)
+}
 
 /// Sidecar in the hot `{datadir}/store`. Present when the append-only files live
 /// under `{datadir-cold}/store`. Presence-only (the path comes from the operator).
@@ -853,6 +991,10 @@ impl Store {
 
     /// After tip shrink: drop the disconnected height’s run.
     pub fn height_fence_pop_tip(&self, height: Height) {
+        // Bump before the run leaves. A scan that samples the generation
+        // must see a disconnect even if it catches the fence mid-pop.
+        self.spend_reorg_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.fence_write().pop_height(height.0);
         let _ = self.rebuild_mtp_ring();
     }
@@ -940,6 +1082,143 @@ impl Store {
         last: u64,
     ) -> Result<Vec<crate::tx_table::PackedTx>, StoreError> {
         self.txs.get_full_span(first, last)
+    }
+
+    /// Unspent outputs of creates `first..=last` at `tip`, one create at a time.
+    ///
+    /// Each create is visited once its txout and txid bytes are in hand, then
+    /// those bytes are dropped. `tip` `None` counts no spender. This does not
+    /// read `seqsigwit.body`.
+    pub fn for_each_live_create_at<F>(
+        &self,
+        first: u64,
+        last: u64,
+        tip: Option<u32>,
+        visit: F,
+    ) -> Result<(), StoreError>
+    where
+        F: FnMut(crate::tx_table::SpanCreate) -> Result<(), StoreError>,
+    {
+        crate::txoutset_scan::run(self, first, last, tip, None, visit)
+    }
+
+    /// Like [`Self::for_each_live_create_at`], stopping with
+    /// [`StoreError::Cancelled`] when `cancel` is set. The HTTP scan uses
+    /// this so a disconnected client stops holding its store permit.
+    #[doc(hidden)]
+    pub fn for_each_live_create_at_cancellable<F>(
+        &self,
+        first: u64,
+        last: u64,
+        tip: Option<u32>,
+        cancel: &std::sync::atomic::AtomicBool,
+        visit: F,
+    ) -> Result<(), StoreError>
+    where
+        F: FnMut(crate::tx_table::SpanCreate) -> Result<(), StoreError>,
+    {
+        crate::txoutset_scan::run(self, first, last, tip, Some(cancel), visit)
+    }
+
+    pub(crate) fn live_vouts_at(
+        &self,
+        first: u64,
+        slots: &[Vec<(bool, Fk)>],
+        tip: Option<u32>,
+    ) -> Result<Vec<Vec<u32>>, StoreError> {
+        let strong = self.sole_strong_at(slots, tip)?;
+        let mut at = 0usize;
+        let out = live_rows(self, first, slots, &mut at, &strong, tip)?;
+        if at != strong.len() {
+            return Err(StoreError::Corrupt("sole spender count"));
+        }
+        Ok(out)
+    }
+
+    /// One strong-bit sample for every create that is not deferred.
+    ///
+    /// `None` means the create has a multi-spender output. Resolving that
+    /// can read `spent.ovf`, so the caller does it outside the scan session.
+    /// Sole spenders on a deferred create are not part of this sample.
+    pub(crate) fn live_vouts_sole_at(
+        &self,
+        first: u64,
+        slots: &[Vec<(bool, Fk)>],
+        tip: Option<u32>,
+    ) -> Result<Vec<Option<Vec<u32>>>, StoreError> {
+        let strong = self.strong_confirmed(&sole_fks_live(slots), tip)?;
+        let mut at = 0usize;
+        let mut out = Vec::with_capacity(slots.len());
+        for (ci, group) in slots.iter().enumerate() {
+            out.push(sole_vouts(
+                self,
+                Fk(first + ci as u64),
+                group,
+                &mut at,
+                &strong,
+                tip,
+            )?);
+        }
+        if at != strong.len() {
+            return Err(StoreError::Corrupt("sole spender count"));
+        }
+        Ok(out)
+    }
+
+    fn sole_strong_at(
+        &self,
+        slots: &[Vec<(bool, Fk)>],
+        tip: Option<u32>,
+    ) -> Result<Vec<bool>, StoreError> {
+        let mut fks = Vec::new();
+        for group in slots {
+            for &(multi, field) in group {
+                if multi || field.is_null() {
+                    continue;
+                }
+                fks.push(field);
+            }
+        }
+        self.strong_confirmed(&fks, tip)
+    }
+
+    fn strong_confirmed(&self, fks: &[Fk], tip: Option<u32>) -> Result<Vec<bool>, StoreError> {
+        let Some(limit) = tip else {
+            return Ok(vec![false; fks.len()]);
+        };
+        let mut bits = self.strong_tx.strong_bits(fks)?;
+        // Snapshot the runs and release the read guard before the sort and
+        // walk. They are CPU work, and a reorg must not wait on them; a
+        // reorg during the chunk is caught by the scan's generation check.
+        let runs = {
+            let fence = self.fence();
+            std::sync::Arc::clone(&fence.runs)
+        };
+        keep_confirmed(&runs, fks, limit, &mut bits);
+        Ok(bits)
+    }
+
+    fn slot_spent(
+        &self,
+        create: Fk,
+        vout: u32,
+        slot: (bool, Fk),
+        at: &mut usize,
+        strong: &[bool],
+        tip: Option<u32>,
+    ) -> Result<bool, StoreError> {
+        let (multi, field) = slot;
+        if field.is_null() {
+            return Ok(false);
+        }
+        if multi {
+            return self.has_confirmed_strong_spender_create_at(create, vout, None, tip);
+        }
+        let spent = *strong
+            .get(*at)
+            .ok_or(StoreError::Corrupt("sole spender count"))?;
+        *at += 1;
+        Ok(spent)
     }
 
     /// Meta + every output of one create (no input materialization).
@@ -2252,6 +2531,13 @@ impl Store {
             },
             durable,
         )
+    }
+
+    /// Disconnects since process start. A scan samples this before and after
+    /// its reads; a disconnect-and-restore still changes it.
+    pub fn spend_reorg_generation(&self) -> u64 {
+        self.spend_reorg_gen
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// `Some` even generation, or `None` while [`Self::hold_utxo_view`] is held.

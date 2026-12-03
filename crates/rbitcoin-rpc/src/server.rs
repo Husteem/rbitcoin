@@ -235,6 +235,10 @@ pub struct AppState {
     pub auth: RpcAuth,
     pub cookie: Option<RpcCookie>,
     pub work_queue: Arc<tokio::sync::Semaphore>,
+    /// One chain-wide `gettxoutsetinfo` scan at a time. The permit is
+    /// acquired before `spawn_blocking`, so a second scan cannot occupy
+    /// another blocking worker while the first runs.
+    pub scan_gate: Arc<tokio::sync::Semaphore>,
     /// Separate from [`Self::work_queue`]. REST must not take an RPC slot.
     pub rest_queue: Arc<tokio::sync::Semaphore>,
     /// Built REST reply bytes not yet written. [`REST_REPLY_BYTES`] in a server.
@@ -358,6 +362,7 @@ pub async fn run_rpc(
 
     let n = work_queue_permits(config.work_queue);
     let work_queue = Arc::new(tokio::sync::Semaphore::new(n));
+    let scan_gate = Arc::new(tokio::sync::Semaphore::new(1));
     let rest_queue = Arc::new(tokio::sync::Semaphore::new(DEFAULT_RPC_WORK_QUEUE));
     let rest_reply_bytes = ReplyBytes::new(REST_REPLY_BYTES);
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -388,6 +393,7 @@ pub async fn run_rpc(
             auth: auth.clone(),
             cookie: cookie.clone(),
             work_queue: work_queue.clone(),
+            scan_gate: scan_gate.clone(),
             rest_queue: rest_queue.clone(),
             rest_reply_bytes: rest_reply_bytes.clone(),
             rest: config.rest,
@@ -444,6 +450,7 @@ pub async fn run_rpc(
             auth: auth.clone(),
             cookie,
             work_queue,
+            scan_gate,
             rest_queue,
             rest_reply_bytes,
             rest: config.rest,
@@ -996,18 +1003,31 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
         }
     };
     let ctx = Arc::clone(&state.ctx);
-    // A long-poll, a template, or a tip connect is ordered per call. A
-    // long-poll drops the work-queue slot and the disk permit while it
-    // waits. A template that will not wait still takes the slot before any
-    // store read. The build confirms `template_prev` after the disk permit.
+    let has_scan = http_body_has_scan(&parsed);
+    // A long-poll, a template, a scan, or a tip connect is ordered per
+    // call. A long-poll drops the work-queue slot and the disk permit while
+    // it waits. A template that will not wait still takes the slot before
+    // any store read. The build confirms `template_prev` after the disk
+    // permit.
     if http_body_awaits_tip(&parsed)
         || http_body_has_longpoll(&parsed)
         || http_body_has_template(&parsed)
+        || has_scan
     {
+        let scan_cancel = has_scan.then(|| Arc::new(AtomicBool::new(false)));
+        let _scan_stop = scan_cancel
+            .as_ref()
+            .map(|cancel| ScanCancel(Arc::clone(cancel)));
         let budget = ctx.query.api_read_budget();
         #[cfg(debug_assertions)]
         let waiters = store_budget_waiters(&ctx);
-        let rpc = exec_http_rpc_async(ctx, parsed, &state.work_queue);
+        let rpc = exec_http_rpc_async(
+            ctx,
+            parsed,
+            &state.work_queue,
+            &state.scan_gate,
+            scan_cancel,
+        );
         #[cfg(debug_assertions)]
         let rpc = rbitcoin_net::with_store_budget_waiters(waiters, rpc);
         let out = rbitcoin_net::with_store_budget(budget, ApiSurface::Rpc, rpc).await;
@@ -1041,6 +1061,8 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
     };
     let joined = tokio::task::spawn_blocking(move || {
         let _g = BlockingRegion::enter();
+        // A disconnected client drops this handler, but the blocking work
+        // keeps running. Keep its permit with the blocking work.
         let _store = store_permit;
         exec_http_rpc(&ctx, parsed, &[])
     })
@@ -1207,6 +1229,40 @@ fn http_body_reads_store(parsed: &serde_json::Value) -> bool {
     http_call_reads_store(parsed)
 }
 
+fn http_call_is_scan(req: &serde_json::Value) -> bool {
+    req.get("method").and_then(|m| m.as_str()) == Some("gettxoutsetinfo")
+}
+
+fn http_body_has_scan(parsed: &serde_json::Value) -> bool {
+    if let Some(arr) = parsed.as_array() {
+        return arr.iter().any(http_call_is_scan);
+    }
+    http_call_is_scan(parsed)
+}
+
+fn scan_busy_one(req: &serde_json::Value) -> OneOut {
+    let env = match parse_envelope(req) {
+        Ok(env) => env,
+        Err(out) => return out,
+    };
+    error_reply(
+        &env,
+        serde_json::json!({
+            "code": -32603,
+            "message": "gettxoutsetinfo already running",
+        }),
+    )
+}
+
+/// Set when the HTTP future is dropped, including a client disconnect.
+struct ScanCancel(Arc<AtomicBool>);
+
+impl Drop for ScanCancel {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 fn http_body_awaits_tip(parsed: &serde_json::Value) -> bool {
     let method_awaits = |req: &serde_json::Value| {
         req.get("method")
@@ -1335,12 +1391,14 @@ async fn exec_http_rpc_async(
     ctx: Arc<RpcContext>,
     parsed: serde_json::Value,
     work_queue: &Arc<tokio::sync::Semaphore>,
+    scan_gate: &Arc<tokio::sync::Semaphore>,
+    scan_cancel: Option<Arc<AtomicBool>>,
 ) -> Result<HttpRpcOut, ()> {
     if let Some(arr) = parsed.as_array() {
-        return exec_http_batch_async(ctx, arr, work_queue).await;
+        return exec_http_batch_async(ctx, arr, work_queue, scan_gate, scan_cancel).await;
     }
     if parsed.is_object() {
-        return exec_http_object_async(ctx, parsed, work_queue).await;
+        return exec_http_object_async(ctx, parsed, work_queue, scan_gate, scan_cancel).await;
     }
     Ok(HttpRpcOut::Json(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1356,6 +1414,8 @@ async fn exec_http_batch_async(
     ctx: Arc<RpcContext>,
     arr: &[serde_json::Value],
     work_queue: &Arc<tokio::sync::Semaphore>,
+    scan_gate: &Arc<tokio::sync::Semaphore>,
+    scan_cancel: Option<Arc<AtomicBool>>,
 ) -> Result<HttpRpcOut, ()> {
     let mut hold = None;
     let mut out = Vec::new();
@@ -1379,7 +1439,12 @@ async fn exec_http_batch_async(
                 ));
             }
         };
-        match exec_one_async(&ctx, req, prep.satisfied, prep.snap).await {
+        let one_cancel = if http_call_is_scan(req) {
+            scan_cancel.clone()
+        } else {
+            None
+        };
+        match exec_one_async(&ctx, req, prep.satisfied, prep.snap, scan_gate, one_cancel).await {
             OneOut::Reply(body) => out.push(body),
             OneOut::Notification => {}
             OneOut::BadVersion { error } => {
@@ -1405,11 +1470,22 @@ async fn exec_http_object_async(
     ctx: Arc<RpcContext>,
     parsed: serde_json::Value,
     work_queue: &Arc<tokio::sync::Semaphore>,
+    scan_gate: &Arc<tokio::sync::Semaphore>,
+    scan_cancel: Option<Arc<AtomicBool>>,
 ) -> Result<HttpRpcOut, ()> {
     let mut hold = None;
     let prep = prepare_ordered_call(&ctx, &parsed, &mut hold, work_queue).await?;
     Ok(
-        match exec_one_async(&ctx, &parsed, prep.satisfied, prep.snap).await {
+        match exec_one_async(
+            &ctx,
+            &parsed,
+            prep.satisfied,
+            prep.snap,
+            scan_gate,
+            scan_cancel,
+        )
+        .await
+        {
             OneOut::Reply(body) => {
                 let ver = parse_jsonrpc_ver(&parsed).unwrap_or(JsonRpcVer::V1);
                 let status = if ver == JsonRpcVer::V2 {
@@ -1436,10 +1512,24 @@ async fn exec_blocking_method(
     method: &str,
     waited: bool,
     snap: Option<(String, u32)>,
+    scan_gate: &Arc<tokio::sync::Semaphore>,
+    scan_cancel: Option<Arc<AtomicBool>>,
 ) -> OneOut {
     let id = req.get("id").cloned();
     let req = req.clone();
     let ctx = Arc::clone(ctx);
+    // Admit one scan before waiting for the store budget. A second scan gets
+    // the busy reply even while this one is parked on the disk budget. The
+    // permit moves into the blocking closure so a dropped request cannot
+    // release it while the scan still runs.
+    let scan_permit = if method == "gettxoutsetinfo" {
+        match scan_gate.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => return scan_busy_one(&req),
+        }
+    } else {
+        None
+    };
     // A template confirms the tip after the permit, still off the connect
     // mutex. Other methods only take the permit.
     let (store_permit, template_prev) = if method == "getblocktemplate" {
@@ -1454,13 +1544,18 @@ async fn exec_blocking_method(
     };
     match tokio::task::spawn_blocking(move || {
         let _g = BlockingRegion::enter();
+        // The ordered batch path drops this request future independently of
+        // the blocking work; keep the scan gate with the work.
+        let _scan = scan_permit;
         let _store = rbitcoin_net::hold_store_permit(store_permit);
         let _prev = template_prev.map(rbitcoin_net::arm_template_prev_sample);
         if waited {
             crate::methods::set_http_wait_satisfied(true);
             crate::methods::set_http_wait_snap(snap);
         }
+        crate::methods::set_scan_cancel(scan_cancel);
         let out = exec_one(&ctx, &req);
+        crate::methods::set_scan_cancel(None);
         crate::methods::set_http_wait_satisfied(false);
         crate::methods::set_http_wait_snap(None);
         out
@@ -1544,10 +1639,12 @@ async fn exec_one_async(
     req: &serde_json::Value,
     waited: bool,
     snap: Option<(String, u32)>,
+    scan_gate: &Arc<tokio::sync::Semaphore>,
+    scan_cancel: Option<Arc<AtomicBool>>,
 ) -> OneOut {
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
     if !crate::methods::request_task_method(method) {
-        return exec_blocking_method(ctx, req, method, waited, snap).await;
+        return exec_blocking_method(ctx, req, method, waited, snap, scan_gate, scan_cancel).await;
     }
     let env = match parse_envelope(req) {
         Ok(env) => env,

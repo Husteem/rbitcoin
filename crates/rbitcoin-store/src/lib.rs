@@ -128,6 +128,8 @@ pub mod tx_table;
 #[doc(hidden)]
 pub mod txid_body;
 #[doc(hidden)]
+pub mod txoutset_scan;
+#[doc(hidden)]
 pub mod txstat;
 #[doc(hidden)]
 pub mod uring_session;
