@@ -1890,6 +1890,8 @@ impl Query {
             let stem = self.store.txs.seqsigwit_inputs_from_stem(fk)?;
             let clear = self.try_decode_legacy_row(fk, raw, None)?;
             let hidden = self.try_decode_legacy_row(fk, raw, Some(secret))?;
+            // Empty script and witness match both readings. That row does
+            // not choose the encoding.
             let row_secret = match (
                 clear
                     .as_ref()
@@ -1898,9 +1900,13 @@ impl Query {
                     .as_ref()
                     .is_some_and(|rows| seqsigwit_material_eq(rows, &stem)),
             ) {
-                (false, true) => true,
-                (true, false) | (true, true) => false,
+                (false, true) => Some(true),
+                (true, false) => Some(false),
+                (true, true) => None,
                 (false, false) => return Err(StoreError::Corrupt("seqsigwit window miss")),
+            };
+            let Some(row_secret) = row_secret else {
+                continue;
             };
             if was_secret.is_some_and(|prev| prev != row_secret) {
                 return Err(StoreError::Corrupt("seqsigwit window miss"));

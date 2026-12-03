@@ -211,6 +211,67 @@ fn seqsigwit_pin_migrates_a_secret_window() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// An input with an empty script and an empty witness reads the same with
+/// or without the store secret. It must not make the next secret row look
+/// like a different encoding.
+#[test]
+fn seqsigwit_pin_migrates_a_secret_window_with_an_empty_input() {
+    let (dir, q) = temp_query("pin-migrate-empty");
+    let mut hashes = Vec::new();
+    let prev = connect_range(&q, Fk::NULL, None, 7, b"pad", &mut hashes);
+    let parent = hashes[6];
+    let create_fk = Fk(q.store().txs.count() + 1);
+    let (mut header, mut coinbase) = coinbase_block(7, prev, Some(parent));
+    coinbase.inputs[0].script_sig = b"marked-script".to_vec();
+    coinbase.inputs[0].witness = vec![b"marked-witness".to_vec()];
+    bind_fixture_txid(&mut coinbase);
+    let mut spend = coinbase.clone();
+    spend.inputs = vec![InputRecord {
+        prev_txid: coinbase.tx.txid,
+        parent: rbitcoin_store::InputParent::Prevout {
+            create_fk,
+            vout: 0,
+        },
+        sequence: u32::MAX,
+        script_sig: vec![],
+        witness: vec![],
+    }];
+    spend.outputs = vec![OutputRecord::unspent(49_0000_0000, vec![0x00])];
+    bind_fixture_txid(&mut spend);
+    header.merkle_root =
+        rbitcoin_store::merkle_root_from_txids(&[coinbase.tx.txid, spend.tx.txid]);
+    header.hash = rbitcoin_store::block_header_hash(
+        header.version,
+        &parent,
+        &header.merkle_root,
+        header.timestamp,
+        header.bits,
+        header.nonce,
+    );
+    q.connect_block(Height(7), &header, &[coinbase, spend])
+        .unwrap();
+    hashes.push(header.hash);
+    let path = q.store().path().join("seqsigwit.window/7.bin");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, legacy_bin(&q, 7)).unwrap();
+    q.store().sync_spend_durable(7).unwrap();
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    let got = rbitcoin_query::read_slots(
+        &q.store().path().join("seqsigwit.keep/7.ssw"),
+        &hashes[7],
+        2,
+        &[(0, 1)],
+        Some(q.store().txs.store_secret()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(got[0][0].witness, vec![b"marked-witness".to_vec()]);
+    assert_eq!(got[0][0].script_sig, b"marked-script");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn write_clear_legacy_bin(q: &Query, height: u32) {
     let mut raw = Vec::new();
     for fk in q.block_tx_fks(Height(height)).unwrap() {
