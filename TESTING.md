@@ -238,7 +238,9 @@ The same wrapper sets the child's address space to `RBTC_TEST_AS_MB`
 (6144, 6 GiB) so a mutant that allocates without bound dies in the test
 process. `RBTC_TEST_AS_MB=0` leaves the caller's limit. `windows` and the required `macos` smoke job stay on real disk. Local
 opt-in: export the same variable with an absolute path. Keep default-tier
-fixtures small: on tmpfs, test bytes are RAM.
+fixtures small: on tmpfs, test bytes are RAM. A test that stretches a file
+with a sparse `set_len` leaves sparse room past the bytes it then writes: a
+grow `fallocate`s from offset 0 and reserves the whole stretched file.
 
 **Per-test times:** the `test` job sets `RBTC_TEST_TIMES_DIR`, and the same
 wrapper runs each binary with libtest `--report-time` (stable libtest takes

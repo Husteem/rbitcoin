@@ -891,6 +891,14 @@ fn a_rolled_index_stays_behind_the_other_tables_index() {
     drop(tweaks);
     let tweak_dirs = SpTweaksTable::seg_dirs(&dir);
     set_file_hwm(&tweak_dirs.body_path(0), u64::from(u32::MAX - 4));
+    // Sparse room past the offset limit: the record lands without a grow,
+    // which would reserve the whole ~4 GiB file (`fallocate` from 0).
+    fs::OpenOptions::new()
+        .write(true)
+        .open(tweak_dirs.body_path(0))
+        .unwrap()
+        .set_len(u64::from(u32::MAX) + (1 << 20))
+        .unwrap();
     let tweaks = SpTweaksTable::open(&dir).unwrap();
     let filters = BlockFilterTable::open_or_create(&dir).unwrap();
     let filter_dirs = BlockFilterTable::seg_dirs(&dir);
