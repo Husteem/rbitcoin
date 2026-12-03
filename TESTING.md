@@ -1653,9 +1653,21 @@ is removed or inverted. Kill a `MISSED` mutant in this order:
    neighborhood and a journey already reaches the function. The test or
    the pull request names that neighborhood. That unit is a kill.
 3. Delete the expression when no session result changes.
-   `#[mutants::skip]` only when the expression must stay for a reason the
-   suite cannot see. Write that reason on the attribute.
-4. A unit whose assert is a counter, a log sentence, or a private field
+4. Change the expression so the missed operator is not the same word.
+   Two fields that do not share bits are not joined with `|`: that word
+   is `^`. Adding and subtracting `1 << 63` are the same `u64`, and
+   adding and subtracting `0x80` are the same `u8`, so that is not the
+   join for the top bit. `&&` and `||` that have the same truth under
+   every state the suite builds become separate `if`s. Deleting one of
+   those `if`s has to change a result the suite can see.
+5. `#[mutants::skip]` only when the expression must stay for a reason the
+   suite cannot see. The attribute covers that statement, not the rest
+   of the function. A perf counter or a log line may be that statement.
+   Write the reason on the attribute. Expression-position
+   `mutants::skip` does not compile on the pinned toolchain. The
+   attribute sits on the item, the statement, or the match arm, before
+   the pattern.
+6. A unit whose assert is a counter, a log sentence, or a private field
    is not a kill. A unit added only to hold the line-coverage floor is
    not a kill.
 

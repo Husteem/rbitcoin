@@ -19,7 +19,9 @@ Worktree, push, and poll:
 `rearden-grok[bot]` on the operator VM also follows
 `~/.config/rbitcoin-grok/HOST.md` (not in this repo).
 
-One gap, one branch, one PR. Do not merge unless asked.
+One gap. Several pulls, each from current `origin/master`. Do not stack
+them. Do not merge unless asked. How those pulls split is
+[Ship](#ship).
 
 ## Which lines
 
@@ -51,9 +53,9 @@ Read the lines against current `origin/master`.
 
 ## Cursor health
 
-Print this before editing. Put the same report in the PR body. The
-command owns the catch rate, the net, the backlog pace, and the days
-left. Field names live in `TESTING.md`.
+Print this before editing. Put the same report on the neighborhood-test
+pull. The command owns the catch rate, the net, the backlog pace, and
+the days left. Field names live in `TESTING.md`.
 
 ```bash
 git fetch https://github.com/rbitcoin-org/rbitcoin.git mutants-state
@@ -82,14 +84,28 @@ Group operators one test kills into one slice. Prove each operator.
 
 ## Ship
 
-Branch `mutants/through-<newest-run-id>`. One
-`changelog.d/overnight-through-<newest-run-id>.md`.
-Do not edit `CHANGELOG.md`.
+Each piece is its own branch, its own `changelog.d/` fragment, and its
+own pull. Base is `master`. Do not edit `CHANGELOG.md`. Do not label
+`core-functional`.
 
-The PR body accounts for every line of the batch in one of three lists:
+1. **Deletions.** Expressions whose removal does not change a session
+   result. No new tests. One pull.
+2. **Neighborhood tests.** The asserts and units from the kill order.
+   Production stays as it is on master. No skip attributes. One pull.
+3. **One pull per type or shape change** from step 4 of that order.
+   A private helper that only moves the same operator is not this
+   piece. Do not open those extracts.
 
-- Already gone
-- Deleted (path and operator)
-- Pinned by test (test name, then the `MISSED` line)
+Do not open a pull whose diff is `#[mutants::skip]`. A skip attribute
+lands only on the statement [`TESTING.md`](../../../TESTING.md) already
+allows, in the pull that took the rest of that function out of the
+skipped region.
 
-Do not label `core-functional`. Follow ship-pr for the worktree, the push, and `./scripts/pr-checks-watch.sh`.
+The test pull names the lines it pins and the count of lines still
+open. The deletion pull names the lines it deletes. Each type pull
+names the operator it makes unwritable. Still-open lines are not a
+diff. Two pieces that edit the same test file stay independent; the
+second merge rebases.
+
+Follow ship-pr for the worktree, the push, and
+`./scripts/pr-checks-watch.sh`.
