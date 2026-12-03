@@ -4585,17 +4585,22 @@ async fn native_i2p_rpc_precedes_capped_dials_and_durable_tip_restart() {
             .await
             .unwrap()
             .starts_with("HELLO "));
-        let available = tokio::time::timeout(Duration::from_secs(3), wait_listeners(&[rpc])).await;
+        let available = tokio::time::timeout(Duration::from_secs(3), async {
+            wait_listeners(&[rpc]).await;
+            rbitcoin_test::jsonrpc::try_jsonrpc(rpc, "getnetworkinfo", json!([])).await
+        })
+        .await;
         // Also let the pre-fix node reach cleanup after its missing early-RPC witness.
         write_line(&mut control, "HELLO REPLY RESULT=I2P_ERROR")
             .await
             .unwrap();
         wait_listeners(&[rpc]).await;
         let logs = stop_run_p2p_logs(rpc, node).await;
-        assert!(
-            available.is_ok(),
-            "SAM must not block RPC (durable tip={durable})"
-        );
+        let network = available
+            .unwrap_or_else(|_| panic!("SAM must not block RPC (durable tip={durable})"))
+            .expect("getnetworkinfo completes while SAM HELLO is held");
+        assert!(network["error"].is_null(), "{network}");
+        assert!(network["result"]["version"].is_number(), "{network}");
         if durable {
             assert!(
                 logs.iter()
