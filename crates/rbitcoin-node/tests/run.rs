@@ -3608,6 +3608,21 @@ fn full_table_diversity_connects_before_pruning_and_bounds_attempts() {
     let cfg = NodeConfig::default();
     refill_outbound_full_relay(&cfg, &peers, &shared, 16);
     assert!(rx.try_recv().is_err());
+    let invalid_port = NetAddr::I2p {
+        dest: [50; 32],
+        port: 8333,
+    };
+    {
+        let mut book = shared.lock().unwrap();
+        book.set_i2p_reachable(true);
+        book.add_addr(invalid_port);
+    }
+    peers.set_mock_now(peers.now_secs() + 86_400);
+    refill_outbound_full_relay(&cfg, &peers, &shared, 16);
+    assert!(
+        rx.try_recv().is_err(),
+        "a maintenance probe must skip an I2P port rejected by SAM"
+    );
     // Addresses learned after every normal slot is occupied still get a probe.
     let failed = NetAddr::I2p {
         dest: [52; 32],
@@ -3624,8 +3639,10 @@ fn full_table_diversity_connects_before_pruning_and_bounds_attempts() {
         .try_recv()
         .expect("full healthy table must try missing I2P");
     assert_eq!(held.target.to_string(), failed.to_string());
+    let stale_candidate = "46.1.0.1:8333".parse().unwrap();
+    let stale_book = book_of(&[stale_candidate]);
     assert!(
-        stale_follow_replacement(&peers, &shared, rows[0].id, 16).is_empty(),
+        stale_follow_replacement(&peers, &stale_book, rows[0].id, 16).is_empty(),
         "stale rotation shares the temporary allowance"
     );
     refill_outbound_full_relay(&cfg, &peers, &shared, 16);
@@ -3638,6 +3655,11 @@ fn full_table_diversity_connects_before_pruning_and_bounds_attempts() {
     assert!(
         peers.in_flight_nets().is_empty(),
         "cancellation releases the dial guard"
+    );
+    assert_eq!(
+        stale_follow_replacement(&peers, &stale_book, rows[0].id, 16),
+        vec![NetAddr::from_socket(stale_candidate)],
+        "releasing the allowance permits the otherwise eligible stale replacement"
     );
     shared
         .lock()
@@ -3799,6 +3821,7 @@ fn diversity_representation_permissions_and_small_budgets() {
             "connect" => cfg.listen.connect.push(rows[0].net),
             "trust" => cfg.trust_peer = Some(rows[0].net),
             "noban" => peers.set_noban(true),
+            "small" => peers.unregister(rows[0].id),
             _ => {}
         }
         let target = if mode == "small" { 15 } else { 16 };

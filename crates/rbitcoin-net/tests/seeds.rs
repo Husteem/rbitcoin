@@ -1721,3 +1721,52 @@ fn full_batch_offers_each_distinct_reachable_network() {
         );
     }
 }
+
+/// A fresh missing network can displace a failed pick, but not the sole
+/// fresh pick for another network. Failed rows remain usable as fallback.
+#[test]
+fn full_batch_fresh_network_replaces_last_resort() {
+    let ips = [NetAddr::Ip(addr(1)), net_addr("[2606:4700::1111]:8333")];
+    for failed in [false, true] {
+        let mut am = AddrMan::new();
+        am.set_onion_reachable(true);
+        for ip in ips {
+            am.add_addr(ip);
+            if failed {
+                am.note_connect_failed_addr(ip, false);
+                am.note_attempt_at(
+                    ip.socket_addr().unwrap(),
+                    Instant::now() - Duration::from_secs(3600),
+                );
+            }
+        }
+        assert_eq!(
+            am.take_dial_candidates_net(2, &HashSet::new(), &[], &[])
+                .into_iter()
+                .collect::<HashSet<_>>(),
+            HashSet::from(ips),
+            "both IP rows remain fallback candidates"
+        );
+        am.add_addr(onion());
+        let got = am.take_dial_candidates_net(2, &HashSet::new(), &[], &[]);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got.contains(&onion()), failed, "failed={failed}: {got:?}");
+        assert!(got.iter().any(|a| ips.contains(a)), "{got:?}");
+        if failed {
+            for ip in ips {
+                am.note_attempt_addr(ip);
+            }
+            am.set_i2p_reachable(true);
+            am.add_addr(NetAddr::I2p {
+                dest: [8; 32],
+                port: 0,
+            });
+            let paced = am.take_dial_candidates_net(2, &HashSet::new(), &[], &[]);
+            assert_eq!(paced.len(), 2);
+            assert!(
+                paced.iter().any(|a| ips.contains(a)),
+                "the paced IP redial keeps its slot with multiple fresh overlays: {paced:?}"
+            );
+        }
+    }
+}

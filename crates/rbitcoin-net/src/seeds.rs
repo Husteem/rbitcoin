@@ -648,6 +648,7 @@ impl AddrMan {
                     let old_net = OnlyNet::of(*old);
                     represented.iter().any(|a| OnlyNet::of(*a) == old_net)
                         || out.iter().filter(|a| OnlyNet::of(**a) == old_net).count() > 1
+                        || (!ip_paced && self.flags_of(old).dial_tier() >= 2)
                         || max == 1
                 });
                 let Some(victim) = victim else { continue };
@@ -687,6 +688,7 @@ impl AddrMan {
                 OnlyNet::of(*a) != net
                     || self.recently_attempted_addr(*a, now)
                     || self.flags_of(a).is_incompatible()
+                    || matches!(a, NetAddr::I2p { port, .. } if *port != 0)
             }));
             if let Some(addr) = self
                 .take_dial_candidates_net(1, &excluded, occupied, represented)
