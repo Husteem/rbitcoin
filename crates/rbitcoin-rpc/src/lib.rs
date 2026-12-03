@@ -12,6 +12,8 @@ pub mod blockstats;
 pub mod methods;
 #[doc(hidden)]
 pub mod server;
+#[doc(hidden)]
+pub mod txoutset;
 
 pub use auth::{
     default_socket_path, default_token_path, read_cookie_file, RpcAuth, RpcCookiePerms,

@@ -98,6 +98,17 @@ pub use rest::{dispatch_rest, RestReply};
 thread_local! {
     static HTTP_WAIT_SATISFIED: Cell<bool> = const { Cell::new(false) };
     static HTTP_WAIT_SNAP: RefCell<Option<(String, u32)>> = const { RefCell::new(None) };
+    static SCAN_CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Hand the HTTP request's cancellation flag to the blocking scan.
+pub fn set_scan_cancel(v: Option<Arc<AtomicBool>>) {
+    SCAN_CANCEL.with(|c| *c.borrow_mut() = v);
+}
+
+/// Flag set when the request future is dropped.
+pub fn scan_cancel() -> Option<Arc<AtomicBool>> {
+    SCAN_CANCEL.with(|c| c.borrow().clone())
 }
 
 /// The HTTP task already waited. The blocking dispatch must not sleep again.
@@ -797,6 +808,7 @@ pub fn dispatch_inner(ctx: &RpcContext, method: &str, params: RpcParams) -> Resu
         "mockscheduler" => mockscheduler(ctx, &params),
         "getnetworkhashps" => getnetworkhashps(ctx, &params),
         "gettxout" => gettxout(ctx, &params),
+        "gettxoutsetinfo" => crate::txoutset::gettxoutsetinfo(ctx, &params),
         "getindexinfo" => getindexinfo(ctx, &params),
         "getchaintips" => getchaintips(ctx, &params),
         "getdeploymentinfo" => getdeploymentinfo(ctx, &params),
@@ -822,8 +834,7 @@ pub fn dispatch_inner(ctx: &RpcContext, method: &str, params: RpcParams) -> Resu
         | "signrawtransactionwithkey"
         | "createmultisig"
         | "combinerawtransaction"
-        | "deriveaddresses"
-        | "gettxoutsetinfo" => Err(rpc_error(
+        | "deriveaddresses" => Err(rpc_error(
             ERR_METHOD_NOT_FOUND,
             format!("{method} is not supported (see docs/rpc.md)"),
         )),
@@ -957,6 +968,7 @@ pub const METHOD_LIST: &[&str] = &[
     "generate",
     "getblockfilter",
     "gettxout",
+    "gettxoutsetinfo",
     "getindexinfo",
     "getchaintips",
     "getdeploymentinfo",
@@ -1069,6 +1081,18 @@ pub const NAMED_HELP: &[(&str, &str)] = &[
         "gettxout",
         "gettxout txid n (include_mempool)\n\
          Connected Class A + mempool. Default include_mempool hides an out spent by a live mempool tx, confirmed or not.",
+    ),
+    (
+        "gettxoutsetinfo",
+        "gettxoutsetinfo (hash_type hash_or_height use_index)\n\
+         Spendable best-chain outputs. hash_type is muhash (default) or none; \
+         hash_serialized_3 is rejected. With none the result has no muhash. \
+         hash_or_height is a best-chain height or block hash; omit it for the \
+         tip. This node has no coinstats index, so the call reads spend \
+         membership, then txout/txid windows covering the creates that still \
+         have an unspent output (a spent create between live records is \
+         inside the window), and can still be expensive. use_index is \
+         ignored. disk_size is omitted.",
     ),
     (
         "sendrawtransaction",
