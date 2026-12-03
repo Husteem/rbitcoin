@@ -1034,13 +1034,6 @@ fn seqsigwit_material_eq(left: &[InputRecord], right: &[InputRecord]) -> bool {
         })
 }
 
-fn coinbase_script_has_bip34(inputs: &[InputRecord], expect: &[u8]) -> bool {
-    let Some(script) = inputs.first().map(|inp| inp.script_sig.as_slice()) else {
-        return false;
-    };
-    script.len() >= expect.len() && &script[..expect.len()] == expect
-}
-
 impl Query {
     pub const DEFAULT_SEQSIGWIT_RAM_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
     pub fn open_or_create(store_path: impl AsRef<Path>) -> Result<Self, QueryError> {
@@ -1860,10 +1853,9 @@ impl Query {
         // Clear rows and secret rows parse the same way. Copying either
         // straight into the image leaves the reader to XOR the wrong bytes.
         // The stem is the check while it still names the rows. After the
-        // cut, the coinbase scriptSig has to be that height's BIP34 push.
-        // Two different readings, or no match, refuses the file. The image
-        // is secret-encoded.
-        let was_secret = self.legacy_payloads_were_secret(height, first, &payloads)?;
+        // cut, the coinbase txid picks the reading. Two different readings,
+        // or no match, refuses the file. The image is secret-encoded.
+        let was_secret = self.legacy_payloads_were_secret(first, &payloads)?;
         let encoded = self.reencode_legacy_payloads(first, &payloads, was_secret)?;
         let image = seqsigwit_keep::build_image(&hash, &encoded)?;
         let dest = self.seqsigwit_spill_file(height)?;
@@ -1873,7 +1865,6 @@ impl Query {
 
     fn legacy_payloads_were_secret(
         &self,
-        height: u32,
         first: Fk,
         payloads: &[Vec<u8>],
     ) -> Result<bool, QueryError> {
@@ -1883,7 +1874,7 @@ impl Query {
         if self.store.txs.seqsigwit_loc.count() > 0 {
             return self.legacy_secret_matches_stem(first, payloads);
         }
-        self.legacy_secret_matches_bip34(height, first, payloads)
+        self.legacy_secret_matches_txid(first, payloads)
     }
 
     fn legacy_secret_matches_stem(
@@ -1897,11 +1888,15 @@ impl Query {
         for (slot, raw) in payloads.iter().enumerate() {
             let fk = Fk(first_id + slot as u64);
             let stem = self.store.txs.seqsigwit_inputs_from_stem(fk)?;
-            let clear = self.decode_legacy_row(fk, raw, None)?;
-            let hidden = self.decode_legacy_row(fk, raw, Some(secret))?;
+            let clear = self.try_decode_legacy_row(fk, raw, None)?;
+            let hidden = self.try_decode_legacy_row(fk, raw, Some(secret))?;
             let row_secret = match (
-                seqsigwit_material_eq(&clear, &stem),
-                seqsigwit_material_eq(&hidden, &stem),
+                clear
+                    .as_ref()
+                    .is_some_and(|rows| seqsigwit_material_eq(rows, &stem)),
+                hidden
+                    .as_ref()
+                    .is_some_and(|rows| seqsigwit_material_eq(rows, &stem)),
             ) {
                 (false, true) => true,
                 (true, false) | (true, true) => false,
@@ -1915,24 +1910,57 @@ impl Query {
         Ok(was_secret.unwrap_or(false))
     }
 
-    fn legacy_secret_matches_bip34(
+    /// The coinbase script is part of the txid. Witness bytes are not, so a
+    /// witness-only input matches both readings and does not decide.
+    fn legacy_secret_matches_txid(
         &self,
-        height: u32,
         first: Fk,
         payloads: &[Vec<u8>],
     ) -> Result<bool, QueryError> {
         let secret = self.store.txs.store_secret();
-        let clear = self.decode_legacy_row(first, &payloads[0], None)?;
-        let hidden = self.decode_legacy_row(first, &payloads[0], Some(secret))?;
-        let expect = rbitcoin_consensus::bip34_height_script(height);
-        match (
-            coinbase_script_has_bip34(&clear, &expect),
-            coinbase_script_has_bip34(&hidden, &expect),
-        ) {
+        let clear = self.try_decode_legacy_row(first, &payloads[0], None)?;
+        let hidden = self.try_decode_legacy_row(first, &payloads[0], Some(secret))?;
+        let clear_ok = match &clear {
+            Some(rows) => self.legacy_rows_match_txid(first, rows)?,
+            None => false,
+        };
+        let hidden_ok = match &hidden {
+            Some(rows) => self.legacy_rows_match_txid(first, rows)?,
+            None => false,
+        };
+        match (clear_ok, hidden_ok) {
             (true, false) => Ok(false),
             (false, true) => Ok(true),
-            (true, true) if seqsigwit_material_eq(&clear, &hidden) => Ok(false),
-            _ => Err(StoreError::Corrupt("seqsigwit window miss")),
+            (true, true) => match (&clear, &hidden) {
+                (Some(left), Some(right)) if seqsigwit_material_eq(left, right) => Ok(false),
+                _ => Err(StoreError::Corrupt("seqsigwit window miss")),
+            },
+            (false, false) => Err(StoreError::Corrupt("seqsigwit window miss")),
+        }
+    }
+
+    fn legacy_rows_match_txid(&self, fk: Fk, rows: &[InputRecord]) -> Result<bool, QueryError> {
+        let (rec, outputs) = self.store.get_tx_meta_and_outputs(fk)?;
+        let stored = rec.txid;
+        let mut inputs = rows.to_vec();
+        self.store.txs.stamp_seqsigwit_prevouts(fk, &mut inputs)?;
+        let mut cache = U64Map::default();
+        self.fill_input_prev_txids_cached(&mut inputs, &mut cache)?;
+        let wire = Self::transaction_from_class_a(rec, outputs, inputs);
+        Ok(wire.compute_txid().to_byte_array() == stored)
+    }
+
+    fn try_decode_legacy_row(
+        &self,
+        fk: Fk,
+        raw: &[u8],
+        secret: Option<&rbitcoin_store::StoreSecret>,
+    ) -> Result<Option<Vec<InputRecord>>, QueryError> {
+        let tx = self.store.txs.get(fk)?;
+        match rbitcoin_store::decode_seqsigwit_secret(raw, tx.input_count, secret) {
+            Ok(rows) => Ok(Some(rows)),
+            Err(StoreError::Corrupt(_)) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -1942,8 +1970,8 @@ impl Query {
         raw: &[u8],
         secret: Option<&rbitcoin_store::StoreSecret>,
     ) -> Result<Vec<InputRecord>, QueryError> {
-        let tx = self.store.txs.get(fk)?;
-        rbitcoin_store::decode_seqsigwit_secret(raw, tx.input_count, secret)
+        self.try_decode_legacy_row(fk, raw, secret)?
+            .ok_or(StoreError::Corrupt("seqsigwit window miss"))
     }
 
     fn reencode_legacy_payloads(

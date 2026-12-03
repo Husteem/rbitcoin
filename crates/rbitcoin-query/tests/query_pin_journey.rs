@@ -211,41 +211,6 @@ fn seqsigwit_pin_migrates_a_secret_window() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-fn connect_bip34_range(
-    q: &Query,
-    mut prev: Fk,
-    mut parent_hash: Option<[u8; 32]>,
-    n: u32,
-    witness: &[u8],
-    hashes: &mut Vec<[u8; 32]>,
-) -> Fk {
-    let start = hashes.len() as u32;
-    for h in start..start + n {
-        let (mut header, mut ta) = coinbase_block(h, prev, parent_hash);
-        ta.inputs[0].script_sig = rbitcoin_consensus::bip34_height_script(h);
-        if !witness.is_empty() {
-            ta.inputs[0].witness = vec![witness.to_vec()];
-        }
-        bind_fixture_txid(&mut ta);
-        if h > 0 {
-            header.merkle_root = ta.tx.txid;
-            let ph = parent_hash.expect("parent hash");
-            header.hash = rbitcoin_store::block_header_hash(
-                header.version,
-                &ph,
-                &header.merkle_root,
-                header.timestamp,
-                header.bits,
-                header.nonce,
-            );
-        }
-        parent_hash = Some(header.hash);
-        hashes.push(header.hash);
-        prev = q.connect_block(Height(h), &header, &[ta]).unwrap();
-    }
-    prev
-}
-
 fn write_clear_legacy_bin(q: &Query, height: u32) {
     let mut raw = Vec::new();
     for fk in q.block_tx_fks(Height(height)).unwrap() {
@@ -264,15 +229,15 @@ fn write_clear_legacy_bin(q: &Query, height: u32) {
     std::fs::write(&path, raw).unwrap();
 }
 
-/// A clear `seqsigwit.window` bin, with the stem already cut, still serves
-/// the witness after it is copied into the keep file.
+/// A clear window whose coinbase is not a BIP34 height, with the stem
+/// already cut, still serves the witness.
 #[test]
 fn seqsigwit_pin_migrates_a_clear_window_after_the_stem_cut() {
     let (dir, q) = temp_query("pin-migrate-clear");
     let witness: &[u8] = b"clear-window-witness";
     let mut hashes = Vec::new();
-    connect_bip34_range(&q, Fk::NULL, None, 18, witness, &mut hashes);
-    let height = 17u32;
+    connect_range(&q, Fk::NULL, None, 8, witness, &mut hashes);
+    let height = 7u32;
     write_clear_legacy_bin(&q, height);
     q.store().txs.cut_seqsigwit_stem_to_header().unwrap();
     assert_eq!(q.store().txs.seqsigwit_loc.count(), 0);
@@ -288,15 +253,34 @@ fn seqsigwit_pin_migrates_a_clear_window_after_the_stem_cut() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A window file whose coinbase is not a BIP34 height, and whose stem is
-/// already gone, is not copied.
+fn write_wrong_script_legacy_bin(q: &Query, height: u32) {
+    let mut raw = Vec::new();
+    for fk in q.block_tx_fks(Height(height)).unwrap() {
+        let (_tx, mut ins, _outs) = q.store().get_tx_full(fk).unwrap();
+        ins[0].script_sig = vec![0x04, 1, 2, 3, 4];
+        let mut enc = Vec::new();
+        rbitcoin_store::encode_seqsigwit_with_secret(&ins, &mut enc, None);
+        raw.extend_from_slice(&fk.get().unwrap().to_le_bytes());
+        raw.extend_from_slice(&(enc.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&enc);
+    }
+    let path = q
+        .store()
+        .path()
+        .join(format!("seqsigwit.window/{height}.bin"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, raw).unwrap();
+}
+
+/// A window whose script is neither the stored coinbase nor the secret
+/// encoding of it, and whose stem is already gone, is not copied.
 #[test]
 fn seqsigwit_pin_refuses_a_window_whose_encoding_is_unknown() {
     let (dir, q) = temp_query("pin-migrate-unknown");
     let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 18, b"unknown-window", &mut hashes);
-    let height = 17u32;
-    write_clear_legacy_bin(&q, height);
+    connect_range(&q, Fk::NULL, None, 8, b"unknown-window", &mut hashes);
+    let height = 7u32;
+    write_wrong_script_legacy_bin(&q, height);
     q.store().txs.cut_seqsigwit_stem_to_header().unwrap();
     q.persist_pruneheight(height - 1).unwrap();
     q.store().sync_spend_durable(height).unwrap();
