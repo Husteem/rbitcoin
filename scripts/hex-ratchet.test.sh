@@ -29,6 +29,8 @@ assert_ok "a literal on any line of a const or static body is not a use" \
   python3 "$PY" --root "$FIX/multiline-def"
 assert_ok "a const fn body is a use, not a definition" \
   python3 "$PY" --root "$FIX/const-fn"
+assert_fail "a const _ assertion body is a use, not a name" \
+  python3 "$PY" --root "$FIX/const-underscore"
 assert_ok "comments and strings are not counted" \
   python3 "$PY" --root "$FIX/comment"
 assert_ok "a use inside cfg(test) is not counted" \

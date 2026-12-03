@@ -119,15 +119,16 @@ value: an integer `const NAME: <int> = 0x...;` somewhere in production
 code. [`lint/hex-baseline.txt`](../lint/hex-baseline.txt) is the per-file
 count of those uses, and `./scripts/hex-ratchet.sh` fails, naming the
 constant, when a file grows, when a new file gains one, and when a cleanup
-leaves the old count in place. Write the name instead, and widen its
-visibility when another crate needs it. A hex literal no constant names is
+leaves the old count in place. Write the name instead. Widen its visibility
+when another crate needs it, or move it to a crate both reach (often
+`rbitcoin-primitives`) when the using crate cannot depend on the defining one. A hex literal no constant names is
 fine: hex is how Bitcoin writes bits, masks, and wire bytes, so do not
 respell one as `u8::MAX` or decimal to dodge a count. Byte-wide values do
 not count, because an opcode, a DER sign bit, a pubkey prefix, and a hash
 byte share them. A new opcode byte still belongs in `script_opcode.rs`,
 and a reviewer asks for `OP_*` where a walk compares an opcode. Whole-byte
 all-ones masks do not count (`u32::MAX` names them), and neither does a
-`const` or `static` definition. The skip list matches the unwrap ratchet.
+named `const` or `static` definition (a `const _` assertion counts as a use). The skip list matches the unwrap ratchet.
 
 Raw store and mempool page writes are frozen per file and per token in
 [`lint/page-write-baseline.txt`](../lint/page-write-baseline.txt).

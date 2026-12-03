@@ -11,7 +11,8 @@ Not counted:
   and a hash byte share those values, so a match there says nothing;
 - an all-ones mask of whole bytes (`0xffff`, `0xffff_ffff`), which
   `u16::MAX` / `u32::MAX` already name;
-- any line of a `const` or `static` item, which is a name, not a use.
+- any line of a named `const` or `static` item, which is a name, not a
+  use. A `const _` assertion names nothing, so its literals are uses.
 
 Files, comments, strings, and `#[cfg(test)]` items skip as in the unwrap
 ratchet: rbitcoin-test, rbitcoin-bench, tests/, benches/, *tests.rs. A
@@ -39,9 +40,11 @@ NAME_RE = re.compile(
     + INT_TYPE
     + r")?\s*;"
 )
-# A const or static item with a type, not `const fn`.
+# A named const or static item with a type. Not `const fn`, and not
+# `const _: () = assert!(...)`: that names nothing, so its body is a use.
 DEFINITION_RE = re.compile(
-    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const|static)\s+(?:mut\s+)?[A-Za-z_][A-Za-z0-9_]*\s*:"
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const|static)\s+(?:mut\s+)?"
+    r"(?:[A-Za-z][A-Za-z0-9_]*|_[A-Za-z0-9_]+)\s*:"
 )
 OPEN, CLOSE = "([{", ")]}"
 
@@ -174,8 +177,10 @@ def main() -> int:
                 print(f"{path}:", file=sys.stderr)
                 print("\n".join(uses[path]), file=sys.stderr)
         print(
-            "Use the constant (widen its visibility if another crate needs it), "
-            "or move the baseline line in the same commit.",
+            "Use the constant. When the using crate cannot depend on the "
+            "defining one, move the constant to a crate both reach (often "
+            "rbitcoin-primitives); otherwise widen its visibility. Or move the "
+            "baseline line in the same commit.",
             file=sys.stderr,
         )
         return 1
