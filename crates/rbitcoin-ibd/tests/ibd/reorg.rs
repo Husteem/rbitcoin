@@ -14,8 +14,7 @@ use std::sync::{Arc, Mutex};
 /// apply is the only call that moves the tip.
 #[test]
 fn unproved_lead_rewinds_past_1024_and_a_proved_walk_does_not() {
-    let (dir, mut hub) = tmp_hub();
-    let (kept, side) = confirm_past_1024(&hub, 1_500_080_000);
+    let (dir, mut hub, kept, side) = confirm_past_1024(1_500_080_000);
     let path = [side];
     assert!(
         prepare_now(&hub, &path, REWIND_MAX_DEPTH)
@@ -60,8 +59,7 @@ fn unproved_lead_rewinds_past_1024_and_a_proved_walk_does_not() {
 /// place. A proved walk stays on 1,024 even when the read fails.
 #[test]
 fn unreadable_chain_work_keeps_the_unproved_lead() {
-    let (dir, hub) = tmp_hub();
-    let (_kept, _side) = confirm_past_1024(&hub, 1_500_120_000);
+    let (dir, hub, _kept, _side) = confirm_past_1024(1_500_120_000);
     hub.test_clear_chain_work_prefix();
     hub.query
         .store()
@@ -94,8 +92,7 @@ fn unreadable_chain_work_keeps_the_unproved_lead() {
 /// Once the confirmed tip meets the floor, 1,025 blocks is refused.
 #[test]
 fn proved_headers_still_rewind_a_tip_under_the_floor() {
-    let (dir, mut hub) = tmp_hub();
-    let (kept, side) = confirm_past_1024(&hub, 1_500_110_000);
+    let (dir, mut hub, kept, side) = confirm_past_1024(1_500_110_000);
     let work = hub.chain_work().unwrap();
     // The refused rewind does not disconnect. It runs first on this chain.
     hub.milestone = floor_at(work);
@@ -138,14 +135,50 @@ fn proved_headers_still_rewind_a_tip_under_the_floor() {
     let _ = dir;
 }
 
-fn confirm_past_1024(hub: &ChainHub, time0: u32) -> (BlockHash, BlockHash) {
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    hub.confirm_empty_regtest(1_025).unwrap();
-    let prev = hub.tip_hash().unwrap();
-    let side = distinct_sib(mine(gen, time0.saturating_add(100), 1), prev);
+/// 1,025 empty blocks, confirmed once. Each test opens a private copy.
+struct Past1024 {
+    dir: rbitcoin_query::testutil::TempDir,
+    gen: BlockHash,
+    tip: BlockHash,
+}
+
+fn past_1024_seed() -> &'static Past1024 {
+    use std::sync::OnceLock;
+    static SEED: OnceLock<Past1024> = OnceLock::new();
+    SEED.get_or_init(|| {
+        let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ibd-reorg-1025");
+        hub.ensure_genesis().unwrap();
+        let gen = hub.tip_hash().unwrap();
+        hub.confirm_empty_regtest(1_025).unwrap();
+        let tip = hub.tip_hash().unwrap();
+        hub.query.flush().expect("flush 1,025 seed");
+        Past1024 { dir, gen, tip }
+    })
+}
+
+/// A copy of the 1,025-block chain, plus a stored height-1 sibling. Returns
+/// the hub, the confirmed tip and the sibling.
+fn confirm_past_1024(
+    time0: u32,
+) -> (
+    rbitcoin_query::testutil::TempDir,
+    ChainHub,
+    BlockHash,
+    BlockHash,
+) {
+    let seed = past_1024_seed();
+    let dir = rbitcoin_query::testutil::TempDir::labeled("ibd-reorg").expect("1,025 copy");
+    rbitcoin_store::testutil::copy_store_tree(seed.dir.path(), dir.path());
+    let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).expect("open 1,025 copy");
+    let hub = ChainHub::new(
+        q,
+        rbitcoin_consensus::ChainParams::regtest(),
+        rbitcoin_consensus::Milestone::NONE,
+    );
+    assert_eq!(hub.tip_hash(), Some(seed.tip));
+    let side = distinct_sib(mine(seed.gen, time0.saturating_add(100), 1), seed.tip);
     hub.ensure_header(&side.header).unwrap();
-    (prev, side.block_hash())
+    (dir, hub, seed.tip, side.block_hash())
 }
 
 fn floor_at(work: bitcoin::Work) -> rbitcoin_consensus::Milestone {

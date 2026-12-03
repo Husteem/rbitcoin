@@ -620,6 +620,9 @@ pub struct NodeConfig {
     /// How often tip-follow checks [`Self::stale_tip`]. Default 60s.
     /// Not a conf key.
     pub stale_poll: Duration,
+    /// How often tip-follow runs its perf tick: meters, mempool persist and
+    /// fee floor. Default 5s. Not a conf key; a test sets a short wait.
+    pub tip_perf_every: Duration,
     /// `--trust-peer` as a [`rbitcoin_net::NetAddr`] (IP, onion, I2P, CJDNS).
     pub trust_peer: Option<rbitcoin_net::NetAddr>,
     /// `--trust-peer` clearnet DNS name. Mutually exclusive with [`Self::trust_peer`].
@@ -733,6 +736,7 @@ impl Default for NodeConfig {
             connect_redial: rbitcoin_net::REDIAL_INTERVAL,
             stale_tip: Duration::from_secs(600),
             stale_poll: Duration::from_secs(60),
+            tip_perf_every: Duration::from_secs(5),
             trust_peer: None,
             trust_peer_host: None,
         }

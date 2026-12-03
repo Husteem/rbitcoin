@@ -242,16 +242,9 @@ fn adding_prune_matches_the_height_that_will_be_dropped() {
     }
     assert_eq!(q.tip_height(), Some(Height(keep - 1)));
     q.refuse_adding_prune_with_tweaks(Height(0)).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 
-    let (dir, q) = tmp_q();
-    let mut prev = Fk::NULL;
-    let mut prev_hash = None;
-    for h in 0..=keep {
-        let (fk, hash) = connect_one(&q, h, prev, prev_hash, false);
-        prev = fk;
-        prev_hash = Some(hash);
-    }
+    // The check above only reads. One more block makes tip 288.
+    connect_one(&q, keep, prev, prev_hash, false);
     assert_eq!(q.tip_height(), Some(Height(keep)));
     let before = q.store().txs.seqsigwit_loc.count();
     assert!(before > 0);

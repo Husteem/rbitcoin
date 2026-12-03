@@ -249,9 +249,14 @@ impl OracleMuHash {
         self.num = mul_mod(&self.num, &to_num3072(&sha));
     }
 
+    /// A set with no removes has denominator 1, whose inverse is 1. The
+    /// Core vector test keeps a remove, so `pow_mod` still runs there.
     fn digest(&self) -> [u8; 32] {
-        let inv = pow_mod(&self.den, &p_minus_2());
-        let val = mul_mod(&self.num, &inv);
+        let val = if self.den.0 == Num::one().0 {
+            self.num.clone()
+        } else {
+            mul_mod(&self.num, &pow_mod(&self.den, &p_minus_2()))
+        };
         sha256::Hash::hash(&val.to_le_bytes()).to_byte_array()
     }
 }
