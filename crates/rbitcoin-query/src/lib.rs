@@ -2110,8 +2110,9 @@ impl Query {
         self.write_seqsigwit_pins(&pins)
     }
 
-    /// Pins always. The keep window only when the stem is already gone and a
-    /// prune height is recorded. A lost sidecar is a sparse window.
+    /// Pins always. The keep window when the stem is already gone.
+    /// No prune height still has that window: the chain is inside the
+    /// keep, or tweaks are holding the watermark. A hole fails open.
     fn require_open_seqsigwit_keep(&self) -> Result<(), QueryError> {
         let pins = self
             .seqsigwit_pins
@@ -2124,13 +2125,10 @@ impl Query {
         if self.store.txs.seqsigwit_loc.count() > 0 {
             return Ok(());
         }
-        let Some(ph) = self.pruneheight() else {
-            return Ok(());
-        };
         let Some(tip) = self.tip_height() else {
             return Ok(());
         };
-        let start = ph.0.saturating_add(1);
+        let start = self.seqsigwit_keep_lo(tip.0);
         if start > tip.0 {
             return Ok(());
         }

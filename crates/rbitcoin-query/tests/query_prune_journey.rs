@@ -1669,6 +1669,32 @@ fn reopen_reseals_a_disconnected_keep_file() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The chain is still inside the keep depth, so no prune height is recorded.
+/// The stem is cut. A missing keep file has to fail open.
+#[test]
+fn open_refuses_a_missing_keep_file_with_no_prune_height() {
+    let (dir, q) = temp_query("prune-open-hole-no-ph");
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 9, b"hole", &mut hashes);
+    assert_eq!(q.tip_height(), Some(Height(8)));
+    assert!(q.pruneheight().is_none());
+    assert_eq!(q.store().txs.seqsigwit_loc.count(), 0);
+    std::fs::remove_file(q.store().path().join("seqsigwit.keep/3.ssw")).unwrap();
+    q.store().sync_spend_durable(8).unwrap();
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+    let err = match Query::open_or_create_tiny(dir.path()) {
+        Ok(_) => panic!("open accepted a cut stem with a missing keep file"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("window miss"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Spend replay runs before the node serves. It only needs parent edges.
 /// Those live in `input`, which this prune does not drop.
 #[test]
