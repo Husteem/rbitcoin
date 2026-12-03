@@ -816,8 +816,7 @@ fn seqsigwit_pin_disconnect_shrinks_the_seal_when_the_sidecar_rename_fails() {
     let pins = q.store().path().join("seqsigwit.pins");
     std::fs::remove_file(&pins).unwrap();
     std::fs::create_dir(&pins).unwrap();
-    let err = q.disconnect_tip().unwrap_err();
-    assert!(matches!(err, StoreError::Io { .. }), "{err}");
+    q.disconnect_tip().unwrap();
     assert_eq!(q.tip_height(), Some(Height(tip.0 - 1)));
     assert_eq!(q.sealed_tip.get(), q.tip_height());
     assert!(q.was_disconnected(&hashes[tip.0 as usize]));
@@ -853,9 +852,8 @@ fn seqsigwit_pin_drops_when_the_tip_shrinks() {
         }
         Ok(())
     })));
-    let err = q.disconnect_tip();
+    q.disconnect_tip().unwrap();
     rbitcoin_query::set_sh_rebuild_hook_for_test(None);
-    assert!(matches!(err, Err(StoreError::Io { .. })), "{err:?}");
     assert!(!q.seqsigwit_pin_contains(lost));
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -876,8 +874,7 @@ fn seqsigwit_pin_stale_sidecar_does_not_fail_open_after_reconnect() {
     let saved = std::fs::read(&pins).unwrap();
     std::fs::remove_file(&pins).unwrap();
     std::fs::create_dir(&pins).unwrap();
-    let err = q.disconnect_tip().unwrap_err();
-    assert!(matches!(err, StoreError::Io { .. }), "{err}");
+    q.disconnect_tip().unwrap();
     assert!(!q.seqsigwit_pin_contains(lost.0));
     std::fs::remove_dir_all(&pins).unwrap();
     std::fs::write(&pins, &saved).unwrap();
@@ -918,6 +915,38 @@ fn seqsigwit_pin_drops_when_the_tip_shrink_flush_fails() {
     assert!(
         !q.seqsigwit_pin_contains(tip.0),
         "pin listed after the tip moved: {err}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The sidecar rename lands, then the directory sync fails. RAM still has
+/// the pin, and the next flush writes that map back over the file.
+#[cfg(debug_assertions)]
+#[test]
+fn seqsigwit_pin_dir_sync_failure_rewrites_the_sidecar_from_ram() {
+    let (dir, q) = temp_query("pin-dir-sync");
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 2, b"dir-sync-pin", &mut hashes);
+    q.publish_seqsigwit_pin(0, hashes[0]).unwrap();
+    q.set_pruneheight(Some(Height(0))).unwrap();
+    let pins = q.store().path().join("seqsigwit.pins");
+    let saved = std::fs::read(&pins).unwrap();
+    rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(1);
+    let err = q.unpin_seqsigwit_height(0).unwrap_err();
+    rbitcoin_store::io_handle::disarm_thread_writes();
+    assert!(matches!(err, StoreError::Io { .. }), "{err}");
+    assert!(q.seqsigwit_pin_contains(0));
+    assert_ne!(
+        std::fs::read(&pins).unwrap(),
+        saved,
+        "the rename should already have dropped the pin"
+    );
+    q.flush_for_shutdown().unwrap();
+    assert_eq!(
+        std::fs::read(&pins).unwrap(),
+        saved,
+        "a directory sync failure left the pin out of the sidecar"
     );
     let _ = std::fs::remove_dir_all(dir);
 }

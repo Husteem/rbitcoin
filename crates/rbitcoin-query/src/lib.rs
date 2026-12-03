@@ -865,11 +865,12 @@ pub struct Query {
     /// Durable pin sidecar, loaded at open. Height → block hash.
     seqsigwit_pins: Mutex<seqsigwit_keep::PinSet>,
     /// `seqsigwit.pins` and the live map disagree, in either direction.
-    /// Any successful `write_seqsigwit_pins` clears the flag: open
-    /// reconcile, publish, unpin (including a rollback that lands), and
-    /// persist. Persist runs at the end of a disconnect whose shrink
-    /// returned Ok, before a prune unlink, at a sweep, and on shutdown
-    /// flush. A failed write leaves the flag set.
+    /// `write_seqsigwit_pins` sets the flag before the write and clears it
+    /// only after that write returns. Callers are open reconcile, publish,
+    /// unpin (including a rollback that lands), and persist. Persist runs
+    /// at the end of a disconnect whose shrink returned Ok, before a prune
+    /// unlink, at a sweep, and on shutdown flush. A failed write leaves
+    /// the flag set.
     seqsigwit_pins_dirty: AtomicBool,
     /// Heights whose keep file this process wrote and has not yet stat'd.
     keep_pending: Mutex<Vec<u32>>,
@@ -2217,6 +2218,10 @@ impl Query {
     fn write_seqsigwit_pins(&self, pins: &seqsigwit_keep::PinSet) -> Result<(), QueryError> {
         let path = seqsigwit_keep::pins_path(self.store.path());
         let bytes = seqsigwit_keep::encode_pins(pins);
+        // The rename can land and the directory sync can still fail. The
+        // flag stays set on that error so the next flush writes the live map.
+        self.seqsigwit_pins_dirty
+            .store(true, AtomicOrdering::Release);
         rbitcoin_store::file::write_synced_tmp_rename(&path, &bytes)?;
         self.seqsigwit_pins_dirty
             .store(false, AtomicOrdering::Release);

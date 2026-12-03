@@ -1665,11 +1665,19 @@ impl Query {
                 .insert(hash);
         }
         // A sidecar error must not skip the strong-bit, tweak, filter, or
-        // disconnected-set updates above. The write stays on this thread:
-        // the confirm-write channel deadlocks when that thread is the caller.
-        // The next connect writes a new keep file over this height. This
-        // drop does not unlink that file.
-        self.persist_dirty_seqsigwit_pins()?;
+        // disconnected-set updates above, and it must not fail this
+        // disconnect after those updates. The reorg caller would drop the
+        // transactions it already read. The flag stays set. Open drops a
+        // pin above the tip, and the next flush writes the live map. The
+        // write stays on this thread: the confirm-write channel deadlocks
+        // when that thread is the caller. The next connect writes a new
+        // keep file over this height. This drop does not unlink that file.
+        if let Err(e) = self.persist_dirty_seqsigwit_pins() {
+            rbitcoin_log::warn!(
+                "seqsigwit: disconnect at height {} left the pin sidecar dirty ({e})",
+                height.0
+            );
+        }
         Ok(())
     }
 
