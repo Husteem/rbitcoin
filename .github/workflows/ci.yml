@@ -147,6 +147,8 @@ jobs:
         run: ./scripts/mutants-queue.test.sh
       - name: workflow concurrency self-test
         run: ./scripts/workflow-concurrency.test.sh
+      - name: workflow cache save self-test
+        run: ./scripts/workflow-cache-save.test.sh
       - name: tmpfs test runner self-test
         run: ./scripts/tmpfs-test-runner.test.sh
       - name: test-times self-test
@@ -161,6 +163,8 @@ jobs:
         run: ./scripts/check_default_targets.test.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only master saves; other refs restore master's cache.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: ci-clippy
           workspaces: ". -> target/dev"
       - name: cargo clippy
@@ -197,6 +201,8 @@ jobs:
       # re-ran the tests.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only master saves; other refs restore master's cache.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: ci-coverage
           workspaces: ". -> target/cov"
       - name: capped test tmpfs
@@ -272,6 +278,8 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only master saves; other refs restore master's cache.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: ci-windows
           workspaces: ". -> target/dev"
       - name: store + node smoke
@@ -291,6 +299,8 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only master saves; other refs restore master's cache.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: ci-macos-26
           workspaces: ". -> target/dev"
       - name: store + node smoke
@@ -326,6 +336,8 @@ jobs:
       # would not match that edit.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only master saves; other refs restore master's cache.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: ci-macos-26-test
           prefix-key: v2-ws
           workspaces: ". -> target/dev"
@@ -362,6 +374,8 @@ jobs:
           enable_kvm: false
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
         with:
+          # Only master saves; other refs restore master's cache.
+          save: ${{ github.ref == 'refs/heads/master' }}
           primary-key: nixos-module-eval-${{ runner.os }}-${{ hashFiles('flake.lock') }}
           restore-prefixes-first-match: nixos-module-eval-${{ runner.os }}-
           gc-max-store-size-linux: 1G
@@ -386,6 +400,8 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only master saves; other refs restore master's cache.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: ci-pread
           workspaces: ". -> target/dev"
       - name: cargo test store and query
@@ -448,6 +464,8 @@ jobs:
           echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only master saves; other refs restore master's cache.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: ci-rust-forward
           workspaces: ". -> target/forward"
       - name: cargo check
