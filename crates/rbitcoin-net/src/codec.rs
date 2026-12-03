@@ -43,6 +43,12 @@ pub const MAX_LOCATOR_SZ: usize = 101;
 /// Header batches at or under this stay on the writer. Not a configuration knob.
 const INLINE_HEADER_BATCH: usize = 8;
 
+/// Inv/getdata/notfound batches at or under this stay on the caller.
+const INLINE_INV_ITEMS: usize = 64;
+
+/// Wire size of [`INLINE_INV_ITEMS`] inventory entries (1-byte count + 36 B each).
+const INLINE_INV_BYTES: usize = 1 + INLINE_INV_ITEMS * 36;
+
 /// Whether encoding this payload is heavy enough to keep off async I/O workers.
 #[inline]
 pub fn encode_is_cpu_heavy(payload: &NetworkMessage) -> bool {
@@ -50,7 +56,7 @@ pub fn encode_is_cpu_heavy(payload: &NetworkMessage) -> bool {
         NetworkMessage::Headers(h) if h.len() <= INLINE_HEADER_BATCH => false,
         NetworkMessage::Block(_) | NetworkMessage::Headers(_) => true,
         NetworkMessage::Inv(v) | NetworkMessage::GetData(v) | NetworkMessage::NotFound(v) => {
-            v.len() > 64
+            v.len() > INLINE_INV_ITEMS
         }
         _ => false,
     }
@@ -192,7 +198,10 @@ impl FramedMessage {
     /// Commands whose decode cost should never run on an async I/O worker.
     #[inline]
     pub fn decode_is_cpu_heavy(&self) -> bool {
-        self.is_block() || self.is_headers() || self.is_notfound()
+        self.is_block()
+            || self.is_headers()
+            || self.is_notfound()
+            || (self.is_inv_like() && self.payload.len() > INLINE_INV_BYTES)
     }
 }
 

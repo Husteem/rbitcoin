@@ -193,13 +193,22 @@ join is not the stall.
 
 **Deferred.** `queue_getheaders` still builds the locator on the caller
 (`headers_sync_locator` / `locator_from_height`, about ten
-`header_at_height` calls). Callers are the handshake, inv, and a missing
-block parent. The headers-apply path already queues the locator
-`classify_headers` built inside the header job (`queue_headers_locator`).
+`header_at_height` calls). Callers are the handshake and a missing
+block parent. The headers-apply and block-inv paths already queue the
+locator built inside the header job (`queue_headers_locator`).
 A second builder for that short walk is not the fix.
 
+**Fixed.** Block `inv` lookups run on the blocking pool under the header
+permit (`run_header_job`), deduplicated and probed newest-first up to
+`MAX_INV_BLOCK_HEADER_PROBES` (8) non-connected, non-pending hashes per
+message, and stop on the first unknown block or when the peer cannot
+trigger `getheaders` or an IBD challenge. `inv` and `getdata` frames
+larger than 64 entries decode on the blocking pool under the control
+decode semaphore (`decode_is_cpu_heavy`). `block_inv_flood_bounds_header_store_lookups`
+and `block_inv_reads_the_header_store_off_the_reactor` are the pins.
+
 **Deferred.** These session checks are still one hash, not a batch:
-`on_inv_block_needs_headers`, the `on_block` parent check, compact parent
+the `on_block` parent check, compact parent
 checks, `header_announcement_connects`, and `stale_relay_allowed` after a
 body was found. `is_connected` is the published height index and does not
 read the header file. The per-item getdata loop was the batch, and that
@@ -224,8 +233,9 @@ Block-decode permits equal that pool. Header-decode permits are
 `min(max(cores * 2, 8), pool)`, so a header storm cannot take block permits
 or outnumber pool threads. Frames already read sit in the async task until a
 permit is free. Each peer may queue one getdata window of heavy frames
-(`block`, `headers`, `notfound`). Cheap frames have a separate cap of 1024,
-so a `tx` or `inv` burst behind one block is not a disconnect. Heavy bytes
+(`block`, `headers`, `notfound`, and `inv` / `getdata` larger than 64 entries).
+Cheap frames have a separate cap of 1024,
+so a `tx` or small `inv` burst behind one block is not a disconnect. Heavy bytes
 also share a process cap of the blocking-pool size times that window, which
 covers unsolicited bodies the getdata window does not. The reader does not
 await a decode permit before the next TCP read.

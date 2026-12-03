@@ -1994,13 +1994,16 @@ impl ChainHub {
     /// header that the store then refuses and scores (#2090).
     pub fn knows_header(&self, hash: &BlockHash) -> bool {
         // A header tip is written only after its header row, so the row covers it.
-        self.is_connected(hash)
-            || self
-                .query
-                .get_header_by_hash(&hash.to_byte_array())
-                .ok()
-                .flatten()
-                .is_some()
+        if self.is_connected(hash) {
+            return true;
+        }
+        #[cfg(debug_assertions)]
+        self.note_stored_header_lookup();
+        self.query
+            .get_header_by_hash(&hash.to_byte_array())
+            .ok()
+            .flatten()
+            .is_some()
     }
 
     /// `ancestor` is `descendant` or lies on its prev walk (disconnected ok).

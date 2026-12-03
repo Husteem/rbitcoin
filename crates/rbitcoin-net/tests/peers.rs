@@ -375,6 +375,33 @@ fn peerhub_hb_select() {
     assert!(hub.should_getheaders_for_inv(&c, h1));
     assert!(!hub.should_getheaders_for_inv(&f, h1));
     assert!(hub.should_getheaders_for_inv(&f, h2));
+    // Releasing an older pre-sync claim on a hash must not clear a newer peer's
+    // claim on the same hash after an intervening hash replaced it (ABA).
+    let p_a = join(18452, true);
+    let p_b = join(18453, true);
+    let p_c = join(18454, true);
+    let p_d = join(18455, true);
+    let h_x = BlockHash::from_byte_array([3u8; 32]);
+    let h_y = BlockHash::from_byte_array([4u8; 32]);
+    let rbitcoin_net::peers::InvHeadersGrant::PreSyncClaim(claim_a) =
+        hub.grant_inv_headers_sync(&p_a, h_x)
+    else {
+        panic!("first pre-sync peer must claim h_x");
+    };
+    assert!(hub.should_getheaders_for_inv(&p_b, h_y));
+    assert!(hub.should_getheaders_for_inv(&p_c, h_x));
+    hub.release_inv_headers_sync(&p_a, h_x, claim_a);
+    assert!(!p_a
+        .inv_asked_headers
+        .load(std::sync::atomic::Ordering::Relaxed));
+    assert!(
+        !hub.should_getheaders_for_inv(&p_d, h_x),
+        "releasing an older claim must not clear p_c's claim on h_x"
+    );
+    hub.unregister(p_a.id);
+    hub.unregister(p_b.id);
+    hub.unregister(p_c.id);
+    hub.unregister(p_d.id);
     hub.unregister(a.id);
     assert!(!a.is_sync_started());
     assert!(hub.try_start_headers_sync(&c, now, genesis_time));

@@ -223,6 +223,27 @@ fn frame_helpers_ping_headers_notfound_and_encode_cost() {
     assert!(nf.is_notfound());
     assert!(nf.decode_is_cpu_heavy());
 
+    for cmd in [*b"inv\0\0\0\0\0\0\0\0\0", *b"getdata\0\0\0\0\0"] {
+        let small = FramedMessage {
+            magic,
+            command: cmd,
+            payload: vec![0u8; 1 + 64 * 36],
+        };
+        assert!(
+            !small.decode_is_cpu_heavy(),
+            "<=64 inv/getdata entries stay inline"
+        );
+        let large = FramedMessage {
+            magic,
+            command: cmd,
+            payload: vec![0u8; 1 + 64 * 36 + 1],
+        };
+        assert!(
+            large.decode_is_cpu_heavy(),
+            ">64 inv/getdata entries offload decode off the reactor"
+        );
+    }
+
     // Corrupt payload → Unknown path (not a panic).
     let bad = FramedMessage {
         magic,
