@@ -333,8 +333,43 @@ fn bulk_fill_empty_roundtrip() {
     cleanup_hh(&path);
 }
 
+/// Allocated bytes of `path` and its length. A head reserves exactly its
+/// slot table, so a slot write cannot hit ENOSPC and no tail sits unused.
+#[cfg(target_os = "linux")]
+fn reserved(path: &std::path::Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).unwrap();
+    (meta.blocks() * 512, meta.len())
+}
+
+#[cfg(target_os = "linux")]
+fn assert_reserves_exactly(path: &std::path::Path, slots: u64) {
+    let need = rbitcoin_store::file::FILE_HEADER_LEN as u64 + SLOT_SIZE as u64 * slots;
+    let (allocated, len) = reserved(path);
+    assert_eq!(len, need, "{}", path.display());
+    assert!(
+        allocated >= need && allocated < need + 64 * 1024,
+        "{}: {allocated} allocated for {need}",
+        path.display()
+    );
+}
+
+#[cfg(target_os = "linux")]
 #[test]
-fn create_with_slots_sparse_presize() {
+fn create_and_replace_reserve_exactly_the_slot_table() {
+    let path = tmp_path();
+    let slots = 1 << 16;
+    let h = HashHead::create_with_slots(&path, slots).unwrap();
+    assert_reserves_exactly(&path, slots);
+    let grown = path.with_file_name("grown.head");
+    let g = HashHead::create_replaced_oa(&grown, slots * 2).unwrap();
+    assert_reserves_exactly(&grown, slots * 2);
+    drop((h, g));
+    cleanup_hh(&path);
+}
+
+#[test]
+fn create_with_slots_presize() {
     let path = tmp_path();
     let h = HashHead::create_with_slots(&path, 1024).unwrap();
     assert_eq!(h.state.lock().unwrap().slots, 1024);

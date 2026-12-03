@@ -280,7 +280,7 @@ fn concurrent_readers_during_append_and_grow() {
 
 #[allow(clippy::cognitive_complexity)] // one fixture, many error arms
 #[test]
-fn load_store_u32_u64_zero_range_trailing_and_open_errors() {
+fn load_store_u32_u64_trailing_and_open_errors() {
     static N: AtomicU64 = AtomicU64::new(0);
     let id = N.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("rbitcoin-file-atomics-{id}"));
@@ -300,8 +300,6 @@ fn load_store_u32_u64_zero_range_trailing_and_open_errors() {
         Err(StoreError::Corrupt(_))
     ));
     assert!(matches!(f.load_u32_le(10_000), Err(StoreError::Corrupt(_))));
-    f.zero_range(0, 0).unwrap();
-    f.zero_range(FILE_HEADER_LEN as u64 + 32, 16).unwrap();
     f.set_logical_len(FILE_HEADER_LEN as u64 + 48).unwrap();
     assert!(matches!(f.set_logical_len(0), Err(StoreError::Corrupt(_))));
     assert!(matches!(
@@ -476,7 +474,6 @@ fn trailing_header_open_error_arms() {
     )
     .unwrap();
     let _ = f.load_u64_le(FILE_HEADER_LEN as u64).unwrap();
-    f.zero_range(FILE_HEADER_LEN as u64, 8).unwrap();
     f.set_logical_len(FILE_HEADER_LEN as u64 + 8).unwrap();
     let _ = f.path();
     let _ = f.data_len();

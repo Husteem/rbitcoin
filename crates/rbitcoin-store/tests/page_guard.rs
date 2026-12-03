@@ -938,27 +938,6 @@ fn a_rewritten_mark_blocks_dropped_pages_when_the_dir_sync_fails() {
     );
 }
 
-/// Without hole punching, `zero_range` writes zeros in 1 MiB chunks. Each
-/// chunk publishes its end, and the next chunk must still be checked
-/// against the committed end the call started with. A committed page the
-/// arm does not name stays rejected.
-#[cfg(debug_assertions)]
-#[test]
-fn zero_fill_fallback_keeps_one_committed_end() {
-    let dir = TempDir::labeled("page-guard-zero-fill").unwrap();
-    let (file, path) = committed_body(&dir);
-    arm_page0(&dir, "guard/mark");
-    let committed = file.logical_len();
-    let past = ((committed - 1) & !(PAGE as u64 - 1)) + PAGE as u64;
-    rbitcoin_store::file::skip_next_punch_hole(&path);
-    file.zero_range(past + 1, 1024 * 1024 + 1)
-        .expect("the whole range shares no committed page");
-    match file.zero_range(PAGE as u64 + 256, 512) {
-        Err(StoreError::Rejected(msg)) => assert_eq!(msg, "write is outside the armed pages"),
-        other => panic!("expected reject, got {other:?}"),
-    }
-}
-
 /// The sector rule for the release check: an append that starts at the
 /// committed end inside its tail block is allowed on a file with a live arm.
 /// An in-place write outside the armed pages is rejected, even inside one
@@ -1023,7 +1002,6 @@ fn a_failed_append_poisons_its_group_until_reopen() {
             f.write_at_pwrite(FILE_HEADER_LEN as u64, &[1]),
             f.write_uncommitted(end, &[1]),
             f.set_logical_len(FILE_HEADER_LEN as u64),
-            f.zero_range(FILE_HEADER_LEN as u64, 8),
             group(&a, &b),
         ] {
             match refused {

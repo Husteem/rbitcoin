@@ -146,8 +146,8 @@ the baseline.
 `write_all` counts in both crates: the store's frozen sites write a
 whole new file or a temp, or replay a synced ahead image at open. `write_at`,
 `write_at_pwrite`, `write_uncommitted`, `pwrite_all`, `persist_hwm`,
-`persist_logical_len`, `write_trailer`, and `zero_range` are the
-`TableFile` write door: they go through the armed-page check and are not
+`persist_logical_len`, and `write_trailer` are the `TableFile` write
+door: they go through the armed-page check and are not
 counted. `handle_pwrite_all` does not match inside `pwrite_all`.
 The scan is `crates/rbitcoin-store/src` and `crates/rbitcoin-mempool/src`,
 with the same `#[cfg(test)]` skip as the unwrap ratchet. A new write of

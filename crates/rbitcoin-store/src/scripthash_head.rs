@@ -339,7 +339,6 @@ impl ScriptHashHead {
         let need = FILE_HEADER_LEN as u64 + body_bytes;
         file.ensure_capacity(need)?;
         file.set_logical_len(need)?;
-        file.zero_range(FILE_HEADER_LEN as u64, body_bytes)?;
         let _ = store_occ_sidecar(file.path(), 0);
         Ok(Self {
             file,
