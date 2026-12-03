@@ -14,10 +14,11 @@ use rbitcoin_primitives::{Fk, Height};
 use rbitcoin_store::StoreError;
 use std::sync::mpsc;
 
+use crate::methods::chain::{parse_hash_or_height, HashOrHeight};
 use crate::methods::mempool::sat_btc_json;
 use crate::methods::{
-    core_json_int, hash_hex_display, map_query, parse_hash32_display, rpc_error, RpcContext,
-    RpcParams, ERR_INVALID_ADDRESS_OR_KEY, ERR_INVALID_PARAMETER, ERR_MISC,
+    hash_hex_display, map_query, rpc_error, RpcContext, RpcParams, ERR_INTERNAL,
+    ERR_INVALID_PARAMETER, ERR_MISC,
 };
 use serde_json::{json, Value};
 
@@ -353,99 +354,31 @@ fn requested_hash_type(params: &RpcParams) -> Result<HashType, Value> {
     }
 }
 
-/// Core's second argument: a height or a block hash. Null and omission are the tip.
-fn hash_or_height_arg(params: &RpcParams) -> Option<&Value> {
-    params.get(1, "hash_or_height").filter(|v| !v.is_null())
-}
-
-fn pinned_block_hash(params: &RpcParams) -> Result<Option<[u8; 32]>, Value> {
-    let Some(Value::String(s)) = hash_or_height_arg(params) else {
-        return Ok(None);
-    };
-    if s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Ok(Some(parse_hash32_display(s)?));
-    }
-    Ok(None)
-}
-
-fn resolve_hash_or_height(ctx: &RpcContext, params: &RpcParams) -> Result<u32, Value> {
+/// Core's second argument: the height to scan through, and the hash to pin
+/// when the caller named one. Null and omission are the tip.
+fn scan_target(
+    ctx: &RpcContext,
+    params: &RpcParams,
+    use_index: Option<bool>,
+) -> Result<(u32, Option<[u8; 32]>), Value> {
     let tip = ctx
         .query
         .tip_height()
         .map(|h| h.0)
         .ok_or_else(|| rpc_error(ERR_MISC, "no tip"))?;
-    let Some(v) = hash_or_height_arg(params) else {
-        return Ok(tip);
+    let Some(v) = params.get(1, "hash_or_height").filter(|v| !v.is_null()) else {
+        return Ok((tip, None));
     };
-    match v {
-        Value::Number(_) => height_asof(v, tip),
-        Value::String(s) => {
-            if s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()) {
-                hash_asof(ctx, s, tip)
-            } else {
-                Err(rpc_error(
-                    ERR_INVALID_PARAMETER,
-                    format!("Invalid hash_or_height '{s}'"),
-                ))
-            }
-        }
-        _ => Err(rpc_error(
-            ERR_INVALID_PARAMETER,
-            "hash_or_height must be a block height or block hash",
-        )),
-    }
-}
-
-fn height_asof(v: &Value, tip: u32) -> Result<u32, Value> {
-    let height = core_json_int::<i64>(v)?;
-    if height < 0 {
+    if use_index == Some(false) {
         return Err(rpc_error(
             ERR_INVALID_PARAMETER,
-            format!("Target block height {height} is negative"),
+            "Cannot set use_index to false when querying for a specific block",
         ));
     }
-    let height = u32::try_from(height).map_err(|_| {
-        rpc_error(
-            ERR_INVALID_PARAMETER,
-            format!("Target block height {height} after current tip {tip}"),
-        )
-    })?;
-    if height > tip {
-        return Err(rpc_error(
-            ERR_INVALID_PARAMETER,
-            format!("Target block height {height} after current tip {tip}"),
-        ));
+    match parse_hash_or_height(ctx, v, tip)? {
+        HashOrHeight::Active { height, hash } => Ok((height.0, hash)),
+        HashOrHeight::OffChain => Err(rpc_error(ERR_INTERNAL, "Unable to read UTXO set")),
     }
-    Ok(height)
-}
-
-fn hash_asof(ctx: &RpcContext, hex: &str, tip: u32) -> Result<u32, Value> {
-    let hash = parse_hash32_display(hex)?;
-    if let Some(h) = ctx
-        .query
-        .confirmed_height_of_hash(&hash)
-        .map_err(|e| map_query(e, ERR_MISC, "header read failed"))?
-    {
-        if h.0 > tip {
-            return Err(rpc_error(
-                ERR_INVALID_PARAMETER,
-                format!("Target block height {} after current tip {tip}", h.0),
-            ));
-        }
-        return Ok(h.0);
-    }
-    if ctx
-        .query
-        .get_header_by_hash(&hash)
-        .map_err(|e| map_query(e, ERR_MISC, "header read failed"))?
-        .is_some()
-    {
-        return Err(rpc_error(
-            ERR_INVALID_PARAMETER,
-            "Block is not an ancestor of the tip",
-        ));
-    }
-    Err(rpc_error(ERR_INVALID_ADDRESS_OR_KEY, "Block not found"))
 }
 
 /// Earlier mainnet coinbases Core overwrote, when the later block is at or below `asof`.
@@ -924,10 +857,9 @@ pub fn gettxoutsetinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Va
         ));
     }
     let hash_type = requested_hash_type(params)?;
-    let _use_index = params.opt_bool(2, "use_index")?;
+    let use_index = params.opt_bool(2, "use_index")?;
     crate::methods::chain::wait_chain_tip(ctx);
-    let pinned = pinned_block_hash(params)?;
-    let at = resolve_hash_or_height(ctx, params)?;
+    let (at, pinned) = scan_target(ctx, params, use_index)?;
     let stats = scan(ctx, at, pinned, hash_type)?;
     let total =
         i64::try_from(stats.total).map_err(|_| rpc_error(ERR_MISC, "total_amount overflow"))?;

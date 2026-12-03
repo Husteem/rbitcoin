@@ -1,8 +1,9 @@
 //! Core `getblockstats` — stamped `txstat` rows, reconstruct fallback.
 
+use crate::methods::chain::{parse_hash_or_height, HashOrHeight};
 use crate::methods::{
-    map_query, parse_hash32_display, rpc_error, RpcContext, RpcParams, ERR_INVALID_ADDRESS_OR_KEY,
-    ERR_INVALID_PARAMETER, ERR_MISC,
+    json_type_name, map_query, rpc_error, RpcContext, RpcParams, ERR_INVALID_PARAMETER, ERR_MISC,
+    ERR_TYPE_ERROR,
 };
 use bitcoin::consensus::encode::VarInt;
 use bitcoin::hashes::Hash;
@@ -599,50 +600,36 @@ pub fn help_err() -> Value {
     rpc_error(ERR_MISC, HELP)
 }
 
-#[doc(hidden)]
-pub fn parse_stats(params: &RpcParams) -> Result<Vec<String>, Value> {
+/// Core checks the `stats` type before the handler runs, so a wrong type
+/// is rejected ahead of `hash_or_height`.
+fn stats_arg(params: &RpcParams) -> Result<&[Value], Value> {
     match params.get(1, "stats") {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(a)) => {
-            let mut out = Vec::with_capacity(a.len());
-            for v in a {
-                let s = v.as_str().ok_or_else(|| {
-                    rpc_error(ERR_INVALID_PARAMETER, "Invalid parameter, expected string")
-                })?;
-                out.push(s.to_string());
-            }
-            Ok(out)
-        }
-        Some(_) => Err(rpc_error(
-            ERR_INVALID_PARAMETER,
-            "Invalid parameter, expected array",
+        None | Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(a)) => Ok(a),
+        Some(other) => Err(rpc_error(
+            ERR_TYPE_ERROR,
+            format!(
+                "Wrong type passed:\n{{\n    \"Position 2 (stats)\": \"JSON value of type {} is not of expected type array\"\n}}",
+                json_type_name(other)
+            ),
         )),
     }
 }
 
-#[doc(hidden)]
-pub enum HashOrHeight {
-    Height(i64),
-    Hash([u8; 32]),
-}
-
-#[doc(hidden)]
-pub fn parse_hash_or_height(v: &Value) -> Result<HashOrHeight, Value> {
-    if let Some(n) = v.as_i64() {
-        return Ok(HashOrHeight::Height(n));
-    }
-    if let Some(n) = v.as_u64() {
-        return Ok(HashOrHeight::Height(n as i64));
-    }
-    if let Some(s) = v.as_str() {
-        let h = parse_hash32_display(s)
-            .map_err(|_| rpc_error(ERR_INVALID_ADDRESS_OR_KEY, "Block not found"))?;
-        return Ok(HashOrHeight::Hash(h));
-    }
-    Err(rpc_error(
-        ERR_INVALID_PARAMETER,
-        "hash_or_height must be a hash string or height",
-    ))
+/// Core reads each name with `get_str` after `ParseHashOrHeight`.
+fn stat_names(list: &[Value]) -> Result<Vec<String>, Value> {
+    list.iter()
+        .map(|v| match v {
+            Value::String(s) => Ok(s.clone()),
+            other => Err(rpc_error(
+                ERR_TYPE_ERROR,
+                format!(
+                    "JSON value of type {} is not of expected type string",
+                    json_type_name(other)
+                ),
+            )),
+        })
+        .collect()
 }
 
 #[doc(hidden)]
@@ -805,48 +792,15 @@ pub fn getblockstats(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Valu
     let Some(raw) = params.get(0, "hash_or_height") else {
         return Err(help_err());
     };
-    let want = parse_stats(params)?;
+    let stats = stats_arg(params)?;
     let tip = ctx.query.tip_height().map(|h| h.0).unwrap_or(0);
-
-    let height = match parse_hash_or_height(raw)? {
-        HashOrHeight::Height(h) => {
-            if h < 0 {
-                return Err(rpc_error(
-                    ERR_INVALID_PARAMETER,
-                    format!("Target block height {h} is negative"),
-                ));
-            }
-            if h > i64::from(tip) {
-                return Err(rpc_error(
-                    ERR_INVALID_PARAMETER,
-                    format!("Target block height {h} after current tip {tip}"),
-                ));
-            }
-            Height(h as u32)
-        }
-        HashOrHeight::Hash(hash) => {
-            match ctx
-                .query
-                .height_of_hash(&hash)
-                .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-            {
-                Some(height) => height,
-                None => {
-                    if ctx
-                        .query
-                        .get_header_by_hash(&hash)
-                        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-                        .is_some()
-                    {
-                        return Err(rpc_error(
-                            ERR_MISC,
-                            "Block not available (not fully downloaded)",
-                        ));
-                    }
-                    return Err(rpc_error(ERR_INVALID_ADDRESS_OR_KEY, "Block not found"));
-                }
-            }
-        }
+    let target = parse_hash_or_height(ctx, raw, tip)?;
+    let want = stat_names(stats)?;
+    let HashOrHeight::Active { height, .. } = target else {
+        return Err(rpc_error(
+            ERR_MISC,
+            "Block not available (not fully downloaded)",
+        ));
     };
 
     if let Some(stamped) = ctx

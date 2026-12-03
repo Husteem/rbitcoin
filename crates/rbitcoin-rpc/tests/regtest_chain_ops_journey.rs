@@ -1308,26 +1308,10 @@ fn chain_ops_genesis_coinbase_not_a_utxo(ctx: &RpcContext) {
 }
 
 fn chain_ops_getblockstats_errors(ctx: &RpcContext, header_only: &Block) {
-    let e = dispatch(ctx, "getblockstats", vec![json!(2)]).unwrap_err();
-    assert_eq!(e["code"], ERR_INVALID_PARAMETER);
-    assert!(
-        e["message"].as_str().unwrap().contains("Target block height 2 after current tip 1"),
-        "{e}"
-    );
-    let e = dispatch(ctx, "getblockstats", vec![json!(-1)]).unwrap_err();
-    assert_eq!(e["code"], ERR_INVALID_PARAMETER);
-    assert!(e["message"].as_str().unwrap().contains("Target block height -1 is negative"), "{e}");
+    chain_ops_hash_or_height_errors(ctx, header_only);
     let e = dispatch(ctx, "getblockstats", vec![json!(1), json!(["asdfghjkl"])]).unwrap_err();
     assert_eq!(e["code"], ERR_INVALID_PARAMETER);
     assert_eq!(e["message"], "Invalid selected statistic 'asdfghjkl'");
-    let e = dispatch(
-        ctx,
-        "getblockstats",
-        vec![json!("000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f")],
-    )
-    .unwrap_err();
-    assert_eq!(e["code"], ERR_INVALID_ADDRESS_OR_KEY);
-    assert_eq!(e["message"], "Block not found");
     let e = dispatch(ctx, "getblockstats", vec![]).unwrap_err();
     assert_eq!(e["code"], ERR_MISC);
     assert_eq!(e["message"], "getblockstats hash_or_height ( stats )");
@@ -1337,6 +1321,75 @@ fn chain_ops_getblockstats_errors(ctx: &RpcContext, header_only: &Block) {
     let e = dispatch(ctx, "getblockstats", vec![json!(header_only.block_hash().to_string())]).unwrap_err();
     assert_eq!(e["code"], ERR_MISC);
     assert_eq!(e["message"], "Block not available (not fully downloaded)");
+    let e = dispatch(ctx, "gettxoutsetinfo", vec![json!("none"), json!(header_only.block_hash().to_string())])
+        .unwrap_err();
+    assert_eq!(e["code"], ERR_INTERNAL, "{e}");
+    assert_eq!(e["message"], "Unable to read UTXO set");
+
+    let e = dispatch(ctx, "getblockstats", vec![Value::Null]).unwrap_err();
+    assert_eq!(e["code"], ERR_TYPE_ERROR, "{e}");
+    assert_eq!(e["message"], "JSON value of type null is not of expected type string");
+    let e = dispatch(ctx, "getblockstats", vec![json!("100"), json!([1])]).unwrap_err();
+    assert_eq!(e["message"], "hash_or_height must be of length 64 (not 3, for '100')", "{e}");
+    let e = dispatch(ctx, "getblockstats", vec![json!(1), json!([1])]).unwrap_err();
+    assert_eq!(e["code"], ERR_TYPE_ERROR, "{e}");
+    assert_eq!(e["message"], "JSON value of type number is not of expected type string");
+    let e = dispatch(ctx, "getblockstats", vec![json!("100"), json!({})]).unwrap_err();
+    assert_eq!(e["code"], ERR_TYPE_ERROR, "{e}");
+    assert_eq!(
+        e["message"],
+        "Wrong type passed:\n{\n    \"Position 2 (stats)\": \"JSON value of type object is not of expected type array\"\n}"
+    );
+
+    for height in [json!("100"), json!(1)] {
+        let e = dispatch(ctx, "gettxoutsetinfo", vec![json!("none"), height, json!(false)]).unwrap_err();
+        assert_eq!(e["code"], ERR_INVALID_PARAMETER, "{e}");
+        assert_eq!(e["message"], "Cannot set use_index to false when querying for a specific block");
+    }
+
+    let upper = dispatch(ctx, "getblockhash", vec![json!(1)]).unwrap().as_str().unwrap().to_ascii_uppercase();
+    let stats = dispatch(ctx, "getblockstats", vec![json!(upper), json!(["height"])]).unwrap();
+    assert_eq!(stats, json!({"height": 1}));
+    let set = dispatch(ctx, "gettxoutsetinfo", vec![json!("none"), json!(upper)]).unwrap();
+    assert_eq!(set["height"], 1, "{set}");
+}
+
+/// Core v32.1 `ParseHashOrHeight` and `ParseHashV`, the same reply from
+/// both methods that take a `hash_or_height`.
+fn chain_ops_hash_or_height_errors(ctx: &RpcContext, header_only: &Block) {
+    let length = |s: &str| format!("hash_or_height must be of length 64 (not {}, for '{s}')", s.len());
+    let not_hex = |s: &str| format!("hash_or_height must be hexadecimal string (not '{s}')");
+    let type_err = |t: &str| format!("JSON value of type {t} is not of expected type string");
+    let hex_62 = format!("0x{}", "11".repeat(31));
+    let hex_66 = format!("0x{}", header_only.block_hash());
+    let non_hex = "g".repeat(64);
+    let cases = [
+        (json!("100"), ERR_INVALID_PARAMETER, length("100")),
+        (json!(""), ERR_INVALID_PARAMETER, length("")),
+        (json!("\u{e9}"), ERR_INVALID_PARAMETER, length("\u{e9}")),
+        (json!(hex_66), ERR_INVALID_PARAMETER, length(&hex_66)),
+        (json!(non_hex), ERR_INVALID_PARAMETER, not_hex(&non_hex)),
+        (json!(hex_62), ERR_INVALID_PARAMETER, not_hex(&hex_62)),
+        (json!("11".repeat(32)), ERR_INVALID_ADDRESS_OR_KEY, "Block not found".to_string()),
+        (json!(true), ERR_TYPE_ERROR, type_err("bool")),
+        (json!([]), ERR_TYPE_ERROR, type_err("array")),
+        (json!({}), ERR_TYPE_ERROR, type_err("object")),
+        (json!(1.5), ERR_MISC, "JSON integer out of range".to_string()),
+        (json!(2_147_483_648_i64), ERR_MISC, "JSON integer out of range".to_string()),
+        (json!(-2_147_483_649_i64), ERR_MISC, "JSON integer out of range".to_string()),
+        (json!(-1), ERR_INVALID_PARAMETER, "Target block height -1 is negative".to_string()),
+        (json!(2), ERR_INVALID_PARAMETER, "Target block height 2 after current tip 1".to_string()),
+    ];
+    for (arg, code, message) in cases {
+        for (method, params) in [
+            ("getblockstats", vec![arg.clone()]),
+            ("gettxoutsetinfo", vec![json!("none"), arg.clone()]),
+        ] {
+            let e = dispatch(ctx, method, params).unwrap_err();
+            assert_eq!(e["code"], code, "{method} {arg}: {e}");
+            assert_eq!(e["message"], message, "{method} {arg}: {e}");
+        }
+    }
 }
 
 fn chain_ops_at_genesis(
