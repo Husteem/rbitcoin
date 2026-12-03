@@ -24,6 +24,7 @@ use rbitcoin_primitives::Fk;
 use std::fs::File;
 
 const CHUNK: u64 = 65_536;
+const CHUNK_OUTS: u64 = 16_384;
 const SPENT_SLICE: u64 = 4 * 1024 * 1024;
 const MAX_IN_FLIGHT: usize = 64 * 1024 * 1024;
 const SPENT_AHEAD: usize = 8;
@@ -130,14 +131,49 @@ where
     while fk <= last {
         check_cancel(cancel)?;
         let end = last.min(fk.saturating_add(CHUNK - 1));
-        if crate::bulk_io::io_uring_enabled() {
-            scan_chunk(store, &priv_fd, fk, end, tip, cancel, &mut visit)?;
-        } else {
-            scan_chunk_pread(store, &priv_fd, fk, end, tip, cancel, &mut visit)?;
+        let locs = load_locs(store, fk, end)?;
+        let mut i = 0usize;
+        while i < locs.len() {
+            check_cancel(cancel)?;
+            let (n, n_out) = membership_batch(&locs[i..]);
+            debug_assert!(
+                n_out <= CHUNK_OUTS || n == 1,
+                "txoutset membership batch {n_out} outputs over {n} creates"
+            );
+            let sub_first = fk.saturating_add(i as u64);
+            let sub = &locs[i..i + n];
+            if crate::bulk_io::io_uring_enabled() {
+                scan_chunk(store, &priv_fd, sub_first, sub, tip, cancel, &mut visit)?;
+            } else {
+                scan_chunk_pread(store, &priv_fd, sub_first, sub, tip, cancel, &mut visit)?;
+            }
+            i += n;
         }
         fk = end.saturating_add(1);
     }
     Ok(())
+}
+
+/// Number of creates in the next membership batch, and their output count.
+fn membership_batch(locs: &[CreateLocPair]) -> (usize, u64) {
+    let mut n = 0usize;
+    let mut n_out = 0u64;
+    while n < locs.len() {
+        let add = u64::from(locs[n].n_out);
+        if n > 0 && n_out.saturating_add(add) > CHUNK_OUTS {
+            break;
+        }
+        n_out = n_out.saturating_add(add);
+        n += 1;
+    }
+    (n, n_out)
+}
+
+fn debug_assert_membership_batch(locs: &[CreateLocPair]) {
+    debug_assert!(
+        locs.len() <= 1 || locs.iter().map(|pair| u64::from(pair.n_out)).sum::<u64>() <= CHUNK_OUTS,
+        "txoutset membership batch over output budget"
+    );
 }
 
 fn cancelled(cancel: Option<&std::sync::atomic::AtomicBool>) -> bool {
@@ -172,7 +208,7 @@ fn scan_chunk<F>(
     store: &Store,
     priv_fd: &PrivFd,
     first: u64,
-    last: u64,
+    locs: &[CreateLocPair],
     tip: Option<u32>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     visit: &mut F,
@@ -180,8 +216,8 @@ fn scan_chunk<F>(
 where
     F: FnMut(SpanCreate) -> Result<(), StoreError>,
 {
-    let locs = load_locs(store, first, last)?;
-    let holes = store.txs.txoutset_missing_slots(&locs)?;
+    debug_assert_membership_batch(locs);
+    let holes = store.txs.txoutset_missing_slots(locs)?;
     let mut group = holes.slots;
     let missing = holes.missing;
     let overrides = holes.overrides;
@@ -195,7 +231,7 @@ where
             store,
             priv_fd,
             first,
-            locs: &locs,
+            locs,
             group: &mut group,
             missing: &missing,
             overrides: &overrides,
@@ -214,7 +250,7 @@ where
             store,
             priv_fd,
             first,
-            locs: &locs,
+            locs,
             group: &group,
             tip,
             cancel,
@@ -230,7 +266,7 @@ fn scan_chunk_pread<F>(
     store: &Store,
     priv_fd: &PrivFd,
     first: u64,
-    last: u64,
+    locs: &[CreateLocPair],
     tip: Option<u32>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     visit: &mut F,
@@ -238,7 +274,8 @@ fn scan_chunk_pread<F>(
 where
     F: FnMut(SpanCreate) -> Result<(), StoreError>,
 {
-    let pends = pread_pends(store, priv_fd, first, last, tip, cancel)?;
+    debug_assert_membership_batch(locs);
+    let pends = pread_pends(store, priv_fd, first, locs, tip, cancel)?;
     read_pends_pread(store, priv_fd, pends, cancel, visit)
 }
 
@@ -246,18 +283,18 @@ fn pread_pends(
     store: &Store,
     priv_fd: &PrivFd,
     first: u64,
-    last: u64,
+    locs: &[CreateLocPair],
     tip: Option<u32>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Vec<Pend>, StoreError> {
-    let (locs, group) = pread_group(store, priv_fd, first, last, cancel)?;
+    let group = pread_group(store, priv_fd, locs, cancel)?;
     let rows = store.live_vouts_sole_at(first, &group, tip)?;
-    let (mut pends, deferred) = collect_pends_pread(first, &locs, rows, cancel)?;
+    let (mut pends, deferred) = collect_pends_pread(first, locs, rows, cancel)?;
     let pass = LivePass {
         store,
         priv_fd,
         first,
-        locs: &locs,
+        locs,
         group: &group,
         tip,
         cancel,
@@ -271,16 +308,14 @@ type VoutGroups = Vec<Vec<(bool, Fk)>>;
 fn pread_group(
     store: &Store,
     priv_fd: &PrivFd,
-    first: u64,
-    last: u64,
+    locs: &[CreateLocPair],
     cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<(Vec<CreateLocPair>, VoutGroups), StoreError> {
-    let locs = load_locs(store, first, last)?;
-    let holes = store.txs.txoutset_missing_slots(&locs)?;
+) -> Result<VoutGroups, StoreError> {
+    let holes = store.txs.txoutset_missing_slots(locs)?;
     let mut group = holes.slots;
     read_spent_pread(store, priv_fd, &holes.missing, &mut group, cancel)?;
     apply_spent_overrides(&holes.overrides, &mut group)?;
-    Ok((locs, group))
+    Ok(group)
 }
 
 enum RowPend {
