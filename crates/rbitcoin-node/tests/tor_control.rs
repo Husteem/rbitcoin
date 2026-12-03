@@ -427,17 +427,20 @@ async fn asks_during_an_outage_do_not_push_the_reconnect_back() {
     keeper.add_p2p_onion(&dir, p2p_bind(), 18444).await.unwrap();
     tor.restart_with_new_cookie(2);
     wait_for("Tor goes away", || peers.announced_p2p_onion().is_none()).await;
-    for _ in 0..20 {
+    // An ask every 10ms keeps coming until the reconnect lands. If an ask
+    // pushed the 50ms reconnect back, it would not land within the second.
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while tor.sessions() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the reconnect is due 50ms after the drop, whatever is asked meanwhile"
+        );
         keeper
             .add_named_onion(&dir, "electrum", wallet_bind(), Box::new(|_| {}))
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(
-        tor.sessions() >= 2,
-        "the reconnect is due 50ms after the drop, whatever is asked meanwhile"
-    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
