@@ -56,8 +56,8 @@ pub fn tmp_sidecar_path(path: &Path) -> PathBuf {
         .to_os_string();
     name.push(".tmp");
     match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
-        _ => PathBuf::from(name),
+        Some(parent) => parent.join(name),
+        None => PathBuf::from(name),
     }
 }
 

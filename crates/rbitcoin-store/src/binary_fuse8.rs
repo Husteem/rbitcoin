@@ -255,9 +255,7 @@ impl BinaryFuse8 {
         let mut t2hash = vec![0u64; capacity];
         let mut reverse_h = vec![0u8; size];
         let mut reverse_order = vec![0u64; size + 1];
-        if size < reverse_order.len() {
-            reverse_order[size] = 1;
-        }
+        reverse_order[size] = 1;
 
         let start_pos_len: usize = 1 << block_bits;
         let mut start_pos = vec![0usize; start_pos_len];
