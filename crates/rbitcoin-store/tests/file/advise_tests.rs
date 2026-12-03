@@ -136,10 +136,8 @@ fn grow_align_64k_not_slab() {
 /// not a 256 MiB step (that path is for `file_cap` already past 64 MiB).
 #[test]
 fn slab_doubles_below_64_mib() {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let id = N.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("rbitcoin-grow-double-{id}"));
-    let _ = std::fs::remove_file(&path);
+    let dir = rbitcoin_store::testutil::TempDir::labeled("grow-double").unwrap();
+    let path = dir.path().join("table");
     let f = TableFile::create(&path, TableKind::TxOut).unwrap();
     let four = 4 * 1024 * 1024u64;
     f.ensure_capacity_grow(four).unwrap();
@@ -152,7 +150,6 @@ fn slab_doubles_below_64_mib() {
         8 * 1024 * 1024,
         "still doubling, not the 256 MiB slab"
     );
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

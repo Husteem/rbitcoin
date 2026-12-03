@@ -564,12 +564,24 @@ fn create_loc_v22_ovf_order_cells() {
     let loc = CreateLoc::create(zero.path()).unwrap();
     drop(loc);
     write_legacy_create_ovf_v22(zero.path(), &[(0, 1, 1)]);
+    let zero_before = std::fs::read(zero.path().join("create.loc.ovf")).unwrap();
     assert!(CreateLoc::open(zero.path()).is_err());
+    assert_eq!(
+        std::fs::read(zero.path().join("create.loc.ovf")).unwrap(),
+        zero_before,
+        "fk 0 must refuse before the v22 file is rewritten"
+    );
     let unordered = TempDir::labeled("create-ovf-order").unwrap();
     let loc = CreateLoc::create(unordered.path()).unwrap();
     drop(loc);
     write_legacy_create_ovf_v22(unordered.path(), &[(2, 1, 1), (1, 1, 1)]);
+    let order_before = std::fs::read(unordered.path().join("create.loc.ovf")).unwrap();
     assert!(CreateLoc::open(unordered.path()).is_err());
+    assert_eq!(
+        std::fs::read(unordered.path().join("create.loc.ovf")).unwrap(),
+        order_before,
+        "a decreasing fk must refuse before the v22 file is rewritten"
+    );
 }
 
 #[test]

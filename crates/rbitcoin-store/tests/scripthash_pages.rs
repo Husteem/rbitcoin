@@ -418,8 +418,15 @@ fn chunk_ranges_first_page_fills_stream_max() {
         end, SH_PAGE_STREAM_MAX,
         "first ver=1 chunk is STREAM_MAX one-byte deltas"
     );
-    let wide: Vec<Fk> = (0..200u64).map(|i| Fk(2 + i * 128)).collect();
+    let wide: Vec<Fk> = (0..SH_PAGE_STREAM_MAX as u64)
+        .map(|i| Fk(2 + i * 128))
+        .collect();
     let wide_chunks = sh_page_chunk_ranges(&wide).unwrap();
+    assert!(
+        wide_chunks.len() >= 2,
+        "2-byte deltas of STREAM_MAX fks must split, got {wide_chunks:?}"
+    );
+    assert_eq!(wide_chunks[0].0, 0);
     let first_n = wide_chunks[0].1 - wide_chunks[0].0;
     assert!(
         first_n < SH_PAGE_STREAM_MAX,

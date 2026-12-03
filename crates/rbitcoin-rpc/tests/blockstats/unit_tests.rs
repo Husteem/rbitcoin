@@ -159,8 +159,7 @@ fn two_witness_fees_average_as_sum_over_n() {
     assert_eq!(from_rows.avgfee, 1_333);
     assert_eq!(from_rows.swtotal_size, 150 + 110);
     assert_eq!(from_rows.swtotal_weight, (110 * 4 + 40) + (90 * 4 + 20));
-    assert!(
-        from_rows.total_size > 1 && from_rows.avgtxsize < from_rows.total_size,
-        "avgtxsize is the total divided across the non-coinbase rows"
-    );
+    // Index 0 is the coinbase. The other three rows are 150, 110, and 0.
+    assert_eq!(from_rows.total_size, 260);
+    assert_eq!(from_rows.avgtxsize, 86);
 }

@@ -258,7 +258,17 @@ fn history_page_full_sees_after_on_the_unfiltered_join() {
         after_absent_keeps_older: false,
         after_height: None,
     };
-    assert!(Query::history_page_full(&[newest, mid, old], &f));
+    assert!(Query::history_page_full(
+        &[newest.clone(), mid.clone(), old.clone()],
+        &f
+    ));
+    // Newest-first after the oldest row leaves nothing. Limit 1 is still
+    // full if the cursor is dropped before the count.
+    let oldest = HistoryFilter {
+        after_txid: Some(old.out.txid),
+        ..f
+    };
+    assert!(!Query::history_page_full(&[newest, mid, old], &oldest));
 }
 
 /// Already-filled spenders are left alone. `||` to `&&` would look up a

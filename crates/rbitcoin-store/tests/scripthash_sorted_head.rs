@@ -179,7 +179,8 @@ fn sorted_idx_roundtrip_and_short_file() {
 /// differs when `recs.len()` is a multiple of the page.
 #[test]
 fn sorted_head_write_idx_lands_on_page_boundary() {
-    let path = tmp();
+    let dir = rbitcoin_store::testutil::TempDir::labeled("shsort-page").unwrap();
+    let path = dir.path().join("head");
     let n = SH_SORTED_RECS_PER_PAGE as u32;
     let h = SortedHead::write(&path, &recs(n)).unwrap();
     assert_eq!(h.count, u64::from(n));
@@ -192,31 +193,31 @@ fn sorted_head_write_idx_lands_on_page_boundary() {
         h.get(&key_of(n - 1)).unwrap().unwrap().inline_fks(),
         vec![Fk(u64::from(n))]
     );
-    let h2 = SortedHead::write(path.with_extension("plus"), &recs(n + 1)).unwrap();
+    let h2 = SortedHead::write(dir.path().join("plus"), &recs(n + 1)).unwrap();
     assert_eq!(h2.idx.len(), 2, "one past a page opens a second idx row");
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(idx_path(&path));
-    let _ = std::fs::remove_file(fuse_path(&path));
+    drop(h2);
+    drop(h);
 }
 
 #[test]
 fn pread_file_empty_is_zero_not_error() {
-    let path = tmp();
+    let dir = rbitcoin_store::testutil::TempDir::labeled("shsort-empty").unwrap();
+    let path = dir.path().join("head");
     std::fs::write(&path, b"").unwrap();
     let f = std::fs::File::open(&path).unwrap();
     let mut buf = [0u8; 4];
     assert_eq!(pread_file(&f, 0, &mut buf).unwrap(), 0);
     #[cfg(unix)]
     {
-        let dir = path.parent().unwrap();
-        let d = std::fs::File::open(dir).unwrap();
+        let d = std::fs::File::open(dir.path()).unwrap();
         assert!(pread_file(&d, 0, &mut buf).is_err());
     }
 }
 
 #[test]
 fn read_idx_exact_header_with_zero_rows() {
-    let path = tmp();
+    let dir = rbitcoin_store::testutil::TempDir::labeled("shsort-idx0").unwrap();
+    let path = dir.path().join("head");
     let mut hdr = vec![0u8; IDX_HEADER_LEN];
     hdr[0..4].copy_from_slice(IDX_MAGIC);
     hdr[4..6].copy_from_slice(&FORMAT_VER.to_le_bytes());

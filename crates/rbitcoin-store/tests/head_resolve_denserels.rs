@@ -16,9 +16,8 @@ fn tmp(name: &str) -> PathBuf {
     p
 }
 
-fn seed_table(n: u8) -> (PathBuf, TxTable, Vec<[u8; 32]>) {
-    let dir = tmp("seed");
-    let t = TxTable::create_tiny(&dir).unwrap();
+fn fill_table(dir: &std::path::Path, n: u8) -> (TxTable, Vec<[u8; 32]>) {
+    let t = TxTable::create_tiny(dir).unwrap();
     let mut items = Vec::new();
     let mut txids = Vec::new();
     for i in 0..n {
@@ -42,6 +41,12 @@ fn seed_table(n: u8) -> (PathBuf, TxTable, Vec<[u8; 32]>) {
         ));
     }
     let _fks = t.put_full_batch_indexed(&items, true).unwrap();
+    (t, txids)
+}
+
+fn seed_table(n: u8) -> (PathBuf, TxTable, Vec<[u8; 32]>) {
+    let dir = tmp("seed");
+    let (t, txids) = fill_table(&dir, n);
     (dir, t, txids)
 }
 
@@ -118,7 +123,8 @@ fn io_uring_path_is_unavailable() {
 /// Neighborhood of leftover probe rel/local cells a Tiny head already reaches.
 #[test]
 fn diagnose_txid_probe_rel_and_body_match() {
-    let (dir, t, txids) = seed_table(4);
+    let dir = rbitcoin_store::testutil::TempDir::labeled("head-res-diag").unwrap();
+    let (t, txids) = fill_table(dir.path(), 4);
     let d = diagnose_txid_probe(&t, &txids[0]).unwrap();
     assert_eq!(d.txid, txids[0]);
     let hit = d
@@ -134,7 +140,6 @@ fn diagnose_txid_probe_rel_and_body_match() {
     assert_eq!(hit.local, local);
     let miss = diagnose_txid_probe(&t, &[0xff; 32]).unwrap();
     assert!(miss.cands.iter().all(|c| !c.body_match));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Uring machine returns same (fk, body_range) as sequential pread path.

@@ -777,11 +777,8 @@ fn rewrite_places_keys_that_wrap_the_last_slot() {
     h.flush().unwrap();
     let h = h.rewrite_to_slots(64).unwrap();
     assert_eq!(h.slots(), 64);
-    let mut got = h.get_all(&k1).unwrap();
-    got.extend(h.get_all(&k2).unwrap());
-    got.sort_by_key(|fk| fk.0);
-    got.dedup();
-    assert!(got.contains(&Fk(1)) && got.contains(&Fk(2)));
+    assert_eq!(h.get_all(&k1).unwrap(), vec![Fk(1)]);
+    assert_eq!(h.get_all(&k2).unwrap(), vec![Fk(2)]);
     cleanup_hh(&path);
 }
 
