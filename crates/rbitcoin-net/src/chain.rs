@@ -5044,11 +5044,6 @@ impl ChainHub {
         Ok(())
     }
 
-    /// Disconnect down to `keep_height` and return the disconnected txs,
-    /// oldest block first, so a parent is ahead of its child (Core
-    /// `DisconnectedBlockTransactions`). The caller puts them back and
-    /// then calls [`Self::drop_above`].
-    #[doc(hidden)]
     /// A pin can make a body at or below the prune height readable. That
     /// must not let a reorg disconnect down through the watermark. Refuse
     /// before the first disconnect. `None` is a rewind to an empty chain.
@@ -5064,6 +5059,11 @@ impl ChainHub {
         }))
     }
 
+    /// Disconnect down to `keep_height` and return the disconnected txs,
+    /// oldest block first, so a parent is ahead of its child (Core
+    /// `DisconnectedBlockTransactions`). The caller puts them back and
+    /// then calls [`Self::drop_above`].
+    #[doc(hidden)]
     pub fn disconnect_harvest_in_commit(
         &self,
         keep_height: u32,
