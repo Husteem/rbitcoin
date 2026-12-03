@@ -5603,6 +5603,45 @@ fn getdata_past_serve_cap_waits_for_writer() {
     });
 }
 
+/// An empty getdata does not take a queue slot while the writer is full.
+#[tokio::test]
+async fn empty_getdata_does_not_grow_a_full_serve_queue() {
+    let s = serve_session("empty-getdata-full", MAX_SERVE_BLOCKS as u32);
+    let (out_tx, _out_rx) = s.sess.open_out();
+    let mut follow = PeerFollowState::new();
+    let ask: Vec<Inventory> = s
+        .hashes
+        .iter()
+        .copied()
+        .map(Inventory::WitnessBlock)
+        .collect();
+    serve_getdata(&s.hub, &out_tx, &mut follow, Some(s.sess.as_ref()), ask)
+        .await
+        .unwrap();
+    assert_eq!(s.sess.serve_inflight(), MAX_SERVE_BLOCKS);
+    assert!(follow.getdata_tail.is_empty());
+    // A finished message can leave a zero count until the next pop. An
+    // empty getdata must not add another one while nothing is being served.
+    let queued = follow.getdata_msg_left.len();
+    for _ in 0..4 {
+        serve_getdata(
+            &s.hub,
+            &out_tx,
+            &mut follow,
+            Some(s.sess.as_ref()),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        follow.getdata_msg_left.len(),
+        queued,
+        "an empty getdata must not queue a message while serve room is gone"
+    );
+    assert!(follow.getdata_tail.is_empty());
+}
+
 fn getblocktxn_frame(hash: BlockHash, indexes: Vec<u64>) -> FramedMessage {
     use bitcoin::consensus::encode::serialize;
     use bitcoin::p2p::message::RawNetworkMessage;
@@ -12191,6 +12230,7 @@ async fn ping_pong_waits_until_both_serve_tails_are_empty() {
     let (tx, mut rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
     follow.getdata_tail.push_back(Inventory::Error);
+    follow.getdata_msg_left.push_back(1);
     follow.getblocktxn_tail.push_back(BlockTransactionsRequest {
         block_hash: BlockHash::from_byte_array([0u8; 32]),
         indexes: vec![0],

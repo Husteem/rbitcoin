@@ -3797,11 +3797,14 @@ pub struct PeerFollowState {
     /// same hash is exempt again.
     pub unmetered_bodies: HashSet<BlockHash>,
     pub ban_score: u32,
-    /// Unserved rest of an inbound `getdata` paused on the writer (Core
-    /// `m_getdata_requests`). The session reads no frame while it is
-    /// non-empty, so it holds at most one message: `MAX_INV_SIZE` items,
-    /// about 2 MB per session. That RAM keeps every hash served in order
-    /// instead of dropping the rest or holding the reader across items.
+    /// Unserved rest of inbound `getdata` messages paused on the writer
+    /// (Core `m_getdata_requests`). The session does not read another frame
+    /// while this is non-empty. A `getdata` already in the decode queue can
+    /// still be applied and extend it, so more than one message can sit
+    /// here. [`Self::getdata_msg_left`] counts the items left in each one.
+    /// Each message is at most `MAX_INV_SIZE` items. The queue keeps every
+    /// hash served in order instead of dropping the rest or holding the
+    /// reader across items.
     pub getdata_tail: VecDeque<Inventory>,
     /// How many items of each queued `getdata` are still in `getdata_tail`.
     /// The front count is the message being served. A miss limit drops that
@@ -4922,8 +4925,12 @@ pub async fn serve_getdata(
         return Ok(());
     }
     let n = inv.len();
-    follow.getdata_tail.extend(inv);
-    follow.getdata_msg_left.push_back(n);
+    // An empty getdata is not a message. Pushing a zero count while the
+    // writer is full would leave a slot nothing ever serves.
+    if n > 0 {
+        follow.getdata_tail.extend(inv);
+        follow.getdata_msg_left.push_back(n);
+    }
     serve_getdata_tail(hub, out_tx, follow, session).await
 }
 
@@ -4933,9 +4940,10 @@ fn pop_getdata_item(follow: &mut PeerFollowState) -> Option<Inventory> {
         follow.getdata_msg_left.pop_front();
         follow.compact_unknown_misses = 0;
     }
-    if follow.getdata_msg_left.is_empty() && !follow.getdata_tail.is_empty() {
-        follow.getdata_msg_left.push_back(follow.getdata_tail.len());
-    }
+    debug_assert!(
+        follow.getdata_tail.is_empty() || !follow.getdata_msg_left.is_empty(),
+        "a getdata tail with no message count"
+    );
     let item = follow.getdata_tail.pop_front()?;
     if let Some(left) = follow.getdata_msg_left.front_mut() {
         *left = left.saturating_sub(1);
