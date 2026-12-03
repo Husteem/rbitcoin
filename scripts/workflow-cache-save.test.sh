@@ -4,6 +4,12 @@
 # the master caches every PR restores. Every rust-cache step sets
 # `with.save-if` and every cache-nix-action step sets `with.save` to the
 # master test.
+#
+# The coverage build cache must also miss when the cargo-llvm-cov version
+# changes: 0.7.0 stopped instrumenting dependencies, the rust-cache key did
+# not move, and every run rebuilt them under a full-match restore that never
+# saves. The version lives once, in the workflow env LLVM_COV_TOOL, and both
+# the install-action tool and that rust-cache key read it.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -54,6 +60,56 @@ PY
 bad="$(scan "$ROOT/.github/workflows")"
 [[ -n "$bad" ]] && printf '%s\n' "$bad"
 assert_ok "every cache step saves only on master" test -z "$bad"
+
+# Print one line per way the workflows under $1 let the cargo-llvm-cov
+# version drift from the coverage cache key.
+scan_cov() {
+  python3 - "$1" <<'PY'
+import pathlib, re, sys
+ref = "${{ env.LLVM_COV_TOOL }}"
+bad = []
+cov_keys = []
+for path in sorted(pathlib.Path(sys.argv[1]).glob("*.yml")):
+    lines = path.read_text().splitlines()
+    for i, line in enumerate(lines):
+        if re.search(r"cargo-llvm-cov@", line) and not line.strip().startswith("#"):
+            if not re.match(r"\s*LLVM_COV_TOOL:\s", line):
+                bad.append(f"{path.name}:{i + 1} cargo-llvm-cov pinned outside LLVM_COV_TOOL")
+        m = re.match(r"\s*(?:-\s+)?uses:\s+Swatinem/rust-cache@", line)
+        if not m:
+            continue
+        body = len(line) - len(line.lstrip())
+        if line.lstrip().startswith("-"):
+            body += len(line.lstrip()) - len(line.lstrip()[1:].lstrip())
+        keys = {}
+        in_with = False
+        for nxt in lines[i + 1:]:
+            stripped = nxt.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            col = len(nxt) - len(nxt.lstrip())
+            if col < body or (col == body - 2 and stripped.startswith("-")):
+                break
+            if col == body:
+                in_with = stripped == "with:"
+                continue
+            if in_with and ":" in stripped:
+                k, v = stripped.split(":", 1)
+                keys[k.strip()] = v.strip()
+        if keys.get("shared-key") == "ci-coverage":
+            cov_keys.append((f"{path.name}:{i + 1}", keys.get("key")))
+if not cov_keys:
+    bad.append("no rust-cache step with shared-key ci-coverage")
+for where, key in cov_keys:
+    if key is None or ref not in key:
+        bad.append(f"{where} ci-coverage cache key={key} lacks {ref}")
+print("\n".join(bad))
+PY
+}
+
+bad="$(scan_cov "$ROOT/.github/workflows")"
+[[ -n "$bad" ]] && printf '%s\n' "$bad"
+assert_ok "the coverage cache key carries the cargo-llvm-cov version" test -z "$bad"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/rbtc-cache-save-test.XXXXXX")"
 trap 'rm -rf -- "$WORK"' EXIT
@@ -107,6 +163,48 @@ jobs:
           shared-key: x
 YML
 assert_ok "a step with no save-if fails" test -n "$(scan "$WORK")"
+
+fixture <<'YML'
+env:
+  LLVM_COV_TOOL: cargo-llvm-cov@1.0.0
+jobs:
+  a:
+    steps:
+      - uses: Swatinem/rust-cache@pin
+        with:
+          shared-key: ci-coverage
+          key: ${{ env.LLVM_COV_TOOL }}
+      - uses: taiki-e/install-action@pin
+        with:
+          tool: ${{ env.LLVM_COV_TOOL }},cargo-crap@0.4.3
+YML
+assert_ok "version in env, read by the tool and the key, passes" test -z "$(scan_cov "$WORK")"
+
+fixture <<'YML'
+jobs:
+  a:
+    steps:
+      - uses: Swatinem/rust-cache@pin
+        with:
+          shared-key: ci-coverage
+          key: ${{ env.LLVM_COV_TOOL }}
+      - uses: taiki-e/install-action@pin
+        with:
+          tool: cargo-llvm-cov@1.0.0
+YML
+assert_ok "a literal tool pin fails" test -n "$(scan_cov "$WORK")"
+
+fixture <<'YML'
+jobs:
+  a:
+    steps:
+      - uses: Swatinem/rust-cache@pin
+        with:
+          shared-key: ci-coverage
+        env:
+          key: ${{ env.LLVM_COV_TOOL }}
+YML
+assert_ok "a coverage cache without the version key fails" test -n "$(scan_cov "$WORK")"
 
 echo "workflow-cache-save: $PASS passed, $FAIL failed"
 ((FAIL == 0))
