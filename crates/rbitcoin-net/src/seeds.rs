@@ -40,9 +40,12 @@ pub fn attempt_is_recent(when: Instant, now: Instant) -> bool {
     )
 }
 
-/// Service bits we advertise and ask DNS seeds for (`NETWORK|WITNESS|P2P_V2` = `0x809`).
+/// Service bits we advertise and ask DNS seeds for (`NETWORK`, `WITNESS`, and `P2P_V2` = `0x809`).
 pub fn required_seed_services() -> ServiceFlags {
-    ServiceFlags::NETWORK | ServiceFlags::WITNESS | ServiceFlags::P2P_V2
+    let mut flags = ServiceFlags::NETWORK;
+    flags.add(ServiceFlags::WITNESS);
+    flags.add(ServiceFlags::P2P_V2);
+    flags
 }
 
 /// DNS seed service-bit filter hostname (`x<hex>.<seed>`).

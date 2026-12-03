@@ -2719,6 +2719,26 @@ fn split_open_without_cold_flag_refuses_reloc() {
 }
 
 #[test]
+fn seqsigwit_one_filename_is_present() {
+    // `split_refuses_seqsigwit_left_in_hot` and
+    // `split_refuses_seqsigwit_in_both_dirs` see a full stem or a copied
+    // body. They never leave exactly one of these names.
+    let dir = tmp();
+    assert!(!seqsigwit_files_present(&dir));
+    for name in ["seqsigwit.body", "seqsigwit.loc", "seqsigwit.idx"] {
+        let only = tmp();
+        std::fs::write(only.join(name), []).unwrap();
+        assert!(seqsigwit_files_present(&only), "{name}");
+        let _ = std::fs::remove_dir_all(&only);
+    }
+    for name in ["seqsigwit.body", "seqsigwit.loc", "seqsigwit.idx"] {
+        std::fs::write(dir.join(name), []).unwrap();
+    }
+    assert!(seqsigwit_files_present(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn split_refuses_seqsigwit_left_in_hot() {
     let root = tmp();
     let hot = root.join("hot");

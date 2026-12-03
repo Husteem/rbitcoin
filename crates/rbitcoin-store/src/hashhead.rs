@@ -17,7 +17,7 @@
 use crate::error::StoreError;
 use crate::file::{self, TableFile, FILE_HEADER_LEN};
 use crate::page_guard::{self, PAGE};
-use rbitcoin_primitives::{bytes, le_u64, Fk, TableKind};
+use rbitcoin_primitives::{bytes, le_u64, DisjointBits, Fk, TableKind};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -66,7 +66,7 @@ pub fn pack_sole(fk: Fk) -> u64 {
 #[doc(hidden)]
 pub fn pack_multi(list_head: Fk) -> u64 {
     debug_assert!(!list_head.is_null());
-    list_head.0 | MULTI_BIT
+    DisjointBits::with_top_bit(list_head.0)
 }
 
 #[inline]

@@ -328,9 +328,16 @@ pub fn refuse_cold_index_dirs(hot: &Path, cold: &Path) -> Result<(), StoreError>
 
 #[doc(hidden)]
 pub fn seqsigwit_files_present(dir: &Path) -> bool {
-    dir.join("seqsigwit.body").exists()
-        || dir.join("seqsigwit.loc").exists()
-        || dir.join("seqsigwit.idx").exists()
+    if dir.join("seqsigwit.body").exists() {
+        return true;
+    }
+    if dir.join("seqsigwit.loc").exists() {
+        return true;
+    }
+    if dir.join("seqsigwit.idx").exists() {
+        return true;
+    }
+    false
 }
 
 #[doc(hidden)]
