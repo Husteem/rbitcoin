@@ -4656,6 +4656,7 @@ async fn outgoing_only_i2p_filters_saved_identity_from_gossip_and_getaddr() {
     )
     .await
     .unwrap();
+    ibd_i2p_barrier(&mut receiver.reader, &mut receiver.writer, 972).await;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -4673,22 +4674,25 @@ async fn outgoing_only_i2p_filters_saved_identity_from_gossip_and_getaddr() {
         .await
         .unwrap();
     ibd_i2p_barrier(&mut sender.reader, &mut sender.writer, 973).await;
+    let relayed = ibd_i2p_barrier(&mut receiver.reader, &mut receiver.writer, 974).await;
     write_v2_msg(&mut receiver.writer, NetworkMessage::GetAddr)
         .await
         .unwrap();
-    let seen = ibd_i2p_barrier(&mut receiver.reader, &mut receiver.writer, 974).await;
+    let fetched = ibd_i2p_barrier(&mut receiver.reader, &mut receiver.writer, 975).await;
     drop(sender);
     drop(receiver);
     native_i2p_readiness(rpc, false).await;
     stop_run_p2p(rpc, node).await;
-    assert!(
-        seen.contains(&foreign),
-        "foreign I2P gossip remains eligible: {seen:?}"
-    );
-    assert!(
-        !seen.contains(&own),
-        "saved own identity escaped through relay/GETADDR: {seen:?}"
-    );
+    for (phase, seen) in [("gossip relay", relayed), ("GETADDR reply", fetched)] {
+        assert!(
+            seen.contains(&foreign),
+            "foreign I2P address remains eligible for {phase}: {seen:?}"
+        );
+        assert!(
+            !seen.contains(&own),
+            "saved own identity escaped through {phase}: {seen:?}"
+        );
+    }
     let saved = rbitcoin_net::AddrMan::load(&td.path().join("peers")).unwrap();
     assert!(saved.dial_order().contains(&foreign));
     assert!(!saved.dial_order().contains(&own));
