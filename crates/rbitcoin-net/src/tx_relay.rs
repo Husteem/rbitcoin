@@ -4198,8 +4198,7 @@ impl MempoolHub {
     /// still hold a store permit across this use [`Self::restore_replaced_async`]
     /// afterwards. A parent a concurrent spender kept is left in place, and
     /// its trust marks and replacement rows stay with it.
-    #[doc(hidden)]
-    pub fn unlink_1p1c_parent(&self, parent: &AcceptResult) {
+    fn unlink_1p1c_parent(&self, parent: &AcceptResult) {
         let mut gone = parent.evicted.clone();
         {
             let mut g = self.lock_write();
@@ -4273,7 +4272,8 @@ impl MempoolHub {
     /// Put conflicts removed by a failed replacement back. They were already
     /// admitted, so the fee floor is not applied again and a descendant is
     /// not parked ahead of its parent. A victim that still cannot re-enter
-    /// leaves the relay maps.
+    /// leaves the relay maps. The floor is published after they are back:
+    /// the caller may already have published it for the empty pool.
     #[doc(hidden)]
     pub fn restore_replaced(&self, victims: &[Transaction]) {
         if victims.is_empty() {
@@ -4299,6 +4299,7 @@ impl MempoolHub {
                 }
             }
         }
+        self.publish_fee_floor();
     }
 
     /// [`Self::restore_replaced`] with scripts off the store permit. Each
@@ -4353,6 +4354,8 @@ impl MempoolHub {
                     }
                 }
             }
+            let hub = Arc::clone(self);
+            crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
         })
     }
 

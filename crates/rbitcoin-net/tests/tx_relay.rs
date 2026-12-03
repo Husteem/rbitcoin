@@ -2409,6 +2409,81 @@ fn child_failure_restores_a_trust_marked_conflict() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A full pool publishes the floor after the conflict is back. Publishing
+/// while the failed parent is gone and the conflict is not yet restored
+/// leaves the empty-pool floor.
+#[test]
+fn child_failure_publishes_the_floor_with_the_conflict_back() {
+    let (_store, q, cbs) = pad_cbs(2);
+    let dir = tmp();
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let victim = spend_true(cbs[0], 1_000, spk.clone());
+    let budget = victim.weight().to_wu() + rbitcoin_consensus::policy::MAX_STANDARD_TX_WEIGHT - 1;
+    let hub = Arc::new(MempoolHub::open_with_weight(&dir, q, budget).unwrap());
+    hub.set_relay_enabled(true);
+    let victim_id = victim.compute_txid();
+    hub.admit(&victim).expect("victim");
+    let parent = spend_true(cbs[0], 50_000, spk);
+    let parent_id = parent.compute_txid();
+    assert!(hub.try_note_extra_compact(&parent));
+    let child = spend_vout(OutPoint::new(parent_id, 0), 1);
+    let err = block_on(hub.broadcast_client_async(child)).expect_err("child over max fee");
+    assert_eq!(err, BroadcastReject::max_fee());
+    assert!(hub.contains(&victim_id));
+    assert!(!hub.contains(&parent_id));
+    let full =
+        hub.min_relay_sat_kvb() + rbitcoin_mempool::accept::INCREMENTAL_RELAY_FEE_RATE_SAT_PER_KVB;
+    assert_eq!(
+        hub.fee_floor_sat_kvb(),
+        full,
+        "the published floor includes the restored conflict"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A parent that another transaction spends stays, and so does the
+/// replacement. A later return of the conflict does not erase that row.
+#[test]
+fn a_parent_that_stays_keeps_its_replacement() {
+    use rbitcoin_mempool::RemovalReason;
+    let (_store, q, cbs) = pad_cbs(2);
+    let dir = tmp();
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let hub = MempoolHub::open(&dir, q).unwrap();
+    hub.set_relay_enabled(true);
+    let victim = spend_true(cbs[0], 1_000, spk.clone());
+    let victim_id = victim.compute_txid();
+    hub.admit(&victim).expect("victim");
+    hub.lock_write().trust_kept.insert(victim_id);
+    let parent = spend_true(cbs[0], 50_000, spk);
+    let parent_res = hub.admit(&parent).expect("parent replaces the victim");
+    let parent_id = parent_res.txid;
+    assert!(parent_res.replaced_trust.contains(&victim_id));
+    assert!(!hub.contains(&victim_id));
+    let child = spend_vout(
+        OutPoint::new(parent_id, 0),
+        parent.output[0].value.to_sat() - 10_000,
+    );
+    hub.admit(&child).expect("a child keeps the parent");
+    hub.rollback_1p1c_parent(&parent_res);
+    assert!(hub.contains(&parent_id), "the spent parent stays");
+    assert!(!hub.contains(&victim_id));
+    assert!(
+        !hub.lock_read().trust_kept.contains(&victim_id),
+        "a replacement that stayed keeps the mark it took"
+    );
+    assert!(hub.remove_for_block(&[parent_id]) >= 1);
+    hub.admit(&victim)
+        .expect("the conflict can return once the parent is gone");
+    assert!(
+        hub.removed_rows().rows.iter().any(|row| {
+            row.txid == victim_id && row.reason == RemovalReason::Replaced { by: parent_id }
+        }),
+        "the stayed replacement still replaced the conflict"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A local child whose parent is only in the extra pool pays its fee once
 /// that output resolves. Over the default max fee, the pair does not commit.
 /// Under it, both members do.
