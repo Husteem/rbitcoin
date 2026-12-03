@@ -191,20 +191,27 @@ fn drop_from_height_zero_clears() {
     assert_eq!(m.size_snapshot(), (0, 0, 0));
 }
 
-/// Disconnect clamps keep-until strictly above the remaining height. A pack
-/// already at the cap is left; `>=` would rewrite the same value.
+/// Disconnect clamps a keep-until above the remaining height. A pack already
+/// at that cap is left. Skipping the call leaves the high keep-until, so
+/// prune at the cap does not retire it.
 #[test]
 fn drop_from_height_leaves_keep_until_at_the_cap() {
     let mut m = WriteCreateLocRam::default();
-    m.note(3, 7, &fks(&[10]), &loc(&[10]));
+    m.note(3, 20, &fks(&[10]), &loc(&[10]));
+    m.note(4, 7, &fks(&[11]), &loc(&[11]));
     m.drop_from_height(8);
     prune(&mut m, 6);
     assert!(
         m.get(Fk(10)).is_some(),
-        "keep_until 7 is already the cap; prune at 6 must keep"
+        "clamped keep_until 7 survives prune at 6"
+    );
+    assert!(
+        m.get(Fk(11)).is_some(),
+        "keep_until already at 7 survives prune at 6"
     );
     prune(&mut m, 7);
-    assert!(m.get(Fk(10)).is_none());
+    assert!(m.get(Fk(10)).is_none(), "keep_until 20 was clamped to 7");
+    assert!(m.get(Fk(11)).is_none());
 }
 
 /// Open / test isolation drops this thread's loc window. A no-op `clear`

@@ -222,7 +222,8 @@ fn tweak_window_reads_the_parent_txid() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Neighborhood of `libc_complete` pread loop.
+/// The second pread starts at `off + done`. A call that already filled the
+/// first two bytes must read the tail, not the head again.
 #[test]
 fn libc_complete_fills_a_short_job() {
     use rbitcoin_store::io_handle::IoHandle;
@@ -235,9 +236,9 @@ fn libc_complete_fills_a_short_job() {
         fd: handle,
         path: path.as_path(),
         off: 0,
-        buf: vec![0u8; 4],
+        buf: vec![1, 2, 0, 0],
     };
-    libc_complete(&mut job, 0).unwrap();
+    libc_complete(&mut job, 2).unwrap();
     assert_eq!(job.buf, [1, 2, 3, 4]);
     let _ = std::fs::remove_dir_all(&dir);
 }

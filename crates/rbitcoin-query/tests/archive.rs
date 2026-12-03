@@ -2285,7 +2285,7 @@ fn collect_plan_need_skips_coinbase_and_null_prev() {
         },
         ins: vec![
             PlanIn {
-                prev_txid: [0u8; 32],
+                prev_txid: [9u8; 32],
                 prev_index: u32::MAX,
                 is_coinbase: true,
             },
@@ -2307,7 +2307,10 @@ fn collect_plan_need_skips_coinbase_and_null_prev() {
         None,
         |_| false,
     );
-    assert!(need.is_empty());
+    assert!(
+        need.is_empty(),
+        "a coinbase with a real prev, and a null prev, are not external parents: {need:?}"
+    );
 }
 
 /// Either fee or size length off packed is corrupt. `&&` would accept a
