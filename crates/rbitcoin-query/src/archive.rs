@@ -1946,7 +1946,6 @@ impl Query {
             reserve_ns,
             body_ns,
             head_ns,
-            0,
             n_blocks.max(1),
         );
         Ok((true, loc, ranges))

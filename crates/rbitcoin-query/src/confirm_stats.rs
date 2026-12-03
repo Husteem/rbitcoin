@@ -235,9 +235,7 @@ confirm_window! {
     arch_write_reserve_ns,
     arch_write_body_ns,
     arch_write_head_ns,
-    arch_write_spend_ns,
     arch_write_txstat_ns,
-    arch_write_flush_ns,
     arch_write_blocks,
     lookup_blocks,
     lookup_parents,
@@ -290,8 +288,6 @@ impl ConfirmWindow {
         self.arch_write_reserve_ns
             .saturating_add(self.arch_write_body_ns)
             .saturating_add(self.arch_write_head_ns)
-            .saturating_add(self.arch_write_spend_ns)
-            .saturating_add(self.arch_write_flush_ns)
     }
 
     pub fn resolve_ns(&self) -> u64 {
@@ -388,14 +384,12 @@ impl ConfirmStats {
         reserve_ns: u64,
         body_ns: u64,
         head_ns: u64,
-        spend_ns: u64,
         blocks: u64,
     ) {
         add(&self.arch_write_total_ns, total_ns);
         add(&self.arch_write_reserve_ns, reserve_ns);
         add(&self.arch_write_body_ns, body_ns);
         add(&self.arch_write_head_ns, head_ns);
-        add(&self.arch_write_spend_ns, spend_ns);
         add(&self.arch_write_blocks, blocks);
     }
 
