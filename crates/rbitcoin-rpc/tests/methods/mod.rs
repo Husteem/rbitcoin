@@ -10720,6 +10720,7 @@ mod chain;
 mod decode;
 mod logging;
 mod mempool;
+mod reorg_pin;
 mod submit_spent_race;
 mod txoutset;
 

@@ -410,36 +410,29 @@ pub fn blockfilter(ctx: &RpcContext, fmt: RestFmt, rest: &str) -> Result<RestRep
         ));
     }
     let parsed = parse_hash(hash)?;
-    let height = ctx
+    let body = match ctx
         .query
-        .height_of_hash(&parsed)
+        .sealed_basic_filter_for_hash(&parsed)
         .map_err(|e| {
             err(
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 &e.to_string(),
             )
-        })?
-        .ok_or_else(|| {
-            err(
+        })? {
+        rbitcoin_query::block_filter::SealedBasicFilter::Found { body, .. } => body,
+        rbitcoin_query::block_filter::SealedBasicFilter::NotActive => {
+            return Err(err(
                 axum::http::StatusCode::NOT_FOUND,
                 &format!("{hash} not found"),
-            )
-        })?;
-    let (body, _header) = ctx
-        .query
-        .basic_filter_at(height.0)
-        .map_err(|e| {
-            err(
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                &e.to_string(),
-            )
-        })?
-        .ok_or_else(|| {
-            err(
+            ));
+        }
+        rbitcoin_query::block_filter::SealedBasicFilter::StillIndexing => {
+            return Err(err(
                 axum::http::StatusCode::NOT_FOUND,
-                "Filter not found. Block filters are still in the process of being indexed.",
-            )
-        })?;
+                rbitcoin_query::block_filter::FILTER_STILL_INDEXING,
+            ));
+        }
+    };
     match fmt {
         RestFmt::Json => Ok(json_body(
             json!({ "filter": rbitcoin_primitives::hex_encode(&body) }),
