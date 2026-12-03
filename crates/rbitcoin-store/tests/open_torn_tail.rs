@@ -246,6 +246,38 @@ fn seqsigwit_ovf_length_page_lands_without_its_rows() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An overflow file that ends at its kept prefix gets no locator slot scan,
+/// so open costs no read of the locator below the floor. Create 1025's
+/// overflow slot past the last kept row is then not judged: here the device
+/// lost its synced row and length together, which master opens too. Reads
+/// in its window report the row missing, as on master; the windows below
+/// still resolve.
+#[test]
+fn ovf_ending_at_its_prefix_skips_the_slot_scan() {
+    const FAT: u64 = 65536 * 8;
+    let dir = tmp();
+    let loc = DeltaLoc::create(&dir, "seqsigwit").unwrap();
+    let starts: Vec<u64> = (0..1025)
+        .map(|i| FILE_HEADER_LEN as u64 + i * FAT)
+        .collect();
+    loc.append(&starts[..1024], &[FAT; 1024]).unwrap();
+    let old = std::fs::read(dir.join("seqsigwit.loc.ovf")).unwrap();
+    loc.append(&starts[1024..], &[FAT]).unwrap();
+    drop(loc);
+    std::fs::write(dir.join("seqsigwit.loc.ovf"), &old).unwrap();
+    let loc = DeltaLoc::open_above(&dir, "seqsigwit", 1025, Some(1025))
+        .unwrap_or_else(|e| panic!("open refused: {e}"));
+    assert_eq!(loc.count(), 1025);
+    let fks: Vec<Fk> = (1..=1024).map(Fk).collect();
+    let ranges = loc.range_batch(&fks).expect("every kept row resolves");
+    assert!(ranges.iter().all(|r| r.is_some_and(|(_, l)| l == FAT)));
+    assert!(
+        loc.range_batch(&[Fk(1025)]).is_err(),
+        "a lost row never resolves"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A reopen cuts an unnamed tail of overflow creates and leaves their rows
 /// on the device. Creates that come back without overflow rows are named,
 /// then one append with an overflow row lands only its length page.

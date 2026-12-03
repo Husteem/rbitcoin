@@ -716,6 +716,13 @@ fn load_ovf<const W: usize, R>(
 
 /// Refuse when the kept overflow prefix is missing a synced row.
 ///
+/// With no `tail` the file ends at its prefix, and nothing is checked: no
+/// row past it needs judging, so open reads no locator slot. A device that
+/// lost a synced row together with the length covering it then opens, as
+/// it did before the prefix rule; that create's read reports the row
+/// missing. The scan below runs only on the open after a crash left rows
+/// past the prefix, and open cuts them, so the next open skips it again.
+///
 /// Every create through `bound` (the named floor, within the locator
 /// count) was synced with its locator slot and its overflow row, and those
 /// rows are the prefix. Two shapes mean the device lost a synced write:
@@ -743,6 +750,9 @@ pub(crate) fn refuse_ovf_hole(
     err: &'static str,
 ) -> Result<(), StoreError> {
     const CHUNK: u64 = 32 * LOC_WINDOW;
+    if tail.is_empty() {
+        return Ok(());
+    }
     let last_kept = kept.last().copied().unwrap_or(0);
     let mut fk = last_kept + 1;
     let mut buf = Vec::new();
