@@ -211,6 +211,84 @@ fn native_shutdown_wins_over_an_inflight_readiness_publication() {
     clear_installed();
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn native_saved_key_io_keeps_the_reactor_responsive() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let _gate = INSTALL_GATE.lock().await;
+    clear_installed();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = rbitcoin_store::testutil::TempDir::new().unwrap();
+    let path = dir.path().join("p2p.priv");
+    let fifo = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `fifo` is a NUL-terminated path in this test's private directory.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let saved = destination(13, true);
+    let writer_key = saved.clone();
+    let handle = tokio::runtime::Handle::current();
+    let (progress, responsive) = tokio::sync::oneshot::channel();
+    let writer = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut writer = loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+            {
+                Ok(writer) => break writer,
+                Err(error)
+                    if error.raw_os_error() == Some(libc::ENXIO) && Instant::now() < deadline =>
+                {
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("native setup opens the saved-key FIFO: {error}"),
+            }
+        };
+        let (heartbeat, heard) = std::sync::mpsc::channel();
+        handle.spawn(async move {
+            let _ = heartbeat.send(());
+        });
+        let advanced = heard.recv_timeout(Duration::from_secs(2)).is_ok();
+        std::io::Write::write_all(&mut writer, writer_key.as_bytes()).unwrap();
+        drop(writer);
+        let _ = progress.send(advanced);
+    });
+    let peers = PeerHub::new();
+    let (_stop, stopped) = watch::channel(false);
+    let (keeper, _incoming) = I2pKeeper::spawn_p2p_for_node(
+        listener.local_addr().unwrap(),
+        Some(dir.path().join("p2p.priv")),
+        peers.clone(),
+        stopped,
+    );
+    let advanced = tokio::time::timeout(Duration::from_secs(8), responsive)
+        .await
+        .expect("the FIFO writer always releases the read")
+        .unwrap();
+    writer.join().unwrap();
+    let (mut control, create) = command(&listener, "SESSION CREATE ").await;
+    assert_eq!(sam_kv(&create, "DESTINATION"), Some(saved.as_str()));
+    session_ok(&mut control, &saved).await;
+    let (mut accept, _) = command(&listener, "STREAM ACCEPT ").await;
+    write_line(&mut accept, "STREAM STATUS RESULT=OK")
+        .await
+        .unwrap();
+    wait_for("the valid saved key still reaches ready ACCEPT", || {
+        peers.announced_p2p_i2p() == Some(i2p_addr_from_sam_b64(&saved).unwrap())
+    })
+    .await;
+    drop(keeper);
+    assert_eq!(local_io(control.read(&mut [0])).await.unwrap(), 0);
+    assert_eq!(local_io(accept.read(&mut [0])).await.unwrap(), 0);
+    clear_installed();
+    assert!(
+        advanced,
+        "a pending saved-key read must not block the Tokio worker"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn native_metadata_and_failed_accepts_preserve_healthy_control_and_streams() {
     let _gate = INSTALL_GATE.lock().await;

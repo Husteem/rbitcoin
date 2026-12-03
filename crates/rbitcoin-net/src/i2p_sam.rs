@@ -483,7 +483,7 @@ struct NativeSession {
     sam_addr: SocketAddr,
     dest_path: Option<PathBuf>,
     peers: Arc<crate::PeerHub>,
-    live: tokio::sync::Mutex<Option<Arc<NativeLive>>>,
+    live: Arc<tokio::sync::Mutex<Option<Arc<NativeLive>>>>,
     generation: Arc<Mutex<Option<String>>>,
     stop: watch::Sender<bool>,
 }
@@ -549,7 +549,7 @@ impl I2pKeeper {
             sam_addr,
             dest_path,
             peers,
-            live: tokio::sync::Mutex::new(None),
+            live: Arc::new(tokio::sync::Mutex::new(None)),
             generation: Arc::new(Mutex::new(None)),
             stop: watch::channel(false).0,
         });
@@ -608,16 +608,30 @@ impl NativeSession {
     }
 
     async fn session(&self) -> Result<Arc<NativeLive>, NetError> {
-        let mut live = self.live.lock().await;
+        let mut live = self.live.clone().lock_owned().await;
         if let Some(session) = live.as_ref().filter(|s| *s.alive.borrow()) {
             return Ok(session.clone());
         }
         *live = None;
         let path = self
             .dest_path
-            .as_deref()
+            .clone()
             .ok_or(NetError::Protocol("incoming I2P is disabled"))?;
-        let stored = read_p2p_destination(path)?;
+        let read_path = path.clone();
+        let mut file_read = tokio::task::JoinSet::new();
+        file_read.spawn_blocking(move || {
+            let _blocking = crate::BlockingRegion::enter();
+            (live, read_p2p_destination(&read_path))
+        });
+        let (mut live, stored) = self
+            .operation(async {
+                Ok(crate::reactor::finish_join(
+                    file_read.join_next().await.expect("saved-key read job"),
+                    "saved I2P key read cancelled",
+                ))
+            })
+            .await?;
+        let stored = stored?;
         if let Some(key) = &stored {
             self.peers.set_p2p_i2p(i2p_addr_from_sam_b64(key)?);
         }
@@ -632,7 +646,21 @@ impl NativeSession {
             .await?;
         let local = sam.local_netaddr()?;
         if stored.is_none() {
-            write_dest_file(path, &key)?;
+            let mut file_write = tokio::task::JoinSet::new();
+            file_write.spawn_blocking(move || {
+                let _blocking = crate::BlockingRegion::enter();
+                (live, write_dest_file(&path, &key))
+            });
+            let (returned_live, written) = self
+                .operation(async {
+                    Ok(crate::reactor::finish_join(
+                        file_write.join_next().await.expect("saved-key write job"),
+                        "saved I2P key write cancelled",
+                    ))
+                })
+                .await?;
+            live = returned_live;
+            written?;
         }
         self.peers.set_p2p_i2p(local);
         let dialer = sam.dialer();
