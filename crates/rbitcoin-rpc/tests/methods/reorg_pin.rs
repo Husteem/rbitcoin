@@ -1,14 +1,20 @@
-use super::{ctx_regtest_hub, ctx_shared, dispatch, rest_text};
+use super::{
+    ctx_from_mature_pad, ctx_regtest_hub, ctx_shared, dispatch, generated_coinbase_value,
+    mature_coinbase_spend, rest_text,
+};
 use axum::http::StatusCode;
 use bitcoin::consensus::deserialize;
-use bitcoin::{block::Header as BlockHeader, Block};
+use bitcoin::{block::Header as BlockHeader, Block, ScriptBuf};
+use rbitcoin_primitives::Height;
 use rbitcoin_query::chain_view::after_next_height_of_hash_hit;
+use rbitcoin_rpc::blockstats::before_next_blockstats_compute;
 use rbitcoin_rpc::methods::chain::before_next_getblock_finish;
 use rbitcoin_rpc::methods::rest::{
     before_next_rest_header_continue, before_next_rest_headers_encode, dispatch_rest,
     serialize_rest_filter,
 };
-use rbitcoin_rpc::methods::{parse_hash32_display, RpcContext, ERR_INTERNAL};
+use rbitcoin_rpc::methods::{parse_hash32_display, RpcContext, ERR_INTERNAL, ERR_MISC};
+use rbitcoin_store::TxStatRow;
 use serde_json::json;
 
 /// Mine one regtest block paying to `descriptor`, then return its display hash.
@@ -474,6 +480,162 @@ fn rest_headers_json_does_not_mix_branches_on_reorg_after_collect() {
     assert_eq!(st, StatusCode::OK, "{body}");
     let arr: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
     assert_eq!(arr, vec![expected_prev, expected_tip]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn unstamp_height(ctx: &RpcContext, height: u32) {
+    let fk = ctx.query.block_tx_fks(Height(height)).unwrap()[0];
+    ctx.query
+        .store()
+        .write_txstat_row(
+            fk,
+            &TxStatRow {
+                fee_sat: 0,
+                base: 0,
+                wit_extra: 0,
+            },
+        )
+        .unwrap();
+    assert!(ctx
+        .query
+        .stamped_txstat_block(Height(height))
+        .unwrap()
+        .is_none());
+}
+
+fn assert_blockstats_changed_err(err: serde_json::Value, label: &str) {
+    assert_eq!(err["code"], json!(ERR_MISC), "{label}: {err}");
+    assert_eq!(
+        err["message"],
+        json!("block changed during getblockstats"),
+        "{label}: {err}"
+    );
+}
+
+#[test]
+fn getblockstats_pins_block_across_reorgs_by_hash_and_by_height() {
+    let (ctx, dir, _hub) = ctx_from_mature_pad(300_000_000);
+    let parent_sat = generated_coinbase_value(&ctx, 1);
+    let (spend_hex, _) =
+        mature_coinbase_spend(&ctx, parent_sat - 1_500, ScriptBuf::from_bytes(vec![0x51]));
+    dispatch(&ctx, "sendrawtransaction", vec![json!(spend_hex)]).unwrap();
+    let hash_a = mine_one(&ctx, "raw(51)");
+    let height = dispatch(&ctx, "getblockcount", vec![])
+        .unwrap()
+        .as_u64()
+        .unwrap() as u32;
+
+    // Stable chain: by-hash and by-height agree on both stamped and unstamped paths.
+    let stable_by_hash = dispatch(&ctx, "getblockstats", vec![json!(hash_a)]).unwrap();
+    let stable_by_height = dispatch(&ctx, "getblockstats", vec![json!(height)]).unwrap();
+    assert_eq!(stable_by_hash, stable_by_height);
+    assert_eq!(stable_by_hash["blockhash"], json!(hash_a));
+    assert_eq!(stable_by_hash["txs"], json!(2));
+    assert_eq!(stable_by_hash["totalfee"], json!(1_500));
+
+    // Case 1: by-hash, stamped path, reorg right after parse_hash_or_height.
+    let target = hash_a.clone();
+    let ctx_reorg = ctx_shared(&ctx);
+    after_next_height_of_hash_hit(move |_| {
+        let _ = replace_tip(&ctx_reorg, &target, "raw(52)");
+    });
+    let err = dispatch(&ctx, "getblockstats", vec![json!(hash_a)])
+        .expect_err("by-hash stamped getblockstats must fail on reorg, not return B");
+    assert_blockstats_changed_err(err, "by-hash stamped post-lookup");
+
+    // Case 2: by-hash, unstamped/reconstructed path, reorg right after parse_hash_or_height.
+    let hash_a2 = mine_one(&ctx, "raw(53)");
+    let height2 = dispatch(&ctx, "getblockcount", vec![])
+        .unwrap()
+        .as_u64()
+        .unwrap() as u32;
+    unstamp_height(&ctx, height2);
+    let target = hash_a2.clone();
+    let ctx_reorg = ctx_shared(&ctx);
+    after_next_height_of_hash_hit(move |_| {
+        let _ = replace_tip(&ctx_reorg, &target, "raw(54)");
+    });
+    let err = dispatch(&ctx, "getblockstats", vec![json!(hash_a2)])
+        .expect_err("by-hash unstamped getblockstats must fail on reorg, not return B");
+    assert_blockstats_changed_err(err, "by-hash unstamped post-lookup");
+
+    // Case 3: stamped path, mid-call reorg after loading txstat (by-height and by-hash).
+    for (idx, by_hash) in [false, true].into_iter().enumerate() {
+        let blk_hash = mine_one(&ctx, &format!("raw({})", 55 + idx * 2));
+        let blk_h = dispatch(&ctx, "getblockcount", vec![])
+            .unwrap()
+            .as_u64()
+            .unwrap() as u32;
+        assert!(ctx
+            .query
+            .stamped_txstat_block(Height(blk_h))
+            .unwrap()
+            .is_some());
+        let target = blk_hash.clone();
+        let replace_desc = format!("raw({})", 56 + idx * 2);
+        before_next_blockstats_compute(move |ctx: &RpcContext| {
+            let _ = replace_tip(ctx, &target, &replace_desc);
+        });
+        let arg = if by_hash {
+            json!(blk_hash)
+        } else {
+            json!(blk_h)
+        };
+        let err = dispatch(&ctx, "getblockstats", vec![arg])
+            .expect_err("mid-call reorg on stamped getblockstats must fail");
+        assert_blockstats_changed_err(err, &format!("stamped mid-call by_hash={by_hash}"));
+    }
+
+    // Case 4: unstamped/reconstructed path, mid-call reorg after reconstructing block A
+    // (2 txs -> 1 tx coinbase-only replacement B) before prevout_map_for_block.
+    for (idx, by_hash) in [false, true].into_iter().enumerate() {
+        let cb_h = 2 + idx as u32;
+        let cb_val = generated_coinbase_value(&ctx, cb_h);
+        let (tx_hex, _) = super::spend_generated_coinbase(
+            &ctx,
+            cb_h,
+            cb_val - 2_000,
+            ScriptBuf::from_bytes(vec![0x51]),
+        );
+        dispatch(&ctx, "sendrawtransaction", vec![json!(tx_hex)]).unwrap();
+        let blk_hash = mine_one(&ctx, &format!("raw({})", 61 + idx * 2));
+        let blk_h = dispatch(&ctx, "getblockcount", vec![])
+            .unwrap()
+            .as_u64()
+            .unwrap() as u32;
+        unstamp_height(&ctx, blk_h);
+        let target = blk_hash.clone();
+        let replace_desc = format!("raw({})", 62 + idx * 2);
+        before_next_blockstats_compute(move |ctx: &RpcContext| {
+            // Reorg to a coinbase-only replacement block (1 tx vs 2 txs).
+            dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
+            let _ = dispatch(ctx, "generateblock", vec![json!(replace_desc), json!([])]).unwrap();
+        });
+        let arg = if by_hash {
+            json!(blk_hash)
+        } else {
+            json!(blk_h)
+        };
+        let err = dispatch(&ctx, "getblockstats", vec![arg])
+            .expect_err("mid-call reorg on unstamped getblockstats must fail cleanly");
+        assert_blockstats_changed_err(err, &format!("unstamped mid-call by_hash={by_hash}"));
+    }
+
+    // Stable unstamped path still reconstructs, computes stats, and lazy-stamps.
+    let tip_h = dispatch(&ctx, "getblockcount", vec![])
+        .unwrap()
+        .as_u64()
+        .unwrap() as u32;
+    let tip_hash = dispatch(&ctx, "getblockhash", vec![json!(tip_h)]).unwrap();
+    unstamp_height(&ctx, tip_h);
+    let rebuilt = dispatch(&ctx, "getblockstats", vec![tip_hash.clone()]).unwrap();
+    assert_eq!(rebuilt["blockhash"], tip_hash);
+    assert!(ctx
+        .query
+        .stamped_txstat_block(Height(tip_h))
+        .unwrap()
+        .is_some());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

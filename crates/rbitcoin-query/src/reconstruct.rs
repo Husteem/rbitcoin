@@ -617,7 +617,8 @@ impl Query {
         self.stamped_txstat_header(header_fk, rec)
     }
 
-    fn stamped_txstat_header(
+    /// Dense confirm-time econ for one header, or `None` if any row is unstamped.
+    pub fn stamped_txstat_header(
         &self,
         header_fk: Fk,
         rec: HeaderRecord,
