@@ -1259,7 +1259,10 @@ impl Query {
         &self,
         creates: &[ScriptHashOutpoint],
     ) -> Result<Vec<Option<u64>>, QueryError> {
-        if creates.is_empty() || !self.spend_index_enabled() {
+        if creates.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.spend_index_enabled() {
             return Ok(vec![None; creates.len()]);
         }
         let mut uniq = Vec::new();

@@ -65,6 +65,17 @@ impl Drop for ShPublishGuard<'_> {
     }
 }
 
+/// A pending scripthash job at `from` or above is dropped on a reorg.
+///
+/// `drop_sh_pending_from` is the connect path. Net disconnect reaches it.
+#[doc(hidden)]
+pub fn sh_pending_height_dropped(job_h: u32, from: u32) -> bool {
+    if job_h > from {
+        return true;
+    }
+    job_h == from
+}
+
 #[doc(hidden)]
 pub fn unindex_sh_ram_head(head: &mut HashMap<[u8; 32], Vec<Fk>>, job: &ShPendingJob) {
     for r in &job.records {
@@ -1032,7 +1043,10 @@ impl Query {
         let cap = height.0;
         loop {
             let cur = self.index_released_through.load(Ordering::Acquire);
-            if cur <= cap {
+            if cur < cap {
+                return;
+            }
+            if cur == cap {
                 return;
             }
             if self
@@ -1048,7 +1062,11 @@ impl Query {
     #[doc(hidden)]
     pub fn sh_job_released(&self, job: &ShPendingJob) -> bool {
         let rel = self.index_released_through.load(Ordering::Acquire);
-        rel > 0 && job.height.0.saturating_add(1) <= rel
+        let next = job.height.0.saturating_add(1);
+        if next < rel {
+            return true;
+        }
+        next == rel
     }
 
     pub fn pending_sh_create_fks(&self, scripthash: &[u8; 32]) -> Vec<Fk> {
@@ -1281,13 +1299,16 @@ impl Query {
         let mut pending = self.sh.pending.lock().unwrap();
         let dropped: Vec<ShPendingJob> = pending
             .iter()
-            .filter(|job| job.height.0 >= height.0)
+            .filter(|job| sh_pending_height_dropped(job.height.0, height.0))
             .cloned()
             .collect();
-        pending.retain(|job| job.height.0 < height.0);
+        pending.retain(|job| !sh_pending_height_dropped(job.height.0, height.0));
         drop(pending);
         let mut applying = self.sh.applying.lock().unwrap();
-        let applying_job = if applying.as_ref().is_some_and(|j| j.height.0 >= height.0) {
+        let applying_job = if applying
+            .as_ref()
+            .is_some_and(|j| sh_pending_height_dropped(j.height.0, height.0))
+        {
             applying.take()
         } else {
             None
