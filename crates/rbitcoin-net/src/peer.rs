@@ -3058,12 +3058,7 @@ pub async fn peer_session_with(
                         session.as_deref(),
                     )
                     .await?;
-                    let n_after = follow.requested_blocks.len();
-                    if n_after == 0 {
-                        requested_since = None;
-                    } else if n_after < n_req || n_req == 0 {
-                        requested_since = Some(std::time::Instant::now());
-                    }
+                    note_block_request_window(follow, n_req, &mut requested_since);
                     if misbehavior_disconnects(follow.ban_score, session.as_deref()) {
                         rbitcoin_log::warn!(
                             "{}",
