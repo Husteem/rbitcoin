@@ -1566,10 +1566,9 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         let mut last_tip = node.tip_height().unwrap_or(0);
         let started = Instant::now();
         let mut last_tip_change = Instant::now();
-        const TIP_PERF_SECS: u64 = 5;
         let stale_tip = config.stale_tip;
         let mut tip_rx = node.hub.subscribe_tips();
-        let mut perf_tick = tokio::time::interval(Duration::from_secs(TIP_PERF_SECS));
+        let mut perf_tick = tokio::time::interval(config.tip_perf_every);
         let mut rss_cadence = RssCadence::default();
         perf_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         perf_tick.tick().await;
@@ -1713,7 +1712,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 }
             }
 
-            // Prefer shutdown, then the 5s perf tick when both ready. Do **not**
+            // Prefer shutdown, then the perf tick when both ready. Do **not**
             // put tip_rx ahead of perf under `biased` — multi-block catch-up can
             // keep tip events always ready and starve meters (no tip: perf lines).
             let rpc_live = rpc_handle.is_some();

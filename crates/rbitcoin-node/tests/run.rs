@@ -373,6 +373,7 @@ async fn a_failed_task_mid_run_still_runs_the_shutdown_tail() {
         cfg.apply_kv("max_inbound", "0").unwrap();
         cfg.listen.use_seeds = false;
         cfg.max_run_secs = Some(30);
+        cfg.tip_perf_every = Duration::from_millis(50);
         cfg.apply_kv("sv2_tp_listen", "127.0.0.1:0").unwrap();
         cfg.apply_kv(
             "sv2_tp_authority_sec",
