@@ -431,6 +431,7 @@ fn chain_ops_named_help(ctx: &RpcContext) {
         "decodescript",
         "validateaddress",
         "gettxout",
+        "gettxoutsetinfo",
         "sendrawtransaction",
         "getchaintips",
         "getdeploymentinfo",
@@ -1230,20 +1231,20 @@ fn chain_ops_missing_methods(ctx: &RpcContext) {
     assert_eq!(scan["code"], ERR_METHOD_NOT_FOUND);
     let combined = dispatch(ctx, "combinerawtransaction", vec![]).unwrap_err();
     assert_eq!(combined["code"], ERR_METHOD_NOT_FOUND);
-    let utxo = dispatch(ctx, "gettxoutsetinfo", vec![]).unwrap_err();
-    assert_eq!(utxo["code"], ERR_METHOD_NOT_FOUND);
-    assert!(utxo["message"].as_str().unwrap_or("").contains("not supported"), "{utxo}");
     let sync = dispatch(ctx, "syncwithvalidationinterfacequeue", vec![]).unwrap_err();
     assert_eq!(sync["code"], ERR_METHOD_NOT_FOUND);
     assert_eq!(sync["message"], "Method not found");
     let help = dispatch(ctx, "help", vec![]).unwrap();
-    assert!(!help.as_str().unwrap().lines().any(|l| {
-        l == "syncwithvalidationinterfacequeue" || l == "gettxoutsetinfo"
-    }));
+    assert!(!help
+        .as_str()
+        .unwrap()
+        .lines()
+        .any(|l| l == "syncwithvalidationinterfacequeue"));
+    assert!(help.as_str().unwrap().lines().any(|l| l == "gettxoutsetinfo"));
     let info = dispatch(ctx, "getrpcinfo", vec![]).unwrap();
     let listed: Vec<&str> = info["methods"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
     assert!(!listed.contains(&"syncwithvalidationinterfacequeue"));
-    assert!(!listed.contains(&"gettxoutsetinfo"));
+    assert!(listed.contains(&"gettxoutsetinfo"));
 }
 
 fn chain_ops_decode_segwit_coinbase(ctx: &RpcContext) {
