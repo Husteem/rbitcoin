@@ -16,8 +16,8 @@ use crate::peers::{CappedSet, PeerOut};
 use crate::send_queue::{PeerOutRx, PeerOutTx, Queued};
 use crate::v1::{open_inbound_with_wire, FrameRead, FrameWrite, PeerReader, PeerWriter};
 use crate::v2::{
-    open_v2, open_v2_with_wire, read_v2_contents, read_v2_frame, write_v2_contents, write_v2_msg,
-    V2Reader, V2Writer,
+    open_v2, open_v2_with_wire, read_v2_contents, write_v2_contents, write_v2_msg, V2Reader,
+    V2Writer,
 };
 use bitcoin::bip152::{BlockTransactions, BlockTransactionsRequest, HeaderAndShortIds};
 use bitcoin::hashes::Hash;
@@ -1628,8 +1628,10 @@ pub async fn run_feeler_inner(
         relay: false,
     };
     write_v2_msg(&mut writer, NetworkMessage::Version(version)).await?;
+    let policy = HandshakePolicy::plain();
+    let mut rate = HandshakeRate::default_limits();
     loop {
-        let frame = read_v2_frame(&mut reader, magic).await?;
+        let frame = read_handshake_frame(&mut reader, magic, &policy, &mut rate).await?;
         if command_str(&frame.command) != "version" {
             continue;
         }
@@ -1668,10 +1670,59 @@ pub fn fail_if_handshake_timed_out(policy: &HandshakePolicy<'_>) -> Result<(), N
     Err(NetError::Timeout)
 }
 
+/// Per-peer message and byte rate state across the VERSION/VERACK handshake.
+#[doc(hidden)]
+pub struct HandshakeRate {
+    rate: PeerRateLimiter,
+    ban_score: u32,
+}
+
+impl HandshakeRate {
+    pub fn new(rate: PeerRateLimiter) -> Self {
+        Self { rate, ban_score: 0 }
+    }
+
+    pub fn default_limits() -> Self {
+        Self::new(PeerRateLimiter::default_limits())
+    }
+
+    fn note_decoy(
+        &mut self,
+        payload_len: usize,
+        session: Option<&crate::peers::LivePeer>,
+    ) -> Result<(), NetError> {
+        if crate::peer_dos::decoy_stays(
+            &mut self.rate,
+            &mut self.ban_score,
+            payload_len,
+            BAN_SCORE_THRESHOLD,
+        ) {
+            return Ok(());
+        }
+        Err(threshold_disconnect(session))
+    }
+
+    fn note_frame(
+        &mut self,
+        payload_len: usize,
+        session: Option<&crate::peers::LivePeer>,
+    ) -> Result<(), NetError> {
+        if self.rate.note(payload_len) {
+            return Ok(());
+        }
+        self.ban_score = self.ban_score.saturating_add(RATE_LIMIT_BAN_SCORE);
+        if self.ban_score >= BAN_SCORE_THRESHOLD {
+            return Err(threshold_disconnect(session));
+        }
+        Err(rate_limit_disconnect(session))
+    }
+}
+
 pub async fn read_handshake_frame<R: FrameRead>(
     reader: &mut R,
     magic: Magic,
     policy: &HandshakePolicy<'_>,
+    rate: &mut HandshakeRate,
 ) -> Result<FramedMessage, NetError> {
     loop {
         fail_if_handshake_timed_out(policy)?;
@@ -1680,8 +1731,16 @@ pub async fn read_handshake_frame<R: FrameRead>(
                 return Err(NetError::Disconnected);
             }
         }
-        match tokio::time::timeout(Duration::from_millis(50), reader.read_frame(magic)).await {
-            Ok(Ok(frame)) => return Ok(frame),
+        match tokio::time::timeout(
+            Duration::from_millis(50),
+            reader.read_frame(magic, |n| rate.note_decoy(n, policy.session)),
+        )
+        .await
+        {
+            Ok(Ok(frame)) => {
+                rate.note_frame(frame.payload_len(), policy.session)?;
+                return Ok(frame);
+            }
             Ok(Err(e)) => {
                 fail_if_handshake_timed_out(policy)?;
                 return Err(e);
@@ -1758,7 +1817,8 @@ pub async fn application_handshake<R: FrameRead, W: FrameWrite>(
             .await?;
     }
 
-    let their_version = read_peer_version(reader, magic, &policy).await?;
+    let mut rate = HandshakeRate::default_limits();
+    let their_version = read_peer_version(reader, magic, &policy, &mut rate).await?;
 
     if inbound {
         if let Some(peers) = policy.peers {
@@ -1793,7 +1853,7 @@ pub async fn application_handshake<R: FrameRead, W: FrameWrite>(
         writer.write_msg(NetworkMessage::SendAddrV2).await?;
     }
     writer.write_msg(NetworkMessage::Verack).await?;
-    wait_peer_verack(reader, magic, &policy, their_version.version).await?;
+    wait_peer_verack(reader, magic, &policy, their_version.version, &mut rate).await?;
 
     nonce_guard.clear = false;
     if let Some(peers) = policy.peers {
@@ -1830,9 +1890,10 @@ pub async fn read_peer_version<R: FrameRead>(
     reader: &mut R,
     magic: Magic,
     policy: &HandshakePolicy<'_>,
+    rate: &mut HandshakeRate,
 ) -> Result<VersionMessage, NetError> {
     loop {
-        let frame = read_handshake_frame(reader, magic, policy).await?;
+        let frame = read_handshake_frame(reader, magic, policy, rate).await?;
         let cmd12 = frame.command;
         if !matches!(command_str(&cmd12), "version" | "verack") {
             log_non_version_before_handshake(policy, &cmd12)?;
@@ -1872,9 +1933,10 @@ pub async fn wait_peer_verack<R: FrameRead>(
     magic: Magic,
     policy: &HandshakePolicy<'_>,
     peer_version: u32,
+    rate: &mut HandshakeRate,
 ) -> Result<(), NetError> {
     loop {
-        let frame = read_handshake_frame(reader, magic, policy).await?;
+        let frame = read_handshake_frame(reader, magic, policy, rate).await?;
         let cmd12 = frame.command;
         let cmd = command_str(&cmd12);
         if !is_pre_verack_command(cmd) {
