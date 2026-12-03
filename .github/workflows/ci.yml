@@ -20,6 +20,11 @@ env:
   # strips incremental artifacts before persist; it also sets this so rustc
   # does not write throwaway dep-graphs.
   CARGO_INCREMENTAL: "0"
+  # The one cargo-llvm-cov pin. The test job's rust-cache key reads it, so a
+  # version change rebuilds and saves the dependency cache instead of
+  # restoring one built by the old version (scripts/workflow-cache-save.test.sh).
+  # Not CARGO_*: rust-cache hashes those into every job's key.
+  LLVM_COV_TOOL: cargo-llvm-cov@0.9.2
 
 # rustc comes from rust-toolchain.toml (the nix-shell / crane baseline), so
 # fmt/clippy do not drift with GitHub Actions “stable”. The runner image's
@@ -198,12 +203,15 @@ jobs:
           key: bitcoin-src-${{ runner.os }}-${{ hashFiles('scripts/core-functional/init-submodule.sh') }}
       # The suite runs once, instrumented, so target/cov is the only tree
       # this job builds. The key is the one the coverage job used when it
-      # re-ran the tests.
+      # re-ran the tests. The cargo-llvm-cov version decides how
+      # dependencies build, so it is part of the key. With shared-key set,
+      # rust-cache ignores `key`; env-vars hashes the variable instead.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Only master saves; other refs restore master's cache.
           save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: ci-coverage
+          env-vars: LLVM_COV_TOOL
           workspaces: ". -> target/cov"
       - name: capped test tmpfs
         run: |
@@ -224,7 +232,7 @@ jobs:
       # ran several times slower. The nix dev shell also carries 0.9.2.
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
-          tool: cargo-llvm-cov@0.9.2
+          tool: ${{ env.LLVM_COV_TOOL }}
       # One workspace run. coverage.sh writes lcov and stops before the
       # gates, and the write probe classifies that same run. The coverage
       # job runs the 92% floor and CRAP on that lcov; it does not run the
@@ -510,7 +518,7 @@ jobs:
       # run the suite: COVERAGE_SKIP_TESTS reads the lcov from the test job.
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
-          tool: cargo-llvm-cov@0.9.2,cargo-crap@0.4.3
+          tool: ${{ env.LLVM_COV_TOOL }},cargo-crap@0.4.3
       - name: coverage (line gate)
         timeout-minutes: 15
         env:
