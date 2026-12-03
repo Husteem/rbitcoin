@@ -149,6 +149,8 @@ jobs:
         run: ./scripts/workflow-concurrency.test.sh
       - name: tmpfs test runner self-test
         run: ./scripts/tmpfs-test-runner.test.sh
+      - name: test-times self-test
+        run: ./scripts/test-times.test.sh
       - name: macos ramdisk self-test
         run: ./scripts/macos-test-ramdisk.test.sh
       - name: overlay-functional runner self-test
@@ -209,9 +211,11 @@ jobs:
       # gates, and the write probe classifies that same run. The coverage
       # job runs the 92% floor and CRAP on that lcov; it does not run the
       # suite. A red test is a failing test, a red coverage is a miss.
+      # The runner also times every test (RBTC_TEST_TIMES_DIR, TESTING.md).
       - name: workspace suite
         timeout-minutes: 15
         env:
+          RBTC_TEST_TIMES_DIR: ${{ runner.temp }}/test-times
           WRITE_PROBE_OUT: ${{ runner.temp }}/write-probe.log
           COVERAGE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           COVERAGE_HTML: "0"
@@ -220,6 +224,20 @@ jobs:
         run: ./scripts/coverage.sh
       - name: write probe
         run: python3 scripts/write-probe-classify.py "${{ runner.temp }}/write-probe.log"
+      # Also after a red suite: the times show which test ran long.
+      - name: test times
+        if: ${{ !cancelled() }}
+        run: >-
+          python3 scripts/test-times.py summarize "${{ runner.temp }}/test-times"
+          --tsv test-times.tsv --summary "$GITHUB_STEP_SUMMARY"
+      # Kept 90 days so `scripts/test-times.py diff` can compare master runs.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: test-times
+          path: test-times.tsv
+          if-no-files-found: ignore
+          retention-days: 90
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-lcov

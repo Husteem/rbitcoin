@@ -59,6 +59,36 @@ RBTC_TEST_AS_MB=0 RBTC_TEST_TMPFS="$BASE" RBTC_TEST_TMPFS_MIN_MB=0 \
   "$RUN" python3 -c 'b = bytearray(200 * 1024 * 1024); b[-1] = 1' || rc=$?
 assert_ok "address-space cap of 0 is unlimited" test "$rc" -eq 0
 
+# Per-test timing. A fake test binary records its env and argv, prints one
+# libtest line, and exits 3.
+BIN="$WORK/suite-0123456789abcdef"
+cat >"$BIN" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "${RUSTC_BOOTSTRAP-unset}" "$@" >"$SEEN_ARGS"
+echo "test a::b ... ok <0.250s>"
+exit 3
+SH
+chmod +x "$BIN"
+TIMES="$WORK/times"
+
+rc=0
+out="$(SEEN_ARGS="$WORK/args" RBTC_TEST_TIMES_DIR="$TIMES" CARGO_PKG_NAME=rbitcoin-x \
+  RBTC_TEST_TMPFS="$BASE" RBTC_TEST_TMPFS_MIN_MB=0 "$RUN" "$BIN" --exact x)" || rc=$?
+assert_ok "timing mode passes the exit code through" test "$rc" -eq 3
+assert_ok "timing mode keeps the binary's stdout" test "$out" = "test a::b ... ok <0.250s>"
+assert_ok "timing mode lets stable libtest take -Z at run time" \
+  test "$(sed -n 1p "$WORK/args")" = 1
+assert_ok "timing mode appends --report-time after the caller's args" \
+  test "$(sed -n '2,$p' "$WORK/args" | tr '\n' ' ')" = "--exact x -Z unstable-options --report-time "
+assert_ok "timing mode logs stdout under the crate and binary name" \
+  grep -qx 'test a::b ... ok <0.250s>' "$TIMES/rbitcoin-x--suite-0123456789abcdef.log"
+
+rc=0
+SEEN_ARGS="$WORK/args" env -u RUSTC_BOOTSTRAP -u RBTC_TEST_TIMES_DIR \
+  RBTC_TEST_TMPFS="$BASE" RBTC_TEST_TMPFS_MIN_MB=0 "$RUN" "$BIN" --exact x >/dev/null || rc=$?
+assert_ok "without a times dir the argv is the caller's" \
+  test "$(tr '\n' ' ' <"$WORK/args")" = "unset --exact x "
+
 assert_ok "default address-space cap is 6 GiB" \
   grep -q 'RBTC_TEST_AS_MB:-6144' "$RUN"
 

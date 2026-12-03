@@ -240,6 +240,20 @@ process. `RBTC_TEST_AS_MB=0` leaves the caller's limit. `windows` and the requir
 opt-in: export the same variable with an absolute path. Keep default-tier
 fixtures small: on tmpfs, test bytes are RAM.
 
+**Per-test times:** the `test` job sets `RBTC_TEST_TIMES_DIR`, and the same
+wrapper runs each binary with libtest `--report-time` (stable libtest takes
+it with `RUSTC_BOOTSTRAP=1` in the test process only, so cargo fingerprints
+stay put) and appends its stdout to `<crate>--<binary>.log` there.
+[`scripts/test-times.py`](scripts/test-times.py) `summarize` turns those
+into the `test-times` artifact (one TSV row per test, kept 90 days) and a
+crate-totals and slowest-tests table in the job summary. It fails when no
+test was timed. To see what moved, compare medians of a few runs per side:
+`gh run download <run-id> -n test-times -D <dir>` for each, then
+`scripts/test-times.py diff --base <old>/*.tsv --head <new>/*.tsv`. The
+times are wall per test while four run at once, under coverage
+instrumentation, and move with the runner's CPU model (the job logs it).
+Self-test: `./scripts/test-times.test.sh` (in `qc`).
+
 `macos-test` points `TMPDIR` at a ram disk
 ([`scripts/macos-test-ramdisk.sh`](scripts/macos-test-ramdisk.sh)) before
 the suite. Store tests still flush. `F_FULLFSYNC` on that disk returns
