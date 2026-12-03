@@ -180,9 +180,18 @@ fn i2p_key_write_failure_keeps_the_final_path_retryable() {
         let limited = FileSizeLimit::new(32);
         let failed = write_dest_file(&path, &i2p_b64_encode(&bytes));
         drop(limited);
+        let expected_size_limit_failure = format!(
+            "i2p dest {}: {}",
+            path.display(),
+            rbitcoin_store::StoreError::io(&path, std::io::Error::from_raw_os_error(libc::EFBIG))
+        );
         assert!(
-            failed.is_err(),
-            "the file-size limit forces a partial write"
+            matches!(
+                &failed,
+                Err(rbitcoin_net::error::NetError::Encode(message))
+                    if message == &expected_size_limit_failure
+            ),
+            "the write must fail with EFBIG: {failed:?}"
         );
         return;
     }
