@@ -636,7 +636,7 @@ async fn native_idle_accept_waits_for_a_peer() {
     let dir = rbitcoin_store::testutil::TempDir::new().unwrap();
     let peers = PeerHub::new();
     let (_stop, stopped) = watch::channel(false);
-    let (_keeper, _incoming) = I2pKeeper::spawn_p2p_for_node(
+    let (_keeper, mut incoming) = I2pKeeper::spawn_p2p_for_node(
         listener.local_addr().unwrap(),
         Some(dir.path().join("p2p.priv")),
         peers.clone(),
@@ -657,6 +657,12 @@ async fn native_idle_accept_waits_for_a_peer() {
     tokio::time::advance(Duration::from_secs(600)).await;
     ping(&mut control).await;
     assert_eq!(peers.announced_p2p_i2p(), Some(own));
+    let public = destination(20, false);
+    let remote = i2p_addr_from_sam_b64(&public).unwrap();
+    write_line(&mut accept, &public).await.unwrap();
+    let accepted = local_io(incoming.recv()).await.unwrap();
+    assert_eq!(accepted.local, own);
+    assert_eq!(accepted.peer, remote);
 }
 
 #[tokio::test(start_paused = true)]
