@@ -1607,6 +1607,31 @@ fn reorg_restores_the_archived_witness() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Disconnect leaves the keep file and drops the fence. The next confirm
+/// has no append-cache row. The seal has to read that file from the header
+/// being connected, before the fence names it again.
+#[test]
+fn reseal_reads_the_keep_file_before_the_fence_names_it() {
+    let (dir, q) = temp_query("prune-reseal-before-fence");
+    q.set_prune_seqsigwit(true).unwrap();
+    let witness = b"reseal-before-fence";
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 2, witness, &mut hashes);
+    let height = Height(1);
+    let hash = hashes[1];
+    assert!(q.store().path().join("seqsigwit.keep/1.ssw").is_file());
+    q.disconnect_tip().unwrap();
+    assert_eq!(q.tip_height(), Some(Height(0)));
+    assert!(q.header_at_height(height).unwrap().is_none());
+    assert!(q.store().path().join("seqsigwit.keep/1.ssw").is_file());
+    q.clear_seqsigwit_ram_window();
+    q.confirm_block(height, &hash).unwrap();
+    q.clear_seqsigwit_ram_window();
+    let fk = q.block_tx_fks(height).unwrap()[0];
+    assert_eq!(witness_of(&q, fk), vec![witness.to_vec()]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Spend replay runs before the node serves. It only needs parent edges.
 /// Those live in `input`, which this prune does not drop.
 #[test]

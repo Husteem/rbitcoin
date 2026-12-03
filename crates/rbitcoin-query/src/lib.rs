@@ -1323,6 +1323,12 @@ impl Query {
     /// Prune mode has no `seqsigwit.body` row for a new block. The tip flush
     /// is the commit, so each height in the pending keep list has to exist
     /// before that flush runs. A missing file puts the unchecked tail back.
+    ///
+    /// This takes the list on the confirm thread before that thread accepts
+    /// another unpin. Unpin deletes a file only at or below the prune height.
+    /// A confirm seals the new tip, which is above that height, so the drop
+    /// does not remove a file this list still names. Prune unlinks after
+    /// this flush returns.
     pub(crate) fn require_pruned_keep_spills(&self) -> Result<(), QueryError> {
         if !self.prune_seqsigwit() {
             return Ok(());
@@ -2583,19 +2589,35 @@ impl Query {
         if confirmed != block_hash {
             return Err(StoreError::Corrupt("seqsigwit window miss"));
         }
+        self.read_keep_slot(height, &block_hash, first, n_tx, fk, input_count)?
+            .ok_or(StoreError::Corrupt("seqsigwit window miss"))
+            .map(Some)
+    }
+
+    /// One tx in the keep file. `first` and `n_tx` are the header this read
+    /// is sealing or serving. The file header has to name `block_hash`.
+    fn read_keep_slot(
+        &self,
+        height: u32,
+        block_hash: &[u8; 32],
+        first: Fk,
+        n_tx: u32,
+        fk: Fk,
+        input_count: u32,
+    ) -> Result<Option<Vec<InputRecord>>, QueryError> {
         let slot = seqsigwit_keep::fk_slot(first, fk)?;
         let path = self.seqsigwit_spill_file(height)?;
         note_spill_file_read();
         note_keep_read();
         let Some(mut decoded) = seqsigwit_keep::read_slots(
             &path,
-            &block_hash,
+            block_hash,
             n_tx,
             &[(slot, input_count)],
             Some(self.store.txs.store_secret()),
         )?
         else {
-            return Err(StoreError::Corrupt("seqsigwit window miss"));
+            return Ok(None);
         };
         let mut ins = decoded.pop().unwrap_or_default();
         self.store.stamp_input_prevouts(fk, &mut ins)?;
@@ -2774,8 +2796,9 @@ impl Query {
     /// Witness for a height being sealed. `block_hash` is the block being
     /// sealed. The first confirm reads the append cache. A kept height with
     /// no retained row is corrupt. The stem is read only when this height is
-    /// not kept and prune mode is off. The height may not be on the fence
-    /// yet, and the fence may still name the block this one replaces.
+    /// not kept and prune mode is off. The fence is extended after this
+    /// seal, so a retry reads the keep file through the header named by
+    /// `block_hash`, not through the fence.
     fn inputs_for_seal(
         &self,
         height: Height,
@@ -2786,8 +2809,16 @@ impl Query {
         let kept = self.pruneheight().is_none_or(|ph| height.0 > ph.0)
             || self.seqsigwit_pin_contains(height.0);
         if kept {
+            let (header_fk, _) = self
+                .get_header_by_hash(&block_hash)?
+                .ok_or(StoreError::Corrupt("seqsigwit window miss"))?;
+            let (first, n_tx) = self
+                .store
+                .header_txs
+                .get_range(header_fk)?
+                .ok_or(StoreError::Corrupt("seqsigwit window miss"))?;
             return self
-                .read_retained_row(height.0, block_hash, fk, tx.input_count)?
+                .read_keep_slot(height.0, &block_hash, first, n_tx, fk, tx.input_count)?
                 .ok_or(StoreError::Corrupt("seqsigwit window miss"));
         }
         if self.store.prune_seqsigwit_mode() {
