@@ -56,17 +56,21 @@ the other pieces for that run have merged. That branch records the run
 and does not repeat their diffs. Until it merges, the next kill still
 owns the same batch. Do not name a piece `mutants/through-<id>`. The
 batch is every `missed.txt` block with a greater run id, both phases
-of every such run. A runner shutdown (exit 143) does not publish; do
-not invent those lines from a partial job log. If the user names a
-floor, use that. If no merged kill names a run id, stop and say so.
+of every such run, plus every still-open line the merged through pull
+for that floor lists. A line stays on that list until a later pull
+records it as deleted, already gone, or pinned. A runner shutdown
+(exit 143) does not publish; do not invent those lines from a partial
+job log. If the user names a floor, use that. If no merged kill names
+a run id, stop and say so.
 
 Read the lines against current `origin/master`.
 
 ## Cursor health
 
 Print this before editing. Put the same report on the neighborhood-test
-pull. The command owns the catch rate, the net, the backlog pace, and
-the days left. Field names live in `TESTING.md`.
+pull. When the batch has no neighborhood-test pull, put the report on
+the through pull. The command owns the catch rate, the net, the backlog
+pace, and the days left. Field names live in `TESTING.md`.
 
 ```bash
 git fetch https://github.com/rbitcoin-org/rbitcoin.git mutants-state
@@ -107,13 +111,22 @@ own pull. Base is `master`. Do not edit `CHANGELOG.md`. Do not label
    A private helper that only moves the same operator is not this
    piece. Do not open those extracts.
 
-Do not add `#[mutants::skip]`. A repeated miss stays on the list.
+Do not add `#[mutants::skip]`. A miss that no merged pull has recorded
+as deleted, already gone, or pinned stays in the next kill, including
+after its run id falls below the floor.
 [`TESTING.md`](../../../TESTING.md) (What a mutant kill looks like).
 
 After those pieces have merged, open `mutants/through-<id>` from
 current master. It records the run and does not repeat their diffs.
 That merge is what advances the floor. A piece that merges under
-another name does not.
+another name does not. The through pull lists every line of the batch
+as already gone, deleted, pinned, or still open. Already gone means
+the operator text is not in the file. A test that leaves the text in
+place is pinned, by test name, not already gone. A still-open line
+names the path, the operator, and the run id, and the next kill
+includes it. Until that pull merges, remaining work is the batch
+lines no merged piece names. Do not redo a line a merged piece already
+names.
 
 The test pull names the lines it pins and the count of lines still
 open. The deletion pull names the lines it deletes. Each type pull
