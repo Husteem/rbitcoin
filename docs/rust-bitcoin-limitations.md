@@ -75,6 +75,7 @@ Core, **fix the engine** before commit.
 | RB-020 | Witness decode allocation | `Witness::consensus_decode` allows a stack count up to `MAX_VEC_SIZE` (4_000_000), then allocates `count * 4 + 128` bytes before reading any element length. A short `tx`, `block`, `cmpctblock`, or `blocktxn` whose count is 4_000_000 zeros about 16 MB and then fails | Allocation-free pre-walk in `try_decode`. A count that cannot fit in the remaining bytes (an element is at least one byte) is `MessageTooLarge`, which the peer loop scores. Relay `tx`, `block`, `cmpctblock`, and `blocktxn` then walk inputs, outputs, and witnesses a second time inside `consensus_decode`. IBD block frames skip the pre-walk | `net/src/codec.rs` `walk_witness` | mitigated | `short_tx_witness_count_is_message_too_large` and the `block`, `cmpctblock`, and `blocktxn` siblings. A real witness payload still decodes. Fixed on `master` (`WitnessDecoder` grows from bytes received). Not filed. 0.32.102 still allocates up front |
 | RB-021 | `merkleblock` bit vector | `PartialMerkleTree::consensus_decode` reads a flag-byte compact-size capped at 4_000_000, then allocates `vec![false; n * 8]` before reading those bytes. At the cap that is 32 MB of bools. This node never asks for or handles a merkle block | The command is `Unknown` before `consensus_decode`. An unrecognized command stays `Unknown` | `net/src/codec.rs` `decode_cmd_payload` | mitigated | `short_merkleblock_is_unknown_without_decoding`. Esplora still builds a `MerkleBlock` itself for `/tx/:txid/merkleblock-proof`. Fixed on `master` (`ByteVecDecoder` reserves as bytes arrive; the bit vector is built from bytes read). Not filed. 0.32.102 still allocates first |
 | RB-022 | Taproot tweak scalar | `TapTweakHash::to_scalar` panics when the 32 bytes are at or above the curve order. Core's tweak-add returns 0 | `Scalar::from_be_bytes`; out of range is a commitment failure | `script/p2tr.rs` `output_key_matches_tweak` | mitigated | `tweak_at_or_above_order_is_not_a_commitment`. 0.32.102 still `expect`s |
+| RB-023 | `version` `user_agent` length | `VersionMessage::consensus_decode` decodes `user_agent: String` via `Vec<u8>` up to `MAX_VEC_SIZE` (4_000_000) instead of Core's `LIMITED_STRING(..., MAX_SUBVERSION_LENGTH)` (256 bytes). An inbound peer could finish handshake with a multi-MiB `subver` retained for the session lifetime | Allocation-free compact-size check at wire offset 80 in `try_decode` rejects `user_agent` length past `MAX_SUBVERSION_LENGTH` (256) as `MessageTooLarge` before `consensus_decode` allocates, disconnecting during handshake; redundant `version` frames after the initial `version` are logged and ignored before decode, matching Core. `encode_v2_contents` enforces the same outbound cap | `net/src/codec.rs` `version_user_agent_too_large`; `rbitcoin-primitives/src/lib.rs` `MAX_SUBVERSION_LENGTH` | mitigated | `version_user_agent_cap_journey`, `version_user_agent_rejects_oversize_before_allocating`, and `redundant_oversize_version_is_ignored_without_disconnecting`. Not filed. 0.32.102 still leaves `VersionMessage::user_agent` uncapped |
 
 ## Upstream queue
 
@@ -197,6 +198,17 @@ regtest harnesses included.
   file.** Flag bytes go through `ByteVecDecoder`, which reserves as those
   bytes arrive, and the bit vector is built from the bytes read.
   0.32.102 still builds `vec![false; n * 8]` first.
+
+- **RB-023. `VersionMessage::consensus_decode` leaves `user_agent` uncapped.**
+  `VersionMessage` derives consensus decoding for `user_agent: String`, which
+  reads a `Vec<u8>` up to `MAX_VEC_SIZE` (4_000_000 bytes). Bitcoin Core reads
+  `strSubVer` with `LIMITED_STRING(strSubVer, MAX_SUBVERSION_LENGTH)` (256 bytes)
+  and rejects longer strings before allocating. A P2P peer can otherwise send a
+  multi-MiB `user_agent` that is decoded and stored for the session lifetime.
+  **Ask:** cap `VersionMessage::user_agent` at 256 bytes during consensus
+  decoding, matching Bitcoin Core `MAX_SUBVERSION_LENGTH`. **Title:**
+  "`VersionMessage::consensus_decode` allows multi-MB `user_agent` strings."
+  Not filed.
 
 ### Consensus gaps that hit a full node and not a wallet
 

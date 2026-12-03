@@ -1870,7 +1870,7 @@ pub async fn application_handshake<R: FrameRead, W: FrameWrite>(
 fn is_pre_verack_command(cmd: &str) -> bool {
     matches!(
         cmd,
-        "version" | "verack" | "wtxidrelay" | "sendaddrv2" | "sendtxrcncl" | "ping"
+        "verack" | "wtxidrelay" | "sendaddrv2" | "sendtxrcncl" | "ping"
     )
 }
 
@@ -1902,7 +1902,22 @@ pub async fn read_peer_version<R: FrameRead>(
             continue;
         }
         let payload_len = frame.payload_len();
-        let msg = frame.try_decode()?;
+        let msg = match frame.try_decode() {
+            Ok(msg) => msg,
+            Err(e) => {
+                if let Some(s) = policy.session {
+                    rbitcoin_log::debug!(
+                        P2p,
+                        "oversize version ({e}), disconnecting peer={}",
+                        s.id
+                    );
+                    if let Some(peers) = policy.peers {
+                        let _ = peers.disconnect_id(s.id);
+                    }
+                }
+                return Err(e);
+            }
+        };
         match msg.payload() {
             NetworkMessage::Version(v) => {
                 if (v.version as i32) < MIN_PEER_PROTO_VERSION {
@@ -1939,6 +1954,10 @@ pub async fn wait_peer_verack<R: FrameRead>(
 ) -> Result<(), NetError> {
     loop {
         let frame = read_handshake_frame(reader, magic, policy, rate).await?;
+        if frame.is_version() {
+            on_redundant_version(policy.session);
+            continue;
+        }
         let cmd12 = frame.command;
         let cmd = command_str(&cmd12);
         if !is_pre_verack_command(cmd) {
@@ -2997,6 +3016,10 @@ pub async fn peer_session_with(
                                 rbitcoin_log::info!("{line}");
                             }
                         }
+                        continue;
+                    }
+                    if frame.is_version() {
+                        on_redundant_version(session.as_deref());
                         continue;
                     }
                     let n_req = follow.requested_blocks.len();
@@ -4215,6 +4238,10 @@ pub async fn handle_peer_frame(
     follow: &mut PeerFollowState,
     session: Option<&crate::peers::LivePeer>,
 ) -> Result<(), NetError> {
+    if frame.is_version() {
+        on_redundant_version(session);
+        return Ok(());
+    }
     let msg = match decode_framed_offload(frame).await {
         Ok(m) => m,
         Err(NetError::MessageTooLarge(n)) => {
@@ -4301,10 +4328,6 @@ pub fn handle_peer_control_msg(
     session: Option<&crate::peers::LivePeer>,
 ) -> Result<bool, NetError> {
     match payload {
-        // A second version only logs. The inventory path then ignores it, so
-        // the suite cannot tell this arm from the fallback.
-        #[cfg_attr(false, mutants::skip)]
-        NetworkMessage::Version(_) => on_redundant_version(session),
         NetworkMessage::Verack => on_redundant_verack(session),
         NetworkMessage::Ping(n) => on_ping(hub, out_tx, follow, session, *n)?,
         // Extra bytes after the nonce decode as Unknown. The pong still
