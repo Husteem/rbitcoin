@@ -7,8 +7,9 @@
 #   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$PWD/scripts/tmpfs-test-runner.sh
 #
 # Falls back to the caller's TMPDIR when the base is missing, not writable,
-# or has less than RBTC_TEST_TMPFS_MIN_MB free. RBTC_TEST_AS_MB=0 leaves
-# the caller's address-space limit.
+# or has less than RBTC_TEST_TMPFS_MIN_MB free. RBTC_TEST_TMPFS_REQUIRED=1
+# fails the binary (exit 125) instead, so CI on a capped mount cannot slip
+# onto disk. RBTC_TEST_AS_MB=0 leaves the caller's address-space limit.
 #
 # RBTC_TEST_TIMES_DIR turns on per-test timing: libtest's --report-time,
 # which stable libtest takes when RUSTC_BOOTSTRAP is set in the test
@@ -20,7 +21,7 @@
 set -uo pipefail
 
 base="${RBTC_TEST_TMPFS:-/dev/shm}"
-min_mb="${RBTC_TEST_TMPFS_MIN_MB:-2048}"
+min_mb="${RBTC_TEST_TMPFS_MIN_MB:-1024}"
 dir=""
 
 if [[ -d "$base" && -w "$base" ]]; then
@@ -28,6 +29,11 @@ if [[ -d "$base" && -w "$base" ]]; then
   if [[ -n "$free_kb" ]] && ((free_kb >= min_mb * 1024)); then
     dir="$(mktemp -d "$base/rbtc-test.XXXXXX" 2>/dev/null)" || dir=""
   fi
+fi
+
+if [[ -z "$dir" && "${RBTC_TEST_TMPFS_REQUIRED:-0}" == 1 ]]; then
+  echo "tmpfs-test-runner: no private dir under $base with ${min_mb} MiB free" >&2
+  exit 125
 fi
 
 if [[ -n "$dir" ]]; then

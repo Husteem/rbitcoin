@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Contract: the runner gives the child a private TMPDIR under the base,
 # passes the exit code through, removes the dir, and falls back to the
-# caller's TMPDIR when the base is missing or short on space. The child
+# caller's TMPDIR when the base is missing or short on space, unless
+# RBTC_TEST_TMPFS_REQUIRED=1 makes that a failure. The child
 # also inherits an address-space cap so one allocation cannot exhaust the
 # hosted runner.
 set -euo pipefail
@@ -42,6 +43,22 @@ rc=0
 RBTC_TEST_TMPFS="$BASE" RBTC_TEST_TMPFS_MIN_MB=999999999 TMPDIR="$CALLER" \
   "$RUN" bash -c "$child" _ "$WORK/seen" || rc=$?
 assert_ok "short base keeps the caller TMPDIR" test "$(cat "$WORK/seen")" = "$CALLER"
+
+rc=0
+RBTC_TEST_TMPFS="$WORK/missing" RBTC_TEST_TMPFS_REQUIRED=1 TMPDIR="$CALLER" \
+  "$RUN" bash -c 'exit 0' 2>/dev/null || rc=$?
+assert_ok "required tmpfs fails a missing base" test "$rc" -eq 125
+
+rc=0
+RBTC_TEST_TMPFS="$BASE" RBTC_TEST_TMPFS_MIN_MB=999999999 RBTC_TEST_TMPFS_REQUIRED=1 \
+  TMPDIR="$CALLER" "$RUN" bash -c 'exit 0' 2>/dev/null || rc=$?
+assert_ok "required tmpfs fails a short base" test "$rc" -eq 125
+
+rc=0
+RBTC_TEST_TMPFS="$BASE" RBTC_TEST_TMPFS_MIN_MB=0 RBTC_TEST_TMPFS_REQUIRED=1 TMPDIR="$CALLER" \
+  "$RUN" bash -c "$child" _ "$WORK/seen" || rc=$?
+assert_ok "required tmpfs runs on a usable base" \
+  bash -c '[[ "$1" == "$2"/rbtc-test.* ]]' _ "$(cat "$WORK/seen")" "$BASE"
 
 # A small heap fits. A heap past the cap must fail inside the child.
 rc=0
@@ -101,6 +118,8 @@ assert_ok "without a times dir the argv is the caller's" \
 
 assert_ok "default address-space cap is 6 GiB" \
   grep -q 'RBTC_TEST_AS_MB:-6144' "$RUN"
+assert_ok "default tmpfs floor is 1 GiB free" \
+  grep -q 'RBTC_TEST_TMPFS_MIN_MB:-1024' "$RUN"
 
 echo "tmpfs-test-runner: $PASS passed, $FAIL failed"
 ((FAIL == 0))
