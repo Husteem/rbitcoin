@@ -4775,16 +4775,16 @@ async fn cmpct_partial_of_a_connected_block_expires_without_an_ask() {
             !peer.block_download_owns(&hash),
             "{why}: the download window lets go"
         );
-        if !answers {
-            let inflight = peer.snapshot(peer.clock_now()).inflight;
-            assert!(inflight.is_empty(), "{why}: in flight: {inflight:?}");
-        }
+        let inflight = peer.snapshot(peer.clock_now()).inflight;
+        assert!(inflight.is_empty(), "{why}: in flight: {inflight:?}");
     }
 }
 
 /// `getpeerinfo.inflight` lists a compact partial's height only while it
 /// waits for `blocktxn`. Every way the partial ends takes the height with it,
-/// a fallback full-block `getdata` included (#2259).
+/// a fallback full-block `getdata` included (#2259). A partial whose block
+/// connected elsewhere goes when the peer's next compact block needs
+/// `blocktxn`.
 #[tokio::test]
 async fn ended_cmpct_partial_leaves_getpeerinfo_inflight() {
     use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
@@ -4799,6 +4799,7 @@ async fn ended_cmpct_partial_leaves_getpeerinfo_inflight() {
         "blocktxn does not fill",
         "blocktxn fills an invalid block",
         "blocktxn fills",
+        "next cmpctblock",
     ];
     let mut left = Vec::new();
     // Each connected block spends the next mature coinbase.
@@ -4854,6 +4855,25 @@ async fn ended_cmpct_partial_leaves_getpeerinfo_inflight() {
                 compact_block: HeaderAndShortIds::from_block(&block, 0xbeef, 2, &[0, 1])
                     .unwrap(),
             })),
+            "next cmpctblock" => {
+                hub.accept_received_block(block.clone()).unwrap();
+                let next = tip_child_spending(hub, 600, spend_height + 1);
+                let (after, msgs) = cmpct_from_peer(hub, &peer, follow, &next, true).await;
+                follow = after;
+                assert!(asks_blocktxn(&msgs), "{end}: a missing tx is asked for");
+                assert_eq!(
+                    follow.pending_cmpct.keys().copied().collect::<Vec<_>>(),
+                    vec![next.block_hash()],
+                    "{end}: only the next block's partial waits"
+                );
+                assert_eq!(
+                    peer.snapshot(peer.clock_now()).inflight,
+                    vec![height + 1],
+                    "{end}: only the next block is in flight"
+                );
+                spend_height += 1;
+                Some(NetworkMessage::Block(next))
+            }
             "blocktxn does not fill" => Some(NetworkMessage::BlockTxn(BlockTxn {
                 transactions: BlockTransactions {
                     block_hash: hash,
@@ -4868,10 +4888,19 @@ async fn ended_cmpct_partial_leaves_getpeerinfo_inflight() {
             })),
         };
         if let Some(msg) = frame {
-            let (out_tx, _rx) = peer_out_channel();
+            let (out_tx, mut rx) = peer_out_channel();
             handle_peer_frame(frame_for(msg), hub, &out_tx, &mut follow, Some(&peer))
                 .await
                 .unwrap();
+            let asked = getdata_of(&take_msgs(&mut rx)).contains(&(hash, false));
+            // A short reply asks for the full body. A filled body that fails
+            // validation is invalid, and no one is asked for it again.
+            assert_eq!(asked, end == "blocktxn does not fill", "{end}: full getdata");
+            assert_eq!(
+                hub.is_block_invalid(&hash),
+                end == "blocktxn fills an invalid block",
+                "{end}: invalid"
+            );
         }
         assert!(
             follow.pending_cmpct.is_empty(),
@@ -4879,7 +4908,11 @@ async fn ended_cmpct_partial_leaves_getpeerinfo_inflight() {
         );
         let connects = matches!(
             end,
-            "block arrives" | "block already stored" | "complete cmpctblock" | "blocktxn fills"
+            "block arrives"
+                | "block already stored"
+                | "complete cmpctblock"
+                | "blocktxn fills"
+                | "next cmpctblock"
         );
         assert_eq!(hub.is_connected(&hash), connects, "{end}: connected");
         if connects {
