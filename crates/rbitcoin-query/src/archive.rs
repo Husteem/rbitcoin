@@ -1813,14 +1813,16 @@ impl Query {
         })
     }
 
-    /// **Writer / write path:** durable Class A put (body / head / htxs).
+    /// **Writer / write path:** durable Class A put (body / head), then the
+    /// Class C header ranges.
     ///
     /// **Idempotent:** headers that already have `header_txs` body are stripped
     /// (partial prior commit after structural/tip fail). If every header is
     /// already archived, this is a no-op and returns `Ok(false)` — no second
     /// body append / fk mismatch. Returns `Ok(true)` when body was appended.
     ///
-    /// Phase walls go to [`Query::confirm_stats`] (body vs head split).
+    /// Phase walls go to [`Query::confirm_stats`] (body vs head split). The
+    /// header range put is not an archive write phase, as on the confirm path.
     ///
     /// Drains write-behind `tx.head` before return. Confirm write uses
     /// [`Self::archive_commit_plan_defer_head`] to overlap drain with Class C.
@@ -1843,11 +1845,8 @@ impl Query {
             // Class A append above overlaps the in-flight tip flush. This put
             // is Class C, so it waits until that flush stops excluding stores.
             let _commit = self.lock_tip_commit()?;
-            let t = std::time::Instant::now();
             let write = rbitcoin_store::ClassCWrite::new();
             self.store.put_header_ranges(&write, &ranges)?;
-            self.confirm_stats()
-                .note_write_commit(0, 0, 0, 0, 0, t.elapsed().as_nanos() as u64, 0);
         }
         Ok((committed, loc))
     }
@@ -1947,8 +1946,6 @@ impl Query {
             reserve_ns,
             body_ns,
             head_ns,
-            0,
-            0,
             n_blocks.max(1),
         );
         Ok((true, loc, ranges))
