@@ -107,8 +107,8 @@ impl CreateLoc {
     /// than `floor` creates.
     ///
     /// `keep_through` is the highest create a durable record names: open
-    /// reads no overflow row past the prefix it names ([`load_create_ovf`]).
-    /// `None` reads every row.
+    /// keeps no overflow row past the prefix it names ([`load_create_ovf`]); a
+    /// dropped row is read only to decide a refusal. `None` keeps every row.
     pub fn open_above(
         dir: &Path,
         floor: u64,

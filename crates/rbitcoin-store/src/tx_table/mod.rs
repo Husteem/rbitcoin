@@ -1665,8 +1665,9 @@ impl TxTable {
         let synced_named = read_class_a_synced(dir)?;
         let named = store.map(|s| s.committed.max(synced_named));
         let at_least = named.unwrap_or(0);
-        // Open reads no row past `named`: an append no sync covered can
-        // leave its length on the device without its rows (#2251).
+        // Open keeps and serves no row past `named`: an append no sync
+        // covered can leave its length on the device without its rows
+        // (#2251). A dropped row is read only to decide a refusal.
         let create_loc = open_or_create_create_loc_above(dir, at_least, named)?;
         // A pruned witness locator is cut on purpose: no floor. Its rows past
         // `named` are still unsynced.

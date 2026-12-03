@@ -207,33 +207,37 @@ fn input_checkpoint_page_lands_without_its_rows() {
     }
 }
 
+/// A witness of 65536 strides or more takes a `seqsigwit.loc.ovf` row.
+const FAT: u64 = 65536 * 8;
+
+/// Append creates of `lens` bytes after the locator's last create.
+fn append_lens(loc: &DeltaLoc, lens: &[u64]) {
+    let mut at = loc
+        .range_batch(&[Fk(loc.count())])
+        .unwrap()
+        .first()
+        .copied()
+        .flatten()
+        .map_or(FILE_HEADER_LEN as u64, |(s, l)| s + l);
+    let starts: Vec<u64> = lens
+        .iter()
+        .map(|l| {
+            let s = at;
+            at += l;
+            s
+        })
+        .collect();
+    loc.append(&starts, lens).unwrap();
+}
+
 /// Witness overflow rows on the locator alone: 400 rows of 12 B pass page 0.
 #[test]
 fn seqsigwit_ovf_length_page_lands_without_its_rows() {
-    const FAT: u64 = 65536 * 8;
-    let append = |loc: &DeltaLoc, lens: &[u64]| {
-        let mut at = loc
-            .range_batch(&[Fk(loc.count())])
-            .unwrap()
-            .first()
-            .copied()
-            .flatten()
-            .map_or(FILE_HEADER_LEN as u64, |(s, l)| s + l);
-        let starts: Vec<u64> = lens
-            .iter()
-            .map(|l| {
-                let s = at;
-                at += l;
-                s
-            })
-            .collect();
-        loc.append(&starts, lens).unwrap();
-    };
     let dir = tmp();
     let loc = DeltaLoc::create(&dir, "seqsigwit").unwrap();
-    append(&loc, &[FAT; 400]);
+    append_lens(&loc, &[FAT; 400]);
     let old = std::fs::read(dir.join("seqsigwit.loc.ovf")).unwrap();
-    append(&loc, &[FAT; 20]);
+    append_lens(&loc, &[FAT; 20]);
     drop(loc);
     let new = std::fs::read(dir.join("seqsigwit.loc.ovf")).unwrap();
     std::fs::write(dir.join("seqsigwit.loc.ovf"), page0_only(&old, &new)).unwrap();
@@ -246,6 +250,75 @@ fn seqsigwit_ovf_length_page_lands_without_its_rows() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The same torn length with compact witnesses between the last overflow
+/// row and the floor: their `u16` slots have one zero byte (1 stride reads
+/// `01 00`, 256 strides `00 01`), and only a slot of zero marks an overflow.
+/// The slot scan reads them and open keeps every named create.
+#[test]
+fn seqsigwit_compact_creates_past_the_last_row_open() {
+    let dir = tmp();
+    let loc = DeltaLoc::create(&dir, "seqsigwit").unwrap();
+    append_lens(&loc, &[FAT; 400]);
+    let compact: Vec<u64> = (0..300)
+        .map(|i| if i % 2 == 0 { 8 } else { 2048 })
+        .collect();
+    append_lens(&loc, &compact);
+    let old = std::fs::read(dir.join("seqsigwit.loc.ovf")).unwrap();
+    append_lens(&loc, &[FAT; 20]);
+    drop(loc);
+    let new = std::fs::read(dir.join("seqsigwit.loc.ovf")).unwrap();
+    std::fs::write(dir.join("seqsigwit.loc.ovf"), page0_only(&old, &new)).unwrap();
+    let loc = DeltaLoc::open_above(&dir, "seqsigwit", 700, Some(700))
+        .unwrap_or_else(|e| panic!("open refused: {e}"));
+    assert_eq!(loc.count(), 700, "open keeps the named creates");
+    let fks: Vec<Fk> = (401..=700).map(Fk).collect();
+    let ranges = loc.range_batch(&fks).expect("every named create resolves");
+    let lens: Vec<u64> = ranges.iter().map(|r| r.map_or(0, |(_, l)| l)).collect();
+    assert_eq!(lens, compact);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Damage `seqsigwit.loc.ovf` of a locator whose 300 overflow creates are
+/// all named. Open refuses before it cuts either file.
+fn lost_synced_witness_refuses(damage: impl FnOnce(&mut Vec<u8>)) {
+    let dir = tmp();
+    let loc = DeltaLoc::create(&dir, "seqsigwit").unwrap();
+    append_lens(&loc, &[FAT; 300]);
+    drop(loc);
+    let path = dir.join("seqsigwit.loc.ovf");
+    let mut ovf = std::fs::read(&path).unwrap();
+    damage(&mut ovf);
+    std::fs::write(&path, ovf).unwrap();
+    let files = ["seqsigwit.loc", "seqsigwit.loc.ovf", "seqsigwit.off"];
+    let read = || files.map(|f| std::fs::read(dir.join(f)).unwrap());
+    let before = read();
+    let err = DeltaLoc::open_above(&dir, "seqsigwit", 300, Some(300))
+        .map(|_| ())
+        .expect_err("lost synced rows refuse");
+    assert!(err.to_string().contains("seqsigwit.loc.ovf"), "{err}");
+    assert_eq!(read(), before, "the refused open wrote a file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn witness_row(i: usize) -> std::ops::Range<usize> {
+    FILE_HEADER_LEN + i * 12..FILE_HEADER_LEN + (i + 1) * 12
+}
+
+/// Witness row 100 reads zero; the 200 rows after it are intact.
+#[test]
+fn lost_synced_witness_row_with_rows_after_it_refuses() {
+    lost_synced_witness_refuses(|ovf| ovf[witness_row(99)].fill(0));
+}
+
+/// Witness rows 100 to 300 read zero: only the slot scan sees the loss.
+#[test]
+fn lost_last_synced_witness_rows_refuse() {
+    lost_synced_witness_refuses(|ovf| {
+        let end = witness_row(299).end;
+        ovf[witness_row(99).start..end].fill(0)
+    });
+}
+
 /// An overflow file that ends at its kept prefix gets no locator slot scan,
 /// so open costs no read of the locator below the floor. Create 1025's
 /// overflow slot past the last kept row is then not judged: here the device
@@ -254,7 +327,6 @@ fn seqsigwit_ovf_length_page_lands_without_its_rows() {
 /// still resolve.
 #[test]
 fn ovf_ending_at_its_prefix_skips_the_slot_scan() {
-    const FAT: u64 = 65536 * 8;
     let dir = tmp();
     let loc = DeltaLoc::create(&dir, "seqsigwit").unwrap();
     let starts: Vec<u64> = (0..1025)
