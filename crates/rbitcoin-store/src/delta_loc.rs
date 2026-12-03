@@ -650,7 +650,7 @@ pub struct OvfLoad<R> {
     /// The kept prefix, in file order.
     pub rows: Vec<R>,
     /// Rows past the prefix, inside the file's length, as read. Open cuts
-    /// them; [`refuse_ovf_hole`] checks none is a synced row the prefix lost.
+    /// them; `refuse_ovf_hole` checks none is a synced row the prefix lost.
     pub tail: Vec<[u8; 16]>,
 }
 
