@@ -472,11 +472,9 @@ Private, **not** Class A. RAM graph is source of truth; files may lag.
 
 ## Operator
 
-**Reindex.** Corrupt head/spends ⇒ reindex. Direct IBD keeps segmented **`tx.head/`** (archive) and **spend annotations** (confirm) live. Tip entry does **not** re-scan Class A to repair them. An optional manual `backfill_tx_index` rebuilds segmented head mappings from Class A. Legacy `tx.head` files are not opened, so they mean a reindex:
+**Reindex.** Corrupt head/spends ⇒ reindex. Direct IBD keeps segmented **`tx.head/`** (archive) and **spend annotations** (confirm) live. Tip entry does **not** re-scan Class A to repair them. An optional manual `backfill_tx_index` rebuilds segmented head mappings from Class A. A monolithic `store/tx.head` file is not opened. With no head meta, open removes that file and creates the segmented head. With head meta still present, open returns `legacy monolithic tx.head present — reindex required`, and that file stays until it is removed.
 
-- mono `tx.head` file;
-- `.new`;
-- `.resize`.
+Open deletes obsolete `tx.head.new`, `tx.head.resize`, `tx.head.bak`, and `tx.head.overflow`, then continues.
 
 **Rebuild from Class A.** A missing open-tail snapshot, or `generation` 0, rebuilds that tail from `txid.body`. An unreadable **current** head with Class A wipes and rebuilds from `txid.body`, at the same cost as a clean wipe:
 
@@ -485,7 +483,9 @@ Private, **not** Class A. RAM graph is source of truth; files may lag.
 
 Wipe or empty occupancy plus Class A rebuilds **MPHF+fuse8 directly** from `txid.body` in parallel (default **2²⁵** keys/range, `RBITCOIN_TX_HEAD_REBUILD_WORKERS`), with no historical OA. The scripthash index rebuilds from Class A.
 
-**Refuse, and wipe only the named directory.** Flat `tx.head.meta` **refuses** on open (wipe `store/tx.head`; Class A kept). Leftover fuse8 v1 and flat `tx.head.meta` **refuse** (`Query::open`); wipe `store/tx.head` (Class A kept) then restart. Two unsealed non-tails is **Corrupt**. A schema-14 page-era durable index is **refused**. The wipe is `store/tx.head` for `tx.head`, and `store/scripthash*` for scripthash.
+Two unsealed non-tail segments is **Corrupt** (`tx.head multiple unsealed non-tail segments`). When Class A bodies exist, open wipes that head and rebuilds it. With no Class A bodies, startup returns the error.
+
+**Refuse.** These layouts do not auto-rebuild. Flat `store/tx.head.meta` refuses on open. That file is a sibling of the `store/tx.head` directory. Deleting only the directory leaves the sibling, and the next open refuses again. Remove the directory and `store/tx.head.meta` (Class A kept), then restart. Leftover fuse8 v1 refuses (`Query::open`). Wipe `store/tx.head` and `store/scripthash*`, then restart. Class A is kept. `tx.head` rebuilds. The scripthash index rematerializes with `--sh-index`. A schema-14 page-era durable index is refused. Wipe `store/scripthash*` and rematerialize.
 
 **Leave Class A.** A `tx.head` wipe keeps Class A. A scripthash wipe rematerializes from Class A.
 
@@ -495,7 +495,7 @@ Wipe or empty occupancy plus Class A rebuilds **MPHF+fuse8 directly** from `txid
 
 **Writes and seals.** Roll allocates the next private table and does not write it. Seal runs on a sidecar and publishes later. Shutdown writes each dirty unsealed table once. Seal/install of `meta` / `.mphf` is sibling tmp + `sync_all` then rename; an empty truncate of the live name is not a seal. Publish persists sealed `meta` before unlinking that segment's snapshot. A leftover file next to a sealed `.mphf` is discarded on open.
 
-**Kill mid-seal.** A kill mid-seal leaves **at most one** unsealed non-tail and no snapshot (the private table died with the process). Open collects fuse keys once from `txid.body` and seals it; it does not retain `open_keys`. A process exit after sealed meta failed to persist writes that table. The next open loads it when `generation` equals the count. Two unsealed non-tails is **Corrupt**.
+**Kill mid-seal.** A kill mid-seal leaves **at most one** unsealed non-tail and no snapshot (the private table died with the process). Open collects fuse keys once from `txid.body` and seals it; it does not retain `open_keys`. A process exit after sealed meta failed to persist writes that table. The next open loads it when `generation` equals the count. Two unsealed non-tails is **Corrupt**. When Class A bodies exist, open wipes that head and rebuilds it.
 
 **Meta v1.** A meta v1 head gets its slot fingerprints written on open. The tags are flushed before meta v2 is persisted. A slot still at fingerprint 0 matches every key. A kill during the fill retries the fill on the next open rather than rebuilding.
 

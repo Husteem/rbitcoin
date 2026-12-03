@@ -519,9 +519,7 @@ Returns `filter` and `header` hex. A sealed best-chain height uses the index. On
 
 A stale branch is rebuilt back to that sealed fork point, at most 10,000 stale blocks. A longer branch is -1 “Filter not found. Stale branch is deeper than 10000 blocks.” (Core stores every connected block's filter and has no such limit).
 
-An unsealed best-chain gap is “Filter not found. Block filters are still in the process of being indexed.” Unknown hash is `-5` “Block not found”. A known block that never connected (a header alone, or a held side-branch body) is `-5` “Filter not found.
-
-Block was not connected to active chain.”, ahead of the indexing answer. Flag off is “Index is not enabled”. REST `/rest/blockfilter/` stays watermark-only (“still in the process of being indexed” past the watermark).
+An unsealed best-chain gap is “Filter not found. Block filters are still in the process of being indexed.” Unknown hash is `-5` “Block not found”. A known block that never connected (a header alone, or a held side-branch body) is `-5` “Filter not found. Block was not connected to active chain.”, ahead of the indexing answer. Flag off is “Index is not enabled”. REST `/rest/blockfilter/` stays watermark-only (“still in the process of being indexed” past the watermark).
 
 ### `gettxout`
 
