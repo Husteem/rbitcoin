@@ -511,8 +511,9 @@ fn seqsigwit_pin_wrong_header_hash_is_not_served() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Tip mode publishes on the caller. IBD sends the same publish to the
-/// confirm-write thread and waits for it.
+/// With no confirm-write channel the request does not publish. Tip mode
+/// calls `publish_seqsigwit_pin` on the tip-accept thread. IBD sends the
+/// same publish to the confirm-write thread and waits for it.
 #[test]
 fn seqsigwit_pin_request_uses_the_confirm_write_channel() {
     let (dir, q) = temp_query("pin-request-channel");
@@ -521,7 +522,10 @@ fn seqsigwit_pin_request_uses_the_confirm_write_channel() {
     connect_range(&q, Fk::NULL, None, 1, &[0x41], &mut hashes);
     let hash = hashes[0];
     assert!(!q.confirm_write_attached());
-    q.request_seqsigwit_pin(0, hash).unwrap();
+    let err = q.request_seqsigwit_pin(0, hash).unwrap_err();
+    assert!(matches!(err, StoreError::Cancelled(_)), "{err}");
+    assert_eq!(q.seqsigwit_pin_count(), 0);
+    q.publish_seqsigwit_pin(0, hash).unwrap();
     assert_eq!(q.seqsigwit_pin_count(), 1);
     let err = q.request_seqsigwit_unpin(0).unwrap_err();
     assert!(matches!(err, StoreError::Cancelled(_)), "{err}");

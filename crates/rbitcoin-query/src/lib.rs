@@ -2182,7 +2182,9 @@ impl Query {
     }
 
     /// Sidecar first. A below-window file is deleted after that write. A
-    /// failed delete puts the pin back.
+    /// failed delete puts the pin back. This holds the pin map until both
+    /// finish, so another thread cannot observe the pin after the file is
+    /// gone.
     #[doc(hidden)]
     pub fn unpin_seqsigwit_height(&self, height: u32) -> Result<bool, QueryError> {
         if !self.seqsigwit_pin_contains(height) {
@@ -2238,12 +2240,13 @@ impl Query {
             .clone()
     }
 
-    /// IBD applies this on the confirm-write thread. Tip mode calls
-    /// [`Self::publish_seqsigwit_pin`] on the tip-accept thread.
+    /// IBD applies this on the confirm-write thread. With no channel the
+    /// caller is not on that thread, so this does not publish. Tip mode
+    /// runs [`Self::publish_seqsigwit_pin`] on the tip-accept thread.
     #[doc(hidden)]
     pub fn request_seqsigwit_pin(&self, height: u32, hash: [u8; 32]) -> Result<(), QueryError> {
         let Some(tx) = self.confirm_write_sender() else {
-            return self.publish_seqsigwit_pin(height, hash);
+            return Err(StoreError::Cancelled("confirm write stopped"));
         };
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         tx.send(crate::ConfirmWriteMsg::Pin {
