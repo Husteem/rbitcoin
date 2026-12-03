@@ -53,18 +53,20 @@ this node already returns.
 
 A connection accepted on an implicit native Tor listener or an explicit
 `=onion` listener reports `onion` as soon as it appears in `getpeerinfo`,
-including before VERSION. If a loopback connection arrives on a marked
-listener that is also the configured SAM forwarding target, it reports
-`not_publicly_routable`.
-`addr` and `addrbind` still report the TCP source and listening endpoint.
+including before VERSION. For these forwarded Tor connections, `addr` and
+`addrbind` report the TCP source and listening endpoint.
 
 IP peers use Bitcoin Core's connection classes. Private and loopback IPs
 and SOCKS-resolved names with no known IP report `not_publicly_routable`.
 Address gossip filters additional ranges, such as `100::/64`, which reports
 `ipv6` in `getpeerinfo`.
 
-Inbound I2P peers forwarded by SAM appear as loopback TCP peers and report
-`not_publicly_routable`. Outbound I2P peers dialed by destination report `i2p`.
+Native I2P peers report `i2p`, including inbound, ordinary outbound and
+catch-up connections before and after the Bitcoin handshake. `addr` is
+the remote I2P destination and `addrbind` is this connection's local I2P
+destination, each rendered as `{52}.b32.i2p:0`. The SAM router's loopback
+socket is not the peer identity. P2P uses native `STREAM ACCEPT` and does
+not share a Tor forwarding target or require a Bitcoin TCP listener.
 
 A routable IPv6 address with a linked IPv4 address reports `ipv4` even if
 its embedded IPv4 is private. TCP peers from `fc00::/8` report `cjdns` if

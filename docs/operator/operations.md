@@ -253,9 +253,12 @@ clearnet `--external-ip`, a direct outbound clearnet peer is told the IP
 it reports reaching us at, with the listen port. If an external onion
 may share a loopback listener, inbound peers there receive no self-announcement.
 Neither a `getaddr` reply nor `addrv2` relay passes on the
-node's own onions (P2P and wallet), I2P, CJDNS or `--external-ip`
-addresses when a peer gossips them back, nor the last eight peer-reported
-addresses it announced (each at the listen port only).
+node's own onions (P2P and wallet), recognized P2P I2P destinations,
+CJDNS or `--external-ip` addresses when a peer gossips them back, nor the
+last eight peer-reported addresses it announced (each at the listen port
+only). I2P filtering covers currently owned transient P2P destinations and,
+when SAM is configured, the saved persistent P2P identity even with incoming
+disabled. With SAM disabled, that saved identity is not loaded for filtering.
 
 With discovery and P2P listening enabled, rbitcoin announces the first
 configured external onion ahead of its built-in onion on eligible Tor

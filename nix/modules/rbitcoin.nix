@@ -51,7 +51,7 @@ let
   # systemd reads the secret as root and hands the service a private copy,
   # so the file need not be readable by the service user (/run/keys is not).
   sv2SecretCredential = "/run/credentials/rbitcoin.service/sv2-authority";
-  # A v1 listener on a port Tor or I2P inbound forwards to would serve them v1.
+  # A v1 listener on a TCP port Tor forwards to would serve those peers v1.
   v1BindPorts = lib.filter (p: p != null) (
     map whitebindPort (
       lib.filter (
