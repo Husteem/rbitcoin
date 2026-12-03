@@ -187,16 +187,15 @@ fn native_shutdown_wins_over_an_inflight_readiness_publication() {
     entered.recv_timeout(Duration::from_secs(5)).unwrap();
     let (dropping, started) = std::sync::mpsc::sync_channel(0);
     let shutdown = std::thread::spawn(move || {
-        dropping.send(()).unwrap();
+        let reached = rbitcoin_net::i2p_sam::observe_native_shutdown_lock();
+        dropping.send(reached).unwrap();
         drop(keeper);
     });
-    started.recv_timeout(Duration::from_secs(5)).unwrap();
-    // In the old ordering shutdown withdraws before it waits for the
-    // publication lock. The fixed ordering waits before changing readiness.
-    let deadline = Instant::now() + Duration::from_millis(100);
-    while peers.announced_p2p_i2p().is_some() && Instant::now() < deadline {
-        std::thread::yield_now();
-    }
+    started
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .recv_timeout(Duration::from_secs(5))
+        .expect("shutdown reaches the generation lock while publication is paused");
     resume.send(()).unwrap();
     entered.recv_timeout(Duration::from_secs(5)).unwrap();
     shutdown.join().unwrap();

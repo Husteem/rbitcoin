@@ -494,6 +494,18 @@ thread_local! {
         std::sync::mpsc::SyncSender<()>,
         std::sync::mpsc::Receiver<()>,
     )>> = const { std::cell::RefCell::new(None) };
+    static SHUTDOWN_LOCK: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+/// Observe this thread reaching native shutdown's generation lock once.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn observe_native_shutdown_lock() -> std::sync::mpsc::Receiver<()> {
+    let (reached, entered) = std::sync::mpsc::channel();
+    SHUTDOWN_LOCK.with(|slot| *slot.borrow_mut() = Some(reached));
+    entered
 }
 
 /// Pause this thread immediately before and after the next native readiness publication.
@@ -582,6 +594,12 @@ impl I2pKeeper {
 impl NativeSession {
     fn shutdown(self: &Arc<Self>) {
         {
+            #[cfg(debug_assertions)]
+            SHUTDOWN_LOCK.with(|slot| {
+                if let Some(reached) = slot.borrow_mut().take() {
+                    let _ = reached.send(());
+                }
+            });
             let mut generation = self.generation.lock().unwrap_or_else(|e| e.into_inner());
             self.stop.send_replace(true);
             self.peers.set_p2p_i2p_down(true);
