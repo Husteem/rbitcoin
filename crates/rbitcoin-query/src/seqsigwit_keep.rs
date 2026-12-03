@@ -348,15 +348,14 @@ fn locate_slots(
         pread_exact(file, loc_at, &mut buf).map_err(|e| map_pread(path, e))?;
         let mut ps = vec![0u64; n + 1];
         ps[0] = win_start;
-        let any_ovf = buf
-            .chunks_exact(2)
-            .any(|row| u16::from_le_bytes([row[0], row[1]]) == 0);
+        let (rows, _) = buf.as_chunks::<2>();
+        let any_ovf = rows.iter().any(|row| u16::from_le_bytes(*row) == 0);
         if any_ovf && ovf_rows.is_none() {
             ovf_rows = Some(read_ovf(file, path, header)?);
         }
         let ovf = ovf_rows.as_deref().unwrap_or(&[]);
-        for (i, row) in buf.chunks_exact(2).enumerate() {
-            let disk = u16::from_le_bytes([row[0], row[1]]);
+        for (i, row) in rows.iter().enumerate() {
+            let disk = u16::from_le_bytes(*row);
             let strides = if disk == 0 {
                 lookup_ovf(ovf, win_first + i as u64)?
             } else {
@@ -447,7 +446,8 @@ fn read_ovf(file: &File, path: &Path, header: KeepHeader) -> Result<Vec<(u64, u3
     pread_exact(file, at, &mut buf).map_err(|e| map_pread(path, e))?;
     let mut rows = Vec::with_capacity(n);
     let mut prev: Option<u64> = None;
-    for row in buf.chunks_exact(12) {
+    let (packed, _) = buf.as_chunks::<12>();
+    for row in packed {
         let slot = u64::from_le_bytes(row[0..8].try_into().unwrap());
         let strides = u32::from_le_bytes(row[8..12].try_into().unwrap());
         if prev.is_some_and(|p| slot <= p) {
@@ -589,7 +589,8 @@ pub(crate) fn decode_pins(raw: &[u8]) -> Result<PinSet, StoreError> {
     }
     let mut pins = PinSet::default();
     let mut prev: Option<u32> = None;
-    for row in raw[PIN_HEADER as usize..].chunks_exact(PIN_ROW as usize) {
+    let (packed, _) = raw[PIN_HEADER as usize..].as_chunks::<{ PIN_ROW as usize }>();
+    for row in packed {
         let height = u32::from_le_bytes(row[0..4].try_into().unwrap());
         if row[4..8] != [0u8; 4] {
             return Err(StoreError::Corrupt("seqsigwit.pins"));
