@@ -1459,6 +1459,24 @@ fn a_permitted_light_frame_is_charged_to_the_rate_window() {
     });
 }
 
+/// A light frame that fits, with no decode permit left, is charged once and
+/// not decoded.
+#[test]
+fn a_light_frame_with_no_permit_is_charged_once() {
+    rt().block_on(async {
+        let (mut ctx, _, mut body_rx, _) = test_ctx(0);
+        let payload = vec![1u8, 2, 3, 4];
+        let n = payload.len() as u64;
+        assert!(!ctx.on_light(framed(*b"verack\0\0\0\0\0\0", payload)));
+        assert_eq!(ctx.rate.cur_msgs, 1);
+        assert_eq!(ctx.rate.cur_bytes, n);
+        assert!(ctx.light.tasks.is_empty());
+        assert_eq!(ctx.ban_score, 0);
+        assert_eq!(ctx.light_decode.available_permits(), 0);
+        assert!(body_rx.try_recv().is_err(), "no permit is not a ban");
+    });
+}
+
 /// Over budget, the frame is not decoded and its permit stays free. The
 /// failed charge is not repeated. The second strike reaches the disconnect.
 #[test]
@@ -1502,8 +1520,12 @@ fn one_addr_message_cannot_deliver_more_than_the_send_cap() {
             (1, Address::new(&sa, flags))
         })
         .collect();
-    let (_ctx, _, _, mut ctrl_rx) = test_ctx(1);
+    let (_ctx, _, mut body_rx, mut ctrl_rx) = test_ctx(1);
     relay_addr(3, FROM, &_ctx.sinks, &v1);
+    assert!(
+        body_rx.try_recv().is_err(),
+        "an oversized addr is truncated, not banned"
+    );
     expect_addr_prefix(
         &mut ctrl_rx,
         SocketAddr::new(IpAddr::V4(nth(1, 2, 0)), 8333),
@@ -1518,8 +1540,12 @@ fn one_addr_message_cannot_deliver_more_than_the_send_cap() {
             port: 8333,
         })
         .collect();
-    let (_ctx, _, _, mut ctrl_rx) = test_ctx(1);
+    let (_ctx, _, mut body_rx, mut ctrl_rx) = test_ctx(1);
     relay_addrv2(3, FROM, &_ctx.sinks, &v2);
+    assert!(
+        body_rx.try_recv().is_err(),
+        "an oversized addrv2 is truncated, not banned"
+    );
     expect_addr_prefix(
         &mut ctrl_rx,
         SocketAddr::new(IpAddr::V4(nth(3, 4, 0)), 8333),
