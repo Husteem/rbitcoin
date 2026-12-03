@@ -57,20 +57,22 @@ and does not repeat their diffs. Until it merges, the next kill still
 owns the same batch. Do not name a piece `mutants/through-<id>`. The
 batch is every `missed.txt` block with a greater run id, both phases
 of every such run, plus every still-open line the merged through pull
-for that floor lists. A line stays on that list until a later pull
-records it as deleted, already gone, or pinned. A runner shutdown
-(exit 143) does not publish; do not invent those lines from a partial
-job log. `mutants-a` and `mutants-b` share one run id, and `mutants-b`
+for that floor lists, rechecked on current master. A still-open line
+stays in. A closed line stays out only while that disposition still
+holds. A runner shutdown (exit 143) does not publish; do not invent
+those lines from a partial job log. `mutants-a` and `mutants-b` share one run id, and `mutants-b`
 starts only after `mutants-a` has published. A run is ready when that
 workflow run has finished and both jobs succeeded. A successful phase
 with no `missed.txt` block recorded no misses, and that satisfies the
 phase. Do not take a run that is still in progress. A floor recorded
-on phase 1 alone drops phase 2. If `mutants-b` was cancelled or failed
-and left no phase-2 block, the run is not ready. Its phase-1 block
-stays in the batch. Do not open its through pull, and do not let a
-later through pull move the floor past that run id, until a rerun
-publishes phase 2 or the user names a floor. If the user names a floor,
-use that. If no merged kill names a run id, stop and say so.
+on phase 1 alone drops phase 2. If `mutants-b` was cancelled or failed,
+the run is not ready, whether or not it published a phase-2 block.
+Publish runs with `if: always()`, so a partial phase-2 block can land.
+Do not let a later through pull move the floor past that run id until
+a rerun publishes a finished phase 2 or the user names a floor. Its
+phase-1 block stays in the batch. Do not open its through pull on that
+partial log. If the user names a floor, use that. If no merged kill
+names a run id, stop and say so.
 
 Read the lines against current `origin/master`.
 
@@ -102,7 +104,7 @@ The `rev-list` count is how many commits `origin/master` is ahead of
 Walk each `MISSED` line in the batch on the current tree. The kill order and the hand-edit proof are in `TESTING.md`. Two batch rules sit on top of that:
 
 - **Already gone.** The operator text is not in the file. Record it. No edit.
-- A compile error is not a kill. Do not add `#[mutants::skip]`. A line that is still the same word stays `MISSED`.
+- A compile error is not a kill. Do not add `#[mutants::skip]`. A line the suite cannot tell from the original stays `MISSED`. An operator that stays in place is pinned when the restored tree passes and the hand-edited mutant fails.
 
 Group operators one test kills into one slice. Prove each operator.
 
@@ -137,7 +139,9 @@ includes it. Until that pull merges, remaining work is any batch
 line that is not still closed on current master. A deletion or an
 already-gone line stays closed while the operator text stays absent.
 A pinned line stays closed while its test is still on master. A revert
-that puts the text back, or drops the test, opens the line again.
+that puts the text back, or drops the test, opens the line again. The
+next kill rechecks every line that the through pull recorded, not
+only its still-open list.
 
 The test pull names the lines it pins and the count of lines still
 open. The deletion pull names the lines it deletes. Each type pull
