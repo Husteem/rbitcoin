@@ -7489,6 +7489,631 @@ async fn run_feeler_inner_drops_non_version_by_command() {
     res.expect("feeler must ignore non-version frames by command");
 }
 
+fn append_v2_packet(
+    out: &mut Vec<u8>,
+    cipher: &mut bip324::OutboundCipher,
+    plain: &[u8],
+    kind: bip324::PacketType,
+) {
+    let start = out.len();
+    let len = bip324::OutboundCipher::encryption_buffer_len(plain.len());
+    out.resize(start + len, 0);
+    cipher
+        .encrypt(plain, &mut out[start..start + len], kind, None)
+        .expect("encrypt v2 packet");
+}
+
+fn handshake_test_version(addr: SocketAddr, nonce: u64) -> VersionMessage {
+    VersionMessage {
+        version: 70016,
+        services: ServiceFlags::NETWORK,
+        timestamp: 0,
+        receiver: Address::new(&addr, ServiceFlags::NONE),
+        sender: Address::new(&addr, ServiceFlags::NONE),
+        nonce,
+        user_agent: "/rbitcoin:test/".into(),
+        start_height: 0,
+        relay: true,
+    }
+}
+
+async fn write_v2_large_flood(
+    mut cipher: bip324::OutboundCipher,
+    mut raw_w: impl tokio::io::AsyncWrite + Unpin,
+    plain: Vec<u8>,
+    kind: bip324::PacketType,
+    count: usize,
+    tail: Option<Vec<u8>>,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let mut packet = vec![0u8; bip324::OutboundCipher::encryption_buffer_len(plain.len())];
+    for _ in 0..count {
+        cipher
+            .encrypt(&plain, &mut packet, kind, None)
+            .expect("encrypt large packet");
+        if raw_w.write_all(&packet).await.is_err() {
+            return;
+        }
+    }
+    if let Some(tail_plain) = tail {
+        let mut tail_pkt =
+            vec![0u8; bip324::OutboundCipher::encryption_buffer_len(tail_plain.len())];
+        cipher
+            .encrypt(
+                &tail_plain,
+                &mut tail_pkt,
+                bip324::PacketType::Genuine,
+                None,
+            )
+            .expect("encrypt tail packet");
+        let _ = raw_w.write_all(&tail_pkt).await;
+    }
+    let _ = raw_w.flush().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_handshake_accepts_small_decoys_and_rejects_decoy_floods() {
+    use bip324::PacketType;
+    use rbitcoin_net::peer_dos::DEFAULT_MAX_MSGS_PER_SEC;
+    use rbitcoin_net::v2::{encode_v2_contents, open_v2, read_v2_frame};
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let bind_addr = listener.local_addr().expect("addr");
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let ver = handshake_test_version(bind_addr, 71);
+    let ver_bytes = encode_v2_contents(NetworkMessage::Version(ver)).expect("encode version");
+    let wtxid_bytes = encode_v2_contents(NetworkMessage::WtxidRelay).expect("encode wtxidrelay");
+    let addrv2_bytes = encode_v2_contents(NetworkMessage::SendAddrV2).expect("encode sendaddrv2");
+    let verack_bytes = encode_v2_contents(NetworkMessage::Verack).expect("encode verack");
+
+    let client = TcpStream::connect(bind_addr).await.expect("connect");
+    let (server, their) = listener.accept().await.expect("accept");
+    let peers_ok = Arc::clone(&peers);
+    let ok_task = tokio::spawn(async move {
+        inbound_connect_and_handshake(
+            server,
+            Magic::REGTEST,
+            bind_addr,
+            their,
+            0,
+            "/rbitcoin:test/",
+            &peers_ok,
+            bind_addr,
+        )
+        .await
+    });
+    let (mut r, w, _, _) = open_v2(client, Magic::REGTEST, false)
+        .await
+        .expect("client open_v2");
+    let (mut cipher, mut raw_w) = w.into_inner();
+    let mut pre_ver = Vec::new();
+    for _ in 0..5 {
+        append_v2_packet(&mut pre_ver, &mut cipher, &[0u8; 16], PacketType::Decoy);
+    }
+    append_v2_packet(&mut pre_ver, &mut cipher, &ver_bytes, PacketType::Genuine);
+    raw_w.write_all(&pre_ver).await.expect("write pre-version");
+    raw_w.flush().await.expect("flush pre-version");
+    loop {
+        let frame = read_v2_frame(&mut r, Magic::REGTEST)
+            .await
+            .expect("server handshake frame");
+        if framed_cmd(&frame) == "verack" {
+            break;
+        }
+    }
+    let mut pre_verack = Vec::new();
+    for _ in 0..5 {
+        append_v2_packet(&mut pre_verack, &mut cipher, &[0u8; 16], PacketType::Decoy);
+    }
+    append_v2_packet(
+        &mut pre_verack,
+        &mut cipher,
+        &wtxid_bytes,
+        PacketType::Genuine,
+    );
+    append_v2_packet(
+        &mut pre_verack,
+        &mut cipher,
+        &addrv2_bytes,
+        PacketType::Genuine,
+    );
+    append_v2_packet(
+        &mut pre_verack,
+        &mut cipher,
+        &verack_bytes,
+        PacketType::Genuine,
+    );
+    raw_w
+        .write_all(&pre_verack)
+        .await
+        .expect("write pre-verack");
+    raw_w.flush().await.expect("flush pre-verack");
+    let (got_ver, _, _, _, sess) = ok_task
+        .await
+        .expect("ok join")
+        .expect("ordinary handshake with small decoys must succeed");
+    assert_eq!(got_ver.nonce, 71);
+    assert!(sess.wtxid_relay());
+    assert!(sess.wants_addrv2());
+    peers.unregister(sess.id);
+
+    let msg_attacker = SocketAddr::from(([203, 0, 113, 10], 41001));
+    let client = TcpStream::connect(bind_addr).await.expect("connect");
+    let (server, _) = listener.accept().await.expect("accept");
+    let peers_msg = Arc::clone(&peers);
+    let server_task = tokio::spawn(async move {
+        inbound_connect_and_handshake(
+            server,
+            Magic::REGTEST,
+            bind_addr,
+            msg_attacker,
+            0,
+            "/rbitcoin:test/",
+            &peers_msg,
+            bind_addr,
+        )
+        .await
+    });
+    let (_r, w, _, _) = open_v2(client, Magic::REGTEST, false)
+        .await
+        .expect("client open_v2");
+    let (mut cipher, mut raw_w) = w.into_inner();
+    let mut flood = Vec::new();
+    for _ in 0..(DEFAULT_MAX_MSGS_PER_SEC + 100) {
+        append_v2_packet(&mut flood, &mut cipher, &[0u8; 1], PacketType::Decoy);
+    }
+    append_v2_packet(&mut flood, &mut cipher, &ver_bytes, PacketType::Genuine);
+    append_v2_packet(&mut flood, &mut cipher, &verack_bytes, PacketType::Genuine);
+    let writer = tokio::spawn(async move {
+        let _ = raw_w.write_all(&flood).await;
+        let _ = raw_w.flush().await;
+    });
+    let res = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("decoy message flood must disconnect promptly")
+        .expect("server join");
+    let _ = writer.await;
+    assert!(
+        matches!(res, Err(NetError::Protocol("peer misbehavior threshold"))),
+        "expected misbehavior threshold on decoy message flood, got {:?}",
+        res.err()
+    );
+    assert!(
+        peers.inbound_discouraged(SocketAddr::from(([203, 0, 113, 10], 49999)), bind_addr),
+        "decoy flood hitting misbehavior threshold must discourage the address"
+    );
+
+    let byte_attacker = SocketAddr::from(([203, 0, 113, 11], 41001));
+    let client = TcpStream::connect(bind_addr).await.expect("connect");
+    let (server, _) = listener.accept().await.expect("accept");
+    let peers_byte = Arc::clone(&peers);
+    let server_task = tokio::spawn(async move {
+        inbound_connect_and_handshake(
+            server,
+            Magic::REGTEST,
+            bind_addr,
+            byte_attacker,
+            0,
+            "/rbitcoin:test/",
+            &peers_byte,
+            bind_addr,
+        )
+        .await
+    });
+    let (_r, w, _, _) = open_v2(client, Magic::REGTEST, false)
+        .await
+        .expect("client open_v2");
+    let (mut cipher, mut raw_w) = w.into_inner();
+    let mut first = Vec::new();
+    append_v2_packet(&mut first, &mut cipher, &ver_bytes, PacketType::Genuine);
+    raw_w.write_all(&first).await.expect("write version");
+    raw_w.flush().await.expect("flush version");
+    let writer = tokio::spawn(write_v2_large_flood(
+        cipher,
+        raw_w,
+        vec![0u8; 3_900_000],
+        PacketType::Decoy,
+        8,
+        Some(verack_bytes),
+    ));
+    let res = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("decoy byte flood must disconnect promptly")
+        .expect("server join");
+    let _ = writer.await;
+    assert!(
+        matches!(res, Err(NetError::Protocol("peer misbehavior threshold"))),
+        "expected misbehavior threshold on decoy byte flood, got {:?}",
+        res.err()
+    );
+    assert!(
+        peers.inbound_discouraged(SocketAddr::from(([203, 0, 113, 11], 49999)), bind_addr),
+        "decoy byte flood hitting misbehavior threshold must discourage the address"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_handshake_rejects_pre_verack_frame_floods_and_tracks_strikes() {
+    use bip324::PacketType;
+    use bitcoin::p2p::message::CommandString;
+    use rbitcoin_net::peer_dos::DEFAULT_MAX_MSGS_PER_SEC;
+    use rbitcoin_net::v2::{encode_v2_contents, open_v2};
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let bind_addr = listener.local_addr().expect("addr");
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    peers.set_mock_now(1_700_000_500);
+    let ver = handshake_test_version(bind_addr, 72);
+    let ver_bytes = encode_v2_contents(NetworkMessage::Version(ver)).expect("encode version");
+    let ping_bytes = encode_v2_contents(NetworkMessage::Ping(1)).expect("encode ping");
+    let wtxid_bytes = encode_v2_contents(NetworkMessage::WtxidRelay).expect("encode wtxidrelay");
+    let verack_bytes = encode_v2_contents(NetworkMessage::Verack).expect("encode verack");
+
+    async fn run_pre_version_flood(
+        listener: &tokio::net::TcpListener,
+        bind_addr: SocketAddr,
+        peers: &Arc<rbitcoin_net::peers::PeerHub>,
+        their: SocketAddr,
+        ping_bytes: &[u8],
+        ver_bytes: &[u8],
+        verack_bytes: &[u8],
+    ) -> Result<
+        (
+            VersionMessage,
+            rbitcoin_net::v1::PeerReader,
+            rbitcoin_net::v1::PeerWriter,
+            std::net::TcpStream,
+            Arc<rbitcoin_net::peers::LivePeer>,
+        ),
+        NetError,
+    > {
+        use bip324::PacketType;
+        use rbitcoin_net::peer_dos::DEFAULT_MAX_MSGS_PER_SEC;
+        use rbitcoin_net::v2::open_v2;
+        use tokio::io::AsyncWriteExt;
+
+        let client = TcpStream::connect(bind_addr).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        let peers = Arc::clone(peers);
+        let server_task = tokio::spawn(async move {
+            inbound_connect_and_handshake(
+                server,
+                Magic::REGTEST,
+                bind_addr,
+                their,
+                0,
+                "/rbitcoin:test/",
+                &peers,
+                bind_addr,
+            )
+            .await
+        });
+        let (_r, w, _, _) = open_v2(client, Magic::REGTEST, false)
+            .await
+            .expect("client open_v2");
+        let (mut cipher, mut raw_w) = w.into_inner();
+        let mut flood = Vec::new();
+        for _ in 0..(DEFAULT_MAX_MSGS_PER_SEC + 100) {
+            append_v2_packet(&mut flood, &mut cipher, ping_bytes, PacketType::Genuine);
+        }
+        append_v2_packet(&mut flood, &mut cipher, ver_bytes, PacketType::Genuine);
+        append_v2_packet(&mut flood, &mut cipher, verack_bytes, PacketType::Genuine);
+        let writer = tokio::spawn(async move {
+            let _ = raw_w.write_all(&flood).await;
+            let _ = raw_w.flush().await;
+        });
+        let res = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("pre-version flood must disconnect promptly")
+            .expect("server join");
+        let _ = writer.await;
+        res
+    }
+
+    let repeat_1 = SocketAddr::from(([203, 0, 113, 20], 41001));
+    let repeat_2 = SocketAddr::from(([203, 0, 113, 20], 41002));
+    let first = run_pre_version_flood(
+        &listener,
+        bind_addr,
+        &peers,
+        repeat_1,
+        &ping_bytes,
+        &ver_bytes,
+        &verack_bytes,
+    )
+    .await;
+    assert!(
+        matches!(first, Err(NetError::Protocol("peer rate limit"))),
+        "first pre-version frame flood must return peer rate limit, got {:?}",
+        first.err()
+    );
+    assert!(
+        !peers.inbound_discouraged(repeat_2, bind_addr),
+        "first rate-limit strike must not immediately discourage"
+    );
+    let second = run_pre_version_flood(
+        &listener,
+        bind_addr,
+        &peers,
+        repeat_2,
+        &ping_bytes,
+        &ver_bytes,
+        &verack_bytes,
+    )
+    .await;
+    assert!(
+        matches!(
+            second,
+            Err(NetError::Protocol("peer misbehavior threshold"))
+        ),
+        "second pre-version frame flood must escalate to threshold, got {:?}",
+        second.err()
+    );
+    assert!(
+        peers.inbound_discouraged(repeat_1, bind_addr),
+        "second rate-limit disconnect within window must discourage"
+    );
+
+    let client = TcpStream::connect(bind_addr).await.expect("connect");
+    let (server, their) = listener.accept().await.expect("accept");
+    let peers_wtxid = Arc::clone(&peers);
+    let server_task = tokio::spawn(async move {
+        inbound_connect_and_handshake(
+            server,
+            Magic::REGTEST,
+            bind_addr,
+            their,
+            0,
+            "/rbitcoin:test/",
+            &peers_wtxid,
+            bind_addr,
+        )
+        .await
+    });
+    let (_r, w, _, _) = open_v2(client, Magic::REGTEST, false)
+        .await
+        .expect("client open_v2");
+    let (mut cipher, mut raw_w) = w.into_inner();
+    let mut flood = Vec::new();
+    append_v2_packet(&mut flood, &mut cipher, &ver_bytes, PacketType::Genuine);
+    for _ in 0..(DEFAULT_MAX_MSGS_PER_SEC + 100) {
+        append_v2_packet(&mut flood, &mut cipher, &wtxid_bytes, PacketType::Genuine);
+    }
+    append_v2_packet(&mut flood, &mut cipher, &verack_bytes, PacketType::Genuine);
+    let writer = tokio::spawn(async move {
+        let _ = raw_w.write_all(&flood).await;
+        let _ = raw_w.flush().await;
+    });
+    let res = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("pre-verack wtxidrelay flood must disconnect promptly")
+        .expect("server join");
+    let _ = writer.await;
+    assert!(
+        matches!(res, Err(NetError::Protocol("peer rate limit"))),
+        "expected peer rate limit on pre-verack wtxidrelay flood, got {:?}",
+        res.err()
+    );
+
+    let client = TcpStream::connect(bind_addr).await.expect("connect");
+    let (server, their) = listener.accept().await.expect("accept");
+    let peers_bytes = Arc::clone(&peers);
+    let server_task = tokio::spawn(async move {
+        inbound_connect_and_handshake(
+            server,
+            Magic::REGTEST,
+            bind_addr,
+            their,
+            0,
+            "/rbitcoin:test/",
+            &peers_bytes,
+            bind_addr,
+        )
+        .await
+    });
+    let (_r, w, _, _) = open_v2(client, Magic::REGTEST, false)
+        .await
+        .expect("client open_v2");
+    let (mut cipher, mut raw_w) = w.into_inner();
+    let mut first = Vec::new();
+    append_v2_packet(&mut first, &mut cipher, &ver_bytes, PacketType::Genuine);
+    raw_w.write_all(&first).await.expect("write version");
+    raw_w.flush().await.expect("flush version");
+    let big_unknown = encode_v2_contents(NetworkMessage::Unknown {
+        command: CommandString::try_from_static("junk").expect("junk"),
+        payload: vec![0u8; 3_900_000],
+    })
+    .expect("encode junk");
+    let writer = tokio::spawn(write_v2_large_flood(
+        cipher,
+        raw_w,
+        big_unknown,
+        PacketType::Genuine,
+        8,
+        Some(verack_bytes.clone()),
+    ));
+    let res = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("pre-verack byte flood must disconnect promptly")
+        .expect("server join");
+    let _ = writer.await;
+    assert!(
+        matches!(res, Err(NetError::Protocol("peer rate limit"))),
+        "expected peer rate limit on pre-verack byte flood, got {:?}",
+        res.err()
+    );
+
+    let noban_1 = SocketAddr::from(([203, 0, 113, 21], 41001));
+    let noban_2 = SocketAddr::from(([203, 0, 113, 21], 41002));
+    peers.set_noban(true);
+    let exempt_res = run_pre_version_flood(
+        &listener,
+        bind_addr,
+        &peers,
+        noban_1,
+        &ping_bytes,
+        &ver_bytes,
+        &verack_bytes,
+    )
+    .await;
+    peers.set_noban(false);
+    assert!(
+        matches!(exempt_res, Err(NetError::Protocol("peer rate limit"))),
+        "noban flood still disconnects, got {:?}",
+        exempt_res.err()
+    );
+    let follow_up = run_pre_version_flood(
+        &listener,
+        bind_addr,
+        &peers,
+        noban_2,
+        &ping_bytes,
+        &ver_bytes,
+        &verack_bytes,
+    )
+    .await;
+    assert!(
+        matches!(follow_up, Err(NetError::Protocol("peer rate limit"))),
+        "noban overflow must leave no strike for a later peer, got {:?}",
+        follow_up.err()
+    );
+    assert!(!peers.inbound_discouraged(noban_1, bind_addr));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outbound_handshake_and_feeler_reject_decoy_and_frame_floods() {
+    use bip324::PacketType;
+    use rbitcoin_net::peer_dos::DEFAULT_MAX_MSGS_PER_SEC;
+    use rbitcoin_net::v2::{encode_v2_contents, open_v2, read_v2_frame};
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let bind_addr = listener.local_addr().expect("addr");
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let ver = handshake_test_version(bind_addr, 73);
+    let ver_bytes = encode_v2_contents(NetworkMessage::Version(ver)).expect("encode version");
+    let ping_bytes = encode_v2_contents(NetworkMessage::Ping(2)).expect("encode ping");
+    let verack_bytes = encode_v2_contents(NetworkMessage::Verack).expect("encode verack");
+
+    let outbound_peer = SocketAddr::from(([203, 0, 113, 30], 8333));
+    let provisional = peers.register_connecting(
+        outbound_peer,
+        bind_addr,
+        false,
+        rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
+    );
+    let client = TcpStream::connect(bind_addr).await.expect("connect");
+    let (server, _) = listener.accept().await.expect("accept");
+    let ver_b = ver_bytes.clone();
+    let verack_b = verack_bytes.clone();
+    let responder = tokio::spawn(async move {
+        let (mut r, w, _, _) = open_v2(server, Magic::REGTEST, true)
+            .await
+            .expect("responder open_v2");
+        let _ = read_v2_frame(&mut r, Magic::REGTEST).await;
+        let (mut cipher, mut raw_w) = w.into_inner();
+        let mut flood = Vec::new();
+        for _ in 0..(DEFAULT_MAX_MSGS_PER_SEC + 100) {
+            append_v2_packet(&mut flood, &mut cipher, &[0u8; 1], PacketType::Decoy);
+        }
+        append_v2_packet(&mut flood, &mut cipher, &ver_b, PacketType::Genuine);
+        append_v2_packet(&mut flood, &mut cipher, &verack_b, PacketType::Genuine);
+        let _ = raw_w.write_all(&flood).await;
+        let _ = raw_w.flush().await;
+        (r, raw_w)
+    });
+    let out_res = tokio::time::timeout(
+        Duration::from_secs(5),
+        connect_and_handshake(
+            client,
+            Magic::REGTEST,
+            bind_addr,
+            outbound_peer,
+            0,
+            false,
+            "/rbitcoin:test/",
+            HandshakePolicy {
+                hub: None,
+                peers: Some(peers.as_ref()),
+                session: Some(provisional.as_ref()),
+                conn_type: rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
+            },
+        ),
+    )
+    .await
+    .expect("outbound decoy flood must disconnect promptly");
+    let _keep = responder.await;
+    peers.unregister(provisional.id);
+    assert!(
+        matches!(
+            out_res,
+            Err(NetError::Protocol("peer misbehavior threshold"))
+        ),
+        "expected misbehavior threshold on outbound decoy flood, got {:?}",
+        out_res.err()
+    );
+    assert!(
+        peers.net_discouraged(rbitcoin_net::NetAddr::Ip(outbound_peer)),
+        "outbound decoy flood must discourage the dialed address"
+    );
+
+    for (send_decoy, expect_err) in [
+        (true, "peer misbehavior threshold"),
+        (false, "peer rate limit"),
+    ] {
+        let client = TcpStream::connect(bind_addr).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        let ver_b = ver_bytes.clone();
+        let ping_b = ping_bytes.clone();
+        let responder = tokio::spawn(async move {
+            let (mut r, w, _, _) = open_v2(server, Magic::REGTEST, true)
+                .await
+                .expect("responder open_v2");
+            let _ = read_v2_frame(&mut r, Magic::REGTEST).await;
+            let (mut cipher, mut raw_w) = w.into_inner();
+            let mut flood = Vec::new();
+            for _ in 0..(DEFAULT_MAX_MSGS_PER_SEC + 100) {
+                if send_decoy {
+                    append_v2_packet(&mut flood, &mut cipher, &[0u8; 1], PacketType::Decoy);
+                } else {
+                    append_v2_packet(&mut flood, &mut cipher, &ping_b, PacketType::Genuine);
+                }
+            }
+            append_v2_packet(&mut flood, &mut cipher, &ver_b, PacketType::Genuine);
+            let _ = raw_w.write_all(&flood).await;
+            let _ = raw_w.flush().await;
+        });
+        let feeler_res = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_feeler_inner(
+                client,
+                Magic::REGTEST,
+                bind_addr,
+                bind_addr,
+                0,
+                "/rbitcoin:test/",
+                peers.as_ref(),
+            ),
+        )
+        .await
+        .expect("feeler flood must disconnect promptly");
+        let _ = responder.await;
+        assert!(
+            matches!(feeler_res, Err(NetError::Protocol(msg)) if msg == expect_err),
+            "expected {expect_err} on feeler flood (decoy={send_decoy}), got {feeler_res:?}"
+        );
+    }
+}
+
 /// GetData witness bytes must leave the writer before a queued header flood.
 #[test]
 fn outbound_write_batch_sends_getdata_before_headers() {
@@ -13952,17 +14577,52 @@ mod peer_session_pins {
         }
     }
 
-    struct Queued(std::collections::VecDeque<rbitcoin_net::codec::FramedMessage>);
+    enum QueuedInput {
+        Frame(rbitcoin_net::codec::FramedMessage),
+        Decoy(usize),
+    }
+
+    struct Queued(std::collections::VecDeque<QueuedInput>);
+
+    impl Queued {
+        fn frames(frames: Vec<rbitcoin_net::codec::FramedMessage>) -> Self {
+            Self(frames.into_iter().map(QueuedInput::Frame).collect())
+        }
+    }
 
     impl rbitcoin_net::v1::FrameRead for Queued {
-        fn read_frame(
+        fn read_frame<D>(
             &mut self,
             _magic: bitcoin::p2p::Magic,
+            mut on_decoy: D,
         ) -> impl std::future::Future<
             Output = Result<rbitcoin_net::codec::FramedMessage, rbitcoin_net::error::NetError>,
-        > + Send {
-            let next = self.0.pop_front();
-            async move { next.ok_or(rbitcoin_net::error::NetError::Protocol("eof")) }
+        > + Send
+        where
+            D: FnMut(usize) -> Result<(), rbitcoin_net::error::NetError> + Send,
+        {
+            let mut next = Ok(None);
+            while let Some(item) = self.0.pop_front() {
+                match item {
+                    QueuedInput::Decoy(n) => {
+                        if let Err(e) = on_decoy(n) {
+                            next = Err(e);
+                            break;
+                        }
+                    }
+                    QueuedInput::Frame(frame) => {
+                        next = Ok(Some(frame));
+                        break;
+                    }
+                }
+            }
+            async move {
+                match next {
+                    Ok(Some(frame)) => Ok(frame),
+                    Ok(None) => Err(rbitcoin_net::error::NetError::Protocol("eof")),
+                    Err(e) => Err(e),
+                }
+            }
         }
     }
 
@@ -13981,24 +14641,20 @@ mod peer_session_pins {
             .enable_all()
             .build()
             .unwrap();
-        let mut ok = Queued(
-            vec![frame_for(NetworkMessage::Version(version_at(
-                MIN_PEER_PROTO_VERSION as u32,
-            )))]
-            .into(),
-        );
+        let mut ok = Queued::frames(vec![frame_for(NetworkMessage::Version(version_at(
+            MIN_PEER_PROTO_VERSION as u32,
+        )))]);
+        let mut rate = HandshakeRate::default_limits();
         let got = rt
-            .block_on(read_peer_version(&mut ok, magic, &policy))
+            .block_on(read_peer_version(&mut ok, magic, &policy, &mut rate))
             .expect("minimum version");
         assert_eq!(got.version, MIN_PEER_PROTO_VERSION as u32);
-        let mut old = Queued(
-            vec![frame_for(NetworkMessage::Version(version_at(
-                (MIN_PEER_PROTO_VERSION - 1) as u32,
-            )))]
-            .into(),
-        );
+        let mut old = Queued::frames(vec![frame_for(NetworkMessage::Version(version_at(
+            (MIN_PEER_PROTO_VERSION - 1) as u32,
+        )))]);
+        let mut old_rate = HandshakeRate::default_limits();
         let err = rt
-            .block_on(read_peer_version(&mut old, magic, &policy))
+            .block_on(read_peer_version(&mut old, magic, &policy, &mut old_rate))
             .expect_err("below the minimum");
         assert!(matches!(
             err,
@@ -14010,24 +14666,100 @@ mod peer_session_pins {
     #[test]
     fn peer_hs_wtxid_then_verack_finishes() {
         let magic = bitcoin::p2p::Magic::from(bitcoin::Network::Regtest);
-        let mut reader = Queued(
-            vec![
-                frame_for(NetworkMessage::WtxidRelay),
-                frame_for(NetworkMessage::Verack),
-            ]
-            .into(),
-        );
+        let mut reader = Queued::frames(vec![
+            frame_for(NetworkMessage::WtxidRelay),
+            frame_for(NetworkMessage::Verack),
+        ]);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
+        let mut rate = HandshakeRate::default_limits();
         rt.block_on(wait_peer_verack(
             &mut reader,
             magic,
             &HandshakePolicy::plain(),
             WTXID_RELAY_VERSION,
+            &mut rate,
         ))
         .expect("verack");
+    }
+
+    /// A decoy overflow followed by a genuine frame overflow hits the
+    /// misbehavior threshold in one session, and both the rate window and
+    /// carried ban score survive a successful VERSION into VERACK.
+    #[test]
+    fn peer_hs_shared_rate_escalates_decoy_and_frame_across_phases() {
+        let magic = bitcoin::p2p::Magic::from(bitcoin::Network::Regtest);
+        let peers = PeerHub::new();
+        peers.set_mock_now(1_700_000_600);
+        let bind = std::net::SocketAddr::from(([127, 0, 0, 1], 18444));
+        let their = std::net::SocketAddr::from(([203, 0, 113, 40], 41001));
+        let sess = peers.register_connecting(their, bind, true, PeerConnType::Inbound);
+        let policy = HandshakePolicy {
+            hub: None,
+            peers: Some(peers.as_ref()),
+            session: Some(sess.as_ref()),
+            conn_type: PeerConnType::Inbound,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let mut mixed = Queued(
+            vec![
+                QueuedInput::Decoy(16),
+                QueuedInput::Decoy(16),
+                QueuedInput::Decoy(16),
+                QueuedInput::Frame(frame_for(NetworkMessage::Version(version_at(70016)))),
+            ]
+            .into(),
+        );
+        let mut rate = HandshakeRate::new(rbitcoin_net::peer_dos::PeerRateLimiter::new(2, 10_000));
+        let err = rt
+            .block_on(read_peer_version(&mut mixed, magic, &policy, &mut rate))
+            .expect_err("decoy overflow + frame overflow must hit threshold");
+        assert!(matches!(
+            err,
+            rbitcoin_net::error::NetError::Protocol("peer misbehavior threshold")
+        ));
+        assert!(peers.inbound_discouraged(their, bind));
+
+        let their_across = std::net::SocketAddr::from(([203, 0, 113, 41], 41001));
+        let sess_across =
+            peers.register_connecting(their_across, bind, true, PeerConnType::Inbound);
+        let policy_across = HandshakePolicy {
+            hub: None,
+            peers: Some(peers.as_ref()),
+            session: Some(sess_across.as_ref()),
+            conn_type: PeerConnType::Inbound,
+        };
+        let ver_frame = frame_for(NetworkMessage::Version(version_at(70016)));
+        let byte_cap = (ver_frame.payload_len() + 64) as u64;
+        let mut across = Queued(
+            vec![
+                QueuedInput::Decoy(byte_cap as usize + 1),
+                QueuedInput::Frame(ver_frame),
+                QueuedInput::Frame(frame_for(NetworkMessage::Verack)),
+            ]
+            .into(),
+        );
+        let mut shared =
+            HandshakeRate::new(rbitcoin_net::peer_dos::PeerRateLimiter::new(1, byte_cap));
+        let err = rt.block_on(async {
+            read_peer_version(&mut across, magic, &policy_across, &mut shared)
+                .await
+                .expect("over-byte decoy scores without filling the 1-message slot for VERSION");
+            wait_peer_verack(&mut across, magic, &policy_across, 70016, &mut shared)
+                .await
+                .expect_err("VERACK past the shared window must combine with the carried ban score")
+        });
+        assert!(matches!(
+            err,
+            rbitcoin_net::error::NetError::Protocol("peer misbehavior threshold")
+        ));
+        assert!(peers.inbound_discouraged(their_across, bind));
     }
 
     /// Expiring the last block ask clears the window.
