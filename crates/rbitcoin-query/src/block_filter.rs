@@ -573,8 +573,8 @@ impl Query {
 
     #[doc(hidden)]
     pub fn block_body_for_filter(&self, hash: &[u8; 32]) -> Result<Option<Block>, QueryError> {
-        if let Some(h) = self.height_of_hash(hash)? {
-            return Ok(Some(self.reconstruct_block_at_height(h)?));
+        if let Some(block) = self.reconstruct_block_by_hash(hash)? {
+            return Ok(Some(block));
         }
         self.reconstruct_archived_block(hash)
     }
