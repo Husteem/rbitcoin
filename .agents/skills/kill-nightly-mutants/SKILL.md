@@ -37,9 +37,17 @@ git log -n 14 --format='%H%x09%cI' FETCH_HEAD -- cursor.json
 ```
 
 ```bash
-gh pr list --repo rbitcoin-org/rbitcoin --state merged --search 'head:mutants/' --limit 30 \
+gh pr list --repo rbitcoin-org/rbitcoin --state merged --search 'head:mutants/through-' --limit 1000 \
+  --json number,headRefName,mergedAt
+gh pr list --repo rbitcoin-org/rbitcoin --state merged --search 'head:mutants/run-' --limit 1000 \
+  --json number,headRefName,mergedAt
+gh pr list --repo rbitcoin-org/rbitcoin --state merged --search 'head:mutants/overnight-' --limit 1000 \
   --json number,headRefName,mergedAt
 ```
+
+Those three queries are the floor names only. A merged piece is not in
+them, so a page of piece pulls cannot hide a through-pull. `--limit 1000`
+pages until that many rows, or until the query is exhausted.
 
 The floor is the greatest Actions run id on a merged head named
 `mutants/through-<id>`, plus the historical names `mutants/run-<id>`
