@@ -23,6 +23,8 @@ use std::sync::{Condvar, Mutex};
 thread_local! {
     static LIE_FILTER_BODY: std::cell::RefCell<Option<Vec<u8>>> =
         const { std::cell::RefCell::new(None) };
+    static LIE_FILTER_HEADER: std::cell::RefCell<Option<FilterHeader>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The next `basic_filter_at` on this thread that finds a row returns `body`.
@@ -32,25 +34,49 @@ pub fn lie_next_basic_filter_body(body: Vec<u8>) {
     LIE_FILTER_BODY.with(|slot| *slot.borrow_mut() = Some(body));
 }
 
+/// The next `basic_filter_at` on this thread that finds a row returns `header`.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn lie_next_basic_filter_header(header: FilterHeader) {
+    LIE_FILTER_HEADER.with(|slot| *slot.borrow_mut() = Some(header));
+}
+
 #[cfg(debug_assertions)]
 fn take_lie_filter_body() -> Option<Vec<u8>> {
     LIE_FILTER_BODY.with(|slot| slot.borrow_mut().take())
 }
 
 #[cfg(debug_assertions)]
+fn take_lie_filter_header() -> Option<FilterHeader> {
+    LIE_FILTER_HEADER.with(|slot| slot.borrow_mut().take())
+}
+
+#[cfg(debug_assertions)]
 fn lie_filter_row(mut row: Option<(Vec<u8>, FilterHeader)>) -> Option<(Vec<u8>, FilterHeader)> {
-    if let Some((body, _)) = row.as_mut() {
+    if let Some((body, header)) = row.as_mut() {
         if let Some(lie) = take_lie_filter_body() {
             *body = lie;
+        }
+        if let Some(lie) = take_lie_filter_header() {
+            *header = lie;
         }
     }
     row
 }
 
 /// Core `getblockfilter` when the index has not reached this block.
-#[doc(hidden)]
 pub const FILTER_STILL_INDEXING: &str =
     "Filter not found. Block filters are still in the process of being indexed.";
+
+/// Outcome of a watermark-only sealed basic filter lookup for one block hash.
+pub enum SealedBasicFilter {
+    /// Sealed row on the active chain verified to belong to the requested hash.
+    Found { body: Vec<u8>, header: FilterHeader },
+    /// Block is on the active chain, but no verified sealed filter row covers it yet.
+    StillIndexing,
+    /// Hash is not on the active chain (unknown, or moved off-chain).
+    NotActive,
+}
 
 /// Stale ancestors a `getblockfilter` rebuild walks back to its best-chain
 /// fork point, the same bound as Esplora's stored-header walk. Each one is
@@ -392,6 +418,35 @@ impl Query {
         self.basic_filter_for_hash_within(hash, MAX_STALE_FILTER_WALK)
     }
 
+    /// Watermark-only sealed basic filter for `hash` on the active chain.
+    ///
+    /// Never rebuilds stale branches or unsealed heights. Verifies both the
+    /// filter index slot and the active `confirmed[height]` slot against
+    /// `hash`'s `header_fk` so a reorg cannot serve another block's filter.
+    pub fn sealed_basic_filter_for_hash(
+        &self,
+        hash: &[u8; 32],
+    ) -> Result<SealedBasicFilter, QueryError> {
+        let Some(view) = self.pin_chain_view_at(hash)? else {
+            return Ok(SealedBasicFilter::NotActive);
+        };
+        let row = match self.basic_filter_at(view.height.0) {
+            Ok(row) => row,
+            Err(StoreError::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        if !view.still_live(self)? || self.height_of_hash(hash)? != Some(view.height) {
+            return Ok(SealedBasicFilter::NotActive);
+        }
+        let Some((body, header)) = row else {
+            return Ok(SealedBasicFilter::StillIndexing);
+        };
+        if self.stored_row_matches_fk(view.height.0, view.header_fk, &body, &header)? {
+            return Ok(SealedBasicFilter::Found { body, header });
+        }
+        Ok(SealedBasicFilter::StillIndexing)
+    }
+
     /// [`Self::basic_filter_for_hash`] rebuilding at most `max_stale` stale
     /// blocks, the requested one included.
     #[doc(hidden)]
@@ -400,32 +455,20 @@ impl Query {
         hash: &[u8; 32],
         max_stale: usize,
     ) -> Result<Option<(Vec<u8>, FilterHeader)>, QueryError> {
-        let mut height = self.height_of_hash(hash)?;
-        if let Some(h) = height {
-            match self.basic_filter_at(h.0) {
-                Ok(Some(row)) => {
-                    // A reload inside the repair can observe a block that
-                    // replaced `h`. That row is not this hash, and the hash
-                    // may have left the best chain during the read.
-                    let now = self.height_of_hash(hash)?;
-                    if now == Some(h) && self.stored_row_is_hash(h.0, hash, &row.0)? {
-                        return Ok(Some(row));
-                    }
-                    height = now;
-                }
-                Ok(None) => {}
-                Err(e) => return Err(e),
-            }
-        }
+        let active = match self.sealed_basic_filter_for_hash(hash)? {
+            SealedBasicFilter::Found { body, header } => return Ok(Some((body, header))),
+            SealedBasicFilter::StillIndexing => true,
+            SealedBasicFilter::NotActive => false,
+        };
         let Some((header_fk, _)) = self.get_header_by_hash(hash)? else {
             return Ok(None);
         };
-        if height.is_none() && !self.store.header_txs.has_body(header_fk)? {
+        if !active && !self.store.header_txs.has_body(header_fk)? {
             return Ok(None);
         }
         // A block off the best chain is itself one of the stale blocks
         // rebuilt. A best-chain block's parent is never stale.
-        let ancestors = if height.is_some() {
+        let ancestors = if active {
             max_stale
         } else {
             max_stale
@@ -445,23 +488,24 @@ impl Query {
         )))
     }
 
-    /// The idx row at `height` still names `hash`, and `body` is that row.
-    fn stored_row_is_hash(
+    /// The idx row at `height` still names `header_fk`, and `body` / `header`
+    /// match that row.
+    fn stored_row_matches_fk(
         &self,
         height: u32,
-        hash: &[u8; 32],
+        header_fk: Fk,
         body: &[u8],
+        header: &FilterHeader,
     ) -> Result<bool, QueryError> {
         let Some(table) = self.block_filter_table() else {
-            return Ok(false);
-        };
-        let Some((fk, _)) = self.get_header_by_hash(hash)? else {
             return Ok(false);
         };
         let Some(slot) = table.slot(Height(height))? else {
             return Ok(false);
         };
-        Ok(slot.header_fk == fk && check_filter_hash(body, &slot).is_ok())
+        Ok(slot.header_fk == header_fk
+            && slot.filter_header == header.to_byte_array()
+            && check_filter_hash(body, &slot).is_ok())
     }
 
     #[cfg(debug_assertions)]
@@ -524,11 +568,12 @@ impl Query {
             if cursor == [0u8; 32] {
                 break FilterHeader::from_byte_array([0u8; 32]);
             }
-            if let Some(h) = self.height_of_hash(&cursor)? {
-                if let Some((_, header)) = self.basic_filter_at(h.0)? {
-                    break header;
+            match self.sealed_basic_filter_for_hash(&cursor)? {
+                SealedBasicFilter::Found { header, .. } => break header,
+                SealedBasicFilter::StillIndexing => {
+                    return Err(StoreError::Rejected(FILTER_STILL_INDEXING));
                 }
-                return Err(StoreError::Rejected(FILTER_STILL_INDEXING));
+                SealedBasicFilter::NotActive => {}
             }
             if !seen.insert(cursor) {
                 return Err(StoreError::Corrupt("invariant: blockfilter header cycle"));
@@ -573,8 +618,8 @@ impl Query {
 
     #[doc(hidden)]
     pub fn block_body_for_filter(&self, hash: &[u8; 32]) -> Result<Option<Block>, QueryError> {
-        if let Some(h) = self.height_of_hash(hash)? {
-            return Ok(Some(self.reconstruct_block_at_height(h)?));
+        if let Some(block) = self.reconstruct_block_by_hash(hash)? {
+            return Ok(Some(block));
         }
         self.reconstruct_archived_block(hash)
     }

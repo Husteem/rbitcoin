@@ -457,12 +457,17 @@ impl Query {
     pub fn reconstruct_archived_block(&self, hash: &[u8; 32]) -> Result<Option<Block>, QueryError> {
         #[cfg(debug_assertions)]
         self.note_reconstruct_archived();
-        if let Some(h) = self.height_of_hash(hash)? {
-            self.require_seqsigwit_at(h)?;
-        }
         let Some((header_fk, rec)) = self.get_header_by_hash(hash)? else {
             return Ok(None);
         };
+        if rec.hash != *hash {
+            return Ok(None);
+        }
+        if let Some(h) = self.height_of_hash(hash)? {
+            if self.store.confirmed.get(h)? == Some(header_fk) {
+                self.require_seqsigwit_at(h)?;
+            }
+        }
         let Some(tx_fks) = self.store.header_txs.get_list(header_fk)? else {
             return Ok(None);
         };
@@ -561,24 +566,42 @@ impl Query {
         Ok(block)
     }
 
-    /// Reconstruct a full wire block at a confirmed height from the relational archive.
-    pub fn reconstruct_block_at_height(&self, height: Height) -> Result<Block, QueryError> {
-        self.require_seqsigwit_at(height)?;
-        let (_fk, rec) = self.header_at_height(height)?.ok_or(StoreError::NotFound)?;
-        let tx_fks = self.block_tx_fks(height)?;
-        let block = self.reconstruct_archived_block_from_parts_cached(rec.clone(), tx_fks, None)?;
-        if block.block_hash().to_byte_array() != rec.hash {
+    fn reconstruct_header_block(
+        &self,
+        header_fk: Fk,
+        rec: HeaderRecord,
+    ) -> Result<Block, QueryError> {
+        let tx_fks = self
+            .store
+            .header_txs
+            .get_list(header_fk)?
+            .ok_or(StoreError::Corrupt("confirmed header missing body list"))?;
+        let expected = rec.hash;
+        let block = self.reconstruct_archived_block_from_parts_cached(rec, tx_fks, None)?;
+        if block.block_hash().to_byte_array() != expected {
             return Err(StoreError::Corrupt("reconstruct hash mismatch"));
         }
         Ok(block)
     }
 
+    /// Reconstruct a full wire block at a confirmed height from the relational archive.
+    pub fn reconstruct_block_at_height(&self, height: Height) -> Result<Block, QueryError> {
+        self.require_seqsigwit_at(height)?;
+        let (header_fk, rec) = self.header_at_height(height)?.ok_or(StoreError::NotFound)?;
+        self.reconstruct_header_block(header_fk, rec)
+    }
+
     /// Reconstruct by block hash if the hash is on the best (confirmed) chain.
     pub fn reconstruct_block_by_hash(&self, hash: &[u8; 32]) -> Result<Option<Block>, QueryError> {
-        match self.height_of_hash(hash)? {
-            None => Ok(None),
-            Some(h) => Ok(Some(self.reconstruct_block_at_height(h)?)),
+        let Some((view, rec)) = self.pin_active_header(hash)? else {
+            return Ok(None);
+        };
+        self.require_seqsigwit_at(view.height)?;
+        let block = self.reconstruct_header_block(view.header_fk, rec)?;
+        if !view.still_live(self)? {
+            return Ok(None);
         }
+        Ok(Some(block))
     }
 
     /// Dense confirm-time econ for a confirmed height, or `None` if any row is unstamped.
@@ -594,7 +617,8 @@ impl Query {
         self.stamped_txstat_header(header_fk, rec)
     }
 
-    fn stamped_txstat_header(
+    /// Dense confirm-time econ for one header, or `None` if any row is unstamped.
+    pub fn stamped_txstat_header(
         &self,
         header_fk: Fk,
         rec: HeaderRecord,
@@ -780,7 +804,11 @@ impl Query {
                 "invariant: stamp txstat block not at height",
             ));
         }
-        let fks = self.block_tx_fks(height)?;
+        let fks = self
+            .store
+            .header_txs
+            .get_list(header_fk)?
+            .ok_or(StoreError::Corrupt("confirmed header missing body list"))?;
         if fks.len() != block.txdata.len() {
             return Err(StoreError::Corrupt("invariant: stamp txstat fk count"));
         }
