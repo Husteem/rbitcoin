@@ -3487,6 +3487,114 @@ fn diversity_table() -> (
     (peers, rows)
 }
 
+/// A dial remains capacity-owned while another thread registers its row.
+/// Both pre-verack and completed handoffs run against the shipped refill.
+#[test]
+fn diversity_capacity_survives_concurrent_registration() {
+    use rbitcoin_net::NetAddr;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{mpsc, Barrier};
+
+    for completed in [true, false] {
+        let (peers, rows) = diversity_table();
+        for p in &rows {
+            p.inflight.lock().unwrap().push(1);
+        }
+        let i2p = NetAddr::I2p {
+            dest: [61; 32],
+            port: 0,
+        };
+        let ipv6: NetAddr = "[2606:4700::1111]:8333".parse().unwrap();
+        let shared = book_of(&[]);
+        shared.lock().unwrap().add_addr(ipv6);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        peers.set_dialer(tx);
+        let cfg = NodeConfig::default();
+        refill_outbound_full_relay(&cfg, &peers, &shared, 16);
+        let start = Arc::new(Barrier::new(2));
+        let registered = Arc::new(Barrier::new(2));
+        let cleaned = Arc::new(Barrier::new(2));
+        let extra_id = Arc::new(AtomicU64::new(0));
+        let (handoff_tx, handoff_rx) = mpsc::channel::<rbitcoin_net::DialRequest>();
+        let worker = {
+            let peers = Arc::clone(&peers);
+            let start = Arc::clone(&start);
+            let registered = Arc::clone(&registered);
+            let cleaned = Arc::clone(&cleaned);
+            let extra_id = Arc::clone(&extra_id);
+            std::thread::spawn(move || {
+                while let Ok(request) = handoff_rx.recv() {
+                    start.wait();
+                    let sock = "0.0.0.0:8333".parse().unwrap();
+                    let extra = peers.register_connecting_net(
+                        sock,
+                        i2p,
+                        sock,
+                        false,
+                        PeerConnType::OutboundFullRelay,
+                    );
+                    extra_id.store(extra.id, Ordering::Relaxed);
+                    let held = if completed {
+                        peers.register_handshaken_net(
+                            &extra,
+                            rbitcoin_net::peers::PeerEndpoint {
+                                addr: sock,
+                                net: i2p,
+                                addrbind: NetAddr::Ip(sock),
+                            },
+                            &version_for(sock),
+                            PeerConnType::OutboundFullRelay,
+                            rbitcoin_net::v2::WireBytes::new(),
+                        );
+                        drop(request);
+                        None
+                    } else {
+                        Some(request)
+                    };
+                    registered.wait();
+                    drop(held);
+                    cleaned.wait();
+                }
+            })
+        };
+        let mut violation = None;
+        for iteration in 0..10_000 {
+            assert!(peers.dial_outbound_full_relay(i2p));
+            handoff_tx.send(rx.try_recv().unwrap()).unwrap();
+            peers.set_mock_now(peers.now_secs() + 86_400);
+            start.wait();
+            refill_outbound_full_relay(&cfg, &peers, &shared, 16);
+            registered.wait();
+            let second = rx.try_recv().ok();
+            let occupancy =
+                peers.live_outbound_full_relay_nets().len() + usize::from(second.is_some());
+            if occupancy > 17 {
+                violation = Some((iteration, occupancy));
+            }
+            peers.unregister(extra_id.load(Ordering::Relaxed));
+            drop(second);
+            cleaned.wait();
+            if violation.is_some() {
+                break;
+            }
+        }
+        drop(handoff_tx);
+        worker.join().unwrap();
+        assert_eq!(
+            violation, None,
+            "completed={completed}: registration granted a second extra"
+        );
+
+        peers.set_mock_now(peers.now_secs() + 86_400);
+        refill_outbound_full_relay(&cfg, &peers, &shared, 16);
+        assert_eq!(
+            rx.try_recv().unwrap().target.to_string(),
+            ipv6.to_string(),
+            "a released allowance must still permit a real probe"
+        );
+    }
+}
+
 /// The shipped refill pass must create room by connecting first. Held setup,
 /// failed setup and a held Bitcoin handshake each leave the old table intact.
 #[test]

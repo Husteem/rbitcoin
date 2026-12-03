@@ -10,6 +10,7 @@ use rbitcoin_ibd::{
 };
 use rbitcoin_log::{debug, info, log_enabled, warn, Category, Level};
 use rbitcoin_net::netaddr::ExternalEndpoint;
+use rbitcoin_net::peers::OutboundSlots;
 use rbitcoin_net::{
     default_port, netgroup_net, sample_reset_serve_perf, socks_dns_seed_dests, AddrMan, AsMap,
     BlockingRegion, ChainHub, Dialer, MempoolHub, NetAddr, OutboundPass, P2PNode, PeerConnType,
@@ -3878,7 +3879,7 @@ pub fn refill_outbound_full_relay(
     if maintenance.prune {
         peers.evict_extra_full_relay(max_out);
     }
-    let slots = outbound_slots(peers);
+    let slots = peers.outbound_slots();
     if slots.live >= max_out {
         if maintenance.probe
             && slots.live == max_out
@@ -3926,7 +3927,7 @@ pub fn stale_follow_replacement(
     evict_id: u64,
     max_out: usize,
 ) -> Vec<NetAddr> {
-    let mut slots = outbound_slots(peers);
+    let mut slots = peers.outbound_slots();
     if slots.live.saturating_add(slots.pending) > max_out {
         return Vec::new();
     }
@@ -3934,58 +3935,6 @@ pub fn stale_follow_replacement(
         slots.represented.retain(|net| *net != evicted.net);
     }
     outbound_full_relay_candidates(shared_peers, 1, &slots)
-}
-
-/// What a full-relay refill or replacement must leave alone.
-struct OutboundSlots {
-    /// Every live session (so a full-relay dial does not stick on an address
-    /// that is already inbound, manual, or addr-fetch) and every in-flight
-    /// dial. None of these is dialed again.
-    busy: Vec<NetAddr>,
-    /// [`rbitcoin_net::PeerHub::outbound_group_nets`].
-    groups: Vec<NetAddr>,
-    represented: Vec<NetAddr>,
-    /// Live outbound full-relay sessions: the quota count.
-    live: usize,
-    /// Completed, non-disconnecting automatic full-relay sessions.
-    successful: usize,
-    /// In-flight dials that are not already a live session.
-    pending: usize,
-}
-
-fn outbound_slots(peers: &rbitcoin_net::PeerHub) -> OutboundSlots {
-    let mut busy = peers.live_outbound_full_relay_nets();
-    let live = busy.len();
-    let rows = peers.live_peers();
-    let successful = rows
-        .iter()
-        .filter(|p| {
-            !p.inbound
-                && p.conn_type == PeerConnType::OutboundFullRelay
-                && p.handshake_complete()
-                && !p.stop.load(Ordering::Relaxed)
-        })
-        .count();
-    for peer in rows {
-        if !busy.contains(&peer.net) {
-            busy.push(peer.net);
-        }
-    }
-    let inflight = peers.in_flight_nets();
-    let pending = inflight.iter().filter(|net| !busy.contains(net)).count();
-    for net in inflight {
-        if !busy.contains(&net) {
-            busy.push(net);
-        }
-    }
-    OutboundSlots {
-        busy,
-        groups: peers.outbound_group_nets(),
-        represented: peers.outbound_network_nets(),
-        live,
-        successful,
-        pending,
-    }
 }
 
 fn outbound_full_relay_candidates(

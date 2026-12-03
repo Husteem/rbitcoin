@@ -2231,6 +2231,27 @@ pub struct OutboundMaintenanceDue {
     pub prune: bool,
 }
 
+/// Coherent peer and dial accounting for automatic full-relay maintenance.
+#[derive(Debug, Default)]
+#[doc(hidden)]
+pub struct OutboundSlots {
+    /// Every live session (so a full-relay dial does not stick on an address
+    /// that is already inbound, manual, or addr-fetch) and every in-flight
+    /// dial. None of these is dialed again.
+    pub busy: Vec<crate::NetAddr>,
+    /// Live full-relay, block-relay and manual netgroups, plus pending dials.
+    pub groups: Vec<crate::NetAddr>,
+    /// Full-relay/manual destinations and pending dials; inbound and block-only
+    /// sessions do not represent a network.
+    pub represented: Vec<crate::NetAddr>,
+    /// Live outbound full-relay sessions: the quota count.
+    pub live: usize,
+    /// Completed, non-disconnecting automatic full-relay sessions.
+    pub successful: usize,
+    /// In-flight dials that are not already a live session.
+    pub pending: usize,
+}
+
 fn next_network_probe(now: u64) -> u64 {
     let mut random = [0; 8];
     getrandom::fill(&mut random).expect("CSPRNG for outbound network probe");
@@ -5130,25 +5151,55 @@ impl PeerHub {
         self.disconnect_id(victim.id).then_some(victim.id)
     }
 
-    /// Destination identities representing full-relay/manual networks.
-    /// Pending dials temporarily suppress duplicate probes; inbound and
-    /// block-only sessions do not satisfy the connectivity objective.
-    pub fn outbound_network_nets(&self) -> Vec<crate::NetAddr> {
-        let mut nets: Vec<_> = self
-            .live_peers()
-            .into_iter()
-            .filter(|p| {
-                !p.inbound
-                    && !p.stop.load(Ordering::Relaxed)
-                    && matches!(
-                        p.conn_type,
-                        PeerConnType::OutboundFullRelay | PeerConnType::Manual
-                    )
-            })
-            .map(|p| p.net)
-            .collect();
-        nets.extend(self.in_flight_nets());
-        nets
+    /// One capacity view across the dial-to-session handoff. The live table
+    /// stays read-locked while pending dials are captured, so a connection
+    /// cannot register and release its dial guard between the two reads.
+    pub fn outbound_slots(&self) -> OutboundSlots {
+        let live = self.live.read().unwrap_or_else(|e| e.into_inner());
+        let dials = self
+            .dials_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut slots = OutboundSlots::default();
+        for peer in live.values() {
+            if !slots.busy.contains(&peer.net) {
+                slots.busy.push(peer.net);
+            }
+            if matches!(
+                peer.conn_type,
+                PeerConnType::OutboundFullRelay | PeerConnType::BlockRelay | PeerConnType::Manual
+            ) {
+                slots.groups.push(peer.net);
+            }
+            if peer.inbound {
+                continue;
+            }
+            if peer.conn_type == PeerConnType::OutboundFullRelay {
+                slots.live += 1;
+                if peer.handshake_complete() && !peer.stop.load(Ordering::Relaxed) {
+                    slots.successful += 1;
+                }
+            }
+            if matches!(
+                peer.conn_type,
+                PeerConnType::OutboundFullRelay | PeerConnType::Manual
+            ) && !peer.stop.load(Ordering::Relaxed)
+            {
+                slots.represented.push(peer.net);
+            }
+        }
+        slots.pending = dials
+            .values()
+            .filter(|dial| !slots.busy.contains(&dial.net))
+            .count();
+        for dial in dials.values() {
+            if !slots.busy.contains(&dial.net) {
+                slots.busy.push(dial.net);
+            }
+            slots.groups.push(dial.net);
+            slots.represented.push(dial.net);
+        }
+        slots
     }
 
     /// Overlay identity of live outbound full-relay peers (exclude for redial).
