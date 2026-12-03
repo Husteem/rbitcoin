@@ -239,14 +239,8 @@ fn archive_phase_stats_cover_plan_and_commit_wall() {
             s.arch_blocks >= 1 || s.arch_prep_assign_ns > 0 || s.arch_prep_stamp_ns > 0,
             "plan noted"
         );
-        assert!(
-            s.arch_write_blocks >= 1 || s.arch_write_total_ns > 0,
-            "commit total"
-        );
-        assert!(
-            s.arch_write_blocks >= 1 || s.arch_write_body_ns > 0,
-            "body put timed"
-        );
+        assert!(s.arch_write_total_ns > 0, "commit total");
+        assert!(s.arch_write_body_ns > 0, "body put timed");
         // Every phase is timed inside the total, so no slack. txstat is
         // timed inside it too but is not part of the phase sum.
         let wsum = s
