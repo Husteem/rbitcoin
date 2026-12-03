@@ -22,7 +22,7 @@ pub const I2P_SUFFIX: &str = ".b32.i2p";
 /// Network label for a peer without a known publicly routable address.
 pub const NOT_PUBLICLY_ROUTABLE: &str = "not_publicly_routable";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OnlyNet {
     Ipv4,
     Ipv6,

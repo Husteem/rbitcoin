@@ -260,14 +260,13 @@ fn ibd_conn_type(connect: &[NetAddr], addr: NetAddr) -> PeerConnType {
 /// Core holds manual connections to no netgroup rule. The rest are ranked
 /// book picks, at most one per netgroup, never in the group of an
 /// `occupied` (live) addr or of a `connect` target in this batch.
-/// `overlay_live` says an onion or I2P slot is alive, so a one-peer batch
-/// stays on clearnet.
+/// `represented` carries the live full-relay/manual destination identities.
 pub async fn dial_batch(
     book: &AddrMan,
     count: usize,
     mut already: HashSet<rbitcoin_net::NetAddr>,
     occupied: &[SocketAddr],
-    overlay_live: bool,
+    represented: &[NetAddr],
     magic: Magic,
     local_addr: SocketAddr,
     tip_h: Option<u32>,
@@ -308,7 +307,7 @@ pub async fn dial_batch(
         count - candidates.len(),
         &book_ex,
         &taken,
-        overlay_live,
+        represented,
     ));
     out.attempted = candidates.clone();
     let mut handles = tokio::task::JoinSet::new();
@@ -574,7 +573,12 @@ pub fn admit_cooldown_fallback(
     live: &HashSet<rbitcoin_net::NetAddr>,
 ) -> Option<rbitcoin_net::NetAddr> {
     if !book
-        .take_dial_candidates_net(1, exclude, occupied, live.iter().any(|a| a.is_overlay()))
+        .take_dial_candidates_net(
+            1,
+            exclude,
+            occupied,
+            &live.iter().copied().collect::<Vec<_>>(),
+        )
         .is_empty()
     {
         return None;

@@ -10,6 +10,7 @@ use rbitcoin_ibd::{
 };
 use rbitcoin_log::{debug, info, log_enabled, warn, Category, Level};
 use rbitcoin_net::netaddr::ExternalEndpoint;
+use rbitcoin_net::peers::OutboundSlots;
 use rbitcoin_net::{
     default_port, netgroup_net, sample_reset_serve_perf, socks_dns_seed_dests, AddrMan, AsMap,
     BlockingRegion, ChainHub, Dialer, MempoolHub, NetAddr, OutboundPass, P2PNode, PeerConnType,
@@ -1891,7 +1892,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 node.peers.note_outbound_pass(OutboundPass::NoSpare);
                 continue;
             };
-            let replacement = stale_follow_replacement(&node.peers, &shared_peers, evict_id);
+            let replacement =
+                stale_follow_replacement(&node.peers, &shared_peers, evict_id, max_out);
             if replacement.is_empty() {
                 node.peers.note_outbound_pass(OutboundPass::NoSpare);
                 continue;
@@ -2382,13 +2384,7 @@ pub async fn wait_for_dialable_targets(
                     *addrman = g.clone();
                 }
             }
-            follow_dial_targets(
-                pinned,
-                addrman,
-                candidate_n,
-                occupied,
-                overlay_outbound_live(occupied),
-            )
+            follow_dial_targets(pinned, addrman, candidate_n, occupied, occupied)
         };
         let targets = sample();
         if !targets.is_empty() {
@@ -3713,25 +3709,17 @@ pub fn outbound_dial_targets(
     if trust_peer {
         pinned.to_vec()
     } else {
-        follow_dial_targets(pinned, book, max, occupied, overlay_outbound_live(occupied))
+        follow_dial_targets(pinned, book, max, occupied, occupied)
     }
 }
 
-/// An onion or I2P net in `occupied` is a live or in-flight outbound: inbound
-/// sessions key by socket and never carry an overlay net.
-fn overlay_outbound_live(occupied: &[rbitcoin_net::NetAddr]) -> bool {
-    occupied.iter().any(|a| a.is_overlay())
-}
-
 /// `--connect` is operator-pinned: no netgroup filter. Otherwise rank + diversity.
-/// `overlay_live` keeps a one-peer batch on clearnet while an onion or I2P
-/// outbound is up.
 pub fn follow_dial_targets(
     connect: &[rbitcoin_net::NetAddr],
     book: &AddrMan,
     max: usize,
     occupied: &[rbitcoin_net::NetAddr],
-    overlay_live: bool,
+    represented: &[NetAddr],
 ) -> Vec<rbitcoin_net::NetAddr> {
     if !connect.is_empty() {
         connect.to_vec()
@@ -3742,7 +3730,7 @@ pub fn follow_dial_targets(
             .copied()
             .filter_map(rbitcoin_net::NetAddr::socket_addr)
             .collect();
-        book.take_dial_candidates_net(max, &exclude, &socks, overlay_live)
+        book.take_dial_candidates_net(max, &exclude, &socks, represented)
     }
 }
 
@@ -3867,7 +3855,9 @@ pub async fn tip_follow_next_wake(
 }
 
 /// Dial `outbound-full-relay` until the live count plus in-flight dials
-/// reaches `max_out`. `--connect` and `--trust-peer` do not use the book.
+/// reaches `max_out`. At targets of at least 16, paced missing-network
+/// maintenance can hold one extra until successful surplus pruning.
+/// `--connect` and `--trust-peer` do not use the book.
 /// `--trusted` (noban) still fills. Stale rotation does not evict that hub:
 /// `outbound_full_relay_rows` is empty while noban is set.
 pub fn refill_outbound_full_relay(
@@ -3880,16 +3870,44 @@ pub fn refill_outbound_full_relay(
         peers.note_outbound_pass(OutboundPass::SkippedPinned);
         return;
     }
-    let slots = outbound_slots(peers);
+    let maintenance =
+        if max_out >= rbitcoin_net::peers::OUTBOUND_DIVERSITY_MIN_FULL_RELAY && !peers.is_noban() {
+            peers.outbound_maintenance_due()
+        } else {
+            rbitcoin_net::peers::OutboundMaintenanceDue::default()
+        };
+    if maintenance.prune {
+        peers.evict_extra_full_relay(max_out);
+    }
+    let slots = peers.outbound_slots();
     if slots.live >= max_out {
+        if maintenance.probe
+            && slots.live == max_out
+            && slots.pending == 0
+            && slots.successful == max_out
+        {
+            let exclude = slots.busy.iter().copied().collect();
+            let groups: Vec<_> = slots
+                .groups
+                .iter()
+                .filter_map(|a| a.socket_addr())
+                .collect();
+            let picked = shared_peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .missing_network_candidate(&exclude, &groups, &slots.represented);
+            if let Some(addr) = picked {
+                queue_outbound_full_relay(peers, shared_peers, &[addr]);
+                return;
+            }
+        }
         peers.note_outbound_pass(OutboundPass::NoSpare);
         return;
     }
     let room = max_out
         .saturating_sub(slots.live)
         .saturating_sub(slots.pending);
-    let overlay_live = overlay_outbound_live(&slots.busy);
-    let picked = outbound_full_relay_candidates(shared_peers, room, &slots, overlay_live);
+    let picked = outbound_full_relay_candidates(shared_peers, room, &slots);
     if picked.is_empty() {
         peers.note_outbound_pass(OutboundPass::NoSpare);
         return;
@@ -3899,66 +3917,30 @@ pub fn refill_outbound_full_relay(
 
 /// One full-relay replacement for the stale-tip rotation, picked before
 /// `evict_id` is disconnected. The evicted net stays excluded, but it does
-/// not count as a live overlay: when it is the only onion or I2P session,
-/// the replacement may take the overlay slot. Its netgroup still counts as
-/// taken, as every outbound peer's does when Core opens its extra outbound.
+/// not count as represented: a replacement on its network may be selected.
+/// Its netgroup stays taken, as when Core opens an extra outbound.
+/// A pending diversity attempt or surplus defers stale rotation.
 #[doc(hidden)]
 pub fn stale_follow_replacement(
     peers: &rbitcoin_net::PeerHub,
     shared_peers: &Arc<std::sync::Mutex<AddrMan>>,
     evict_id: u64,
+    max_out: usize,
 ) -> Vec<NetAddr> {
-    let slots = outbound_slots(peers);
-    let evicted = peers.get(evict_id).map(|p| p.net);
-    let overlay_live = slots
-        .busy
-        .iter()
-        .any(|a| a.is_overlay() && Some(*a) != evicted);
-    outbound_full_relay_candidates(shared_peers, 1, &slots, overlay_live)
-}
-
-/// What a full-relay refill or replacement must leave alone.
-struct OutboundSlots {
-    /// Every live session (so a full-relay dial does not stick on an address
-    /// that is already inbound, manual, or addr-fetch) and every in-flight
-    /// dial. None of these is dialed again.
-    busy: Vec<NetAddr>,
-    /// [`rbitcoin_net::PeerHub::outbound_group_nets`].
-    groups: Vec<NetAddr>,
-    /// Live outbound full-relay sessions: the quota count.
-    live: usize,
-    /// In-flight dials that are not already a live session.
-    pending: usize,
-}
-
-fn outbound_slots(peers: &rbitcoin_net::PeerHub) -> OutboundSlots {
-    let mut busy = peers.live_outbound_full_relay_nets();
-    let live = busy.len();
-    for peer in peers.live_peers() {
-        if !busy.contains(&peer.net) {
-            busy.push(peer.net);
-        }
+    let mut slots = peers.outbound_slots();
+    if slots.live.saturating_add(slots.pending) > max_out {
+        return Vec::new();
     }
-    let inflight = peers.in_flight_nets();
-    let pending = inflight.iter().filter(|net| !busy.contains(net)).count();
-    for net in inflight {
-        if !busy.contains(&net) {
-            busy.push(net);
-        }
+    if let Some(evicted) = peers.get(evict_id) {
+        slots.represented.retain(|net| *net != evicted.net);
     }
-    OutboundSlots {
-        busy,
-        groups: peers.outbound_group_nets(),
-        live,
-        pending,
-    }
+    outbound_full_relay_candidates(shared_peers, 1, &slots)
 }
 
 fn outbound_full_relay_candidates(
     shared_peers: &Arc<std::sync::Mutex<AddrMan>>,
     room: usize,
     slots: &OutboundSlots,
-    overlay_live: bool,
 ) -> Vec<NetAddr> {
     if room == 0 {
         return Vec::new();
@@ -3971,7 +3953,7 @@ fn outbound_full_relay_candidates(
         .filter_map(NetAddr::socket_addr)
         .collect();
     let book = shared_peers.lock().unwrap_or_else(|e| e.into_inner());
-    book.take_dial_candidates_net(room, &exclude, &groups, overlay_live)
+    book.take_dial_candidates_net(room, &exclude, &groups, &slots.represented)
 }
 
 fn queue_outbound_full_relay(

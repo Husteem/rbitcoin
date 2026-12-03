@@ -1018,7 +1018,7 @@ fn dial_batch_exempts_connect_targets_from_the_group_rule() {
         8,
         HashSet::new(),
         &[],
-        false,
+        &[],
         Magic::REGTEST,
         addr(1),
         Some(0),
@@ -1109,7 +1109,7 @@ fn dial_batch_empty_count_or_book() {
         0,
         HashSet::new(),
         &[],
-        false,
+        &[],
         Magic::REGTEST,
         addr(1),
         Some(0),
@@ -1127,7 +1127,7 @@ fn dial_batch_empty_count_or_book() {
         4,
         HashSet::new(),
         &[],
-        false,
+        &[],
         Magic::REGTEST,
         addr(1),
         None,
@@ -1215,7 +1215,7 @@ fn alive_dial_addrs_counts_hub_outbound_sessions() {
     book.add_addr(routable(45, 1, 2));
     book.add_addr(routable(46, 1, 2));
     assert_eq!(
-        book.take_dial_candidates_net(2, &HashSet::new(), &occupied, false),
+        book.take_dial_candidates_net(2, &HashSet::new(), &occupied, &[]),
         vec![routable(46, 1, 2)]
     );
 }
