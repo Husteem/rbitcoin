@@ -4782,6 +4782,117 @@ async fn cmpct_partial_of_a_connected_block_expires_without_an_ask() {
     }
 }
 
+/// `getpeerinfo.inflight` lists a compact partial's height only while it
+/// waits for `blocktxn`. Every way the partial ends takes the height with it,
+/// a fallback full-block `getdata` included (#2259).
+#[tokio::test]
+async fn ended_cmpct_partial_leaves_getpeerinfo_inflight() {
+    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+    let (_dir, hub) = open_tip_announce_hub("cmpct-partial-inflight");
+    let hub = &hub;
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let ends = [
+        "expires",
+        "block arrives",
+        "block already stored",
+        "complete cmpctblock",
+        "blocktxn does not fill",
+        "blocktxn fills an invalid block",
+        "blocktxn fills",
+    ];
+    let mut left = Vec::new();
+    // Each connected block spends the next mature coinbase.
+    let mut spend_height = 1;
+    for (n, end) in (0u16..).zip(ends) {
+        let peer = live_peer(&peers, 18650 + n, 90 + u64::from(n), false);
+        let block = if end == "blocktxn fills an invalid block" {
+            let spend = Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint {
+                        txid: Txid::from_byte_array([0x77; 32]),
+                        vout: 0,
+                    },
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_sat(1_000),
+                    script_pubkey: op_true(),
+                }],
+            };
+            mine_child(hub, 600, vec![spend])
+        } else {
+            tip_child_spending(hub, 600, spend_height)
+        };
+        let hash = block.block_hash();
+        let height = hub.tip_height().unwrap() + 1;
+        let (mut follow, msgs) = cmpct_from_peer(hub, &peer, hb_follow(), &block, true).await;
+        assert!(asks_blocktxn(&msgs), "{end}: a missing tx is asked for");
+        assert_eq!(
+            peer.snapshot(peer.clock_now()).inflight,
+            vec![height],
+            "{end}: the partial is in flight"
+        );
+        let frame = match end {
+            "expires" => {
+                let (out_tx, mut rx) = peer_out_channel();
+                let expired = std::time::Instant::now() + BLOCK_GETDATA_TIMEOUT;
+                maybe_expire_pending_cmpct(hub, &mut follow, Some(&peer), &out_tx, expired)
+                    .unwrap();
+                assert_eq!(getdata_of(&take_msgs(&mut rx)), vec![(hash, false)]);
+                None
+            }
+            "block arrives" => Some(NetworkMessage::Block(block.clone())),
+            "block already stored" => {
+                hub.accept_received_block(block.clone()).unwrap();
+                Some(NetworkMessage::Block(block.clone()))
+            }
+            "complete cmpctblock" => Some(NetworkMessage::CmpctBlock(CmpctBlock {
+                compact_block: HeaderAndShortIds::from_block(&block, 0xbeef, 2, &[0, 1])
+                    .unwrap(),
+            })),
+            "blocktxn does not fill" => Some(NetworkMessage::BlockTxn(BlockTxn {
+                transactions: BlockTransactions {
+                    block_hash: hash,
+                    transactions: Vec::new(),
+                },
+            })),
+            _ => Some(NetworkMessage::BlockTxn(BlockTxn {
+                transactions: BlockTransactions {
+                    block_hash: hash,
+                    transactions: vec![block.txdata[1].clone()],
+                },
+            })),
+        };
+        if let Some(msg) = frame {
+            let (out_tx, _rx) = peer_out_channel();
+            handle_peer_frame(frame_for(msg), hub, &out_tx, &mut follow, Some(&peer))
+                .await
+                .unwrap();
+        }
+        assert!(
+            follow.pending_cmpct.is_empty(),
+            "{end}: the partial is gone"
+        );
+        let connects = matches!(
+            end,
+            "block arrives" | "block already stored" | "complete cmpctblock" | "blocktxn fills"
+        );
+        assert_eq!(hub.is_connected(&hash), connects, "{end}: connected");
+        if connects {
+            spend_height += 1;
+        }
+        let inflight = peer.snapshot(peer.clock_now()).inflight;
+        if !inflight.is_empty() {
+            left.push(format!("{end}: {inflight:?}"));
+        }
+    }
+    assert!(left.is_empty(), "heights left in flight: {left:?}");
+}
+
 /// A parked chain that later connects becomes best known through `inv`, and
 /// an indexed lower block does not replace it. Many items naming that chain
 /// score it once.

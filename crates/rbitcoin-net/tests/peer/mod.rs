@@ -2048,6 +2048,7 @@ async fn blocktxn_for_a_pending_compact_enters_extra_compact() {
             },
             fill: None,
             since: std::time::Instant::now(),
+            height: 0,
         },
     );
     let (out_tx, _out_rx) = peer_out_channel();
@@ -2099,6 +2100,7 @@ async fn held_front_keeps_a_queued_blocktxn_pending() {
             },
             fill: None,
             since: std::time::Instant::now() - BLOCK_GETDATA_TIMEOUT - Duration::from_secs(1),
+            height: 0,
         },
     );
     let (out_tx, mut out_rx) = peer_out_channel();
