@@ -61,11 +61,16 @@ for that floor lists. A line stays on that list until a later pull
 records it as deleted, already gone, or pinned. A runner shutdown
 (exit 143) does not publish; do not invent those lines from a partial
 job log. `mutants-a` and `mutants-b` share one run id, and `mutants-b`
-starts only after `mutants-a` has published. Do not read that run into
-the batch, and do not open its through pull, until the workflow run
-has finished and `missed.txt` has both phase blocks. A floor recorded
-on phase 1 alone drops phase 2. If the user names a floor, use that.
-If no merged kill names a run id, stop and say so.
+starts only after `mutants-a` has published. A run is ready when that
+workflow run has finished and both jobs succeeded. A successful phase
+with no `missed.txt` block recorded no misses, and that satisfies the
+phase. Do not take a run that is still in progress. A floor recorded
+on phase 1 alone drops phase 2. If `mutants-b` was cancelled or failed
+and left no phase-2 block, the run is not ready. Its phase-1 block
+stays in the batch. Do not open its through pull, and do not let a
+later through pull move the floor past that run id, until a rerun
+publishes phase 2 or the user names a floor. If the user names a floor,
+use that. If no merged kill names a run id, stop and say so.
 
 Read the lines against current `origin/master`.
 
@@ -129,9 +134,10 @@ the operator text is not in the file. A test that leaves the text in
 place is pinned, by test name, not already gone. A still-open line
 names the path, the operator, and the run id, and the next kill
 includes it. Until that pull merges, remaining work is any batch
-line that is not still deleted, already gone, or pinned on current
-master. A merged piece that was reverted does not keep its line
-closed: the operator text and the test have to still be on master.
+line that is not still closed on current master. A deletion or an
+already-gone line stays closed while the operator text stays absent.
+A pinned line stays closed while its test is still on master. A revert
+that puts the text back, or drops the test, opens the line again.
 
 The test pull names the lines it pins and the count of lines still
 open. The deletion pull names the lines it deletes. Each type pull
