@@ -4546,18 +4546,36 @@ async fn native_i2p_rpc_precedes_capped_dials_and_durable_tip_restart() {
         cfg.rpc.listen = Some(rpc);
         cfg.max_run_secs = Some(60);
         if durable {
-            let node = spawn_run_p2p(cfg.clone());
+            let electrum = ephemeral_addr();
+            let mut first_start = cfg.clone();
+            first_start.listen.electrum = Some(electrum);
+            let node = spawn_run_p2p(first_start);
             wait_listeners(&[rpc]).await;
             let generated = jsonrpc(rpc, "generatetodescriptor", json!([1, "raw(51)"])).await;
             assert!(generated["error"].is_null(), "{generated}");
+            // Wallet publication waits for the durable SH gate, while RPC
+            // is intentionally available before materialization finishes.
+            let indexed = tokio::time::timeout(Duration::from_secs(15), async {
+                wait_listeners(&[electrum]).await;
+                loop {
+                    let indexes = jsonrpc(rpc, "getindexinfo", json!(["scripthashindex"])).await;
+                    let index = &indexes["result"]["scripthashindex"];
+                    if index["synced"] == true && index["best_block_height"] == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
             stop_run_p2p(rpc, node).await;
+            indexed.expect("the durable scripthash index serves the mined tip before restart");
             cfg.max_run_secs = None;
         }
         let router = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         cfg.listen.i2p_sam = Some(router.local_addr().unwrap());
         cfg.listen.connect =
             vec![rbitcoin_net::i2p_sam::i2p_addr_from_sam_b64(&fake_i2p_destination(2)).unwrap()];
-        let node = spawn_run_p2p(cfg);
+        let node = crate::end_of_ibd::spawn_run_p2p_logs(cfg);
         let (mut control, _) = tokio::time::timeout(Duration::from_secs(5), router.accept())
             .await
             .unwrap()
@@ -4573,11 +4591,19 @@ async fn native_i2p_rpc_precedes_capped_dials_and_durable_tip_restart() {
             .await
             .unwrap();
         wait_listeners(&[rpc]).await;
-        stop_run_p2p(rpc, node).await;
+        let logs = stop_run_p2p_logs(rpc, node).await;
         assert!(
             available.is_ok(),
             "SAM must not block RPC (durable tip={durable})"
         );
+        if durable {
+            assert!(
+                logs.iter()
+                    .any(|(_, line)| line
+                        .contains("durable scripthash head — resume IndexMode::Tip")),
+                "restart must use the durable-head startup path: {logs:?}"
+            );
+        }
     }
 }
 
