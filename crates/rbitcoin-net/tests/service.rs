@@ -1680,3 +1680,131 @@ async fn normal_i2p_outbound_owns_transient_control_through_session_exit() {
     drop(keeper);
     clear_installed();
 }
+
+#[cfg(target_os = "linux")]
+fn outbound_socket_inode(local: std::net::SocketAddr, remote: std::net::SocketAddr) -> String {
+    let encoded = |addr: std::net::SocketAddr| {
+        let std::net::IpAddr::V4(ip) = addr.ip() else {
+            panic!("the fixture uses IPv4 loopback");
+        };
+        format!(
+            "{:08X}:{:04X}",
+            u32::from_ne_bytes(ip.octets()),
+            addr.port()
+        )
+    };
+    let local = encoded(local);
+    let remote = encoded(remote);
+    std::fs::read_to_string("/proc/self/net/tcp")
+        .unwrap()
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            (fields[1] == local && fields[2] == remote).then(|| fields[9].to_owned())
+        })
+        .expect("outbound connection inode")
+}
+
+#[cfg(target_os = "linux")]
+fn owns_socket_inode(inode: &str) -> bool {
+    let target = std::path::PathBuf::from(format!("socket:[{inode}]"));
+    std::fs::read_dir("/proc/self/fd").unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .path()
+            .read_link()
+            .is_ok_and(|link| link == target)
+    })
+}
+
+#[tokio::test]
+async fn cancelled_outbound_preparation_releases_its_row_and_socket() {
+    use crate::i2p_native::local_io;
+    use rbitcoin_net::peer::{connect_and_handshake_timed, HandshakePolicy};
+    use rbitcoin_net::peers::DialTarget;
+    use rbitcoin_net::socks::Dialer;
+
+    let (_dir, query) = rbitcoin_query::testutil::tiny_query_labeled("cancel-outbound");
+    let node = P2PNode::start_outbound_only(
+        query,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        "/rbitcoin:cancel-outbound/".into(),
+        0,
+        Dialer::Direct,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .unwrap();
+    let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = DialTarget::Socket(remote.local_addr().unwrap());
+    let preparing = tokio::spawn(prepare_outbound_session(
+        target.clone(),
+        None,
+        Magic::REGTEST,
+        node.local_addr,
+        node.hub.clone(),
+        node.peers.clone(),
+        node.user_agent.clone(),
+        node.follow_live.clone(),
+        PeerConnType::Manual,
+        Dialer::Direct,
+    ));
+    let (_silent_peer, _) = local_io(remote.accept()).await.unwrap();
+    let row = local_io(async {
+        loop {
+            if let Some(row) = node.peers.snapshot().into_iter().next() {
+                break row;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(!row.handshake_complete);
+    #[cfg(target_os = "linux")]
+    let inode = outbound_socket_inode(
+        row.addrbind.socket_addr().unwrap(),
+        remote.local_addr().unwrap(),
+    );
+    preparing.abort();
+    assert!(matches!(local_io(preparing).await, Err(error) if error.is_cancelled()));
+    assert!(
+        node.peers.get(row.id).is_none(),
+        "cancelled preparation must unregister its provisional peer"
+    );
+    #[cfg(target_os = "linux")]
+    assert!(
+        !owns_socket_inode(&inode),
+        "cancelled socket descriptor leaked"
+    );
+    assert!(!node.peers.is_target_live(&target));
+    assert!(node.peers.in_flight_nets().is_empty());
+
+    assert!(node.peers.dial_outbound_full_relay(target.net_addr()));
+    let (retry, _) = local_io(remote.accept()).await.unwrap();
+    let remote_handshake = local_io(connect_and_handshake_timed(
+        Duration::from_secs(5),
+        retry,
+        Magic::REGTEST,
+        remote.local_addr().unwrap(),
+        node.local_addr,
+        0,
+        true,
+        "/rbitcoin:retry/",
+        HandshakePolicy::plain(),
+    ))
+    .await
+    .unwrap();
+    let completed = local_io(first_handshaken(node.peers.clone(), false))
+        .await
+        .unwrap()
+        .expect("retried peer completes the handshake");
+    assert!(
+        node.peers.is_target_live(&target),
+        "handover retains the peer"
+    );
+    assert!(node.peers.disconnect_id(completed.id));
+    drop(remote_handshake);
+    node.shutdown().await;
+}

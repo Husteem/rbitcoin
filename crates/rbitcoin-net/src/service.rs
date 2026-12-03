@@ -800,6 +800,26 @@ pub const REDIAL_INTERVAL_TEST: Duration = Duration::from_millis(250);
 #[doc(hidden)]
 pub const OUTBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
+struct ProvisionalOutbound<'a> {
+    peers: &'a PeerHub,
+    peer: Option<&'a LivePeer>,
+}
+
+impl ProvisionalOutbound<'_> {
+    fn hand_over(mut self) {
+        self.peer = None;
+    }
+}
+
+impl Drop for ProvisionalOutbound<'_> {
+    fn drop(&mut self) {
+        if let Some(peer) = self.peer {
+            peer.wake_for_disconnect();
+            self.peers.unregister(peer.id);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // call-site args stay unbundled
 pub async fn prepare_outbound_session(
     peer: DialTarget,
@@ -855,9 +875,12 @@ pub async fn prepare_outbound_session(
     let tcp_shutdown = socket.try_clone()?;
     let stream = tokio::net::TcpStream::from_std(socket)?;
     let provisional = peers.register_connecting_endpoint(endpoint.clone(), false, typ);
-    let provisional_id = provisional.id;
+    let registration = ProvisionalOutbound {
+        peers: &peers,
+        peer: Some(&provisional),
+    };
     provisional.attach_tcp_shutdown(tcp_shutdown);
-    let handshake = connect_and_handshake_timed(
+    let (ver, reader, writer, wire, tcp_shutdown) = connect_and_handshake_timed(
         HANDSHAKE_TIMEOUT,
         stream,
         magic,
@@ -873,14 +896,7 @@ pub async fn prepare_outbound_session(
             conn_type: typ,
         },
     )
-    .await;
-    let (ver, reader, writer, wire, tcp_shutdown) = match handshake {
-        Ok(x) => x,
-        Err(e) => {
-            peers.unregister(provisional_id);
-            return Err(e);
-        }
-    };
+    .await?;
     let sess = peers.register_handshaken_net(&provisional, endpoint, &ver, typ, wire);
     sess.attach_tcp_shutdown(tcp_shutdown);
     if let Some(mp) = hub.mempool() {
@@ -888,6 +904,7 @@ pub async fn prepare_outbound_session(
     }
     let id = sess.id;
     follow_live.fetch_add(1, Ordering::SeqCst);
+    registration.hand_over();
     Ok(PreparedOutbound {
         peer_hint,
         magic,
