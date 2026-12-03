@@ -120,6 +120,10 @@ required check. Do not label ordinary PRs.
 Label `nixos-module-runtime` when the NixOS module VM test should run (not
 eval). Poll with `--interest nixos-module-runtime`. It is not a required
 check.
+Label `rust-forward` to run the workspace suite on the channel in
+`rust-forward.toml` (`forward-suite.yml`), and always on the PR that bumps
+that channel. Poll with `--interest forward-suite`. It is not a required
+check.
 
 Bot fetch and push on the operator VM: `~/.config/rbitcoin-grok/HOST.md`.
 
