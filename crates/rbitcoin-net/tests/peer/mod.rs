@@ -12295,6 +12295,7 @@ async fn ping_pong_follows_a_getdata_tail_alone() {
         .push_back(Inventory::WitnessBlock(BlockHash::from_byte_array(
             [9u8; 32],
         )));
+    follow.getdata_msg_left.push_back(1);
     on_ping(&hub, &tx, &mut follow, Some(peer.as_ref()), 21).unwrap();
     assert!(
         rx.try_recv().is_err(),
