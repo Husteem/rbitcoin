@@ -39,11 +39,17 @@ Untagged trees: report against a **git commit** (and binary digest if you built 
 
 ## Reporting a vulnerability
 
-**Contact:** [security@reardencode.com](mailto:security@reardencode.com)
+**Contact:**
 
-Report security issues **privately**. Email that address. Leave the
-public issue tracker, discussions, and pull requests for after a patch
-exists. Private reports cover:
+- Email [security@reardencode.com](mailto:security@reardencode.com).
+- Or open a private
+  [GitHub security advisory](https://github.com/rbitcoin-org/rbitcoin/security/advisories/new)
+  (Security → Report a vulnerability). The report stays private to the
+  maintainers.
+
+Report security issues **privately**, on one of those two paths. Leave
+the public issue tracker, discussions, and public pull requests for
+after a patch exists. Private reports cover:
 
 - a remote, consensus, or data-integrity bug
 - denial of service a remote peer or client can trigger on P2P, RPC,
@@ -153,8 +159,9 @@ consensus/P2P integrity. It **does** mean:
 - Independent review and fuzzing continue. A consensus split on mainnet is
   vanishingly unlikely. Further hardening and signed release binaries are
   what 1.0 is for.
-- Security reports remain welcome and will be handled through
-  [security@reardencode.com](mailto:security@reardencode.com).
+- Security reports remain welcome. Send them to
+  [security@reardencode.com](mailto:security@reardencode.com) or open a
+  private [GitHub security advisory](https://github.com/rbitcoin-org/rbitcoin/security/advisories/new).
 
 ## Non-security bugs
 

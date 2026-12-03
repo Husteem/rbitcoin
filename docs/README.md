@@ -76,7 +76,7 @@ into `AGENTS.md`.
 | [`AGENTS.md`](../AGENTS.md) | Harness-injected agent contract (hard rules + pointers; not a second design book). |
 | `crates/*/AGENTS.md` | Crate index: neighbors, read-first owners, verify command. Owns no facts. |
 | [`COMPAT.md`](../COMPAT.md) | Product surface. |
-| [`SECURITY.md`](../SECURITY.md) | Vulnerability reporting, including remote denial of service. |
+| [`SECURITY.md`](../SECURITY.md) | Vulnerability reporting (email or a private GitHub security advisory), including remote denial of service. |
 | [`CHANGELOG.md`](../CHANGELOG.md) | Published release notes. Unreleased fragments: [`changelog.d/`](../changelog.d/). Process: [`releases.md`](./releases.md). |
 | [`SCHEMA.md`](../SCHEMA.md) | Current on-disk schema (`SCHEMA_VERSION` home). Soft migrate / bump / refuse. |
 | [`SCHEMA_HISTORY.md`](../SCHEMA_HISTORY.md) | Prior versions and migrations. |

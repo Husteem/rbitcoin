@@ -183,9 +183,10 @@ engineering.
 5. Store durability / tip commit: [`docs/crash-recovery.md`](./docs/crash-recovery.md)
    and [`docs/concurrency.md`](./docs/concurrency.md).
 6. Security reports, including a remote denial of service, go through
-   [`SECURITY.md`](./SECURITY.md). Email
-   [security@reardencode.com](mailto:security@reardencode.com) so master
-   and a published line can be patched before the details are public.
+   [`SECURITY.md`](./SECURITY.md): email
+   [security@reardencode.com](mailto:security@reardencode.com), or a
+   private GitHub security advisory. Either path leaves time to patch
+   master and a published line before the details are public.
 7. **Source-code comments are a smell.** A comment that restates *what* the
    next statements do means the code itself is not clear — prefer names,
    types, and structure that read as the algorithm. A comment that restates
@@ -366,9 +367,10 @@ of scope, or in conflict with a rule in this file, in
 [`TESTING.md`](./TESTING.md), or in the owner doc for the area. Pushing
 back is expected. A short reply on that comment is the answer either way.
 
-The human pass goes faster when the branch is already reviewed. Have an
-agent read the change before the first push. An agent that did not write
-the code catches more of what CodeRabbit and rearden-grok will flag.
+Have an agent read the change before the first push. That is how the
+author gets through the CodeRabbit review and the rearden-grok review
+faster. An agent that did not write the code catches more of what those
+two will flag.
 
 The required `test` job runs on every pull request. Keep a new
 default-suite test inside the
