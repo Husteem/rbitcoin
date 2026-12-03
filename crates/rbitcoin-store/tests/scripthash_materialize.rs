@@ -742,14 +742,15 @@ fn chunk_ranges_empty_when_last_before_first() {
 
 #[test]
 fn sh_extract_workers_honors_env() {
-    assert_eq!(sh_extract_worker_count(Some("4")), 4);
-    assert_eq!(sh_extract_worker_count(Some("0")), 1);
-    assert_eq!(sh_extract_worker_count(Some("9999")), 256);
-    assert_eq!(
-        sh_extract_worker_count(Some("nope")),
-        sh_extract_worker_count(None)
-    );
-    let n = sh_extract_workers();
-    assert_eq!(unsorted_collect_workers(), n);
-    assert_eq!(unsorted_pack_workers(), n);
+    assert_eq!(sh_extract_worker_count(Some("4"), 8, 0), 4);
+    assert_eq!(sh_extract_worker_count(Some("0"), 8, 0), 1);
+    assert_eq!(sh_extract_worker_count(Some("9999"), 8, 0), 256);
+    let free = 3 * SH_EXTRACT_WORKER_RAM_BYTES;
+    let want =
+        rbitcoin_store::sorted_run::workers_for_free_ram(4, free, SH_EXTRACT_WORKER_RAM_BYTES);
+    assert_eq!(sh_extract_worker_count(Some("nope"), 4, free), want);
+    assert_eq!(sh_extract_worker_count(None, 4, free), want);
+    assert!((1..=256).contains(&sh_extract_workers()));
+    assert!((1..=256).contains(&unsorted_collect_workers()));
+    assert!((1..=256).contains(&unsorted_pack_workers()));
 }

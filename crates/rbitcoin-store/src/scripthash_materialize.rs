@@ -204,23 +204,24 @@ pub fn unsorted_collect_workers() -> usize {
 /// `min(nCPU, max(1, free_RAM / 1.5 GiB))`. `RBITCOIN_SH_MERGE_WORKERS` overrides.
 pub fn sh_extract_workers() -> usize {
     let raw = std::env::var("RBITCOIN_SH_MERGE_WORKERS").ok();
-    sh_extract_worker_count(raw.as_deref())
+    sh_extract_worker_count(
+        raw.as_deref(),
+        crate::sorted_run::logical_cpus(),
+        crate::sorted_run::mem_available_bytes().unwrap_or(0),
+    )
 }
 
-/// Worker count for one override string. A missing or non-numeric value uses
-/// free RAM. Zero is one worker. A value above 256 is 256.
+/// Worker count for one override string and one RAM sample. A missing or
+/// non-numeric value uses `cpus` and `free_bytes`. Zero is one worker. A
+/// value above 256 is 256.
 #[doc(hidden)]
-pub fn sh_extract_worker_count(raw: Option<&str>) -> usize {
+pub fn sh_extract_worker_count(raw: Option<&str>, cpus: usize, free_bytes: u64) -> usize {
     if let Some(s) = raw {
         if let Ok(n) = s.parse::<usize>() {
             return n.clamp(1, 256);
         }
     }
-    crate::sorted_run::workers_for_free_ram(
-        crate::sorted_run::logical_cpus(),
-        crate::sorted_run::mem_available_bytes().unwrap_or(0),
-        SH_EXTRACT_WORKER_RAM_BYTES,
-    )
+    crate::sorted_run::workers_for_free_ram(cpus, free_bytes, SH_EXTRACT_WORKER_RAM_BYTES)
 }
 
 pub fn unsorted_pack_workers() -> usize {
