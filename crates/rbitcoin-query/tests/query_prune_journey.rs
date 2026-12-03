@@ -1665,6 +1665,33 @@ fn pruned_keep_serves_input_prevouts() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// One witness read below the RAM cache takes the confirmed header once.
+/// The span and the hash come from that same row.
+#[test]
+fn pruned_witness_read_looks_up_the_height_header_once() {
+    let (dir, q) = temp_query("prune-one-header-read");
+    q.set_prune_seqsigwit(true).unwrap();
+    let witness = b"one-header";
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 1, witness, &mut hashes);
+    assert!(q.store().prune_seqsigwit_mode());
+    q.clear_seqsigwit_ram_window();
+    let fk = q.block_tx_fks(Height(0)).unwrap()[0];
+    let before = rbitcoin_query::header_lookup_count();
+    let ins = q
+        .seqsigwit_spill_inputs_with_count(fk, 1)
+        .unwrap()
+        .unwrap();
+    let after = rbitcoin_query::header_lookup_count();
+    assert_eq!(ins[0].witness, vec![witness.to_vec()]);
+    assert_eq!(
+        after - before,
+        1,
+        "one confirmed-header read per witness; before={before} after={after}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A reader of `seqsigwit.keep/{height}.ssw` must not see the scripts.
 /// The node still serves them with the store secret.
 #[test]

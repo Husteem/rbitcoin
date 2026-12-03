@@ -2518,8 +2518,10 @@ impl Query {
         if !self.retained_for_height(height)? {
             return Ok(None);
         }
-        let hash = self.block_hash_at(height)?;
-        self.read_retained_row(height, hash, fk, input_count)
+        let (first, n_tx, hash) = self.block_span_at(height)?;
+        self.read_keep_slot(height, &hash, first, n_tx, fk, input_count)?
+            .ok_or(StoreError::Corrupt("seqsigwit window miss"))
+            .map(Some)
     }
 
     fn block_hash_at(&self, height: u32) -> Result<[u8; 32], QueryError> {
@@ -2574,24 +2576,6 @@ impl Query {
             out.insert(*fk, ins);
         }
         Ok(out)
-    }
-
-    /// One tx in `{height}.ssw`. `hash` is the confirmed block hash. A file
-    /// whose header names a different block is not served.
-    fn read_retained_row(
-        &self,
-        height: u32,
-        block_hash: [u8; 32],
-        fk: Fk,
-        input_count: u32,
-    ) -> Result<Option<Vec<InputRecord>>, QueryError> {
-        let (first, n_tx, confirmed) = self.block_span_at(height)?;
-        if confirmed != block_hash {
-            return Err(StoreError::Corrupt("seqsigwit window miss"));
-        }
-        self.read_keep_slot(height, &block_hash, first, n_tx, fk, input_count)?
-            .ok_or(StoreError::Corrupt("seqsigwit window miss"))
-            .map(Some)
     }
 
     /// One tx in the keep file. `first` and `n_tx` are the header this read
