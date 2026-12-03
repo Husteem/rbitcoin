@@ -11,6 +11,14 @@ pub struct ShPendingJob {
     pub records: Vec<ScriptHashRecord>,
 }
 
+/// Create fks in one block are one strong range when each key is the next integer.
+#[doc(hidden)]
+pub fn tx_fks_are_contiguous(tx_fks: &[Fk]) -> bool {
+    tx_fks
+        .windows(2)
+        .all(|w| w[1].0 == w[0].0.saturating_add(1))
+}
+
 #[doc(hidden)]
 pub fn index_sh_ram_head(head: &mut HashMap<[u8; 32], Vec<Fk>>, job: &ShPendingJob) {
     for r in &job.records {
@@ -302,7 +310,10 @@ impl Query {
             &*self.tip_flush.lock().unwrap_or_else(|e| e.into_inner()),
             TipFlush::Running(job) if job.still_running()
         );
-        if running || self.join_tip_flush().is_err() {
+        if running {
+            return None;
+        }
+        if self.join_tip_flush().is_err() {
             return None;
         }
         Some(commit)
@@ -803,10 +814,7 @@ impl Query {
         let mut confirmed_pairs = Vec::with_capacity(items.len());
         let mut out = Vec::with_capacity(items.len());
         for item in items {
-            let contiguous = item
-                .tx_fks
-                .windows(2)
-                .all(|w| w[1].0 == w[0].0.saturating_add(1));
+            let contiguous = tx_fks_are_contiguous(&item.tx_fks);
             if contiguous {
                 if let Some(&first) = item.tx_fks.first() {
                     self.store.strong_tx.set_strong_range(
