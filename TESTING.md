@@ -1654,12 +1654,16 @@ is removed or inverted. Kill a `MISSED` mutant in this order:
    the pull request names that neighborhood. That unit is a kill.
 3. Delete the expression when no session result changes.
 4. Change the expression so the missed operator is not the same word.
-   Two fields that do not share bits are not joined with `|`: that word
-   is `^`. Adding and subtracting `1 << 63` are the same `u64`, and
-   adding and subtracting `0x80` are the same `u8`, so that is not the
-   join for the top bit. `&&` and `||` that have the same truth under
-   every state the suite builds become separate `if`s. Deleting one of
-   those `if`s has to change a result the suite can see.
+   Two fields that do not share bits are not joined with `|`. Replacing
+   `|` with `^` is still the same value when the bits do not overlap,
+   and cargo-mutants turns `^` back into `|`. Place the high field in
+   bits the low field does not use, by adding a shifted field, and add
+   a test that fails when the high field lands in the low field's bits.
+   Adding and subtracting `1 << 63` are the same `u64`, and adding and
+   subtracting `0x80` are the same `u8`, so that is not the join for
+   the top bit. `&&` and `||` that have the same truth under every
+   state the suite builds become separate `if`s. Deleting one of those
+   `if`s has to change a result the suite can see.
 5. A unit whose assert is a counter, a log sentence, or a private field
    is not a kill. A unit added only to hold the line-coverage floor is
    not a kill.

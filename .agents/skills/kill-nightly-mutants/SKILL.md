@@ -41,13 +41,16 @@ gh pr list --repo rbitcoin-org/rbitcoin --state merged --search 'head:mutants/' 
   --json number,headRefName,mergedAt
 ```
 
-The floor is the greatest Actions run id among those heads
-`mutants/run-<id>`, `mutants/overnight-<id>`, and
-`mutants/through-<id>`. The batch is every `missed.txt` block with a
-greater run id, both phases of every such run. A runner shutdown (exit
-143) does not publish; do not invent those lines from a partial job
-log. If the user names a floor, use that. If no merged kill names a run
-id, stop and say so.
+The floor is the greatest Actions run id on a merged head named
+`mutants/through-<id>`, plus the historical names `mutants/run-<id>`
+and `mutants/overnight-<id>`. Open `mutants/through-<id>` only after
+the other pieces for that run have merged. That branch records the run
+and does not repeat their diffs. Until it merges, the next kill still
+owns the same batch. Do not name a piece `mutants/through-<id>`. The
+batch is every `missed.txt` block with a greater run id, both phases
+of every such run. A runner shutdown (exit 143) does not publish; do
+not invent those lines from a partial job log. If the user names a
+floor, use that. If no merged kill names a run id, stop and say so.
 
 Read the lines against current `origin/master`.
 
@@ -98,6 +101,11 @@ own pull. Base is `master`. Do not edit `CHANGELOG.md`. Do not label
 
 Do not add `#[mutants::skip]`. A repeated miss stays on the list.
 [`TESTING.md`](../../../TESTING.md) (What a mutant kill looks like).
+
+After those pieces have merged, open `mutants/through-<id>` from
+current master. It records the run and does not repeat their diffs.
+That merge is what advances the floor. A piece that merges under
+another name does not.
 
 The test pull names the lines it pins and the count of lines still
 open. The deletion pull names the lines it deletes. Each type pull
