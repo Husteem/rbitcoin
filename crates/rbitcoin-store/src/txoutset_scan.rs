@@ -8,7 +8,8 @@
 //! from one live record through the next while the span stays within 16 MiB,
 //! so a spent create that sits between them is read on purpose. A hole that
 //! would push the window past 16 MiB stays unread. The scan does not ask for
-//! random readahead. The next window is submitted before MuHash runs.
+//! random readahead. On io_uring the next window is submitted before MuHash
+//! runs; the positional path emits the current window before its next pread.
 //! `seqsigwit.body` is not read.
 
 use crate::create_loc::CreateLocPair;
