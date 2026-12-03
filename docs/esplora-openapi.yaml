@@ -817,6 +817,7 @@ paths:
     get:
       tags: [mempool]
       summary: All mempool txids
+      description: Shared per `mempool_sequence` and bounded with `/block-template` by a 64 MiB reply-byte budget; answers 503 if the budget stays spent for 30 s.
       responses:
         "200":
           description: Txids
@@ -824,6 +825,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: "#/components/schemas/Hash" } }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /mempool/txids/page:
     get:
       tags: [mempool]

@@ -1436,6 +1436,9 @@ pub struct MempoolHub {
     pub meter_list_live: AtomicU64,
     /// Full live-set meta scans ([`Self::list_live_meta`]).
     pub meter_list_live_meta: AtomicU64,
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub meter_live_txids_collect: AtomicU64,
     pub meter_list_live_wtxids: AtomicU64,
     pub meter_expire_full_scans: AtomicU64,
     pub meter_tip_mtp: AtomicU64,
@@ -1989,6 +1992,8 @@ impl MempoolHub {
             meter_delta_prevouts: AtomicU64::new(0),
             meter_list_live: AtomicU64::new(0),
             meter_list_live_meta: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            meter_live_txids_collect: AtomicU64::new(0),
             meter_list_live_wtxids: AtomicU64::new(0),
             meter_expire_full_scans: AtomicU64::new(0),
             meter_tip_mtp: AtomicU64::new(0),
@@ -7088,8 +7093,37 @@ impl MempoolHub {
     /// pool, so the sequence names exactly this membership.
     pub fn live_txids_and_sequence(&self) -> (Vec<Txid>, u64) {
         let g = self.lock_read();
+        #[cfg(debug_assertions)]
+        self.meter_live_txids_collect
+            .fetch_add(1, Ordering::Relaxed);
         let txids = g.graph.iter().map(|(txid, _)| *txid).collect();
         (txids, g.mempool_sequence())
+    }
+
+    /// Live tx count and Core's `mempool_sequence`, from one read of the pool.
+    pub fn mempool_len_and_sequence(&self) -> (usize, u64) {
+        let g = self.lock_read();
+        (g.graph.len(), g.mempool_sequence())
+    }
+
+    /// Live txids and Core's `mempool_sequence` when the live count fits
+    /// `max_txs`, else `Err((actual_count, sequence))` without collecting the
+    /// txid vector.
+    pub fn try_live_txids_and_sequence(
+        &self,
+        max_txs: usize,
+    ) -> Result<(Vec<Txid>, u64), (usize, u64)> {
+        let g = self.lock_read();
+        let len = g.graph.len();
+        let seq = g.mempool_sequence();
+        if len > max_txs {
+            return Err((len, seq));
+        }
+        #[cfg(debug_assertions)]
+        self.meter_live_txids_collect
+            .fetch_add(1, Ordering::Relaxed);
+        let txids = g.graph.iter().map(|(txid, _)| *txid).collect();
+        Ok((txids, seq))
     }
 
     /// Core `GetTotalTxSize` / `totalFee`: (count, sigop-adjusted vbytes, fee) for `getmempoolinfo`.

@@ -217,3 +217,31 @@ fn summary_time_at_height_zero_and_no_position_below() {
     assert!(v[1].get("tx_position").is_none(), "{v}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn encode_txid_array_json_matches_serde_and_predicted_length() {
+    use bitcoin::hashes::Hash;
+    use bitcoin::Txid;
+    use rbitcoin_esplora::handlers::{encode_txid_array_json, encoded_txids_len};
+
+    assert_eq!(encoded_txids_len(0), 2);
+    assert_eq!(encode_txid_array_json(&[]), b"[]");
+
+    for count in [1usize, 3, 70] {
+        let txids: Vec<Txid> = (0..count)
+            .map(|i| {
+                let mut raw = [0u8; 32];
+                raw[0] = (i & 0xff) as u8;
+                raw[31] = ((i >> 8) as u8).wrapping_add(0xa0);
+                Txid::from_byte_array(raw)
+            })
+            .collect();
+        let encoded = encode_txid_array_json(&txids);
+        assert_eq!(encoded.len(), encoded_txids_len(count));
+        let expected: Vec<String> = txids
+            .iter()
+            .map(|t| rbitcoin_esplora::server::block_hash_hex(&t.to_byte_array()))
+            .collect();
+        assert_eq!(encoded, serde_json::to_vec(&expected).unwrap());
+    }
+}
