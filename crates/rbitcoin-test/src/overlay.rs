@@ -170,17 +170,21 @@ pub async fn wait_jsonrpc(
     wall: Duration,
     ok: impl Fn(&Value) -> bool,
 ) -> Value {
-    let deadline = Instant::now() + wall;
-    loop {
-        let last = match jsonrpc_try(addr, method, params.clone()).await {
-            Ok(v) if ok(&v) => return v,
-            Ok(v) => v.to_string(),
-            Err(e) => e,
-        };
-        if Instant::now() >= deadline {
-            panic!("{method} wall {wall:?}: {last}");
+    let mut last = String::from("no completed RPC reply");
+    match tokio::time::timeout(wall, async {
+        loop {
+            last = match jsonrpc_try(addr, method, params.clone()).await {
+                Ok(v) if ok(&v) => return v,
+                Ok(v) => v.to_string(),
+                Err(e) => e,
+            };
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    })
+    .await
+    {
+        Ok(value) => value,
+        Err(_) => panic!("{method} wall {wall:?}: {last}"),
     }
 }
 

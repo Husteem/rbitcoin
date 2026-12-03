@@ -628,6 +628,12 @@ async fn native_p2p_rejects_nonzero_i2p_ports_before_contacting_sam() {
                 (true, local_io(dial).await.unwrap())
             }
         };
+        let contacted = contacted
+            || match router.into_std().unwrap().accept() {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+                Err(error) => panic!("check queued SAM connection: {error}"),
+            };
         drop(keeper);
         clear_installed();
         assert!(
