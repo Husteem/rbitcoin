@@ -418,15 +418,35 @@ pub fn getblockheader(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Val
         .height_of_hash(&hash)
         .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
     {
-        return active_block_header(ctx, height, verbose);
+        if let Some((header_fk, rec)) = ctx
+            .query
+            .get_header_by_hash(&hash)
+            .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
+            .filter(|(_, r)| r.hash == hash)
+        {
+            let at = ActiveAt {
+                hash,
+                height,
+                header_fk,
+            };
+            return active_block_header(ctx, &at, &rec, verbose);
+        }
     }
+    off_chain_block_header(ctx, &hash, verbose)
+}
+
+fn off_chain_block_header(
+    ctx: &RpcContext,
+    hash: &[u8; 32],
+    verbose: bool,
+) -> Result<Value, Value> {
     // A held side block also has a header row (`hold_body` writes it), but
     // only the body knows `nTx`, so the body answers first.
-    let typed = BlockHash::from_byte_array(hash);
+    let typed = BlockHash::from_byte_array(*hash);
     if let Some(block) = ctx.chain.as_ref().and_then(|c| c.held_body(&typed)) {
         return held_header_value(ctx, &block, verbose);
     }
-    if let Some(loc) = off_chain_header(ctx, &hash)? {
+    if let Some(loc) = off_chain_header(ctx, hash)? {
         return off_chain_header_value(ctx, &loc, verbose);
     }
     Err(rpc_error(ERR_INVALID_ADDRESS_OR_KEY, "Block not found"))
@@ -496,55 +516,70 @@ fn verbose_header_object(f: VerboseHeader<'_>) -> Value {
     obj
 }
 
-#[doc(hidden)]
-pub fn active_block_header(
+pub(crate) fn median_time_past_header(
     ctx: &RpcContext,
-    height: Height,
+    rec: &rbitcoin_store::HeaderRecord,
+) -> Result<u32, Value> {
+    let mut times = Vec::with_capacity(11);
+    times.push(rec.timestamp);
+    let mut fk = rec.prev_fk;
+    while times.len() < 11 && !fk.is_null() {
+        let parent = ctx
+            .query
+            .get_header(fk)
+            .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
+        times.push(parent.timestamp);
+        fk = parent.prev_fk;
+    }
+    Ok(median_time_past_times(
+        MedianWindow::new(&times).map_err(|e| rpc_error(ERR_MISC, e))?,
+    ))
+}
+
+fn active_block_header(
+    ctx: &RpcContext,
+    at: &ActiveAt,
+    rec: &rbitcoin_store::HeaderRecord,
     verbose: bool,
 ) -> Result<Value, Value> {
-    let (_, rec) = ctx
-        .query
-        .header_at_height(height)
-        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-        .ok_or_else(|| rpc_error(ERR_INVALID_ADDRESS_OR_KEY, "Block not found"))?;
     if !verbose {
         let hdr = ctx
             .query
-            .wire_header_at_height(height)
+            .wire_header_from_record(rec)
             .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
         return Ok(json!(header_hex(&hdr)?));
     }
-    let prev = if height.0 > 0 {
-        ctx.query
-            .header_at_height(Height(height.0 - 1))
-            .ok()
-            .flatten()
-            .map(|(_, r)| hash_hex_display(&r.hash))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let prev = prev_hash_of(ctx, rec)?;
     let hash = hash_hex_display(&rec.hash);
     let merkle = hash_hex_display(&rec.merkle_root);
-    let chainwork = chainwork_hex(ctx, Some(height));
-    let next = nextblockhash_at(ctx, height);
-    Ok(verbose_header_object(VerboseHeader {
+    let chainwork = chainwork_hex(ctx, Some(at.height));
+    let n_tx = ctx
+        .query
+        .header_tx_fks(at.header_fk, Some(&at.hash))
+        .ok()
+        .flatten()
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let mut obj = verbose_header_object(VerboseHeader {
         hash: &hash,
-        confirmations: json!(confirmations(ctx, height)),
-        height: Some(height.0),
+        confirmations: json!(-1),
+        height: Some(at.height.0),
         height_slot: HeaderHeightSlot::AfterConfirmations,
         version: rec.version,
         merkle_root: &merkle,
         time: rec.timestamp,
-        mediantime: rbitcoin_query::median_time_past(ctx.query.as_ref(), height)
-            .unwrap_or(rec.timestamp),
+        mediantime: median_time_past_header(ctx, rec)?,
         nonce: rec.nonce,
         bits: rec.bits,
         chainwork: &chainwork,
-        n_tx: ctx.query.block_tx_fks(height).map(|v| v.len()).unwrap_or(0),
+        n_tx,
         previousblockhash: Some(&prev),
-        nextblockhash: next.as_deref(),
-    }))
+        nextblockhash: None,
+    });
+    if !at.finish(ctx, &mut obj)? {
+        return off_chain_block_header(ctx, &at.hash, true);
+    }
+    Ok(obj)
 }
 
 #[doc(hidden)]

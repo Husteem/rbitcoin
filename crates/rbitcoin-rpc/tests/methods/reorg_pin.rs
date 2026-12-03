@@ -1,8 +1,9 @@
 use super::{ctx_regtest_hub, ctx_shared, dispatch, rest_text};
 use axum::http::StatusCode;
 use rbitcoin_query::chain_view::after_next_height_of_hash_hit;
+use rbitcoin_rpc::methods::chain::before_next_getblock_finish;
 use rbitcoin_rpc::methods::rest::{dispatch_rest, serialize_rest_filter};
-use rbitcoin_rpc::methods::{parse_hash32_display, RpcContext};
+use rbitcoin_rpc::methods::{parse_hash32_display, RpcContext, ERR_INTERNAL};
 use serde_json::json;
 
 /// Mine one regtest block paying to `descriptor`, then return its display hash.
@@ -147,6 +148,75 @@ fn rest_blockfilter_does_not_stamp_replacement_filter_on_reorg_and_stays_waterma
         body.contains(&format!("{unsealed} not found")),
         "moved unsealed block must report not found, not still-indexing: {body}"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn getblockheader_mid_reorg_answers_for_requested_hash_and_uses_active_finish() {
+    let (ctx, dir, _hub) = ctx_regtest_hub();
+
+    // Verbose getblockheader across a reorg right after height_of_hash.
+    let hash_a = mine_one(&ctx, "raw(51)");
+    let before_a = dispatch(&ctx, "getblockheader", vec![json!(hash_a), json!(true)]).unwrap();
+    let target = hash_a.clone();
+    let ctx_reorg = ctx_shared(&ctx);
+    after_next_height_of_hash_hit(move |_| {
+        let _ = replace_tip(&ctx_reorg, &target, "raw(52)");
+    });
+    let after_a = dispatch(&ctx, "getblockheader", vec![json!(hash_a), json!(true)]).unwrap();
+    assert_eq!(after_a["hash"], json!(hash_a), "{after_a}");
+    assert_eq!(after_a["confirmations"], json!(-1), "{after_a}");
+    assert_eq!(after_a["merkleroot"], before_a["merkleroot"], "{after_a}");
+    assert_eq!(
+        after_a["previousblockhash"], before_a["previousblockhash"],
+        "{after_a}"
+    );
+    assert_eq!(after_a["nTx"], before_a["nTx"], "{after_a}");
+    assert!(after_a.get("nextblockhash").is_none(), "{after_a}");
+
+    // Non-verbose getblockheader across a reorg right after height_of_hash.
+    let hash_a2 = mine_one(&ctx, "raw(53)");
+    let before_hex = dispatch(&ctx, "getblockheader", vec![json!(hash_a2), json!(false)]).unwrap();
+    let target = hash_a2.clone();
+    let ctx_reorg = ctx_shared(&ctx);
+    after_next_height_of_hash_hit(move |_| {
+        let _ = replace_tip(&ctx_reorg, &target, "raw(54)");
+    });
+    let after_hex = dispatch(&ctx, "getblockheader", vec![json!(hash_a2), json!(false)]).unwrap();
+    assert_eq!(
+        after_hex, before_hex,
+        "non-verbose getblockheader must return requested block header, not replacement"
+    );
+
+    // Late tip advance before ActiveAt::finish updates confirmations and nextblockhash.
+    let hash_c = mine_one(&ctx, "raw(55)");
+    before_next_getblock_finish(|ctx: &RpcContext| {
+        let _ = mine_one(ctx, "raw(56)");
+    });
+    let hdr_c = dispatch(&ctx, "getblockheader", vec![json!(hash_c), json!(true)]).unwrap();
+    let next_hash = dispatch(&ctx, "getbestblockhash", vec![]).unwrap();
+    assert_eq!(hdr_c["hash"], json!(hash_c), "{hdr_c}");
+    assert_eq!(hdr_c["confirmations"], json!(2), "{hdr_c}");
+    assert_eq!(hdr_c["nextblockhash"], next_hash, "{hdr_c}");
+
+    // Late reorg before ActiveAt::finish falls back cleanly to the off-chain header.
+    let hash_d = mine_one(&ctx, "raw(57)");
+    let target = hash_d.clone();
+    before_next_getblock_finish(move |ctx: &RpcContext| {
+        let _ = replace_tip(ctx, &target, "raw(58)");
+    });
+    let hdr_d = dispatch(&ctx, "getblockheader", vec![json!(hash_d), json!(true)]).unwrap();
+    assert_eq!(hdr_d["hash"], json!(hash_d), "{hdr_d}");
+    assert_eq!(hdr_d["confirmations"], json!(-1), "{hdr_d}");
+    assert!(hdr_d.get("nextblockhash").is_none(), "{hdr_d}");
+
+    // Unreadable slots_around at ActiveAt::finish is -32603, not a disconnected header.
+    let tip = dispatch(&ctx, "getbestblockhash", vec![]).unwrap();
+    before_next_getblock_finish(|ctx: &RpcContext| ctx.query.fail_next_header_read_cancelled());
+    let err = dispatch(&ctx, "getblockheader", vec![tip, json!(true)])
+        .expect_err("unreadable tip sample must fail getblockheader");
+    assert_eq!(err["code"], ERR_INTERNAL, "{err}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
