@@ -395,12 +395,15 @@ Uses `cargo llvm-cov` with optional branch instrumentation. Local install if
 missing: `cargo install cargo-llvm-cov --locked`. On Nix, prefer
 `cargo-llvm-cov` from nixpkgs when available.
 
-**CI:** the `test` job installs prebuilt `cargo-llvm-cov@0.6.14` and
-`cargo-crap@0.4.3` via `taiki-e/install-action` pinned to a commit SHA (not a
-floating tag) and runs this script once, with the write probe on and
-`COVERAGE_HTML=0`. The `coverage` job downloads that lcov and runs the script
-again with `COVERAGE_SKIP_TESTS=1`: the floor and CRAP run, the suite does
-not. Neither job `cargo install`s from crates.io. Both are
+**CI:** the `test` job installs prebuilt `cargo-llvm-cov@0.6.14` via
+`taiki-e/install-action` pinned to a commit SHA (not a floating tag) and runs
+this script once, with the write probe on, `COVERAGE_HTML=0`, and
+`COVERAGE_SKIP_GATES=1`: the suite runs and writes the lcov, the gates do
+not. The `coverage` job installs `cargo-llvm-cov` and `cargo-crap@0.4.3`,
+downloads that lcov, and runs the script again with `COVERAGE_SKIP_TESTS=1`:
+the floor and CRAP run, the suite does not. So a red `test` is a failing
+test and a red `coverage` is a coverage or CRAP miss. The script refuses
+both switches together. Locally neither is set. Neither job `cargo install`s from crates.io. Both are
 `timeout-minutes: 20` (step 15; GNU `timeout` 12m around `llvm-cov test`,
 override `LLVM_COV_TEST_TIMEOUT`) so a hung instrumented binary cannot sit
 until the runner 6h default. Do not pass `--report-time` (stable rustc

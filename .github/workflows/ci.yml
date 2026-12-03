@@ -203,16 +203,18 @@ jobs:
           rustup component add llvm-tools-preview
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
-          tool: cargo-llvm-cov@0.6.14,cargo-crap@0.4.3
-      # One workspace run. coverage.sh writes lcov, enforces the 92% floor,
-      # and the write probe classifies that same run. The coverage job
-      # checks the lcov again; it does not run the suite.
+          tool: cargo-llvm-cov@0.6.14
+      # One workspace run. coverage.sh writes lcov and stops before the
+      # gates, and the write probe classifies that same run. The coverage
+      # job runs the 92% floor and CRAP on that lcov; it does not run the
+      # suite. A red test is a failing test, a red coverage is a miss.
       - name: workspace suite
         timeout-minutes: 15
         env:
           WRITE_PROBE_OUT: ${{ runner.temp }}/write-probe.log
           COVERAGE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           COVERAGE_HTML: "0"
+          COVERAGE_SKIP_GATES: "1"
           COVERAGE_TEST_FEATURES: rbitcoin-store/write-probe
         run: ./scripts/coverage.sh
       - name: write probe
@@ -430,8 +432,8 @@ jobs:
         run: cargo test --workspace --doc
 
   # Line-coverage 92% floor + CRAP --fail-above 30 (allowlist in .cargo-crap.toml).
-  # The test job already ran the suite and wrote lcov. This job checks
-  # that file. Required. A red test does not start it.
+  # The test job already ran the suite and wrote lcov. This job is the one
+  # place the gates run on that file. Required. A red test does not start it.
   coverage:
     runs-on: ubuntu-latest
     timeout-minutes: 20
