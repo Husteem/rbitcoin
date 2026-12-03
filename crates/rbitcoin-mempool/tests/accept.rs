@@ -1995,6 +1995,55 @@ fn extra_compact_keeps_a_body_at_the_exact_byte_cap() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The count cap evicts the oldest body once the pool already holds
+/// [`EXTRA_COMPACT_CAP`] entries. Byte size is not what forces that eviction.
+#[test]
+fn extra_compact_keeps_at_most_the_count_cap() {
+    let dir = tmp_dir();
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let txs: Vec<Transaction> = (0..EXTRA_COMPACT_CAP + 1)
+        .map(|i| padded_spend(i as u8, 0))
+        .collect();
+    for tx in &txs {
+        mp.remember_extra_compact(tx);
+    }
+    assert_eq!(mp.extra_compact_txs().count(), EXTRA_COMPACT_CAP);
+    assert!(mp.extra_by_txid(txs[0].compute_txid()).is_none());
+    assert!(mp.extra_by_txid(txs[1].compute_txid()).is_some());
+    assert!(mp
+        .extra_by_txid(txs[EXTRA_COMPACT_CAP].compute_txid())
+        .is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn witness_body(tag: u8, witness_len: usize) -> Transaction {
+    let mut tx = padded_spend(tag, 0);
+    tx.input[0].witness = Witness::from_slice(&[vec![0u8; witness_len]]);
+    tx
+}
+
+/// Witness bytes count toward the cap. `base_size` does not.
+#[test]
+fn extra_compact_counts_witness_bytes() {
+    let dir = tmp_dir();
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let over = witness_body(0x71, EXTRA_COMPACT_BYTES);
+    assert!(over.total_size() > over.base_size());
+    assert!(over.total_size() > EXTRA_COMPACT_BYTES);
+    assert!(over.base_size() < EXTRA_COMPACT_BYTES);
+    assert_eq!(over.total_size(), serialized_len(&over));
+    mp.remember_extra_compact(&over);
+    assert!(mp.extra_by_txid(over.compute_txid()).is_none());
+    assert_eq!(mp.extra_compact_bytes, 0);
+
+    let kept = witness_body(0x72, 10_000);
+    assert!(kept.total_size() > kept.base_size());
+    assert!(kept.total_size() <= EXTRA_COMPACT_BYTES);
+    mp.remember_extra_compact(&kept);
+    assert_eq!(mp.extra_compact_bytes, kept.total_size());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Slot table growth under accept: legacy tiny sidecar must not fail as Durable corrupt.
 #[test]
 fn accept_grows_legacy_tiny_slot_table() {

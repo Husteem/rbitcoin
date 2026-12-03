@@ -784,7 +784,7 @@ pub struct ActiveMempool {
     pub recent_invalid: HashSet<Txid>,
     /// Recent rejects / RBF replacements for compact fill and 1p1c.
     pub extra_compact: VecDeque<(Txid, Transaction)>,
-    /// Sum of `serialize(tx).len()` for [`Self::extra_compact`].
+    /// Sum of each body's BIP144 length (`Transaction::total_size`).
     pub extra_compact_bytes: usize,
     /// Ids removed by the latest `finish_commit` when that commit returns
     /// `Err` (the success path carries them on [`AcceptResult::evicted`]).
