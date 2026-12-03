@@ -864,9 +864,10 @@ pub struct Query {
     pub seqsigwit_append_cache: Mutex<U64Map<Vec<InputRecord>>>,
     /// Durable pin sidecar, loaded at open. Height → block hash.
     seqsigwit_pins: Mutex<seqsigwit_keep::PinSet>,
-    /// The live map dropped a pin the sidecar still lists. A later unlink
-    /// rewrites the sidecar first. Otherwise a restart can revive that pin
-    /// after the keep file is gone.
+    /// `seqsigwit.pins` and the live map disagree, in either direction.
+    /// The next persist writes the live map over the file: the end of a
+    /// disconnect whose shrink returned Ok, a prune unlink, a sweep, and
+    /// shutdown flush. A failed write leaves the flag set.
     seqsigwit_pins_dirty: AtomicBool,
     /// Heights whose keep file this process wrote and has not yet stat'd.
     keep_pending: Mutex<Vec<u32>>,
@@ -2220,10 +2221,11 @@ impl Query {
         Ok(())
     }
 
-    /// The live map no longer lists `height`. The sidecar is rewritten later,
-    /// after the rest of the disconnect. A failed rewrite leaves the dirty
-    /// flag set so a prune cannot delete the keep file out from under the
-    /// stale row.
+    /// The live map no longer lists `height`. A disconnect whose shrink
+    /// returned Ok writes the sidecar after the rest of that disconnect.
+    /// A shrink that moves the tip and then fails returns before that write
+    /// and leaves the dirty flag set. Shutdown and the next prune rewrite
+    /// the file from the live map.
     fn forget_disconnected_seqsigwit_pin(&self, height: u32) {
         let mut pins = self.pins_lock();
         if !pins.contains(height) {
@@ -2337,9 +2339,12 @@ impl Query {
                 rolled.insert(height, hash);
                 // The first write already dropped the pin. RAM still has it.
                 // A failed rollback has to be repaired from that map.
-                if self.write_seqsigwit_pins(&rolled).is_err() {
+                if let Err(write_err) = self.write_seqsigwit_pins(&rolled) {
                     self.seqsigwit_pins_dirty
                         .store(true, AtomicOrdering::Release);
+                    rbitcoin_log::warn!(
+                        "seqsigwit: unpin rollback at height {height} failed ({write_err}); the sidecar is rewritten on the next flush"
+                    );
                 }
                 return Err(e);
             }
