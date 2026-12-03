@@ -111,15 +111,18 @@ pub fn track_index(
         }
         return;
     }
-    match slot {
-        Some(s) => {
-            s.set_total(total);
-            s.set_done(done);
-        }
-        None if target - next >= WINDOW_HEIGHTS => {
-            *slot = Some(progress::begin_at(stage, total, done));
-        }
-        None => {}
+    if let Some(s) = slot.as_mut() {
+        s.set_total(total);
+        s.set_done(done);
+        return;
+    }
+    let gap = target - next;
+    if gap > WINDOW_HEIGHTS {
+        *slot = Some(progress::begin_at(stage, total, done));
+        return;
+    }
+    if gap == WINDOW_HEIGHTS {
+        *slot = Some(progress::begin_at(stage, total, done));
     }
 }
 
@@ -135,14 +138,63 @@ pub struct IndexTipEntry {
     pub advertise_filters: bool,
 }
 
+/// Watermark still owes the tip, including the tip height itself.
+#[doc(hidden)]
+pub fn watermark_behind(next: Option<u32>, tip: Option<u32>) -> bool {
+    let Some(n) = next else {
+        return false;
+    };
+    let Some(t) = tip else {
+        return false;
+    };
+    if n < t {
+        return true;
+    }
+    n == t
+}
+
+/// Watermark already past the tip. Equality is still behind.
+#[doc(hidden)]
+pub fn watermark_caught(next: Option<u32>, tip: Option<u32>) -> bool {
+    let Some(n) = next else {
+        return false;
+    };
+    let Some(t) = tip else {
+        return false;
+    };
+    n > t
+}
+
+/// Spawn while live append is off and either enabled watermark is behind.
+/// A live filter watermark returns before the tweak watermark is read.
+#[doc(hidden)]
+pub fn should_spawn_index(live: bool, filter_behind: bool, tweak_behind: bool) -> bool {
+    if filter_behind {
+        return !live;
+    }
+    tweak_behind && !live
+}
+
+/// Both enabled indexes are contiguous with the tip. An index that is off
+/// does not block. Neither index on stays dark.
+#[doc(hidden)]
+pub fn indexes_ready(any_on: bool, filters_caught: bool, tweaks_caught: bool) -> bool {
+    if !filters_caught {
+        return false;
+    }
+    if !tweaks_caught {
+        return false;
+    }
+    any_on
+}
+
 pub fn index_tip_entry(query: &Query) -> IndexTipEntry {
     let tip = query.tip_height().map(|h| h.0);
-    let behind = |next: Option<u32>| next.is_some_and(|n| tip.is_some_and(|t| n <= t));
-    let caught = |next: Option<u32>| next.is_some_and(|n| tip.is_some_and(|t| n > t));
+    let filter_behind = watermark_behind(query.filter_index_next(), tip);
+    let tweak_behind = watermark_behind(query.tweak_index_next(), tip);
     IndexTipEntry {
-        spawn: !query.index_live()
-            && (behind(query.filter_index_next()) || behind(query.tweak_index_next())),
-        advertise_filters: caught(query.filter_index_next()),
+        spawn: should_spawn_index(query.index_live(), filter_behind, tweak_behind),
+        advertise_filters: watermark_caught(query.filter_index_next(), tip),
     }
 }
 
@@ -165,11 +217,11 @@ pub fn prepare_live_indexes_limited(query: &Query, max_heights: u32) -> Result<(
     }
     let tip_h = query.tip_height().map(|h| h.0);
     let any_on = query.filter_index_next().is_some() || query.tweak_index_next().is_some();
-    query.set_index_live(
-        any_on
-            && index_caught_up(query.filter_index_next(), tip_h)
-            && index_caught_up(query.tweak_index_next(), tip_h),
-    );
+    query.set_index_live(indexes_ready(
+        any_on,
+        index_caught_up(query.filter_index_next(), tip_h),
+        index_caught_up(query.tweak_index_next(), tip_h),
+    ));
     query.set_tweak_follow(tweak_follow_for(query));
     Ok(())
 }
@@ -221,7 +273,7 @@ fn tweak_startup_repair(query: &Query, tip: u32, max_heights: u32) -> Option<(u3
         return None;
     }
     let through = |end: u32| end.saturating_add(1).saturating_sub(next);
-    if through(tip) <= max_heights {
+    if gap_fits(through(tip), max_heights) {
         return Some((next, tip));
     }
     if !query.prune_seqsigwit() {
@@ -231,7 +283,16 @@ fn tweak_startup_repair(query: &Query, tip: u32, max_heights: u32) -> Option<(u3
     if predicted >= tip || next > predicted {
         return None;
     }
-    (through(predicted) <= max_heights).then_some((next, predicted))
+    gap_fits(through(predicted), max_heights).then_some((next, predicted))
+}
+
+/// `gap` heights fit in a repair cap, including a gap equal to the cap.
+#[doc(hidden)]
+pub fn gap_fits(gap: u32, max_heights: u32) -> bool {
+    if gap < max_heights {
+        return true;
+    }
+    gap == max_heights
 }
 
 /// One pass when both indexes end at the tip. A prune advance that stops
@@ -263,7 +324,7 @@ pub fn repair_from(next: Option<u32>, tip: u32, max_heights: u32) -> Option<u32>
         return None;
     }
     let gap = tip.saturating_add(1).saturating_sub(next);
-    (gap <= max_heights).then_some(next)
+    gap_fits(gap, max_heights).then_some(next)
 }
 
 #[doc(hidden)]
@@ -318,11 +379,32 @@ pub fn seal_through(
     Ok(())
 }
 
+/// `already + add` still fits in one index window. The exact cap is in,
+/// one past it is out.
+#[doc(hidden)]
+pub fn tx_count_fits(already: u64, add: u64) -> bool {
+    let sum = already + add;
+    if sum < WINDOW_TXS {
+        return true;
+    }
+    sum == WINDOW_TXS
+}
+
 #[doc(hidden)]
 pub fn plan_window(query: &Query, start: u32, target: u32) -> Result<u32, ConfirmError> {
     let mut end = start;
     let mut txs = 0u64;
-    while end < target && end - start + 1 < WINDOW_HEIGHTS {
+    loop {
+        if end > target {
+            break;
+        }
+        if end == target {
+            break;
+        }
+        // Span grows by one, so the first stop is equality with the window.
+        if end - start + 1 == WINDOW_HEIGHTS {
+            break;
+        }
         let fk = query.store().confirmed.get(Height(end + 1))?.ok_or(
             rbitcoin_store::StoreError::Corrupt("invariant: index height not confirmed"),
         )?;
@@ -331,7 +413,7 @@ pub fn plan_window(query: &Query, start: u32, target: u32) -> Result<u32, Confir
             .header_txs
             .get_range(fk)?
             .map_or(0, |(_, n)| u64::from(n));
-        if txs + n > WINDOW_TXS {
+        if !tx_count_fits(txs, n) {
             break;
         }
         txs += n;
