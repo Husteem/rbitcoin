@@ -4092,12 +4092,12 @@ fn sp_refused(reply: &Value, needle: &str) {
 #[tokio::test]
 async fn sp_timestamp_start_finds_a_payment_older_than_one_chunk() {
     use crate::silent_scan::{SpChain, SP_CHAIN_T0};
-    use rbitcoin_electrum::silent_scan::SP_SCAN_CHUNK;
 
-    // The older payment is more than 256 blocks below the tip.
-    let last = SP_SCAN_CHUNK + 30;
+    // The older payment is more than one scan chunk below the tip.
+    let cfg = sp_cfg_short_steps();
+    let last = cfg.sp_scan_chunk + 30;
     let chain = SpChain::new("el-sp-old", last, &[10, last - 1]);
-    let mut s = sp_session(&chain.q);
+    let mut s = sp_session_with(&chain.q, cfg, 1 << 16);
     // Two hours after block 10 is twelve blocks later.
     let birthday = SP_CHAIN_T0 + (10 + 12) * 600;
     let lines = format!(
@@ -4323,9 +4323,11 @@ async fn sp_waiting_subscribe_keeps_its_start_and_can_be_dropped() {
             open.retain(|sub| sub != &params[0]);
         }
     }
-    // Wallet 4 has no payments: its only note would be its last.
+    // Wallet 4 has no payments: its only note would be its last. Its scan
+    // would take a freed slot at once and cover 16 heights in a few steps.
     let mut line = String::new();
-    let late = tokio::time::timeout(Duration::from_secs(3), s.client.read_line(&mut line)).await;
+    let late =
+        tokio::time::timeout(Duration::from_millis(500), s.client.read_line(&mut line)).await;
     assert!(late.is_err(), "a note after the histories: {line}");
 }
 
