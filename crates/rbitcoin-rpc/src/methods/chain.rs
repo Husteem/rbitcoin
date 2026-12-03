@@ -536,6 +536,47 @@ pub(crate) fn median_time_past_header(
     ))
 }
 
+pub(crate) struct HeaderJsonFields<'a> {
+    pub header_fk: Fk,
+    pub height: Height,
+    pub prev_hash: Option<&'a str>,
+    pub chainwork: &'a str,
+    pub confirmations: i64,
+    pub nextblockhash: Option<&'a str>,
+}
+
+pub(crate) fn verbose_header_from_record(
+    ctx: &RpcContext,
+    rec: &rbitcoin_store::HeaderRecord,
+    fields: HeaderJsonFields<'_>,
+) -> Result<Value, Value> {
+    let hash = hash_hex_display(&rec.hash);
+    let merkle = hash_hex_display(&rec.merkle_root);
+    let n_tx = ctx
+        .query
+        .header_tx_fks(fields.header_fk, Some(&rec.hash))
+        .ok()
+        .flatten()
+        .map(|v| v.len())
+        .unwrap_or(0);
+    Ok(verbose_header_object(VerboseHeader {
+        hash: &hash,
+        confirmations: json!(fields.confirmations),
+        height: Some(fields.height.0),
+        height_slot: HeaderHeightSlot::AfterConfirmations,
+        version: rec.version,
+        merkle_root: &merkle,
+        time: rec.timestamp,
+        mediantime: median_time_past_header(ctx, rec)?,
+        nonce: rec.nonce,
+        bits: rec.bits,
+        chainwork: fields.chainwork,
+        n_tx,
+        previousblockhash: fields.prev_hash,
+        nextblockhash: fields.nextblockhash,
+    }))
+}
+
 fn active_block_header(
     ctx: &RpcContext,
     at: &ActiveAt,
@@ -550,32 +591,19 @@ fn active_block_header(
         return Ok(json!(header_hex(&hdr)?));
     }
     let prev = prev_hash_of(ctx, rec)?;
-    let hash = hash_hex_display(&rec.hash);
-    let merkle = hash_hex_display(&rec.merkle_root);
     let chainwork = chainwork_hex(ctx, Some(at.height));
-    let n_tx = ctx
-        .query
-        .header_tx_fks(at.header_fk, Some(&at.hash))
-        .ok()
-        .flatten()
-        .map(|v| v.len())
-        .unwrap_or(0);
-    let mut obj = verbose_header_object(VerboseHeader {
-        hash: &hash,
-        confirmations: json!(-1),
-        height: Some(at.height.0),
-        height_slot: HeaderHeightSlot::AfterConfirmations,
-        version: rec.version,
-        merkle_root: &merkle,
-        time: rec.timestamp,
-        mediantime: median_time_past_header(ctx, rec)?,
-        nonce: rec.nonce,
-        bits: rec.bits,
-        chainwork: &chainwork,
-        n_tx,
-        previousblockhash: Some(&prev),
-        nextblockhash: None,
-    });
+    let mut obj = verbose_header_from_record(
+        ctx,
+        rec,
+        HeaderJsonFields {
+            header_fk: at.header_fk,
+            height: at.height,
+            prev_hash: Some(&prev),
+            chainwork: &chainwork,
+            confirmations: -1,
+            nextblockhash: None,
+        },
+    )?;
     if !at.finish(ctx, &mut obj)? {
         return off_chain_block_header(ctx, &at.hash, true);
     }
@@ -606,6 +634,7 @@ pub struct OffChainHeader {
     pub header_fk: rbitcoin_primitives::Fk,
     pub height: u32,
     pub prev_hash: Option<[u8; 32]>,
+    pub work: bitcoin::Work,
     pub chainwork: String,
     /// Median of this header and up to 10 ancestors (Core `GetMedianTimePast`).
     pub mediantime: u32,
@@ -646,7 +675,7 @@ pub fn off_chain_header(
                 header_fk,
                 (works.len() as u32).saturating_sub(1),
                 None,
-                rbitcoin_primitives::hex_encode(sum_header_work(works).to_be_bytes()),
+                sum_header_work(works),
                 &times,
             )?));
         }
@@ -680,7 +709,7 @@ pub fn off_chain_header(
                 header_fk,
                 height,
                 immediate_prev,
-                rbitcoin_primitives::hex_encode(cw.to_be_bytes()),
+                cw,
                 &times,
             )?));
         }
@@ -695,7 +724,7 @@ pub fn off_chain_done(
     header_fk: rbitcoin_primitives::Fk,
     height: u32,
     prev_hash: Option<[u8; 32]>,
-    chainwork: String,
+    work: bitcoin::Work,
     times: &[u32],
 ) -> Result<OffChainHeader, Value> {
     Ok(OffChainHeader {
@@ -703,7 +732,8 @@ pub fn off_chain_done(
         header_fk,
         height,
         prev_hash,
-        chainwork,
+        work,
+        chainwork: rbitcoin_primitives::hex_encode(work.to_be_bytes()),
         mediantime: median_time_past_times(
             MedianWindow::new(times).map_err(|e| rpc_error(ERR_MISC, e))?,
         ),
@@ -865,14 +895,10 @@ pub fn held_header_value(ctx: &RpcContext, block: &Block, verbose: bool) -> Resu
     }))
 }
 
-/// 32-byte BE chainwork hex (regtest = 2 per block). Empty store → 64 zeros.
-pub fn chainwork_hex(ctx: &RpcContext, through: Option<Height>) -> String {
-    let Some(tip) = through.or_else(|| ctx.query.tip_height()) else {
-        return "00".repeat(32);
-    };
+pub(crate) fn work_through_height(ctx: &RpcContext, tip: Height) -> bitcoin::Work {
     if let Some(hub) = ctx.chain.as_ref() {
         if let Ok(w) = hub.work_through_height(tip.0) {
-            return rbitcoin_primitives::hex_encode(w.to_be_bytes());
+            return w;
         }
     }
     let mut works = Vec::new();
@@ -881,11 +907,41 @@ pub fn chainwork_hex(ctx: &RpcContext, through: Option<Height>) -> String {
             works.push(hdr.work());
         }
     }
-    rbitcoin_primitives::hex_encode(
-        rbitcoin_net::sum_work(works.into_iter())
-            .unwrap_or(bitcoin::Work::from_be_bytes([0xff; 32]))
-            .to_be_bytes(),
-    )
+    rbitcoin_net::sum_work(works.into_iter()).unwrap_or(bitcoin::Work::from_be_bytes([0xff; 32]))
+}
+
+pub(crate) fn header_base_work(
+    ctx: &RpcContext,
+    height: Height,
+    fk: Fk,
+    rec: &rbitcoin_store::HeaderRecord,
+) -> Result<bitcoin::Work, Value> {
+    let is_live = || {
+        ctx.query
+            .store()
+            .confirmed
+            .get(height)
+            .map(|slot| slot == Some(fk))
+            .map_err(|e| rpc_error(ERR_MISC, e.to_string()))
+    };
+    if is_live()? {
+        let w = work_through_height(ctx, height);
+        if is_live()? {
+            return Ok(w);
+        }
+    }
+    if let Some(loc) = off_chain_header(ctx, &rec.hash)? {
+        return Ok(loc.work);
+    }
+    Ok(work_through_height(ctx, height))
+}
+
+/// 32-byte BE chainwork hex (regtest = 2 per block). Empty store → 64 zeros.
+pub fn chainwork_hex(ctx: &RpcContext, through: Option<Height>) -> String {
+    let Some(tip) = through.or_else(|| ctx.query.tip_height()) else {
+        return "00".repeat(32);
+    };
+    rbitcoin_primitives::hex_encode(work_through_height(ctx, tip).to_be_bytes())
 }
 
 #[doc(hidden)]

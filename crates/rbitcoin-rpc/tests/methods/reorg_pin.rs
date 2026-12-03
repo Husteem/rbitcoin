@@ -1,8 +1,13 @@
 use super::{ctx_regtest_hub, ctx_shared, dispatch, rest_text};
 use axum::http::StatusCode;
+use bitcoin::consensus::deserialize;
+use bitcoin::{block::Header as BlockHeader, Block};
 use rbitcoin_query::chain_view::after_next_height_of_hash_hit;
 use rbitcoin_rpc::methods::chain::before_next_getblock_finish;
-use rbitcoin_rpc::methods::rest::{dispatch_rest, serialize_rest_filter};
+use rbitcoin_rpc::methods::rest::{
+    before_next_rest_header_continue, before_next_rest_headers_encode, dispatch_rest,
+    serialize_rest_filter,
+};
 use rbitcoin_rpc::methods::{parse_hash32_display, RpcContext, ERR_INTERNAL};
 use serde_json::json;
 
@@ -217,6 +222,258 @@ fn getblockheader_mid_reorg_answers_for_requested_hash_and_uses_active_finish() 
     let err = dispatch(&ctx, "getblockheader", vec![tip, json!(true)])
         .expect_err("unreadable tip sample must fail getblockheader");
     assert_eq!(err["code"], ERR_INTERNAL, "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rest_block_serves_requested_hash_across_reorg_and_stale_lookup() {
+    let (ctx, dir, _hub) = ctx_regtest_hub();
+
+    // `.bin` across a mid-call reorg right after height_of_hash.
+    let hash_a = mine_one(&ctx, "raw(51)");
+    let target = hash_a.clone();
+    let ctx_reorg = ctx_shared(&ctx);
+    after_next_height_of_hash_hit(move |_| {
+        let _ = replace_tip(&ctx_reorg, &target, "raw(52)");
+    });
+    let bin = dispatch_rest(&ctx, &format!("/rest/block/{hash_a}.bin"), "", &[]);
+    assert_eq!(bin.status, StatusCode::OK);
+    let blk_a: Block = deserialize(&bin.body).expect("decode .bin block");
+    assert_eq!(
+        blk_a.block_hash().to_string(),
+        hash_a,
+        "rest::block .bin must return requested block A, not replacement block B"
+    );
+
+    // `.hex` across a mid-call reorg right after height_of_hash.
+    let hash_a2 = mine_one(&ctx, "raw(53)");
+    let target = hash_a2.clone();
+    let ctx_reorg = ctx_shared(&ctx);
+    after_next_height_of_hash_hit(move |_| {
+        let _ = replace_tip(&ctx_reorg, &target, "raw(54)");
+    });
+    let (st, hex_body) = rest_text(&ctx, &format!("/rest/block/{hash_a2}.hex"), "");
+    assert_eq!(st, StatusCode::OK, "{hex_body}");
+    let blk_a2: Block =
+        deserialize(&rbitcoin_primitives::hex_decode(hex_body.trim()).unwrap()).unwrap();
+    assert_eq!(
+        blk_a2.block_hash().to_string(),
+        hash_a2,
+        "rest::block .hex must return requested block A2, not replacement block B2"
+    );
+
+    // `.json` and `/rest/block/notxdetails/` are already pinned via getblock.
+    let hash_a3 = mine_one(&ctx, "raw(55)");
+    let target = hash_a3.clone();
+    let ctx_reorg = ctx_shared(&ctx);
+    after_next_height_of_hash_hit(move |_| {
+        let _ = replace_tip(&ctx_reorg, &target, "raw(56)");
+    });
+    let (st, json_body) = rest_text(&ctx, &format!("/rest/block/{hash_a3}.json"), "");
+    assert_eq!(st, StatusCode::OK, "{json_body}");
+    let v: serde_json::Value = serde_json::from_str(&json_body).unwrap();
+    assert_eq!(v["hash"], json!(hash_a3), "{v}");
+    assert_eq!(v["confirmations"], json!(-1), "{v}");
+
+    // Stale block lookup after reorg matches Core/getblock in .bin, .hex, and .json.
+    let stale_bin = dispatch_rest(&ctx, &format!("/rest/block/{hash_a}.bin"), "", &[]);
+    assert_eq!(stale_bin.status, StatusCode::OK);
+    let stale_blk: Block = deserialize(&stale_bin.body).unwrap();
+    assert_eq!(stale_blk.block_hash().to_string(), hash_a);
+    let (st, stale_hex) = rest_text(&ctx, &format!("/rest/block/{hash_a}.hex"), "");
+    assert_eq!(st, StatusCode::OK, "{stale_hex}");
+    assert_eq!(
+        stale_hex.trim(),
+        rbitcoin_primitives::hex_encode(&stale_bin.body)
+    );
+    let (st, missing) = rest_text(&ctx, &format!("/rest/block/{}.bin", "ab".repeat(32)), "");
+    assert_eq!(st, StatusCode::NOT_FOUND, "{missing}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn decode_rest_headers_bin(bytes: &[u8]) -> Vec<BlockHeader> {
+    let (chunks, rem) = bytes.as_chunks::<80>();
+    assert!(rem.is_empty(), "headers bytes len {}", bytes.len());
+    chunks
+        .iter()
+        .map(|chunk| deserialize::<BlockHeader>(chunk).expect("decode 80-byte header"))
+        .collect()
+}
+
+#[test]
+fn rest_headers_pins_start_hash_and_chains_prev_blockhash_across_reorgs() {
+    let (ctx, dir, _hub) = ctx_regtest_hub();
+
+    // Case 1: reorg replaces start block right after height_of_hash -> 400 Invalid hash.
+    for (idx, ext) in ["bin", "hex", "json"].into_iter().enumerate() {
+        let start_a = mine_one(&ctx, &format!("raw({})", 51 + idx * 2));
+        let replace_desc = format!("raw({})", 52 + idx * 2);
+        let target = start_a.clone();
+        let ctx_reorg = ctx_shared(&ctx);
+        after_next_height_of_hash_hit(move |_| {
+            let _ = replace_tip(&ctx_reorg, &target, &replace_desc);
+        });
+        let (st, body) = rest_text(&ctx, &format!("/rest/headers/2/{start_a}.{ext}"), "");
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "rest::headers .{ext} must reject moved start hash, not serve replacement: {body}"
+        );
+        assert!(body.contains("Invalid hash"), "{body}");
+    }
+
+    // Case 2: mid-loop reorg switches branch A1->A2 to B1->B2 after reading A1.
+    // The reply must stop after A1 and never mix A1 with B2.
+    for (idx, ext) in ["bin", "hex", "json"].into_iter().enumerate() {
+        let a1 = mine_one(&ctx, &format!("raw({})", 61 + idx * 4));
+        let _a2 = mine_one(&ctx, &format!("raw({})", 62 + idx * 4));
+        let b1_desc = format!("raw({})", 63 + idx * 4);
+        let b2_desc = format!("raw({})", 64 + idx * 4);
+        let target = a1.clone();
+        before_next_rest_header_continue(move |ctx: &RpcContext| {
+            dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
+            let _ = mine_one(ctx, &b1_desc);
+            let _ = mine_one(ctx, &b2_desc);
+        });
+        let reply = dispatch_rest(&ctx, &format!("/rest/headers/2/{a1}.{ext}"), "", &[]);
+        assert_eq!(
+            reply.status,
+            StatusCode::OK,
+            "mid-loop branch switch .{ext}: {}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        match ext {
+            "bin" => {
+                let hdrs = decode_rest_headers_bin(&reply.body);
+                assert_eq!(hdrs.len(), 1, "must not append B2 onto A1");
+                assert_eq!(hdrs[0].block_hash().to_string(), a1);
+            }
+            "hex" => {
+                let text = String::from_utf8(reply.body).unwrap();
+                let hdrs =
+                    decode_rest_headers_bin(&rbitcoin_primitives::hex_decode(text.trim()).unwrap());
+                assert_eq!(hdrs.len(), 1, "must not append B2 onto A1");
+                assert_eq!(hdrs[0].block_hash().to_string(), a1);
+            }
+            "json" => {
+                let arr: Vec<serde_json::Value> = serde_json::from_slice(&reply.body).unwrap();
+                assert_eq!(arr.len(), 1, "must not append B2 onto A1: {arr:?}");
+                assert_eq!(arr[0]["hash"], json!(a1));
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // Stable chain still returns contiguous headers linked by prev_blockhash.
+    let tip_h = dispatch(&ctx, "getblockcount", vec![])
+        .unwrap()
+        .as_u64()
+        .unwrap();
+    let h_prev = dispatch(&ctx, "getblockhash", vec![json!(tip_h - 1)])
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let h_tip = dispatch(&ctx, "getblockhash", vec![json!(tip_h)])
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bin = dispatch_rest(&ctx, &format!("/rest/headers/2/{h_prev}.bin"), "", &[]);
+    assert_eq!(bin.status, StatusCode::OK);
+    let hdrs = decode_rest_headers_bin(&bin.body);
+    assert_eq!(hdrs.len(), 2);
+    assert_eq!(hdrs[0].block_hash().to_string(), h_prev);
+    assert_eq!(hdrs[1].block_hash().to_string(), h_tip);
+    assert_eq!(hdrs[1].prev_blockhash, hdrs[0].block_hash());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rest_headers_json_does_not_mix_branches_on_reorg_after_collect() {
+    let (ctx, dir, _hub) = ctx_regtest_hub();
+
+    // Case 1: partial tail reorg between collect and JSON formatting.
+    // A1 stays active while A2 is replaced by B2. The JSON array must not mix
+    // A1's active nextblockhash=B2 with A2 in the next element.
+    let a1 = mine_one(&ctx, "raw(51)");
+    let a2 = mine_one(&ctx, "raw(52)");
+    let target = a2.clone();
+    before_next_rest_headers_encode(move |ctx: &RpcContext| {
+        let _ = replace_tip(ctx, &target, "raw(53)");
+    });
+    let (st, body) = rest_text(&ctx, &format!("/rest/headers/2/{a1}.json"), "");
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let arr: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+    assert_eq!(arr.len(), 2, "{arr:?}");
+    assert_eq!(arr[0]["hash"], json!(a1));
+    assert_eq!(arr[1]["hash"], json!(a2));
+    assert_eq!(arr[1]["previousblockhash"], json!(a1));
+    assert_eq!(
+        arr[0]["confirmations"],
+        json!(-1),
+        "partial tail reorg must mark the whole batch disconnected: {arr:?}"
+    );
+    assert_eq!(arr[1]["confirmations"], json!(-1), "{arr:?}");
+    assert!(
+        arr[0].get("nextblockhash").is_none(),
+        "A1 must not point nextblockhash at replacement B2 while A2 follows: {arr:?}"
+    );
+    assert!(arr[1].get("nextblockhash").is_none(), "{arr:?}");
+
+    // Case 2: whole-batch reorg between collect and JSON formatting.
+    let c1 = mine_one(&ctx, "raw(54)");
+    let c2 = mine_one(&ctx, "raw(55)");
+    let c1_expected_cw = dispatch(&ctx, "getblockheader", vec![json!(c1), json!(true)]).unwrap()
+        ["chainwork"]
+        .clone();
+    let c2_expected_cw = dispatch(&ctx, "getblockheader", vec![json!(c2), json!(true)]).unwrap()
+        ["chainwork"]
+        .clone();
+    let target = c1.clone();
+    before_next_rest_headers_encode(move |ctx: &RpcContext| {
+        dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
+        let _ = mine_one(ctx, "raw(56)");
+        let _ = mine_one(ctx, "raw(57)");
+    });
+    let (st, body) = rest_text(&ctx, &format!("/rest/headers/2/{c1}.json"), "");
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let arr: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+    assert_eq!(arr.len(), 2, "{arr:?}");
+    assert_eq!(arr[0]["hash"], json!(c1));
+    assert_eq!(arr[1]["hash"], json!(c2));
+    assert_eq!(arr[1]["previousblockhash"], json!(c1));
+    assert_eq!(arr[0]["confirmations"], json!(-1));
+    assert_eq!(arr[1]["confirmations"], json!(-1));
+    assert!(arr[0].get("nextblockhash").is_none());
+    assert!(arr[1].get("nextblockhash").is_none());
+    assert_eq!(arr[0]["chainwork"], c1_expected_cw);
+    assert_eq!(arr[1]["chainwork"], c2_expected_cw);
+
+    // Case 3: stable batch matches getblockheader(..., true) field-for-field.
+    let tip_h = dispatch(&ctx, "getblockcount", vec![])
+        .unwrap()
+        .as_u64()
+        .unwrap();
+    let h_prev = dispatch(&ctx, "getblockhash", vec![json!(tip_h - 1)])
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let h_tip = dispatch(&ctx, "getblockhash", vec![json!(tip_h)])
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let expected_prev = dispatch(&ctx, "getblockheader", vec![json!(h_prev), json!(true)]).unwrap();
+    let expected_tip = dispatch(&ctx, "getblockheader", vec![json!(h_tip), json!(true)]).unwrap();
+    let (st, body) = rest_text(&ctx, &format!("/rest/headers/2/{h_prev}.json"), "");
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let arr: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+    assert_eq!(arr, vec![expected_prev, expected_tip]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
