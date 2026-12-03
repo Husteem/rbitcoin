@@ -1390,7 +1390,7 @@ impl Query {
 
     /// `sync_all` every keep-window file and its directory.
     ///
-    /// [`Self::write_synced_seqsigwit_spill`] already syncs a file it just
+    /// [`Self::write_retained_height`] already syncs a file it just
     /// wrote. Files copied by an earlier process are still only a rename until
     /// this runs, and the stem cut throws away the other copy.
     fn sync_keep_window_files(&self) -> Result<(), QueryError> {
