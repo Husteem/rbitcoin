@@ -1903,6 +1903,147 @@ fn remember_extra_compact_skips_coinbase() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn padded_spend(tag: u8, script_len: usize) -> Transaction {
+    let mut tx = spend_tx(
+        OutPoint {
+            txid: Txid::from_byte_array([tag; 32]),
+            vout: 0,
+        },
+        1_000,
+    );
+    tx.input[0].script_sig = ScriptBuf::from_bytes(vec![0x00; script_len]);
+    tx
+}
+
+fn serialized_len(tx: &Transaction) -> usize {
+    bitcoin::consensus::encode::serialize(tx).len()
+}
+
+/// The extra pool keeps at most [`EXTRA_COMPACT_BYTES`] of serialized
+/// transactions. A body larger than the cap is skipped and the pool stays.
+#[test]
+fn extra_compact_bounds_total_bytes() {
+    let dir = tmp_dir();
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let first = padded_spend(0x21, 2_000_000);
+    let second = padded_spend(0x22, 2_000_000);
+    let huge = padded_spend(0x23, EXTRA_COMPACT_BYTES);
+    mp.remember_extra_compact(&first);
+    mp.remember_extra_compact(&second);
+    let held: usize = mp.extra_compact_txs().map(serialized_len).sum();
+    assert!(
+        held <= EXTRA_COMPACT_BYTES,
+        "two bodies over the cap must evict the oldest"
+    );
+    assert!(mp.extra_by_txid(second.compute_txid()).is_some());
+    assert!(
+        mp.extra_by_txid(first.compute_txid()).is_none(),
+        "the older body is the one evicted"
+    );
+    let kept = mp.extra_compact_txs().count();
+    mp.remember_extra_compact(&huge);
+    assert!(mp.extra_by_txid(huge.compute_txid()).is_none());
+    assert_eq!(
+        mp.extra_compact_txs().count(),
+        kept,
+        "an oversized body must not empty the pool"
+    );
+    assert_eq!(
+        mp.extra_compact_bytes,
+        mp.extra_compact_txs().map(serialized_len).sum::<usize>()
+    );
+    mp.remember_extra_compact(&second);
+    assert_eq!(mp.extra_compact_txs().count(), 1);
+    assert_eq!(mp.extra_compact_bytes, serialized_len(&second));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn spend_with_serialized_len(tag: u8, len: usize) -> Transaction {
+    // 70_000 keeps the script-length varint in the same width as a
+    // multi-megabyte body, so the overhead stays fixed.
+    let overhead = serialized_len(&padded_spend(tag, 70_000)) - 70_000;
+    let tx = padded_spend(tag, len - overhead);
+    assert_eq!(serialized_len(&tx), len);
+    assert_eq!(tx.total_size(), len);
+    tx
+}
+
+/// A body of exactly the byte cap is kept. One byte over is not. Two bodies
+/// that sum to the cap are both kept.
+#[test]
+fn extra_compact_keeps_a_body_at_the_exact_byte_cap() {
+    let dir = tmp_dir();
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let exact = spend_with_serialized_len(0x31, EXTRA_COMPACT_BYTES);
+    mp.remember_extra_compact(&exact);
+    assert!(mp.extra_by_txid(exact.compute_txid()).is_some());
+    assert_eq!(mp.extra_compact_bytes, EXTRA_COMPACT_BYTES);
+    let over = spend_with_serialized_len(0x32, EXTRA_COMPACT_BYTES + 1);
+    mp.remember_extra_compact(&over);
+    assert!(mp.extra_by_txid(over.compute_txid()).is_none());
+    assert_eq!(mp.extra_compact_bytes, EXTRA_COMPACT_BYTES);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = tmp_dir();
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let left = spend_with_serialized_len(0x41, 1_500_000);
+    let right = spend_with_serialized_len(0x42, EXTRA_COMPACT_BYTES - 1_500_000);
+    mp.remember_extra_compact(&left);
+    mp.remember_extra_compact(&right);
+    assert_eq!(mp.extra_compact_txs().count(), 2);
+    assert_eq!(mp.extra_compact_bytes, EXTRA_COMPACT_BYTES);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The count cap evicts the oldest body once the pool already holds
+/// [`EXTRA_COMPACT_CAP`] entries. Byte size is not what forces that eviction.
+#[test]
+fn extra_compact_keeps_at_most_the_count_cap() {
+    let dir = tmp_dir();
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let txs: Vec<Transaction> = (0..EXTRA_COMPACT_CAP + 1)
+        .map(|i| padded_spend(i as u8, 0))
+        .collect();
+    for tx in &txs {
+        mp.remember_extra_compact(tx);
+    }
+    assert_eq!(mp.extra_compact_txs().count(), EXTRA_COMPACT_CAP);
+    assert!(mp.extra_by_txid(txs[0].compute_txid()).is_none());
+    assert!(mp.extra_by_txid(txs[1].compute_txid()).is_some());
+    assert!(mp
+        .extra_by_txid(txs[EXTRA_COMPACT_CAP].compute_txid())
+        .is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn witness_body(tag: u8, witness_len: usize) -> Transaction {
+    let mut tx = padded_spend(tag, 0);
+    tx.input[0].witness = Witness::from_slice(&[vec![0u8; witness_len]]);
+    tx
+}
+
+/// Witness bytes count toward the cap. `base_size` does not.
+#[test]
+fn extra_compact_counts_witness_bytes() {
+    let dir = tmp_dir();
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let over = witness_body(0x71, EXTRA_COMPACT_BYTES);
+    assert!(over.total_size() > over.base_size());
+    assert!(over.total_size() > EXTRA_COMPACT_BYTES);
+    assert!(over.base_size() < EXTRA_COMPACT_BYTES);
+    assert_eq!(over.total_size(), serialized_len(&over));
+    mp.remember_extra_compact(&over);
+    assert!(mp.extra_by_txid(over.compute_txid()).is_none());
+    assert_eq!(mp.extra_compact_bytes, 0);
+
+    let kept = witness_body(0x72, 10_000);
+    assert!(kept.total_size() > kept.base_size());
+    assert!(kept.total_size() <= EXTRA_COMPACT_BYTES);
+    mp.remember_extra_compact(&kept);
+    assert_eq!(mp.extra_compact_bytes, kept.total_size());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Slot table growth under accept: legacy tiny sidecar must not fail as Durable corrupt.
 #[test]
 fn accept_grows_legacy_tiny_slot_table() {

@@ -1147,10 +1147,11 @@ async fn tip_announce_hb_relays_before_connect() {
     );
 }
 
-/// Compact prefills must not feed `extra_compact`. `blocktxn` bodies do.
+/// Compact prefills must not feed `extra_compact`. A `blocktxn` that does
+/// not answer a pending compact request must not either.
 #[tokio::test]
-async fn tip_announce_blocktxn_feeds_extra() {
-    let (_dir, hub) = open_tip_announce_hub("tip-blocktxn-feeds-extra");
+async fn tip_announce_unsolicited_blocktxn_does_not_feed_extra() {
+    let (_dir, hub) = open_tip_announce_hub("tip-unsolicited-blocktxn-no-extra");
     let hub = &hub;
     use bitcoin::absolute::LockTime;
     use bitcoin::bip152::{BlockTransactions, HeaderAndShortIds};
@@ -1264,8 +1265,8 @@ async fn tip_announce_blocktxn_feeds_extra() {
         .try_cmpct_fill_sets(std::slice::from_ref(&other))
         .expect("fill");
     assert!(
-        fetched.extra.contains(&other.compute_wtxid()),
-        "blocktxn bodies must feed extra_compact"
+        !fetched.extra.contains(&other.compute_wtxid()),
+        "an unsolicited blocktxn must not feed extra_compact"
     );
 }
 
