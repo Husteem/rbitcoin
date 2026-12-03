@@ -540,7 +540,6 @@ impl StatusClock {
 }
 
 // Window pace printed on the progress line. Assign reads `TipRateTracker::eta_rate`.
-#[cfg_attr(false, mutants::skip)]
 fn window_tip_rate(tip_delta: u32, window: f64) -> f64 {
     tip_delta as f64 / window
 }

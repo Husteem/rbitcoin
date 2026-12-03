@@ -307,13 +307,11 @@ impl BodyPresence {
 }
 
 // Pending and missing counts feed `ibd: sizes` only. Header headroom reads `known_len`.
-#[cfg_attr(false, mutants::skip)]
 fn tally_dropped_pending(n: &mut usize) {
     *n += 1;
 }
 
 // Pending and missing counts feed `ibd: sizes` only. Header headroom reads `known_len`.
-#[cfg_attr(false, mutants::skip)]
 fn tally_dropped_missing(n: &mut usize) {
     *n += 1;
 }

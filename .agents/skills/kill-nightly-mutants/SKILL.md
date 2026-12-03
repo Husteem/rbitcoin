@@ -78,7 +78,7 @@ The `rev-list` count is how many commits `origin/master` is ahead of
 Walk each `MISSED` line in the batch on the current tree. The kill order and the hand-edit proof are in `TESTING.md`. Two batch rules sit on top of that:
 
 - **Already gone.** The operator text is not in the file. Record it. No edit.
-- A compile error is not a kill. `#[mutants::skip]` only with the reason [`TESTING.md`](../../../TESTING.md) already requires on the attribute.
+- A compile error is not a kill. Do not add `#[mutants::skip]`. A line that is still the same word stays `MISSED`.
 
 Group operators one test kills into one slice. Prove each operator.
 
@@ -96,10 +96,8 @@ own pull. Base is `master`. Do not edit `CHANGELOG.md`. Do not label
    A private helper that only moves the same operator is not this
    piece. Do not open those extracts.
 
-Do not open a pull whose diff is `#[mutants::skip]`. A skip attribute
-lands only on the statement [`TESTING.md`](../../../TESTING.md) already
-allows, in the pull that took the rest of that function out of the
-skipped region.
+Do not add `#[mutants::skip]`. A repeated miss stays on the list.
+[`TESTING.md`](../../../TESTING.md) (What a mutant kill looks like).
 
 The test pull names the lines it pins and the count of lines still
 open. The deletion pull names the lines it deletes. Each type pull

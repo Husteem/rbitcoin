@@ -1230,7 +1230,6 @@ impl LookupFaultPolicy {
 pub static LOOKUP_WAVE_FAULTS: AtomicU64 = AtomicU64::new(0);
 
 /// Perf log samples this counter. No session branch reads it.
-#[cfg_attr(feature = "mutants", mutants::skip)]
 pub fn take_lookup_wave_faults() -> u64 {
     LOOKUP_WAVE_FAULTS.swap(0, Ordering::Relaxed)
 }

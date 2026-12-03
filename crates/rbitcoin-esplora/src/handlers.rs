@@ -224,7 +224,6 @@ pub async fn block_raw(State(st): State<AppState>, Path(hash_hex): Path<String>)
 }
 
 // At the tip, `<=` looks up tip+1, which is absent, so next_best stays null.
-#[cfg_attr(feature = "mutants", mutants::skip)]
 fn height_below_tip(h: u32, tip: u32) -> bool {
     h < tip
 }
@@ -326,7 +325,6 @@ pub async fn blocks_from_height(State(st): State<AppState>, Path(start): Path<u3
 }
 
 // `start == tip` assigns that height either way. `start > tip` clamps either way.
-#[cfg_attr(feature = "mutants", mutants::skip)]
 fn clamp_block_start(h: u32, tip: u32) -> u32 {
     if h > tip {
         tip
@@ -1331,7 +1329,6 @@ async fn block_template_step(st: &AppState, build: Option<GbtFlightGuard>) -> Op
 }
 
 // Exactly 15s is the same hit as the next instant for every tested session.
-#[cfg_attr(feature = "mutants", mutants::skip)]
 fn gbt_cache_fresh(elapsed: Duration) -> bool {
     elapsed < Duration::from_secs(15)
 }

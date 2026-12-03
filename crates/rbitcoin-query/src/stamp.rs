@@ -167,7 +167,6 @@ pub fn stamp_inflight_hits<'a>(
 }
 
 // Capacity is not an observable result: empty maps insert the same keys.
-#[cfg_attr(feature = "mutants", mutants::skip)]
 #[doc(hidden)]
 pub fn external_parent_stamp(need_len: usize) -> ExternalParentStamp {
     ExternalParentStamp {

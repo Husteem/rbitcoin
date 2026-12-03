@@ -5144,14 +5144,12 @@ impl ChainHub {
 
     /// Walk counter for tests. The node does not branch on it.
     #[cfg(debug_assertions)]
-    #[cfg_attr(false, mutants::skip)]
     pub fn reset_side_branch_walks(&self) {
         self.side_branch_walks.store(0, Ordering::Relaxed);
     }
 
     /// Walk counter for tests. The node does not branch on it.
     #[cfg(debug_assertions)]
-    #[cfg_attr(false, mutants::skip)]
     pub fn side_branch_walks(&self) -> u64 {
         self.side_branch_walks.load(Ordering::Relaxed)
     }
@@ -5168,35 +5166,30 @@ impl ChainHub {
 
     /// Walk counter for tests. The node does not branch on it.
     #[cfg(debug_assertions)]
-    #[cfg_attr(false, mutants::skip)]
     pub fn take_min_diff_walk_steps(&self) -> u64 {
         self.min_diff_walk_steps.swap(0, Ordering::Relaxed)
     }
 
     /// Walk counter for tests. The node does not branch on it.
     #[cfg(debug_assertions)]
-    #[cfg_attr(false, mutants::skip)]
     pub fn note_path_work_step(&self) {
         self.path_work_steps.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Walk counter for tests. The node does not branch on it.
     #[cfg(debug_assertions)]
-    #[cfg_attr(false, mutants::skip)]
     pub fn take_path_work_steps(&self) -> u64 {
         self.path_work_steps.swap(0, Ordering::Relaxed)
     }
 
     /// Walk counter for tests. The node does not branch on it.
     #[cfg(debug_assertions)]
-    #[cfg_attr(false, mutants::skip)]
     pub fn note_stored_header_lookup(&self) {
         self.stored_header_lookups.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Walk counter for tests. The node does not branch on it.
     #[cfg(debug_assertions)]
-    #[cfg_attr(false, mutants::skip)]
     pub fn take_stored_header_lookups(&self) -> u64 {
         self.stored_header_lookups.swap(0, Ordering::Relaxed)
     }

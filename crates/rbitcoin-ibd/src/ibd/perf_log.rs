@@ -744,7 +744,6 @@ pub fn read_platform_rss() -> ProcessRss {
 /// left at zero instead.
 // macOS RSS via `proc_pid_rusage`. The Linux suite never compiles this call.
 #[cfg(target_os = "macos")]
-#[cfg_attr(false, mutants::skip)]
 pub fn read_platform_rss() -> ProcessRss {
     let mut out = ProcessRss::default();
     fill_rss_from_rusage(&mut out);
@@ -774,7 +773,6 @@ pub fn read_platform_rss_fast() -> ProcessRss {
 // macOS resident-size fill. The Linux suite never compiles this call.
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
-#[cfg_attr(false, mutants::skip)]
 pub fn fill_rss_from_rusage(out: &mut ProcessRss) {
     // SAFETY: all-zero is a valid `rusage_info_v0`.
     let mut info: libc::rusage_info_v0 = unsafe { std::mem::zeroed() };
@@ -853,13 +851,11 @@ pub fn parse_kb_field(rest: &str) -> u64 {
 
 // Nanoseconds to milliseconds for the perf sample. No session reads these fields.
 #[doc(hidden)]
-#[cfg_attr(false, mutants::skip)]
 pub fn ns_ms(ns: u64) -> u64 {
     ns / 1_000_000
 }
 
 // Hit-rank scale on the perf line. Assign does not read it.
-#[cfg_attr(false, mutants::skip)]
 fn hit_rank_avg_x100(avg: f64) -> u64 {
     (avg * 100.0).round() as u64
 }

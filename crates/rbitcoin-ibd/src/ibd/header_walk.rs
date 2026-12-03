@@ -607,7 +607,6 @@ pub fn header_status_view(st: &IbdWorkState, hub: &ChainHub) -> HeaderStatusView
 /// `saw_quiet` and emits the caught-up line itself.
 // Debug status line only. `announced_done` is not a session result.
 #[cfg(debug_assertions)]
-#[cfg_attr(feature = "mutants", mutants::skip)]
 pub fn log_status(st: &mut IbdWorkState, hub: &ChainHub, horizon: u32) {
     if !st.header_walk.origin {
         return;
@@ -3026,7 +3025,6 @@ pub fn publish_work(st: &mut IbdWorkState, hub: &ChainHub) {
     // From here the anchor compare and the `opened` gate only pick which
     // line logs (mismatch warn or milestone info). The suite cannot see
     // either line.
-    #[cfg_attr(false, mutants::skip)]
     if hash != anchor.hash {
         if opened {
             rbitcoin_log::warn!(
@@ -3037,7 +3035,6 @@ pub fn publish_work(st: &mut IbdWorkState, hub: &ChainHub) {
         }
         return;
     }
-    #[cfg_attr(false, mutants::skip)]
     if !opened {
         return;
     }
@@ -3049,7 +3046,6 @@ pub fn publish_work(st: &mut IbdWorkState, hub: &ChainHub) {
 
 /// The first proved publish logs. A later one does not. The proved bit
 /// is written either way.
-#[cfg_attr(false, mutants::skip)]
 fn publish_just_opened(proven: bool) -> bool {
     !proven
 }
@@ -3816,7 +3812,6 @@ pub fn restore_tip_header(st: &mut IbdWorkState, hub: &ChainHub) {
 }
 
 /// Trust-peer warning only. The node does not branch on which hash it names.
-#[cfg_attr(false, mutants::skip)]
 fn warn_hash_at_height(y: u32, hh: u32) -> bool {
     y == hh
 }
@@ -4058,7 +4053,6 @@ pub const DIFF_SNAP_LEN: usize = 4 + 80 + 4 + 4;
 
 /// A missing adopt file is already gone. Any other remove or read error
 /// only changes the log line. Both paths resume from the store.
-#[cfg_attr(false, mutants::skip)]
 fn adopt_file_missing(kind: std::io::ErrorKind) -> bool {
     kind == std::io::ErrorKind::NotFound
 }
@@ -4348,7 +4342,6 @@ fn failure_height(hub: &ChainHub, hash: BlockHash) -> Option<u32> {
 }
 
 /// The clock warning logs once. Both arms refuse the walk.
-#[cfg_attr(false, mutants::skip)]
 fn clock_warning_due(logged: bool) -> bool {
     !logged
 }
