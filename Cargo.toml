@@ -45,8 +45,6 @@ rbitcoin-esplora = { path = "crates/rbitcoin-esplora" }
 rbitcoin-sv2 = { path = "crates/rbitcoin-sv2" }
 rbitcoin-cli = { path = "crates/rbitcoin-cli" }
 rbitcoin-node = { path = "crates/rbitcoin-node" }
-rbitcoin-test = { path = "crates/rbitcoin-test" }
-rbitcoin-bench = { path = "crates/rbitcoin-bench" }
 
 # JSON for Electrum (and tests). No other serde derives in core crates.
 serde = { version = "1", features = ["derive"] }
