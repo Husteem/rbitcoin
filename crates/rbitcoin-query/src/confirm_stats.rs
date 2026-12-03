@@ -236,7 +236,6 @@ confirm_window! {
     arch_write_body_ns,
     arch_write_head_ns,
     arch_write_spend_ns,
-    arch_write_htxs_ns,
     arch_write_txstat_ns,
     arch_write_flush_ns,
     arch_write_blocks,
@@ -292,7 +291,6 @@ impl ConfirmWindow {
             .saturating_add(self.arch_write_body_ns)
             .saturating_add(self.arch_write_head_ns)
             .saturating_add(self.arch_write_spend_ns)
-            .saturating_add(self.arch_write_htxs_ns)
             .saturating_add(self.arch_write_flush_ns)
     }
 
@@ -384,7 +382,6 @@ impl ConfirmStats {
         add(&self.arch_prep_finish_ns, finish_ns);
     }
 
-    #[allow(clippy::too_many_arguments)] // IO/session args stay unbundled
     pub fn note_write_commit(
         &self,
         total_ns: u64,
@@ -392,7 +389,6 @@ impl ConfirmStats {
         body_ns: u64,
         head_ns: u64,
         spend_ns: u64,
-        htxs_ns: u64,
         blocks: u64,
     ) {
         add(&self.arch_write_total_ns, total_ns);
@@ -400,7 +396,6 @@ impl ConfirmStats {
         add(&self.arch_write_body_ns, body_ns);
         add(&self.arch_write_head_ns, head_ns);
         add(&self.arch_write_spend_ns, spend_ns);
-        add(&self.arch_write_htxs_ns, htxs_ns);
         add(&self.arch_write_blocks, blocks);
     }
 

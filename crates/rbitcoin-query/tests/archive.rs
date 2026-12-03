@@ -226,8 +226,7 @@ fn plan_batch_pin_arc_denserels_match_layout() {
 
 #[test]
 fn archive_phase_stats_cover_plan_and_commit_wall() {
-    // Exclusive lock so a parallel sample_and_reset cannot steal this
-    // window (llvm-cov / cargo test --workspace).
+    // The query is this test's own, so no other test reads its window.
     {
         let (dir, q) = temp_query("arch-phases");
         let _ = q.confirm_stats().take_window();
@@ -248,10 +247,14 @@ fn archive_phase_stats_cover_plan_and_commit_wall() {
             s.arch_write_blocks >= 1 || s.arch_write_body_ns > 0,
             "body put timed"
         );
-        let wsum = s.write_phases_sum_ns();
+        // Every phase is timed inside the total, so no slack. txstat is
+        // timed inside it too but is not part of the phase sum.
+        let wsum = s
+            .write_phases_sum_ns()
+            .saturating_add(s.arch_write_txstat_ns);
         assert!(
-            wsum <= s.arch_write_total_ns.saturating_add(200_000),
-            "write sum {} ≫ total {}",
+            wsum <= s.arch_write_total_ns,
+            "write sum {} > total {}",
             wsum,
             s.arch_write_total_ns
         );
