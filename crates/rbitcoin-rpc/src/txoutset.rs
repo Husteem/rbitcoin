@@ -759,6 +759,8 @@ impl HashFold {
                 }
                 HashPart { hash }
             }));
+            #[cfg(debug_assertions)]
+            hold_hash_worker_if_test();
             let _ = tx.send(sent.map_err(|_| ()));
         });
         #[cfg(debug_assertions)]
@@ -795,8 +797,6 @@ impl Drop for HashFold {
         // handed to the script pool are still queued. Drop our sender first,
         // then drain them before the scan permit is released, so a later scan
         // cannot stack more MuHash work behind the abandoned batches.
-        #[cfg(debug_assertions)]
-        HASH_DROP_PENDING.fetch_add(self.pending as u64, std::sync::atomic::Ordering::Relaxed);
         self.tx.take();
         while self.pending > 0 {
             if self.rx.recv().is_err() {
@@ -814,13 +814,35 @@ std::thread_local! {
 }
 
 #[cfg(debug_assertions)]
-static HASH_DROP_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HASH_WORKER_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(debug_assertions)]
+static HASH_WORKER_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Batches pending when a `HashFold` was dropped since the last sample.
+/// Hold the next detached MuHash worker before it sends its result.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
-pub fn sample_reset_hash_drop_pending() -> u64 {
-    HASH_DROP_PENDING.swap(0, std::sync::atomic::Ordering::Relaxed)
+pub fn hold_hash_worker_for_test(hold: bool) {
+    HASH_WORKER_HELD.store(hold, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether a held MuHash worker reached its send.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn hash_worker_is_ready() -> bool {
+    HASH_WORKER_READY.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(debug_assertions)]
+fn hold_hash_worker_if_test() {
+    use std::sync::atomic::Ordering;
+    if !HASH_WORKER_HELD.load(Ordering::Acquire) {
+        return;
+    }
+    HASH_WORKER_READY.store(true, Ordering::Release);
+    while HASH_WORKER_HELD.load(Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    HASH_WORKER_READY.store(false, Ordering::Release);
 }
 
 /// Run one hook after the next MuHash batch is submitted on this thread.

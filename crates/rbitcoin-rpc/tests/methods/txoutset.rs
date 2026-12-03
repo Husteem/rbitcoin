@@ -559,6 +559,30 @@ fn gettxoutsetinfo_reports_tip_and_hash_or_height() {
     );
 }
 
+/// Dense creates cross the membership output budget without losing rows.
+#[test]
+fn gettxoutsetinfo_splits_a_dense_membership_batch() {
+    let (ctx, _dir, _hub) = super::ctx_regtest_hub();
+    dispatch(&ctx, "generate", vec![json!(103)]).unwrap();
+    const N: u32 = 6_000;
+    for height in 1..=3 {
+        let blk = block_at(&ctx, height);
+        let cb_txid = bitcoin::Txid::from_byte_array(
+            parse_display_hash32(blk["tx"][0]["txid"].as_str().unwrap()).unwrap(),
+        );
+        let value = generated_coinbase_value(&ctx, height);
+        let tx = one_in_tx(
+            cb_txid,
+            0,
+            split_outputs(value, N, 500_000, ScriptBuf::from_bytes(vec![0x51])),
+        );
+        submit_tx(&ctx, &tx);
+    }
+    drain_mempool(&ctx);
+    let got = dispatch(&ctx, "gettxoutsetinfo", named(json!({"hash_type": "none"}))).unwrap();
+    assert!(got["txouts"].as_u64().unwrap() >= u64::from(N) * 3, "{got}");
+}
+
 /// A disconnected HTTP request sets the cancel flag; the blocking scan must
 /// stop and let its store permit go.
 #[test]
@@ -580,12 +604,20 @@ fn gettxoutsetinfo_stops_when_the_request_is_cancelled() {
     );
 }
 
-/// A cancel after the first MuHash batch must drain that batch on drop.
+/// A cancel after the first MuHash batch must wait for that batch on drop.
 #[cfg(debug_assertions)]
 #[test]
-fn gettxoutsetinfo_cancels_after_a_muhash_batch_and_drains_it() {
+fn gettxoutsetinfo_waits_for_a_held_muhash_batch() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            rbitcoin_rpc::txoutset::hold_hash_worker_for_test(false);
+        }
+    }
 
     let (ctx, _dir, _hub) = super::ctx_regtest_hub();
     dispatch(&ctx, "generate", vec![json!(101)]).unwrap();
@@ -615,93 +647,69 @@ fn gettxoutsetinfo_cancels_after_a_muhash_batch_and_drains_it() {
     // Leave a create after the wide tx so the next visit observes the cancel.
     dispatch(&ctx, "generate", vec![json!(1)]).unwrap();
 
-    let _ = rbitcoin_rpc::txoutset::sample_reset_hash_drop_pending();
+    rbitcoin_rpc::txoutset::hold_hash_worker_for_test(true);
+    let _release = Release;
     let cancel = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
     let hook_cancel = Arc::clone(&cancel);
-    rbitcoin_rpc::txoutset::set_after_hash_batch_for_test(Some(Box::new(move || {
-        hook_cancel.store(true, Ordering::Relaxed);
-    })));
-    rbitcoin_rpc::methods::set_scan_cancel(Some(Arc::clone(&cancel)));
-    let err = dispatch(&ctx, "gettxoutsetinfo", vec![]).unwrap_err();
-    rbitcoin_rpc::methods::set_scan_cancel(None);
-    rbitcoin_rpc::txoutset::set_after_hash_batch_for_test(None);
-
-    assert!(
-        err["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("cancelled"),
-        "{err}"
-    );
-    assert!(
-        rbitcoin_rpc::txoutset::sample_reset_hash_drop_pending() > 0,
-        "HashFold::drop did not drain a pending batch"
-    );
+    std::thread::scope(|scope| {
+        let scan = scope.spawn(|| {
+            rbitcoin_rpc::txoutset::set_after_hash_batch_for_test(Some(Box::new(move || {
+                hook_cancel.store(true, Ordering::Relaxed);
+            })));
+            rbitcoin_rpc::methods::set_scan_cancel(Some(Arc::clone(&cancel)));
+            let out = dispatch(&ctx, "gettxoutsetinfo", vec![]);
+            rbitcoin_rpc::methods::set_scan_cancel(None);
+            rbitcoin_rpc::txoutset::set_after_hash_batch_for_test(None);
+            done.store(true, Ordering::Release);
+            out
+        });
+        let start = Instant::now();
+        while !rbitcoin_rpc::txoutset::hash_worker_is_ready() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "MuHash worker never reached the held send"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            !done.load(Ordering::Acquire),
+            "scan returned before the held worker"
+        );
+        rbitcoin_rpc::txoutset::hold_hash_worker_for_test(false);
+        let err = scan.join().expect("scan thread").unwrap_err();
+        assert!(
+            err["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("cancelled"),
+            "{err}"
+        );
+        assert!(
+            done.load(Ordering::Acquire),
+            "scan did not finish after the worker was released"
+        );
+    });
 }
 
-/// A spend after a checkpoint is still applied, and a note does not turn
-/// into a per-output read. The store test pins base-page precedence; this
-/// pins the RPC result and the spent-read count.
+/// A spend after a checkpoint over a folded page is still applied.
 #[test]
 fn gettxoutsetinfo_counts_a_spend_after_a_checkpoint() {
     let (ctx, _dir, _hub) = super::ctx_regtest_hub();
-    dispatch(&ctx, "generate", vec![json!(101)]).unwrap();
-    let blk = block_at(&ctx, 1);
-    let cb_txid = bitcoin::Txid::from_byte_array(
-        parse_display_hash32(blk["tx"][0]["txid"].as_str().unwrap()).unwrap(),
-    );
-    let value = generated_coinbase_value(&ctx, 1);
-    const N: u32 = 32;
-    let fee = 1_000u64;
-    let each = (value - fee) / u64::from(N);
-    let mut outputs = Vec::with_capacity(N as usize);
-    for i in 0..N {
-        let v = if i + 1 == N {
-            value - fee - each * u64::from(N - 1)
-        } else {
-            each
-        };
-        outputs.push(TxOut {
-            value: Amount::from_sat(v),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        });
-    }
-    let wide = one_in_tx(cb_txid, 0, outputs);
-    submit_tx(&ctx, &wide);
-    drain_mempool(&ctx);
+    let (wide, _fold_tip, _fold_hash) = folded_wide_spend(&ctx);
     let wide_id = wide.compute_txid();
 
-    let first: Vec<(bitcoin::Txid, u32)> = (0..8).map(|v| (wide_id, v)).collect();
-    let send = spend_inputs(
-        &first,
+    let later: Vec<(bitcoin::Txid, u32)> = (820..828).map(|v| (wide_id, v)).collect();
+    let spend = spend_inputs(
+        &later,
         vec![TxOut {
-            value: Amount::from_sat(wide.output[0].value.to_sat() * 8 - fee),
+            value: Amount::from_sat(wide.output[820].value.to_sat() * 8 - 100_000),
             script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
         }],
     );
-    submit_tx(&ctx, &send);
+    submit_tx(&ctx, &spend);
     drain_mempool(&ctx);
-    let folded_tip = dispatch(&ctx, "getblockcount", vec![])
-        .unwrap()
-        .as_u64()
-        .unwrap() as u32;
-    // Checkpoint the first eight spends. The second eight are notes after
-    // it, so the scan must apply both layers.
-    ctx.query
-        .store()
-        .checkpoint_spend_through(folded_tip)
-        .unwrap();
 
-    let second: Vec<(bitcoin::Txid, u32)> = (8..16).map(|v| (wide_id, v)).collect();
-    let later = spend_inputs(
-        &second,
-        vec![TxOut {
-            value: Amount::from_sat(wide.output[8].value.to_sat() * 8 - fee),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    );
-    submit_tx(&ctx, &later);
-    drain_mempool(&ctx);
     let tip = dispatch(&ctx, "getblockcount", vec![])
         .unwrap()
         .as_u64()
@@ -711,7 +719,6 @@ fn gettxoutsetinfo_counts_a_spend_after_a_checkpoint() {
         .as_str()
         .unwrap()
         .to_string();
-
     let got = dispatch(&ctx, "gettxoutsetinfo", vec![]).unwrap();
     let exp = expect_at(&ctx, tip);
     assert_stats(&got, &exp, &best, tip);
@@ -723,35 +730,7 @@ fn gettxoutsetinfo_counts_a_spend_after_a_checkpoint() {
 #[test]
 fn gettxoutsetinfo_ignores_a_disconnected_spend_annotation() {
     let (ctx, _dir, _hub) = super::ctx_regtest_hub();
-    dispatch(&ctx, "generate", vec![json!(101)]).unwrap();
-    let blk = block_at(&ctx, 1);
-    let cb_txid = bitcoin::Txid::from_byte_array(
-        parse_display_hash32(blk["tx"][0]["txid"].as_str().unwrap()).unwrap(),
-    );
-    let value = generated_coinbase_value(&ctx, 1);
-    let spend = one_in_tx(
-        cb_txid,
-        0,
-        vec![TxOut {
-            value: Amount::from_sat(value - 1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    );
-    submit_tx(&ctx, &spend);
-    drain_mempool(&ctx);
-    let spent_tip = dispatch(&ctx, "getblockcount", vec![])
-        .unwrap()
-        .as_u64()
-        .unwrap() as u32;
-    let spent_hash = dispatch(&ctx, "getbestblockhash", vec![])
-        .unwrap()
-        .as_str()
-        .unwrap()
-        .to_string();
-    ctx.query
-        .store()
-        .checkpoint_spend_through(spent_tip)
-        .unwrap();
+    let (_wide, spent_tip, spent_hash) = folded_wide_spend(&ctx);
     let spent = dispatch(&ctx, "gettxoutsetinfo", vec![]).unwrap();
     let spent_exp = expect_at(&ctx, spent_tip);
     assert_stats(&spent, &spent_exp, &spent_hash, spent_tip);
@@ -770,6 +749,23 @@ fn gettxoutsetinfo_ignores_a_disconnected_spend_annotation() {
     let exp = expect_at(&ctx, tip);
     assert_stats(&got, &exp, &best, tip);
     assert_eq!(got["muhash"].as_str().unwrap(), exp.muhash);
+}
+
+fn split_outputs(value: u64, n: u32, fee: u64, script: ScriptBuf) -> Vec<TxOut> {
+    let each = (value - fee) / u64::from(n);
+    (0..n)
+        .map(|i| {
+            let v = if i + 1 == n {
+                value - fee - each * u64::from(n - 1)
+            } else {
+                each
+            };
+            TxOut {
+                value: Amount::from_sat(v),
+                script_pubkey: script.clone(),
+            }
+        })
+        .collect()
 }
 
 fn one_in_tx(txid: bitcoin::Txid, vout: u32, output: Vec<TxOut>) -> Transaction {
@@ -826,6 +822,53 @@ fn drain_mempool(ctx: &rbitcoin_rpc::methods::RpcContext) {
         dispatch(ctx, "generate", vec![json!(1)]).unwrap();
     }
     panic!("mempool did not drain");
+}
+
+/// Create a 1024-output create, spend 300 outputs from page 1, checkpoint
+/// so that page becomes a `spent.body` base, and return the wide tx.
+fn folded_wide_spend(ctx: &rbitcoin_rpc::methods::RpcContext) -> (Transaction, u32, String) {
+    dispatch(ctx, "generate", vec![json!(101)]).unwrap();
+    let blk = block_at(ctx, 1);
+    let cb_txid = bitcoin::Txid::from_byte_array(
+        parse_display_hash32(blk["tx"][0]["txid"].as_str().unwrap()).unwrap(),
+    );
+    let value = generated_coinbase_value(ctx, 1);
+    const N: u32 = 1024;
+    const FEE: u64 = 100_000;
+    let wide = one_in_tx(
+        cb_txid,
+        0,
+        split_outputs(value, N, FEE, ScriptBuf::from_bytes(vec![0x51])),
+    );
+    submit_tx(ctx, &wide);
+    drain_mempool(ctx);
+    let wide_id = wide.compute_txid();
+
+    let first: Vec<(bitcoin::Txid, u32)> = (512..812).map(|v| (wide_id, v)).collect();
+    let send = spend_inputs(
+        &first,
+        vec![TxOut {
+            value: Amount::from_sat(wide.output[512].value.to_sat() * 300 - FEE),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    );
+    submit_tx(ctx, &send);
+    drain_mempool(ctx);
+    let tip = dispatch(ctx, "getblockcount", vec![])
+        .unwrap()
+        .as_u64()
+        .unwrap() as u32;
+    let hash = dispatch(ctx, "getbestblockhash", vec![])
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    ctx.query.store().checkpoint_spend_through(tip).unwrap();
+    assert!(
+        ctx.query.store().txs.spent.body_published_len() > 4096,
+        "page 1 was not folded"
+    );
+    (wide, tip, hash)
 }
 
 fn assert_muhash_queries(
