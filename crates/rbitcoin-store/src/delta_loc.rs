@@ -307,20 +307,14 @@ impl DeltaLoc {
                 checkpoints[i] = le_u64!(row, 0);
             }
         }
-        let ovf_load = load_u16_ovf(&ovf, keep_through)?;
-        if let Some(kept) = keep_through {
-            let last = ovf_load.rows.last().map_or(0, |r| r.0);
-            refuse_ovf_hole(
-                &loc,
-                &ovf_load.tail,
-                last,
-                kept,
-                full,
-                false,
-                SEQSIGWIT_OVF_HOLE,
-            )?;
+        let OvfLoad {
+            rows: ovf_rows,
+            tail,
+        } = load_u16_ovf(&ovf, keep_through)?;
+        if let Some(k) = keep_through {
+            let keys: Vec<u64> = ovf_rows.iter().map(|r| r.0).collect();
+            refuse_ovf_hole(&loc, &keys, &tail, k.min(full), false, SEQSIGWIT_OVF_HOLE)?;
         }
-        let ovf_rows = ovf_load.rows;
         let opened = Self {
             loc,
             ovf,
@@ -653,11 +647,10 @@ pub fn pack_u16_strides_seqsigwit(strides: u32) -> Result<(u16, Option<u32>), St
 
 /// Overflow rows a locator family keeps on open, and the rows past them.
 pub struct OvfLoad<R> {
-    /// Kept rows, in file order: the prefix every later read and append
-    /// builds on.
+    /// The kept prefix, in file order.
     pub rows: Vec<R>,
-    /// Rows past the kept prefix, inside the file's length, as read. Open
-    /// drops them; [`refuse_ovf_hole`] checks none is a synced row.
+    /// Rows past the prefix, inside the file's length, as read. Open cuts
+    /// them; [`refuse_ovf_hole`] checks none is a synced row the prefix lost.
     pub tail: Vec<[u8; 16]>,
 }
 
@@ -665,12 +658,15 @@ pub struct OvfLoad<R> {
 ///
 /// `keep_through` is the highest create a durable record names. Every
 /// overflow row of a create through it was synced, and those rows are the
-/// file's prefix. A row past that prefix belongs to an append no sync
-/// covered. Its bytes may still be zero, may be a row an earlier cut left,
-/// or may be the append's own row, so open drops it instead of judging it
-/// (#2251). The kept prefix is the longest run of rows that are non-zero,
-/// strictly increasing, and at most `keep_through`. `None` (a table opened
-/// alone) refuses any row out of order.
+/// file's prefix. A row past them belongs to an append no sync covered. Its
+/// bytes may still be zero, may be a row an earlier cut left, or may be the
+/// append's own row, so open does not judge it (#2251). The kept prefix is
+/// the longest run of rows that are non-zero, strictly increasing, and at
+/// most `keep_through`; open cuts the file there. A row an earlier cut left
+/// can still extend that run when its create came back without an overflow
+/// slot. No read consults it: lookups are by key, from an overflow slot.
+/// [`refuse_ovf_hole`] then checks the prefix is not missing a synced row.
+/// `None` (a table opened alone) refuses any row out of order.
 fn load_ovf<const W: usize, R>(
     ovf: &TableFile,
     keep_through: Option<u64>,
@@ -698,51 +694,73 @@ fn load_ovf<const W: usize, R>(
         let fk = le_u64!(row, 0);
         let ordered = fk != 0 && (prev == 0 || fk > prev);
         let named = keep_through.is_none_or(|k| fk <= k);
-        if ordered && named {
-            prev = fk;
-            out.rows.push(decode(row));
-            continue;
+        if !(ordered && named) {
+            if keep_through.is_none() {
+                return Err(StoreError::Corrupt(order_err));
+            }
+            out.tail = raw[i..]
+                .iter()
+                .map(|r| {
+                    let mut padded = [0u8; 16];
+                    padded[..W].copy_from_slice(&r[..]);
+                    padded
+                })
+                .collect();
+            break;
         }
-        if keep_through.is_none() {
-            return Err(StoreError::Corrupt(order_err));
-        }
-        out.tail = raw[i..]
-            .iter()
-            .map(|r| {
-                let mut padded = [0u8; 16];
-                padded[..W].copy_from_slice(&r[..]);
-                padded
-            })
-            .collect();
-        break;
+        prev = fk;
+        out.rows.push(decode(row));
     }
     Ok(out)
 }
 
-/// Refuse when a dropped overflow row is one the kept prefix is missing.
+/// Refuse when the kept overflow prefix is missing a synced row.
 ///
-/// Such a row is past the last kept key, at most `keep_through`, inside the
-/// locator's `count`, and matched by its create's overflow slot. An
-/// unsynced tail never holds one: an append's own row is past
-/// `keep_through`, and a row an earlier cut left either belongs to a create
-/// that is no longer an overflow create, or repeats a kept key. So the
-/// prefix ended on a damaged synced row with synced rows after it: the
-/// device lost a synced write. A damaged last row has no witness after it
-/// and is not caught here; reading its create then fails as a missing
-/// overflow row.
+/// Every create through `bound` (the named floor, within the locator
+/// count) was synced with its locator slot and its overflow row, and those
+/// rows are the prefix. Two shapes mean the device lost a synced write:
+///
+/// - An overflow slot past `last_kept`, the last kept key: its row is not in
+///   the prefix, whether or not a later row survived. Reads the 2-byte slots
+///   in `(last_kept, bound]`, a window at a time. `pair` is `create.loc`
+///   (either byte 0 marks an overflow); otherwise a `u16` slot of 0 does.
+/// - A dropped `tail` row at or below `bound` whose key the prefix lacks and
+///   whose slot it matches: a damaged key ended the prefix early. An
+///   unsynced tail never holds one: such a create's own synced row is in the
+///   prefix, so a row an earlier cut left repeats a kept key or belongs to a
+///   create with no overflow slot.
 pub(crate) fn refuse_ovf_hole(
     loc: &TableFile,
+    kept: &[u64],
     tail: &[[u8; 16]],
-    last_kept: u64,
-    keep_through: u64,
-    count: u64,
+    bound: u64,
     pair: bool,
     err: &'static str,
 ) -> Result<(), StoreError> {
-    let bound = keep_through.min(count);
+    const CHUNK: u64 = 32 * LOC_WINDOW;
+    let last_kept = kept.last().copied().unwrap_or(0);
+    let mut fk = last_kept + 1;
+    let mut buf = Vec::new();
+    while fk <= bound {
+        let n = (bound - fk + 1).min(CHUNK);
+        buf.resize((n * 2) as usize, 0);
+        loc.read_at(loc_file_off(fk, 2), &mut buf)?;
+        let (slots, _) = buf.as_chunks::<2>();
+        let marked = slots.iter().any(|s| {
+            if pair {
+                s[0] == 0 || s[1] == 0
+            } else {
+                s[0] == 0 && s[1] == 0
+            }
+        });
+        if marked {
+            return Err(StoreError::Corrupt(err));
+        }
+        fk += n;
+    }
     for row in tail {
         let fk = le_u64!(row, 0);
-        if fk <= last_kept || fk > bound {
+        if fk == 0 || fk > bound || kept.binary_search(&fk).is_ok() {
             continue;
         }
         let mut slot = [0u8; 2];

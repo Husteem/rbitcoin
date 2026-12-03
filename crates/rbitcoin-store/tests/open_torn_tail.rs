@@ -323,24 +323,51 @@ fn class_a_bytes(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
         .collect()
 }
 
-/// A synced overflow row below the floor reads zero, and the rows after
-/// it are intact: the device lost a synced write. Open refuses, and the
-/// refused open writes nothing to the stems.
-#[test]
-fn overflow_hole_below_the_floor_refuses() {
+/// Damage `create.loc.ovf` of a store whose 300 overflow creates are all
+/// named: the device lost synced writes. Open refuses, and the refused open
+/// writes nothing to the stems.
+fn lost_synced_overflow_refuses(damage: impl FnOnce(&mut Vec<u8>)) {
     let dir = tmp();
     let named: Vec<Create> = (1..=300).map(|i| create(i, 0x55, 256)).collect();
     name_all(&dir, &[&named]);
     let path = dir.join("create.loc.ovf");
     let mut ovf = std::fs::read(&path).unwrap();
-    let row = FILE_HEADER_LEN + 99 * 16;
-    ovf[row..row + 16].fill(0);
+    damage(&mut ovf);
     std::fs::write(&path, ovf).unwrap();
     let before = class_a_bytes(&dir);
-    assert!(
-        Store::open_tiny(&dir).is_err(),
-        "a hole below the floor refuses"
-    );
+    let err = Store::open_tiny(&dir)
+        .map(|_| ())
+        .expect_err("lost synced rows refuse");
+    assert!(err.to_string().contains("create.loc.ovf"), "{err}");
     assert_eq!(class_a_bytes(&dir), before, "the refused open wrote a stem");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn row(i: usize) -> std::ops::Range<usize> {
+    FILE_HEADER_LEN + i * 16..FILE_HEADER_LEN + (i + 1) * 16
+}
+
+/// Row 100 reads zero; the 200 rows after it are intact.
+#[test]
+fn lost_synced_overflow_row_with_rows_after_it_refuses() {
+    lost_synced_overflow_refuses(|ovf| ovf[row(99)].fill(0));
+}
+
+/// The whole last page reads zero: no intact row follows the loss.
+#[test]
+fn lost_last_synced_overflow_page_refuses() {
+    lost_synced_overflow_refuses(|ovf| {
+        let end = row(299).end;
+        ovf[PAGE..end].fill(0)
+    });
+}
+
+/// Row 100's key reads 300, the floor: the prefix ends on it, and the rows
+/// it lost come after it.
+#[test]
+fn synced_overflow_key_damaged_upward_refuses() {
+    lost_synced_overflow_refuses(|ovf| {
+        let at = row(99).start;
+        ovf[at..at + 8].copy_from_slice(&300u64.to_le_bytes());
+    });
 }

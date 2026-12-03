@@ -6,7 +6,7 @@ use crate::bulk_io::ReadOp;
 use crate::delta_loc::{
     checkpoint_prefix, create_table_file, decode_create_pair, encode_create_ovf_row,
     load_create_ovf, loc_file_off, loc_within, migrate_create_ovf_v22_if_needed, open_table_file,
-    pack_create_pair, refuse_ovf_hole, strides_from_aligned_len, unresolved_ovf_cut,
+    pack_create_pair, refuse_ovf_hole, strides_from_aligned_len, unresolved_ovf_cut, OvfLoad,
     CREATE_OVF_HOLE, CREATE_OVF_SLOT, IDX_STRIDE, LOC_WINDOW,
 };
 use crate::error::StoreError;
@@ -143,20 +143,14 @@ impl CreateLoc {
                 checkpoints[i] = (le_u64!(row, 0), le_u64!(row, 8));
             }
         }
-        let ovf_load = load_create_ovf(&ovf, keep_through)?;
-        if let Some(kept) = keep_through {
-            let last = ovf_load.rows.last().map_or(0, |r| r.0);
-            refuse_ovf_hole(
-                &loc,
-                &ovf_load.tail,
-                last,
-                kept,
-                full,
-                true,
-                CREATE_OVF_HOLE,
-            )?;
+        let OvfLoad {
+            rows: ovf_rows,
+            tail,
+        } = load_create_ovf(&ovf, keep_through)?;
+        if let Some(k) = keep_through {
+            let keys: Vec<u64> = ovf_rows.iter().map(|r| r.0).collect();
+            refuse_ovf_hole(&loc, &keys, &tail, k.min(full), true, CREATE_OVF_HOLE)?;
         }
-        let ovf_rows = ovf_load.rows;
         let opened = Self {
             loc,
             ovf,
