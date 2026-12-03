@@ -17,7 +17,7 @@ use std::sync::mpsc;
 use crate::methods::chain::{parse_hash_or_height, HashOrHeight};
 use crate::methods::mempool::sat_btc_json;
 use crate::methods::{
-    hash_hex_display, map_query, rpc_error, RpcContext, RpcParams, ERR_INTERNAL,
+    core_arg_types, hash_hex_display, map_query, rpc_error, RpcContext, RpcParams, ERR_INTERNAL,
     ERR_INVALID_PARAMETER, ERR_MISC,
 };
 use serde_json::{json, Value};
@@ -856,6 +856,14 @@ pub fn gettxoutsetinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Va
             crate::methods::method_help("gettxoutsetinfo"),
         ));
     }
+    core_arg_types(
+        params,
+        &[
+            ("hash_type", Some("string")),
+            ("hash_or_height", None),
+            ("use_index", Some("bool")),
+        ],
+    )?;
     let hash_type = requested_hash_type(params)?;
     let use_index = params.opt_bool(2, "use_index")?;
     crate::methods::chain::wait_chain_tip(ctx);

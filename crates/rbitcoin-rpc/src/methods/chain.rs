@@ -15,8 +15,7 @@ pub fn wait_chain_tip(ctx: &RpcContext) {
 }
 
 /// The block a `hash_or_height` argument names.
-#[doc(hidden)]
-pub enum HashOrHeight {
+pub(crate) enum HashOrHeight {
     /// On the active chain. `hash` is set when the caller named a hash.
     Active {
         height: Height,
@@ -29,8 +28,11 @@ pub enum HashOrHeight {
 /// Core v32.1 `ParseHashOrHeight`, shared by `getblockstats` and
 /// `gettxoutsetinfo`. A JSON number is an `int` height at or below `tip`;
 /// anything else is a block hash read the way `ParseHashV` reads one.
-#[doc(hidden)]
-pub fn parse_hash_or_height(ctx: &RpcContext, v: &Value, tip: u32) -> Result<HashOrHeight, Value> {
+pub(crate) fn parse_hash_or_height(
+    ctx: &RpcContext,
+    v: &Value,
+    tip: u32,
+) -> Result<HashOrHeight, Value> {
     if v.is_number() {
         let height = core_json_int::<i32>(v)?;
         let Ok(height) = u32::try_from(height) else {

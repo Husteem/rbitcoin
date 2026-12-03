@@ -2,8 +2,8 @@
 
 use crate::methods::chain::{parse_hash_or_height, HashOrHeight};
 use crate::methods::{
-    json_type_name, map_query, rpc_error, RpcContext, RpcParams, ERR_INVALID_PARAMETER, ERR_MISC,
-    ERR_TYPE_ERROR,
+    core_arg_types, json_type_name, map_query, rpc_error, RpcContext, RpcParams,
+    ERR_INVALID_PARAMETER, ERR_MISC, ERR_TYPE_ERROR,
 };
 use bitcoin::consensus::encode::VarInt;
 use bitcoin::hashes::Hash;
@@ -600,25 +600,12 @@ pub fn help_err() -> Value {
     rpc_error(ERR_MISC, HELP)
 }
 
-/// Core checks the `stats` type before the handler runs, so a wrong type
-/// is rejected ahead of `hash_or_height`.
-fn stats_arg(params: &RpcParams) -> Result<&[Value], Value> {
-    match params.get(1, "stats") {
-        None | Some(Value::Null) => Ok(&[]),
-        Some(Value::Array(a)) => Ok(a),
-        Some(other) => Err(rpc_error(
-            ERR_TYPE_ERROR,
-            format!(
-                "Wrong type passed:\n{{\n    \"Position 2 (stats)\": \"JSON value of type {} is not of expected type array\"\n}}",
-                json_type_name(other)
-            ),
-        )),
-    }
-}
-
-/// Core reads each name with `get_str` after `ParseHashOrHeight`.
-fn stat_names(list: &[Value]) -> Result<Vec<String>, Value> {
-    list.iter()
+/// Core reads each name with `get_str` after `ParseHashOrHeight`, into a
+/// `std::set`: byte order, duplicates collapsed.
+fn stat_names(params: &RpcParams) -> Result<Vec<String>, Value> {
+    let list = params.get_array(1, "stats").map_or(&[][..], Vec::as_slice);
+    let mut names = list
+        .iter()
         .map(|v| match v {
             Value::String(s) => Ok(s.clone()),
             other => Err(rpc_error(
@@ -629,7 +616,10 @@ fn stat_names(list: &[Value]) -> Result<Vec<String>, Value> {
                 ),
             )),
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    names.sort_unstable();
+    names.dedup();
+    Ok(names)
 }
 
 #[doc(hidden)]
@@ -789,13 +779,19 @@ pub fn getblockstats(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Valu
     if params.pos_len() > 2 {
         return Err(help_err());
     }
-    let Some(raw) = params.get(0, "hash_or_height") else {
-        return Err(help_err());
+    // A named `stats` alone leaves a hole that Core fills with null.
+    let raw = match params.get(0, "hash_or_height") {
+        Some(raw) => raw,
+        None if params.get(1, "stats").is_some() => &Value::Null,
+        None => return Err(help_err()),
     };
-    let stats = stats_arg(params)?;
+    core_arg_types(
+        params,
+        &[("hash_or_height", None), ("stats", Some("array"))],
+    )?;
     let tip = ctx.query.tip_height().map(|h| h.0).unwrap_or(0);
     let target = parse_hash_or_height(ctx, raw, tip)?;
-    let want = stat_names(stats)?;
+    let want = stat_names(params)?;
     let HashOrHeight::Active { height, .. } = target else {
         return Err(rpc_error(
             ERR_MISC,

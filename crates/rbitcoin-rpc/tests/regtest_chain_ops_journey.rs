@@ -1352,6 +1352,58 @@ fn chain_ops_getblockstats_errors(ctx: &RpcContext, header_only: &Block) {
     assert_eq!(stats, json!({"height": 1}));
     let set = dispatch(ctx, "gettxoutsetinfo", vec![json!("none"), json!(upper)]).unwrap();
     assert_eq!(set["height"], 1, "{set}");
+
+    chain_ops_core_arg_types(ctx);
+    chain_ops_stat_names_are_a_sorted_set(ctx);
+    for params in [
+        RpcParams::positional(vec![json!("none"), Value::Null, json!(false)]),
+        named(json!({"hash_type": "none", "use_index": false})),
+        named(json!({"hash_type": "none", "hash_or_height": null, "use_index": false})),
+    ] {
+        let tip = dispatch(ctx, "gettxoutsetinfo", params.clone()).unwrap();
+        assert_eq!(tip["height"], 1, "{params:?}: {tip}");
+    }
+}
+
+/// Core v32.1 `RPCMethod::HandleRequest` checks every typed argument before
+/// the handler reads a value, and names each wrong position in one object.
+/// A named call fills the holes before the last named argument with null.
+fn chain_ops_core_arg_types(ctx: &RpcContext) {
+    let wrong = |entries: &[&str]| format!("Wrong type passed:\n{{\n{}\n}}", entries.join(",\n"));
+    let hash_type = "    \"Position 1 (hash_type)\": \"JSON value of type number is not of expected type string\"";
+    let use_index = "    \"Position 3 (use_index)\": \"JSON value of type string is not of expected type bool\"";
+    let stats = |t: &str| format!("    \"Position 2 (stats)\": \"JSON value of type {t} is not of expected type array\"");
+    let null_hash = "JSON value of type null is not of expected type string".to_string();
+    let cases = [
+        ("gettxoutsetinfo", RpcParams::positional(vec![json!(123)]), ERR_TYPE_ERROR, wrong(&[hash_type])),
+        ("gettxoutsetinfo", RpcParams::positional(vec![json!("none"), json!(1), json!("false")]), ERR_TYPE_ERROR, wrong(&[use_index])),
+        ("gettxoutsetinfo", RpcParams::positional(vec![json!("bogus"), json!(1), json!("false")]), ERR_TYPE_ERROR, wrong(&[use_index])),
+        ("gettxoutsetinfo", RpcParams::positional(vec![json!(123), Value::Null, json!("false")]), ERR_TYPE_ERROR, wrong(&[hash_type, use_index])),
+        ("gettxoutsetinfo", RpcParams::positional(vec![json!(123), json!("100")]), ERR_TYPE_ERROR, wrong(&[hash_type])),
+        ("gettxoutsetinfo", RpcParams::positional(vec![json!("none"), json!(true), json!("x")]), ERR_TYPE_ERROR, wrong(&[use_index])),
+        ("gettxoutsetinfo", named(json!({"hash_type": 123})), ERR_TYPE_ERROR, wrong(&[hash_type])),
+        ("gettxoutsetinfo", named(json!({"hash_type": 123, "use_index": "x", "hash_or_height": "100"})), ERR_TYPE_ERROR, wrong(&[hash_type, use_index])),
+        ("getblockstats", named(json!({"stats": {}})), ERR_TYPE_ERROR, wrong(&[&stats("object")])),
+        ("getblockstats", named(json!({"hash_or_height": 1, "stats": "x"})), ERR_TYPE_ERROR, wrong(&[&stats("string")])),
+        ("getblockstats", named(json!({"stats": ["height"]})), ERR_TYPE_ERROR, null_hash.clone()),
+        ("getblockstats", named(json!({"stats": null})), ERR_TYPE_ERROR, null_hash),
+        ("getblockstats", named(json!({})), ERR_MISC, "getblockstats hash_or_height ( stats )".to_string()),
+    ];
+    for (method, params, code, message) in cases {
+        let e = dispatch(ctx, method, params.clone()).unwrap_err();
+        assert_eq!(e["code"], code, "{method} {params:?}: {e}");
+        assert_eq!(e["message"], message, "{method} {params:?}: {e}");
+    }
+}
+
+/// Core collects `stats` into a `std::set`: byte order, duplicates collapse.
+fn chain_ops_stat_names_are_a_sorted_set(ctx: &RpcContext) {
+    let e = dispatch(ctx, "getblockstats", vec![json!(1), json!(["zzz", "aaa"])]).unwrap_err();
+    assert_eq!(e["message"], "Invalid selected statistic 'aaa'", "{e}");
+    let got = dispatch(ctx, "getblockstats", vec![json!(1), json!(["txs", "height", "height", "blockhash"])])
+        .unwrap();
+    let keys: Vec<&String> = got.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["blockhash", "height", "txs"], "{got}");
 }
 
 /// Core v32.1 `ParseHashOrHeight` and `ParseHashV`, the same reply from
