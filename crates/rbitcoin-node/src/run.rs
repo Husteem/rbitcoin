@@ -674,10 +674,21 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     if config.listen.i2p_sam.is_some() {
         node.peers.set_p2p_i2p_down(true);
         let destination = config.datadir.path().join("i2p/p2p.priv");
-        if let Some(own) = rbitcoin_net::i2p_sam::load_p2p_address(&destination).map_err(|e| {
-            NodeError::Init(format!("i2p destination {}: {e}", destination.display()))
-        })? {
-            node.peers.set_p2p_i2p(own);
+        match rbitcoin_net::i2p_sam::load_p2p_address(&destination) {
+            Ok(Some(own)) => node.peers.set_p2p_i2p(own),
+            Ok(None) => {}
+            Err(error) if config.listen.i2p_accept_incoming => {
+                return Err(NodeError::Init(format!(
+                    "i2p destination {}: {error}",
+                    destination.display()
+                )));
+            }
+            Err(error) => {
+                warn!(
+                    "i2p destination {}: {error}; incoming disabled, continuing without saved identity filtering",
+                    destination.display()
+                );
+            }
         }
     }
     node.peers

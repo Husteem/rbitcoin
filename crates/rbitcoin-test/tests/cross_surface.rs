@@ -4672,6 +4672,120 @@ async fn outgoing_only_i2p_does_not_wait_for_sam_before_rpc_startup() {
     );
 }
 
+fn unusable_p2p_key(path: &std::path::Path, case: &str) -> &'static str {
+    let contents = if case == "empty" {
+        ""
+    } else {
+        "private-fixture-key-DO-NOT-LOG"
+    };
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, contents).unwrap();
+    if case == "unreadable" {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        if std::fs::read(path).is_ok() {
+            // Privileged and non-Unix runners still need a genuine read error.
+            std::fs::remove_file(path).unwrap();
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("preserve"), contents).unwrap();
+        }
+    }
+    contents
+}
+
+async fn saved_p2p_key_error_policy(case: &str) {
+    let _installed = P2P_SAM_GATE.lock().await;
+    for incoming in [true, false] {
+        let td = TestDatadir::new().unwrap();
+        rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
+        let key = td.path().join("i2p/p2p.priv");
+        let contents = unusable_p2p_key(&key, case);
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&key).unwrap().permissions().mode()
+        };
+        let sam = FakeSam::start().await;
+        let rpc = ephemeral_addr();
+        let mut cfg = listen_and_exit_cfg(&td.path());
+        cfg.apply_kv("listen", "0").unwrap();
+        cfg.listen.connect.clear();
+        cfg.listen.max_inbound = 4;
+        cfg.listen.i2p_sam = Some(sam.addr);
+        cfg.listen.i2p_accept_incoming = incoming;
+        cfg.rpc.listen = Some(rpc);
+        cfg.max_run_secs = None;
+        let mut node = crate::end_of_ibd::spawn_run_p2p_logs(cfg);
+        let logs = if incoming {
+            let (result, logs) = tokio::time::timeout(Duration::from_secs(5), node)
+                .await
+                .expect("incoming startup rejects an unusable saved key")
+                .unwrap();
+            let error = result.expect_err("incoming must preserve and refuse the unusable key");
+            assert!(error.to_string().contains(key.to_str().unwrap()), "{error}");
+            assert!(TcpStream::connect(rpc).await.is_err());
+            logs
+        } else {
+            let ports = [rpc];
+            tokio::select! {
+                result = &mut node => panic!("outgoing-only {case} key stopped startup: {result:?}"),
+                () = wait_listeners(&ports) => {},
+                () = tokio::time::sleep(Duration::from_secs(5)) => panic!("outgoing-only RPC did not bind"),
+            }
+            native_i2p_readiness(rpc, false).await;
+            let logs = stop_run_p2p_logs(rpc, node).await;
+            assert!(
+                logs.iter().any(|(level, line)| {
+                    *level == rbitcoin_log::Level::Warn
+                        && line.contains(key.to_str().unwrap())
+                        && line.contains("incoming disabled")
+                }),
+                "unusable saved key needs a path-bearing warning: {logs:?}"
+            );
+            logs
+        };
+        if !contents.is_empty() {
+            assert!(
+                logs.iter().all(|(_, line)| !line.contains(contents)),
+                "{logs:?}"
+            );
+        }
+        assert!(sam.take_log().is_empty(), "key policy must not contact SAM");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode(), mode);
+            if key.is_file() {
+                std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+        let saved = if key.is_dir() {
+            key.join("preserve")
+        } else {
+            key
+        };
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), contents);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn outgoing_only_i2p_empty_saved_key_warns_while_incoming_refuses() {
+    saved_p2p_key_error_policy("empty").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn outgoing_only_i2p_damaged_saved_key_warns_while_incoming_refuses() {
+    saved_p2p_key_error_policy("damaged").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn outgoing_only_i2p_unreadable_saved_key_warns_while_incoming_refuses() {
+    saved_p2p_key_error_policy("unreadable").await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn native_i2p_ingress_without_tcp_reports_advertises_and_recovers() {
     use bitcoin::p2p::message::NetworkMessage;

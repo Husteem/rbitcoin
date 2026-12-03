@@ -257,7 +257,7 @@ node's own onions (P2P and wallet), recognized P2P I2P destinations,
 CJDNS or `--external-ip` addresses when a peer gossips them back, nor the
 last eight peer-reported addresses it announced (each at the listen port
 only). I2P filtering covers currently owned transient P2P destinations and,
-when SAM is configured, the saved persistent P2P identity even with incoming
+when SAM is configured, a valid saved persistent P2P identity even with incoming
 disabled. With SAM disabled, that saved identity is not loaded for filtering.
 
 With discovery and P2P listening enabled, rbitcoin announces the first
@@ -388,9 +388,12 @@ session stays alive through the Bitcoin handshake and peer lifetime, and
 closes on connection failure, cancellation or disconnect. These transient
 destinations are not advertised as listening services. P2P SAM setup is lazy,
 so an unavailable router does not block ordinary RPC startup. With SAM configured,
-a saved persistent P2P identity remains excluded from learned addresses, GETADDR
+a valid saved persistent P2P identity remains excluded from learned addresses, GETADDR
 replies and relayed gossip even when incoming is disabled. It is not registered or
-advertised in that mode.
+advertised in that mode. If the saved file cannot be read or parsed, outgoing-only
+startup warns with its path and the cause, preserves the file, and continues
+without filtering that saved identity. Incoming-enabled startup refuses that
+file; it never silently replaces the destination.
 `--electrum-i2p` and `--esplora-i2p` retain their separate persistent
 destinations and `STREAM FORWARD` paths (`i2p/electrum.priv`,
 `i2p/esplora.priv`). They need `--i2p-sam`, not `--i2p-accept-incoming`, and
