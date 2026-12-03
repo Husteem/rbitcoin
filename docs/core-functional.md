@@ -88,8 +88,12 @@ the clause. `feature_block.py` stays skip. The proxy answers MiniWallet `scantxo
 `raw(HEX)` from Esplora `/scripthash/:hash/utxo` (confirmed rows,
 coinbase from `/tx/:txid`, genesis coinbase omitted). It does not expand
 descriptors. `rpc_scantxoutset.py` and `rpc_signrawtransactionwithkey.py`
-are inventory skips. The node implements neither `scantxoutset` nor
-`gettxoutsetinfo`. `rpc_packages.py` uses the package-dialect shim (same
+are inventory skips. The node implements `gettxoutsetinfo` (no `disk_size`;
+`hash_or_height` scans and can be expensive, because there is no coinstats
+index) and does not implement
+`scantxoutset`. `rpc_blockchain.py` stays `rpc-dialect`: `disk_size` is one
+gap, and prune / `getchaintxstats` are others. `rpc_packages.py` uses the
+package-dialect shim (same
 honesty as `WAIT_TIP_IDLE`).
 
 ## When a script is red
