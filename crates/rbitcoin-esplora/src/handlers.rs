@@ -1893,11 +1893,6 @@ pub fn parse_multi_scripts(
 }
 
 #[doc(hidden)]
-pub fn tx_row_txid(v: &Value) -> Option<&str> {
-    v["txid"].as_str()
-}
-
-#[doc(hidden)]
 pub fn sort_txs_newest_first(rows: &mut [Value]) {
     rows.sort_by(|a, b| {
         let ca = a["status"]["confirmed"].as_bool() == Some(true);
@@ -1918,18 +1913,6 @@ pub fn sort_txs_newest_first(rows: &mut [Value]) {
     });
 }
 
-/// `None`: `after` was set and is not in `rows`. The first page is not a
-/// stand-in for a cursor this response does not contain.
-#[doc(hidden)]
-pub fn skip_rows_after(rows: Vec<Value>, after: Option<[u8; 32]>) -> Option<Vec<Value>> {
-    let Some(id) = after else {
-        return Some(rows);
-    };
-    let hex = block_hash_hex(&id);
-    let i = rows.iter().position(|v| v["txid"] == hex)?;
-    Some(rows[i.saturating_add(1)..].to_vec())
-}
-
 #[doc(hidden)]
 pub fn cursor_page<T>(after: Option<[u8; 32]>) -> rbitcoin_query::FilteredHistory<T> {
     rbitcoin_query::FilteredHistory {
@@ -1945,21 +1928,6 @@ pub fn rows_or_cursor_missing<T>(page: rbitcoin_query::FilteredHistory<T>) -> Op
     } else {
         Some(page.rows)
     }
-}
-
-#[doc(hidden)]
-pub fn dedup_txid(rows: Vec<Value>) -> Vec<Value> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::with_capacity(rows.len());
-    for v in rows {
-        let Some(id) = tx_row_txid(&v).map(str::to_owned) else {
-            continue;
-        };
-        if seen.insert(id) {
-            out.push(v);
-        }
-    }
-    out
 }
 
 fn page_keeps_absent_cursor(after_some: bool, script_count: usize) -> bool {
@@ -1992,52 +1960,67 @@ pub fn accept_script_page<T>(
     Ok(page.rows)
 }
 
-// `truncate(limit)` when the page is already `limit` long does not change it,
-// so `>=` matches `>`.
-#[cfg_attr(feature = "mutants", mutants::skip)]
-#[doc(hidden)]
-pub fn truncate_page(rows: &mut Vec<Value>, limit: usize) {
-    if rows.len() > limit {
-        rows.truncate(limit);
+struct MultiMempoolPage {
+    entries: Vec<([u8; 32], i64)>,
+    chain_after: Option<[u8; 32]>,
+}
+
+fn collect_multi_mempool(
+    st: &AppState,
+    scripts: &[[u8; 32]],
+    after: Option<[u8; 32]>,
+    asof: Option<[u8; 32]>,
+) -> Result<MultiMempoolPage, rbitcoin_query::QueryError> {
+    let Some(mp) = st.mempool.as_ref().filter(|_| asof.is_none()) else {
+        return Ok(MultiMempoolPage {
+            entries: Vec::new(),
+            chain_after: after,
+        });
+    };
+    if let Some(id) = after {
+        if !scripts.iter().any(|sh| mempool_indexes(st, sh, &id)) {
+            return Ok(MultiMempoolPage {
+                entries: Vec::new(),
+                chain_after: Some(id),
+            });
+        }
     }
-}
-
-/// Higher block first, then the larger internal txid. The next page cuts
-/// on that key. Display hex is the byte reverse, so it would pick a
-/// different last row at the same height.
-#[doc(hidden)]
-pub fn newer_internal_txid(left_hex: &str, right_hex: &str) -> std::cmp::Ordering {
-    let left = parse_hash32(left_hex).unwrap_or([0u8; 32]);
-    let right = parse_hash32(right_hex).unwrap_or([0u8; 32]);
-    right.cmp(&left)
-}
-
-#[doc(hidden)]
-pub fn sort_confirmed_txs(rows: &mut [Value]) {
-    rows.sort_by(|a, b| {
-        let ha = a["status"]["block_height"].as_u64().unwrap_or(0);
-        let hb = b["status"]["block_height"].as_u64().unwrap_or(0);
-        hb.cmp(&ha).then_with(|| {
-            newer_internal_txid(
-                a["txid"].as_str().unwrap_or(""),
-                b["txid"].as_str().unwrap_or(""),
-            )
-        })
-    });
-}
-
-#[doc(hidden)]
-pub fn sort_summaries_newest(rows: &mut [Value]) {
-    rows.sort_by(|a, b| {
-        let ha = a["height"].as_i64().unwrap_or(0);
-        let hb = b["height"].as_i64().unwrap_or(0);
-        hb.cmp(&ha).then_with(|| {
-            newer_internal_txid(
-                a["txid"].as_str().unwrap_or(""),
-                b["txid"].as_str().unwrap_or(""),
-            )
-        })
-    });
+    let mut seen = HashSet::new();
+    let mut entries = Vec::new();
+    for sh in scripts {
+        let mut rows = mp.scripthash_mempool_fees(sh);
+        rows.truncate(MEMPOOL_TX_PAGE);
+        for (txid, fee) in rows {
+            if seen.insert(txid) {
+                entries.push((txid, fee));
+            }
+        }
+    }
+    entries.sort_by(|a, b| b.0.iter().rev().cmp(a.0.iter().rev()));
+    if let Some(id) = after {
+        if let Some(pos) = entries.iter().position(|(txid, _)| *txid == id) {
+            entries.drain(..=pos);
+            entries.truncate(MEMPOOL_TX_PAGE);
+            return Ok(MultiMempoolPage {
+                entries,
+                chain_after: None,
+            });
+        }
+        let chain_after = if txid_on_chain(st, &id)? {
+            Some(id)
+        } else {
+            None
+        };
+        return Ok(MultiMempoolPage {
+            entries: Vec::new(),
+            chain_after,
+        });
+    }
+    entries.truncate(MEMPOOL_TX_PAGE);
+    Ok(MultiMempoolPage {
+        entries,
+        chain_after: None,
+    })
 }
 
 #[doc(hidden)]
@@ -2055,46 +2038,17 @@ pub fn multi_txs(
             Err(e) => return store_err(e),
         }
     }
+    let mempool = match collect_multi_mempool(st, &scripts, after, asof) {
+        Ok(page) => page,
+        Err(e) => return store_err(e),
+    };
     let mut bag = JoinBag::new();
     st.seed_bulk(client, &mut bag);
-    let mut mempool_rows = Vec::new();
-    if asof.is_none() {
-        for sh in &scripts {
-            match mempool_txs_json(st, sh) {
-                Ok(rows) => mempool_rows.extend(rows),
-                Err(e) => return store_err(e),
-            }
-        }
-        mempool_rows = dedup_txid(mempool_rows);
-        sort_txs_newest_first(&mut mempool_rows);
-    }
-    let after_in_mempool = after.is_some_and(|id| {
-        let hex = block_hash_hex(&id);
-        mempool_rows.iter().any(|v| v["txid"] == hex)
-    });
-    let past_unconfirmed = match after {
-        Some(id) if !after_in_mempool && scripts.iter().any(|sh| mempool_indexes(st, sh, &id)) => {
-            match txid_on_chain(st, &id) {
-                Ok(on_chain) => !on_chain,
-                Err(e) => return store_err(e),
-            }
-        }
-        _ => false,
-    };
-    let chain_after = if after_in_mempool || past_unconfirmed {
-        None
-    } else {
-        after
-    };
-    if after.is_some() && !after_in_mempool {
-        mempool_rows.clear();
-    } else if let Some(id) = after {
-        mempool_rows = skip_rows_after(mempool_rows, Some(id)).unwrap_or_default();
-    }
-    let filter = multi_page_filter(chain_after, scripts.len());
+    let filter = multi_page_filter(mempool.chain_after, scripts.len());
     let limit = filter.limit.unwrap_or(25);
-    let mut saw_cursor = chain_after.is_none();
-    let mut chain = Vec::new();
+    let mut saw_cursor = mempool.chain_after.is_none();
+    let mut seen_chain = HashSet::new();
+    let mut chain_items = Vec::new();
     for sh in &scripts {
         let (page, _) = match sh_at_view(
             st,
@@ -2102,7 +2056,7 @@ pub fn multi_txs(
             asof,
             |q, view| q.scripthash_history_filtered_in(sh, &filter, view),
             |q, slot, view| q.scripthash_history_filtered_slot_in(sh, &filter, slot, view),
-            cursor_page(chain_after),
+            cursor_page(mempool.chain_after),
             client,
             Some(&mut bag),
         ) {
@@ -2114,18 +2068,31 @@ pub fn multi_txs(
             Ok(v) => v,
             Err(r) => return r,
         };
-        match history_items_to_tx_json(&st.query, &items, st.network) {
-            Ok(part) => chain.extend(part),
-            Err(e) => return store_err(e),
+        for item in items {
+            if seen_chain.insert(item.txid) {
+                chain_items.push(item);
+            }
         }
     }
     st.promote_bulk(client, bag);
     if !saw_cursor {
         return after_txid_not_found();
     }
-    let mut chain = dedup_txid(chain);
-    sort_confirmed_txs(&mut chain);
-    truncate_page(&mut chain, limit);
+    chain_items.sort_by(|a, b| b.height.cmp(&a.height).then_with(|| b.txid.cmp(&a.txid)));
+    chain_items.truncate(limit);
+    let mut mempool_rows = Vec::with_capacity(mempool.entries.len());
+    if let Some(mp) = st.mempool.as_ref() {
+        for (txid, fee) in mempool.entries {
+            if let Err(e) = push_mempool_tx_json(st, mp, txid, fee, &mut mempool_rows) {
+                return store_err(e);
+            }
+        }
+        sort_txs_newest_first(&mut mempool_rows);
+    }
+    let chain = match history_items_to_tx_json(&st.query, &chain_items, st.network) {
+        Ok(part) => part,
+        Err(e) => return store_err(e),
+    };
     mempool_rows.extend(chain);
     json_reply_here(mempool_rows)
 }
@@ -2150,7 +2117,8 @@ pub fn multi_summary(
     let filter = multi_page_filter(after, scripts.len());
     let limit = filter.limit.unwrap_or(25);
     let mut saw_cursor = after.is_none();
-    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    let mut summary_items = Vec::new();
     for sh in &scripts {
         let (page, _) = match sh_at_view(
             st,
@@ -2170,20 +2138,22 @@ pub fn multi_summary(
             Ok(v) => v,
             Err(r) => return r,
         };
-        match summaries_json(&st.query, &items) {
-            Ok(Value::Array(v)) => rows.extend(v),
-            Ok(_) => {}
-            Err(e) => return store_err(e),
+        for item in items {
+            if seen.insert(item.txid) {
+                summary_items.push(item);
+            }
         }
     }
     st.promote_bulk(client, bag);
     if !saw_cursor {
         return after_txid_not_found();
     }
-    let mut rows = dedup_txid(rows);
-    sort_summaries_newest(&mut rows);
-    truncate_page(&mut rows, limit);
-    json_reply_here(rows)
+    summary_items.sort_by(|a, b| b.height.cmp(&a.height).then_with(|| b.txid.cmp(&a.txid)));
+    summary_items.truncate(limit);
+    match summaries_json(&st.query, &summary_items) {
+        Ok(v) => json_reply_here(v),
+        Err(e) => store_err(e),
+    }
 }
 
 #[doc(hidden)]

@@ -1,6 +1,5 @@
 use rbitcoin_esplora::handlers::{
-    block_summary_json, fee_estimates_from, outspend_json, skip_rows_after, sort_txs_newest_first,
-    summaries_json, truncate_page,
+    block_summary_json, fee_estimates_from, outspend_json, sort_txs_newest_first, summaries_json,
 };
 use rbitcoin_primitives::Fk;
 use rbitcoin_primitives::Height;
@@ -180,8 +179,8 @@ fn bare_multisig_of_three_bytes_is_multisig() {
 }
 
 #[test]
-fn newest_sort_skip_and_page_cut() {
-    // `sort_txs_newest_first`, `skip_rows_after`, `truncate_page`. `/txs` pages call these.
+fn newest_sort_puts_unconfirmed_first() {
+    // `sort_txs_newest_first` orders unconfirmed rows before confirmed leftovers.
     let unconf = json!({"txid": "aa", "status": {"confirmed": false}});
     let conf = json!({"txid": "bb", "status": {"confirmed": true, "block_height": 1}});
     for mut rows in [
@@ -192,25 +191,6 @@ fn newest_sort_skip_and_page_cut() {
         assert_eq!(rows[0]["txid"], "aa");
         assert_eq!(rows[1]["txid"], "bb");
     }
-    let mut id = [0u8; 32];
-    id[0] = 1;
-    let hex = rbitcoin_esplora::server::block_hash_hex(&id);
-    let rows = vec![
-        json!({"txid": "00"}),
-        json!({"txid": hex}),
-        json!({"txid": "ff"}),
-    ];
-    let rest = skip_rows_after(rows, Some(id)).unwrap();
-    assert_eq!(rest.len(), 1);
-    assert_eq!(rest[0]["txid"], "ff");
-    let mut page: Vec<_> = (0..25).map(|i| json!(i)).collect();
-    truncate_page(&mut page, 25);
-    assert_eq!(page.len(), 25);
-    assert_eq!(page[24], json!(24));
-    page.push(json!(25));
-    truncate_page(&mut page, 25);
-    assert_eq!(page.len(), 25);
-    assert_eq!(page[24], json!(24));
 }
 
 #[test]

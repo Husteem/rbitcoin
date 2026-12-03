@@ -746,8 +746,11 @@ paths:
       tags: [addresses]
       summary: Merged tx page for several addresses
       description: |
-        Mempool rows first (up to 50 per script), then one merged page of 25
-        confirmed rows, newest first. Does **not** accept `?asof=` (404).
+        Mempool rows first (up to 50 per page merged from each script's first
+        50), then one merged page of 25 confirmed rows, newest first. Continuing
+        through mempool rows beyond 50 requires passing the 50th mempool txid as
+        `?after_txid=` (a confirmed cursor skips mempool rows). Does **not**
+        accept `?asof=` (404).
       parameters: [{ $ref: "#/components/parameters/AfterTxid" }, { $ref: "#/components/parameters/ClientHeader" }]
       requestBody: { $ref: "#/components/requestBodies/AddressArray" }
       responses:
@@ -772,6 +775,12 @@ paths:
     post:
       tags: [addresses]
       summary: Merged tx page for several scripthashes
+      description: |
+        Mempool rows first (up to 50 per page merged from each script's first
+        50), then one merged page of 25 confirmed rows, newest first. Continuing
+        through mempool rows beyond 50 requires passing the 50th mempool txid as
+        `?after_txid=` (a confirmed cursor skips mempool rows). Does **not**
+        accept `?asof=` (404).
       parameters: [{ $ref: "#/components/parameters/AfterTxid" }, { $ref: "#/components/parameters/ClientHeader" }]
       requestBody: { $ref: "#/components/requestBodies/ScripthashArray" }
       responses:
