@@ -297,6 +297,10 @@ The workspace `cargo test` step in the required `test` job and
 
 ### Suite speed budgets (default tier)
 
+The required `test` job runs this suite on every pull request. A slower
+default suite waits out every later change. Keep a new test inside the
+budgets below.
+
 **Target:** warm default suite wall **≤3 min** (stretch **&lt;2 min**) on a Linux host comparable to CI / agent VM with a warm `target/`.
 
 **Baseline (agent VM, warm test profile, 2026-08-07):** full `cargo test --workspace` was **~1000 s (~17 min)** before store fan-in scale fixes. After parameterizing fan-in targets and shrinking SH head default benches (`6588b62` era): `rbitcoin-store --lib` serial **~26 s** (was **~498 s**); `sorted_run` module **~1 s** (was **~191 s**).

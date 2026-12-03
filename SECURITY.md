@@ -39,22 +39,41 @@ Untagged trees: report against a **git commit** (and binary digest if you built 
 
 ## Reporting a vulnerability
 
-**Contact:** [security@reardencode.com](mailto:security@reardencode.com)
+**Contact:**
 
-Report security issues **privately** — do **not** open a public GitHub issue for
-unfixed remote, consensus-critical, or data-integrity bugs.
+- Email [security@reardencode.com](mailto:security@reardencode.com).
+- Or open a private
+  [GitHub security advisory](https://github.com/rbitcoin-org/rbitcoin/security/advisories/new)
+  (Security → Report a vulnerability). The report stays private to the
+  maintainers.
+
+Report security issues **privately**, on one of those two paths. Leave
+the public issue tracker, discussions, and public pull requests for
+after a patch exists. Private reports cover:
+
+- a remote, consensus, or data-integrity bug
+- denial of service a remote peer or client can trigger on P2P, RPC,
+  Electrum, Esplora, or the health listener: a crash, a stall, or
+  unbounded memory, CPU, or descriptors
+- any other bug whose public write-up would hand an attacker a recipe
+  before a patch exists
+
+A private report leaves time to fix master and to backport a published
+line before the details are public.
 
 Please include when possible:
 
 1. Affected **commit** (or release tag) and how the binary was built (e.g. musl
    static via `nix build .#rbitcoin-musl`)
 2. Network: **mainnet** / **signet** / **regtest**
-3. Impact: consensus acceptance/rejection, P2P DoS, Electrum integrity, crash
-   under adversarial input, etc.
+3. Impact: consensus acceptance or rejection, remote denial of service
+   (P2P, RPC, Electrum, Esplora, health), Electrum integrity, crash under
+   adversarial input
 4. Minimal reproduction (peer behavior, RPC/Electrum request, store fixture)
 
 We aim to acknowledge receipt promptly and to coordinate disclosure for issues
-that affect consensus, P2P attack surface, or Electrum/query integrity.
+that affect consensus, the P2P or RPC attack surface (including denial of
+service), or Electrum/query integrity.
 
 ## Scope
 
@@ -62,8 +81,10 @@ that affect consensus, P2P attack surface, or Electrum/query integrity.
   invalid chain data or rejecting valid data. Report both.
 - **P2P:** BIP324 v2. A `--net-permission-bind v1@` listener also takes plain
   v1 for a local wallet indexer the operator trusts; it needs its own port and a
-  loopback or private address. DoS parity with Bitcoin Core is **not** claimed, but
-  mitigations are intentional operator surface: max inbound sessions
+  loopback or private address. DoS parity with Bitcoin Core is **not** claimed.
+  A concrete remote denial of service is still a private report
+  ([above](#reporting-a-vulnerability)). Mitigations are intentional operator
+  surface: max inbound sessions
   (`--max-inbound`, default 200; peers that relay transactions hold at
   most half), per-session message/byte
   rate windows, misbehavior score disconnect. Peer AEAD is
@@ -120,8 +141,8 @@ that affect consensus, P2P attack surface, or Electrum/query integrity.
 
 ## Out of scope (for security@)
 
-- Feature requests, IBD performance, and non-sensitive crashes → ordinary
-  issues / [`CONTRIBUTING.md`](./CONTRIBUTING.md)
+- Feature requests, IBD performance, and crashes that a remote peer or
+  client cannot trigger → ordinary issues / [`CONTRIBUTING.md`](./CONTRIBUTING.md).
 - Compromised operator hosts, reverse-proxy misconfiguration, or third-party
   wallet software outside this tree
 
@@ -137,10 +158,13 @@ consensus/P2P integrity. It **does** mean:
 - Independent review and fuzzing continue. A consensus split on mainnet is
   vanishingly unlikely. Further hardening and signed release binaries are
   what 1.0 is for.
-- Security reports remain welcome and will be handled through
-  [security@reardencode.com](mailto:security@reardencode.com).
+- Security reports remain welcome. Send them to
+  [security@reardencode.com](mailto:security@reardencode.com) or open a
+  private [GitHub security advisory](https://github.com/rbitcoin-org/rbitcoin/security/advisories/new).
 
 ## Non-security bugs
 
-Use ordinary issue trackers or contribution channels for non-sensitive crashes,
-IBD stalls, and documentation errors — see [`CONTRIBUTING.md`](./CONTRIBUTING.md).
+Use ordinary issue trackers or contribution channels for crashes a remote
+peer or client cannot trigger, IBD stalls, and documentation errors — see
+[`CONTRIBUTING.md`](./CONTRIBUTING.md). A remote denial of service is a
+private report ([above](#reporting-a-vulnerability)).
