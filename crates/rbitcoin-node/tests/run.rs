@@ -2855,21 +2855,22 @@ fn dial_strings(
     out
 }
 
-/// A one-slot refill with no live outbound onion or I2P peer dials the
-/// overlay row, so a lost onion peer is replaced (#1511).
+/// With 15 live IPv4 peers, the last normal slot goes to the missing onion
+/// network rather than another IPv4 peer, replacing the lost onion (#1511).
 #[test]
 fn single_slot_refill_replaces_a_lost_onion_peer() {
-    let peers = rbitcoin_net::PeerHub::new();
+    let (peers, rows) = diversity_table();
+    peers.unregister(rows[15].id);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     peers.set_dialer(tx);
     let onion: rbitcoin_net::NetAddr =
         "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
             .parse()
             .unwrap();
-    let a: SocketAddr = "45.6.0.1:8333".parse().unwrap();
-    let b: SocketAddr = "45.7.0.1:8333".parse().unwrap();
+    let a: SocketAddr = "46.6.0.1:8333".parse().unwrap();
+    let b: SocketAddr = "46.7.0.1:8333".parse().unwrap();
     let shared = onion_book(&[a, b], onion);
-    refill_outbound_full_relay(&NodeConfig::default(), &peers, &shared, 1);
+    refill_outbound_full_relay(&NodeConfig::default(), &peers, &shared, 16);
     assert_eq!(
         dial_strings(&mut rx),
         vec![onion.to_string()],
@@ -3487,10 +3488,10 @@ fn diversity_table() -> (
     (peers, rows)
 }
 
-/// With one free slot, a large fresh onion pool must not keep I2P behind
-/// it forever. Both refill and stale rotation use the shipped selector.
+/// With one free slot, missing IPv6, onion and I2P each get an opportunity.
+/// Both refill and stale rotation use the shipped selector.
 #[test]
-fn single_slot_refill_and_stale_rotation_offer_both_missing_overlays() {
+fn single_slot_refill_and_stale_rotation_offer_all_missing_networks() {
     use rbitcoin_net::{NetAddr, OnlyNet};
     use std::collections::HashSet;
     let mut observed = Vec::new();
@@ -3509,7 +3510,7 @@ fn single_slot_refill_and_stale_rotation_offer_both_missing_overlays() {
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         peers.set_dialer(tx);
-        let shared = book_of(&["46.250.0.1:8333".parse().unwrap()]);
+        let shared = book_of(&["[2606:4700::1111]:8333".parse().unwrap()]);
         {
             let mut book = shared.lock().unwrap();
             book.set_i2p_reachable(true);
@@ -3553,11 +3554,11 @@ fn single_slot_refill_and_stale_rotation_offer_both_missing_overlays() {
         }
         observed.push((stale, seen));
     }
-    for (stale, seen) in observed {
+    for (stale, seen) in &observed {
         assert_eq!(
             seen,
-            HashSet::from([OnlyNet::Onion, OnlyNet::I2p]),
-            "stale={stale}: both missing networks need an independent opportunity"
+            &HashSet::from([OnlyNet::Ipv6, OnlyNet::Onion, OnlyNet::I2p]),
+            "stale={stale}: all missing networks need an opportunity; observed={observed:?}"
         );
     }
 }

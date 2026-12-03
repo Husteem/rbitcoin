@@ -655,7 +655,7 @@ impl AddrMan {
             }
             offered.push(net);
             if represented.iter().any(|a| OnlyNet::of(*a) == net)
-                || out.iter().any(|a| OnlyNet::of(*a) == net)
+                || (max != 1 && out.iter().any(|a| OnlyNet::of(*a) == net))
             {
                 continue;
             }

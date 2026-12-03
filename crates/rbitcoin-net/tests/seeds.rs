@@ -1473,17 +1473,19 @@ fn full_clearnet_batch_does_not_reserve_an_unreachable_overlay() {
 }
 
 #[test]
-fn one_peer_batch_takes_the_overlay_slot_only_without_a_live_overlay() {
+fn one_peer_batch_draws_between_missing_ip_and_onion() {
     let mut am = AddrMan::new();
     am.set_onion_reachable(true);
     am.add(addr(1));
     am.add(addr(2));
     am.add_addr(onion());
-    assert_eq!(
-        am.take_dial_candidates_net(1, &HashSet::new(), &[], &[]),
-        vec![onion()],
-        "no live overlay outbound: the single redial replaces it"
-    );
+    let mut seen = HashSet::new();
+    for _ in 0..128 {
+        let got = am.take_dial_candidates_net(1, &HashSet::new(), &[], &[]);
+        assert_eq!(got.len(), 1);
+        seen.insert(OnlyNet::of(got[0]));
+    }
+    assert_eq!(seen, HashSet::from([OnlyNet::Ipv4, OnlyNet::Onion]));
     let got = am.take_dial_candidates_net(1, &HashSet::new(), &[], &[onion()]);
     assert!(matches!(got.as_slice(), [NetAddr::Ip(_)]), "{got:?}");
 }

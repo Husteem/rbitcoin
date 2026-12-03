@@ -873,7 +873,8 @@ Do **not** wipe `store/` for mempool slot/full/schema errors.
   Regtest has no seed in this node, so start-up does not wait for one.
 - **Outbound diversity:** normal automatic filling gives fresh candidates
   from missing IPv4, IPv6, onion, I2P and CJDNS networks independent
-  opportunities within the available slots. Full-relay and manual outbound
+  opportunities within the available slots. If several missing networks
+  compete for one slot, one is drawn at random. Full-relay and manual outbound
   peers represent a network; inbound and block-only peers do not. Pending
   dials temporarily hold their opportunity. Tiers, cooldown, configured
   reachability and `--only-net` still apply; unavailable networks reserve
