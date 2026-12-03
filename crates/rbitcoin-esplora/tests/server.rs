@@ -158,8 +158,9 @@ async fn read_http_response<S: tokio::io::AsyncRead + Unpin>(stream: &mut S, bod
 
 /// A reader that accepts a little before each deadline keeps the no-progress
 /// timer moving but drains far below the minimum rate. The response is
-/// cancelled anyway.
-#[tokio::test]
+/// cancelled anyway. The pipe is in memory and every wait is a tokio timer,
+/// so the clock is paused and each 5 ms read pause is exact.
+#[tokio::test(start_paused = true)]
 async fn trickled_response_write_hits_the_minimum_drain_rate() {
     const BODY: usize = 16 * 1024;
     let (server, mut client) = tokio::io::duplex(128);
@@ -204,8 +205,9 @@ async fn trickled_response_write_hits_the_minimum_drain_rate() {
     );
 }
 
-/// The same trickle is served when it meets the configured minimum rate.
-#[tokio::test]
+/// The same trickle is served when it meets the configured minimum rate. The
+/// clock is paused as above.
+#[tokio::test(start_paused = true)]
 async fn trickled_response_write_survives_a_lower_minimum_rate() {
     const BODY: usize = 16 * 1024;
     let (server, mut client) = tokio::io::duplex(128);
