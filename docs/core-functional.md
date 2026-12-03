@@ -249,6 +249,10 @@ recent-rejects.
 [`.github/workflows/core-functional.yml`](../.github/workflows/core-functional.yml)
 runs `scripts/core-functional/nightly.sh` on a nightly cron, on
 `workflow_dispatch`, and on PRs labeled **`core-functional`**.
+`nightly.sh` runs this directory's contract pins (`*.test.sh`,
+`*_test.sh`) before the run set, so a harness PR's label runs them too.
+`qc` runs the three that guard every PR's suite: `release_pin`,
+`fetch-bitcoind`, and `init-submodule`.
 [`release-gate.yml`](../.github/workflows/release-gate.yml) also calls it on
 **ship versions** and PRs labeled **`release`**. Unlabeled non-ship PRs keep the cargo
 gates only. Do **not** make this job required on all PRs, or on PRs that

@@ -143,7 +143,7 @@ consensus / net) is a **fat** rustc unit — not the inner loop.
 [`docs/how-we-plan.md`](docs/how-we-plan.md) (Keep the tree compiling).
 
 Host forensics and `cargo bench` one-offs are **not** in the default compile
-graph (`scripts/check_default_targets.test.sh`). Optional **client** comparison
+graph (`scripts/check_default_targets.test.sh`, a `qc` step). Optional **client** comparison
 is `rbitcoin-bench` (`cargo run -p rbitcoin-bench --features cli --release`);
 not a musl product bin. Suites and packed `--corpus` lists:
 [`docs/operator/interfaces.md`](./docs/operator/interfaces.md) (Client benchmark). IBD progress/rejects belong in node logs (`ibd: confirm reject`,
