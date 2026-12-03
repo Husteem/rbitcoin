@@ -2392,47 +2392,84 @@ fn spend_out0(prev: bitcoin::Txid, sat: u64, lock_time: LockTime) -> Transaction
     }
 }
 
+/// The reorg chain, built once: tip at fork + 2 with the parent in a1 and
+/// its child in a2. Each [`reorg_pad`] opens a private copy.
+struct ReorgSeed {
+    dir: rbitcoin_query::testutil::TempDir,
+    fork: u32,
+    fork_hash: BlockHash,
+    fork_time: u32,
+    parent: Transaction,
+    child: Transaction,
+}
+
+fn reorg_seed() -> &'static ReorgSeed {
+    use std::sync::OnceLock;
+    static SEED: OnceLock<ReorgSeed> = OnceLock::new();
+    SEED.get_or_init(|| {
+        let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("reorg-seed");
+        let hub = Arc::new(hub);
+        hub.ensure_genesis().unwrap();
+        let mp = rbitcoin_net::tx_relay::MempoolHub::open(dir.join("mp"), Arc::clone(&hub.query))
+            .unwrap();
+        assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
+        let gen = hub.tip_hash().unwrap();
+        hub.accept_block(mine(gen, hub.clock.now_secs() as u32, 1))
+            .unwrap();
+        // Per-block accept. The fault test truncates `txout.body` by half and
+        // relies on Class A appending one height at a time.
+        hub.mine(100, ScriptBuf::from_bytes(vec![0x51]), vec![])
+            .unwrap();
+        let fork = hub.tip_height().unwrap();
+        let fork_hash = hub.tip_hash().unwrap();
+        let fork_time = hub.tip_header().unwrap().time;
+        let parent = mature_spend_tx(&hub, 1);
+        let child = spend_out0(
+            parent.compute_txid(),
+            49_9998_0000,
+            LockTime::from_height(fork + 1).unwrap(),
+        );
+        let a1 = mine_with_extra(fork_hash, fork_time + 1, fork + 1, vec![parent.clone()]);
+        let a2 = mine_with_extra(
+            a1.block_hash(),
+            fork_time + 2,
+            fork + 2,
+            vec![child.clone()],
+        );
+        hub.accept_block(a1).unwrap();
+        hub.accept_block(a2).unwrap();
+        // Quiescent after init. Each pad copies these files.
+        hub.query.flush().expect("flush reorg seed");
+        ReorgSeed {
+            dir,
+            fork,
+            fork_hash,
+            fork_time,
+            parent,
+            child,
+        }
+    })
+}
+
 fn reorg_pad() -> ReorgPad {
-    let (dir, hub) = tmp_hub();
-    let hub = Arc::new(hub);
-    hub.ensure_genesis().unwrap();
+    let seed = reorg_seed();
+    let dir = rbitcoin_query::testutil::TempDir::labeled("reorg").expect("reorg copy");
+    rbitcoin_store::testutil::copy_store_tree(seed.dir.path(), dir.path());
+    let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).expect("open reorg copy");
+    let hub = Arc::new(ChainHub::new(q, ChainParams::regtest(), Milestone::NONE));
     let mp =
         rbitcoin_net::tx_relay::MempoolHub::open(dir.join("mp"), Arc::clone(&hub.query)).unwrap();
     assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
-    let gen = hub.tip_hash().unwrap();
-    hub.accept_block(mine(gen, hub.clock.now_secs() as u32, 1))
-        .unwrap();
-    // Per-block accept. The fault test truncates `txout.body` by half and
-    // relies on Class A appending one height at a time.
-    hub.mine(100, ScriptBuf::from_bytes(vec![0x51]), vec![])
-        .unwrap();
-    let fork = hub.tip_height().unwrap();
-    let fork_hash = hub.tip_hash().unwrap();
-    let fork_time = hub.tip_header().unwrap().time;
-    let parent = mature_spend_tx(&hub, 1);
-    let child = spend_out0(
-        parent.compute_txid(),
-        49_9998_0000,
-        LockTime::from_height(fork + 1).unwrap(),
-    );
-    let a1 = mine_with_extra(fork_hash, fork_time + 1, fork + 1, vec![parent.clone()]);
-    let a2 = mine_with_extra(
-        a1.block_hash(),
-        fork_time + 2,
-        fork + 2,
-        vec![child.clone()],
-    );
-    hub.accept_block(a1).unwrap();
-    hub.accept_block(a2).unwrap();
+    assert_eq!(hub.tip_height(), Some(seed.fork + 2));
     ReorgPad {
         dir,
         hub,
         mp,
-        fork,
-        fork_hash,
-        fork_time,
-        parent,
-        child,
+        fork: seed.fork,
+        fork_hash: seed.fork_hash,
+        fork_time: seed.fork_time,
+        parent: seed.parent.clone(),
+        child: seed.child.clone(),
     }
 }
 
