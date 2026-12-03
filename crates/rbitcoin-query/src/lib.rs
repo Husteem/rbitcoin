@@ -2122,7 +2122,9 @@ impl Query {
         for (h, hash) in pins.iter() {
             self.require_keep_header(h, hash)?;
         }
-        if self.store.txs.seqsigwit_loc.count() > 0 {
+        // An empty locator on a datadir that never pruned is not a cut
+        // stem. Keep files are the witness only after prune is recorded.
+        if !self.prune_seqsigwit() || self.store.txs.seqsigwit_loc.count() > 0 {
             return Ok(());
         }
         let Some(tip) = self.tip_height() else {
