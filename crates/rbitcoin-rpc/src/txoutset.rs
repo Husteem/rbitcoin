@@ -356,11 +356,7 @@ fn requested_hash_type(params: &RpcParams) -> Result<HashType, Value> {
 
 /// Core's second argument: the height to scan through, and the hash to pin
 /// when the caller named one. Null and omission are the tip.
-fn scan_target(
-    ctx: &RpcContext,
-    params: &RpcParams,
-    use_index: Option<bool>,
-) -> Result<(u32, Option<[u8; 32]>), Value> {
+fn scan_target(ctx: &RpcContext, params: &RpcParams) -> Result<(u32, Option<[u8; 32]>), Value> {
     let tip = ctx
         .query
         .tip_height()
@@ -369,12 +365,6 @@ fn scan_target(
     let Some(v) = params.get(1, "hash_or_height").filter(|v| !v.is_null()) else {
         return Ok((tip, None));
     };
-    if use_index == Some(false) {
-        return Err(rpc_error(
-            ERR_INVALID_PARAMETER,
-            "Cannot set use_index to false when querying for a specific block",
-        ));
-    }
     match parse_hash_or_height(ctx, v, tip)? {
         HashOrHeight::Active { height, hash } => Ok((height.0, hash)),
         HashOrHeight::OffChain => Err(rpc_error(ERR_INTERNAL, "Unable to read UTXO set")),
@@ -865,9 +855,8 @@ pub fn gettxoutsetinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Va
         ],
     )?;
     let hash_type = requested_hash_type(params)?;
-    let use_index = params.opt_bool(2, "use_index")?;
     crate::methods::chain::wait_chain_tip(ctx);
-    let (at, pinned) = scan_target(ctx, params, use_index)?;
+    let (at, pinned) = scan_target(ctx, params)?;
     let stats = scan(ctx, at, pinned, hash_type)?;
     let total =
         i64::try_from(stats.total).map_err(|_| rpc_error(ERR_MISC, "total_amount overflow"))?;

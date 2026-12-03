@@ -918,7 +918,7 @@ fn assert_muhash_queries(
     let positional_height = dispatch(
         ctx,
         "gettxoutsetinfo",
-        vec![json!("muhash"), json!(before), json!(true)],
+        vec![json!("muhash"), json!(before), json!(false)],
     )
     .unwrap();
     assert_eq!(positional_height, by_height);

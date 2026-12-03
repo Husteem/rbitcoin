@@ -13,6 +13,5 @@ Fixed
   before any value is checked. A named `getblockstats` call with only
   `stats` reads `hash_or_height` as null. Stat names are sorted and
   deduplicated, so the first invalid name reported is Core's.
-  `gettxoutsetinfo` rejects `use_index=false` with a non-null
-  `hash_or_height`, and a known block off the best chain is `-32603`
+  In `gettxoutsetinfo`, a known block off the best chain is `-32603`
   `Unable to read UTXO set`.

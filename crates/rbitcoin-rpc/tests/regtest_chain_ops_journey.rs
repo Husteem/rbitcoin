@@ -1341,12 +1341,6 @@ fn chain_ops_getblockstats_errors(ctx: &RpcContext, header_only: &Block) {
         "Wrong type passed:\n{\n    \"Position 2 (stats)\": \"JSON value of type object is not of expected type array\"\n}"
     );
 
-    for height in [json!("100"), json!(1)] {
-        let e = dispatch(ctx, "gettxoutsetinfo", vec![json!("none"), height, json!(false)]).unwrap_err();
-        assert_eq!(e["code"], ERR_INVALID_PARAMETER, "{e}");
-        assert_eq!(e["message"], "Cannot set use_index to false when querying for a specific block");
-    }
-
     let upper = dispatch(ctx, "getblockhash", vec![json!(1)]).unwrap().as_str().unwrap().to_ascii_uppercase();
     let stats = dispatch(ctx, "getblockstats", vec![json!(upper), json!(["height"])]).unwrap();
     assert_eq!(stats, json!({"height": 1}));
@@ -1355,6 +1349,19 @@ fn chain_ops_getblockstats_errors(ctx: &RpcContext, header_only: &Block) {
 
     chain_ops_core_arg_types(ctx);
     chain_ops_stat_names_are_a_sorted_set(ctx);
+    chain_ops_use_index_is_ignored(ctx);
+}
+
+/// No coinstats index here, so the value of `use_index` never changes the answer.
+fn chain_ops_use_index_is_ignored(ctx: &RpcContext) {
+    let by_height = dispatch(ctx, "gettxoutsetinfo", vec![json!("none"), json!(1)]).unwrap();
+    for use_index in [false, true] {
+        let got = dispatch(ctx, "gettxoutsetinfo", vec![json!("none"), json!(1), json!(use_index)]).unwrap();
+        assert_eq!(got, by_height, "use_index={use_index}");
+    }
+    let e = dispatch(ctx, "gettxoutsetinfo", vec![json!("none"), json!("100"), json!(false)]).unwrap_err();
+    assert_eq!(e["code"], ERR_INVALID_PARAMETER, "{e}");
+    assert_eq!(e["message"], "hash_or_height must be of length 64 (not 3, for '100')");
     for params in [
         RpcParams::positional(vec![json!("none"), Value::Null, json!(false)]),
         named(json!({"hash_type": "none", "use_index": false})),
