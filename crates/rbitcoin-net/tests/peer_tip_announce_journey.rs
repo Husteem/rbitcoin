@@ -449,11 +449,11 @@ fn getblocks_continuation_waits_for_a_served_block() {
     assert_eq!(follow.continuation_block, None);
 }
 
-/// A `MSG_BLOCK` serve strips the stored witness bytes with a wire walk and
-/// decodes no `Block`, so, like `MSG_WITNESS_BLOCK`, it takes no block
-/// decode permit. With every permit held it still finishes.
+/// A full-block `getdata` reads the body only while it holds the shared
+/// reconstruct permit. With every permit held the serve waits. Releasing
+/// them lets it finish.
 #[test]
-fn getdata_msg_block_takes_no_decode_permit() {
+fn getdata_msg_block_waits_for_a_decode_permit() {
     let (_dir, hub) = open_tip_announce_hub("getdata-permit");
     let tip = hub.tip_hash().expect("tip");
     let sem = Arc::clone(rbitcoin_net::msg_decode::block_decode_semaphore());
@@ -476,11 +476,17 @@ fn getdata_msg_block_takes_no_decode_permit() {
                 None,
                 vec![Inventory::Block(tip)],
             );
+            tokio::pin!(serve);
+            let waited = tokio::time::timeout(Duration::from_millis(200), &mut serve).await;
+            assert!(
+                waited.is_err(),
+                "MSG_BLOCK serve waits for a decode permit"
+            );
+            drop(held);
             tokio::time::timeout(Duration::from_secs(10), serve)
                 .await
-                .expect("MSG_BLOCK serve does not wait for a decode permit")
+                .expect("MSG_BLOCK serve finishes once a permit is free")
                 .expect("getdata");
-            drop(held);
         });
     assert_eq!(
         served_block(out_rx.try_recv().expect("served")).block_hash(),
