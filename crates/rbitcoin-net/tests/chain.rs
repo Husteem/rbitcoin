@@ -2396,6 +2396,8 @@ fn spend_out0(prev: bitcoin::Txid, sat: u64, lock_time: LockTime) -> Transaction
 /// its child in a2. Each [`reorg_pad`] opens a private copy.
 struct ReorgSeed {
     dir: rbitcoin_query::testutil::TempDir,
+    /// Bodies the building hub's cache held at the tip.
+    cached_bodies: usize,
     fork: u32,
     fork_hash: BlockHash,
     fork_time: u32,
@@ -2441,6 +2443,7 @@ fn reorg_seed() -> &'static ReorgSeed {
         // Quiescent after init. Each pad copies these files.
         hub.query.flush().expect("flush reorg seed");
         ReorgSeed {
+            cached_bodies: hub.cache.stored_bodies(),
             dir,
             fork,
             fork_hash,
@@ -2460,7 +2463,16 @@ fn reorg_pad() -> ReorgPad {
     let mp =
         rbitcoin_net::tx_relay::MempoolHub::open(dir.join("mp"), Arc::clone(&hub.query)).unwrap();
     assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
-    assert_eq!(hub.tip_height(), Some(seed.fork + 2));
+    let tip = seed.fork + 2;
+    assert_eq!(hub.tip_height(), Some(tip));
+    // A reopened hub starts with an empty block cache. Accepting the chain
+    // filled it, and the read-fault test relies on those cached tip bodies.
+    for h in 0..=tip {
+        let block = hub.block_at_height(h).unwrap().expect("seed block");
+        hub.cache.push_best(h, block);
+    }
+    assert_eq!(hub.cache.tip_height(), Some(tip));
+    assert_eq!(hub.cache.stored_bodies(), seed.cached_bodies);
     ReorgPad {
         dir,
         hub,
@@ -2540,6 +2552,10 @@ fn disconnect_fails_when_the_block_read_faults() {
     let pad = reorg_pad();
     let tip = pad.hub.tip_height();
     let tip_hash = pad.hub.tip_hash();
+    assert_eq!(
+        pad.hub.cache.stored_bodies(),
+        rbitcoin_net::cache::DEFAULT_BODY_DEPTH
+    );
     let inputs = find_store_file(pad.dir.path(), "input.body").expect("input.body");
     std::fs::OpenOptions::new()
         .write(true)
