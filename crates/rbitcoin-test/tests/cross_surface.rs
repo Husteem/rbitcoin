@@ -4537,22 +4537,39 @@ async fn native_i2p_rpc_stop_cancels_pending_ibd_setup_and_handshake() {
 #[tokio::test(flavor = "multi_thread")]
 async fn native_i2p_rpc_precedes_capped_dials_and_durable_tip_restart() {
     use rbitcoin_net::i2p_sam::{write_line, SamControl};
+    use rbitcoin_test::journey_node::JourneyNode;
+    use std::process::Command;
 
     let _installed = P2P_SAM_GATE.lock().await;
     for durable in [false, true] {
         let td = TestDatadir::new().unwrap();
         rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
         let rpc = ephemeral_addr();
-        let mut cfg = listen_and_exit_cfg(&td.path());
-        cfg.apply_kv("listen", "0").unwrap();
-        cfg.shindex = durable;
-        cfg.rpc.listen = Some(rpc);
-        cfg.max_run_secs = Some(60);
+        let conf = td.path().join("node.conf");
+        std::fs::write(&conf, "head_scale=tiny\n").unwrap();
+        let command = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_journey-node"));
+            command
+                .arg("--datadir")
+                .arg(td.path())
+                .arg("--conf")
+                .arg(&conf)
+                .args(["--network", "regtest", "--listen=0", "--no-seeds"])
+                .arg("--rpc-listen")
+                .arg(rpc.to_string());
+            if durable {
+                command.arg("--sh-index");
+            }
+            command
+        };
         if durable {
             let electrum = ephemeral_addr();
-            let mut first_start = cfg.clone();
-            first_start.listen.electrum = Some(electrum);
-            let node = spawn_run_p2p(first_start);
+            let mut first_start = command();
+            first_start
+                .args(["--connect", DEAD_CONNECT, "--max-run-secs", "60"])
+                .arg("--electrum-listen")
+                .arg(electrum.to_string());
+            let node = JourneyNode::spawn(first_start);
             wait_listeners(&[rpc]).await;
             let generated = jsonrpc(rpc, "generatetodescriptor", json!([1, "raw(51)"])).await;
             assert!(generated["error"].is_null(), "{generated}");
@@ -4570,24 +4587,36 @@ async fn native_i2p_rpc_precedes_capped_dials_and_durable_tip_restart() {
                 }
             })
             .await;
-            stop_run_p2p(rpc, node).await;
+            node.stop(rpc, Duration::from_secs(15)).await;
             indexed.expect("the durable scripthash index serves the mined tip before restart");
-            cfg.max_run_secs = None;
         }
         let router = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        cfg.listen.i2p_sam = Some(router.local_addr().unwrap());
-        cfg.listen.connect =
-            vec![rbitcoin_net::i2p_sam::i2p_addr_from_sam_b64(&fake_i2p_destination(2)).unwrap()];
-        let node = crate::end_of_ibd::spawn_run_p2p_logs(cfg);
+        let mut restart = command();
+        restart
+            .arg("--i2p-sam")
+            .arg(router.local_addr().unwrap().to_string())
+            .arg("--connect")
+            .arg(
+                rbitcoin_net::i2p_sam::i2p_addr_from_sam_b64(&fake_i2p_destination(2))
+                    .unwrap()
+                    .to_string(),
+            );
+        if !durable {
+            restart.args(["--max-run-secs", "60"]);
+        }
+        let node = JourneyNode::spawn(restart);
         let (mut control, _) = tokio::time::timeout(Duration::from_secs(5), router.accept())
             .await
             .unwrap()
             .unwrap();
-        assert!(SamControl::default()
-            .read_line(&mut control)
-            .await
-            .unwrap()
-            .starts_with("HELLO "));
+        let hello = tokio::time::timeout(
+            Duration::from_secs(5),
+            SamControl::default().read_line(&mut control),
+        )
+        .await
+        .expect("the startup SAM socket sends HELLO")
+        .unwrap();
+        assert!(hello.starts_with("HELLO "), "{hello}");
         let available = tokio::time::timeout(Duration::from_secs(3), async {
             wait_listeners(&[rpc]).await;
             rbitcoin_test::jsonrpc::try_jsonrpc(rpc, "getnetworkinfo", json!([])).await
@@ -4598,7 +4627,7 @@ async fn native_i2p_rpc_precedes_capped_dials_and_durable_tip_restart() {
             .await
             .unwrap();
         wait_listeners(&[rpc]).await;
-        let logs = stop_run_p2p_logs(rpc, node).await;
+        let logs = node.stop(rpc, Duration::from_secs(15)).await;
         let network = available
             .unwrap_or_else(|_| panic!("SAM must not block RPC (durable tip={durable})"))
             .expect("getnetworkinfo completes while SAM HELLO is held");
@@ -4606,9 +4635,7 @@ async fn native_i2p_rpc_precedes_capped_dials_and_durable_tip_restart() {
         assert!(network["result"]["version"].is_number(), "{network}");
         if durable {
             assert!(
-                logs.iter()
-                    .any(|(_, line)| line
-                        .contains("durable scripthash head — resume IndexMode::Tip")),
+                logs.contains("durable scripthash head — resume IndexMode::Tip"),
                 "restart must use the durable-head startup path: {logs:?}"
             );
         }
@@ -4780,6 +4807,9 @@ fn unusable_p2p_key(path: &std::path::Path, case: &str) -> &'static str {
 }
 
 async fn saved_p2p_key_error_policy(case: &str) {
+    use rbitcoin_test::journey_node::JourneyNode;
+    use std::process::Command;
+
     let _installed = P2P_SAM_GATE.lock().await;
     for incoming in [true, false] {
         let td = TestDatadir::new().unwrap();
@@ -4793,36 +4823,46 @@ async fn saved_p2p_key_error_policy(case: &str) {
         };
         let sam = FakeSam::start().await;
         let rpc = ephemeral_addr();
-        let mut cfg = listen_and_exit_cfg(&td.path());
-        cfg.apply_kv("listen", "0").unwrap();
-        cfg.listen.connect.clear();
-        cfg.listen.max_inbound = 4;
-        cfg.listen.i2p_sam = Some(sam.addr);
-        cfg.listen.i2p_accept_incoming = incoming;
-        cfg.rpc.listen = Some(rpc);
-        cfg.max_run_secs = None;
-        let mut node = crate::end_of_ibd::spawn_run_p2p_logs(cfg);
+        let conf = td.path().join("node.conf");
+        std::fs::write(&conf, "head_scale=tiny\n").unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_journey-node"));
+        command
+            .arg("--datadir")
+            .arg(td.path())
+            .arg("--conf")
+            .arg(conf)
+            .args([
+                "--network",
+                "regtest",
+                "--listen=0",
+                "--no-seeds",
+                "--max-inbound",
+                "4",
+            ])
+            .arg("--i2p-sam")
+            .arg(sam.addr.to_string())
+            .arg("--rpc-listen")
+            .arg(rpc.to_string());
+        if incoming {
+            command.arg("--i2p-accept-incoming");
+        }
+        let node = JourneyNode::spawn(command);
         let logs = if incoming {
-            let (result, logs) = tokio::time::timeout(Duration::from_secs(5), node)
-                .await
-                .expect("incoming startup rejects an unusable saved key")
-                .unwrap();
-            let error = result.expect_err("incoming must preserve and refuse the unusable key");
-            assert!(error.to_string().contains(key.to_str().unwrap()), "{error}");
+            let logs = node.wait_failure(Duration::from_secs(5)).await;
+            assert!(logs.contains(key.to_str().unwrap()), "{logs}");
             assert!(TcpStream::connect(rpc).await.is_err());
             logs
         } else {
-            let ports = [rpc];
-            tokio::select! {
-                result = &mut node => panic!("outgoing-only {case} key stopped startup: {result:?}"),
-                () = wait_listeners(&ports) => {},
-                () = tokio::time::sleep(Duration::from_secs(5)) => panic!("outgoing-only RPC did not bind"),
-            }
+            tokio::time::timeout(Duration::from_secs(5), wait_listeners(&[rpc]))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("outgoing-only {case} RPC did not bind\n{}", node.log())
+                });
             native_i2p_readiness(rpc, false).await;
-            let logs = stop_run_p2p_logs(rpc, node).await;
+            let logs = node.stop(rpc, Duration::from_secs(15)).await;
             assert!(
-                logs.iter().any(|(level, line)| {
-                    *level == rbitcoin_log::Level::Warn
+                logs.lines().any(|line| {
+                    line.contains(" WARN ")
                         && line.contains(key.to_str().unwrap())
                         && line.contains("incoming disabled")
                 }),
@@ -4832,7 +4872,7 @@ async fn saved_p2p_key_error_policy(case: &str) {
         };
         if !contents.is_empty() {
             assert!(
-                logs.iter().all(|(_, line)| !line.contains(contents)),
+                logs.lines().all(|line| !line.contains(contents)),
                 "{logs:?}"
             );
         }
