@@ -774,7 +774,12 @@ impl Query {
         filter: &HistoryFilter,
         rest: &[Fk],
     ) -> Result<usize, QueryError> {
-        if rest.is_empty() || filter.order != HistoryOrder::HeightAsc {
+        // A newest-first tail is the whole remainder. An empty tail is not a
+        // height read.
+        if rest.is_empty() {
+            return Ok(0);
+        }
+        if filter.order != HistoryOrder::HeightAsc {
             return Ok(rest.len());
         }
         let page = history_items_from_joined(joined, filter).rows;
@@ -1216,7 +1221,11 @@ impl Query {
             // An empty slot list does not extend a peek group (`accepts_all`
             // of nothing is true). Closing here is what lets the page stop
             // run when the spend index is off or the create has no range.
-            let group_closed = slots.is_empty() || !run.accepts_all(&slots);
+            let group_closed = if slots.is_empty() {
+                true
+            } else {
+                !run.accepts_all(&slots)
+            };
             if group_closed && !pending.is_empty() {
                 let t_s = std::time::Instant::now();
                 out.extend(self.join_known_offs(&pending, &pending_offs, need, view)?);
@@ -1463,7 +1472,10 @@ impl Query {
         let Some((fk, h)) = self.store.get_fk_by_txid_tip_height(&txid)? else {
             return Ok(None);
         };
-        if h > view.height.0 || !self.confirmed_strong_in(fk, view)? {
+        if h > view.height.0 {
+            return Ok(None);
+        }
+        if !self.confirmed_strong_in(fk, view)? {
             return Ok(None);
         }
         if let Some(to) = filter.to_height {
@@ -1610,8 +1622,13 @@ impl Query {
                     continue;
                 }
                 rev.push((h, *fk));
-                if strict && h >= high {
-                    continue;
+                // A strict cursor does not count its own height. An open
+                // window does. The two checks stay separate statements.
+                #[allow(clippy::collapsible_if)]
+                if strict {
+                    if h >= high {
+                        continue;
+                    }
                 }
                 counted = counted.saturating_add(1);
                 if counted == k {
@@ -1996,7 +2013,10 @@ impl Query {
         let mut height_of: HashMap<Fk, u32> = HashMap::new();
         for (fk, h) in members.iter().zip(&heights) {
             let h = h.unwrap_or(0);
-            if h < from || h > high {
+            if h < from {
+                continue;
+            }
+            if h > high {
                 continue;
             }
             height_of.insert(*fk, h);
