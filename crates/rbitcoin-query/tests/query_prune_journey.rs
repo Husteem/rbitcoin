@@ -1632,6 +1632,43 @@ fn reseal_reads_the_keep_file_before_the_fence_names_it() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Disconnect leaves the keep file so the next seal can read it. Open must
+/// not delete that file: the stem is already cut, and the append cache does
+/// not survive the restart.
+#[test]
+fn reopen_reseals_a_disconnected_keep_file() {
+    let (dir, q) = temp_query("prune-reopen-reseal");
+    q.set_prune_seqsigwit(true).unwrap();
+    let witness = b"reopen-reseal";
+    let mut hashes = Vec::new();
+    // Tip 8, then disconnect to 7. Reopen checks real headers, not genesis.
+    connect_range(&q, Fk::NULL, None, 9, witness, &mut hashes);
+    assert_eq!(q.tip_height(), Some(Height(8)));
+    assert!(q.store().prune_seqsigwit_mode());
+    let height = Height(8);
+    let hash = hashes[8];
+    let kept = q.store().path().join("seqsigwit.keep/8.ssw");
+    assert!(kept.is_file());
+    q.disconnect_tip().unwrap();
+    assert_eq!(q.tip_height(), Some(Height(7)));
+    assert!(kept.is_file(), "disconnect leaves the keep file");
+    q.store().sync_spend_durable(7).unwrap();
+    q.flush_for_shutdown().unwrap();
+    assert!(kept.is_file(), "shutdown leaves the keep file");
+    drop(q);
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert_eq!(q.tip_height(), Some(Height(7)));
+    assert!(
+        kept.is_file(),
+        "open leaves a disconnected keep file for the next seal"
+    );
+    q.confirm_block(height, &hash).unwrap();
+    q.clear_seqsigwit_ram_window();
+    let fk = q.block_tx_fks(height).unwrap()[0];
+    assert_eq!(witness_of(&q, fk), vec![witness.to_vec()]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Spend replay runs before the node serves. It only needs parent edges.
 /// Those live in `input`, which this prune does not drop.
 #[test]

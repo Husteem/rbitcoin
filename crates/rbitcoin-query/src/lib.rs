@@ -1732,7 +1732,6 @@ impl Query {
     #[doc(hidden)]
     pub fn sweep_spill_at_or_below_pruneheight(&self) -> Result<(), QueryError> {
         let ph = self.pruneheight().map(|h| h.0);
-        let tip = self.tip_height().map(|h| h.0);
         let dir = self.seqsigwit_spill_dir();
         let rd = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
@@ -1772,11 +1771,10 @@ impl Query {
             if self.seqsigwit_pin_contains(h) {
                 continue;
             }
-            // No recorded drop: the names are the floor. Do not delete them.
-            // A file above the tip is not that floor.
-            let above = tip.is_some_and(|t| h > t);
-            let below = ph.is_some_and(|p| h <= p);
-            if above || below {
+            // Disconnect leaves this height's file so the next seal can
+            // read it after a restart. Delete only what the prune height
+            // already dropped.
+            if ph.is_some_and(|p| h <= p) {
                 std::fs::remove_file(&path).map_err(|e| StoreError::io(&path, e))?;
             }
         }
