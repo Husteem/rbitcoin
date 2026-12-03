@@ -367,7 +367,7 @@ of scope, or in conflict with a rule in this file, in
 [`TESTING.md`](./TESTING.md), or in the owner doc for the area. Pushing
 back is expected. A short reply on that comment is the answer either way.
 
-Have an agent read the change before the first push. That is how the
+Have a good LLM review the change well before the first push. That is how the
 author gets through the CodeRabbit review and the rearden-grok review
 faster. An agent that did not write the code catches more of what those
 two will flag.

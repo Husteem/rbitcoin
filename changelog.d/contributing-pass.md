@@ -6,6 +6,6 @@ Changed
   the details are public. `CONTRIBUTING.md` says an issue is optional,
   that CodeRabbit reviews a pull request and then
   rearden-grok before a person, and that pushing back on those reviews is
-  expected. A pre-push review by an agent, preferably one that did not
-  write the change, is how the author gets through those two reviews
-  faster. The default-suite speed budget stays in `TESTING.md`.
+  expected. A good LLM reviewing the change well before the first push,
+  preferably one that did not write it, is how the author gets through
+  those two reviews faster. The default-suite speed budget stays in `TESTING.md`.

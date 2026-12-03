@@ -143,7 +143,6 @@ service), or Electrum/query integrity.
 
 - Feature requests, IBD performance, and crashes that a remote peer or
   client cannot trigger → ordinary issues / [`CONTRIBUTING.md`](./CONTRIBUTING.md).
-  A remote denial of service stays in [Reporting a vulnerability](#reporting-a-vulnerability).
 - Compromised operator hosts, reverse-proxy misconfiguration, or third-party
   wallet software outside this tree
 
