@@ -34,7 +34,7 @@ import sys
 HEX_RE = re.compile(r"(?<![A-Za-z0-9_])0[xX][0-9a-fA-F][0-9a-fA-F_]*")
 INT_TYPE = r"(?:u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)"
 NAME_RE = re.compile(
-    r"^\s*(?:pub(?:\([^)]*\))?\s+)?const\s+([A-Z][A-Z0-9_]*)\s*:\s*"
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?const\s+(_*[A-Z][A-Z0-9_]*)\s*:\s*"
     + INT_TYPE
     + r"\s*=\s*(0[xX][0-9a-fA-F_]+)(?:"
     + INT_TYPE

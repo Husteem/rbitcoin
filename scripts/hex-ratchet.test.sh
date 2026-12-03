@@ -31,6 +31,8 @@ assert_ok "a const fn body is a use, not a definition" \
   python3 "$PY" --root "$FIX/const-fn"
 assert_fail "a const _ assertion body is a use, not a name" \
   python3 "$PY" --root "$FIX/const-underscore"
+assert_fail "a leading-underscore const still names its value" \
+  python3 "$PY" --root "$FIX/underscore-name"
 assert_ok "comments and strings are not counted" \
   python3 "$PY" --root "$FIX/comment"
 assert_ok "a use inside cfg(test) is not counted" \
