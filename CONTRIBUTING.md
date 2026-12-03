@@ -189,43 +189,55 @@ engineering.
    master and a published line before the details are public.
 7. **Source-code comments are a smell.** A comment that restates *what* the
    next statements do means the code itself is not clear — prefer names,
-   types, and structure that read as the algorithm. A comment that restates
-   *why* those statements exist means the function name or signature is not
-   carrying the contract — prefer a name and type that make the reason
-   obvious at the call site. A comment that explains a *weird* approach
-   usually means the language, library, or framework is a poor fit — prefer
-   changing the approach or isolating the quirk at a named boundary. Most
-   comments should not exist. Keep a comment only when a specific remaining
-   clarity problem (an invariant, protocol rule, or `SAFETY` requirement
-   the types cannot state) or a specific quirk of why this code exists (a
-   library or workaround constraint that would otherwise look like a bug)
-   still requires it. Crate and public-item rustdoc (`//!` / `///`) that
-   documents a surface, not a walkthrough of the next line, is not this
-   rule.
+   types, and structure that read as the algorithm.
+
+   A comment that restates *why* those statements exist means the function
+   name or signature is not carrying the contract — prefer a name and type
+   that make the reason obvious at the call site.
+
+   A comment that explains a *weird* approach usually means the language,
+   library, or framework is a poor fit — prefer changing the approach or
+   isolating the quirk at a named boundary.
+
+   Most comments should not exist. Keep a comment only when a specific
+   remaining clarity problem (an invariant, protocol rule, or `SAFETY`
+   requirement the types cannot state) or a specific quirk of why this code
+   exists (a library or workaround constraint that would otherwise look
+   like a bug) still requires it.
+
+   Crate and public-item rustdoc (`//!` / `///`) that documents a surface,
+   not a walkthrough of the next line, is not this rule.
 8. **Tests assert behavior, not the repo.** Default-suite tests drive a
    **shipped** function or scenario and assert an **observable** result
    (return, store after reopen, peer/RPC/log line). Do not `include_str!`
    production sources or markdown and `contains` identifiers, comments, or
-   call graphs. Fixture JSON/hex and tests that read **datadir** bytes are
-   not this rule. Prefer **one** [true journey](./TESTING.md#true-journeys)
-   over a twin unit for the same reject. A `#[test]` that only calls other
-   tests is not a journey. A unit owns the neighborhood of a shipped
-   function a journey already reaches, and the consensus or schema result
-   a session cannot reach without an absurd chain. Behavior no peer,
-   client, or operator can trigger is deleted, not unit-tested. Core
-   functional is nightly, not a substitute for that journey.
+   call graphs.
+
+   Fixture JSON/hex and tests that read **datadir** bytes are not this rule.
+   Prefer **one** [true journey](./TESTING.md#true-journeys) over a twin
+   unit for the same reject. A `#[test]` that only calls other tests is not
+   a journey.
+
+   A unit owns the neighborhood of a shipped function a journey already
+   reaches, and the consensus or schema result a session cannot reach
+   without an absurd chain. Behavior no peer, client, or operator can
+   trigger is deleted, not unit-tested. Core functional is nightly, not a
+   substitute for that journey.
 9. **RAM and CPU are design inputs.** This node indexes chain-scale
    structures (tens of millions of keys, hundred-MiB arrays, GiB-class
    heads). Iterating those structures is expensive. Every algorithm should
-   avoid wasting RAM and avoid wasting CPU. Spending one to save the other
-   is allowed only as a **named trade** — owner doc or rustdoc on the
-   surface, not an accident of the first version that compiled. FdOnly
-   packed `g` (`mphf_g=0`) versus mmap sealed `.fuse8` (`fuse8=0` heap)
-   and SH BDZ3 occupancy (`mphf_occ=` supers only; occ bits are `file=`)
-   is that kind of choice. Reclaim of mapped fuse/occ is drop of file pages,
-   not swap. `strong_tx` stays a process-resident bit image and mempool stays a
-   process `Vec` (Class C tip-last write-behind / live graph); do not mmap those
-   because fuse mapping looked good.
+   avoid wasting RAM and avoid wasting CPU.
+
+   Spending one to save the other is allowed only as a **named trade** —
+   owner doc or rustdoc on the surface, not an accident of the first
+   version that compiled. FdOnly packed `g` (`mphf_g=0`) versus mmap
+   sealed `.fuse8` (`fuse8=0` heap) and SH BDZ3 occupancy (`mphf_occ=`
+   supers only; occ bits are `file=`) is that kind of choice. Reclaim of
+   mapped fuse/occ is drop of file pages, not swap.
+
+   `strong_tx` stays a process-resident bit image and mempool stays a
+   process `Vec` (Class C tip-last write-behind / live graph); do not mmap
+   those because fuse mapping looked good.
 
    Write as if the structure is huge, because in IBD it is. **Address** it
    (hash, slot, page, bit offset, subscript). Do not walk everything resident
@@ -236,10 +248,11 @@ engineering.
 10. **Control flow is a type problem.** Early return; session state is a
     struct, not a dozen `mut` parameters; dispatch is a catalog of named
     handlers; boolean products become enums or methods; compose (has-a)
-    instead of a 30-field god struct; one owner per algorithm. A replacement
-    deletes the old branch in the same change (code-shape rule 9). Do not split
-    Core-faithful opcode loops or io_uring machines to beat a line count.
-    Full rules, extract policy, and clippy allows:
+    instead of a 30-field god struct; one owner per algorithm.
+
+    A replacement deletes the old branch in the same change (code-shape
+    rule 9). Do not split Core-faithful opcode loops or io_uring machines
+    to beat a line count. Full rules, extract policy, and clippy allows:
     [`docs/code-shape.md`](./docs/code-shape.md). Named 0.6.0 extracts
     (**Q-61**) are Completed; residual peels:
     [`docs/quality.md`](./docs/quality.md) **R-10**.
@@ -248,21 +261,25 @@ engineering.
     normal rlib, so an item a test reaches is `pub` with `#[doc(hidden)]`.
     Plain `pub` (no hidden) and crate-root `pub use` exist only for names
     another crate actually imports, or for a **documented** public library
-    API (we do not have one). If we ever ship an out-of-tree library
-    surface, write the allowlist in the owner crate rustdoc and then unused
-    `pub` on **that** surface is intentional. rustc does not report a dead
-    hidden item, so a change that removes the last caller removes the
-    callee in the same change (code-shape rule 9); `#[allow(dead_code)]`
-    is not a fix, in `src/` or in a suite root. `./scripts/unused-pub.sh`
-    fails `qc` on a `pub` item that no other code names. Test hooks in production
-    files are `#[cfg(debug_assertions)]`, and every debug node runs that
-    code, so a hook is either a bounded counter (`Cell` / atomic increment)
-    or **opt-in**: off until the test arms it on its thread. Nothing
-    accumulates unarmed (`spindle_mark` is the pattern). The one
-    process-wide hook is `rbitcoin_store::durability`'s flush switch:
+    API (we do not have one).
+
+    If we ever ship an out-of-tree library surface, write the allowlist in
+    the owner crate rustdoc and then unused `pub` on **that** surface is
+    intentional. rustc does not report a dead hidden item, so a change that
+    removes the last caller removes the callee in the same change
+    (code-shape rule 9); `#[allow(dead_code)]` is not a fix, in `src/` or in
+    a suite root. `./scripts/unused-pub.sh` fails `qc` on a `pub` item that
+    no other code names.
+
+    Test hooks in production files are `#[cfg(debug_assertions)]`, and every
+    debug node runs that code, so a hook is either a bounded counter (`Cell`
+    / atomic increment) or **opt-in**: off until the test arms it on its
+    thread. Nothing accumulates unarmed (`spindle_mark` is the pattern). The
+    one process-wide hook is `rbitcoin_store::durability`'s flush switch:
     flushes run on threads a test never arms, so a suite's
     `skip_flushes_before_main!` turns it on for the whole binary under
     `--features skip-flushes` ([`TESTING.md`](TESTING.md)).
+
     A `cfg(debug_assertions)` gate never covers an import or re-export that
     production code uses, and it never changes a production constant or
     code path. The node redials, retries SAM, and defers an SV2 budget on
@@ -270,10 +287,11 @@ engineering.
     duration in. How CI compiles the release profile is in
     [`TESTING.md`](TESTING.md#coverage). Tests drive the shipped function
     (principle 8), not a second test-only wrapper or `*_for_test` backdoor.
+
     IO-shape pins prefer session/table instance stats or on-disk file state
-    over a thread-local probe. Fuzz-only `pub` is the same smell — prefer the
-    in-crate graph or the published **binary** surface (`rbitcoin-node` /
-    CLI) even if the harness pays a little extra setup, rather than
+    over a thread-local probe. Fuzz-only `pub` is the same smell — prefer
+    the in-crate graph or the published **binary** surface (`rbitcoin-node`
+    / CLI) even if the harness pays a little extra setup, rather than
     exporting helpers solely for `fuzz/`.
 
 ## Workflow
@@ -285,20 +303,26 @@ cut folds those files in. Owner: [`docs/releases.md`](./docs/releases.md).
 Required **jobs** match [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)
 (`qc`, `test`, `windows`, `macos`, `coverage`, `pread-release`, `toolchains`).
 `qc` is fmt, ast-grep, unwrap-ratchet, hex-ratchet, page-write-ratchet, deny,
-the script self-tests, then clippy, on one runner. `pread-release` runs the
-Linux libc backend for `rbitcoin-store` and `rbitcoin-query`
-(`RBITCOIN_IO=pread`), then `cargo check --release` and `cargo doc`.
+the script self-tests, then clippy, on one runner.
+
+`pread-release` runs the Linux libc backend for `rbitcoin-store` and
+`rbitcoin-query` (`RBITCOIN_IO=pread`), then `cargo check --release` and
+`cargo doc`.
 `toolchains` is the fuzz-run self-test, then `cargo check --workspace --all-targets`,
 `cargo clippy`, `cargo doc`, and `cargo test --workspace --doc` on the channel in
-[`rust-forward.toml`](./rust-forward.toml); the workspace suite on that channel
-is nightly (`forward-suite.yml`). `pread-release`,
-`toolchains`, and `nixos-module-eval` wait for `qc` only. They read no suite
-artifact. `coverage` still waits for `qc` and `test`. The module eval does
-not gate `coverage`. It is not a Protected
-status check until the ruleset names `nixos-module-eval`. `macos-test` runs
-the workspace suite on `macos-26` with `--features skip-flushes`. It starts
-with the other jobs, not after `qc` and `test`. It is not a Protected status check until the ruleset names
-`macos-test`. The `test` job does not set `RBITCOIN_IO` and stays on 1.99.
+[`rust-forward.toml`](./rust-forward.toml). The workspace suite on that channel
+is nightly (`forward-suite.yml`).
+
+`pread-release`, `toolchains`, and `nixos-module-eval` wait for `qc` only.
+They read no suite artifact. `coverage` still waits for `qc` and `test`. The
+module eval does not gate `coverage`. It is not a Protected status check
+until the ruleset names `nixos-module-eval`.
+
+`macos-test` runs the workspace suite on `macos-26` with `--features
+skip-flushes`. It starts with the other jobs, not after `qc` and `test`. It
+is not a Protected status check until the ruleset names `macos-test`. The
+`test` job does not set `RBITCOIN_IO` and stays on 1.99.
+
 Label **`nixos-module-runtime`** to run the NixOS module qemu test (not
 eval). That job is not required.
 

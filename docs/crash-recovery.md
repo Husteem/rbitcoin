@@ -472,17 +472,76 @@ Private, **not** Class A. RAM graph is source of truth; files may lag.
 
 ## Operator
 
-- Direct IBD keeps segmented **`tx.head/`** (archive) and **spend annotations** (confirm) live; tip entry does **not** re-scan Class A to repair them. Corrupt head/spends ⇒ reindex (optional manual `backfill_tx_index` rebuilds segmented head mappings from Class A).
-- **Segmented `tx.head`:** directory `tx.head/` with `meta` plus a shutdown snapshot `NNNNNN` of each dirty unsealed segment (`generation` = that segment's count); sealed `NNNNNN.mphf` + `.fuse8`. Packed BDZ `g` is FdOnly (4 KiB page stream); MPHF output is `rel−1`. Flat `tx.head.meta` **refuses** on open (wipe `store/tx.head`; Class A kept). Roll allocates the next private table and does not write it; seal runs on a sidecar and publishes later. Shutdown writes each dirty unsealed table once. A missing open-tail snapshot, or `generation` 0, rebuilds that tail from `txid.body`. Seal/install of `meta` / `.mphf` is sibling tmp + `sync_all` then rename (empty truncate of the live name is not a seal). Publish persists sealed `meta` before unlinking that segment's snapshot; a leftover file next to a sealed `.mphf` is discarded on open. Kill mid-seal leaves **at most one** unsealed non-tail and no snapshot (the private table died with the process): open collects fuse keys once from `txid.body` and seals it (does not retain `open_keys`). A process exit after sealed meta failed to persist writes that table; the next open loads it when `generation` equals the count. Two unsealed non-tails is **Corrupt**. A meta v1 head gets its slot fingerprints written on open: the tags are flushed before meta v2 is persisted, a slot still at fingerprint 0 matches every key, and a kill during the fill retries the fill on the next open rather than rebuilding. Leftover fuse8 v1 and flat `tx.head.meta` **refuse** (`Query::open`); wipe `store/tx.head` (Class A kept) then restart. Unreadable **current** head (empty/truncated `meta`, truncated/missing sealed MPHF) with Class A: wipe+rebuild from `txid.body` (same cost as a clean wipe). Wipe or empty occupancy + Class A: open rebuilds **MPHF+fuse8 directly** from `txid.body` in parallel (default **2²⁵** keys/range; `RBITCOIN_TX_HEAD_REBUILD_WORKERS`); no historical OA. Legacy mono `tx.head` file / `.new` / `.resize` are not opened — reindex.
-- Scripthash: Direct IBD **defers** SH (no memtable, no confirm enqueue). After the horizon, two Class A `txout` scans: each worker owns a contiguous create-fk span and unsized maps (1.5 GiB estimate cap; spill the largest shard map while over budget; one writer, 1-slot queue) into `scripthash.unsorted/keys/NN/` (`SHKSP01` files, first-fk delta singles; tmp+rename, not a kill-9 barrier — no `DONE.keys` still wipes unsorted); merge folds those spills into one map, one walk to `scripthash.head/NN` + `multi/NN.fuse8`, and unlinks `keys/NN/`; then fuse-hit `post` (`SHPST01` spills under `post/NN/`), pack folds those spills then 2+ bodies, unlink each shard's extract as it seals. A **durable head** on restart stays Tip when an include mark or SEAL names a prefix: write-behind / `recover_sh_writebehind` fills the lag above that floor; leftover `scripthash.runs` are discarded (not WarmOnly-merged). A pack-complete head with neither mark and Class A creates still on disk is deleted and bulk-materialized. A height walk from 0 is not that rebuild.
-  - **Full cold** when head empty. **`RBITCOIN_SH_FORCE_REBUILD=1`:** wipe head + full two-scan collect + pack. Empty collect after Class A creates remain is fatal.
-  - **Cold resume:** the pack commit is `scripthash.head/NN.packed` (sibling of the MPHF base; holes stay). Open loads a shard's MPHF only when that mark exists. `MphfHead::exists` after pass-1 BDZ is **not** pack-done. A complete unmarked head (every shard has `.mphf`+`.val`, and `scripthash.unsorted` has no `DONE.keys` / `DONE.post` / `keys/` / `post/`) is soft-migrated: the marks are written, and a missing `include_hwm` is set from the create count. An extract still on disk never gets a mark, even if `include_hwm` already names the tip. No valid `DONE.keys` (including leftover `SHUNSRT3` / 24 B `NN`, or `keys/NN` / `post/NN` as a file) deletes unsorted and restarts pass 1. A spill whose first 8 B are not `SHKSP01` is Corrupt — wipe unsorted; do not parse or migrate. `DONE.keys` / `DONE.post` record the inclusive Class A `create_fk` scanned (`SHKEYS02` last_fk marker / `SHPOST02`). Missing current `keys/NN/` spills with unsealed shards finishes BDZ from those files. Head files present and no `DONE.post` restarts pass 2 from fk 1 (partial `post/` spills are deleted and recollected). Packing a shard soft-clears ingest keys that packed main now owns, so a tip append that landed on ingest while the shard was unsealed cannot hide that chain. A `post/NN` **file**, or a spill whose first 8 B are not `SHPST01`, is Corrupt (wipe unsorted). If Class A grew after `DONE.post` and **no** shards are packed, append postings. If any shard is already pack-marked, pack remaining unsealed `post/NN/`, then Class A tail-append onto the durable head (Direct write-behind no-ops). After all shards seal, the unsorted dir is removed.
-  Empty head + leftover catalog: wipe leftover runs + SEAL, then Class A collect (not k-way from `scripthash.runs`). Durable head: leftover runs are discarded, `SEAL` kept; missing `include_hwm` bootstraps from SEAL. Inclusion HWM: `scripthash.include_hwm`. **Leftover live OA** at `scripthash.head` with no packed main shard, and a readable non-`SHSR` `ovf/NNNNNN`, are removed on open. A six-digit segment this open cannot read stays, and the next seal takes the id after the highest six-digit name. The body and a packed main index stay. `--sh-index` materializes the removed head. A first `create` writes `meta` last. `open_or_create` replaces a partial directory only when none of `txid.body`, `txout.body`, `header.body`, `confirmed.body`, `spent.body`, `input.body`, or `seqsigwit.body` already hold payload, on the hot directory or on the cold directory when the store is split. A file this open cannot parse still counts when any byte past its header is non-zero, or when that file cannot be read. Zeros past the header are empty-create slack. A missing `meta` next to that payload is `Corrupt` and is not wiped. An unreadable table (`EACCES`, `ENOSPC`) is not treated as an incomplete create.
-  **SH head open:** a **main** shard with `NN.packed` loads its BDZ `NN.mphf`
-  (`g` in RAM; tags stay on disk) and opens `NN.val` (no fuse, no `.idx`).
-  **L0** `SHSR` ovf loads `.idx` (one entry per 170-record page) + `.fuse8`
-  (BF8R). **L1** promoted ovf (newest `NNNNNN.mphf`) loads `.mphf` + `.val` +
-  `.fuse8`. Occupancy scan is not used on those files. A schema-14 page-era
-  durable index is **refused** (wipe `store/scripthash*` and rematerialize). Ingest OA still uses `{ingest}.occ`.
-  A missing ingest file is empty. Open deletes a large ingest whose sidecar is
-  0 and whose slots are empty, so a later start does not scan that hole.
+**Reindex.** Corrupt head/spends ⇒ reindex. Direct IBD keeps segmented **`tx.head/`** (archive) and **spend annotations** (confirm) live. Tip entry does **not** re-scan Class A to repair them. An optional manual `backfill_tx_index` rebuilds segmented head mappings from Class A. Legacy `tx.head` files are not opened, so they mean a reindex:
+
+- mono `tx.head` file;
+- `.new`;
+- `.resize`.
+
+**Rebuild from Class A.** A missing open-tail snapshot, or `generation` 0, rebuilds that tail from `txid.body`. An unreadable **current** head with Class A wipes and rebuilds from `txid.body`, at the same cost as a clean wipe:
+
+- empty/truncated `meta`;
+- truncated/missing sealed MPHF.
+
+Wipe or empty occupancy plus Class A rebuilds **MPHF+fuse8 directly** from `txid.body` in parallel (default **2²⁵** keys/range, `RBITCOIN_TX_HEAD_REBUILD_WORKERS`), with no historical OA. The scripthash index rebuilds from Class A.
+
+**Refuse, and wipe only the named directory.** Flat `tx.head.meta` **refuses** on open (wipe `store/tx.head`; Class A kept). Leftover fuse8 v1 and flat `tx.head.meta` **refuse** (`Query::open`); wipe `store/tx.head` (Class A kept) then restart. Two unsealed non-tails is **Corrupt**. A schema-14 page-era durable index is **refused**. The wipe is `store/tx.head` for `tx.head`, and `store/scripthash*` for scripthash.
+
+**Leave Class A.** A `tx.head` wipe keeps Class A. A scripthash wipe rematerializes from Class A.
+
+### `tx.head` conditions
+
+**Layout.** The directory is `tx.head/` with `meta` plus a shutdown snapshot `NNNNNN` of each dirty unsealed segment (`generation` = that segment's count), and sealed `NNNNNN.mphf` + `.fuse8`. Packed BDZ `g` is FdOnly (4 KiB page stream). MPHF output is `rel−1`.
+
+**Writes and seals.** Roll allocates the next private table and does not write it. Seal runs on a sidecar and publishes later. Shutdown writes each dirty unsealed table once. Seal/install of `meta` / `.mphf` is sibling tmp + `sync_all` then rename; an empty truncate of the live name is not a seal. Publish persists sealed `meta` before unlinking that segment's snapshot. A leftover file next to a sealed `.mphf` is discarded on open.
+
+**Kill mid-seal.** A kill mid-seal leaves **at most one** unsealed non-tail and no snapshot (the private table died with the process). Open collects fuse keys once from `txid.body` and seals it; it does not retain `open_keys`. A process exit after sealed meta failed to persist writes that table. The next open loads it when `generation` equals the count. Two unsealed non-tails is **Corrupt**.
+
+**Meta v1.** A meta v1 head gets its slot fingerprints written on open. The tags are flushed before meta v2 is persisted. A slot still at fingerprint 0 matches every key. A kill during the fill retries the fill on the next open rather than rebuilding.
+
+### Scripthash conditions
+
+**Ingest.** Direct IBD **defers** SH (no memtable, no confirm enqueue). After the horizon, two Class A `txout` scans run. Each worker owns a contiguous create-fk span and unsized maps (1.5 GiB estimate cap; spill the largest shard map while over budget; one writer, 1-slot queue) into `scripthash.unsorted/keys/NN/`. Those are `SHKSP01` files, first-fk delta singles. They are tmp+rename, not a kill-9 barrier: no `DONE.keys` still wipes unsorted.
+
+Merge folds those spills into one map, one walk to `scripthash.head/NN` + `multi/NN.fuse8`, and unlinks `keys/NN/`. Then fuse-hit `post` (`SHPST01` spills under `post/NN/`). Pack folds those spills then 2+ bodies. It unlinks each shard's extract as it seals.
+
+**Durable head on restart.** A **durable head** stays Tip when an include mark or SEAL names a prefix. Write-behind / `recover_sh_writebehind` fills the lag above that floor. Leftover `scripthash.runs` are discarded (not WarmOnly-merged). A pack-complete head with neither mark and Class A creates still on disk is deleted and bulk-materialized. A height walk from 0 is not that rebuild.
+
+**Full cold.** **Full cold** runs when head is empty. **`RBITCOIN_SH_FORCE_REBUILD=1`** wipes head, runs the full two-scan collect, and packs. Empty collect after Class A creates remain is fatal.
+
+**Cold resume.** The pack commit is `scripthash.head/NN.packed` (sibling of the MPHF base; holes stay). Open loads a shard's MPHF only when that mark exists. `MphfHead::exists` after pass-1 BDZ is **not** pack-done.
+
+A complete unmarked head is soft-migrated when every shard has `.mphf`+`.val` and `scripthash.unsorted` has no `DONE.keys` / `DONE.post` / `keys/` / `post/`. The marks are written, and a missing `include_hwm` is set from the create count. An extract still on disk never gets a mark, even if `include_hwm` already names the tip.
+
+No valid `DONE.keys` deletes unsorted and restarts pass 1. That includes:
+
+- leftover `SHUNSRT3` / 24 B `NN`;
+- `keys/NN` / `post/NN` as a file.
+
+A spill whose first 8 B are not `SHKSP01` is **Corrupt** — wipe unsorted; do not parse or migrate. `DONE.keys` / `DONE.post` record the inclusive Class A `create_fk` scanned (`SHKEYS02` last_fk marker / `SHPOST02`). Missing current `keys/NN/` spills with unsealed shards finishes BDZ from those files.
+
+Head files present and no `DONE.post` restarts pass 2 from fk 1 (partial `post/` spills are deleted and recollected). Packing a shard soft-clears ingest keys that packed main now owns, so a tip append that landed on ingest while the shard was unsealed cannot hide that chain.
+
+A `post/NN` **file**, or a spill whose first 8 B are not `SHPST01`, is **Corrupt** (wipe unsorted). If Class A grew after `DONE.post` and **no** shards are packed, append postings. If any shard is already pack-marked, pack remaining unsealed `post/NN/`, then Class A tail-append onto the durable head (Direct write-behind no-ops). After all shards seal, the unsorted dir is removed.
+
+**Empty head, leftover catalog.** Empty head plus leftover catalog: wipe leftover runs + SEAL, then Class A collect (not k-way from `scripthash.runs`). For a durable head, leftover runs are discarded and `SEAL` kept. A missing `include_hwm` bootstraps from SEAL. Inclusion HWM is `scripthash.include_hwm`.
+
+**Leftover live OA.** **Leftover live OA** at `scripthash.head` with no packed main shard, and a readable non-`SHSR` `ovf/NNNNNN`, are removed on open. A six-digit segment this open cannot read stays, and the next seal takes the id after the highest six-digit name. The body and a packed main index stay. `--sh-index` materializes the removed head.
+
+**First create and partial directory.** A first `create` writes `meta` last. `open_or_create` replaces a partial directory only when none of these already hold payload:
+
+- `txid.body`;
+- `txout.body`;
+- `header.body`;
+- `confirmed.body`;
+- `spent.body`;
+- `input.body`;
+- `seqsigwit.body`.
+
+That holds on the hot directory, or on the cold directory when the store is split. A file this open cannot parse still counts when any byte past its header is non-zero, or when that file cannot be read.
+
+Zeros past the header are empty-create slack. A missing `meta` next to that payload is `Corrupt` and is not wiped. An unreadable table (`EACCES`, `ENOSPC`) is not treated as an incomplete create.
+
+**SH head open.** A **main** shard with `NN.packed` loads its BDZ `NN.mphf` (`g` in RAM; tags stay on disk) and opens `NN.val` (no fuse, no `.idx`). **L0** `SHSR` ovf loads `.idx` (one entry per 170-record page) + `.fuse8` (BF8R). **L1** promoted ovf (newest `NNNNNN.mphf`) loads `.mphf` + `.val` + `.fuse8`. Occupancy scan is not used on those files. A schema-14 page-era durable index is **refused** (wipe `store/scripthash*` and rematerialize). Ingest OA still uses `{ingest}.occ`.
+
+**Ingest file.** A missing ingest file is empty. Open deletes a large ingest whose sidecar is 0 and whose slots are empty, so a later start does not scan that hole.

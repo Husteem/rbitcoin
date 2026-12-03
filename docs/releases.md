@@ -28,11 +28,12 @@ member (`Cargo.lock`, `fuzz/Cargo.lock`, `script-oracle/Cargo.lock`),
 `nix/rbitcoin.nix` `version`, `CHANGELOG.md`
 `## [X.Y.Z]` with a **`### Highlights`** subsection (1–11 bullets,
 operator-facing, then the thanks paragraph when this release has one).
+
 `./scripts/release-gate.sh` checks the bullets. `./scripts/release.sh`
 refuses to tag when a workspace member's lock entry disagrees or the root
 lock is missing. Narrative banners
 (README, SECURITY, `docs/operator/mainnet.md`)
-are edited on the same bump PR; the scripts do not rewrite them.
+are edited on the same bump PR. The scripts do not rewrite them.
 
 `./scripts/release-cut.sh` folds [`changelog.d/`](../changelog.d/) into
 `## [Unreleased]`, moves that section into `## [X.Y.Z] — date`, and inserts
@@ -241,19 +242,20 @@ From current `origin/master` at `X.Y.99`:
 1. Worktree `release/X.(Y+1).0`. `./scripts/release-cut.sh --minor`.
 2. Write **`### Highlights`** (brief, operator-facing; at most eleven bullets).
    Leave the thanks paragraph from `changelog.d/thanks.md` at the end of
-   that section. `release-notes.sh` keeps thanks in Highlights. When a
-   commit since the newest release tag the ship commit descends from (not
-   its own tag) is by someone other than `reardencode` and
+   that section. `release-notes.sh` keeps thanks in Highlights.
+3. When a commit since the newest release tag the ship commit descends from
+   (not its own tag) is by someone other than `reardencode` and
    `rearden-grok[bot]`, and that login is not already named there, the
    notes add `Thanks to @login for changes in this release.` in the same
    block. A login counts when its commit email is a GitHub noreply address,
    or when a merge commit says `from login/`. The maintainer, the bot, and
-   dependabot stay out. Edit narrative
-   banners to the new **X.(Y+1).0** (and that `vX.(Y+1).x` will be the
-   patch line). Keep the detailed Unreleased body under the new heading.
-3. `./scripts/release-gate.sh` and `./scripts/release-notes.sh` must
+   dependabot stay out.
+4. Edit narrative banners to the new **X.(Y+1).0** (and that `vX.(Y+1).x`
+   will be the patch line). Keep the detailed Unreleased body under the new
+   heading.
+5. `./scripts/release-gate.sh` and `./scripts/release-notes.sh` must
    succeed (preview the GitHub Release text).
-4. PR → `master`. Label `release`. Poll **required +
+6. PR → `master`. Label `release`. Poll **required +
    `core-functional` + `overlay-functional` + `warnet-example` +
    `release-extra`**. Also run `release.yml` on the ship branch
    (`gh workflow run release.yml --ref release/X.(Y+1).0`, `nightly`
@@ -261,12 +263,12 @@ From current `origin/master` at `X.Y.99`:
    Darwin, image, and NixOS VM jobs the tag's Release needs, and
    publishes nothing. A job that only fails after the tag leaves a
    pushed tag with no Release.
-5. `gh pr merge --merge`. Fetch. Create a throwaway branch at
+7. `gh pr merge --merge`. Fetch. Create a throwaway branch at
    `origin/master` (or `origin/vX.Y.x`) — do not steal `master` from
    another worktree (`git switch -C tag/vX.Y.Z origin/master`).
-6. `./scripts/release-post.sh --no-push --allow-branch tag/vX.Y.Z` then
+8. `./scripts/release-post.sh --no-push --allow-branch tag/vX.Y.Z` then
    HTTPS-push the tag and `vX.(Y+1).x`. Confirm `release.yml` started.
-7. New worktree from that master: `./scripts/release-cut.sh --dev-next`.
+9. New worktree from that master: `./scripts/release-cut.sh --dev-next`.
    Narrative banners → **X.(Y+1).99**. PR → `master` (no ship labels).
    Merge when required checks are green.
 
