@@ -581,6 +581,10 @@ impl InboundService {
         if self.shutdown.load(Ordering::SeqCst) {
             return None;
         }
+        #[cfg(debug_assertions)]
+        self.peers
+            .inbound_policy_entries
+            .fetch_add(1, Ordering::Release);
         if self.peers.inbound_endpoint_discouraged(endpoint) {
             rbitcoin_log::info!("p2p: reject discouraged inbound {peer}");
             return None;

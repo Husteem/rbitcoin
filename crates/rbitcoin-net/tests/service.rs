@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 
+#[cfg(debug_assertions)]
 #[test]
 fn native_inbound_policy_does_not_block_the_reactor() {
     use crate::i2p_native::{command, destination, local_io, session_ok};
@@ -16,7 +17,7 @@ fn native_inbound_policy_does_not_block_the_reactor() {
     use rbitcoin_net::peer::V2PlainSession;
 
     let _gate = crate::i2p_sam::INSTALL_GATE.blocking_lock();
-    let progressed = tokio::runtime::Builder::new_current_thread()
+    let (entered, progressed) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
@@ -62,21 +63,31 @@ fn native_inbound_policy_does_not_block_the_reactor() {
             let (observed, progress) = tokio::sync::oneshot::channel();
             let controller = std::thread::spawn(move || {
                 let policy = peers.discouraged_addrs.lock().unwrap();
+                let before = peers.inbound_policy_entries();
                 holding.send(()).unwrap();
                 opened.recv_timeout(Duration::from_secs(5)).unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while peers.inbound_policy_entries() == before
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::yield_now();
+                }
+                let entered = peers.inbound_policy_entries() != before;
                 let (pulse, pulsed) = std::sync::mpsc::sync_channel(1);
-                handle.spawn(async move {
-                    let _ = pulse.send(());
-                });
-                let progressed = pulsed.recv_timeout(Duration::from_secs(2)).is_ok();
+                if entered {
+                    handle.spawn(async move {
+                        let _ = pulse.send(());
+                    });
+                }
+                let progressed = entered && pulsed.recv_timeout(Duration::from_secs(2)).is_ok();
                 drop(policy);
-                observed.send(progressed).unwrap();
+                observed.send((entered, progressed)).unwrap();
             });
             held.await.unwrap();
             node.peers
                 .publish_local_endpoints(0, Vec::new(), Default::default());
             open.send(()).unwrap();
-            let progressed = progress.await.unwrap();
+            let observed = progress.await.unwrap();
             controller.join().unwrap();
 
             let peer = V2PlainSession::outbound_regtest(
@@ -95,8 +106,12 @@ fn native_inbound_policy_does_not_block_the_reactor() {
             node.shutdown().await;
             drop(keeper);
             clear_installed();
-            progressed
+            observed
         });
+    assert!(
+        entered,
+        "the authenticated I2P stream did not enter admission policy"
+    );
     assert!(
         progressed,
         "an admission policy lock stopped the Tokio reactor"

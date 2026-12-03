@@ -2334,6 +2334,8 @@ pub struct PeerHub {
     pub net_perms: Mutex<crate::net_permissions::NetPermTable>,
     /// Listeners accept only after startup publishes endpoints and permissions.
     inbound_open: tokio::sync::watch::Sender<bool>,
+    #[cfg(debug_assertions)]
+    pub(crate) inbound_policy_entries: AtomicUsize,
     /// Misbehavior keys → unix second the refusal ends. In memory only.
     pub discouraged_addrs: Mutex<HashMap<DiscourageKey, u64>>,
     /// Netgroup → unix second a slot-loss refusal ends.
@@ -2656,6 +2658,8 @@ impl PeerHub {
             mempool: Mutex::new(None),
             net_perms: Mutex::new(crate::net_permissions::NetPermTable::default()),
             inbound_open: tokio::sync::watch::channel(true).0,
+            #[cfg(debug_assertions)]
+            inbound_policy_entries: AtomicUsize::new(0),
             discouraged_addrs: Mutex::new(HashMap::new()),
             discouraged_groups: Mutex::new(HashMap::new()),
             netgroup_key: std::hash::RandomState::new(),
@@ -2776,6 +2780,13 @@ impl PeerHub {
     pub(crate) async fn wait_inbound_open(&self) {
         let mut open = self.inbound_open.subscribe();
         let _ = open.wait_for(|o| *o).await;
+    }
+
+    /// Admission attempts that entered the synchronous inbound policy check.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn inbound_policy_entries(&self) -> usize {
+        self.inbound_policy_entries.load(Ordering::Acquire)
     }
 
     pub(crate) fn onion_bind(&self) -> Option<SocketAddr> {
