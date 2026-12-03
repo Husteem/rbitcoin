@@ -2963,6 +2963,74 @@ fn native_i2p_handshake_budget_uses_remote_destination() {
 }
 
 #[test]
+fn address_learning_keeps_other_ports_on_our_ip_without_relaying_our_ip() {
+    use rbitcoin_net::netaddr::ExternalEndpoint;
+    use rbitcoin_net::NetAddr;
+
+    let ipv4 = SocketAddr::from(([8, 8, 4, 4], 8333));
+    let mapped = SocketAddr::new(Ipv4Addr::new(8, 8, 4, 4).to_ipv6_mapped().into(), 8333);
+    let cjdns: SocketAddr = "[fc00::1]:8333".parse().unwrap();
+    let foreign = NetAddr::Ip(SocketAddr::from(([9, 9, 9, 9], 8333)));
+    let cases = [
+        (ExternalEndpoint::Explicit(NetAddr::Ip(ipv4)), ipv4),
+        (ExternalEndpoint::BareIp(ipv4.ip()), ipv4),
+        (ExternalEndpoint::Explicit(NetAddr::Ip(mapped)), ipv4),
+        (
+            ExternalEndpoint::Explicit(NetAddr::Ip(SocketAddr::new(ipv4.ip(), 18444))),
+            SocketAddr::new(ipv4.ip(), 18444),
+        ),
+        (
+            ExternalEndpoint::Explicit(NetAddr::from_socket(cjdns)),
+            cjdns,
+        ),
+        (ExternalEndpoint::BareIp(cjdns.ip()), cjdns),
+    ];
+    for (external, own_socket) in cases {
+        let hub = PeerHub::new();
+        let now = 1_700_000_000;
+        hub.set_mock_now(now);
+        hub.set_listen_port(8333);
+        hub.set_external_endpoints(vec![external]);
+        let mut addrman = rbitcoin_net::seeds::AddrMan::new();
+        addrman.set_cjdns_reachable(true);
+        let book = Arc::new(Mutex::new(addrman));
+        hub.set_addrman(book.clone());
+        let own = NetAddr::from_socket(own_socket);
+        let other_port = NetAddr::from_socket(SocketAddr::new(own_socket.ip(), 28333));
+        let rows = [own, other_port, foreign]
+            .into_iter()
+            .map(|addr| AddrV2Message {
+                time: now as u32,
+                services: ServiceFlags::NETWORK | ServiceFlags::P2P_V2,
+                addr: addr.to_addrv2(),
+                port: addr.port(),
+            })
+            .collect::<Vec<_>>();
+        hub.learn_addrv2(
+            NetAddr::Ip(SocketAddr::from(([1, 1, 1, 1], 8333))),
+            &rows,
+            now,
+        );
+        let learned: HashSet<_> = book.lock().unwrap().dial_order().iter().copied().collect();
+        assert_eq!(
+            learned,
+            HashSet::from([other_port, foreign]),
+            "only our exact advertised socket is excluded from learning: {own_socket}"
+        );
+        assert!(
+            hub.is_own_address(other_port),
+            "relay filtering still protects the whole configured IP: {other_port}"
+        );
+        let reply = hub.addr_response_net("127.0.0.1:18444".parse().unwrap(), true);
+        assert_eq!(
+            reply.into_iter().map(|(_, addr)| addr).collect::<Vec<_>>(),
+            vec![foreign],
+            "GETADDR isolation is unchanged for {own_socket}"
+        );
+    }
+}
+
+#[test]
 fn i2p_recycled_own_addresses_are_not_learned() {
     use bitcoin::p2p::address::AddrV2Message;
     use rbitcoin_net::NetAddr;

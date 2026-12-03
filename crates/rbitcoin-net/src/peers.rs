@@ -2428,11 +2428,20 @@ pub(crate) struct OwnAddrs {
     onions: Vec<[u8; 32]>,
     i2p: Option<crate::NetAddr>,
     active_i2p: Arc<Mutex<HashMap<[u8; 32], usize>>>,
-    ips: Vec<IpAddr>,
+    ip_endpoints: Vec<SocketAddr>,
     discovered: Vec<SocketAddr>,
 }
 
 impl OwnAddrs {
+    /// Another port can serve a different node; relay still hides the configured IP.
+    fn contains_dial_endpoint(&self, addr: crate::NetAddr) -> bool {
+        if let Some(sock) = addr.socket_addr() {
+            let canon = SocketAddr::new(sock.ip().to_canonical(), sock.port());
+            return self.ip_endpoints.contains(&canon) || self.discovered.contains(&canon);
+        }
+        self.contains(addr)
+    }
+
     pub(crate) fn contains(&self, addr: crate::NetAddr) -> bool {
         match addr {
             crate::NetAddr::Onion { pk, .. } => self.onions.contains(&pk),
@@ -2454,9 +2463,9 @@ impl OwnAddrs {
     }
 
     fn has_ip(&self, ip: IpAddr) -> bool {
-        self.ips
+        self.ip_endpoints
             .iter()
-            .any(|own| own.to_canonical() == ip.to_canonical())
+            .any(|own| own.ip() == ip.to_canonical())
     }
 }
 
@@ -3193,7 +3202,9 @@ impl PeerHub {
         let mut book = am.lock().unwrap_or_else(|e| e.into_inner());
         for a in list {
             if let Some(addr) = crate::NetAddr::from_addrv2(a) {
-                if own.contains(addr) || crate::netaddr::netaddr_unroutable_gossip(addr) {
+                if own.contains_dial_endpoint(addr)
+                    || crate::netaddr::netaddr_unroutable_gossip(addr)
+                {
                     continue;
                 }
                 book.add_gossiped_addr(addr, source, a.time, now, crate::seeds::MAX_ADDR_MAN);
@@ -3252,11 +3263,16 @@ impl PeerHub {
             })
             .chain(external.iter().filter_map(ExternalEndpoint::onion_key))
             .collect();
+        let listen_port = self.listen_port.load(Ordering::Acquire);
         OwnAddrs {
             onions,
             i2p: self.p2p_i2p(),
             active_i2p: self.active_i2p.clone(),
-            ips: external.iter().filter_map(ExternalEndpoint::ip).collect(),
+            ip_endpoints: external
+                .iter()
+                .filter_map(|endpoint| endpoint.with_listen_port(listen_port).socket_addr())
+                .map(|sock| SocketAddr::new(sock.ip().to_canonical(), sock.port()))
+                .collect(),
             discovered: self
                 .discovered
                 .lock()
