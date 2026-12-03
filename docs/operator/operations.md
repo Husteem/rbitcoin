@@ -380,7 +380,10 @@ The `:0` above is the I2P destination port, not the SAM TCP port. SAM 3.1 has
 no source/destination port fields. [Bitcoin Core's referenced implementation](https://github.com/bitcoin/bitcoin/blob/cc27c50e87f348c154512a15f53cd552d4cd8844/src/i2p.cpp#L222-L232)
 negotiates SAM 3.1 and refuses nonzero I2P destination ports. rbitcoin follows
 that P2P policy: a nonzero peer port is rejected before contacting SAM, and
-`STREAM CONNECT` requests use SAM's default port 0.
+`STREAM CONNECT` requests use SAM's default port 0. A bare valid
+`.b32.i2p` peer target also defaults to port 0, following
+[Core's network-specific default-port selection](https://github.com/bitcoin/bitcoin/blob/cc27c50e87f348c154512a15f53cd552d4cd8844/src/net.cpp#L3565-L3574).
+TCP, Tor and ordinary DNS targets retain the Bitcoin network's default port.
 
 With incoming disabled, each outgoing I2P connection owns a separate
 transient session with one inbound and one outbound tunnel. Its control

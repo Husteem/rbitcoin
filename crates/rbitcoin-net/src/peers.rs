@@ -5178,6 +5178,14 @@ pub fn ensure_host_port(node: &str, default_port: Option<u16>) -> Result<String,
             return Ok(node.to_string());
         }
     }
+    // Core chooses I2P's port before applying the Bitcoin network default.
+    let with_i2p_port = format!("{node}:0");
+    if matches!(
+        parse_peer_net(&with_i2p_port),
+        Ok(crate::NetAddr::I2p { .. })
+    ) {
+        return Ok(with_i2p_port);
+    }
     let port = default_port.ok_or_else(|| format!("bad peer address {node}"))?;
     if node.is_empty() || node.contains(char::is_whitespace) {
         return Err(format!("bad peer address {node}"));

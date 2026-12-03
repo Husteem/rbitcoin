@@ -1326,6 +1326,96 @@ fn parse_peer_addr_localhost_and_default_port() {
 }
 
 #[test]
+fn bare_i2p_manual_targets_use_zero_without_changing_other_default_ports() {
+    use rbitcoin_net::NetAddr;
+
+    let i2p = NetAddr::I2p {
+        dest: [29; 32],
+        port: 0,
+    };
+    let host = i2p.host_str();
+    let expected = DialTarget::from_net(i2p);
+    for command in ["add", "onetry"] {
+        let hub = PeerHub::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        hub.set_dialer(tx);
+        hub.addnode_host(&host, command, 18444).unwrap();
+        let got = take_dials(&mut rx);
+        assert_eq!(got.len(), 1, "addnode {command} queues the I2P target");
+        assert_eq!(
+            got[0].target, expected,
+            "addnode {command} uses I2P port zero"
+        );
+        drop(got);
+        hub.redial_remembered();
+        let retried = take_dials(&mut rx);
+        if command == "add" {
+            assert_eq!(retried.len(), 1, "addnode add remains remembered");
+            assert_eq!(
+                retried[0].target, expected,
+                "remembered redial keeps port zero"
+            );
+        } else {
+            assert!(retried.is_empty(), "onetry is not remembered");
+        }
+    }
+
+    let hub = PeerHub::new();
+    assert_eq!(
+        hub.host_dial_target(&host).unwrap(),
+        expected,
+        "no network default is needed for I2P"
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    hub.set_dialer(tx);
+    hub.set_connect_hosts(vec![host.clone()], 18444);
+    hub.redial_remembered();
+    let got = take_dials(&mut rx);
+    assert_eq!(got.len(), 1, "a bare remembered --connect target dials");
+    assert_eq!(got[0].target, expected);
+    assert_eq!(
+        hub.host_dial_target(&host).unwrap(),
+        expected,
+        "the Bitcoin default does not replace I2P port zero"
+    );
+    assert_eq!(
+        hub.host_dial_target(&format!("{host}:8333")).unwrap(),
+        DialTarget::Domain {
+            host: host.clone(),
+            port: 8333
+        },
+        "an explicit nonzero I2P port is left for the native dialer to reject"
+    );
+
+    hub.set_proxies(rbitcoin_net::NetProxies {
+        dialer: rbitcoin_net::Dialer::socks("127.0.0.1:9050".parse().unwrap(), true),
+        i2p_sam: None,
+    });
+    let onion = NetAddr::Onion {
+        pk: [30; 32],
+        port: 18444,
+    };
+    assert_eq!(
+        hub.host_dial_target(&onion.host_str()).unwrap(),
+        DialTarget::from_net(onion),
+        "Tor keeps the Bitcoin default port"
+    );
+    assert_eq!(
+        hub.host_dial_target("1.1.1.1").unwrap(),
+        DialTarget::Socket("1.1.1.1:18444".parse().unwrap()),
+        "TCP keeps the Bitcoin default port"
+    );
+    assert_eq!(
+        hub.host_dial_target("i2p-port-control.invalid").unwrap(),
+        DialTarget::Domain {
+            host: "i2p-port-control.invalid".into(),
+            port: 18444
+        },
+        "proxied DNS keeps the Bitcoin default port"
+    );
+}
+
+#[test]
 fn addnode_add_keeps_unresolved_host_for_redial() {
     let hub = PeerHub::new();
     let (tx, mut rx) = mpsc::unbounded_channel();

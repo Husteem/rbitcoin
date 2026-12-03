@@ -4431,7 +4431,7 @@ async fn native_i2p_rpc_stop_cancels_pending_ibd_setup_and_handshake() {
         if stage == "disconnect" {
             let remote =
                 rbitcoin_net::i2p_sam::i2p_addr_from_sam_b64(&fake_i2p_destination(2)).unwrap();
-            let dialed = jsonrpc(rpc, "addnode", json!([remote.to_string(), "onetry"])).await;
+            let dialed = jsonrpc(rpc, "addnode", json!([remote.host_str(), "onetry"])).await;
             assert!(dialed["error"].is_null(), "{dialed}");
         }
         let (mut control, _) = tokio::time::timeout(Duration::from_secs(5), router.accept())
