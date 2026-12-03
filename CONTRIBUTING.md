@@ -120,7 +120,8 @@ cargo test --workspace                           # default suite — Linux / mac
 ./scripts/ci-os-smoke.sh                         # Windows/macOS PR surface
 ```
 
-Suite tiers, budgets, coverage: [`TESTING.md`](./TESTING.md). Design:
+Suite tiers, the [suite speed budget](./TESTING.md#suite-speed-budgets-default-tier),
+and coverage: [`TESTING.md`](./TESTING.md). Design:
 [`docs/architecture.md`](./docs/architecture.md). Map: [`docs/README.md`](./docs/README.md).
 
 ### Optional tools (CI extras)
@@ -166,7 +167,9 @@ engineering.
 2. Follow the four layers in [`TESTING.md`](./TESTING.md). A journey is the
    default for a session outcome. A unit owns the neighboring inputs once
    a journey already reaches that function. A branch no peer, client, or
-   operator can trigger is removed rather than covered by a unit.
+   operator can trigger is removed rather than covered by a unit. A new
+   or expanded default-suite test stays inside the
+   [suite speed budget](./TESTING.md#suite-speed-budgets-default-tier).
 3. Every PR must keep production line coverage **≥ 92%** (`LH*100 >= LF*92`).
    Nightly branch coverage stays ≥90% when measured. Same bar as CI via
    `./scripts/coverage.sh`. CRAP `--fail-above 30` with the allowlist in
@@ -179,8 +182,10 @@ engineering.
    need an explicit plan change.
 5. Store durability / tip commit: [`docs/crash-recovery.md`](./docs/crash-recovery.md)
    and [`docs/concurrency.md`](./docs/concurrency.md).
-6. Security-sensitive reports go through [`SECURITY.md`](./SECURITY.md), not
-   public issues.
+6. Security reports, including a remote denial of service, go through
+   [`SECURITY.md`](./SECURITY.md). Email
+   [security@reardencode.com](mailto:security@reardencode.com) so master
+   and a published line can be patched before the details are public.
 7. **Source-code comments are a smell.** A comment that restates *what* the
    next statements do means the code itself is not clear — prefer names,
    types, and structure that read as the algorithm. A comment that restates
@@ -341,11 +346,42 @@ IO; they do not package zips. GitHub Releases:
 - Do **not** commit live `datadir-*/`, operator `*.log` dumps, secrets, or keys
   (see `.gitignore`).
 
+## Opening a change
+
+Open the pull request. A GitHub issue is optional. Open one when the
+design is still a question, or when the work is large enough that other
+people should see it is already claimed.
+
+A security fix is the exception. Report it privately first
+([`SECURITY.md`](./SECURITY.md)), including a remote denial of service.
+That is how a patch can land on master and on a published line before
+the details are public.
+
+### Automated review
+
+CodeRabbit reviews the pull request, then rearden-grok, then a person.
+Both of those first reviews are automated. Read each comment. Fix a
+comment that names a real wrong result. Push back when it is wrong, out
+of scope, or in conflict with a rule in this file, in
+[`TESTING.md`](./TESTING.md), or in the owner doc for the area. Pushing
+back is expected. A short reply on that comment is the answer either way.
+
+The human pass goes faster when the branch is already reviewed. Have an
+agent read the change before the first push. An agent that did not write
+the code catches more of what CodeRabbit and rearden-grok will flag.
+
+The required `test` job runs on every pull request. Keep a new
+default-suite test inside the
+[suite speed budget](./TESTING.md#suite-speed-budgets-default-tier).
+That section owns the wall-time limits and the rule for a test that
+would raise them.
+
 ## Issues and reviews
 
 Read the issue or the review thread before writing. Post a fact that is not
 already there. When a person or a bot already reported the finding, skip it,
-or agree with a short reply on that comment.
+or agree with a short reply on that comment. When the comment is wrong,
+say so on that thread. See [Opening a change](#opening-a-change).
 
 A finding names the wrong result and the reason in a few plain sentences,
 including the function and the line. Stop when a reader can check it. A
@@ -384,7 +420,9 @@ The comment to post:
       math a session cannot reach without an absurd chain. A behavior no
       peer, client, or operator can trigger is deleted. No caller-of-tests,
       no twin for the same reject. Core functional is not the PR pin
-      ([`TESTING.md`](./TESTING.md#true-journeys)).
+      ([`TESTING.md`](./TESTING.md#true-journeys)). A new or expanded
+      default-suite test stays inside the
+      [suite speed budget](./TESTING.md#suite-speed-budgets-default-tier).
 - [ ] Core-facing RPC / P2P / Electrum / Esplora: [`COMPAT.md`](./COMPAT.md)
 - [ ] No new silent dead branches
 - [ ] No unused crate-root `pub` / `pub use`; suite-only items are
