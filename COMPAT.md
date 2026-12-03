@@ -3,6 +3,7 @@
 Pinned reference version: **Bitcoin Core v32.1** (the release nightly fuzz
 runs). Core's tests run from master `e211dd01`, after v32.1
 ([`docs/core-functional.md`](./docs/core-functional.md)).
+
 BIP324 v2 interop. Package wire tracks BIP331 when rust-bitcoin exposes the
 messages (**Q-48** / RB-007).
 
@@ -18,19 +19,23 @@ row you are changing; do not mix unrelated dialect work into the same step.
 ## Active product track
 
 Full **P2P participant** (blocks + tip-mode tx relay) and **wallet-client
-backends**: in-process **Electrum** (confirmed + unconfirmed, libre-relay-class
+backends**.
+
+Those backends are in-process **Electrum** (confirmed + unconfirmed, libre-relay-class
 admission) and optional **Esplora-compatible REST** for the same role (history,
 UTXO, broadcast, block/tx fetch by id). Optional **Core-class JSON-RPC subset**
 (see [`docs/rpc.md`](./docs/rpc.md)) — not full Core wallet / mining parity.
+
 **Scripthash index (`--sh-index`) defaults off**. Electrum/Esplora **start without it**; address/scripthash methods fail closed (`scripthash index disabled`). Txid/outpoint/block/broadcast/fees work. Which wallets use that surface: [`docs/wallets.md`](./docs/wallets.md). Lightning chain sources: [`docs/lightning.md`](./docs/lightning.md).
+
 On/off costs and start/IBD/tip behavior: [`docs/operator/storage.md`](./docs/operator/storage.md)
 (Scripthash index). Disable later leaves SH files on disk; follow does not
 wait on SH materialize.
 
 **Scripthash index availability.** Address and scripthash reads can be refused with two more 503 bodies, both of which mean "ask again":
 
-- `scripthash index rebuilding`: the index hit a fault (a torn page after ENOSPC, a failed unlink or append, a history read that tripped over a torn key) and is being rebuilt from the chain in the background. Every address and scripthash route answers it, for every script, until the replacement index is published (minutes on a small store, longer on a large one). Blocks keep connecting meanwhile and the txid, outpoint, block, broadcast and fee routes are unaffected. Electrum returns the same text as a JSON-RPC error, and sends no `blockchain.scripthash.subscribe` notifications while it lasts; `blockchain.scripthash.unsubscribe` still works. When it ends every subscribed script is read again. Retry with backoff. `RBITCOIN_SH_AUTO_REBUILD=0` leaves it in place until a restart ([`docs/crash-recovery.md`](./docs/crash-recovery.md)).
-- `scripthash index updating`: a disconnect (a reorg) is rewriting the index for the block it removes, or a read overlapped one. It is answered while that rewrite runs, once per disconnected block, so a reorg of N blocks can refuse requests N times, each for the length of that block's unlink and flush. A request already running when the rewrite starts is refused after it finishes rather than answered from the half-rewritten index. Retry at once, or after a short pause.
+- `scripthash index rebuilding`: the index hit a fault and is being rebuilt from the chain in the background. A fault is a torn page after ENOSPC, a failed unlink or append, or a history read that tripped over a torn key. Every address and scripthash route answers it, for every script, until the replacement index is published (minutes on a small store, longer on a large one). Blocks keep connecting meanwhile. The txid, outpoint, block, broadcast and fee routes are unaffected. Electrum returns the same text as a JSON-RPC error, and sends no `blockchain.scripthash.subscribe` notifications while it lasts; `blockchain.scripthash.unsubscribe` still works. When it ends every subscribed script is read again. Retry with backoff. `RBITCOIN_SH_AUTO_REBUILD=0` leaves it in place until a restart ([`docs/crash-recovery.md`](./docs/crash-recovery.md)).
+- `scripthash index updating`: a disconnect (a reorg) is rewriting the index for the block it removes, or a read overlapped one. It is answered while that rewrite runs, once per disconnected block. A reorg of N blocks can refuse requests N times, each for the length of that block's unlink and flush. A request already running when the rewrite starts is refused after it finishes rather than answered from the half-rewritten index. Retry at once, or after a short pause.
 
 Neither body means the data is wrong, and neither is a reason to rescan the wallet.
 
@@ -41,26 +46,35 @@ clients that already know their addresses/scripthashes or exact txids/block
 ids).
 
 **0.8:** drop-in **mempool/electrs or Blockstream electrs HTTP** so nginx
-`/api/` can retire electrs. Core JSON-RPC for that stack is TCP plus an
+`/api/` can retire electrs.
+
+Core JSON-RPC for that stack is TCP plus an
 opt-in Core cookie (`--rpc-cookie-file`), which stock mempool `CORE_RPC`
 uses unpatched; a unix-socket patch (filesystem auth) stays optional.
+
 mempool.space **Node `/api/v1/`** (MariaDB, cubes, mining, lightning) stays
 their process. Address-prefix
 search is **not** in 0.8 (**404**). Surface table below.
 
 **Non-goal (stays):** address-prefix autocomplete, Liquid/assets, in-binary
-mempool.space catalogue UI (`/api/v1/`). Opt-in `GET /block-template`
-is GBT (same JSON as RPC), not explorer search. Block/tx **by full id** and
+mempool.space catalogue UI (`/api/v1/`).
+
+Opt-in `GET /block-template`
+is GBT (same JSON as RPC), not explorer search.
+
+Block/tx **by full id** and
 address/**exact** scripthash history exist so wallets, APIs, and (after 0.8)
 electrs-shaped explorers can verify and sync.
 
-`--max-sh-creates N` (default **10000**; **0** = unlimited) refuses an unpaged Electrum/Esplora SH
-joins with more than N creates: Esplora HTTP **503**, Electrum JSON-RPC error
+`--max-sh-creates N` (default **10000**; **0** = unlimited) refuses unpaged Electrum/Esplora SH
+joins with more than N creates. Esplora answers HTTP **503**. Electrum answers the JSON-RPC error
 `scripthash join exceeds --max-sh-creates`. Stats stay full when under the cap.
+
 `--heavy-sh-creates N` (default **10000**; **0** = off) runs unpaged joins with
 more than N creates one at a time across the node; lighter joins stay parallel.
 Outspends replies over 10,000 entries share that one turn whatever the flag
 says (see the Tx row).
+
 A create is a transaction that pays the script, not an output. The unix-socket
 `/internal/address/:address` and `/internal/scripthash/:hash` stats skip
 `--max-sh-creates` (still under `--heavy-sh-creates`), and so do their
@@ -68,9 +82,12 @@ A create is a transaction that pays the script, not an output. The unix-socket
 
 **Coins only.** Scripthash balance, Electrum `listunspent`, Esplora `/utxo`,
 the funded and spent counts in Esplora `chain_stats` and `mempool_stats`,
-and the `/txs/summary` `value` skip an output Core never adds to the coins view: a script that starts with
+and the `/txs/summary` `value` skip an output Core never adds to the coins view.
+
+That output is a script that starts with
 `OP_RETURN` (the witness commitment too), or one longer than 10,000 bytes.
 The transaction that paid it stays in that script's history and `tx_count`.
+
 The genesis coinbase is in no scripthash view: no history row, balance, or
 UTXO. It cannot be spent, and Electrum height `0` means mempool.
 
@@ -80,6 +97,7 @@ Shape and owner row: [Esplora REST surface](#esplora-rest-surface).
 **Product:** `/tx/:txid/outspend/:vout` and `/outspends` emit Blockstream
 `vin` (spending input index) from the schema-22 spent slot. Mempool overlay
 uses the hub tx’s input index. Unspent remains `{spent:false}` with no `vin`.
+
 Full `/tx/:txid` JSON still has `vin[]`. Electrum has no outspend-vin surface.
 
 ## Intentional differences
@@ -128,54 +146,74 @@ changes is [When a script is red](./docs/core-functional.md#when-a-script-is-red
 | `submitblock` input reads | After Core's `AcceptBlock` rules pass, a submitted block whose parent is on the active chain also has its inputs read against stored coins before it is held or connected. A coin no stored chain block created, a same-block double spend, an immature coinbase, or outputs above inputs is the reject reason at submit, and the block is marked invalid. Their reject stands only if no block connected or disconnected while they ran. Otherwise the block takes the accept path, so a sibling of a block that connected meanwhile is `inconclusive`. A block whose parent is off the active chain is not read. P2P blocks are not read either | Inputs and scripts wait for `ConnectBlock`, so a side block that does not out-work the tip is `inconclusive` and kept until its branch connects |
 | Equal-work fork choice | A connected tip is replaced only by strictly greater chain work, or by `preciousblock` at equal work. After `invalidateblock`, equal work prefers precious, then the earlier held tip. When two equal-work siblings for the same parent are both in hand, this node runs both script phases and connects the first that fully validates; the other is parked and stays a `valid-headers` side tip. With no sibling in hand, the earlier held tip still wins. Header ranking before either chain is connected also stays with the chain already chosen when work is equal ([`docs/architecture.md`](./docs/architecture.md) layer 1). A block that was stored earlier but was not yet connectable does not take the tip later | When work is equal, Core prefers the block seen first (`nSequenceId`). Core validates one block at a time, so it does not race two equal-work siblings. A block stored earlier but not yet connectable becomes the tip once it can be connected, even if a later equal-work block is already the tip. Neither rule makes a block valid on one side and invalid on the other |
 
-Compact reconstruct fills short-ids from the live mempool graph, the
-orphanage, and a small `extra_compact` ring (cap 100): RBF-replaced and
-min-relay-rejected bodies, mempool removals (confirm/evict), inbound
-`cmpctblock` prefills, and `blocktxn` bodies. Coinbase is skipped. That is
-still not Core’s full `-blockreconstructionextratxn` cache of every recently
-seen wire tx. Libre admission (0.1 sat/vB, no dust, full RBF) keeps more
-bodies live than Core standardness, so a larger extra-txn ring would hit
-less often than on Core — not never. Eviction still misses the short-id map
-and costs a `getblocktxn` when the ring has already rolled off. Growing the
-ring to Core’s extra-txn shape is worth later; not scheduled (no Open Q-id).
+Compact reconstruct fills short-ids from the live mempool graph, the orphanage,
+and a small `extra_compact` ring (cap 100).
+
+The ring holds RBF-replaced and min-relay-rejected bodies, mempool removals
+(confirm/evict), inbound `cmpctblock` prefills, and `blocktxn` bodies. Coinbase
+is skipped.
+
+That is still not Core’s full `-blockreconstructionextratxn` cache of every
+recently seen wire tx.
+
+Libre admission (0.1 sat/vB, no dust, full RBF) keeps more bodies live than
+Core standardness, so a larger extra-txn ring would hit less often than on
+Core — not never.
+
+Eviction still misses the short-id map and costs a `getblocktxn` when the ring
+has already rolled off. Growing the ring to Core’s extra-txn shape is worth
+later; not scheduled (no Open Q-id).
 
 Inbound `tx` whose prevouts are spent or missing on a confirmed create is
-`MissingPrevout`, not an orphan park. INV AlreadyHave is live mempool +
-orphanage + a recent-confirmed txid/wtxid ring (filled at tip connect and IBD write) +
-Class A `tx_fk_by_txid_tip`. Re-delivery of an already-parked orphan still
-GETDATAs missing parents (TTL) but does not log a second `txrelay: park`.
+`MissingPrevout`, not an orphan park.
 
-Inbound `cmpctblock` may prefill any well-formed indexes (BIP152). A
-`cmpctblock` that fails Core `InitData` disconnects, requested or not: no txs,
-a null prefilled tx, or a prefilled index that is out of range. The
-`cmpctblock` decoder follows Core's deserializer, not rust-bitcoin's: it reads
-a prefilled tx of version, empty vin, flags 0, and locktime as a null tx,
-refuses flag 1 followed by an empty vin (superfluous witness record), and
-it fails on more than 65,535 txs (an absolute prefill index past that is then
-out of range and scored). A failed
-decode is dropped with no score, as Core swallows the exception, so
+INV AlreadyHave is live mempool + orphanage + a recent-confirmed txid/wtxid
+ring (filled at tip connect and IBD write) + Class A `tx_fk_by_txid_tip`.
+
+Re-delivery of an already-parked orphan still GETDATAs missing parents (TTL)
+but does not log a second `txrelay: park`.
+
+Inbound `cmpctblock` may prefill any well-formed indexes (BIP152).
+
+A `cmpctblock` that fails Core `InitData` disconnects, requested or not: no
+txs, a null prefilled tx, or a prefilled index that is out of range.
+
+The `cmpctblock` decoder follows Core's deserializer, not rust-bitcoin's. It
+reads a prefilled tx of version, empty vin, flags 0, and locktime as a null tx.
+It refuses flag 1 followed by an empty vin (superfluous witness record). It
+fails on more than 65,535 txs; an absolute prefill index past that is then out
+of range and scored.
+
+A failed decode is dropped with no score, as Core swallows the exception. So
 `InitData`'s `MAX_BLOCK_TX_COUNT` (100,000) cap is never reached from the wire
-here either. RPC raw transactions and blocks read prefilled-tx bytes with that
-same decoder ([`docs/rpc.md`](./docs/rpc.md)). P2P `tx`, `block`, and
-`blocktxn` still use rust-bitcoin's: a null tx there does not decode, and a
-flag-1 tx with an empty vin decodes and fails `bad-txns-vin-empty`. Both are
-invalid either way. We always
-log reconstruct fill sources and `fetched=` `blocktxn` bytes, and outbound
-`cmpct announce … prefill=N/bytes` when we send `cmpctblock` (tip announce or
-`MSG_CMPCT_BLOCK` getdata). **Sending** extra prefills (beyond coinbase) is on
-unless `--prefill-compact=0`. A pending compact owns the first-pass slot
-bodies (mempool / extra / orphan hits). `blocktxn` overlays only the missing
-indexes; apply does not re-walk a live short-id map.
+here either.
+
+RPC raw transactions and blocks read prefilled-tx bytes with that same decoder
+([`docs/rpc.md`](./docs/rpc.md)). P2P `tx`, `block`, and `blocktxn` still use
+rust-bitcoin's. A null tx there does not decode, and a flag-1 tx with an empty
+vin decodes and fails `bad-txns-vin-empty`. Both are invalid either way.
+
+We always log reconstruct fill sources and `fetched=` `blocktxn` bytes, and
+outbound `cmpct announce … prefill=N/bytes` when we send `cmpctblock` (tip
+announce or `MSG_CMPCT_BLOCK` getdata).
+
+**Sending** extra prefills (beyond coinbase) is on unless
+`--prefill-compact=0`. A pending compact owns the first-pass slot bodies
+(mempool / extra / orphan hits). `blocktxn` overlays only the missing indexes;
+apply does not re-walk a live short-id map.
 
 As in Core ([bitcoin/bitcoin#32606](https://github.com/bitcoin/bitcoin/pull/32606)),
 a `cmpctblock` is ignored before its header is read under `-blocksonly` or
-from a peer that never sent `sendcmpct` version 2. An unsolicited one is
-reconstructed only from a peer we sent `sendcmpct(1)`. From any other peer
-it is a header announcement: the header path is stored, the bodies that
-path makes fetchable (a path with more work than the tip, not yet held or
-asked by any session) are a full-block `getdata`, and no `getblocktxn` is
-sent. A header below the anti-DoS work floor is dropped. "Unsolicited" means
-this session did not ask for the block. Neither case is misbehavior.
+from a peer that never sent `sendcmpct` version 2.
+
+An unsolicited one is reconstructed only from a peer we sent `sendcmpct(1)`.
+From any other peer it is a header announcement. On that path the header path
+is stored, the bodies that path makes fetchable (a path with more work than the
+tip, not yet held or asked by any session) are a full-block `getdata`, and no
+`getblocktxn` is sent. A header below the anti-DoS work floor is dropped.
+
+"Unsolicited" means this session did not ask for the block. Neither case is
+misbehavior.
 
 ## Core-class JSON-RPC (subset)
 
@@ -220,8 +258,9 @@ Per-method notes, auth, and the shindex matrix live in
 ### Protocol versions
 
 `features.protocol_max` is **1.6** (plus the legacy as-of dialect `1.4.2-asof`).
-Electrum 4.8 wallets speak 1.4–1.6; ElectrumX advertises 1.7. `block.headers`
-is concatenated `hex` for 1.4.x and a `headers` list for 1.6.
+Electrum 4.8 wallets speak 1.4–1.6; ElectrumX advertises 1.7.
+
+`block.headers` is concatenated `hex` for 1.4.x and a `headers` list for 1.6.
 `scriptpubkey.*` still missing — do **not** advertise 1.7 yet.
 
 P2P BIP331 package messages remain **Q-48**. Local Electrum
@@ -235,10 +274,11 @@ We are **not** electrs. Cake Wallet `getNodeIsElectrs()` lowercases
 lowercased `version[0]` contains `electrumx` (or starts with `electrs/` at
 0.9.0 or later); otherwise it sends one request per line. BlueWallet stops
 batching when `version[0]` starts with `electrs` (case-sensitive) unless
-the first word is exactly `electrs` at 0.9.0 or later. The first element is
-therefore `rbitcoin-electrs <ver> electrumx` (`ver` from
-`workspace.package.version`): Cake will probe tweaks, Sparrow will batch,
-and BlueWallet keeps batching. Other tweaks clients (kiss-bdk) do not need that
+the first word is exactly `electrs` at 0.9.0 or later.
+
+The first element is therefore `rbitcoin-electrs <ver> electrumx` (`ver` from
+`workspace.package.version`): Cake will probe tweaks, Sparrow will batch, and
+BlueWallet keeps batching. Other tweaks clients (kiss-bdk) do not need that
 substring; they discover the chain via `server.features.genesis_hash`.
 Cake isolate may still hardcode `electrs.cakewallet.com` after a passing
 probe.
@@ -247,11 +287,15 @@ probe.
 
 `blockchain.tweaks.subscribe` is a **client-side** BIP-352 scan: the
 server never sees a scan key. A client that treats the JSON-RPC call as
-request/response reads one height and stops. Sparrow’s Silent Payments
+request/response reads one height and stops.
+
+Sparrow’s Silent Payments
 path talks Frigate `blockchain.silentpayments.subscribe` (scan key on
 the server, RAM-only for the session). That RPC is implemented on the
 tweak index (or naive height walk). `tweaks.subscribe` remains the Cake
-client-local scan. Connection, line, idle, subscription, and broadcast-hex
+client-local scan.
+
+Connection, line, idle, subscription, and broadcast-hex
 caps are the DoS table in
 [`docs/operator/interfaces.md`](docs/operator/interfaces.md).
 
@@ -259,9 +303,12 @@ caps are the DoS table in
 
 A same-height reorg can leave an Electrum status of `txid:height`, and a
 height-keyed join cache, unchanged while the merkle proof and the confirming
-block hash move. Esplora stamps the published tip hash on each response.
+block hash move.
+
+Esplora stamps the published tip hash on each response.
 Electrum adds `chain_tip` beside `result`. The pin and the retry are
 [`docs/concurrency.md`](docs/concurrency.md#confirmed-tx-readers-pin--retry-not-a-lock).
+
 The HTTP header follows
 [mempool/mempool#6584](https://github.com/mempool/mempool/issues/6584).
 Electrum 1.7 discussed `chaintip` in
@@ -280,15 +327,21 @@ it too.
 **As-of.** A client can ask for the chain as of a block that is still on
 the best chain. Esplora `?asof=<hash>` and an Electrum trailing
 `asof:<hash>`, after the official positional arguments, join under
-`pin_chain_view_at`. The stamp is that hash. If the block leaves the tip
+`pin_chain_view_at`. The stamp is that hash.
+
+If the block leaves the tip
 chain the answer is **404** or `asof not on chain`. The node does not
 retry onto another block at the same height. An `asof` pin cannot name a
 disconnected fork hash; direct block-by-hash archive reads can.
 
-A 1.6 connection keeps its 1.6 shapes. `server.version(name, "1.4.2-asof")` (or a
+A 1.6 connection keeps its 1.6 shapes.
+
+`server.version(name, "1.4.2-asof")` (or a
 `[min, max]` range containing that string) is still accepted for clients
 that negotiate it, and pins that connection to 1.4.x shapes.
-`server.features.protocol_max` stays `"1.6"`. As-of discovery is
+`server.features.protocol_max` stays `"1.6"`.
+
+As-of discovery is
 `server.features.asof`, not `protocol_max`; `asof_protocol` names the legacy
 dialect and is not needed to send the token.
 
@@ -324,16 +377,22 @@ App `ServeLimits` always on (same model as Electrum).
 ### BlindBit oracle v1 (silent payments over HTTP)
 
 With `--sp-tweaks`, the Esplora listener also serves the BlindBit oracle
-v1 HTTP API under `/blindbit/v1/`. BlindBit v2 moved to gRPC. The v1 HTTP
+v1 HTTP API under `/blindbit/v1/`. BlindBit v2 moved to gRPC.
+
+The v1 HTTP
 clients are Dana's [`spdk`](https://github.com/cygnet3/spdk)
 (`backends/blindbit-v1`), Bull Bitcoin mobile, and blindbitd. Point the client
 at `http://host:port/blindbit/v1`. Without `--sp-tweaks` the prefix is **404**.
+
 The served height is the lower of the tip and the tweak index's last height.
 Until the index passes its origin there is no served height: `info` and
 `block-height` are **503** `no height indexed`, and every height route is **404**.
+
 `tweaks`, `tweak-index` and `utxos` start at Taproot activation (the tweak
-index origin) and are **404** below it. `block-hash`, `filter/*` and `spent-index`
-answer any height up to the served height; below the origin both filters and
+index origin) and are **404** below it.
+
+`block-hash`, `filter/*` and `spent-index`
+answer any height up to the served height. Below the origin both filters and
 the spent index are empty and read nothing, since no output there can be a
 silent payment.
 
@@ -351,7 +410,9 @@ silent payment.
 A bad height is **400** `could not parse block height`; a height above the
 served height is **404** `height not indexed`. Store errors use the
 listener's statuses (**404** not found or pruned, **503** rejected or stale)
-with an `{"error"}` body. A reorg of that height between
+with an `{"error"}` body.
+
+A reorg of that height between
 the reads one answer is built from is **503** `chain view moved`; ask again.
 Eligibility is BIP-352 as for `blockchain.tweaks.subscribe`.
 
@@ -365,7 +426,9 @@ returns, even after a timeout or a client disconnect.
 
 Esplora and electrs have no WebSocket. mempool.space's `/api/v1/ws`
 (`want`, `track-address`, `track-tx`, …) is its backend's surface, so
-`/ws` and `/v1/ws` are **404** here. Wallets watching live use Electrum
+`/ws` and `/v1/ws` are **404** here.
+
+Wallets watching live use Electrum
 subscriptions, or mempool's backend in front of this Esplora.
 
 ## BIP324 v2 short-ID surface (live paths)
@@ -389,12 +452,14 @@ Long-form (no short ID): `version`, `verack`, `wtxidrelay`, `sendheaders`,
 `sendaddrv2`, and unknown/extension commands.
 
 **Not implemented as product features** (short slots 29–36 placeholders, 37
-`feature`): decode may reject unknown short IDs. Slots 22–27 are live for
-BIP158 basic filters while `--block-filter-index` is on
-(`NODE_COMPACT_FILTERS` once filters first reach the tip, `getcfilters`, `getcfheaders`,
-`getcfcheckpt`, `getblockfilter`). A request whose stop height is past the
-filter watermark is silence, not an empty filter or a short batch. As in
-Core's `PrepareBlockFilterRequest`, start past stop, 1000+ `getcfilters`,
+`feature`): decode may reject unknown short IDs.
+
+Slots 22–27 are live for BIP158 basic filters while `--block-filter-index` is
+on (`NODE_COMPACT_FILTERS` once filters first reach the tip, `getcfilters`,
+`getcfheaders`, `getcfcheckpt`, `getblockfilter`). A request whose stop height
+is past the filter watermark is silence, not an empty filter or a short batch.
+
+As in Core's `PrepareBlockFilterRequest`, start past stop, 1000+ `getcfilters`,
 or 2000+ `getcfheaders` heights disconnects the peer.
 
 ## Deferred surfaces
@@ -405,6 +470,8 @@ shipped (see above); stratum / pool software is not.
 
 **Permanent non-goals for Electrum/Esplora:** address-prefix autocomplete,
 Liquid/assets, in-binary mempool.space `/api/v1/` (MariaDB cubes / mining /
-lightning). **0.8** is electrs HTTP drop-in except prefix. Core RPC for that
+lightning).
+
+**0.8** is electrs HTTP drop-in except prefix. Core RPC for that
 stack is TCP plus an opt-in Core cookie (`--rpc-cookie-file`, stock mempool);
 the unix-socket patch is optional.
