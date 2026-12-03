@@ -419,8 +419,10 @@ Uses `cargo llvm-cov` with optional branch instrumentation. Local install if
 missing: `cargo install cargo-llvm-cov --locked`. On Nix, prefer
 `cargo-llvm-cov` from nixpkgs when available.
 
-**CI:** the `test` job installs prebuilt `cargo-llvm-cov@0.6.14` via
-`taiki-e/install-action` pinned to a commit SHA (not a floating tag) and runs
+**CI:** the `test` job installs prebuilt `cargo-llvm-cov@0.9.2` via
+`taiki-e/install-action` pinned to a commit SHA (not a floating tag). From
+0.7.0 it instruments only workspace crates, so dependency code such as
+hashing runs at full speed. It runs
 this script once, with the write probe on, `COVERAGE_HTML=0`, and
 `COVERAGE_SKIP_GATES=1`: the suite runs and writes the lcov, the gates do
 not. The `coverage` job installs `cargo-llvm-cov` and `cargo-crap@0.4.3`,
