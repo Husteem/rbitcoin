@@ -1703,6 +1703,74 @@ async fn unsolicited_blocktxn_does_not_enter_extra_compact() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A `blocktxn` that answers a pending compact request is stored.
+#[tokio::test]
+async fn blocktxn_for_a_pending_compact_enters_extra_compact() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::bip152::HeaderAndShortIds;
+    use bitcoin::blockdata::constants::genesis_block;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pending-blocktxn");
+    hub.ensure_genesis().unwrap();
+    let mp =
+        rbitcoin_net::tx_relay::MempoolHub::open(dir.path().join("mp"), Arc::clone(&hub.query))
+            .unwrap();
+    assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
+    let tx = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: Txid::from_byte_array([0x44; 32]),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let hash = BlockHash::from_byte_array([0xab; 32]);
+    let block = genesis_block(Network::Regtest);
+    let mut follow = PeerFollowState::new();
+    follow.pending_cmpct.insert(
+        hash,
+        PendingCmpct {
+            hsi: HeaderAndShortIds::from_block(&block, 0xbeef, 2, &[]).unwrap(),
+            partial: rbitcoin_net::compact::CmpctPartial {
+                slots: Vec::new(),
+                txids: Vec::new(),
+                missing: vec![1],
+            },
+            fill: None,
+            since: std::time::Instant::now(),
+        },
+    );
+    let (out_tx, _out_rx) = peer_out_channel();
+    on_blocktxn(
+        &hub,
+        &out_tx,
+        &mut follow,
+        None,
+        &BlockTransactions {
+            block_hash: hash,
+            transactions: vec![tx.clone()],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        mp.lock_read().extra_by_txid(tx.compute_txid()).is_some(),
+        "a blocktxn for a pending compact request enters the extra-compact pool"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A `blocktxn` queued behind a front held for the send budget is already
 /// off the socket. The front no longer waits to decode, so the timeout
 /// gates run, but the 10s request expiry must not forget the pending

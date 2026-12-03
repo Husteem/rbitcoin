@@ -3011,7 +3011,9 @@ impl ActiveMempool {
         if tx.is_coinbase() {
             return;
         }
-        let size = bitcoin::consensus::encode::serialize(tx).len();
+        // BIP144 encoding length. `total_size` is that length and does not
+        // allocate the encoding. The cap below counts the same bytes.
+        let size = tx.total_size();
         if size > EXTRA_COMPACT_BYTES {
             return;
         }
@@ -3021,7 +3023,7 @@ impl ActiveMempool {
             if *id != txid {
                 return true;
             }
-            dropped = dropped.saturating_add(bitcoin::consensus::encode::serialize(old).len());
+            dropped = dropped.saturating_add(old.total_size());
             false
         });
         self.extra_compact_bytes = self.extra_compact_bytes.saturating_sub(dropped);
@@ -3031,9 +3033,7 @@ impl ActiveMempool {
             let Some((_, old)) = self.extra_compact.pop_front() else {
                 break;
             };
-            self.extra_compact_bytes = self
-                .extra_compact_bytes
-                .saturating_sub(bitcoin::consensus::encode::serialize(&old).len());
+            self.extra_compact_bytes = self.extra_compact_bytes.saturating_sub(old.total_size());
         }
         self.extra_compact.push_back((txid, tx.clone()));
         self.extra_compact_bytes = self.extra_compact_bytes.saturating_add(size);

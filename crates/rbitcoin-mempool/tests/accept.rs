@@ -1958,6 +1958,43 @@ fn extra_compact_bounds_total_bytes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn spend_with_serialized_len(tag: u8, len: usize) -> Transaction {
+    // 70_000 keeps the script-length varint in the same width as a
+    // multi-megabyte body, so the overhead stays fixed.
+    let overhead = serialized_len(&padded_spend(tag, 70_000)) - 70_000;
+    let tx = padded_spend(tag, len - overhead);
+    assert_eq!(serialized_len(&tx), len);
+    assert_eq!(tx.total_size(), len);
+    tx
+}
+
+/// A body of exactly the byte cap is kept. One byte over is not. Two bodies
+/// that sum to the cap are both kept.
+#[test]
+fn extra_compact_keeps_a_body_at_the_exact_byte_cap() {
+    let dir = tmp_dir();
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let exact = spend_with_serialized_len(0x31, EXTRA_COMPACT_BYTES);
+    mp.remember_extra_compact(&exact);
+    assert!(mp.extra_by_txid(exact.compute_txid()).is_some());
+    assert_eq!(mp.extra_compact_bytes, EXTRA_COMPACT_BYTES);
+    let over = spend_with_serialized_len(0x32, EXTRA_COMPACT_BYTES + 1);
+    mp.remember_extra_compact(&over);
+    assert!(mp.extra_by_txid(over.compute_txid()).is_none());
+    assert_eq!(mp.extra_compact_bytes, EXTRA_COMPACT_BYTES);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = tmp_dir();
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let left = spend_with_serialized_len(0x41, 1_500_000);
+    let right = spend_with_serialized_len(0x42, EXTRA_COMPACT_BYTES - 1_500_000);
+    mp.remember_extra_compact(&left);
+    mp.remember_extra_compact(&right);
+    assert_eq!(mp.extra_compact_txs().count(), 2);
+    assert_eq!(mp.extra_compact_bytes, EXTRA_COMPACT_BYTES);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Slot table growth under accept: legacy tiny sidecar must not fail as Durable corrupt.
 #[test]
 fn accept_grows_legacy_tiny_slot_table() {

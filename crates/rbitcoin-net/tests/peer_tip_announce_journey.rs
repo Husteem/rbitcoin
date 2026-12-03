@@ -1145,7 +1145,7 @@ async fn tip_announce_hb_relays_before_connect() {
 /// not answer a pending compact request must not either.
 #[tokio::test]
 async fn tip_announce_unsolicited_blocktxn_does_not_feed_extra() {
-    let (_dir, hub) = open_tip_announce_hub("tip-blocktxn-feeds-extra");
+    let (_dir, hub) = open_tip_announce_hub("tip-unsolicited-blocktxn-no-extra");
     let hub = &hub;
     use bitcoin::absolute::LockTime;
     use bitcoin::bip152::{BlockTransactions, HeaderAndShortIds};
