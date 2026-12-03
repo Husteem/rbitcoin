@@ -333,8 +333,59 @@ fn bulk_fill_empty_roundtrip() {
     cleanup_hh(&path);
 }
 
+/// Whether `fallocate` reserves blocks on the filesystem under `dir`. Where
+/// it does not, a grow extends the length only and the file stays sparse.
+#[cfg(target_os = "linux")]
+fn fallocate_reserves(dir: &std::path::Path) -> bool {
+    use rbitcoin_store::file::{fallocate_unsupported, try_fallocate};
+    let probe = dir.join("fallocate-probe");
+    let file = std::fs::File::create(&probe).unwrap();
+    let reserves = match try_fallocate(&file, 4096) {
+        Ok(()) => true,
+        Err(e) if fallocate_unsupported(&e) => false,
+        Err(e) => panic!("fallocate probe in {}: {e}", dir.display()),
+    };
+    drop(file);
+    std::fs::remove_file(&probe).unwrap();
+    reserves
+}
+
+/// A head's file is exactly `need` long. Where `fallocate` reserves, every
+/// byte of it is allocated, so a slot write cannot hit a full disk, and no
+/// tail past it is.
+#[cfg(target_os = "linux")]
+pub(crate) fn assert_reserves_exactly(path: &std::path::Path, need: u64) {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).unwrap();
+    assert_eq!(meta.len(), need, "{}", path.display());
+    if !fallocate_reserves(path.parent().unwrap()) {
+        return;
+    }
+    let allocated = meta.blocks() * 512;
+    assert!(
+        allocated >= need && allocated < need + 64 * 1024,
+        "{}: {allocated} allocated for {need}",
+        path.display()
+    );
+}
+
+#[cfg(target_os = "linux")]
 #[test]
-fn create_with_slots_sparse_presize() {
+fn create_and_replace_reserve_exactly_the_slot_table() {
+    let path = tmp_path();
+    let slots = 1 << 16;
+    let need = |slots: u64| rbitcoin_store::file::FILE_HEADER_LEN as u64 + SLOT_SIZE as u64 * slots;
+    let h = HashHead::create_with_slots(&path, slots).unwrap();
+    assert_reserves_exactly(&path, need(slots));
+    let grown = path.with_file_name("grown.head");
+    let g = HashHead::create_replaced_oa(&grown, slots * 2).unwrap();
+    assert_reserves_exactly(&grown, need(slots * 2));
+    drop((h, g));
+    cleanup_hh(&path);
+}
+
+#[test]
+fn create_with_slots_presize() {
     let path = tmp_path();
     let h = HashHead::create_with_slots(&path, 1024).unwrap();
     assert_eq!(h.state.lock().unwrap().slots, 1024);

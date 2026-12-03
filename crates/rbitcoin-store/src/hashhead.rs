@@ -88,7 +88,7 @@ pub const HASH_HEAD_FULL: &str = "invariant: hash head full";
 ///
 /// Chosen at store create/open ([`crate::StoreLayout`]). Production default is
 /// [`HeadScale::Mainnet`]. Tests pass [`HeadScale::Tiny`] so they do not
-/// allocate multi‑GiB sparse files. Not selected by process env, `cfg(test)`,
+/// reserve multi‑GiB files. Not selected by process env, `cfg(test)`,
 /// or cargo-test `/deps/` sniffing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeadScale {
@@ -443,7 +443,8 @@ fn overlay_bytes(image: &mut [u8; PAGE as usize], page: u64, off: u64, bytes: &[
 }
 
 impl HashHead {
-    /// Create with an explicit power-of-two slot count (sparse-allocated).
+    /// Create with an explicit power-of-two slot count. The file is new, so
+    /// its reserved slot table reads as zeros: every slot starts empty.
     pub fn create_with_slots(
         path: impl Into<std::path::PathBuf>,
         slots: u64,
@@ -456,7 +457,6 @@ impl HashHead {
         let need = FILE_HEADER_LEN as u64 + body_bytes;
         file.ensure_capacity(need)?;
         file.set_logical_len(need)?;
-        file.zero_range(FILE_HEADER_LEN as u64, body_bytes)?;
         // Each header is two pwrites, unordered without a sync. The first
         // insert keeps the length, so its mark need not image page 0, and
         // `.mlt` gets no sync until a row lands. Sync both, then their names,
@@ -470,7 +470,7 @@ impl HashHead {
         if slots > DEFAULT_SLOTS {
             rbitcoin_log::trace!(
                 Store,
-                "hash-head create path={} slots={} (~{:.2} GiB sparse)",
+                "hash-head create path={} slots={} (~{:.2} GiB reserved)",
                 file.path().display(),
                 slots,
                 body_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
@@ -819,7 +819,6 @@ impl HashHead {
         let need = FILE_HEADER_LEN as u64 + body_bytes;
         file.ensure_capacity(need)?;
         file.set_logical_len(need)?;
-        file.zero_range(FILE_HEADER_LEN as u64, body_bytes)?;
         Ok(Self {
             file,
             multi,

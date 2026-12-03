@@ -5,6 +5,21 @@ use rbitcoin_store::scripthash_head::*;
 use rbitcoin_store::scripthash_layout::{ShHeadValue, SH_HEAD_SLOT_SIZE};
 use std::time::Instant;
 
+/// The ingest head reserves exactly its slot table, like a hash head.
+#[cfg(target_os = "linux")]
+#[test]
+fn create_reserves_exactly_the_slot_table() {
+    let dir = rbitcoin_store::testutil::fresh_path("shhead-reserve");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("scripthash.ingest");
+    let slots = 1 << 16;
+    let h = ScriptHashHead::create_with_slots(&path, slots).unwrap();
+    let need = FILE_HEADER_LEN as u64 + SH_HEAD_SLOT_SIZE as u64 * slots;
+    crate::hashhead::assert_reserves_exactly(&path, need);
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn prefix_shard_of_high_bits_contiguous() {
     // 16 shards: first nibble of byte 0.
