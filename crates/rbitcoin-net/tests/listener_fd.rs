@@ -80,6 +80,100 @@ impl Drop for Restore {
     }
 }
 
+#[cfg(unix)]
+struct FileSizeLimit {
+    previous: libc::rlimit,
+    signal: libc::sighandler_t,
+}
+
+#[cfg(unix)]
+impl FileSizeLimit {
+    fn new(bytes: libc::rlim_t) -> Self {
+        let mut previous = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            // SAFETY: `previous` is writable for this call.
+            unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut previous) },
+            0
+        );
+        // SAFETY: SIG_IGN is a valid disposition. The process-wide test guard
+        // keeps the other resource-limit tests out until this is restored.
+        let signal = unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+        assert_ne!(signal, libc::SIG_ERR);
+        let restore = Self { previous, signal };
+        let limited = libc::rlimit {
+            rlim_cur: bytes.min(previous.rlim_max),
+            rlim_max: previous.rlim_max,
+        };
+        // SAFETY: `limited` is readable for the call; the hard limit is unchanged.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limited) }, 0);
+        restore
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FileSizeLimit {
+    fn drop(&mut self) {
+        // SAFETY: restore the limit and signal disposition saved by `new`.
+        unsafe {
+            libc::setrlimit(libc::RLIMIT_FSIZE, &self.previous);
+            libc::signal(libc::SIGXFSZ, self.signal);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn i2p_key_write_failure_keeps_the_final_path_retryable() {
+    use rbitcoin_net::i2p_sam::{i2p_b64_encode, load_p2p_address, write_dest_file};
+    use std::os::unix::fs::PermissionsExt;
+
+    let _limit = hold_fd_limit();
+    let dir = rbitcoin_store::testutil::TempDir::new().unwrap();
+    let path = dir.path().join("i2p/p2p.priv");
+    let mut bytes = vec![0; 387 + 256];
+    let key = i2p_b64_encode(&bytes);
+
+    let limited = FileSizeLimit::new(32);
+    let failed = write_dest_file(&path, &key);
+    drop(limited);
+    assert!(
+        failed.is_err(),
+        "the file-size limit forces a partial write"
+    );
+    assert!(!path.exists(), "a failed first write leaves no final key");
+    assert!(
+        !rbitcoin_store::file::tmp_sidecar_path(&path).exists(),
+        "a failed write removes its staging file"
+    );
+
+    write_dest_file(&path, &key).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{key}\n"));
+    assert!(load_p2p_address(&path).unwrap().is_some());
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    bytes[0] = 1;
+    let replacement = i2p_b64_encode(&bytes);
+    let limited = FileSizeLimit::new(32);
+    let failed = write_dest_file(&path, &replacement);
+    drop(limited);
+    assert!(failed.is_err(), "the replacement is also interrupted");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{key}\n"),
+        "a failed replacement preserves the existing complete key"
+    );
+    assert!(
+        !rbitcoin_store::file::tmp_sidecar_path(&path).exists(),
+        "the failed replacement also removes its staging file"
+    );
+}
+
 /// Filling the P2P listener must stop while descriptors remain.
 ///
 /// A plain test that takes the limit before it builds the runtime: building a

@@ -1190,23 +1190,13 @@ impl<'a> Iterator for SamFields<'a> {
 
 #[doc(hidden)]
 pub fn write_dest_file(path: &Path, dest: &str) -> Result<(), NetError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| NetError::Encode(format!("i2p dest dir {}: {e}", parent.display())))?;
+    let written = rbitcoin_store::file::write_private_synced_tmp_file(path, |file| {
+        writeln!(file, "{dest}").map_err(|error| rbitcoin_store::StoreError::io(path, error))
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(rbitcoin_store::file::tmp_sidecar_path(path));
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts
-        .open(path)
-        .map_err(|e| NetError::Encode(format!("i2p dest {}: {e}", path.display())))?;
-    writeln!(f, "{dest}")
-        .map_err(|e| NetError::Encode(format!("i2p dest {}: {e}", path.display())))?;
-    Ok(())
+    written.map_err(|error| NetError::Encode(format!("i2p dest {}: {error}", path.display())))
 }
 
 #[doc(hidden)]
