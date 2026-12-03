@@ -211,6 +211,44 @@ fn seqsigwit_pin_migrates_a_secret_window() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// An old datadir can still hold `{tip+1}.bin` after a disconnect. The
+/// stem is already cut, so open has to copy that file before it removes
+/// the window directory. The next confirm reads the copy.
+#[test]
+fn reopen_migrates_a_disconnected_legacy_window() {
+    let (dir, q) = temp_query("pin-migrate-disconnected");
+    let witness: &[u8] = b"migrate-disconnected";
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 9, witness, &mut hashes);
+    assert_eq!(q.tip_height(), Some(Height(8)));
+    let hash = hashes[8];
+    let bin = q.store().path().join("seqsigwit.window/8.bin");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::write(&bin, legacy_bin(&q, 8)).unwrap();
+    q.set_prune_seqsigwit(true).unwrap();
+    assert_eq!(q.store().txs.seqsigwit_loc.count(), 0);
+    std::fs::remove_file(q.store().path().join("seqsigwit.keep/8.ssw")).unwrap();
+    q.disconnect_tip().unwrap();
+    assert_eq!(q.tip_height(), Some(Height(7)));
+    assert!(bin.is_file(), "disconnect leaves the legacy window");
+    q.store().sync_spend_durable(7).unwrap();
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert_eq!(q.tip_height(), Some(Height(7)));
+    let kept = q.store().path().join("seqsigwit.keep/8.ssw");
+    assert!(
+        kept.is_file(),
+        "open copies a disconnected legacy window"
+    );
+    assert!(!q.store().path().join("seqsigwit.window").exists());
+    q.confirm_block(Height(8), &hash).unwrap();
+    q.clear_seqsigwit_ram_window();
+    let fk = q.block_tx_fks(Height(8)).unwrap()[0];
+    assert_eq!(witness_of(&q, fk), vec![witness.to_vec()]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// An input with an empty script and an empty witness reads the same with
 /// or without the store secret. It must not make the next secret row look
 /// like a different encoding.

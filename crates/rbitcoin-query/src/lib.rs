@@ -1811,16 +1811,20 @@ impl Query {
             let Ok(h) = stem.parse::<u32>() else {
                 continue;
             };
-            let keep = match (ph, tip) {
+            let on_chain = match (ph, tip) {
                 (_, None) => false,
                 (Some(ph), Some(tip)) => h > ph && h <= tip,
                 (None, Some(tip)) => h <= tip,
             };
-            if !keep {
-                continue;
+            // Disconnect leaves the old tip's file above the new tip. The
+            // fence no longer names it. The Class A range still does.
+            let disconnected = tip.is_some_and(|t| h > t) && ph.is_none_or(|p| h > p);
+            if on_chain {
+                self.migrate_one_legacy_bin(path, h)?;
+                wrote = true;
+            } else if disconnected && self.migrate_disconnected_legacy_bin(path, h)? {
+                wrote = true;
             }
-            self.migrate_one_legacy_bin(path, h)?;
-            wrote = true;
         }
         if wrote {
             self.sync_spill_dir()?;
@@ -1852,6 +1856,58 @@ impl Query {
         let (first, n_tx, hash) = self.block_span_at(height)?;
         let raw = std::fs::read(path).map_err(|e| StoreError::io(path, e))?;
         let rows = seqsigwit_keep::parse_legacy_bin(&raw)?;
+        self.write_migrated_rows(height, first, n_tx, hash, rows)
+    }
+
+    /// `Ok(false)` when no stored block owns these rows. The directory
+    /// sweep then deletes the file. A matched block whose bytes do not
+    /// verify still fails open.
+    fn migrate_disconnected_legacy_bin(
+        &self,
+        path: &std::path::Path,
+        height: u32,
+    ) -> Result<bool, QueryError> {
+        let raw = std::fs::read(path).map_err(|e| StoreError::io(path, e))?;
+        let rows = seqsigwit_keep::parse_legacy_bin(&raw)?;
+        let Some((first, n_tx)) = seqsigwit_keep::legacy_row_span(&rows) else {
+            return Ok(false);
+        };
+        let Some(hash) = self.archived_hash_for_span(first, n_tx)? else {
+            return Ok(false);
+        };
+        self.write_migrated_rows(height, first, n_tx, hash, rows)?;
+        Ok(true)
+    }
+
+    /// The fence does not name a disconnected height. The header table
+    /// still has that block's tx span. Two headers with one span is corrupt.
+    fn archived_hash_for_span(&self, first: Fk, n_tx: u32) -> Result<Option<[u8; 32]>, QueryError> {
+        let mut found = None;
+        let n_headers = self.store.header_count();
+        for id in 1..=n_headers {
+            let header_fk = Fk(id);
+            let Some((span_first, span_n)) = self.store.header_txs.get_range(header_fk)? else {
+                continue;
+            };
+            if span_first != first || span_n != n_tx {
+                continue;
+            }
+            if found.is_some() {
+                return Err(StoreError::Corrupt("seqsigwit window miss"));
+            }
+            found = Some(self.store.get_header(header_fk)?.hash);
+        }
+        Ok(found)
+    }
+
+    fn write_migrated_rows(
+        &self,
+        height: u32,
+        first: Fk,
+        n_tx: u32,
+        hash: [u8; 32],
+        rows: Vec<(u64, Vec<u8>)>,
+    ) -> Result<(), QueryError> {
         let first_id = first.get().ok_or(StoreError::InvalidFk)?;
         let payloads = seqsigwit_keep::payloads_in_block_order(first_id, n_tx, rows)?;
         // Clear rows and secret rows parse the same way. Copying either

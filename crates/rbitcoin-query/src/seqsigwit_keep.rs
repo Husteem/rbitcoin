@@ -545,6 +545,17 @@ pub(crate) fn payloads_in_block_order(
     Ok(out)
 }
 
+/// Candidate `(first, n_tx)` for a window file the fence no longer names.
+/// [`payloads_in_block_order`] checks that the rows cover that span.
+pub(crate) fn legacy_row_span(rows: &[(u64, Vec<u8>)]) -> Option<(Fk, u32)> {
+    let first = rows.iter().map(|(id, _)| *id).min()?;
+    let n_tx = u32::try_from(rows.len()).ok()?;
+    if n_tx == 0 {
+        return None;
+    }
+    Some((Fk(first), n_tx))
+}
+
 pub(crate) fn encode_pins(pins: &PinSet) -> Vec<u8> {
     let count = pins.len();
     let mut out = Vec::with_capacity(PIN_HEADER as usize + (count as usize) * PIN_ROW as usize);
