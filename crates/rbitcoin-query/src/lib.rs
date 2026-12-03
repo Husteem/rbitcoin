@@ -844,6 +844,10 @@ pub struct Query {
     pub seqsigwit_append_cache: Mutex<U64Map<Vec<InputRecord>>>,
     /// Durable pin sidecar, loaded at open. Height → block hash.
     seqsigwit_pins: Mutex<seqsigwit_keep::PinSet>,
+    /// The live map dropped a pin the sidecar still lists. A later unlink
+    /// rewrites the sidecar first. Otherwise a restart can revive that pin
+    /// after the keep file is gone.
+    seqsigwit_pins_dirty: AtomicBool,
     /// Heights whose keep file this process wrote and has not yet stat'd.
     keep_pending: Mutex<Vec<u32>>,
     /// Header hashes on the best header path.
@@ -1218,6 +1222,7 @@ impl Query {
             seqsigwit_ram_window: Mutex::new(SeqSigWitRamWindow::default()),
             seqsigwit_append_cache: Mutex::new(U64Map::default()),
             seqsigwit_pins: Mutex::new(seqsigwit_keep::PinSet::default()),
+            seqsigwit_pins_dirty: AtomicBool::new(false),
             keep_pending: Mutex::new(Vec::new()),
             milestone_path: Mutex::new(MilestonePath::default()),
         };
@@ -1725,6 +1730,10 @@ impl Query {
         if new_h == u32::MAX {
             return Ok(());
         }
+        // A disconnect may have dropped a live pin the sidecar still names.
+        // Rewrite that file before deleting keep files, or the next open
+        // revives the pin and finds no witness.
+        self.persist_dirty_seqsigwit_pins()?;
         let last = self.spill_unlinked_through.load(AtomicOrdering::Acquire);
         let start = if last == u32::MAX {
             0
@@ -1751,6 +1760,7 @@ impl Query {
 
     #[doc(hidden)]
     pub fn sweep_spill_at_or_below_pruneheight(&self) -> Result<(), QueryError> {
+        self.persist_dirty_seqsigwit_pins()?;
         let ph = self.pruneheight().map(|h| h.0);
         let dir = self.seqsigwit_spill_dir();
         let rd = match std::fs::read_dir(&dir) {
@@ -2185,7 +2195,31 @@ impl Query {
         let path = seqsigwit_keep::pins_path(self.store.path());
         let bytes = seqsigwit_keep::encode_pins(pins);
         rbitcoin_store::file::write_synced_tmp_rename(&path, &bytes)?;
+        self.seqsigwit_pins_dirty
+            .store(false, AtomicOrdering::Release);
         Ok(())
+    }
+
+    /// The live map no longer lists `height`. The sidecar is rewritten later,
+    /// after the rest of the disconnect. A failed rewrite leaves the dirty
+    /// flag set so a prune cannot delete the keep file out from under the
+    /// stale row.
+    fn forget_disconnected_seqsigwit_pin(&self, height: u32) {
+        let mut pins = self.pins_lock();
+        if !pins.contains(height) {
+            return;
+        }
+        pins.remove(height);
+        self.seqsigwit_pins_dirty
+            .store(true, AtomicOrdering::Release);
+    }
+
+    fn persist_dirty_seqsigwit_pins(&self) -> Result<(), QueryError> {
+        if !self.seqsigwit_pins_dirty.load(AtomicOrdering::Acquire) {
+            return Ok(());
+        }
+        let pins = self.pins_lock();
+        self.write_seqsigwit_pins(&pins)
     }
 
     fn pins_lock(&self) -> std::sync::MutexGuard<'_, seqsigwit_keep::PinSet> {
@@ -2286,25 +2320,6 @@ impl Query {
         }
         *pins = next;
         Ok(true)
-    }
-
-    /// Disconnect already moved the tip, and that tip is still above the
-    /// prune height. Drop the pin. The keep file stays. The next connect
-    /// replaces it.
-    ///
-    /// The live map drops the height before the sidecar write. The tip has
-    /// already moved, so a failed write must not keep listing that block.
-    /// Open reconcile removes the row the file still holds.
-    fn drop_seqsigwit_pin_for_disconnect(&self, height: u32) -> Result<(), QueryError> {
-        let mut pins = self.pins_lock();
-        if !pins.contains(height) {
-            return Ok(());
-        }
-        let mut next = pins.clone();
-        next.remove(height);
-        *pins = next;
-        self.write_seqsigwit_pins(&pins)?;
-        Ok(())
     }
 
     #[doc(hidden)]
@@ -3317,8 +3332,10 @@ impl Query {
         if let Err(e) = &sealable {
             rbitcoin_log::warn!("store: shutdown flush — the tip is not sealable: {e}");
         }
+        let pins = self.persist_dirty_seqsigwit_pins();
         let flushed = self.store.flush_for_shutdown(sealable.is_ok());
         sealable?;
+        pins?;
         flushed
     }
 }

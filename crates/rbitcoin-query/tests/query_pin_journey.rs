@@ -829,6 +829,78 @@ fn seqsigwit_pin_disconnect_shrinks_the_seal_when_the_sidecar_rename_fails() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The live pin is gone once the tip shrinks, before the later disconnect
+/// steps. A sidecar write that then fails still leaves that map clear.
+#[cfg(debug_assertions)]
+#[test]
+fn seqsigwit_pin_drops_when_the_tip_shrinks() {
+    let (dir, q) = temp_query("pin-drop-early");
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 2, b"drop-early", &mut hashes);
+    let tip = q.tip_height().unwrap();
+    q.publish_seqsigwit_pin(tip.0, hashes[tip.0 as usize]).unwrap();
+    let lost = tip.0;
+    rbitcoin_query::set_sh_rebuild_hook_for_test(Some(Box::new(move |stage, q| {
+        if stage == "before_unstrong" {
+            assert!(
+                !q.seqsigwit_pin_contains(lost),
+                "pin still listed after the tip moved"
+            );
+            let pins = q.store().path().join("seqsigwit.pins");
+            std::fs::remove_file(&pins).unwrap();
+            std::fs::create_dir(&pins).unwrap();
+        }
+        Ok(())
+    })));
+    let err = q.disconnect_tip();
+    rbitcoin_query::set_sh_rebuild_hook_for_test(None);
+    assert!(matches!(err, Err(StoreError::Io { .. })), "{err:?}");
+    assert!(!q.seqsigwit_pin_contains(lost));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A failed sidecar write forgets the live pin and leaves the old file.
+/// Reconnecting that block and pruning it must not revive the pin over a
+/// deleted keep file.
+#[test]
+fn seqsigwit_pin_stale_sidecar_does_not_fail_open_after_reconnect() {
+    let (dir, q) = temp_query("pin-stale-sidecar");
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 2, b"stale-pin", &mut hashes);
+    let lost = q.tip_height().unwrap();
+    let hash = hashes[lost.0 as usize];
+    q.publish_seqsigwit_pin(lost.0, hash).unwrap();
+    let pins = q.store().path().join("seqsigwit.pins");
+    let saved = std::fs::read(&pins).unwrap();
+    std::fs::remove_file(&pins).unwrap();
+    std::fs::create_dir(&pins).unwrap();
+    let err = q.disconnect_tip().unwrap_err();
+    assert!(matches!(err, StoreError::Io { .. }), "{err}");
+    assert!(!q.seqsigwit_pin_contains(lost.0));
+    std::fs::remove_dir_all(&pins).unwrap();
+    std::fs::write(&pins, &saved).unwrap();
+    let (prev, parent) = resume(&q, &mut hashes);
+    connect_range(&q, prev, Some(parent), 1, b"stale-pin", &mut hashes);
+    assert_eq!(hashes[lost.0 as usize], hash);
+    assert_eq!(q.tip_height(), Some(lost));
+    assert!(!q.seqsigwit_pin_contains(lost.0));
+    q.set_pruneheight(Some(lost)).unwrap();
+    let rewritten = std::fs::read(&pins).unwrap();
+    assert_ne!(
+        rewritten, saved,
+        "prune left the disconnected pin in the sidecar"
+    );
+    assert!(
+        !q.store()
+            .path()
+            .join(format!("seqsigwit.keep/{}.ssw", lost.0))
+            .exists()
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Unpin between the retention check and the keep open is absence, not damage.
 /// A missing file at a height that is still pinned stays corrupt.
 #[cfg(debug_assertions)]

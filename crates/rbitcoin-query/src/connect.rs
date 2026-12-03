@@ -1627,6 +1627,10 @@ impl Query {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.sealed_tip.shrunk_to(self.tip_height());
+        // The tip is already this height's parent. Drop the live pin before
+        // any later error. The sidecar write stays last so its failure does
+        // not skip the cleanup below.
+        self.forget_disconnected_seqsigwit_pin(height.0);
         if !self.sh_degraded() {
             if let Err(e) = self.store.scripthash.commit_deferred_empty_heads() {
                 self.mark_sh_degraded(&format!("disconnect h={} empty heads: {e}", height.0));
@@ -1659,11 +1663,11 @@ impl Query {
                 .insert(hash);
         }
         // A sidecar error must not skip the strong-bit, tweak, filter, or
-        // disconnected-set updates above. The drop stays on this thread: the
-        // confirm-write channel deadlocks when that thread is the caller.
+        // disconnected-set updates above. The write stays on this thread:
+        // the confirm-write channel deadlocks when that thread is the caller.
         // The next connect writes a new keep file over this height. This
         // drop does not unlink that file.
-        self.drop_seqsigwit_pin_for_disconnect(height.0)?;
+        self.persist_dirty_seqsigwit_pins()?;
         Ok(())
     }
 
