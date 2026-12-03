@@ -3487,6 +3487,81 @@ fn diversity_table() -> (
     (peers, rows)
 }
 
+/// With one free slot, a large fresh onion pool must not keep I2P behind
+/// it forever. Both refill and stale rotation use the shipped selector.
+#[test]
+fn single_slot_refill_and_stale_rotation_offer_both_missing_overlays() {
+    use rbitcoin_net::{NetAddr, OnlyNet};
+    use std::collections::HashSet;
+    let mut observed = Vec::new();
+    for stale in [false, true] {
+        let (peers, rows) = diversity_table();
+        peers.unregister(rows[15].id);
+        if stale {
+            let addr = "45.16.0.1:8333".parse().unwrap();
+            peers.register(
+                addr,
+                addr,
+                &version_for(addr),
+                false,
+                PeerConnType::OutboundFullRelay,
+            );
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        peers.set_dialer(tx);
+        let shared = book_of(&["46.250.0.1:8333".parse().unwrap()]);
+        {
+            let mut book = shared.lock().unwrap();
+            book.set_i2p_reachable(true);
+            book.set_onion_reachable(true);
+            // Same family order and count as fixed seeds, with every
+            // selected failure kept on cooldown rather than sleeping.
+            for onion in [false, true] {
+                for i in 0..512u16 {
+                    let mut key = [64; 32];
+                    key[..2].copy_from_slice(&i.to_le_bytes());
+                    book.add_addr(if onion {
+                        NetAddr::Onion {
+                            pk: key,
+                            port: 8333,
+                        }
+                    } else {
+                        NetAddr::I2p { dest: key, port: 0 }
+                    });
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        for _ in 0..128 {
+            let (picked, held) = if stale {
+                let picked = stale_follow_replacement(&peers, &shared, rows[0].id, 16);
+                assert_eq!(picked.len(), 1);
+                (picked[0], None)
+            } else {
+                refill_outbound_full_relay(&NodeConfig::default(), &peers, &shared, 16);
+                let held = rx.try_recv().expect("one free slot must be filled");
+                let pending = peers.in_flight_nets();
+                assert_eq!(pending.len(), 1);
+                (pending[0], Some(held))
+            };
+            seen.insert(OnlyNet::of(picked));
+            let mut book = shared.lock().unwrap();
+            book.note_attempt_addr(picked);
+            book.note_connect_failed_addr(picked, false);
+            drop(book);
+            drop(held);
+        }
+        observed.push((stale, seen));
+    }
+    for (stale, seen) in observed {
+        assert_eq!(
+            seen,
+            HashSet::from([OnlyNet::Onion, OnlyNet::I2p]),
+            "stale={stale}: both missing networks need an independent opportunity"
+        );
+    }
+}
+
 /// A dial remains capacity-owned while another thread registers its row.
 /// Both pre-verack and completed handoffs run against the shipped refill.
 #[test]

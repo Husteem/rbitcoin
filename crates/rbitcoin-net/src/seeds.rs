@@ -455,6 +455,21 @@ pub struct AddrMan {
     added: AddrAdded,
 }
 
+/// Each caller supplies at most one eligible address per missing network,
+/// so address-book order and network population do not choose the winner.
+fn random_network_candidate(candidates: &[NetAddr]) -> Option<NetAddr> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() == 1 {
+        return Some(candidates[0]);
+    }
+    let mut random = [0; 8];
+    getrandom::fill(&mut random).expect("CSPRNG for missing outbound network");
+    let index = (u64::from_ne_bytes(random) % candidates.len() as u64) as usize;
+    Some(candidates[index])
+}
+
 impl AddrMan {
     pub fn new() -> Self {
         Self::default()
@@ -629,6 +644,7 @@ impl AddrMan {
             .chain(overlay.into_iter().map(|(_, a)| a))
             .collect();
         let mut offered = Vec::new();
+        let mut offers = Vec::new();
         for &addr in &pool {
             let net = OnlyNet::of(addr);
             if offered.contains(&net)
@@ -643,6 +659,16 @@ impl AddrMan {
             {
                 continue;
             }
+            offers.push(addr);
+        }
+        // A single free slot gets one network draw. Later offers must not
+        // replace it, or the last network in book order can starve the rest.
+        let offers = if max == 1 {
+            random_network_candidate(&offers).into_iter().collect()
+        } else {
+            offers
+        };
+        for addr in offers {
             if out.len() >= room {
                 let victim = out.iter().rposition(|old| {
                     let old_net = OnlyNet::of(*old);
@@ -697,13 +723,7 @@ impl AddrMan {
                 candidates.push(*addr);
             }
         }
-        if candidates.is_empty() {
-            return None;
-        }
-        let mut random = [0; 8];
-        getrandom::fill(&mut random).expect("CSPRNG for missing outbound network");
-        let index = (u64::from_ne_bytes(random) % candidates.len() as u64) as usize;
-        Some(candidates[index])
+        random_network_candidate(&candidates)
     }
 
     #[doc(hidden)]
