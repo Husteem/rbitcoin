@@ -305,7 +305,10 @@ A same-height reorg can leave an Electrum status of `txid:height`, and a
 height-keyed join cache, unchanged while the merkle proof and the confirming
 block hash move.
 
-Esplora stamps the published tip hash on each response.
+Esplora stamps a chain-tip hash on each response that sends the headers.
+An as-of response stamps the requested hash. An empty chain omits the
+headers. The Tip row of the Esplora REST surface table says which routes
+stamp the published tip and which stamp the scripthash watermark.
 Electrum adds `chain_tip` beside `result`. The pin and the retry are
 [`docs/concurrency.md`](docs/concurrency.md#confirmed-tx-readers-pin--retry-not-a-lock).
 
@@ -321,8 +324,8 @@ and reverted it in
 | Esplora HTTP | `X-Bitcoin-Chain-Tip` + `X-Bitcoin-Chain-Tip-Height` | Unchanged JSON. Client: if two sequential fetches disagree on the hash, drop the batch and restart. |
 | Electrum TCP | JSON-RPC extra members `chain_tip` / `chain_tip_height` next to `result` (ping/version omit). `server.features.chain_tip`. | `result` shape unchanged. Status preimage stays the protocol's `txid:height:`; a same-height replace shows in `chain_tip`, not in the status. Notification `params` stay `[scripthash, status]`. |
 
-The stamp is the published tip. An empty history and a list envelope carry
-it too.
+Where that stamp is the published tip, an empty history and a list
+envelope carry it too.
 
 **As-of.** A client can ask for the chain as of a block that is still on
 the best chain. Esplora `?asof=<hash>` and an Electrum trailing
