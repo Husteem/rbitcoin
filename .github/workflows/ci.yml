@@ -171,8 +171,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      # Keep uninstrumented artifacts out of the coverage tree (and vice versa).
-      CARGO_TARGET_DIR: target/dev
+      # The suite runs only through coverage.sh, which builds in target/cov.
+      CARGO_TARGET_DIR: target/cov
       # Test binaries get a private TMPDIR on /dev/shm (TESTING.md).
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ github.workspace }}/scripts/tmpfs-test-runner.sh
     steps:
@@ -185,18 +185,19 @@ jobs:
         with:
           path: third_party/bitcoin
           key: bitcoin-src-${{ runner.os }}-${{ hashFiles('scripts/core-functional/init-submodule.sh') }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: ci-test
-          workspaces: ". -> target/dev"
-      # The suite runs once, instrumented. This is the same cache the
-      # coverage job used when it re-ran the tests.
+      # The suite runs once, instrumented, so target/cov is the only tree
+      # this job builds. The key is the one the coverage job used when it
+      # re-ran the tests.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-coverage
           workspaces: ". -> target/cov"
-      - name: tmpfs headroom
-        run: df -h /dev/shm && free -m
+      # Hosted runners come in more than one CPU model, and suite wall moves
+      # with it. Log which one this run got.
+      - name: runner headroom
+        run: |
+          df -h /dev/shm && free -m
+          lscpu | grep -E '^(Model name|CPU\(s\)):'
       - name: rustup llvm-tools-preview
         run: |
           rustup toolchain install --no-self-update
