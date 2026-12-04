@@ -6088,16 +6088,20 @@ pub fn on_notfound(hub: &ChainHub, session: Option<&crate::peers::LivePeer>, ite
     let Some(mp) = hub.mempool() else {
         return;
     };
-    for item in items {
-        let hash = match item {
-            Inventory::WTx(w) => w.to_byte_array(),
+    let mut hashes = items
+        .iter()
+        .filter_map(|item| match item {
+            Inventory::WTx(w) => Some(w.to_byte_array()),
             Inventory::Transaction(txid) | Inventory::WitnessTransaction(txid) => {
-                txid.to_byte_array()
+                Some(txid.to_byte_array())
             }
-            _ => continue,
-        };
-        mp.note_tx_not_found(s.id, hash);
+            _ => None,
+        })
+        .peekable();
+    if hashes.peek().is_none() {
+        return;
     }
+    mp.note_tx_not_found(s.id, hashes);
 }
 
 #[doc(hidden)]

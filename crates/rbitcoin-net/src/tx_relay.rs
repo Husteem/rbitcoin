@@ -6748,8 +6748,8 @@ impl MempoolHub {
         self.parent_req.lock().unwrap().forget_peer(peer);
     }
 
-    pub fn note_tx_not_found(&self, peer: u64, hash: [u8; 32]) {
-        self.parent_req.lock().unwrap().note_not_found(peer, hash);
+    pub fn note_tx_not_found(&self, peer: u64, hashes: impl IntoIterator<Item = [u8; 32]>) {
+        self.parent_req.lock().unwrap().note_not_found(peer, hashes);
     }
 
     pub fn announcer_peers_for(&self, txid: &Txid, wtxid: &Wtxid) -> Vec<u64> {

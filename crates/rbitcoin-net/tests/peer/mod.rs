@@ -10378,6 +10378,224 @@ async fn notfound_for_txid_inventory_wakes_the_waiter() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Core `ReceivedNotFound` / `TxRequestTracker::ReceivedResponse`: duplicate
+/// entries and non-inflight hashes in a `MAX_INV_SIZE` `notfound` do not rescan
+/// `ParentTracker` slots, a peer with zero in-flight requests short-circuits
+/// with zero slot reads, and legitimate multi-hash `notfound`s still wake all
+/// waiting announcers.
+#[tokio::test]
+async fn notfound_deduplicates_repeats_and_skips_when_peer_has_nothing_inflight() {
+    use bitcoin::{Txid, Wtxid};
+
+    let (dir, hub) = relay_hub("notfound-dedup");
+    let mp = hub.mempool().unwrap();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let noted = 1_000_000u64;
+    peers.set_mock_now(noted);
+    let peer_count = 20u16;
+    let live: Vec<_> = (0..peer_count)
+        .map(|i| preferred_peer(&peers, 18600 + i))
+        .collect();
+    let (out_tx, _rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+
+    let w1 = Wtxid::from_byte_array([0x11; 32]);
+    let w2 = Wtxid::from_byte_array([0x22; 32]);
+    let w_other = Wtxid::from_byte_array([0x33; 32]);
+    for peer in &live {
+        let _ = getdata_after_inv(&hub, peer, &[Inventory::WTx(w1), Inventory::WTx(w2)]).await;
+    }
+    for peer in &live[1..] {
+        let _ = getdata_after_inv(&hub, peer, &[Inventory::WTx(w_other)]).await;
+    }
+
+    // Peer 0 keeps w2 in flight while flooding 50,000 notfound entries
+    // repeating w1 (in-flight) and w_other (held by peer 1 with 19 rows).
+    let mut flood = Vec::with_capacity(MAX_INV_SIZE);
+    flood.resize(MAX_INV_SIZE / 2, Inventory::WTx(w1));
+    flood.resize(MAX_INV_SIZE, Inventory::WTx(w_other));
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    handle_peer_inventory_msg(
+        &NetworkMessage::NotFound(flood),
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&live[0]),
+    )
+    .unwrap();
+    let steps = mp.parent_req.lock().unwrap().by_hash.take_steps();
+    assert!(
+        steps <= 4 * u64::from(peer_count),
+        "duplicate/non-inflight notfound scanned {steps} rows for one in-flight hash"
+    );
+    let due = mp.take_due_parent_getdata(live[1].id, noted);
+    assert_eq!(
+        due.len(),
+        1,
+        "waiter wakes for w1 only while w2 stays in flight"
+    );
+    assert_eq!(due[0].hash, w1.to_byte_array());
+    assert!(due[0].wtxid);
+    assert!(
+        mp.take_due_parent_getdata(live[2].id, noted).is_empty(),
+        "w_other stays in flight at peer 1"
+    );
+
+    // Repeating peer 0's last in-flight hash 50,000 times clears it once and breaks early.
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    handle_peer_inventory_msg(
+        &NetworkMessage::NotFound(vec![Inventory::WTx(w2); MAX_INV_SIZE]),
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&live[0]),
+    )
+    .unwrap();
+    let steps = mp.parent_req.lock().unwrap().by_hash.take_steps();
+    assert!(
+        steps <= 4 * u64::from(peer_count),
+        "50,000 repeats of the last in-flight hash scanned {steps} rows"
+    );
+    let due = mp.take_due_parent_getdata(live[1].id, noted);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].hash, w2.to_byte_array());
+    assert!(due[0].wtxid);
+
+    // Peer 0 now has zero in-flight requests: a 50,000-entry notfound reads zero slots.
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    handle_peer_inventory_msg(
+        &NetworkMessage::NotFound(vec![Inventory::WTx(w_other); MAX_INV_SIZE]),
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&live[0]),
+    )
+    .unwrap();
+    assert_eq!(
+        mp.parent_req.lock().unwrap().by_hash.take_steps(),
+        0,
+        "peer with zero in-flight requests must not touch by_hash"
+    );
+
+    // Legitimate multi-hash notfound mixing block, txid, and wtxid entries wakes waiters.
+    let txid_a = Txid::from_byte_array([0x44; 32]);
+    let wtxid_b = Wtxid::from_byte_array([0x55; 32]);
+    let _ = getdata_after_inv(
+        &hub,
+        &live[2],
+        &[
+            Inventory::WitnessTransaction(txid_a),
+            Inventory::WTx(wtxid_b),
+        ],
+    )
+    .await;
+    let _ = getdata_after_inv(
+        &hub,
+        &live[3],
+        &[
+            Inventory::WitnessTransaction(txid_a),
+            Inventory::WTx(wtxid_b),
+        ],
+    )
+    .await;
+    handle_peer_inventory_msg(
+        &NetworkMessage::NotFound(vec![
+            Inventory::Block(BlockHash::from_byte_array([0x99; 32])),
+            Inventory::Transaction(txid_a),
+            Inventory::WTx(wtxid_b),
+        ]),
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&live[2]),
+    )
+    .unwrap();
+    let mut due_3: Vec<([u8; 32], bool)> = mp
+        .take_due_parent_getdata(live[3].id, noted)
+        .into_iter()
+        .map(|d| (d.hash, d.wtxid))
+        .collect();
+    due_3.sort_unstable();
+    assert_eq!(
+        due_3,
+        vec![
+            (txid_a.to_byte_array(), false),
+            (wtxid_b.to_byte_array(), true),
+        ]
+    );
+
+    // Block-only notfound skips ParentTracker entirely even when the peer has
+    // in-flight transactions; trailing block entries after the peer's last
+    // in-flight match also do not touch ParentTracker.
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    handle_peer_inventory_msg(
+        &NetworkMessage::NotFound(vec![
+            Inventory::Block(BlockHash::from_byte_array([0x88; 32]));
+            100
+        ]),
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&live[1]),
+    )
+    .unwrap();
+    assert_eq!(mp.parent_req.lock().unwrap().by_hash.take_steps(), 0);
+
+    // Same peer holding both txid and wtxid in flight for identical bytes releases
+    // both kinds from a single notfound entry, stopping before trailing blocks.
+    let same = [0x66; 32];
+    let same_txid = Txid::from_byte_array(same);
+    let same_wtxid = Wtxid::from_byte_array(same);
+    let _ = getdata_after_inv(
+        &hub,
+        &live[4],
+        &[
+            Inventory::WitnessTransaction(same_txid),
+            Inventory::WTx(same_wtxid),
+        ],
+    )
+    .await;
+    let _ = getdata_after_inv(&hub, &live[5], &[Inventory::WitnessTransaction(same_txid)]).await;
+    let _ = getdata_after_inv(&hub, &live[6], &[Inventory::WTx(same_wtxid)]).await;
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    let mut single_plus_blocks = Vec::with_capacity(MAX_INV_SIZE);
+    single_plus_blocks.push(Inventory::WTx(same_wtxid));
+    single_plus_blocks.resize(
+        MAX_INV_SIZE,
+        Inventory::Block(BlockHash::from_byte_array([0x77; 32])),
+    );
+    handle_peer_inventory_msg(
+        &NetworkMessage::NotFound(single_plus_blocks),
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&live[4]),
+    )
+    .unwrap();
+    let steps = mp.parent_req.lock().unwrap().by_hash.take_steps();
+    assert!(
+        steps <= 4 * 6,
+        "single entry clearing both kinds must not rescan slots, scanned {steps}"
+    );
+    let due_5 = mp.take_due_parent_getdata(live[5].id, noted);
+    assert_eq!(due_5.len(), 1);
+    assert_eq!(due_5[0].hash, same);
+    assert!(!due_5[0].wtxid);
+    handle_peer_inventory_msg(
+        &NetworkMessage::NotFound(vec![Inventory::WitnessTransaction(same_txid)]),
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&live[5]),
+    )
+    .unwrap();
+    let due_6 = mp.take_due_parent_getdata(live[6].id, noted);
+    assert_eq!(due_6.len(), 1);
+    assert_eq!(due_6[0].hash, same);
+    assert!(due_6[0].wtxid);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Two inbound peers announce the same unknown wtxid. Only the first is
 /// asked. The second stays queued until that request's interval ends.
 #[tokio::test]
