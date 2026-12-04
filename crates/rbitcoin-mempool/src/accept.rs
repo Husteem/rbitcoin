@@ -594,17 +594,44 @@ pub struct PreparedAdmit {
     /// Accept time to persist instead of now. Set when a failed replacement
     /// puts an already-admitted conflict back, so it keeps its own time.
     pub keep_accept_secs: Option<u64>,
-    /// Warn-and-apply faults. Logged only after [`ActiveMempool::finish_commit`]
+    /// Warn-and-apply script faults. Logged only after [`ActiveMempool::finish_commit`]
     /// inserts the tx. Empty on the flag-off path.
     pub trust_warn: Option<Vec<String>>,
+    /// Warn-and-apply structural fault (finality, BIP68, or maturity) from the
+    /// latest tip check. Cleared or replaced by [`Self::recheck_structural`].
+    trust_structural: Option<String>,
     /// This tx was already marked and is being put back. The new slot keeps
     /// the byte even when this admit itself does not warn.
     pub keep_mark: bool,
+    /// Trusted-session flag captured at prepare for [`Self::recheck_structural`].
+    waive: bool,
     /// Whether a second child of a version-3 parent may evict the first
     /// (BIP 431 sibling eviction). Off unless the admit turns it on.
     pub sibling_eviction: SiblingEviction,
     /// From [`PrepareOpts::tested`]. The plan after script sees them too.
     pub tested: Option<Arc<TestedMembers>>,
+}
+
+impl PreparedAdmit {
+    /// Re-run finality, BIP68, and coinbase maturity checks against `tip`
+    /// after `chain_coins` have been refreshed.
+    pub fn recheck_structural(
+        &mut self,
+        tx: &Transaction,
+        tip: ChainTipCtx,
+    ) -> Result<(), AcceptError> {
+        match check_mempool_structural(tx, &self.chain_coins, tip) {
+            Ok(()) => {
+                self.trust_structural = None;
+                Ok(())
+            }
+            Err(err) if trust_keeps_structural(self.waive, &err) => {
+                self.trust_structural = Some(err.mempool_reject_reason());
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
 }
 
 /// The members of a multi-tx `testmempoolaccept` so far that passed every
@@ -1515,9 +1542,9 @@ impl ActiveMempool {
                 "min relay fee"
             }));
         }
-        let trust_warn = trust_structural
+        let trust_structural = trust_structural
             .as_ref()
-            .map(|err| vec![err.mempool_reject_reason()]);
+            .map(AcceptError::mempool_reject_reason);
 
         let prep = PreparedAdmit {
             txid,
@@ -1530,8 +1557,10 @@ impl ActiveMempool {
             chain_coins,
             utxo_us,
             keep_accept_secs: None,
-            trust_warn,
+            trust_warn: None,
+            trust_structural,
             keep_mark: false,
+            waive,
             sibling_eviction,
             tested,
         };
@@ -1553,6 +1582,7 @@ impl ActiveMempool {
         tested: &TestedMembers,
     ) -> Result<AdmitInputs, AcceptError> {
         let t_utxo = Instant::now();
+        utxos.note_spender(tx);
         let mut prevouts: Vec<TxOut> = Vec::with_capacity(tx.input.len());
         let mut chain_coins: Vec<Option<Coin>> = Vec::with_capacity(tx.input.len());
         let mut missing_parents: BTreeSet<Txid> = BTreeSet::new();
@@ -1864,7 +1894,7 @@ impl ActiveMempool {
             self.abandon_commit(txid, began, admitted, kept_conflicts);
             return Err(AcceptError::Policy("mempool full"));
         }
-        if prep.trust_warn.is_some() || prep.keep_mark {
+        if prep.trust_structural.is_some() || prep.trust_warn.is_some() || prep.keep_mark {
             self.trust_kept.insert(txid);
             self.store.set_slot_trust_kept(slot, true);
         }
@@ -1873,6 +1903,9 @@ impl ActiveMempool {
             !evicted.contains(&txid),
             "a successful admit is not in its own eviction set"
         );
+        if let Some(reason) = &prep.trust_structural {
+            rbitcoin_log::warn!("trust-peer: applied tx {txid}: {reason}");
+        }
         if let Some(reasons) = &prep.trust_warn {
             for reason in reasons {
                 rbitcoin_log::warn!("trust-peer: applied tx {txid}: {reason}");
