@@ -2546,6 +2546,11 @@ fn tip_then_any_connected_in_cold_beats_unconnected_hot() {
         .set_len(0)
         .unwrap();
     assert_eq!(s.get_fk_by_txid_tip_height(&txid).unwrap(), Some((new, 2)));
+    assert_eq!(
+        s.get_fk_by_txid_tip_height_at(&txid, Some(1)).unwrap(),
+        Some((sealed, 1)),
+        "a newer duplicate above max_height must not hide the older live instance"
+    );
 
     s.height_fence_pop_tip(Height(2));
     assert_eq!(

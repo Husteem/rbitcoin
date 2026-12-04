@@ -1,17 +1,19 @@
 use super::{
-    ctx_from_mature_pad, ctx_regtest_hub, ctx_shared, dispatch, generated_coinbase_value,
-    mature_coinbase_spend, rest_text,
+    ctx_empty, ctx_from_mature_pad, ctx_regtest_hub, ctx_shared, dispatch,
+    generated_coinbase_value, mature_coinbase_spend, rest_text, spend_generated_coinbase,
 };
 use axum::http::StatusCode;
 use bitcoin::consensus::deserialize;
-use bitcoin::{block::Header as BlockHeader, Block, ScriptBuf};
+use bitcoin::{block::Header as BlockHeader, Amount, Block, ScriptBuf, TxOut};
 use rbitcoin_primitives::Height;
 use rbitcoin_query::chain_view::after_next_height_of_hash_hit;
 use rbitcoin_rpc::blockstats::before_next_blockstats_compute;
-use rbitcoin_rpc::methods::chain::before_next_getblock_finish;
+use rbitcoin_rpc::methods::chain::{
+    after_next_gettxout_fk_lookup, before_next_getblock_finish, before_next_utxo_batch_continue,
+};
 use rbitcoin_rpc::methods::rest::{
     before_next_rest_header_continue, before_next_rest_headers_encode, dispatch_rest,
-    serialize_rest_filter,
+    serialize_rest_filter, MEMPOOL_HEIGHT,
 };
 use rbitcoin_rpc::methods::{parse_hash32_display, RpcContext, ERR_INTERNAL, ERR_MISC};
 use rbitcoin_store::TxStatRow;
@@ -637,5 +639,482 @@ fn getblockstats_pins_block_across_reorgs_by_hash_and_by_height() {
         .unwrap()
         .is_some());
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn block_coinbase_txid(ctx: &RpcContext, block_hash: &str) -> String {
+    dispatch(ctx, "getblock", vec![json!(block_hash), json!(1)]).unwrap()["tx"][0]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn height_coinbase_txid(ctx: &RpcContext, height: u32) -> String {
+    let hash = dispatch(ctx, "getblockhash", vec![json!(height)])
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    block_coinbase_txid(ctx, &hash)
+}
+
+fn tip_height_u32(ctx: &RpcContext) -> u32 {
+    dispatch(ctx, "getblockcount", vec![])
+        .unwrap()
+        .as_u64()
+        .unwrap() as u32
+}
+
+fn tip_hash_str(ctx: &RpcContext) -> String {
+    dispatch(ctx, "getbestblockhash", vec![])
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn coinbase_spend_with_op_return(ctx: &RpcContext, height: u32) -> (String, String) {
+    let parent_sat = generated_coinbase_value(ctx, height);
+    let (_, mut tx) = spend_generated_coinbase(
+        ctx,
+        height,
+        parent_sat - 2_000,
+        ScriptBuf::from_bytes(vec![0x51]),
+    );
+    tx.output.push(TxOut {
+        value: Amount::ZERO,
+        script_pubkey: ScriptBuf::from_bytes(vec![0x6a, 0x02, 0xde, 0xad]),
+    });
+    let txid = tx.compute_txid().to_string();
+    let hex = rbitcoin_primitives::hex_encode(bitcoin::consensus::encode::serialize(&tx));
+    (hex, txid)
+}
+
+fn assert_gettxout_orphaned_coinbase_reorg(ctx: &RpcContext) {
+    for (idx, include_mempool) in [false, true].into_iter().enumerate() {
+        let hash_a = mine_one(ctx, &format!("raw({})", 51 + idx * 2));
+        let cb_a = block_coinbase_txid(ctx, &hash_a);
+        let replace_desc = format!("raw({})", 52 + idx * 2);
+        let target = hash_a.clone();
+        after_next_gettxout_fk_lookup(move |ctx: &RpcContext| {
+            let _ = replace_tip(ctx, &target, &replace_desc);
+        });
+        let got = dispatch(
+            ctx,
+            "gettxout",
+            vec![json!(cb_a), json!(0), json!(include_mempool)],
+        )
+        .unwrap();
+        assert!(
+            got.is_null(),
+            "orphaned coinbase must be null across reorg (include_mempool={include_mempool}): {got}"
+        );
+    }
+}
+
+fn assert_gettxout_non_coinbase_reorg(ctx: &RpcContext) -> String {
+    let (tx_hex, txid) = coinbase_spend_with_op_return(ctx, 1);
+    let hash_a = dispatch(
+        ctx,
+        "generateblock",
+        vec![json!("raw(55)"), json!([tx_hex])],
+    )
+    .unwrap()["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let target = hash_a.clone();
+    after_next_gettxout_fk_lookup(move |ctx: &RpcContext| {
+        dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
+        dispatch(ctx, "generateblock", vec![json!("raw(56)"), json!([])]).unwrap();
+    });
+    let off_chain = dispatch(ctx, "gettxout", vec![json!(txid), json!(0), json!(false)]).unwrap();
+    assert!(
+        off_chain.is_null(),
+        "include_mempool=false must return null for disconnected tx: {off_chain}"
+    );
+    let mem_only = dispatch(ctx, "gettxout", vec![json!(txid), json!(0), json!(true)]).unwrap();
+    assert_eq!(mem_only["confirmations"], json!(0), "{mem_only}");
+    assert_eq!(
+        mem_only["bestblock"],
+        json!(tip_hash_str(ctx)),
+        "{mem_only}"
+    );
+    assert_eq!(mem_only["coinbase"], json!(false), "{mem_only}");
+
+    let hash_a2 = mine_one(ctx, "raw(57)");
+    let target = hash_a2.clone();
+    after_next_gettxout_fk_lookup(move |ctx: &RpcContext| {
+        dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
+        dispatch(ctx, "generateblock", vec![json!("raw(58)"), json!([])]).unwrap();
+    });
+    let reorged_mem = dispatch(ctx, "gettxout", vec![json!(txid), json!(0), json!(true)]).unwrap();
+    assert_eq!(
+        reorged_mem["confirmations"],
+        json!(0),
+        "disconnected non-coinbase in mempool must report confirmations=0, not tip+1: {reorged_mem}"
+    );
+    assert_eq!(
+        reorged_mem["bestblock"],
+        json!(tip_hash_str(ctx)),
+        "{reorged_mem}"
+    );
+    assert_eq!(reorged_mem["coinbase"], json!(false), "{reorged_mem}");
+    txid
+}
+
+fn assert_gettxout_mempool_spend_and_restore(ctx: &RpcContext) -> (String, String, String) {
+    let cb2_txid = height_coinbase_txid(ctx, 2);
+    let cb2_val = generated_coinbase_value(ctx, 2);
+    let (spend2_hex, _) =
+        spend_generated_coinbase(ctx, 2, cb2_val - 1_500, ScriptBuf::from_bytes(vec![0x51]));
+    dispatch(ctx, "sendrawtransaction", vec![json!(spend2_hex)]).unwrap();
+    after_next_gettxout_fk_lookup(|ctx: &RpcContext| {
+        let _ = mine_one(ctx, "raw(59)");
+    });
+    let spent_mid = dispatch(
+        ctx,
+        "gettxout",
+        vec![json!(cb2_txid), json!(0), json!(true)],
+    )
+    .unwrap();
+    assert!(
+        spent_mid.is_null(),
+        "coin spent by mempool tx mined mid-call must be null: {spent_mid}"
+    );
+
+    let hash_c = mine_one(ctx, "raw(60)");
+    let cb_c = block_coinbase_txid(ctx, &hash_c);
+    let target = hash_c.clone();
+    after_next_gettxout_fk_lookup(move |ctx: &RpcContext| {
+        dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
+        dispatch(ctx, "reconsiderblock", vec![json!(target)]).unwrap();
+    });
+    let restored = dispatch(ctx, "gettxout", vec![json!(cb_c), json!(0), json!(false)]).unwrap();
+    assert_eq!(restored["bestblock"], json!(hash_c), "{restored}");
+    assert_eq!(restored["confirmations"], json!(1), "{restored}");
+    assert_eq!(restored["coinbase"], json!(true), "{restored}");
+    (cb2_txid, hash_c, cb_c)
+}
+
+fn assert_utxo_busy_rpc_and_rest(ctx: &RpcContext, cb_c: &str, expected: &str) {
+    let err = dispatch(ctx, "gettxout", vec![json!(cb_c), json!(0)]).unwrap_err();
+    assert_eq!(err["code"], json!(ERR_MISC), "{err}");
+    assert_eq!(err["message"], json!(expected), "{err}");
+    let (st, body) = rest_text(
+        ctx,
+        &format!("/rest/getutxos/checkmempool/{cb_c}-0.json"),
+        "",
+    );
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains(expected), "{body}");
+}
+
+fn assert_utxo_settle_and_head_lag_guards(ctx: &RpcContext, hash_c: &str, cb_c: &str) {
+    let drained = ctx.query.head_drain_fk();
+    ctx.query
+        .head_drain_fk
+        .store(0, std::sync::atomic::Ordering::Release);
+    assert_utxo_busy_rpc_and_rest(ctx, cb_c, "chain view moved");
+    ctx.query
+        .head_drain_fk
+        .store(drained, std::sync::atomic::Ordering::Release);
+    let after_drain = dispatch(ctx, "gettxout", vec![json!(cb_c), json!(0)]).unwrap();
+    assert_eq!(after_drain["bestblock"], json!(hash_c), "{after_drain}");
+
+    let mp = ctx.mempool.as_deref().expect("mempool attached");
+    let cb3_txid = height_coinbase_txid(ctx, 3);
+    let cb3_val = generated_coinbase_value(ctx, 3);
+    let (spend3_hex, _) =
+        spend_generated_coinbase(ctx, 3, cb3_val - 1_500, ScriptBuf::from_bytes(vec![0x51]));
+    let waited = std::thread::scope(|scope| {
+        let hold = mp.template_hold();
+        let reader = scope.spawn(|| {
+            dispatch(
+                ctx,
+                "gettxout",
+                vec![json!(cb3_txid), json!(0), json!(true)],
+            )
+            .unwrap()
+        });
+        let t0 = std::time::Instant::now();
+        while mp.settle_waiters() == 0 && t0.elapsed() < std::time::Duration::from_secs(2) {
+            std::thread::yield_now();
+        }
+        assert!(mp.settle_waiters() > 0, "gettxout must wait on pool settle");
+        dispatch(ctx, "sendrawtransaction", vec![json!(spend3_hex)]).unwrap();
+        drop(hold);
+        reader.join().unwrap()
+    });
+    assert!(
+        waited.is_null(),
+        "gettxout must wait for template_hold settle before reading coin: {waited}"
+    );
+
+    after_next_gettxout_fk_lookup(|ctx: &RpcContext| {
+        let _hold = ctx.mempool.as_deref().unwrap().template_hold();
+    });
+    let after_settle_bump = dispatch(ctx, "gettxout", vec![json!(cb_c), json!(0)]).unwrap();
+    assert_eq!(
+        after_settle_bump["bestblock"],
+        json!(hash_c),
+        "{after_settle_bump}"
+    );
+
+    mp.set_settle_wait_max(std::time::Duration::ZERO);
+    {
+        let _hold = mp.template_hold();
+        assert_utxo_busy_rpc_and_rest(ctx, cb_c, "chain view moved");
+    }
+    mp.set_settle_wait_max(rbitcoin_net::SETTLE_WAIT_MAX);
+    let after_hold = dispatch(ctx, "gettxout", vec![json!(cb_c), json!(0)]).unwrap();
+    assert_eq!(after_hold["bestblock"], json!(hash_c), "{after_hold}");
+}
+
+fn assert_gettxout_stable_and_view_guards(
+    ctx: &RpcContext,
+    txid: &str,
+    cb2_txid: &str,
+    hash_c: &str,
+    cb_c: &str,
+) {
+    let confirmed_tx = dispatch(ctx, "gettxout", vec![json!(txid), json!(0)]).unwrap();
+    assert_eq!(confirmed_tx["bestblock"], json!(hash_c), "{confirmed_tx}");
+    assert!(
+        confirmed_tx["confirmations"].as_u64().unwrap() >= 2,
+        "{confirmed_tx}"
+    );
+    assert_eq!(confirmed_tx["coinbase"], json!(false), "{confirmed_tx}");
+    for (label, args) in [
+        ("confirmed OP_RETURN", vec![json!(txid), json!(1)]),
+        ("OOB vout", vec![json!(txid), json!(99)]),
+        (
+            "confirmed spent coin",
+            vec![json!(cb2_txid), json!(0), json!(false)],
+        ),
+        (
+            "genesis coinbase",
+            vec![json!(height_coinbase_txid(ctx, 0)), json!(0)],
+        ),
+    ] {
+        let out = dispatch(ctx, "gettxout", args).unwrap();
+        assert!(out.is_null(), "{label} must be null: {out}");
+    }
+
+    {
+        let _hold = ctx.query.store().hold_utxo_view();
+        assert_utxo_busy_rpc_and_rest(ctx, cb_c, "chain view moved");
+    }
+    let pending_token = ctx
+        .query
+        .store()
+        .note_spend_annotate_pending(tip_height_u32(ctx));
+    assert_utxo_busy_rpc_and_rest(ctx, cb_c, "spend annotations pending");
+    ctx.query
+        .store()
+        .clear_spend_annotate_pending(pending_token);
+    let after_clear = dispatch(ctx, "gettxout", vec![json!(cb_c), json!(0)]).unwrap();
+    assert_eq!(after_clear["bestblock"], json!(hash_c), "{after_clear}");
+    assert_eq!(after_clear["confirmations"], json!(1), "{after_clear}");
+
+    assert_utxo_settle_and_head_lag_guards(ctx, hash_c, cb_c);
+
+    let (empty_ctx, empty_dir) = ctx_empty();
+    assert!(
+        dispatch(&empty_ctx, "gettxout", vec![json!(cb_c), json!(0)])
+            .unwrap()
+            .is_null(),
+        "empty store gettxout must return null"
+    );
+    let (st, body) = rest_text(&empty_ctx, &format!("/rest/getutxos/{cb_c}-0.json"), "");
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body.contains("no tip"), "{body}");
+    let _ = std::fs::remove_dir_all(&empty_dir);
+}
+
+#[test]
+fn gettxout_reorg_after_fk_lookup_does_not_return_orphaned_coin() {
+    let (ctx, dir, _hub) = ctx_from_mature_pad(300_000_000);
+    assert_gettxout_orphaned_coinbase_reorg(&ctx);
+    let txid = assert_gettxout_non_coinbase_reorg(&ctx);
+    let (cb2_txid, hash_c, cb_c) = assert_gettxout_mempool_spend_and_restore(&ctx);
+    assert_gettxout_stable_and_view_guards(&ctx, &txid, &cb2_txid, &hash_c, &cb_c);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn rest_getutxos_json(ctx: &RpcContext, path: &str) -> serde_json::Value {
+    let (st, body) = rest_text(ctx, path, "");
+    assert_eq!(st, StatusCode::OK, "{path}: {body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+fn assert_rest_getutxos_reorg_cases(ctx: &RpcContext) {
+    let cb1_txid = height_coinbase_txid(ctx, 1);
+    let cb1_val = generated_coinbase_value(ctx, 1);
+    let (spend1_hex, _) =
+        spend_generated_coinbase(ctx, 1, cb1_val - 1_500, ScriptBuf::from_bytes(vec![0x51]));
+    let hash_a = mine_one(ctx, "raw(51)");
+    let height_a = tip_height_u32(ctx);
+    let cb_a = block_coinbase_txid(ctx, &hash_a);
+    let target = hash_a.clone();
+    before_next_utxo_batch_continue(move |ctx: &RpcContext| {
+        dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
+        dispatch(
+            ctx,
+            "generateblock",
+            vec![json!("raw(52)"), json!([spend1_hex])],
+        )
+        .unwrap();
+    });
+    let got = rest_getutxos_json(ctx, &format!("/rest/getutxos/{cb_a}-0/{cb1_txid}-0.json"));
+    assert_eq!(got["chainHeight"], json!(height_a), "{got}");
+    assert_eq!(got["chaintipHash"], json!(tip_hash_str(ctx)), "{got}");
+    assert_eq!(got["bitmap"], json!("00"), "{got}");
+    assert_eq!(got["utxos"], json!([]), "{got}");
+
+    let cb2_txid = height_coinbase_txid(ctx, 2);
+    let hash_a2 = mine_one(ctx, "raw(53)");
+    let height_a2 = tip_height_u32(ctx);
+    let cb_a2 = block_coinbase_txid(ctx, &hash_a2);
+    let target = hash_a2.clone();
+    before_next_utxo_batch_continue(move |ctx: &RpcContext| {
+        let _ = replace_tip(ctx, &target, "raw(54)");
+    });
+    let got = rest_getutxos_json(ctx, &format!("/rest/getutxos/{cb2_txid}-0/{cb_a2}-0.json"));
+    assert_eq!(got["chainHeight"], json!(height_a2), "{got}");
+    assert_eq!(got["chaintipHash"], json!(tip_hash_str(ctx)), "{got}");
+    assert_eq!(got["bitmap"], json!("10"), "{got}");
+    assert_eq!(got["utxos"].as_array().unwrap().len(), 1, "{got}");
+    assert_eq!(got["utxos"][0]["height"], json!(2), "{got}");
+}
+
+fn assert_rest_getutxos_tip_advance_cases(ctx: &RpcContext) -> (u32, String, String) {
+    let (tx3_hex, tx3_txid) = coinbase_spend_with_op_return(ctx, 3);
+    let hash_d = dispatch(
+        ctx,
+        "generateblock",
+        vec![json!("raw(55)"), json!([tx3_hex])],
+    )
+    .unwrap()["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let height_d = tip_height_u32(ctx);
+    let cb_d = block_coinbase_txid(ctx, &hash_d);
+    before_next_utxo_batch_continue(|ctx: &RpcContext| {
+        let _ = mine_one(ctx, "raw(56)");
+        let _ = mine_one(ctx, "raw(57)");
+    });
+    let got = rest_getutxos_json(ctx, &format!("/rest/getutxos/{cb_d}-0/{tx3_txid}-0.json"));
+    assert_eq!(got["chainHeight"], json!(height_d + 2), "{got}");
+    assert_eq!(got["chaintipHash"], json!(tip_hash_str(ctx)), "{got}");
+    assert_eq!(got["bitmap"], json!("11"), "{got}");
+    assert_eq!(got["utxos"][0]["height"], json!(height_d), "{got}");
+    assert_eq!(
+        got["utxos"][1]["height"],
+        json!(height_d),
+        "mid-batch tip advance must not skew creation height: {got}"
+    );
+
+    let cb4_txid = height_coinbase_txid(ctx, 4);
+    let cb4_val = generated_coinbase_value(ctx, 4);
+    let (spend4_hex, _) =
+        spend_generated_coinbase(ctx, 4, cb4_val - 1_500, ScriptBuf::from_bytes(vec![0x51]));
+    before_next_utxo_batch_continue(move |ctx: &RpcContext| {
+        dispatch(
+            ctx,
+            "generateblock",
+            vec![json!("raw(58)"), json!([spend4_hex])],
+        )
+        .unwrap();
+    });
+    let got = rest_getutxos_json(ctx, &format!("/rest/getutxos/{cb_d}-0/{cb4_txid}-0.json"));
+    assert_eq!(got["chainHeight"], json!(tip_height_u32(ctx)), "{got}");
+    assert_eq!(got["chaintipHash"], json!(tip_hash_str(ctx)), "{got}");
+    assert_eq!(got["bitmap"], json!("10"), "{got}");
+    assert_eq!(got["utxos"][0]["height"], json!(height_d), "{got}");
+    (height_d, cb_d, tx3_txid)
+}
+
+fn assert_rest_getutxos_checkmempool_and_stable(
+    ctx: &RpcContext,
+    height_d: u32,
+    cb_d: &str,
+    tx3_txid: &str,
+) {
+    let cb5_txid = height_coinbase_txid(ctx, 5);
+    let cb5_val = generated_coinbase_value(ctx, 5);
+    let (spend5_hex, spend5_tx) =
+        spend_generated_coinbase(ctx, 5, cb5_val - 1_500, ScriptBuf::from_bytes(vec![0x51]));
+    let m_txid = spend5_tx.compute_txid().to_string();
+    dispatch(ctx, "sendrawtransaction", vec![json!(spend5_hex)]).unwrap();
+    before_next_utxo_batch_continue(|ctx: &RpcContext| {
+        let _ = mine_one(ctx, "raw(59)");
+    });
+    let got = rest_getutxos_json(
+        ctx,
+        &format!("/rest/getutxos/checkmempool/{cb_d}-0/{m_txid}-0/{cb5_txid}-0.json"),
+    );
+    let mined_h = tip_height_u32(ctx);
+    assert_eq!(got["chainHeight"], json!(mined_h), "{got}");
+    assert_eq!(got["chaintipHash"], json!(tip_hash_str(ctx)), "{got}");
+    assert_eq!(got["bitmap"], json!("110"), "{got}");
+    assert_eq!(got["utxos"][0]["height"], json!(height_d), "{got}");
+    assert_eq!(got["utxos"][1]["height"], json!(mined_h), "{got}");
+
+    let cb6_val = generated_coinbase_value(ctx, 6);
+    let (tx6_hex, tx6) =
+        spend_generated_coinbase(ctx, 6, cb6_val - 1_500, ScriptBuf::from_bytes(vec![0x51]));
+    let tx6_id = tx6.compute_txid().to_string();
+    let hash_a6 = dispatch(
+        ctx,
+        "generateblock",
+        vec![json!("raw(60)"), json!([tx6_hex])],
+    )
+    .unwrap()["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cb_a6 = block_coinbase_txid(ctx, &hash_a6);
+    let target = hash_a6.clone();
+    before_next_utxo_batch_continue(move |ctx: &RpcContext| {
+        dispatch(ctx, "invalidateblock", vec![json!(target)]).unwrap();
+        dispatch(ctx, "generateblock", vec![json!("raw(61)"), json!([])]).unwrap();
+    });
+    let got = rest_getutxos_json(
+        ctx,
+        &format!("/rest/getutxos/checkmempool/{tx6_id}-0/{cb_a6}-0.json"),
+    );
+    assert_eq!(got["chaintipHash"], json!(tip_hash_str(ctx)), "{got}");
+    assert_eq!(got["bitmap"], json!("10"), "{got}");
+    assert_eq!(got["utxos"].as_array().unwrap().len(), 1, "{got}");
+    assert_eq!(got["utxos"][0]["height"], json!(MEMPOOL_HEIGHT), "{got}");
+
+    let got = rest_getutxos_json(
+        ctx,
+        &format!("/rest/getutxos/checkmempool/{cb_d}-0/{cb5_txid}-0/{tx6_id}-0/{tx3_txid}-1.json"),
+    );
+    assert_eq!(got["chainHeight"], json!(tip_height_u32(ctx)), "{got}");
+    assert_eq!(got["chaintipHash"], json!(tip_hash_str(ctx)), "{got}");
+    assert_eq!(got["bitmap"], json!("1010"), "{got}");
+    assert_eq!(got["utxos"][0]["height"], json!(height_d), "{got}");
+    assert_eq!(got["utxos"][1]["height"], json!(MEMPOOL_HEIGHT), "{got}");
+
+    for bad in [
+        "/rest/getutxos/not-a-vout.json",
+        "/rest/getutxos/no_dash.json",
+        "/rest/getutxos/abcd-0.json",
+    ] {
+        let (st, _) = rest_text(ctx, bad, "");
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
+
+#[test]
+fn rest_getutxos_shares_one_pinned_tip_across_reorgs_and_tip_advances() {
+    let (ctx, dir, _hub) = ctx_from_mature_pad(300_000_000);
+    assert_rest_getutxos_reorg_cases(&ctx);
+    let (height_d, cb_d, tx3_txid) = assert_rest_getutxos_tip_advance_cases(&ctx);
+    assert_rest_getutxos_checkmempool_and_stable(&ctx, height_d, &cb_d, &tx3_txid);
     let _ = std::fs::remove_dir_all(&dir);
 }

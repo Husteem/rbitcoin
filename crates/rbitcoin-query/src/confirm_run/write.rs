@@ -559,8 +559,10 @@ pub fn finish_post_commit_hashes(
     query: &Query,
     items: &[(u32, [u8; 32])],
 ) -> Result<(), ConfirmError> {
+    let pending_token = query.store().spend_annotate_token();
+    let pending_height = query.store().spend_annotate_pending();
     let queued = query.store().txs.take_pending_queued();
-    if queued.is_empty() && !query.spend_index_enabled() {
+    if queued.is_empty() && !query.spend_index_enabled() && pending_height.is_none() {
         return Ok(());
     }
     let drain_max_fk = queued.iter().filter_map(|(_, fk)| fk.get()).max();
@@ -615,6 +617,15 @@ pub fn finish_post_commit_hashes(
         }
     } else {
         annotate_res?;
+    }
+    if let Some(pending_h) = pending_height {
+        let covers_start = items.first().is_some_and(|&(h, _)| h <= pending_h);
+        let covers_tip = items
+            .last()
+            .is_some_and(|&(h, _)| query.tip_height().is_some_and(|tip| h >= tip.0));
+        if covers_start && covers_tip {
+            query.store().clear_spend_annotate_pending(pending_token);
+        }
     }
     Ok(())
 }

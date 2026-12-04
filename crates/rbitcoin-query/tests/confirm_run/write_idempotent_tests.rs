@@ -3750,8 +3750,14 @@ fn datadir_hdd_submits_head_after_annotate() {
 
         let txid = b1.txdata[0].compute_txid().to_byte_array();
         q.store().txs.head_note_pending(&[(txid, Fk(2))]);
+        let _ = q.store().note_spend_annotate_pending(1);
         spindle_trace_arm();
         finish_post_commit_hashes(&q, &[(1, b1.block_hash().to_byte_array())]).expect("finish");
+        assert_eq!(
+            q.store().spend_annotate_pending(),
+            None,
+            "finish_post_commit_hashes must clear spend_annotate_pending once it covers tip"
+        );
         assert_spindle_schedule(&spindle_trace_snapshot(), hdd, false);
         spindle_trace_clear();
         let _ = std::fs::remove_dir_all(&path);
