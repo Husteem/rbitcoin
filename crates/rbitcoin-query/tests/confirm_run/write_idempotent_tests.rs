@@ -3747,12 +3747,141 @@ fn datadir_hdd_submits_head_after_annotate() {
         confirm_write_phase(&q, &params, Milestone::NONE, ok.batch).expect("write");
         assert_spindle_schedule(&spindle_trace_snapshot(), hdd, true);
 
+        let _ = q.store().note_spend_annotate_pending(1);
+        finish_post_commit_hashes(&q, &[(1, [0xee; 32])]).expect("stale finish");
+        assert_eq!(
+            q.store().spend_annotate_pending(),
+            Some(1),
+            "a stale hash must not clear spend_annotate_pending"
+        );
         let txid = b1.txdata[0].compute_txid().to_byte_array();
         q.store().txs.head_note_pending(&[(txid, Fk(2))]);
         spindle_trace_arm();
         finish_post_commit_hashes(&q, &[(1, b1.block_hash().to_byte_array())]).expect("finish");
+        assert_eq!(
+            q.store().spend_annotate_pending(),
+            None,
+            "finish_post_commit_hashes must clear spend_annotate_pending once it covers tip"
+        );
         assert_spindle_schedule(&spindle_trace_snapshot(), hdd, false);
         spindle_trace_clear();
+        if !hdd {
+            assert_annotate_pending_spends_requires_active_header_txs(&q, &params, &b1);
+        }
         let _ = std::fs::remove_dir_all(&path);
     }
+}
+
+fn assert_annotate_pending_spends_requires_active_header_txs(
+    q: &rbitcoin_query::Query,
+    params: &ChainParams,
+    b1: &bitcoin::Block,
+) {
+    use bitcoin::hashes::Hash;
+    use rbitcoin_primitives::Height;
+    use rbitcoin_query::chain_view::forget_height_of_hash_on_call;
+    use rbitcoin_query::confirm_run::write::{annotate_pending_spends, rewrite_spend_heights};
+    use rbitcoin_query::confirm_run::{
+        confirm_scripts_phase, confirm_wire_load_from_plan, confirm_wire_lookup_stamp,
+        confirm_write_phase, ScriptPreverified,
+    };
+    use rbitcoin_query::ConfirmError;
+    use rbitcoin_store::{ClassCWrite, HeaderRecord, StoreError};
+    use std::sync::Arc;
+
+    let b2 = rbitcoin_consensus::mine_empty_regtest(b1.block_hash(), b1.header.time + 600, 2);
+    let items2 = [(Height(2), Arc::new(b2.clone()), None)];
+    let stamped2 =
+        confirm_wire_lookup_stamp(q, params, Milestone::NONE, &items2, None).expect("stamp b2");
+    let mat2 = confirm_wire_load_from_plan(
+        q,
+        params,
+        Milestone::NONE,
+        stamped2,
+        None,
+        &ScriptPreverified::new(),
+    )
+    .expect("load b2");
+    let ok2 = confirm_scripts_phase(mat2.batch).expect("scripts b2");
+
+    let _ = q.store().note_spend_annotate_pending(1);
+    forget_height_of_hash_on_call(1);
+    let stale = confirm_write_phase(q, params, Milestone::NONE, ok2.batch).unwrap_err();
+    assert!(
+        matches!(stale, ConfirmError::Store(StoreError::Stale(_))),
+        "inactive pending replay must stop confirm_write_phase with Stale: {stale}"
+    );
+    assert_eq!(
+        q.tip_height(),
+        Some(Height(1)),
+        "confirm_write_phase must not advance tip after an incomplete pending replay"
+    );
+    assert_eq!(
+        q.store().spend_annotate_pending(),
+        Some(1),
+        "confirm_write_phase must keep the marker when pending replay skips an inactive height"
+    );
+    annotate_pending_spends(q).expect("complete replay clears");
+    assert_eq!(q.store().spend_annotate_pending(), None);
+
+    let durable_before = q.store().spend_annotated_through().unwrap();
+    forget_height_of_hash_on_call(1);
+    let skipped = rewrite_spend_heights(q, 0, 1).unwrap_err();
+    assert!(
+        skipped
+            .to_string()
+            .contains("spend replay skipped active height"),
+        "{skipped}"
+    );
+    assert_eq!(
+        q.store().spend_annotated_through().unwrap(),
+        durable_before,
+        "a skipped height must return before checkpointing or advancing the spend marker"
+    );
+
+    let (hfk1, _) = q
+        .get_header_by_hash(&b1.block_hash().to_byte_array())
+        .unwrap()
+        .expect("connected height 1 header");
+    let hdr2 = HeaderRecord {
+        prev_fk: hfk1,
+        version: b2.header.version.to_consensus(),
+        timestamp: b2.header.time,
+        bits: b2.header.bits.to_consensus(),
+        nonce: b2.header.nonce,
+        merkle_root: b2.header.merkle_root.to_byte_array(),
+        hash: b2.block_hash().to_byte_array(),
+        size: 0,
+        weight: 0,
+    };
+    let hfk2 = q
+        .ensure_header(&hdr2)
+        .expect("insert header without header_txs");
+    let write = ClassCWrite::for_test();
+    q.store()
+        .confirmed
+        .set_many(&write, &[(Height(2), hfk2)])
+        .expect("publish height 2 without header_txs");
+    let _ = q.store().note_spend_annotate_pending(2);
+    let drain_fk = q.head_drain_fk().saturating_add(1);
+    q.store()
+        .txs
+        .head_note_pending(&[([0x44; 32], rbitcoin_primitives::Fk(drain_fk))]);
+    let corrupt = annotate_pending_spends(q).unwrap_err();
+    assert!(
+        corrupt
+            .to_string()
+            .contains("spend replay missing header_txs"),
+        "{corrupt}"
+    );
+    assert_eq!(
+        q.head_drain_fk(),
+        drain_fk,
+        "a succeeded head drain must publish head_drain_fk even when annotation errors"
+    );
+    assert_eq!(
+        q.store().spend_annotate_pending(),
+        Some(2),
+        "missing header_txs must fail closed and retain spend_annotate_pending"
+    );
 }

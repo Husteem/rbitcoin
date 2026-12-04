@@ -505,6 +505,20 @@ pub fn tx(ctx: &RpcContext, fmt: RestFmt, txid: &str) -> Result<RestReply, RestR
     }
 }
 
+fn parse_utxo_specs(specs: &[&str]) -> Result<Vec<([u8; 32], u32)>, RestReply> {
+    let mut outpoints = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let (txid, n) = spec
+            .rsplit_once('-')
+            .ok_or_else(|| err(axum::http::StatusCode::BAD_REQUEST, "Parse error"))?;
+        let n: u32 = n
+            .parse()
+            .map_err(|_| err(axum::http::StatusCode::BAD_REQUEST, "Parse error"))?;
+        outpoints.push((parse_hash(txid)?, n));
+    }
+    Ok(outpoints)
+}
+
 #[doc(hidden)]
 pub fn getutxos(ctx: &RpcContext, fmt: RestFmt, param: &str) -> Result<RestReply, RestReply> {
     if fmt != RestFmt::Json {
@@ -547,45 +561,35 @@ pub fn getutxos(ctx: &RpcContext, fmt: RestFmt, param: &str) -> Result<RestReply
             ),
         ));
     }
-    let (tip_hash, tip_height) = tip_hash_height(ctx)?;
-    let mut bitmap = String::new();
+    let outpoints = parse_utxo_specs(&specs)?;
+    let batch = match chain::lookup_utxos_pinned(ctx, &outpoints, check_mempool) {
+        Ok(batch) => batch,
+        Err(chain::UtxoLookupError::Empty) => {
+            return Err(err(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "no tip"));
+        }
+        Err(chain::UtxoLookupError::Busy(msg)) => {
+            return Err(err(axum::http::StatusCode::SERVICE_UNAVAILABLE, msg));
+        }
+        Err(chain::UtxoLookupError::Rpc(e)) => return Err(rpc_to_rest(e)),
+    };
+    let net = rpc_btc_network(ctx.network);
+    let mut bitmap = String::with_capacity(batch.coins.len());
     let mut utxos = Vec::new();
-    for spec in specs {
-        let (txid, n) = spec
-            .rsplit_once('-')
-            .ok_or_else(|| err(axum::http::StatusCode::BAD_REQUEST, "Parse error"))?;
-        let n: u32 = n
-            .parse()
-            .map_err(|_| err(axum::http::StatusCode::BAD_REQUEST, "Parse error"))?;
-        let _ = parse_hash(txid)?;
-        let mut named = serde_json::Map::new();
-        named.insert("txid".into(), json!(txid));
-        named.insert("n".into(), json!(n));
-        named.insert("include_mempool".into(), json!(check_mempool));
-        let coin = gettxout(ctx, &RpcParams::named(named))?;
-        if coin.is_null() {
+    for coin in batch.coins {
+        let Some(coin) = coin else {
             bitmap.push('0');
             continue;
-        }
-        bitmap.push('1');
-        let confs = coin
-            .get("confirmations")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
-        let height = if confs == 0 {
-            MEMPOOL_HEIGHT
-        } else {
-            tip_height.saturating_add(1).saturating_sub(confs)
         };
+        bitmap.push('1');
         utxos.push(json!({
-            "height": height,
-            "value": coin.get("value").cloned().unwrap_or(Value::Null),
-            "scriptPubKey": coin.get("scriptPubKey").cloned().unwrap_or(Value::Null),
+            "height": coin.height.unwrap_or(MEMPOOL_HEIGHT),
+            "value": sat_btc_json(coin.value as i64),
+            "scriptPubKey": script_pubkey_json(&coin.script, net),
         }));
     }
     Ok(json_body(json!({
-        "chainHeight": tip_height,
-        "chaintipHash": tip_hash,
+        "chainHeight": batch.view.height.0,
+        "chaintipHash": hash_hex_display(&batch.view.hash),
         "bitmap": bitmap,
         "utxos": utxos,
     })))

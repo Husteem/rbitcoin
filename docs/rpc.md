@@ -531,7 +531,7 @@ A leftover still live in the hub (IBD / `-blocksonly`) uses the connected path, 
 
 The genesis coinbase output is `null` (Core never adds it to the coins view). So is a confirmed unspendable output: a leading `OP_RETURN` (including the witness commitment) or a script over 10,000 bytes. A mempool output spent by another mempool tx is `null`.
 
-An unspent mempool output is listed. REST `getutxos` follows.
+An unspent mempool output is listed. REST `getutxos` follows. Both `gettxout` and REST `getutxos` pin one tip view and mempool settlement generation across membership, spentness, the mempool overlay, and the returned `bestblock` / `chaintipHash`, sampling up to 8 times if the tip, mempool settlement, or spend annotations are in flight, and failing with `-1` (HTTP `503` on REST) if they do not settle.
 
 ### `gettxoutsetinfo`
 

@@ -138,6 +138,34 @@ impl ChainView {
     }
 }
 
+/// Published tip paired with disconnect and UTXO-publish generations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UtxoView {
+    pub chain: ChainView,
+    reorg_gen: u64,
+    utxo_stamp: u64,
+}
+
+/// Result of sampling a consistent confirmed UTXO view at the current tip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UtxoViewSample {
+    Empty,
+    Ready(UtxoView),
+    Busy,
+    AnnotationsPending,
+}
+
+impl UtxoView {
+    /// True while the tip, confirmed header, disconnect generation, and UTXO
+    /// publish stamp are all unchanged.
+    pub fn still_current(&self, query: &Query) -> Result<bool, QueryError> {
+        Ok(self.chain.still_live(query)?
+            && query.tip_height() == Some(self.chain.height)
+            && query.store.spend_reorg_generation() == self.reorg_gen
+            && query.store.utxo_view_stamp() == Some(self.utxo_stamp))
+    }
+}
+
 /// Which published prefix a confirmed-tx read pins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChainViewKind {
@@ -146,6 +174,39 @@ pub enum ChainViewKind {
 }
 
 impl Query {
+    /// Capture the current tip and its UTXO consistency stamps without locking.
+    pub fn sample_utxo_view(&self) -> Result<UtxoViewSample, QueryError> {
+        let reorg_gen = self.store.spend_reorg_generation();
+        let Some(utxo_stamp) = self.store.utxo_view_stamp() else {
+            return Ok(UtxoViewSample::Busy);
+        };
+        let Some(height) = self.tip_height() else {
+            return Ok(UtxoViewSample::Empty);
+        };
+        let Some((header_fk, rec)) = self.header_at_height(height)? else {
+            return Ok(UtxoViewSample::Busy);
+        };
+        if self
+            .store
+            .spend_annotate_pending()
+            .is_some_and(|pending| pending <= height.0)
+        {
+            return Ok(UtxoViewSample::AnnotationsPending);
+        }
+        if self.tx_index_enabled() && !self.head_covers_fence() {
+            return Ok(UtxoViewSample::Busy);
+        }
+        Ok(UtxoViewSample::Ready(UtxoView {
+            chain: ChainView {
+                height,
+                hash: rec.hash,
+                header_fk,
+            },
+            reorg_gen,
+            utxo_stamp,
+        }))
+    }
+
     /// Capture the published tip as a [`ChainView`], or `None` if the chain is empty.
     pub fn pin_chain_view(&self) -> Result<Option<ChainView>, QueryError> {
         let Some(height) = self.tip_height() else {

@@ -500,7 +500,7 @@ pub use batch_parents::{
 };
 pub use block_filter::{basic_filter_from_scripts, basic_filter_of};
 pub use catchup::IndexMode;
-pub use chain_view::{header_lookup_count, ChainView, ChainViewKind, SlotsAround};
+pub use chain_view::{header_lookup_count, ChainView, ChainViewKind, SlotsAround, UtxoViewSample};
 pub use confirm_load::SpendEdges;
 pub use connect::{spawn_sh_writebehind, ConfirmPrepared};
 pub use in_flight::InFlight;
@@ -3175,6 +3175,20 @@ impl Query {
         self.lookup_tx_fk(txid)
     }
 
+    /// Connected instance and its fence height at or below `max_height`.
+    pub fn tx_fk_height_by_txid_at(
+        &self,
+        txid: &[u8; 32],
+        max_height: u32,
+    ) -> Result<Option<(Fk, u32)>, QueryError> {
+        if self.tx_index_enabled() {
+            return self
+                .store
+                .get_fk_by_txid_tip_height_at(txid, Some(max_height));
+        }
+        Ok(None)
+    }
+
     /// Confirm / spentness / block proposal: connected instance only (height
     /// fence Some).
     pub fn tx_fk_by_txid_tip(&self, txid: &[u8; 32]) -> Result<Option<Fk>, QueryError> {
@@ -3420,6 +3434,17 @@ impl Query {
         tip: Option<u32>,
     ) -> Result<bool, QueryError> {
         self.store.has_confirmed_strong_spender_at(txid, vout, tip)
+    }
+
+    /// Spentness of a resolved create `fk` as of a confirmed height (`None` = empty chain).
+    pub fn is_outpoint_spent_at_fk(
+        &self,
+        create_fk: Fk,
+        vout: u32,
+        tip: Option<u32>,
+    ) -> Result<bool, QueryError> {
+        self.store
+            .has_confirmed_strong_spender_create_at(create_fk, vout, None, tip)
     }
 
     /// Unspent subset of vouts on a create (batch; store uses tx.idx when needed).

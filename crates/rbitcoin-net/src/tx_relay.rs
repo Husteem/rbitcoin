@@ -703,6 +703,12 @@ impl QueryUtxoProvider<'_> {
     }
 }
 
+/// Mempool overlay state for one outpoint, sampled under one pool read lock.
+pub enum MempoolOutpoint {
+    Spent,
+    Unspent(Option<TxOut>),
+}
+
 /// Cap for Esplora `/mempool/recent` (newest accepts, process-local).
 pub const MEMPOOL_RECENT_CAP: usize = 32;
 
@@ -8407,6 +8413,22 @@ impl MempoolHub {
     /// True if a live mempool tx spends `op` (RBF conflict map; no body load).
     pub fn spends_outpoint(&self, op: &OutPoint) -> bool {
         self.lock_read().graph.conflict_txid(op).is_some()
+    }
+
+    /// Mempool spentness and unspent output for each outpoint under one read lock.
+    pub fn outpoint_overlays(&self, ops: &[OutPoint]) -> Vec<MempoolOutpoint> {
+        let g = self.lock_read();
+        ops.iter()
+            .map(|op| {
+                if g.graph.conflict_txid(op).is_some() {
+                    return MempoolOutpoint::Spent;
+                }
+                let out = g
+                    .get_tx(&op.txid)
+                    .and_then(|tx| tx.output.get(op.vout as usize).cloned());
+                MempoolOutpoint::Unspent(out)
+            })
+            .collect()
     }
 
     /// Outpoints spent by any live mempool transaction (confirmed or mempool parents).
