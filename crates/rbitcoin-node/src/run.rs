@@ -1194,9 +1194,10 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     );
 
     // Still enter tip-follow when work is below `--min-chain-work` so later
-    // blocks can raise the tip. Relay / getheaders stay gated on the hub floor.
-    if catch_up.is_complete() && !tip_meets_min_work(&config, &node.hub) {
-        info!("ibd: tip work below --min-chain-work — following without relay");
+    // blocks can raise the tip. Relay, getheaders, and wallet listeners stay
+    // gated on the hub floor.
+    if catch_up.is_complete() && !node.hub.meets_minimum_chain_work() {
+        info!("ibd: tip work below --min-chain-work — following without relay; wallet listeners stay down");
     }
 
     // tip_follow_ready ≠ sh_tip_ready: follow/relay do not wait on SH materialize.
@@ -1503,6 +1504,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 i2p_wallet.extend(
                     shutdown.or_fail(
                         wallet_i2p_forward(
+                            &shutdown,
                             addr,
                             &config,
                             WalletListener::Electrum,
@@ -1516,6 +1518,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 i2p_wallet.extend(
                     shutdown.or_fail(
                         wallet_i2p_forward(
+                            &shutdown,
                             addr,
                             &config,
                             WalletListener::Esplora,
@@ -1578,14 +1581,17 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 }
             }
 
-            // A durable head can lag `include_hwm` at tip entry. Electrum stays
-            // down until write-behind covers the tip, then this same process binds.
-            let electrum_due =
-                config.shindex && config.listen.electrum.is_some() && electrum_handles.is_empty();
-            let esplora_due =
-                config.shindex && config.listen.esplora.is_some() && esplora_handles.is_empty();
-            if (electrum_due || esplora_due) && node.hub.query.sh_is_tip_ready() {
-                let mut bound_now = false;
+            // Electrum and Esplora stay down until `--min-chain-work` is met
+            // and (with `--sh-index`) write-behind covers the tip.
+            let electrum_due = config.listen.electrum.is_some() && electrum_handles.is_empty();
+            let esplora_due = config.listen.esplora.is_some() && esplora_handles.is_empty();
+            if (electrum_due || esplora_due)
+                && wallet_listeners_ready(&node.hub, || {
+                    !config.shindex || node.hub.query.sh_is_tip_ready()
+                })
+            {
+                let mut electrum_bound = None;
+                let mut esplora_bound = None;
                 if electrum_due {
                     let (handles, bridge, onion) = shutdown.or_fail(
                         start_electrum_if_ready(
@@ -1603,37 +1609,9 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                         )
                         .await,
                     );
-                    if let (Some(ctl), Some(h)) = (tor_ctl.as_ref(), handles.first()) {
-                        shutdown.or_fail(
-                            add_wallet_onion(
-                                &shutdown,
-                                &config,
-                                ctl,
-                                WalletListener::Electrum,
-                                h.local_addr,
-                                Some(Arc::clone(&onion)),
-                            )
-                            .await,
-                        );
-                    }
-                    if let Some(addr) = config.listen.i2p_sam {
-                        if let Some(h) = handles.first() {
-                            i2p_wallet.extend(
-                                shutdown.or_fail(
-                                    wallet_i2p_forward(
-                                        addr,
-                                        &config,
-                                        WalletListener::Electrum,
-                                        h.local_addr.port(),
-                                    )
-                                    .await,
-                                ),
-                            );
-                        }
-                    }
                     if let Some(h) = handles.first() {
-                        bound_now = true;
                         publish_listener_addr(config.datadir.path(), "electrum", h.local_addr);
+                        electrum_bound = Some((h.local_addr, onion));
                     }
                     electrum_bridge = bridge;
                     electrum_handles = handles;
@@ -1655,42 +1633,72 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                         )
                         .await,
                     );
-                    if let (Some(ctl), Some(h)) = (tor_ctl.as_ref(), handles.first()) {
+                    if let Some(h) = handles.first() {
+                        publish_listener_addr(config.datadir.path(), "esplora", h.local_addr);
+                        esplora_bound = Some(h.local_addr);
+                    }
+                    esplora_handles = handles;
+                }
+                if electrum_bound.is_some() || esplora_bound.is_some() {
+                    info!("node: tip readiness met — wallet services bound");
+                }
+                if let Some(ctl) = tor_ctl.as_ref().filter(|_| !shutdown.requested()) {
+                    if let Some((addr, onion)) = electrum_bound.as_ref() {
+                        shutdown.or_fail(
+                            add_wallet_onion(
+                                &shutdown,
+                                &config,
+                                ctl,
+                                WalletListener::Electrum,
+                                *addr,
+                                Some(Arc::clone(onion)),
+                            )
+                            .await,
+                        );
+                    }
+                    if let Some(addr) = esplora_bound {
                         shutdown.or_fail(
                             add_wallet_onion(
                                 &shutdown,
                                 &config,
                                 ctl,
                                 WalletListener::Esplora,
-                                h.local_addr,
+                                addr,
                                 None,
                             )
                             .await,
                         );
                     }
-                    if let Some(addr) = config.listen.i2p_sam {
-                        if let Some(h) = handles.first() {
-                            i2p_wallet.extend(
-                                shutdown.or_fail(
-                                    wallet_i2p_forward(
-                                        addr,
-                                        &config,
-                                        WalletListener::Esplora,
-                                        h.local_addr.port(),
-                                    )
-                                    .await,
-                                ),
-                            );
-                        }
-                    }
-                    if let Some(h) = handles.first() {
-                        bound_now = true;
-                        publish_listener_addr(config.datadir.path(), "esplora", h.local_addr);
-                    }
-                    esplora_handles = handles;
                 }
-                if bound_now {
-                    info!("node: scripthash inclusion reached the tip — wallet services bound");
+                if let Some(sam) = config.listen.i2p_sam.filter(|_| !shutdown.requested()) {
+                    if let Some((addr, _)) = electrum_bound {
+                        i2p_wallet.extend(
+                            shutdown.or_fail(
+                                wallet_i2p_forward(
+                                    &shutdown,
+                                    sam,
+                                    &config,
+                                    WalletListener::Electrum,
+                                    addr.port(),
+                                )
+                                .await,
+                            ),
+                        );
+                    }
+                    if let Some(addr) = esplora_bound {
+                        i2p_wallet.extend(
+                            shutdown.or_fail(
+                                wallet_i2p_forward(
+                                    &shutdown,
+                                    sam,
+                                    &config,
+                                    WalletListener::Esplora,
+                                    addr.port(),
+                                )
+                                .await,
+                            ),
+                        );
+                    }
                 }
             }
 
@@ -3035,8 +3043,10 @@ async fn add_wallet_onion(
         .map(|_| ())
 }
 
-/// SAM `STREAM FORWARD` to a wallet listener. `None` when its I2P switch is off.
+/// SAM `STREAM FORWARD` to a wallet listener. `None` when its I2P switch is off
+/// or shutdown cancels the setup.
 async fn wallet_i2p_forward(
+    shutdown: &Shutdown,
     sam_addr: SocketAddr,
     config: &NodeConfig,
     listener: WalletListener,
@@ -3045,12 +3055,15 @@ async fn wallet_i2p_forward(
     if !listener.i2p(config) {
         return Ok(None);
     }
-    let sam =
-        start_i2p_named_forward(sam_addr, config.datadir.path(), listener.name(), port).await?;
-    Ok(Some(rbitcoin_net::I2pKeeper::spawn_wallet(
-        sam,
-        rbitcoin_net::I2pBackoff::CORE,
-    )))
+    Ok(shutdown
+        .run_until_cancelled(start_i2p_named_forward(
+            sam_addr,
+            config.datadir.path(),
+            listener.name(),
+            port,
+        ))
+        .await?
+        .map(|sam| rbitcoin_net::I2pKeeper::spawn_wallet(sam, rbitcoin_net::I2pBackoff::CORE)))
 }
 
 pub async fn start_i2p_named_forward(
@@ -3151,6 +3164,10 @@ pub async fn sync_tx_relay(
     Ok(())
 }
 
+fn wallet_listeners_ready(hub: &ChainHub, sh_tip_ready: impl FnOnce() -> bool) -> bool {
+    hub.meets_minimum_chain_work() && sh_tip_ready()
+}
+
 #[allow(clippy::too_many_arguments)] // call-site args stay unbundled
 pub async fn start_electrum_if_ready(
     sh_tip_ready: bool,
@@ -3176,7 +3193,7 @@ pub async fn start_electrum_if_ready(
     let Some(addr) = addr else {
         return Ok((Vec::new(), None, onion_tcp));
     };
-    if !sh_tip_ready || shutdown.requested() {
+    if !wallet_listeners_ready(hub, || sh_tip_ready) || shutdown.requested() {
         return Ok((Vec::new(), None, onion_tcp));
     }
     let q = hub.query.clone();
@@ -3240,7 +3257,7 @@ pub async fn start_esplora_if_ready(
     let Some(listen) = listen else {
         return Ok(Vec::new());
     };
-    if !sh_tip_ready || shutdown.requested() {
+    if !wallet_listeners_ready(&hub, || sh_tip_ready) || shutdown.requested() {
         return Ok(Vec::new());
     }
     let q = hub.query.clone();

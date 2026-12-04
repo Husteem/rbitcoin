@@ -4075,3 +4075,388 @@ fn diversity_pruning_protects_networks_sync_age_and_downloads() {
         );
     }
 }
+
+async fn http_get_body(addr: SocketAddr, path: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        text.split_once("\r\n\r\n")
+            .map(|(_, body)| body.to_string())
+            .unwrap_or(text)
+    })
+    .await
+    .unwrap_or_else(|_| panic!("HTTP GET {path} to {addr} timed out"))
+}
+
+async fn rpc_post(addr: SocketAddr, token: &str, body: &str) -> serde_json::Value {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        let (_, payload) = text.split_once("\r\n\r\n").expect("http response");
+        serde_json::from_str(payload).expect("jsonrpc body")
+    })
+    .await
+    .unwrap_or_else(|_| panic!("RPC POST to {addr} timed out: {body}"))
+}
+
+/// A node entering tip-follow below `--min-chain-work` keeps Electrum and
+/// Esplora unbound (with `--sh-index` off or on), then binds both automatically
+/// once new blocks raise tip work to the floor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_p2p_defers_wallet_listeners_until_tip_meets_min_chain_work() {
+    use bitcoin::hashes::{sha256, Hash};
+    use rbitcoin_esplora::server::EsploraListen;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpStream;
+
+    let electrum_sh = rbitcoin_electrum::electrum_scripthash_hex(&[0x51]);
+    let esplora_sh = rbitcoin_primitives::hex_encode(sha256::Hash::hash(&[0x51]).as_byte_array());
+    for shindex in [false, true] {
+        let dir = scratch_dir(&format!("wallet-minwork-sh-{shindex}"));
+        plant_regtest_genesis(&dir);
+        let mut floor = [0u8; 32];
+        floor[31] = 8;
+
+        let mut cfg = tiny_regtest(&dir);
+        cfg.listen.p2p = rbitcoin_node::config::P2pListen::Off;
+        cfg.listen.use_seeds = false;
+        cfg.listen.health = Some("127.0.0.1:0".parse().unwrap());
+        cfg.listen.electrum = Some("127.0.0.1:0".parse().unwrap());
+        cfg.listen.esplora = Some(EsploraListen::Tcp("127.0.0.1:0".parse().unwrap()));
+        cfg.rpc.listen = Some("127.0.0.1:0".parse().unwrap());
+        cfg.shindex = shindex;
+        cfg.minimum_chain_work = Some(floor);
+
+        let task = tokio::spawn(run_p2p(cfg));
+        let health = wait_published_listener(&dir, "health", Duration::from_secs(15)).await;
+        let rpc = wait_published_listener(&dir, "rpc", Duration::from_secs(15)).await;
+        let token = std::fs::read_to_string(dir.join("rpc.token"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let body = http_get_body(health, "/progress").await;
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            if v["phase"].as_str() == Some("following") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "shindex={shindex}: node never reached following phase: {v}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let _ = rpc_post(
+            rpc,
+            &token,
+            r#"{"id":1,"method":"generatetodescriptor","params":[2,"raw(51)"]}"#,
+        )
+        .await;
+        if shindex {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let idx = rpc_post(
+                    rpc,
+                    &token,
+                    r#"{"id":20,"method":"getindexinfo","params":[]}"#,
+                )
+                .await;
+                if idx["result"]["scripthashindex"]["synced"].as_bool() == Some(true)
+                    && idx["result"]["scripthashindex"]["best_block_height"].as_u64() == Some(2)
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "scripthashindex never synced to height 2: {idx}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        // Let at least two 50 ms tip-follow wakes run after tip 2 + SH sync so
+        // an ungated deferred bind would have bound before the negative check.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let info = rpc_post(
+            rpc,
+            &token,
+            r#"{"id":2,"method":"getblockchaininfo","params":[]}"#,
+        )
+        .await;
+        assert_eq!(info["result"]["blocks"].as_u64(), Some(2));
+        assert_eq!(info["result"]["initialblockdownload"].as_bool(), Some(true));
+        let readyz_below = http_get_body(health, "/readyz").await;
+        assert!(
+            readyz_below.contains("initial block download"),
+            "shindex={shindex}: /readyz should report initial block download below min-chain-work: {readyz_below}"
+        );
+        assert!(
+            !dir.join("run/electrum.addr").exists(),
+            "shindex={shindex}: electrum bound while tip work (6) is below --min-chain-work (8)"
+        );
+        assert!(
+            !dir.join("run/esplora.addr").exists(),
+            "shindex={shindex}: esplora bound while tip work (6) is below --min-chain-work (8)"
+        );
+
+        let _ = rpc_post(
+            rpc,
+            &token,
+            r#"{"id":3,"method":"generatetodescriptor","params":[1,"raw(51)"]}"#,
+        )
+        .await;
+        let electrum = wait_published_listener(&dir, "electrum", Duration::from_secs(15)).await;
+        let esplora = wait_published_listener(&dir, "esplora", Duration::from_secs(15)).await;
+
+        let mut el = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(electrum))
+            .await
+            .expect("electrum connect timed out")
+            .unwrap();
+        el.write_all(br#"{"id":1,"method":"server.version","params":["wallet-gate","1.4"]}"#)
+            .await
+            .unwrap();
+        el.write_all(b"\n").await.unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            BufReader::new(&mut el).read_line(&mut line),
+        )
+        .await
+        .expect("electrum server.version timed out")
+        .unwrap();
+        let el_reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert!(
+            el_reply["result"].is_array(),
+            "shindex={shindex}: electrum server.version failed: {el_reply}"
+        );
+
+        let tip_body = http_get_body(esplora, "/blocks/tip/height").await;
+        assert_eq!(
+            tip_body.trim(),
+            "3",
+            "shindex={shindex}: esplora tip height mismatch"
+        );
+        if shindex {
+            let hist_req = format!(
+                "{{\"id\":2,\"method\":\"blockchain.scripthash.get_history\",\"params\":[\"{electrum_sh}\"]}}\n"
+            );
+            el.write_all(hist_req.as_bytes()).await.unwrap();
+            let mut hist_line = String::new();
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                BufReader::new(&mut el).read_line(&mut hist_line),
+            )
+            .await
+            .expect("electrum get_history timed out")
+            .unwrap();
+            let hist_reply: serde_json::Value = serde_json::from_str(&hist_line).unwrap();
+            assert_eq!(
+                hist_reply["result"].as_array().map(Vec::len),
+                Some(3),
+                "electrum scripthash history must cover all 3 confirmed blocks once bound: {hist_reply}"
+            );
+            let sh_body = http_get_body(esplora, &format!("/scripthash/{esplora_sh}")).await;
+            let stats: serde_json::Value = serde_json::from_str(&sh_body).unwrap();
+            assert_eq!(
+                stats["chain_stats"]["tx_count"].as_u64(),
+                Some(3),
+                "esplora scripthash stats must cover all 3 confirmed blocks once bound: {stats}"
+            );
+        }
+
+        let _ = rpc_post(rpc, &token, r#"{"id":4,"method":"stop","params":[]}"#).await;
+        tokio::time::timeout(Duration::from_secs(15), task)
+            .await
+            .expect("run_p2p stop timeout")
+            .expect("run_p2p join")
+            .expect("run_p2p exit ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// SIGTERM cancels a deferred wallet I2P `STREAM FORWARD` setup that blocks on
+/// a stalled SAM bridge after tip work crosses `--min-chain-work`, and local
+/// Electrum and Esplora listeners bind and publish before that forward runs.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_ends_deferred_wallet_i2p_forward() {
+    use rbitcoin_esplora::server::EsploraListen;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    if let Ok(raw_dir) = std::env::var("RBTC_TEST_I2P_WAIT_DIR") {
+        let dir = std::path::PathBuf::from(raw_dir);
+        let sam: SocketAddr = std::env::var("RBTC_TEST_I2P_WAIT_SAM")
+            .expect("sam addr")
+            .parse()
+            .expect("sam addr");
+        let mut floor = [0u8; 32];
+        floor[31] = 8;
+        let mut cfg = tiny_regtest(&dir);
+        cfg.listen.p2p = rbitcoin_node::config::P2pListen::Off;
+        cfg.listen.use_seeds = false;
+        cfg.listen.health = Some("127.0.0.1:0".parse().unwrap());
+        cfg.listen.electrum = Some("127.0.0.1:0".parse().unwrap());
+        cfg.listen.esplora = Some(EsploraListen::Tcp("127.0.0.1:0".parse().unwrap()));
+        cfg.electrum_i2p = true;
+        cfg.listen.i2p_sam = Some(sam);
+        cfg.rpc.listen = Some("127.0.0.1:0".parse().unwrap());
+        cfg.shindex = false;
+        cfg.minimum_chain_work = Some(floor);
+        run_p2p(cfg)
+            .await
+            .expect("SIGTERM during deferred wallet I2P setup");
+        return;
+    }
+
+    let dir = scratch_dir("sigterm-deferred-wallet-i2p");
+    plant_regtest_genesis(&dir);
+    let sam_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sam_addr = sam_listener.local_addr().unwrap();
+    let (forward_tx, mut forward_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let sam_task = tokio::spawn(async move {
+        let mut conns = tokio::task::JoinSet::new();
+        while let Ok((stream, _)) = sam_listener.accept().await {
+            let tx = forward_tx.clone();
+            conns.spawn(async move {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    if line.starts_with("HELLO VERSION") {
+                        let _ = reader
+                            .get_mut()
+                            .write_all(b"HELLO REPLY RESULT=OK VERSION=3.1\n")
+                            .await;
+                    } else if line.starts_with("SESSION CREATE") {
+                        let _ = reader
+                            .get_mut()
+                            .write_all(b"SESSION STATUS RESULT=OK DESTINATION=TESTDEST\n")
+                            .await;
+                        std::future::pending::<()>().await;
+                    } else if line.starts_with("STREAM FORWARD") {
+                        let _ = tx.send(line.trim().to_string());
+                        std::future::pending::<()>().await;
+                    }
+                    line.clear();
+                }
+            });
+        }
+    });
+
+    struct ChildGuard {
+        child: Option<std::process::Child>,
+        sam_task: tokio::task::JoinHandle<()>,
+        dir: std::path::PathBuf,
+    }
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            self.sam_task.abort();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    let child = std::process::Command::new(std::env::current_exe().expect("test exe"))
+        .env("RBTC_TEST_I2P_WAIT_DIR", &dir)
+        .env("RBTC_TEST_I2P_WAIT_SAM", sam_addr.to_string())
+        .arg("--exact")
+        .arg("run::sigterm_ends_deferred_wallet_i2p_forward")
+        .arg("--test-threads=1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn child");
+    let mut guard = ChildGuard {
+        child: Some(child),
+        sam_task,
+        dir: dir.clone(),
+    };
+
+    let health = wait_published_listener(&dir, "health", Duration::from_secs(15)).await;
+    let rpc = wait_published_listener(&dir, "rpc", Duration::from_secs(15)).await;
+    let token = std::fs::read_to_string(dir.join("rpc.token"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let body = http_get_body(health, "/progress").await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if v["phase"].as_str() == Some("following") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never entered following: {v}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let _ = rpc_post(
+        rpc,
+        &token,
+        r#"{"id":1,"method":"generatetodescriptor","params":[3,"raw(51)"]}"#,
+    )
+    .await;
+    let forward_cmd = tokio::time::timeout(Duration::from_secs(10), forward_rx.recv())
+        .await
+        .expect("deferred wallet I2P forward must send STREAM FORWARD once min-chain-work is met")
+        .expect("SAM mock channel open");
+    assert!(
+        dir.join("run/electrum.addr").exists(),
+        "electrum listener must publish before awaiting wallet I2P forwarding"
+    );
+    assert!(
+        dir.join("run/esplora.addr").exists(),
+        "esplora listener must bind and publish before awaiting electrum I2P forwarding"
+    );
+    let electrum_addr: SocketAddr = std::fs::read_to_string(dir.join("run/electrum.addr"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        forward_cmd.contains(&format!("PORT={}", electrum_addr.port())),
+        "STREAM FORWARD must target the published electrum port: {forward_cmd}"
+    );
+
+    let child = guard.child.as_mut().expect("child still running");
+    // SAFETY: `child` is the node process spawned above with SIGTERM installed.
+    let rc = unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    assert_eq!(rc, 0, "SIGTERM kill");
+    let signalled = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        assert!(
+            signalled.elapsed() <= Duration::from_secs(3),
+            "SIGTERM did not cancel deferred wallet I2P SAM setup"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    guard.child = None;
+    drop(guard);
+    assert!(
+        status.success(),
+        "SIGTERM during deferred wallet I2P forward must exit cleanly: {status}"
+    );
+}
