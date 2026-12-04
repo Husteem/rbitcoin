@@ -579,16 +579,19 @@ pub fn finish_post_commit_hashes(
 
     let annotate_res = {
         spindle_mark("ann-begin");
-        let res = (|| -> Result<(), ConfirmError> {
+        let res = (|| -> Result<bool, ConfirmError> {
             if !query.spend_index_enabled() {
-                return Ok(());
+                return Ok(true);
             }
             let mut slots = crate::block_pipeline::AnnotateSlots::default();
+            let mut all_active = true;
             for &(height, hash) in items {
-                annotate_slots_from_connected_hash(query, height, &hash, &mut slots)?;
+                if !annotate_slots_from_connected_hash(query, height, &hash, &mut slots)? {
+                    all_active = false;
+                }
             }
             post_commit(query, &slots)?;
-            Ok(())
+            Ok(all_active)
         })();
         spindle_mark("ann-end");
         res
@@ -605,25 +608,27 @@ pub fn finish_post_commit_hashes(
         }
     };
 
-    if let Some(drain) = drain {
+    let all_active = if let Some(drain) = drain {
         let (drain_res, restore) = join_head_drain(query, drain);
         if drain_res.is_err() {
             query.store().txs.head_note_pending(&restore);
         }
-        annotate_res?;
+        let all_active = annotate_res?;
         drain_res.map_err(ConfirmError::from)?;
         if let Some(fk) = drain_max_fk {
             query.note_head_drain_fk(fk);
         }
+        all_active
     } else {
-        annotate_res?;
-    }
+        annotate_res?
+    };
     if let Some(pending_h) = pending_height {
+        let contiguous = items.windows(2).all(|w| w[1].0 == w[0].0.saturating_add(1));
         let covers_start = items.first().is_some_and(|&(h, _)| h <= pending_h);
         let covers_tip = items
             .last()
             .is_some_and(|&(h, _)| query.tip_height().is_some_and(|tip| h >= tip.0));
-        if covers_start && covers_tip {
+        if all_active && contiguous && covers_start && covers_tip {
             query.store().clear_spend_annotate_pending(pending_token);
         }
     }
@@ -796,13 +801,13 @@ pub fn annotate_slots_from_connected_hash(
     height: u32,
     hash: &[u8; 32],
     slots: &mut crate::block_pipeline::AnnotateSlots,
-) -> Result<(), ConfirmError> {
+) -> Result<bool, ConfirmError> {
     match query.height_of_hash(hash).map_err(ConfirmError::from)? {
         Some(h) if h.0 == height => {}
-        _ => return Ok(()),
+        _ => return Ok(false),
     }
     let Some((hfk, _)) = query.get_header_by_hash(hash).map_err(ConfirmError::from)? else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(tx_fks) = query
         .store()
@@ -810,7 +815,7 @@ pub fn annotate_slots_from_connected_hash(
         .get_list(hfk)
         .map_err(ConfirmError::from)?
     else {
-        return Ok(());
+        return Ok(false);
     };
     for (tx_i, &spend_fk) in tx_fks.iter().enumerate() {
         // Parent edges live in `input`. Script and witness may be pruned.
@@ -866,7 +871,7 @@ pub fn annotate_slots_from_connected_hash(
             );
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Annotate slots for the same-block spends of each block.

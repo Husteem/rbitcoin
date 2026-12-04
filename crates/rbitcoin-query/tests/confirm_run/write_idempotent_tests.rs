@@ -3748,9 +3748,15 @@ fn datadir_hdd_submits_head_after_annotate() {
         confirm_write_phase(&q, &params, Milestone::NONE, ok.batch).expect("write");
         assert_spindle_schedule(&spindle_trace_snapshot(), hdd, true);
 
+        let _ = q.store().note_spend_annotate_pending(1);
+        finish_post_commit_hashes(&q, &[(1, [0xee; 32])]).expect("stale finish");
+        assert_eq!(
+            q.store().spend_annotate_pending(),
+            Some(1),
+            "a stale hash must not clear spend_annotate_pending"
+        );
         let txid = b1.txdata[0].compute_txid().to_byte_array();
         q.store().txs.head_note_pending(&[(txid, Fk(2))]);
-        let _ = q.store().note_spend_annotate_pending(1);
         spindle_trace_arm();
         finish_post_commit_hashes(&q, &[(1, b1.block_hash().to_byte_array())]).expect("finish");
         assert_eq!(
