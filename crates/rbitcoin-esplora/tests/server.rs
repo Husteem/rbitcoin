@@ -760,6 +760,11 @@ async fn http_get_raw(addr: SocketAddr, path: &str) -> (u16, String, String) {
 }
 
 async fn http_post(addr: SocketAddr, path: &str, body: &[u8]) -> (u16, String) {
+    let (status, _hdrs, body) = http_post_raw(addr, path, body).await;
+    (status, body)
+}
+
+async fn http_post_raw(addr: SocketAddr, path: &str, body: &[u8]) -> (u16, String, String) {
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -786,7 +791,7 @@ async fn http_post(addr: SocketAddr, path: &str, body: &[u8]) -> (u16, String) {
         .unwrap_or("")
         .trim()
         .to_string();
-    (status, body)
+    (status, text, body)
 }
 
 #[test]

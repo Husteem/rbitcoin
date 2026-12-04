@@ -1,10 +1,11 @@
 //! Esplora route handlers beyond tip/header/basic tx.
 
 use crate::server::{
-    block_hash_hex, json_bytes_reply, json_reply_here, maybe_attach_view, not_found, parse_hash32,
-    parse_scripthash, pin_or_reject, plain_ok, shared_json_response, store_err, stored_tx_listing,
-    tx_body_source, AppState, AsOf, GbtCache, GbtFlightGuard, GbtFlightOutcome, GbtFlightSlot,
-    JoinClient, SharedReply, TxBody, TxidsBuildResult, TxidsFlight, TxidsFlightGuard,
+    attach_chain_view, block_hash_hex, json_bytes_reply, json_reply_here, maybe_attach_view,
+    not_found, parse_hash32, parse_scripthash, pin_or_reject, plain_ok, shared_json_response,
+    store_err, stored_tx_listing, tx_body_source, AppState, AsOf, GbtCache, GbtFlightGuard,
+    GbtFlightOutcome, GbtFlightSlot, JoinClient, SharedReply, TxBody, TxidsBuildResult,
+    TxidsFlight, TxidsFlightGuard,
 };
 use crate::tx_json::{
     build_tx_json, build_tx_json_from_tx, confirmed_status_json_in, history_items_to_tx_json,
@@ -1423,7 +1424,6 @@ pub fn sh_pin(
 }
 
 #[allow(clippy::result_large_err)] // public error enum
-#[allow(clippy::too_many_arguments)] // asof vs live join plus last-1 / last-bulk
 #[doc(hidden)]
 pub fn sh_at_view<T>(
     st: &AppState,
@@ -1437,7 +1437,6 @@ pub fn sh_at_view<T>(
     ) -> Result<T, rbitcoin_query::QueryError>,
     missing: T,
     client: Option<&str>,
-    mut bag: Option<&mut JoinBag>,
 ) -> Result<(T, Option<rbitcoin_query::ChainView>), Response> {
     if asof.is_some() {
         let view = sh_pin(st, asof)?;
@@ -1449,22 +1448,9 @@ pub fn sh_at_view<T>(
             Err(e) => Err(store_err(e)),
         }
     } else {
-        let mut slot = bag.as_mut().and_then(|m| m.remove(sh));
-        let used_bag = bag.is_some();
-        let ran = if used_bag {
-            st.query.run_at_view(ChainViewKind::ScriptHash, |view| {
-                live_fn(&st.query, &mut slot, view)
-            })
-        } else {
-            st.query.run_at_view(ChainViewKind::ScriptHash, |view| {
-                st.with_sh_join(client, sh, |s| live_fn(&st.query, s, view))
-            })
-        };
-        if let Some(map) = bag {
-            if let Some(s) = slot {
-                map.insert(*sh, s);
-            }
-        }
+        let ran = st.query.run_at_view(ChainViewKind::ScriptHash, |view| {
+            st.with_sh_join(client, sh, |s| live_fn(&st.query, s, view))
+        });
         match ran {
             Ok((view, t)) => Ok((t, Some(view))),
             Err(StoreError::NotFound) => Ok((missing, None)),
@@ -1564,7 +1550,6 @@ pub fn utxo_response(
         },
         Vec::new(),
         client,
-        None,
     ) {
         Ok(x) => x,
         Err(r) => return r,
@@ -1604,7 +1589,6 @@ pub fn sh_stats_json(
         |q, slot, view| q.scripthash_chain_stats_slot_in(sh, slot, view),
         ScriptHashChainStats::default(),
         client,
-        None,
     )?;
     let chain_stats = json!({
         "tx_count": chain.tx_count,
@@ -1856,7 +1840,6 @@ pub fn summary_page_sh(
         |q, slot, view| q.scripthash_history_summary_filtered_slot_in(sh, &filter, slot, view),
         cursor_page(after),
         client,
-        None,
     ) {
         Ok(x) => x,
         Err(r) => return r,
@@ -1864,43 +1847,50 @@ pub fn summary_page_sh(
     let Some(items) = rows_or_cursor_missing(page) else {
         return after_txid_not_found();
     };
-    maybe_attach_view(
-        match summaries_json(&st.query, &items) {
-            Ok(v) => json_reply_here(v),
-            Err(e) => store_err(e),
-        },
-        view,
-    )
+    let Some(view) = view else {
+        return json_reply_here(Vec::<Value>::new());
+    };
+    match summaries_json(&st.query, &items, &view) {
+        Ok(v) => attach_chain_view(json_reply_here(v), view),
+        Err(e) => store_err(e),
+    }
 }
 
 #[doc(hidden)]
 pub fn summaries_json(
     query: &Query,
     items: &[ScriptHashTxSummary],
+    view: &ChainView,
 ) -> Result<Value, rbitcoin_query::QueryError> {
-    let mut spans: HashMap<u32, (rbitcoin_primitives::Fk, u32)> = HashMap::new();
+    let mut headers: HashMap<u32, Option<(Fk, u32)>> = HashMap::new();
+    let mut spans: HashMap<u32, (Fk, u32)> = HashMap::new();
     let mut out = Vec::with_capacity(items.len());
     for it in items {
-        let time = if it.height >= 0 {
-            query
-                .header_at_height(Height(it.height as u32))?
-                .map(|(_, rec)| rec.timestamp)
-                .unwrap_or(0)
+        let header = if it.height >= 0 {
+            let h = it.height as u32;
+            match headers.entry(h) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let row = crate::tx_json::header_on_view(query, view, h)?;
+                    *e.insert(row.map(|(fk, rec)| (fk, rec.timestamp)))
+                }
+            }
         } else {
-            0
+            None
         };
+        let time = header.map_or(0, |(_, ts)| ts);
         let mut row = json!({
             "txid": block_hash_hex(&it.txid),
             "value": it.value,
             "height": it.height,
             "time": time,
         });
-        if it.height >= 0 && !it.tx_fk.is_null() {
+        if let Some((header_fk, _)) = header.filter(|_| !it.tx_fk.is_null()) {
             let h = it.height as u32;
             let span = match spans.entry(h) {
                 std::collections::hash_map::Entry::Occupied(e) => *e.get(),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    *e.insert(query.tx_fk_span_at_height(Height(h))?)
+                    *e.insert(query.tx_fk_span_of_header(header_fk)?)
                 }
             };
             if let Some(pos) =
@@ -1931,7 +1921,6 @@ pub fn chain_page_sh(
         |q, slot, view| q.scripthash_history_filtered_slot_in(sh, &filter, slot, view),
         cursor_page(after),
         client,
-        None,
     ) {
         Ok(x) => x,
         Err(r) => return r,
@@ -1939,13 +1928,13 @@ pub fn chain_page_sh(
     let Some(items) = rows_or_cursor_missing(page) else {
         return after_txid_not_found();
     };
-    maybe_attach_view(
-        match history_items_to_tx_json(&st.query, &items, st.network) {
-            Ok(v) => json_reply_here(v),
-            Err(e) => store_err(e),
-        },
-        view,
-    )
+    let Some(view) = view else {
+        return json_reply_here(Vec::<Value>::new());
+    };
+    match history_items_to_tx_json(&st.query, &items, st.network, &view) {
+        Ok(v) => attach_chain_view(json_reply_here(v), view),
+        Err(e) => store_err(e),
+    }
 }
 
 #[doc(hidden)]
@@ -2001,7 +1990,6 @@ pub fn combined_txs(
         |q, slot, view| q.scripthash_history_filtered_slot_in(sh, &filter, slot, view),
         cursor_page(chain_after),
         client,
-        None,
     ) {
         Ok(x) => x,
         Err(r) => return r,
@@ -2009,16 +1997,16 @@ pub fn combined_txs(
     let Some(items) = rows_or_cursor_missing(page) else {
         return after_txid_not_found();
     };
-    maybe_attach_view(
-        match history_items_to_tx_json(&st.query, &items, st.network) {
-            Ok(chain) => {
-                out.extend(chain);
-                json_reply_here(out)
-            }
-            Err(e) => store_err(e),
-        },
-        view,
-    )
+    let Some(view) = view else {
+        return json_reply_here(out);
+    };
+    match history_items_to_tx_json(&st.query, &items, st.network, &view) {
+        Ok(chain) => {
+            out.extend(chain);
+            attach_chain_view(json_reply_here(out), view)
+        }
+        Err(e) => store_err(e),
+    }
 }
 
 #[doc(hidden)]
@@ -2116,20 +2104,18 @@ pub fn multi_page_filter(after: Option<[u8; 32]>, script_count: usize) -> Histor
     filter
 }
 
-#[allow(clippy::result_large_err)] // public error enum
-#[doc(hidden)]
-pub fn accept_script_page<T>(
+fn accept_script_page<T>(
     page: rbitcoin_query::FilteredHistory<T>,
     keep_absent: bool,
     saw_cursor: &mut bool,
-) -> Result<Vec<T>, Response> {
+) -> Option<Vec<T>> {
     if page.cursor_missing && !keep_absent {
-        return Err(after_txid_not_found());
+        return None;
     }
     if !page.cursor_missing {
         *saw_cursor = true;
     }
-    Ok(page.rows)
+    Some(page.rows)
 }
 
 struct MultiMempoolPage {
@@ -2141,9 +2127,8 @@ fn collect_multi_mempool(
     st: &AppState,
     scripts: &[[u8; 32]],
     after: Option<[u8; 32]>,
-    asof: Option<[u8; 32]>,
 ) -> Result<MultiMempoolPage, rbitcoin_query::QueryError> {
-    let Some(mp) = st.mempool.as_ref().filter(|_| asof.is_none()) else {
+    let Some(mp) = st.mempool.as_ref() else {
         return Ok(MultiMempoolPage {
             entries: Vec::new(),
             chain_after: after,
@@ -2195,12 +2180,147 @@ fn collect_multi_mempool(
     })
 }
 
+#[cfg(debug_assertions)]
+static MULTI_SCRIPT_HOOKS: crate::server::QueryHookSlot = crate::server::QueryHookSlot::new();
+
+/// Run `f` once after the next script page read in a bulk history request on
+/// `query`. Debug builds only.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn after_next_multi_script_page(
+    query: &Query,
+    f: impl FnOnce() + Send + 'static,
+) -> crate::server::QueryHookGuard {
+    MULTI_SCRIPT_HOOKS.arm(query, Box::new(f))
+}
+
+#[cfg(debug_assertions)]
+fn fire_after_multi_script_page(query: &Query) {
+    MULTI_SCRIPT_HOOKS.fire(query);
+}
+
+enum BulkPage<T> {
+    Rows(T),
+    CursorMissing,
+    Stale,
+}
+
+fn collect_bulk_pages<T>(
+    query: &Query,
+    scripts: &[[u8; 32]],
+    filter: &HistoryFilter,
+    bag: &mut JoinBag,
+    view: &ChainView,
+    mut query_script: impl FnMut(
+        &Query,
+        &[u8; 32],
+        &mut Option<Arc<ShJoinSlot>>,
+        &ChainView,
+    ) -> Result<
+        rbitcoin_query::FilteredHistory<T>,
+        rbitcoin_query::QueryError,
+    >,
+    key: impl Fn(&T) -> (i64, [u8; 32]),
+) -> Result<BulkPage<Vec<T>>, rbitcoin_query::QueryError> {
+    let mut saw_cursor = filter.after_txid.is_none();
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
+    for sh in scripts {
+        let mut slot = bag.remove(sh);
+        let page = query_script(query, sh, &mut slot, view);
+        if let Some(s) = slot {
+            bag.insert(*sh, s);
+        }
+        let Some(items) =
+            accept_script_page(page?, filter.after_absent_keeps_older, &mut saw_cursor)
+        else {
+            return Ok(BulkPage::CursorMissing);
+        };
+        for item in items {
+            if seen.insert(key(&item).1) {
+                rows.push(item);
+            }
+        }
+        #[cfg(debug_assertions)]
+        fire_after_multi_script_page(query);
+        if !view.still_live(query)? {
+            return Ok(BulkPage::Stale);
+        }
+    }
+    if !saw_cursor {
+        return Ok(BulkPage::CursorMissing);
+    }
+    rows.sort_by(|a, b| {
+        let (ha, ta) = key(a);
+        let (hb, tb) = key(b);
+        hb.cmp(&ha).then_with(|| tb.cmp(&ta))
+    });
+    rows.truncate(filter.limit.unwrap_or(25));
+    Ok(BulkPage::Rows(rows))
+}
+
+fn tx_confirmed_at_view(
+    query: &Query,
+    txid: &[u8; 32],
+    view: &ChainView,
+) -> Result<bool, rbitcoin_query::QueryError> {
+    match query.tx_fk_by_txid(txid)? {
+        Some(fk) => query
+            .store()
+            .is_confirmed_strong_at(fk, Some(view.height.0)),
+        None => Ok(false),
+    }
+}
+
+fn build_multi_mempool_rows(
+    st: &AppState,
+    entries: &[([u8; 32], i64)],
+    view: Option<&ChainView>,
+) -> Result<Vec<Value>, rbitcoin_query::QueryError> {
+    let mut rows = Vec::with_capacity(entries.len());
+    if let Some(mp) = st.mempool.as_ref() {
+        for &(txid, fee) in entries {
+            push_mempool_tx_json(st, mp, txid, fee, view, &mut rows)?;
+        }
+        sort_txs_newest_first(&mut rows);
+    }
+    Ok(rows)
+}
+
+fn sh_bulk_at_view<T: serde::Serialize>(
+    st: &AppState,
+    client: Option<&str>,
+    mut body: impl FnMut(&mut JoinBag, &ChainView) -> Result<BulkPage<T>, rbitcoin_query::QueryError>,
+    on_no_view: impl FnOnce() -> Result<Option<T>, rbitcoin_query::QueryError>,
+) -> Response {
+    let mut bag = JoinBag::new();
+    st.seed_bulk(client, &mut bag);
+    let mut pinned = false;
+    let ran = st.query.run_at_view(ChainViewKind::ScriptHash, |view| {
+        pinned = true;
+        body(&mut bag, view)
+    });
+    match ran {
+        Ok((view, BulkPage::Rows(rows))) => {
+            st.promote_bulk(client, bag);
+            attach_chain_view(json_reply_here(rows), view)
+        }
+        Ok((_, BulkPage::CursorMissing)) => after_txid_not_found(),
+        Ok((_, BulkPage::Stale)) => store_err(StoreError::Stale("chain view moved")),
+        Err(StoreError::NotFound) if !pinned => match on_no_view() {
+            Ok(Some(rows)) => json_reply_here(rows),
+            Ok(None) => after_txid_not_found(),
+            Err(e) => store_err(e),
+        },
+        Err(e) => store_err(e),
+    }
+}
+
 #[doc(hidden)]
 pub fn multi_txs(
     st: &AppState,
     scripts: Vec<[u8; 32]>,
     after: Option<[u8; 32]>,
-    asof: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Response {
     if let Some(id) = after {
@@ -2210,63 +2330,49 @@ pub fn multi_txs(
             Err(e) => return store_err(e),
         }
     }
-    let mempool = match collect_multi_mempool(st, &scripts, after, asof) {
+    let mempool = match collect_multi_mempool(st, &scripts, after) {
         Ok(page) => page,
         Err(e) => return store_err(e),
     };
-    let mut bag = JoinBag::new();
-    st.seed_bulk(client, &mut bag);
-    let filter = multi_page_filter(mempool.chain_after, scripts.len());
-    let limit = filter.limit.unwrap_or(25);
-    let mut saw_cursor = mempool.chain_after.is_none();
-    let mut seen_chain = HashSet::new();
-    let mut chain_items = Vec::new();
-    for sh in &scripts {
-        let (page, _) = match sh_at_view(
-            st,
-            sh,
-            asof,
-            |q, view| q.scripthash_history_filtered_in(sh, &filter, view),
-            |q, slot, view| q.scripthash_history_filtered_slot_in(sh, &filter, slot, view),
-            cursor_page(mempool.chain_after),
-            client,
-            Some(&mut bag),
-        ) {
-            Ok(x) => x,
-            Err(r) => return r,
-        };
-        let items = match accept_script_page(page, filter.after_absent_keeps_older, &mut saw_cursor)
-        {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
-        for item in items {
-            if seen_chain.insert(item.txid) {
-                chain_items.push(item);
+    sh_bulk_at_view(
+        st,
+        client,
+        |bag, view| {
+            let chain_after = match (mempool.chain_after, after) {
+                (Some(id), _) => Some(id),
+                (None, Some(id)) if tx_confirmed_at_view(&st.query, &id, view)? => Some(id),
+                _ => None,
+            };
+            let filter = multi_page_filter(chain_after, scripts.len());
+            let chain_items = match collect_bulk_pages(
+                &st.query,
+                &scripts,
+                &filter,
+                bag,
+                view,
+                |q, sh, slot, v| q.scripthash_history_filtered_slot_in(sh, &filter, slot, v),
+                |item| (item.height, item.txid),
+            )? {
+                BulkPage::Rows(items) => items,
+                BulkPage::CursorMissing => return Ok(BulkPage::CursorMissing),
+                BulkPage::Stale => return Ok(BulkPage::Stale),
+            };
+            let mut rows = if chain_after.is_none() {
+                build_multi_mempool_rows(st, &mempool.entries, Some(view))?
+            } else {
+                Vec::new()
+            };
+            let chain = history_items_to_tx_json(&st.query, &chain_items, st.network, view)?;
+            rows.extend(chain);
+            Ok(BulkPage::Rows(rows))
+        },
+        || {
+            if mempool.chain_after.is_some() {
+                return Ok(None);
             }
-        }
-    }
-    st.promote_bulk(client, bag);
-    if !saw_cursor {
-        return after_txid_not_found();
-    }
-    chain_items.sort_by(|a, b| b.height.cmp(&a.height).then_with(|| b.txid.cmp(&a.txid)));
-    chain_items.truncate(limit);
-    let mut mempool_rows = Vec::with_capacity(mempool.entries.len());
-    if let Some(mp) = st.mempool.as_ref() {
-        for (txid, fee) in mempool.entries {
-            if let Err(e) = push_mempool_tx_json(st, mp, txid, fee, &mut mempool_rows) {
-                return store_err(e);
-            }
-        }
-        sort_txs_newest_first(&mut mempool_rows);
-    }
-    let chain = match history_items_to_tx_json(&st.query, &chain_items, st.network) {
-        Ok(part) => part,
-        Err(e) => return store_err(e),
-    };
-    mempool_rows.extend(chain);
-    json_reply_here(mempool_rows)
+            build_multi_mempool_rows(st, &mempool.entries, None).map(Some)
+        },
+    )
 }
 
 #[doc(hidden)]
@@ -2274,7 +2380,6 @@ pub fn multi_summary(
     st: &AppState,
     scripts: Vec<[u8; 32]>,
     after: Option<[u8; 32]>,
-    asof: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Response {
     if let Some(id) = after {
@@ -2284,48 +2389,30 @@ pub fn multi_summary(
             Err(e) => return store_err(e),
         }
     }
-    let mut bag = JoinBag::new();
-    st.seed_bulk(client, &mut bag);
     let filter = multi_page_filter(after, scripts.len());
-    let limit = filter.limit.unwrap_or(25);
-    let mut saw_cursor = after.is_none();
-    let mut seen = HashSet::new();
-    let mut summary_items = Vec::new();
-    for sh in &scripts {
-        let (page, _) = match sh_at_view(
-            st,
-            sh,
-            asof,
-            |q, view| q.scripthash_history_summary_filtered_in(sh, &filter, view),
-            |q, slot, view| q.scripthash_history_summary_filtered_slot_in(sh, &filter, slot, view),
-            cursor_page(after),
-            client,
-            Some(&mut bag),
-        ) {
-            Ok(x) => x,
-            Err(r) => return r,
-        };
-        let items = match accept_script_page(page, filter.after_absent_keeps_older, &mut saw_cursor)
-        {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
-        for item in items {
-            if seen.insert(item.txid) {
-                summary_items.push(item);
-            }
-        }
-    }
-    st.promote_bulk(client, bag);
-    if !saw_cursor {
-        return after_txid_not_found();
-    }
-    summary_items.sort_by(|a, b| b.height.cmp(&a.height).then_with(|| b.txid.cmp(&a.txid)));
-    summary_items.truncate(limit);
-    match summaries_json(&st.query, &summary_items) {
-        Ok(v) => json_reply_here(v),
-        Err(e) => store_err(e),
-    }
+    sh_bulk_at_view(
+        st,
+        client,
+        |bag, view| {
+            let summary_items = match collect_bulk_pages(
+                &st.query,
+                &scripts,
+                &filter,
+                bag,
+                view,
+                |q, sh, slot, v| {
+                    q.scripthash_history_summary_filtered_slot_in(sh, &filter, slot, v)
+                },
+                |item| (item.height, item.txid),
+            )? {
+                BulkPage::Rows(items) => items,
+                BulkPage::CursorMissing => return Ok(BulkPage::CursorMissing),
+                BulkPage::Stale => return Ok(BulkPage::Stale),
+            };
+            summaries_json(&st.query, &summary_items, view).map(BulkPage::Rows)
+        },
+        || Ok(after.is_none().then(|| Value::Array(Vec::new()))),
+    )
 }
 
 #[doc(hidden)]
@@ -2350,9 +2437,9 @@ pub fn post_multi_body(
     };
     let client = client.as_deref();
     if summary {
-        multi_summary(&st, scripts, after, None, client)
+        multi_summary(&st, scripts, after, client)
     } else {
-        multi_txs(&st, scripts, after, None, client)
+        multi_txs(&st, scripts, after, client)
     }
 }
 
@@ -2877,34 +2964,55 @@ pub fn mempool_page_json(
     }
     let mut out = Vec::new();
     for (txid, fee) in rows {
-        push_mempool_tx_json(st, mp, txid, fee, &mut out)?;
+        push_mempool_tx_json(st, mp, txid, fee, None, &mut out)?;
     }
     Ok(MempoolPage::OnPage(out))
 }
 
+/// The mempool row's JSON, staying consistent with `view` when pinned.
+///
+/// With a pinned `view`, a tx already confirmed at or below `view` belongs to
+/// the confirmed page and is skipped here; a tx confirmed only above `view`
+/// still renders as unconfirmed from the mempool copy or, once evicted, from
+/// Class A at `view`. Without a view, a stored row renders from Class A.
 #[doc(hidden)]
-/// The stored row's JSON when the store holds `txid`, else the mempool
-/// copy's. A failed lookup is an error: dropping the row, or showing the
-/// mempool copy of a confirmed tx, would answer a wrong page.
 pub fn push_mempool_tx_json(
     st: &AppState,
     mp: &MempoolHub,
     txid: [u8; 32],
     fee: i64,
+    view: Option<&ChainView>,
     out: &mut Vec<Value>,
 ) -> Result<(), rbitcoin_query::QueryError> {
-    if let Some(fk) = st.query.tx_fk_by_txid(&txid)? {
-        if let Ok(v) = build_tx_json(&st.query, fk, st.network, None) {
-            out.push(v);
+    let mempool_tx = mp.get_tx(&Txid::from_byte_array(txid));
+    let stored = st.query.tx_fk_by_txid(&txid)?;
+    match (view, stored) {
+        (Some(v), Some(fk))
+            if st
+                .query
+                .store()
+                .is_confirmed_strong_at(fk, Some(v.height.0))? =>
+        {
             return Ok(());
         }
+        (None, Some(fk)) => {
+            if let Ok(row) = build_tx_json(&st.query, fk, st.network, None) {
+                out.push(row);
+                return Ok(());
+            }
+        }
+        _ => {}
     }
-    let id = Txid::from_byte_array(txid);
-    let Some(tx) = mp.get_tx(&id) else {
-        return Ok(());
-    };
-    if let Ok(v) = build_tx_json_from_tx(&st.query, &tx, st.network, Some(fee), Some(mp)) {
-        out.push(v);
+    if let Some(tx) = mempool_tx {
+        if let Ok(row) = build_tx_json_from_tx(&st.query, &tx, st.network, Some(fee), Some(mp)) {
+            out.push(row);
+        }
+    } else if let (Some(v), Some(fk)) = (view, stored) {
+        if st.query.store().is_confirmed_strong(fk)? {
+            if let Ok(row) = build_tx_json(&st.query, fk, st.network, Some(v)) {
+                out.push(row);
+            }
+        }
     }
     Ok(())
 }
