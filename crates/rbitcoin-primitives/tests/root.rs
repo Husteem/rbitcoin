@@ -52,7 +52,7 @@ fn network_parse_display_and_error() {
 #[test]
 fn table_kind_roundtrip() {
     for v in [
-        1u16, 2, 3, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+        1u16, 2, 3, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
     ] {
         let k = TableKind::from_u16(v).expect("kind");
         assert_eq!(k.as_u16(), v);

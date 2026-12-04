@@ -13,6 +13,35 @@ fn tmp() -> PathBuf {
 }
 
 #[test]
+fn exclusive_dir_skips_an_existing_directory_and_a_symlink() {
+    let root = rbitcoin_store::testutil::TempDir::labeled("exclusive").unwrap();
+    let taken = root.path.join("taken");
+    std::fs::create_dir(&taken).unwrap();
+    std::fs::write(taken.join("keep"), b"x").unwrap();
+    let fresh = root.path.join("fresh");
+    let mut paths = [taken.clone(), fresh.clone()].into_iter();
+    let got =
+        rbitcoin_store::testutil::create_exclusive_dir(|| paths.next().expect("path")).unwrap();
+    assert_eq!(got, fresh);
+    assert_eq!(std::fs::read(taken.join("keep")).unwrap(), b"x");
+
+    #[cfg(unix)]
+    {
+        let outside = root.path.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep"), b"y").unwrap();
+        let link = root.path.join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let fresh2 = root.path.join("fresh2");
+        let mut paths = [link, fresh2.clone()].into_iter();
+        let got =
+            rbitcoin_store::testutil::create_exclusive_dir(|| paths.next().expect("path")).unwrap();
+        assert_eq!(got, fresh2);
+        assert_eq!(std::fs::read(outside.join("keep")).unwrap(), b"y");
+    }
+}
+
+#[test]
 fn one_clock_tick_does_not_share_an_integrity_dir() {
     let a = rbitcoin_store::testutil::TempDir::labeled_at("integrity", 1).unwrap();
     let b = rbitcoin_store::testutil::TempDir::labeled_at("integrity", 1).unwrap();
@@ -2043,4 +2072,26 @@ fn assert_refuses_committed_cut(dir: &std::path::Path, attempt: u32) {
             s.confirmed.tip_height()
         ),
     }
+}
+
+/// Neighborhood of `TipRevalidateReport::is_clean`.
+#[test]
+fn tip_revalidate_report_is_clean_cells() {
+    let clean = TipRevalidateReport::default();
+    assert!(clean.is_clean());
+    let bad = TipRevalidateReport {
+        first_bad_height: Some(1),
+        ..TipRevalidateReport::default()
+    };
+    assert!(!bad.is_clean());
+    let shrunk = TipRevalidateReport {
+        tip_shrunk: true,
+        ..TipRevalidateReport::default()
+    };
+    assert!(!shrunk.is_clean());
+    let bodies = TipRevalidateReport {
+        bodies_cleared: 1,
+        ..TipRevalidateReport::default()
+    };
+    assert!(!bodies.is_clean());
 }
