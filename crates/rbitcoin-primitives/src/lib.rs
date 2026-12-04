@@ -29,8 +29,8 @@ pub mod script_worker;
 pub mod scriptnum;
 
 pub use compact::{
-    compact_size_len, read_compact_size, read_compact_size_from, read_uleb128, uleb128_len,
-    write_compact_size, write_uleb128, write_uleb128_into, PackError,
+    read_compact_size, read_compact_size_from, read_uleb128, uleb128_len, write_compact_size,
+    write_uleb128, write_uleb128_into, PackError,
 };
 pub use disjoint_bits::DisjointBits;
 pub use hex::{
