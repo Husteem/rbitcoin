@@ -4646,23 +4646,27 @@ fn mine_versioned(ctx: &RpcContext, hub: &rbitcoin_net::ChainHub, version: i32, 
 /// the same states as regtest's 144 and 108.
 #[test]
 fn template_versionbits_follow_regtest_testdummy() {
+    use rbitcoin_consensus::versionbits::{
+        Deployment, DeploymentId, DeploymentStart, NO_TIMEOUT,
+    };
     const TOP: i64 = 0x2000_0000;
     const DUMMY: i64 = 1 << 28;
     let mut params = rbitcoin_consensus::ChainParams::regtest();
+    let dummy = params.deployments.get_mut(DeploymentId::TestDummy);
     assert_eq!(
-        params.testdummy,
-        Some(rbitcoin_consensus::Bip9Deployment {
+        *dummy,
+        Deployment {
             bit: 28,
+            start: DeploymentStart::Time(0),
+            timeout: NO_TIMEOUT,
+            min_activation_height: 0,
             period: 144,
             threshold: 108,
-        }),
+        },
         "Core regtest DEPLOYMENT_TESTDUMMY"
     );
-    params.testdummy = Some(rbitcoin_consensus::Bip9Deployment {
-        bit: 28,
-        period: 4,
-        threshold: 3,
-    });
+    dummy.period = 4;
+    dummy.threshold = 3;
     let (ctx, dir, hub) = ctx_regtest_hub_on(params, 300_000_000);
     let defined = bip9_template(&ctx);
     assert_eq!(defined["version"], TOP, "{defined}");

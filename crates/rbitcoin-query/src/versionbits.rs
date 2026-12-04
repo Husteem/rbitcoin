@@ -1,88 +1,86 @@
-//! Core BIP9 `testdummy`, the one versionbits deployment Core still defines.
-//! Regtest starts it at time 0 ([`ChainParams::testdummy`]). Every other
-//! network has it `NEVER_ACTIVE` (`None`).
+//! Core BIP9 deployment states over the stored header chain
+//! ([`ChainParams::deployments`]).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use rbitcoin_consensus::versionbits::{signals, VERSIONBITS_TOP_BITS};
-use rbitcoin_consensus::{Bip9Deployment, ChainParams};
+use rbitcoin_consensus::versionbits::{
+    signals, Deployment, DeploymentId, DeploymentStart, ThresholdState, VERSIONBITS_TOP_BITS,
+};
+use rbitcoin_consensus::ChainParams;
 use rbitcoin_primitives::Height;
 use rbitcoin_store::{HeaderRecord, StoreError};
 
 use crate::{Query, QueryError};
 
-/// Core `ThresholdState` of a deployment that cannot time out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ThresholdState {
-    Defined,
-    Started,
-    LockedIn,
-    Active,
-}
-
 /// A deployment's bit and its state for one block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeploymentState {
+    pub id: DeploymentId,
     pub bit: u8,
     pub state: ThresholdState,
 }
 
-/// Core `ComputeBlockVersion`: the bit is set while STARTED or LOCKED_IN.
-pub fn compute_block_version(testdummy: Option<DeploymentState>) -> i32 {
-    match testdummy {
-        Some(d) if matches!(d.state, ThresholdState::Started | ThresholdState::LockedIn) => {
-            VERSIONBITS_TOP_BITS | (1 << d.bit)
-        }
-        _ => VERSIONBITS_TOP_BITS,
-    }
+/// Core `ComputeBlockVersion`: each bit is set while STARTED or LOCKED_IN.
+pub fn compute_block_version(deployments: &[DeploymentState]) -> i32 {
+    deployments
+        .iter()
+        .filter(|d| matches!(d.state, ThresholdState::Started | ThresholdState::LockedIn))
+        .fold(VERSIONBITS_TOP_BITS, |version, d| version | (1 << d.bit))
 }
 
 /// Core `ThresholdConditionCache`: state of the period after each period-end
 /// block hash. Keyed by hash, so a reorg reads the new chain's entries. Only a
-/// network with a deployment inserts, one entry per period-end evaluated.
+/// deployment that can signal inserts, one entry per period end evaluated.
 #[derive(Default)]
-pub struct VersionBitsCache(Mutex<HashMap<[u8; 32], ThresholdState>>);
+pub struct VersionBitsCache(Mutex<HashMap<(DeploymentId, [u8; 32]), ThresholdState>>);
 
 impl VersionBitsCache {
-    fn get(&self, hash: &[u8; 32]) -> Option<ThresholdState> {
+    fn get(&self, id: DeploymentId, hash: &[u8; 32]) -> Option<ThresholdState> {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(hash)
+            .get(&(id, *hash))
             .copied()
     }
 
-    fn insert(&self, hash: [u8; 32], state: ThresholdState) {
+    fn insert(&self, id: DeploymentId, hash: [u8; 32], state: ThresholdState) {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(hash, state);
+            .insert((id, hash), state);
     }
 }
 
 impl Query {
-    /// Core `GetStateFor(testdummy)` for the block after `tip`.
-    pub fn testdummy_state(
+    /// Core `GetStateFor` of every deployment for the block after `tip`.
+    pub fn deployment_states(
         &self,
         params: &ChainParams,
         tip: Height,
-    ) -> Result<Option<DeploymentState>, QueryError> {
-        let Some(dep) = params.testdummy else {
-            return Ok(None);
-        };
-        let state = self.deployment_state(&dep, tip)?;
-        Ok(Some(DeploymentState {
-            bit: dep.bit,
-            state,
-        }))
+    ) -> Result<Vec<DeploymentState>, QueryError> {
+        DeploymentId::ALL
+            .into_iter()
+            .map(|id| {
+                let dep = params.deployments.get(id);
+                Ok(DeploymentState {
+                    id,
+                    bit: dep.bit,
+                    state: self.deployment_state(id, dep, tip)?,
+                })
+            })
+            .collect()
     }
 
     fn deployment_state(
         &self,
-        dep: &Bip9Deployment,
+        id: DeploymentId,
+        dep: &Deployment,
         tip: Height,
     ) -> Result<ThresholdState, QueryError> {
+        if dep.start == DeploymentStart::NeverActive {
+            return Ok(ThresholdState::Failed);
+        }
         let next = tip.0.saturating_add(1);
         let period_start = next - next % dep.period;
         if period_start == 0 {
@@ -95,7 +93,7 @@ impl Query {
         let mut state = ThresholdState::Defined;
         let mut uncached = Vec::new();
         loop {
-            if let Some(known) = self.versionbits.get(&end.hash) {
+            if let Some(known) = self.versionbits.get(id, &end.hash) {
                 state = known;
                 break;
             }
@@ -117,7 +115,7 @@ impl Query {
                 ThresholdState::LockedIn => ThresholdState::Active,
                 other => other,
             };
-            self.versionbits.insert(hash, state);
+            self.versionbits.insert(id, hash, state);
         }
         Ok(state)
     }
@@ -127,7 +125,7 @@ impl Query {
     /// Also returns the previous period's last header, `None` before genesis.
     fn period_signals(
         &self,
-        dep: &Bip9Deployment,
+        dep: &Deployment,
         end: &HeaderRecord,
         end_height: u32,
     ) -> Result<(u32, Option<HeaderRecord>), QueryError> {
