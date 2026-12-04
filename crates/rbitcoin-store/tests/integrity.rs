@@ -851,6 +851,7 @@ fn a_spend_of_a_cut_create_does_not_mark_the_create_that_reuses_its_slot() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(debug_assertions)]
 fn fat_witness(salt: u8) -> (TxRecord, Vec<InputRecord>, Vec<OutputRecord>) {
     let (rec, mut ins, outs) = coinbase(salt);
     // Strides at or above 65536 spill to seqsigwit.loc.ovf.
@@ -858,6 +859,7 @@ fn fat_witness(salt: u8) -> (TxRecord, Vec<InputRecord>, Vec<OutputRecord>) {
     (rec, ins, outs)
 }
 
+#[cfg(debug_assertions)]
 fn wide_coinbase(salt: u8) -> (TxRecord, Vec<InputRecord>, Vec<OutputRecord>) {
     let rec = TxRecord {
         txid: [salt; 32],
@@ -875,6 +877,7 @@ fn wide_coinbase(salt: u8) -> (TxRecord, Vec<InputRecord>, Vec<OutputRecord>) {
 /// the hook fires, and no later barrier or mark runs, so nothing durable
 /// names a create the device may not hold. Reopen keeps genesis and needs
 /// no reindex.
+#[cfg(debug_assertions)]
 fn failed_header_write_stops_class_a(
     file: fn(&Store) -> rbitcoin_store::io_handle::IoHandle,
     tx: (TxRecord, Vec<InputRecord>, Vec<OutputRecord>),
@@ -931,31 +934,37 @@ fn failed_header_write_stops_class_a(
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn failed_locator_header_write_stops_class_a() {
     failed_header_write_stops_class_a(|s| s.txs.create_loc.loc.read_fd(), coinbase(1), false);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn failed_create_overflow_header_write_stops_class_a() {
     failed_header_write_stops_class_a(|s| s.txs.create_loc.ovf.read_fd(), wide_coinbase(1), true);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn failed_witness_overflow_header_write_stops_class_a() {
     failed_header_write_stops_class_a(|s| s.txs.seqsigwit_loc.ovf.read_fd(), fat_witness(1), false);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn failed_txid_header_write_stops_class_a() {
     failed_header_write_stops_class_a(|s| s.txs.txids.file.read_fd(), coinbase(1), false);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn failed_input_header_write_stops_class_a() {
     failed_header_write_stops_class_a(|s| s.txs.input.loc.read_fd(), coinbase(1), false);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn failed_txstat_header_write_stops_class_a() {
     failed_header_write_stops_class_a(|s| s.txs.txstat.body.read_fd(), coinbase(1), false);
