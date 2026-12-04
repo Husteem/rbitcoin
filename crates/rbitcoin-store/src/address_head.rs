@@ -47,7 +47,6 @@ use crate::error::StoreError;
 use crate::file::{TableFile, TRAILING_FOOTER_LEN};
 use crate::hashhead::HeadScale;
 use rbitcoin_primitives::{le_u16, le_u64, DisjointBits, Fk, TableKind};
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -383,12 +382,14 @@ pub fn page_base_for_txid(txid: &[u8; 32], bits: u32) -> u64 {
     }
 }
 
+#[cfg(debug_assertions)]
 thread_local! {
-    static TEST_TX_HEAD_BITS: RefCell<Option<String>> = const { RefCell::new(None) };
+    static TEST_TX_HEAD_BITS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Run `f` with a per-thread `tx.head` width string. Other threads keep the
 /// scale default. There is no process env for this.
+#[cfg(debug_assertions)]
 pub fn with_tx_head_bits<R>(raw: &str, f: impl FnOnce() -> R) -> R {
     TEST_TX_HEAD_BITS.with(|c| {
         let prev = c.replace(Some(raw.to_owned()));
@@ -397,8 +398,10 @@ pub fn with_tx_head_bits<R>(raw: &str, f: impl FnOnce() -> R) -> R {
     })
 }
 
-struct BitsRestore<'a>(&'a RefCell<Option<String>>, Option<String>);
+#[cfg(debug_assertions)]
+struct BitsRestore<'a>(&'a std::cell::RefCell<Option<String>>, Option<String>);
 
+#[cfg(debug_assertions)]
 impl Drop for BitsRestore<'_> {
     fn drop(&mut self) {
         *self.0.borrow_mut() = self.1.take();
@@ -407,24 +410,32 @@ impl Drop for BitsRestore<'_> {
 
 /// Resolve address width for new creates.
 ///
-/// A thread override ([`with_tx_head_bits`]) wins when it parses inside
-/// [`MIN_BITS`]..=[`MAX_BITS`]. Anything else uses the scale default.
+/// In debug builds a thread override (`with_tx_head_bits`) wins when it
+/// parses inside [`MIN_BITS`]..=[`MAX_BITS`]. Anything else uses the scale
+/// default.
 pub fn bits_for_scale(scale: HeadScale) -> u32 {
-    let from_thread = TEST_TX_HEAD_BITS.with(|c| c.borrow().clone());
-    if let Some(s) = from_thread.as_deref() {
-        if let Ok(n) = s.parse::<u32>() {
-            if (MIN_BITS..=MAX_BITS).contains(&n) {
-                return n;
-            }
-            rbitcoin_log::warn!(
-                "store: tx head bits {s:?} out of {MIN_BITS}..={MAX_BITS}, using scale default"
-            );
-        }
+    #[cfg(debug_assertions)]
+    if let Some(n) = thread_head_bits() {
+        return n;
     }
     match scale {
         HeadScale::Tiny => TINY_BITS,
         HeadScale::Mainnet => MAINNET_BITS,
     }
+}
+
+/// The [`with_tx_head_bits`] width on this thread, when it is in range.
+#[cfg(debug_assertions)]
+fn thread_head_bits() -> Option<u32> {
+    let from_thread = TEST_TX_HEAD_BITS.with(|c| c.borrow().clone())?;
+    let n = from_thread.parse::<u32>().ok()?;
+    if (MIN_BITS..=MAX_BITS).contains(&n) {
+        return Some(n);
+    }
+    rbitcoin_log::warn!(
+        "store: tx head bits {from_thread:?} out of {MIN_BITS}..={MAX_BITS}, using scale default"
+    );
+    None
 }
 
 pub fn default_layout(scale: HeadScale) -> HeadLayout {
