@@ -5,15 +5,12 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use rbitcoin_consensus::versionbits::{signals, VERSIONBITS_TOP_BITS};
 use rbitcoin_consensus::{Bip9Deployment, ChainParams};
 use rbitcoin_primitives::Height;
 use rbitcoin_store::{HeaderRecord, StoreError};
 
 use crate::{Query, QueryError};
-
-/// Core `VERSIONBITS_TOP_BITS`.
-pub const VERSIONBITS_TOP_BITS: i32 = 0x2000_0000;
-const VERSIONBITS_TOP_MASK: i32 = 0xE000_0000_u32 as i32;
 
 /// Core `ThresholdState` of a deployment that cannot time out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,15 +131,11 @@ impl Query {
         end: &HeaderRecord,
         end_height: u32,
     ) -> Result<(u32, Option<HeaderRecord>), QueryError> {
-        let mask = 1 << dep.bit;
-        let signals = |rec: &HeaderRecord| {
-            rec.version & VERSIONBITS_TOP_MASK == VERSIONBITS_TOP_BITS && rec.version & mask != 0
-        };
         let mut rec = end.clone();
-        let mut n = u32::from(signals(&rec));
+        let mut n = u32::from(signals(rec.version, dep.bit));
         for _ in 1..dep.period {
             rec = self.store.get_header(rec.prev_fk)?;
-            n += u32::from(signals(&rec));
+            n += u32::from(signals(rec.version, dep.bit));
         }
         let prev_end = if end_height < dep.period {
             None
