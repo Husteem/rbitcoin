@@ -302,6 +302,7 @@ pub fn checkpoint_observed_spend_gap(
 
 /// Class A writer count sampled when the failure hook last ran on this
 /// thread.
+#[cfg(debug_assertions)]
 pub fn class_a_writers_at_last_failure() -> usize {
     crate::tx_table::WRITERS_AT_LATCH.with(|slot| slot.get())
 }

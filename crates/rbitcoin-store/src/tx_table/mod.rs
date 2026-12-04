@@ -1276,6 +1276,7 @@ fn run_before_seal_hook(txs: &TxTable) {
     let _ = txs;
 }
 
+#[cfg(debug_assertions)]
 thread_local! {
     pub(crate) static WRITERS_AT_LATCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -4379,10 +4380,13 @@ impl TxTable {
     }
 
     pub(crate) fn latch_class_a_failure(&self) {
-        let writers = self
-            .class_a_writes
-            .load(std::sync::atomic::Ordering::Acquire);
-        WRITERS_AT_LATCH.with(|slot| slot.set(writers));
+        #[cfg(debug_assertions)]
+        {
+            let writers = self
+                .class_a_writes
+                .load(std::sync::atomic::Ordering::Acquire);
+            WRITERS_AT_LATCH.with(|slot| slot.set(writers));
+        }
         let first = !self
             .class_a_failed
             .swap(true, std::sync::atomic::Ordering::AcqRel);
