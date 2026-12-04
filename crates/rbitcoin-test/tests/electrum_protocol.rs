@@ -1343,6 +1343,257 @@ async fn electrum_mempool_notify_follows_funding_and_rbf_on() {
     handle.shutdown().await;
 }
 
+/// Overflowing `MempoolHub::announce` past its 256-slot buffer while a client
+/// session is busy must still reconcile subscribed scripthashes and outpoints
+/// once the session resumes, without mining a new block and without pushing
+/// unchanged subscriptions.
+#[test]
+fn electrum_mempool_lag_reconciles_scripthash_and_outpoint_subs() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("tokio-rt-worker")
+        .build()
+        .expect("runtime");
+    rt.block_on(electrum_mempool_lag_reconciles_scripthash_and_outpoint_subs_on());
+}
+
+async fn park_and_lag_mempool(
+    stream: &mut TcpStream,
+    budget: &Arc<rbitcoin_query::ApiReadBudget>,
+    mp: &rbitcoin_net::MempoolHub,
+    park_id: u64,
+    ping_id: u64,
+    tail_extra: Option<rbitcoin_net::MempoolAnnounce>,
+    mutate: impl FnOnce(&rbitcoin_net::MempoolHub),
+) -> Vec<Value> {
+    use rbitcoin_net::MempoolAnnounce;
+    use rbitcoin_query::ApiSurface;
+
+    let held = budget.acquire(ApiSurface::Rpc).await;
+    send_rpc(stream, park_id, "blockchain.block.header", json!([0])).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while budget.waiting(ApiSurface::Electrum) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "electrum session never parked on api_read_budget"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    mutate(mp);
+    for i in 0u32..260 {
+        let mut txid = [0u8; 32];
+        txid[..4].copy_from_slice(&i.to_le_bytes());
+        let _ = mp.announce.send(MempoolAnnounce {
+            txid: bitcoin::Txid::from_byte_array(txid),
+            replaced: vec![],
+            replaced_scripthashes: vec![],
+            scripthashes: vec![],
+            outpoints: Default::default(),
+        });
+    }
+    if let Some(extra) = tail_extra {
+        let _ = mp.announce.send(extra);
+    }
+    drop(held);
+    let parked = read_json_line(stream, "parked header").await;
+    assert_eq!(parked["id"], park_id, "{parked}");
+    send_rpc(stream, ping_id, "server.ping", json!([])).await;
+    let mut notes = Vec::new();
+    loop {
+        let line = read_json_line(stream, "lag push or ping").await;
+        if line.get("id") == Some(&json!(ping_id)) {
+            break;
+        }
+        notes.push(line);
+    }
+    notes
+}
+
+fn assert_lag_op_and_sh(
+    notes: &[Value],
+    watched_txid: &str,
+    spender: &bitcoin::Transaction,
+    watched_sh: &str,
+    expected_status: Value,
+) {
+    assert_eq!(
+        notes.len(),
+        2,
+        "expected one outpoint + one sh push: {notes:?}"
+    );
+    assert_eq!(
+        notes[0],
+        json!({
+            "jsonrpc": "2.0",
+            "method": "blockchain.outpoint.subscribe",
+            "params": [watched_txid, 0, {
+                "txid": watched_txid,
+                "vout": 0,
+                "spent": true,
+                "height": 0,
+                "spending_txid": spender.compute_txid().to_string(),
+            }],
+        })
+    );
+    assert_eq!(notes[1]["method"], "blockchain.scripthash.subscribe");
+    assert_eq!(notes[1]["params"][0], watched_sh);
+    assert_eq!(notes[1]["params"][1], expected_status, "{:?}", notes[1]);
+}
+
+async fn electrum_mempool_lag_reconciles_scripthash_and_outpoint_subs_on() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::script::ScriptBuf;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    use rbitcoin_net::{MempoolAnnounce, MempoolHub};
+
+    let dir = TempDir::new().unwrap();
+    let params = ChainParams::regtest();
+    let (q, _tip, _tip_time, coinbase_txids) = open_electrum_maturity(&dir);
+    let q = Arc::new(q);
+    let mp = Arc::new(MempoolHub::open(dir.path().join("mempool"), Arc::clone(&q)).unwrap());
+    mp.set_relay_enabled(true);
+    let (tip_tx, _) = broadcast::channel(4);
+    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let handle = run_electrum(cfg, Arc::clone(&q), params, tip_tx, Some(Arc::clone(&mp)))
+        .await
+        .expect("electrum listen");
+    let mut stream = TcpStream::connect(handle.local_addr).await.unwrap();
+
+    let watched_spk = ScriptBuf::from_bytes(vec![0x52]);
+    let untouched_spk = ScriptBuf::from_bytes(vec![0x54]);
+    let watched_sh = electrum_scripthash_hex(watched_spk.as_bytes());
+    let untouched_sh = electrum_scripthash_hex(untouched_spk.as_bytes());
+    let watched_sh_bytes = rbitcoin_primitives::parse_display_hash32(&watched_sh).unwrap();
+    let watched_op = OutPoint {
+        txid: coinbase_txids[0],
+        vout: 0,
+    };
+    let watched_txid = watched_op.txid.to_string();
+    let untouched_txid = bitcoin::Txid::from_byte_array([0x11; 32]).to_string();
+
+    for (id, sh) in [(1, &watched_sh), (2, &untouched_sh)] {
+        let v = rpc(
+            &mut stream,
+            id,
+            "blockchain.scripthash.subscribe",
+            json!([sh]),
+        )
+        .await;
+        assert_eq!(v["result"], Value::Null, "{v}");
+    }
+    for (id, txid) in [(3, &watched_txid), (4, &untouched_txid)] {
+        let v = rpc(
+            &mut stream,
+            id,
+            "blockchain.outpoint.subscribe",
+            json!([txid, 0]),
+        )
+        .await;
+        assert_eq!(v["result"]["spent"], false, "{v}");
+    }
+
+    q.set_api_read_budget(1);
+    let budget = q.api_read_budget();
+    let spend = |spk: &ScriptBuf, sat: u64| Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: watched_op,
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(sat),
+            script_pubkey: spk.clone(),
+        }],
+    };
+
+    let first = spend(&watched_spk, 49_9999_0000);
+    let expected_first_status = json!(rbitcoin_primitives::hex_encode(
+        bitcoin::hashes::sha256::Hash::hash(format!("{}:0:", first.compute_txid()).as_bytes())
+            .to_byte_array(),
+    ));
+    let retained_tail = MempoolAnnounce {
+        txid: first.compute_txid(),
+        replaced: vec![],
+        replaced_scripthashes: vec![],
+        scripthashes: vec![watched_sh_bytes],
+        outpoints: vec![watched_op].into(),
+    };
+    let notes = park_and_lag_mempool(
+        &mut stream,
+        &budget,
+        &mp,
+        10,
+        11,
+        Some(retained_tail),
+        |mp| {
+            mp.admit(&first).expect("accept first");
+        },
+    )
+    .await;
+    assert_lag_op_and_sh(
+        &notes,
+        &watched_txid,
+        &first,
+        &watched_sh,
+        expected_first_status,
+    );
+
+    let dup = park_and_lag_mempool(&mut stream, &budget, &mp, 12, 13, None, |_| {}).await;
+    assert!(
+        dup.is_empty(),
+        "lag with unchanged active and empty subs pushed duplicates: {dup:?}"
+    );
+
+    let other_spk = ScriptBuf::from_bytes(vec![0x53]);
+    let replacement = spend(&other_spk, 49_9990_0000);
+    let notes = park_and_lag_mempool(&mut stream, &budget, &mp, 14, 15, None, |mp| {
+        mp.admit(&replacement).expect("accept replacement");
+    })
+    .await;
+    assert_lag_op_and_sh(
+        &notes,
+        &watched_txid,
+        &replacement,
+        &watched_sh,
+        Value::Null,
+    );
+
+    for (id, sh) in [(16, &watched_sh), (17, &untouched_sh)] {
+        let v = rpc(
+            &mut stream,
+            id,
+            "blockchain.scripthash.unsubscribe",
+            json!([sh]),
+        )
+        .await;
+        assert_eq!(v["result"], true, "{v}");
+    }
+    let repl_id = replacement.compute_txid();
+    let notes = park_and_lag_mempool(&mut stream, &budget, &mp, 18, 19, None, |mp| {
+        assert_eq!(mp.remove_expired_roots(&[repl_id]), 1);
+    })
+    .await;
+    assert_eq!(
+        notes,
+        vec![json!({
+            "jsonrpc": "2.0",
+            "method": "blockchain.outpoint.subscribe",
+            "params": [watched_txid, 0, {
+                "txid": watched_txid,
+                "vout": 0,
+                "spent": false,
+            }],
+        })],
+        "expected unspent push with empty sh_subs"
+    );
+
+    handle.shutdown().await;
+}
+
 /// A tip restatuses the subscribed outpoints its block spends, and the ones
 /// whose pool spender changed without an announce: a spender expired, or a
 /// rollback put one back. Coin 0 is spent in the pool after its subscribe,
