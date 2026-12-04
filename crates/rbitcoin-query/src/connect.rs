@@ -627,12 +627,16 @@ impl Query {
     }
 
     pub fn confirm_block(&self, height: Height, header_hash: &[u8; 32]) -> Result<Fk, QueryError> {
+        let annotate_pending = self
+            .store
+            .spend_annotate_pending()
+            .is_some_and(|pending| pending <= height.0);
         if let Some(h) = self.height_of_hash(header_hash)? {
             if h == height {
                 if let Some((fk, _)) = self.get_header_by_hash(header_hash)? {
-                    // Same header at this height, but the witness file was
-                    // never written. Fall through and seal it.
-                    if self.pruned_spill_covers(fk)? {
+                    // Same header at this height, but the witness file or spend
+                    // annotations are still pending. Fall through and finish them.
+                    if self.pruned_spill_covers(fk)? && !annotate_pending {
                         return Ok(fk);
                     }
                 }
@@ -665,7 +669,9 @@ impl Query {
                 }
             })?;
         self.annotate_spends_for_confirmed(std::slice::from_ref(&prepared))?;
-        if prior_pending.is_none_or(|h| h >= height.0) {
+        if prior_pending.is_none_or(|h| h >= height.0)
+            && self.tip_height().is_some_and(|tip| height >= tip)
+        {
             self.store.clear_spend_annotate_pending(pending);
         }
         Ok(out[0])

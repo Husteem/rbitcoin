@@ -138,6 +138,13 @@ fn pin_stale_sh_job_after_replace(q: &Query, h1b: &HeaderRecord) {
     );
     let pending_tok = q.store().spend_annotate_token();
     q.store().clear_spend_annotate_pending(pending_tok);
+    let _ = q.store().note_spend_annotate_pending(2);
+    q.confirm_block(Height(2), &h2b.hash).unwrap();
+    assert_eq!(
+        q.store().spend_annotate_pending(),
+        None,
+        "retrying confirm_block at the pending tip must replay annotations and clear the marker"
+    );
 
     q.apply_sh_job(stolen).unwrap();
     q.finish_sh_job(Height(2));
