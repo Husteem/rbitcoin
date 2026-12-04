@@ -11,7 +11,6 @@ use rbitcoin_net::most_work::{sum_work, work_better, InvalidHashSet};
 use rbitcoin_primitives::{Fk, Height};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::thread::ThreadId;
 
 /// Whether a confirm reject string is the soft BadPrev class.
 pub fn is_bad_prev_err(err: &str) -> bool {
@@ -568,6 +567,7 @@ pub fn maybe_rewind_to_best_work_n(
         st.reorg.defer(&cands);
         return Ok(false);
     };
+    #[cfg(debug_assertions)]
     fire(&BEFORE_PREPARE);
     let others_out_of_reach = walk_max < ancestor_walk_max(cap) && cands.len() > 1;
     if others_out_of_reach || !apply_header_rewind(st, hub, &path, cap, tip_before)? {
@@ -868,6 +868,7 @@ pub fn apply_header_rewind(
     // disconnect is already on disk, so the state commit cannot be
     // abandoned: wait for the commit and hold it across the recheck and
     // commit.
+    #[cfg(debug_assertions)]
     fire(&AFTER_PREPARE);
     let _commit = hub
         .query
@@ -900,14 +901,18 @@ fn rewind_tip_still(hub: &ChainHub, prep: &RewindPrep) -> bool {
     tip_pair(hub) == (Some(prep.lca_h), Some(prep.lca))
 }
 
+#[cfg(debug_assertions)]
 struct PreparedHook {
-    thread: ThreadId,
+    thread: std::thread::ThreadId,
     hook: fn(),
 }
 
+#[cfg(debug_assertions)]
 static AFTER_PREPARE: Mutex<Option<PreparedHook>> = Mutex::new(None);
+#[cfg(debug_assertions)]
 static BEFORE_PREPARE: Mutex<Option<PreparedHook>> = Mutex::new(None);
 
+#[cfg(debug_assertions)]
 fn arm(slot: &Mutex<Option<PreparedHook>>, hook: Option<fn()>) {
     *slot.lock().unwrap_or_else(|err| err.into_inner()) = hook.map(|hook| PreparedHook {
         thread: std::thread::current().id(),
@@ -915,6 +920,7 @@ fn arm(slot: &Mutex<Option<PreparedHook>>, hook: Option<fn()>) {
     });
 }
 
+#[cfg(debug_assertions)]
 fn fire(slot: &Mutex<Option<PreparedHook>>) {
     let hook = {
         let mut slot = slot.lock().unwrap_or_else(|err| err.into_inner());
@@ -933,16 +939,16 @@ fn fire(slot: &Mutex<Option<PreparedHook>>) {
 }
 
 /// Runs on this thread after a selection and before its rewind is prepared.
-/// The confirm stand-in in the moved-tip pin uses this. An empty hook is
-/// production.
+/// The confirm stand-in in the moved-tip pin uses this.
+#[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn arm_before_header_rewind_prepare_for_test(hook: Option<fn()>) {
     arm(&BEFORE_PREPARE, hook);
 }
 
 /// Runs on this thread after a rewind is prepared and before it is committed.
-/// The header-thread stand-in in the stale-commit pin uses this. An empty
-/// hook is production.
+/// The header-thread stand-in in the stale-commit pin uses this.
+#[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn arm_after_header_rewind_prepare_for_test(hook: Option<fn()>) {
     arm(&AFTER_PREPARE, hook);
@@ -980,6 +986,7 @@ pub fn apply_off_lock_rewind(
     else {
         return Ok(false);
     };
+    #[cfg(debug_assertions)]
     fire(&BEFORE_PREPARE);
     let Some(prep) = prepare_header_rewind_at(hub, &path, cap, tip_before)? else {
         shared
@@ -1000,6 +1007,7 @@ pub fn apply_off_lock_rewind(
     // Re-selecting here would see the LCA we just rewound to and return
     // none. The fresh select is the one above, after the other rewind has
     // either committed or is waiting on this gate.
+    #[cfg(debug_assertions)]
     fire(&AFTER_PREPARE);
     let mut st = shared.lock().unwrap_or_else(|err| err.into_inner());
     // The prepare has already disconnected, so the state commit cannot be
