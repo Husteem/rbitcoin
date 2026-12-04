@@ -170,6 +170,7 @@ fn rows_are_bounded_per_live_peer() {
     assert_eq!(t.announcements, 0);
     assert!(t.by_hash.is_empty());
     assert!(t.due_by_peer.is_empty() && t.inflight_by_peer.is_empty());
+    assert!(t.inflight_exp_by_peer.is_empty());
     assert!(t.hashes_by_peer.is_empty() && t.ann_per_peer.is_empty());
     assert!(t.sessions.is_empty());
 }
@@ -243,9 +244,7 @@ fn work_on_shared_hashes_is_linear_in_rows() {
     );
 
     let mut t = tracker_with_shared_hashes(peers, hashes);
-    for i in 0..hashes {
-        t.note_not_found(0, shared_hash(i));
-    }
+    t.note_not_found(0, (0..hashes).map(shared_hash));
     let read = t.by_hash.take_steps();
     assert!(
         read <= 8 * rows,
@@ -295,6 +294,20 @@ fn assert_indexes_match_rows(t: &ParentTracker) {
     assert_eq!(entries(&t.inflight_by_peer), inflight);
     assert!(t.due_by_peer.values().all(|rows| !rows.is_empty()));
     assert!(t.inflight_by_peer.values().all(|rows| !rows.is_empty()));
+    let exp_entries: BTreeSet<(u64, u64, [u8; 32], bool)> = t
+        .inflight_exp_by_peer
+        .iter()
+        .flat_map(|(peer, by_hash)| {
+            assert!(!by_hash.is_empty());
+            by_hash.iter().flat_map(move |(h, exps)| {
+                assert!(exps.txid.is_some() || exps.wtxid.is_some());
+                [(false, exps.txid), (true, exps.wtxid)]
+                    .into_iter()
+                    .filter_map(move |(wtxid, exp)| exp.map(|at| (*peer, at, *h, wtxid)))
+            })
+        })
+        .collect();
+    assert_eq!(exp_entries, inflight);
 }
 
 /// A fixed sequence of mixed calls over a few peers and hashes, so one
@@ -321,7 +334,7 @@ fn indexes_match_rows_after_every_call() {
                 t.note_inv(InvSource::new(peer, next(2) == 0), h, now, next(2) == 0);
             }
             3 => t.schedule(h, peer, next(2) == 0, now + next(5)),
-            4 => t.note_not_found(peer, h),
+            4 => t.note_not_found(peer, [h]),
             5 | 6 => {
                 let have = next(7) == 0;
                 asked += t.take_due(peer, now, |_, _| have).len();
@@ -336,7 +349,12 @@ fn indexes_match_rows_after_every_call() {
     for peer in 0..6 {
         t.forget_peer(peer);
     }
-    assert!(t.by_hash.is_empty() && t.due_by_peer.is_empty() && t.inflight_by_peer.is_empty());
+    assert!(
+        t.by_hash.is_empty()
+            && t.due_by_peer.is_empty()
+            && t.inflight_by_peer.is_empty()
+            && t.inflight_exp_by_peer.is_empty()
+    );
 }
 
 /// Neighborhood of schedule / rearm / select / forget that the parent
@@ -397,7 +415,7 @@ fn parent_tracker_schedule_rearm_select_neighborhood() {
     let other = [0xcd; 32];
     t.note_inv(InvSource::new(1, true), hash, 1_000, true);
     t.note_inv(InvSource::new(1, true), other, 1_000, true);
-    t.note_not_found(1, hash);
+    t.note_not_found(1, [hash]);
     assert!(t.slot_all_failed(&hash));
     assert!(!t.slot_all_failed(&other));
     assert!(!t.slot_all_failed(&[0xff; 32]));
@@ -442,4 +460,92 @@ fn parent_tracker_schedule_rearm_select_neighborhood() {
         Some(true),
         "a preferred announcer still in its delay does not win"
     );
+
+    let mut t = ParentTracker::new();
+    t.note_inv(InvSource::new(1, true), hash, 4_000, true);
+    let mut pulled = 0usize;
+    t.note_not_found(
+        1,
+        std::iter::once(hash).chain(
+            std::iter::repeat_with(|| {
+                pulled += 1;
+                other
+            })
+            .take(100),
+        ),
+    );
+    assert_eq!(
+        pulled, 0,
+        "note_not_found stops immediately after the peer's last in-flight request completes"
+    );
+    t.note_not_found(
+        1,
+        std::iter::repeat_with(|| {
+            pulled += 1;
+            hash
+        })
+        .take(100),
+    );
+    assert_eq!(
+        pulled, 0,
+        "note_not_found pulls no items when the peer has zero in-flight requests"
+    );
+}
+
+#[test]
+fn try_schedule_orphan_parents_reuses_existing_txid_rows_at_cap() {
+    let mut t = ParentTracker::new();
+    let peer = 7;
+    let now = 5_000;
+    let existing_txid = [0x11; 32];
+    let existing_wtxid = [0x22; 32];
+    let new_parent = [0x33; 32];
+    t.schedule(existing_txid, peer, true, now);
+    t.note_inv(InvSource::new(peer, true), existing_wtxid, now, true);
+    for i in 0..(MAX_PARENT_ANN_PER_PEER - 3) as u32 {
+        let mut h = [0x99; 32];
+        h[..4].copy_from_slice(&i.to_le_bytes());
+        t.schedule(h, peer, true, now);
+    }
+    assert_eq!(
+        t.ann_per_peer.get(&peer).copied(),
+        Some(MAX_PARENT_ANN_PER_PEER - 1)
+    );
+    assert_indexes_match_rows(&t);
+
+    assert!(
+        t.try_schedule_orphan_parents([existing_txid, new_parent].into_iter(), peer, true, now),
+        "only one new row is needed when the other parent already has a txid row"
+    );
+    assert_eq!(
+        t.ann_per_peer.get(&peer).copied(),
+        Some(MAX_PARENT_ANN_PER_PEER)
+    );
+    assert!(
+        t.hashes_by_peer
+            .get(&peer)
+            .is_some_and(|s| s.contains(&new_parent)),
+        "the genuinely new parent must be scheduled"
+    );
+    assert_indexes_match_rows(&t);
+
+    assert!(
+        t.try_schedule_orphan_parents([existing_txid, new_parent].into_iter(), peer, true, now),
+        "zero new rows are needed when all missing parents already have txid rows"
+    );
+    assert_eq!(
+        t.ann_per_peer.get(&peer).copied(),
+        Some(MAX_PARENT_ANN_PER_PEER)
+    );
+    assert_indexes_match_rows(&t);
+
+    assert!(
+        !t.try_schedule_orphan_parents([existing_wtxid].into_iter(), peer, true, now),
+        "a wtxid row does not satisfy a txid parent ask at the cap"
+    );
+    assert_eq!(
+        t.ann_per_peer.get(&peer).copied(),
+        Some(MAX_PARENT_ANN_PER_PEER)
+    );
+    assert_indexes_match_rows(&t);
 }

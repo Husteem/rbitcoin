@@ -190,13 +190,44 @@ pub use slots::Slots;
 /// row and a wtxid row for the same hash at the same time.
 pub type TimeIndex = HashMap<u64, BTreeSet<(u64, [u8; 32], bool)>>;
 
+/// Per-peer in-flight expiries for one hash (`txid` and `wtxid` rows may
+/// coexist on the same 32-byte hash for a non-segwit transaction).
+#[derive(Clone, Copy, Default)]
+#[doc(hidden)]
+pub struct InflightExps {
+    pub txid: Option<u64>,
+    pub wtxid: Option<u64>,
+}
+
+impl InflightExps {
+    fn set(&mut self, wtxid: bool, exp: Option<u64>) {
+        if wtxid {
+            self.wtxid = exp;
+        } else {
+            self.txid = exp;
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.txid.is_none() && self.wtxid.is_none()
+    }
+
+    fn entries(self) -> [(bool, Option<u64>); 2] {
+        [(false, self.txid), (true, self.wtxid)]
+    }
+}
+
 /// Hash map plus per-peer due and in-flight indexes. The indexes are one
 /// entry per announcement and stop at the same caps (extra RAM, not a scan
-/// of every peer on the heartbeat).
+/// of every peer on the heartbeat or a slot scan per duplicate `notfound`).
 pub struct ParentTracker {
     pub by_hash: Slots,
     pub due_by_peer: TimeIndex,
     pub inflight_by_peer: TimeIndex,
+    /// Per-peer in-flight expiries keyed by hash, bounded by the same cap as
+    /// `inflight_by_peer`, so `note_not_found` skips peers with no in-flight
+    /// requests and non-inflight/duplicate hashes in O(1).
+    pub inflight_exp_by_peer: HashMap<u64, HashMap<[u8; 32], InflightExps>>,
     pub hashes_by_peer: HashMap<u64, HashSet<[u8; 32]>>,
     pub ann_per_peer: HashMap<u64, usize>,
     /// Peers that took a row and have not been forgotten. Only these take a
@@ -218,6 +249,7 @@ impl ParentTracker {
             by_hash: Slots::default(),
             due_by_peer: HashMap::new(),
             inflight_by_peer: HashMap::new(),
+            inflight_exp_by_peer: HashMap::new(),
             hashes_by_peer: HashMap::new(),
             ann_per_peer: HashMap::new(),
             sessions: HashSet::new(),
@@ -333,6 +365,49 @@ impl ParentTracker {
         );
     }
 
+    fn has_peer_txid_row(&self, peer: u64, hash: &[u8; 32]) -> bool {
+        self.hashes_by_peer
+            .get(&peer)
+            .is_some_and(|hashes| hashes.contains(hash))
+            && self
+                .by_hash
+                .get(hash)
+                .is_some_and(|slot| slot.anns.iter().any(|a| a.peer == peer && !a.wtxid))
+    }
+
+    /// Core `MaybeAddOrphanResolutionCandidate` capacity check: schedule all
+    /// `missing` parents only when `peer` has room under
+    /// [`MAX_PARENT_ANN_PER_PEER`], so a capped peer is not recorded as an
+    /// orphan announcer before its parent fetches fit. Parents that already
+    /// have a txid row for `peer` do not consume new slots.
+    pub fn try_schedule_orphan_parents(
+        &mut self,
+        missing: impl ExactSizeIterator<Item = [u8; 32]>,
+        peer: u64,
+        preferred: bool,
+        reqtime: u64,
+    ) -> bool {
+        let current = self.ann_per_peer.get(&peer).copied().unwrap_or(0);
+        if current.saturating_add(missing.len()) <= MAX_PARENT_ANN_PER_PEER {
+            for hash in missing {
+                self.schedule(hash, peer, preferred, reqtime);
+            }
+            return true;
+        }
+        let mut to_add: Vec<[u8; 32]> = missing
+            .filter(|hash| !self.has_peer_txid_row(peer, hash))
+            .collect();
+        to_add.sort_unstable();
+        to_add.dedup();
+        if current.saturating_add(to_add.len()) > MAX_PARENT_ANN_PER_PEER {
+            return false;
+        }
+        for hash in to_add {
+            self.schedule(hash, peer, preferred, reqtime);
+        }
+        true
+    }
+
     /// `Some` when this peer already had this kind of announcement for `hash`.
     #[doc(hidden)]
     pub fn rearm_existing(
@@ -371,7 +446,7 @@ impl ParentTracker {
         if let Some(t) = due_at.0 {
             unindex(&mut self.due_by_peer, peer, t, &hash, wtxid);
         }
-        index_at(&mut self.inflight_by_peer, peer, due_at.1, hash, wtxid);
+        self.index_inflight(peer, due_at.1, hash, wtxid);
         Some(ParentNote::RequestNow)
     }
 
@@ -387,29 +462,63 @@ impl ParentTracker {
         self.announcements += 1;
         self.hashes_by_peer.entry(peer).or_default().insert(hash);
         if let Some(exp) = exp {
-            index_at(&mut self.inflight_by_peer, peer, exp, hash, wtxid);
+            self.index_inflight(peer, exp, hash, wtxid);
         } else if let Some(t) = due_at {
             index_at(&mut self.due_by_peer, peer, t, hash, wtxid);
         }
     }
 
-    /// The peer answered notfound for a hash we asked it for. That request
-    /// is over, and a waiter of the same kind is due at its announcement.
-    pub fn note_not_found(&mut self, peer: u64, hash: [u8; 32]) {
-        let inflight: Vec<(u64, bool)> = self
-            .by_hash
-            .get(&hash)
-            .map(|slot| {
-                slot.anns
-                    .iter()
-                    .filter(|a| a.peer == peer)
-                    .filter_map(|a| a.requested_until.map(|exp| (exp, a.wtxid)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (exp, wtxid) in inflight {
-            self.fail_inflight(&hash, peer, exp, wtxid);
-            self.release_waiters(&hash, wtxid);
+    fn index_inflight(&mut self, peer: u64, exp: u64, hash: [u8; 32], wtxid: bool) {
+        index_at(&mut self.inflight_by_peer, peer, exp, hash, wtxid);
+        let exps = self
+            .inflight_exp_by_peer
+            .entry(peer)
+            .or_default()
+            .entry(hash)
+            .or_default();
+        exps.set(wtxid, Some(exp));
+    }
+
+    fn unindex_inflight(&mut self, peer: u64, exp: u64, hash: &[u8; 32], wtxid: bool) {
+        unindex(&mut self.inflight_by_peer, peer, exp, hash, wtxid);
+        let Some(by_hash) = self.inflight_exp_by_peer.get_mut(&peer) else {
+            return;
+        };
+        if let Some(exps) = by_hash.get_mut(hash) {
+            exps.set(wtxid, None);
+            if exps.is_empty() {
+                by_hash.remove(hash);
+            }
+        }
+        if by_hash.is_empty() {
+            self.inflight_exp_by_peer.remove(&peer);
+        }
+    }
+
+    /// The peer answered notfound for hashes we asked it for. Each matching
+    /// in-flight request ends, and waiters of the same kind become due at
+    /// their announcement.
+    pub fn note_not_found(&mut self, peer: u64, hashes: impl IntoIterator<Item = [u8; 32]>) {
+        if !self.inflight_exp_by_peer.contains_key(&peer) {
+            return;
+        }
+        for hash in hashes {
+            let Some(&exps) = self
+                .inflight_exp_by_peer
+                .get(&peer)
+                .and_then(|by_hash| by_hash.get(&hash))
+            else {
+                continue;
+            };
+            for (wtxid, exp) in exps.entries() {
+                if let Some(exp) = exp {
+                    self.fail_inflight(&hash, peer, exp, wtxid);
+                    self.release_waiters(&hash, wtxid);
+                }
+            }
+            if !self.inflight_exp_by_peer.contains_key(&peer) {
+                break;
+            }
         }
     }
 
@@ -417,6 +526,7 @@ impl ParentTracker {
         self.sessions.remove(&peer);
         self.due_by_peer.remove(&peer);
         self.inflight_by_peer.remove(&peer);
+        self.inflight_exp_by_peer.remove(&peer);
         let Some(hashes) = self.hashes_by_peer.remove(&peer) else {
             return;
         };
@@ -549,7 +659,7 @@ impl ParentTracker {
             (due_at, wtxid)
         };
         unindex(&mut self.due_by_peer, peer, due_at, hash, wtxid);
-        index_at(&mut self.inflight_by_peer, peer, exp, *hash, wtxid);
+        self.index_inflight(peer, exp, *hash, wtxid);
         Some(wtxid)
     }
 
@@ -609,7 +719,7 @@ impl ParentTracker {
                 slot.sync_inflight();
             }
         }
-        unindex(&mut self.inflight_by_peer, peer, exp, hash, wtxid);
+        self.unindex_inflight(peer, exp, hash, wtxid);
     }
 
     #[doc(hidden)]
@@ -699,7 +809,7 @@ impl ParentTracker {
             }
         }
         if let Some(exp) = ann.requested_until {
-            unindex(&mut self.inflight_by_peer, ann.peer, exp, hash, ann.wtxid);
+            self.unindex_inflight(ann.peer, exp, hash, ann.wtxid);
         }
         if let Some(t) = ann.due_at {
             unindex(&mut self.due_by_peer, ann.peer, t, hash, ann.wtxid);

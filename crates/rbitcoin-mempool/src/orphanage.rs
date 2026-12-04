@@ -129,8 +129,29 @@ impl Orphanage {
         self.by_wtxid.contains_key(wtxid)
     }
 
-    pub fn tx_by_wtxid(&self, wtxid: &Wtxid) -> Option<&Transaction> {
-        self.by_wtxid.get(wtxid).map(|e| &e.tx)
+    /// Core `TxOrphanage::HaveTxFromPeer`: `wtxid` is parked and `peer`
+    /// already announced it.
+    pub fn has_announcer_for(&self, wtxid: &Wtxid, peer: u64) -> bool {
+        self.by_wtxid
+            .get(wtxid)
+            .is_some_and(|e| e.announcers.contains(&peer))
+    }
+
+    /// Unique parent txids referenced by a parked orphan's inputs, without
+    /// cloning the transaction (Core `GetUniqueParents`).
+    pub fn input_parents_of(&self, wtxid: &Wtxid) -> Vec<Txid> {
+        let Some(entry) = self.by_wtxid.get(wtxid) else {
+            return Vec::new();
+        };
+        let mut parents: Vec<Txid> = entry
+            .tx
+            .input
+            .iter()
+            .map(|inp| inp.previous_output.txid)
+            .collect();
+        parents.sort_unstable();
+        parents.dedup();
+        parents
     }
 
     pub fn missing_of(&self, wtxid: &Wtxid) -> Option<&BTreeSet<Txid>> {
@@ -303,22 +324,24 @@ impl Orphanage {
         let Some(wtxid) = victim else {
             return false;
         };
-        let weight = {
-            let Some(e) = self.by_wtxid.get_mut(&wtxid) else {
+        self.remove_announcer(&wtxid, peer)
+    }
+
+    /// Drop `peer` from `wtxid`'s announcers and erase the orphan when
+    /// `peer` was its last announcer.
+    pub fn remove_announcer(&mut self, wtxid: &Wtxid, peer: u64) -> bool {
+        let (weight, last) = {
+            let Some(e) = self.by_wtxid.get_mut(wtxid) else {
                 return false;
             };
             if !e.announcers.remove(&peer) {
                 return false;
             }
-            e.weight
+            (e.weight, e.announcers.is_empty())
         };
         self.sub_peer_weight(peer, weight);
-        let last = self
-            .by_wtxid
-            .get(&wtxid)
-            .is_some_and(|e| e.announcers.is_empty());
         if last {
-            self.remove_wtxid(&wtxid);
+            self.remove_wtxid(wtxid);
         }
         true
     }

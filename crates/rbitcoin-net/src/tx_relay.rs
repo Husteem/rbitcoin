@@ -233,6 +233,85 @@ impl Drop for PromoteWalk {
 pub mod parent_req;
 pub use parent_req::{DueParent, InvSource, ParentNote};
 
+pub(crate) enum WtxidInvState<P> {
+    NeedFetch,
+    Have,
+    NewOrphanAnnouncer(P, Vec<Txid>),
+}
+
+enum WtxidReadHit<P> {
+    Graph(Txid),
+    Have,
+    Orphan(P, Vec<Txid>),
+    Miss,
+}
+
+fn has_parent_in_mempool_or_orphanage(g: &ActiveMempool, txid: &Txid) -> bool {
+    g.graph.contains(txid)
+        || g.orphanage
+            .contains_wtxid(&Wtxid::from_byte_array(txid.to_byte_array()))
+}
+
+/// Classify an incoming `WTx` inv under a single mempool read lock.
+///
+/// Mirrors Bitcoin Core `TxOrphanage::HaveTxFromPeer`
+/// (`txdownloadman_impl.cpp:179-198, 229-234`): once a peer is recorded as an
+/// orphan announcer, repeat `WTx` invs for that orphan return `Have` in O(1)
+/// without reading inputs or locking `ParentTracker`. That intentionally stays
+/// true after a parent request expires (`expire_peer_inflight`, matching Core
+/// `TxRequestTracker::MakeCompleted` at `txrequest.cpp:455-469, 492-495`) or
+/// gets `notfound`; the timed-out peer is not retried via repeat orphan invs
+/// (`take_due_parent_getdata_waits_inbound_txid_delay`), while a direct parent
+/// inv or another peer's orphan inv still requests the missing parent.
+fn classify_wtxid_read<P>(
+    g: &ActiveMempool,
+    wtxid: &Wtxid,
+    peer: Option<(u64, P)>,
+) -> WtxidReadHit<P> {
+    if let Some(txid) = g.graph.txid_for_wtxid(wtxid) {
+        return WtxidReadHit::Graph(txid);
+    }
+    if !g.orphanage.contains_wtxid(wtxid) {
+        return WtxidReadHit::Miss;
+    }
+    let Some((peer_id, ctx)) = peer else {
+        return WtxidReadHit::Have;
+    };
+    if g.orphanage.has_announcer_for(wtxid, peer_id) {
+        return WtxidReadHit::Have;
+    }
+    let mut parents = g.orphanage.input_parents_of(wtxid);
+    parents.retain(|txid| !has_parent_in_mempool_or_orphanage(g, txid));
+    if parents.is_empty() {
+        WtxidReadHit::Have
+    } else {
+        WtxidReadHit::Orphan(ctx, parents)
+    }
+}
+
+fn orphan_parent_reqtime(preferred: bool, now: u64) -> u64 {
+    let delay = TXID_RELAY_DELAY_SECS
+        + if preferred {
+            0
+        } else {
+            NONPREF_PEER_TX_DELAY_SECS
+        };
+    now.saturating_add(delay)
+}
+
+fn schedule_parents_locked(
+    g: &mut parent_req::ParentTracker,
+    missing: &[Txid],
+    peer: u64,
+    preferred: bool,
+    now: u64,
+) {
+    let reqtime = orphan_parent_reqtime(preferred, now);
+    for p in missing {
+        g.schedule(p.to_byte_array(), peer, preferred, reqtime);
+    }
+}
+
 /// Max age of a published fee snapshot before a lazy refresh (see
 /// [`MempoolHub::maybe_refresh_fee_snapshot`]).
 #[doc(hidden)]
@@ -3325,7 +3404,7 @@ impl MempoolHub {
         self.lock_read().graph.contains_wtxid(wtxid)
     }
 
-    pub fn try_txid_for_wtxid(&self, wtxid: &Wtxid) -> Option<Txid> {
+    fn try_txid_for_wtxid(&self, wtxid: &Wtxid) -> Option<Txid> {
         self.inner.try_read().ok()?.graph.txid_for_wtxid(wtxid)
     }
 
@@ -6400,6 +6479,38 @@ impl MempoolHub {
             .unwrap_or(false)
     }
 
+    /// Apply orphanage announcer updates on `rbtc-off-pool` after `on_tx`
+    /// schedules parent fetches, so a contended mempool write lock never
+    /// blocks a Tokio reactor worker. Extra announcers are added only while
+    /// still registered in `parent_req.sessions`, so a disconnect cannot be
+    /// undone by a delayed add.
+    pub(crate) async fn finish_parked_orphan_announcers(
+        self: &Arc<Self>,
+        wtxid: Wtxid,
+        add: Vec<u64>,
+        remove_sender: Option<u64>,
+    ) {
+        if add.is_empty() && remove_sender.is_none() {
+            return;
+        }
+        let mp = Arc::clone(self);
+        crate::reactor::off_pool(move || {
+            let mut g = mp.lock_write();
+            if !add.is_empty() {
+                let pr = mp.parent_req.lock().unwrap_or_else(|e| e.into_inner());
+                for p in add {
+                    if pr.sessions.contains(&p) {
+                        let _ = g.orphanage.add_announcer(&wtxid, p);
+                    }
+                }
+            }
+            if let Some(s) = remove_sender {
+                let _ = g.orphanage.remove_announcer(&wtxid, s);
+            }
+        })
+        .await;
+    }
+
     fn forget_taken_orphan(&self, wtxid: Wtxid, gen: u64) {
         let _ = self.orphan_write(|g| g.orphanage.forget_taken_gen(&wtxid, gen));
     }
@@ -6429,17 +6540,14 @@ impl MempoolHub {
         Some(f(&mut self.lock_write()))
     }
 
-    #[doc(hidden)]
-    pub fn parent_already_have(&self, txid: &Txid) -> bool {
-        if let Ok(g) = self.inner.try_read() {
-            if g.graph.contains(txid) {
-                return true;
-            }
-            if g.orphanage
-                .contains_wtxid(&Wtxid::from_byte_array(txid.to_byte_array()))
-            {
-                return true;
-            }
+    fn parent_already_have(&self, txid: &Txid) -> bool {
+        if self
+            .inner
+            .try_read()
+            .ok()
+            .is_some_and(|g| has_parent_in_mempool_or_orphanage(&g, txid))
+        {
+            return true;
         }
         if self
             .recent_confirmed
@@ -6452,16 +6560,106 @@ impl MempoolHub {
         self.try_recent_reject_txid(txid)
     }
 
-    pub fn orphan_getdata_parents(&self, tx: &Transaction) -> BTreeSet<Txid> {
-        let mut out = BTreeSet::new();
-        for inp in &tx.input {
-            let p = inp.previous_output.txid;
-            if self.parent_already_have(&p) {
-                continue;
-            }
-            out.insert(p);
+    fn retain_unconfirmed_unrejected(&self, parents: &mut Vec<Txid>) {
+        if parents.is_empty() {
+            return;
         }
-        out
+        if let Ok(r) = self.recent_confirmed.try_lock() {
+            parents.retain(|txid| !r.contains_txid(txid));
+        }
+        if parents.is_empty() {
+            return;
+        }
+        if let Ok(r) = self.recent_rejects.try_lock() {
+            parents.retain(|txid| !r.contains(&Wtxid::from_byte_array(txid.to_byte_array())));
+        }
+    }
+
+    fn retain_missing_parents(&self, parents: &mut Vec<Txid>) {
+        if parents.is_empty() {
+            return;
+        }
+        if let Ok(g) = self.inner.try_read() {
+            parents.retain(|txid| !has_parent_in_mempool_or_orphanage(&g, txid));
+        }
+        self.retain_unconfirmed_unrejected(parents);
+    }
+
+    pub(crate) fn classify_wtxid_inv<P>(
+        &self,
+        wtxid: &Wtxid,
+        peer: Option<(u64, P)>,
+        can_ask_back: bool,
+    ) -> WtxidInvState<P> {
+        if self.try_recent_reject(wtxid) {
+            return WtxidInvState::Have;
+        }
+        let hit = self
+            .inner
+            .try_read()
+            .map_or(WtxidReadHit::Miss, |g| classify_wtxid_read(&g, wtxid, peer));
+        match hit {
+            WtxidReadHit::Graph(txid) => {
+                if can_ask_back && self.skip_standing_inv(&txid) {
+                    WtxidInvState::NeedFetch
+                } else {
+                    WtxidInvState::Have
+                }
+            }
+            WtxidReadHit::Have => WtxidInvState::Have,
+            WtxidReadHit::Orphan(ctx, mut parents) => {
+                self.retain_unconfirmed_unrejected(&mut parents);
+                if parents.is_empty() {
+                    WtxidInvState::Have
+                } else {
+                    WtxidInvState::NewOrphanAnnouncer(ctx, parents)
+                }
+            }
+            WtxidReadHit::Miss => {
+                if self
+                    .recent_confirmed
+                    .try_lock()
+                    .ok()
+                    .is_some_and(|r| r.contains_wtxid(wtxid))
+                {
+                    WtxidInvState::Have
+                } else {
+                    WtxidInvState::NeedFetch
+                }
+            }
+        }
+    }
+
+    /// Return a parked orphan's still-missing unique parent txids, or `None`
+    /// when `wtxid` is confirmed absent. Runs on `rbtc-off-pool` so write-lock
+    /// contention never looks like absence.
+    pub(crate) async fn parked_orphan_getdata_parents(
+        self: &Arc<Self>,
+        wtxid: Wtxid,
+    ) -> Option<Vec<Txid>> {
+        let mp = Arc::clone(self);
+        crate::reactor::off_pool(move || {
+            let mut parents = {
+                let g = mp.lock_read();
+                if !g.orphanage.contains_wtxid(&wtxid) {
+                    return None;
+                }
+                let mut parents = g.orphanage.input_parents_of(&wtxid);
+                parents.retain(|txid| !has_parent_in_mempool_or_orphanage(&g, txid));
+                parents
+            };
+            mp.retain_unconfirmed_unrejected(&mut parents);
+            Some(parents)
+        })
+        .await
+    }
+
+    pub(crate) fn orphan_getdata_parents(&self, tx: &Transaction) -> BTreeSet<Txid> {
+        let mut parents: Vec<Txid> = tx.input.iter().map(|i| i.previous_output.txid).collect();
+        parents.sort_unstable();
+        parents.dedup();
+        self.retain_missing_parents(&mut parents);
+        parents.into_iter().collect()
     }
 
     pub fn try_orphan_missing(&self, wtxid: &Wtxid) -> Option<BTreeSet<Txid>> {
@@ -6473,63 +6671,60 @@ impl MempoolHub {
             .cloned()
     }
 
-    pub fn try_orphan_tx_wtxid(&self, wtxid: &Wtxid) -> Option<Transaction> {
-        self.inner
-            .try_read()
-            .ok()?
-            .orphanage
-            .tx_by_wtxid(wtxid)
-            .cloned()
-    }
-
-    pub fn schedule_orphan_parents(
+    /// Schedule already-filtered orphan parents only when `peer` has room under
+    /// `MAX_PARENT_ANN_PER_PEER` (Core `MaybeAddOrphanResolutionCandidate`).
+    pub(crate) fn try_schedule_orphan_parents(
         &self,
-        missing: &BTreeSet<Txid>,
+        missing: &[Txid],
         peer: u64,
         preferred: bool,
         now: u64,
-    ) {
+    ) -> bool {
+        let reqtime = orphan_parent_reqtime(preferred, now);
         let mut g = self.parent_req.lock().unwrap_or_else(|e| e.into_inner());
-        self.schedule_parents_locked(&mut g, missing, peer, preferred, now);
+        g.try_schedule_orphan_parents(
+            missing.iter().map(|p| p.to_byte_array()),
+            peer,
+            preferred,
+            reqtime,
+        )
     }
 
     /// Another announcer of the orphan is asked only while the tracker still
-    /// holds its session. `unregister` forgets a peer before it leaves the
-    /// live list, and a row added in that gap would never be taken.
-    pub fn schedule_announcer_parents(
+    /// holds its session and has room under `MAX_PARENT_ANN_PER_PEER`.
+    /// `unregister` forgets a peer before it leaves the live list, and a row
+    /// added in that gap would never be taken.
+    pub(crate) fn try_schedule_announcer_parents(
         &self,
-        missing: &BTreeSet<Txid>,
+        missing: &[Txid],
         peer: u64,
         preferred: bool,
         now: u64,
-    ) {
+    ) -> bool {
+        let reqtime = orphan_parent_reqtime(preferred, now);
         let mut g = self.parent_req.lock().unwrap_or_else(|e| e.into_inner());
-        if g.sessions.contains(&peer) {
-            self.schedule_parents_locked(&mut g, missing, peer, preferred, now);
-        }
+        g.sessions.contains(&peer)
+            && g.try_schedule_orphan_parents(
+                missing.iter().map(|p| p.to_byte_array()),
+                peer,
+                preferred,
+                reqtime,
+            )
     }
 
-    fn schedule_parents_locked(
+    pub fn schedule_orphan_parents<'a>(
         &self,
-        g: &mut parent_req::ParentTracker,
-        missing: &BTreeSet<Txid>,
+        missing: impl IntoIterator<Item = &'a Txid>,
         peer: u64,
         preferred: bool,
         now: u64,
     ) {
-        let delay = TXID_RELAY_DELAY_SECS
-            + if preferred {
-                0
-            } else {
-                NONPREF_PEER_TX_DELAY_SECS
-            };
-        let reqtime = now.saturating_add(delay);
-        for p in missing {
-            if self.parent_already_have(p) {
-                continue;
-            }
-            g.schedule(p.to_byte_array(), peer, preferred, reqtime);
+        let need: Vec<Txid> = missing.into_iter().copied().collect();
+        if need.is_empty() {
+            return;
         }
+        let mut g = self.parent_req.lock().unwrap_or_else(|e| e.into_inner());
+        schedule_parents_locked(&mut g, &need, peer, preferred, now);
     }
 
     /// `wtxid` records that this announcement is a wtxid inv.
@@ -6553,8 +6748,8 @@ impl MempoolHub {
         self.parent_req.lock().unwrap().forget_peer(peer);
     }
 
-    pub fn note_tx_not_found(&self, peer: u64, hash: [u8; 32]) {
-        self.parent_req.lock().unwrap().note_not_found(peer, hash);
+    pub fn note_tx_not_found(&self, peer: u64, hashes: impl IntoIterator<Item = [u8; 32]>) {
+        self.parent_req.lock().unwrap().note_not_found(peer, hashes);
     }
 
     pub fn announcer_peers_for(&self, txid: &Txid, wtxid: &Wtxid) -> Vec<u64> {

@@ -9673,6 +9673,597 @@ async fn inv_repeat_filter_resets_per_message() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Core `HaveTxFromPeer` / `MaybeAddOrphanResolutionCandidate`: repeat WTx INVs
+/// for a parked orphan from an existing announcer skip parent scanning, mempool
+/// write locks, and parent scheduling, while genuinely new announcers are still
+/// added and scheduled only for parents not yet pooled, confirmed, or rejected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeat_orphan_inv_from_existing_announcer_skips_parent_rescan_and_write_lock() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness, Wtxid};
+
+    let (dir, hub) = relay_hub("orphan-inv-repeat");
+    let hub = Arc::new(hub);
+    let mp = hub.mempool().unwrap();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let t0 = 10_000u64;
+    peers.set_mock_now(t0);
+    let peer_a = preferred_peer(&peers, 18510);
+    let peer_b = preferred_peer(&peers, 18511);
+    let peer_c = preferred_peer(&peers, 18512);
+    let peer_d = preferred_peer(&peers, 18513);
+
+    let parent_a_tx = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(Txid::from_byte_array([0x11; 32]), 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(10_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let parent_a = parent_a_tx.compute_txid();
+    let parent_b = Txid::from_byte_array([0x22; 32]);
+    let orphan = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![
+            TxIn {
+                previous_output: OutPoint::new(parent_a, 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::from_slice(&[[0x01]]),
+            },
+            TxIn {
+                previous_output: OutPoint::new(parent_b, 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            },
+        ],
+        output: vec![TxOut {
+            value: Amount::from_sat(9_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let wtxid = orphan.compute_wtxid();
+    let err = mp
+        .admit_from(
+            &orphan,
+            rbitcoin_net::tx_relay::TxOrigin::Relay(Some(peer_a.id)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, rbitcoin_mempool::AcceptError::Orphaned { .. }),
+        "expected orphan park, got {err:?}"
+    );
+    let inv = [Inventory::WTx(wtxid)];
+    let due = t0 + rbitcoin_net::tx_relay::TXID_RELAY_DELAY_SECS;
+
+    // Peer A is already the orphan's announcer: a repeat INV must short-circuit
+    // without touching ParentTracker or taking the mempool write lock.
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    assert!(getdata_after_inv(&hub, &peer_a, &inv).await.is_empty());
+    assert_eq!(
+        mp.parent_req.lock().unwrap().by_hash.take_steps(),
+        0,
+        "existing orphan announcer must not touch parent_req"
+    );
+    assert!(
+        mp.take_due_parent_getdata(peer_a.id, due).is_empty(),
+        "existing orphan announcer must not be re-scheduled for parents"
+    );
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let mp_hold = Arc::clone(mp);
+    let holder = std::thread::spawn(move || {
+        let _read_guard = mp_hold.lock_read();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+    });
+    locked_rx.recv().unwrap();
+    let hub_task = Arc::clone(&hub);
+    let peer_a_task = Arc::clone(&peer_a);
+    let task = tokio::spawn(async move { getdata_after_inv(&hub_task, &peer_a_task, &inv).await });
+    let completed = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
+    let _ = release_tx.send(());
+    holder.join().unwrap();
+    let repeat_getdata = completed
+        .expect("repeat orphan inv from existing announcer must not block on mempool write lock")
+        .expect("repeat orphan inv task must not panic");
+    assert!(
+        repeat_getdata.is_empty(),
+        "repeat orphan inv from existing announcer must not request getdata"
+    );
+
+    // A genuinely new announcer (peer B) is added and scheduled for both parents.
+    assert!(getdata_after_inv(&hub, &peer_b, &inv).await.is_empty());
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&wtxid),
+        vec![peer_a.id, peer_b.id]
+    );
+    let mut due_b: Vec<[u8; 32]> = mp
+        .take_due_parent_getdata(peer_b.id, due)
+        .into_iter()
+        .map(|d| {
+            assert!(!d.wtxid, "orphan parent asks stay txid");
+            d.hash
+        })
+        .collect();
+    due_b.sort_unstable();
+    let mut want_both = vec![parent_a.to_byte_array(), parent_b.to_byte_array()];
+    want_both.sort_unstable();
+    assert_eq!(due_b, want_both);
+
+    // Repeated INVs from peer B across separate messages must short-circuit.
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    for _ in 0..20 {
+        assert!(getdata_after_inv(&hub, &peer_b, &inv).await.is_empty());
+    }
+    assert_eq!(
+        mp.parent_req.lock().unwrap().by_hash.take_steps(),
+        0,
+        "cross-inv repeats from peer B must not scan parent_req"
+    );
+
+    // Once parent_a is confirmed, new announcer peer C is scheduled only for parent_b.
+    mp.note_recent_confirmed(&[parent_a_tx]);
+    assert!(getdata_after_inv(&hub, &peer_c, &inv).await.is_empty());
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&wtxid),
+        vec![peer_a.id, peer_b.id, peer_c.id]
+    );
+    assert!(
+        !mp.announcer_peers_for(&parent_a, &Wtxid::from_byte_array(parent_a.to_byte_array()))
+            .contains(&peer_c.id),
+        "recently confirmed parent must not be scheduled for peer C"
+    );
+    let after_b_exp = due + rbitcoin_net::tx_relay::GETDATA_TX_INTERVAL_SECS;
+    let due_c = mp.take_due_parent_getdata(peer_c.id, after_b_exp);
+    assert_eq!(due_c.len(), 1);
+    assert_eq!(due_c[0].hash, parent_b.to_byte_array());
+    assert!(!due_c[0].wtxid);
+
+    // Once all missing parents are confirmed/rejected, new announcer peer D is ignored.
+    mp.note_recent_reject_txid(parent_b);
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    assert!(getdata_after_inv(&hub, &peer_d, &inv).await.is_empty());
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&wtxid),
+        vec![peer_a.id, peer_b.id, peer_c.id],
+        "no announcer added when no missing parents remain"
+    );
+    assert_eq!(mp.parent_req.lock().unwrap().by_hash.take_steps(), 0);
+    assert!(mp
+        .take_due_parent_getdata(
+            peer_d.id,
+            after_b_exp + rbitcoin_net::tx_relay::GETDATA_TX_INTERVAL_SECS
+        )
+        .is_empty());
+
+    // An orphan whose only missing parent is already parked as a non-segwit orphan
+    // also has no parent left to fetch, so peer D is not added as an announcer.
+    let parked_parent = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(Txid::from_byte_array([0x33; 32]), 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(10_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let parked_parent_id = parked_parent.compute_txid();
+    let err = mp
+        .admit_from(
+            &parked_parent,
+            rbitcoin_net::tx_relay::TxOrigin::Relay(Some(peer_a.id)),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        rbitcoin_mempool::AcceptError::Orphaned { .. }
+    ));
+    let child_of_parked = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(parked_parent_id, 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::from_slice(&[[0x02]]),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(8_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let child_wtxid = child_of_parked.compute_wtxid();
+    let err = mp
+        .admit_from(
+            &child_of_parked,
+            rbitcoin_net::tx_relay::TxOrigin::Relay(Some(peer_a.id)),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        rbitcoin_mempool::AcceptError::Orphaned { .. }
+    ));
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    assert!(
+        getdata_after_inv(&hub, &peer_d, &[Inventory::WTx(child_wtxid)])
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&child_wtxid),
+        vec![peer_a.id],
+        "orphan whose only parent is already parked adds no new announcer"
+    );
+    assert_eq!(mp.parent_req.lock().unwrap().by_hash.take_steps(), 0);
+
+    // An orphan whose first parent was pooled at park time and later evicted
+    // still asks a new announcer for both input parents (Core GetUniqueParents).
+    // If that peer lacks tracker capacity, it is not recorded as an announcer
+    // until capacity frees up and a later INV schedules all parents.
+    let evicted_parent = Txid::from_byte_array([0x44; 32]);
+    let still_missing = Txid::from_byte_array([0x55; 32]);
+    let evicted_orphan = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![
+            TxIn {
+                previous_output: OutPoint::new(evicted_parent, 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::from_slice(&[[0x03]]),
+            },
+            TxIn {
+                previous_output: OutPoint::new(still_missing, 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            },
+        ],
+        output: vec![TxOut {
+            value: Amount::from_sat(7_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let evicted_wtxid = evicted_orphan.compute_wtxid();
+    assert!(mp.lock_write().orphanage.insert_from(
+        evicted_orphan,
+        std::collections::BTreeSet::from([still_missing]),
+        Some(peer_a.id),
+    ));
+    let peer_e = preferred_peer(&peers, 18514);
+    let cap = rbitcoin_net::tx_relay::parent_req::MAX_PARENT_ANN_PER_PEER;
+    for i in 0..(cap - 1) as u32 {
+        let mut h = [0xc1; 32];
+        h[..4].copy_from_slice(&i.to_le_bytes());
+        mp.note_inv_tx_requested(
+            rbitcoin_net::tx_relay::InvSource {
+                relay_perm: true,
+                ..rbitcoin_net::tx_relay::InvSource::new(peer_e.id, true)
+            },
+            h,
+            t0,
+            true,
+        );
+    }
+    assert!(
+        getdata_after_inv(&hub, &peer_e, &[Inventory::WTx(evicted_wtxid)])
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&evicted_wtxid),
+        vec![peer_a.id],
+        "peer without room for all orphan parents must not be recorded as an announcer"
+    );
+    mp.forget_parent_anns_for_peer(peer_e.id);
+    assert!(
+        getdata_after_inv(&hub, &peer_e, &[Inventory::WTx(evicted_wtxid)])
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&evicted_wtxid),
+        vec![peer_a.id, peer_e.id],
+        "peer retries and becomes an announcer once tracker room frees up"
+    );
+    let mut due_e: Vec<[u8; 32]> = mp
+        .take_due_parent_getdata(peer_e.id, due)
+        .into_iter()
+        .map(|d| {
+            assert!(!d.wtxid);
+            d.hash
+        })
+        .collect();
+    due_e.sort_unstable();
+    let mut want_evicted = vec![
+        evicted_parent.to_byte_array(),
+        still_missing.to_byte_array(),
+    ];
+    want_evicted.sort_unstable();
+    assert_eq!(
+        due_e, want_evicted,
+        "new announcer asks for evicted-after-park parent as well as originally missing parent"
+    );
+
+    // On `on_tx` parking, neither a capped sender nor a capped `extra_from`
+    // announcer stays recorded in the orphanage without accepted parent rows
+    // (Core `MempoolRejectedTx` / `MaybeAddOrphanResolutionCandidate`), so
+    // they can retry on a later INV once tracker room frees up.
+    let fill_peer_to = |peer_id: u64, count: usize, tag: u8| {
+        for i in 0..count as u32 {
+            let mut h = [tag; 32];
+            h[..4].copy_from_slice(&i.to_le_bytes());
+            mp.note_inv_tx_requested(
+                rbitcoin_net::tx_relay::InvSource {
+                    relay_perm: true,
+                    ..rbitcoin_net::tx_relay::InvSource::new(peer_id, true)
+                },
+                h,
+                t0,
+                true,
+            );
+        }
+    };
+    let two_parent_orphan = |p1: u8, p2: u8, mark: u8| Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![
+            TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([p1; 32]), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::from_slice(&[[mark]]),
+            },
+            TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([p2; 32]), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            },
+        ],
+        output: vec![TxOut {
+            value: Amount::from_sat(6_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let peer_f = preferred_peer(&peers, 18515);
+    let peer_g = preferred_peer(&peers, 18516);
+    let (out_tx, _out_rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+
+    // 1. Capped sender with an uncapped extra_from peer: orphan stays parked
+    // under peer_g; peer_f is rolled back and succeeds on a later INV.
+    let tx_capped_sender = two_parent_orphan(0x61, 0x62, 0x04);
+    let w_capped_sender = tx_capped_sender.compute_wtxid();
+    assert_eq!(
+        getdata_after_inv(&hub, &peer_g, &[Inventory::WTx(w_capped_sender)]).await,
+        vec![Inventory::WTx(w_capped_sender)]
+    );
+    fill_peer_to(peer_f.id, cap - 1, 0xc2);
+    rbitcoin_net::peer::on_tx(&hub, &out_tx, &mut follow, Some(&peer_f), &tx_capped_sender)
+        .await
+        .unwrap();
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&w_capped_sender),
+        vec![peer_g.id],
+        "capped on_tx sender must not stay recorded in orphanage"
+    );
+    mp.forget_parent_anns_for_peer(peer_f.id);
+    assert!(
+        getdata_after_inv(&hub, &peer_f, &[Inventory::WTx(w_capped_sender)])
+            .await
+            .is_empty()
+    );
+    let mut want_fg = vec![peer_f.id, peer_g.id];
+    want_fg.sort_unstable();
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&w_capped_sender),
+        want_fg,
+        "previously capped on_tx sender becomes an announcer once room frees up"
+    );
+
+    // 2. Capped sender with no other announcer: orphan is not left stranded.
+    let tx_stranded = two_parent_orphan(0x63, 0x64, 0x05);
+    let w_stranded = tx_stranded.compute_wtxid();
+    fill_peer_to(peer_f.id, cap - 1, 0xc3);
+    rbitcoin_net::peer::on_tx(&hub, &out_tx, &mut follow, Some(&peer_f), &tx_stranded)
+        .await
+        .unwrap();
+    assert!(
+        !mp.lock_read().orphanage.contains_wtxid(&w_stranded),
+        "orphan with no candidate that fits under MAX_PARENT_ANN_PER_PEER must not stay parked"
+    );
+
+    // 3. Uncapped sender with a capped extra_from peer: peer_f is not added
+    // during on_tx and retries successfully on a later INV after room frees up.
+    mp.forget_parent_anns_for_peer(peer_f.id);
+    let tx_capped_extra = two_parent_orphan(0x65, 0x66, 0x06);
+    let w_capped_extra = tx_capped_extra.compute_wtxid();
+    assert_eq!(
+        getdata_after_inv(&hub, &peer_g, &[Inventory::WTx(w_capped_extra)]).await,
+        vec![Inventory::WTx(w_capped_extra)]
+    );
+    fill_peer_to(peer_f.id, cap - 1, 0xc4);
+    assert!(
+        getdata_after_inv(&hub, &peer_f, &[Inventory::WTx(w_capped_extra)])
+            .await
+            .is_empty()
+    );
+    rbitcoin_net::peer::on_tx(&hub, &out_tx, &mut follow, Some(&peer_g), &tx_capped_extra)
+        .await
+        .unwrap();
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&w_capped_extra),
+        vec![peer_g.id],
+        "capped extra_from announcer must not be recorded in orphanage"
+    );
+    mp.forget_parent_anns_for_peer(peer_f.id);
+    assert!(
+        getdata_after_inv(&hub, &peer_f, &[Inventory::WTx(w_capped_extra)])
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&w_capped_extra),
+        want_fg,
+        "previously capped extra_from peer becomes an announcer once room frees up"
+    );
+
+    // 4. Capped sender that already holds txid rows for all missing parents
+    // needs zero new rows: on_tx keeps the parked orphan and sender announcer.
+    mp.forget_parent_anns_for_peer(peer_f.id);
+    let tx_reused = two_parent_orphan(0x67, 0x68, 0x07);
+    let w_reused = tx_reused.compute_wtxid();
+    let reused_parents = [
+        Txid::from_byte_array([0x67; 32]),
+        Txid::from_byte_array([0x68; 32]),
+    ];
+    mp.schedule_orphan_parents(&reused_parents, peer_f.id, true, t0);
+    fill_peer_to(peer_f.id, cap - 2, 0xc5);
+    assert_eq!(
+        mp.parent_req
+            .lock()
+            .unwrap()
+            .ann_per_peer
+            .get(&peer_f.id)
+            .copied(),
+        Some(cap)
+    );
+    rbitcoin_net::peer::on_tx(&hub, &out_tx, &mut follow, Some(&peer_f), &tx_reused)
+        .await
+        .unwrap();
+    assert_eq!(
+        mp.lock_read().orphanage.announcers_of(&w_reused),
+        vec![peer_f.id],
+        "capped sender whose parents already have txid rows must keep the parked orphan"
+    );
+    assert_eq!(
+        mp.parent_req
+            .lock()
+            .unwrap()
+            .ann_per_peer
+            .get(&peer_f.id)
+            .copied(),
+        Some(cap)
+    );
+
+    // 5. Orphan with a recently rejected parent is not parked; fetch_parked_parents
+    // sees confirmed absence off-reactor and schedules no parent rows.
+    mp.forget_parent_anns_for_peer(peer_f.id);
+    let rej_parent = Txid::from_byte_array([0x69; 32]);
+    let other_parent = Txid::from_byte_array([0x6a; 32]);
+    mp.note_recent_reject_txid(rej_parent);
+    let tx_rej_parent = two_parent_orphan(0x69, 0x6a, 0x08);
+    let w_rej_parent = tx_rej_parent.compute_wtxid();
+    rbitcoin_net::peer::on_tx(&hub, &out_tx, &mut follow, Some(&peer_f), &tx_rej_parent)
+        .await
+        .unwrap();
+    assert!(!mp.lock_read().orphanage.contains_wtxid(&w_rej_parent));
+    assert!(
+        mp.take_due_parent_getdata(peer_f.id, due).is_empty(),
+        "unparked orphan with rejected parent must not schedule {other_parent}"
+    );
+
+    // 6. Post-expiry Core parity (`HaveTxFromPeer` + `MakeCompleted`): after
+    // peer_f's sole parent request expires at GETDATA_TX_INTERVAL_SECS (60s),
+    // `expire_peer_inflight` deletes the last row while the orphanage announcer
+    // stays. A repeat orphan WTx inv from peer_f still returns in O(1) without
+    // re-scheduling the timed-out peer, while a direct parent inv from peer_f
+    // or another peer's orphan WTx inv still requests the missing parent.
+    mp.forget_parent_anns_for_peer(peer_f.id);
+    mp.forget_parent_anns_for_peer(peer_g.id);
+    let exp_parent = Txid::from_byte_array([0x6b; 32]);
+    let tx_exp_orphan = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(exp_parent, 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::from_slice(&[[0x09]]),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(6_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let w_exp_orphan = tx_exp_orphan.compute_wtxid();
+    rbitcoin_net::peer::on_tx(&hub, &out_tx, &mut follow, Some(&peer_f), &tx_exp_orphan)
+        .await
+        .unwrap();
+    let first_ask = mp.take_due_parent_getdata(peer_f.id, due);
+    assert_eq!(first_ask.len(), 1);
+    assert_eq!(first_ask[0].hash, exp_parent.to_byte_array());
+    let expired = due + rbitcoin_net::tx_relay::GETDATA_TX_INTERVAL_SECS;
+    assert!(
+        mp.take_due_parent_getdata(peer_f.id, expired).is_empty(),
+        "timed-out parent row is deleted once it is the last announcer"
+    );
+    assert!(
+        !mp.parent_req
+            .lock()
+            .unwrap()
+            .by_hash
+            .contains_key(&exp_parent.to_byte_array()),
+        "expire_peer_inflight drops the last failed slot like Core MakeCompleted"
+    );
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    assert!(
+        getdata_after_inv(&hub, &peer_f, &[Inventory::WTx(w_exp_orphan)])
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        mp.parent_req.lock().unwrap().by_hash.take_steps(),
+        0,
+        "repeat orphan WTx inv after 60s expiry still skips parent_req via HaveTxFromPeer"
+    );
+    assert!(
+        mp.take_due_parent_getdata(
+            peer_f.id,
+            expired + rbitcoin_net::tx_relay::TXID_RELAY_DELAY_SECS
+        )
+        .is_empty(),
+        "timed-out announcer is not re-scheduled by repeating the same orphan WTx inv"
+    );
+    peers.set_mock_now(expired);
+    assert_eq!(
+        getdata_after_inv(&hub, &peer_f, &[Inventory::Transaction(exp_parent)]).await,
+        vec![Inventory::WitnessTransaction(exp_parent)],
+        "direct parent inv still fetches after expiry"
+    );
+    mp.forget_parent_anns_for_peer(peer_f.id);
+    assert!(
+        getdata_after_inv(&hub, &peer_g, &[Inventory::WTx(w_exp_orphan)])
+            .await
+            .is_empty()
+    );
+    let due_g = mp.take_due_parent_getdata(
+        peer_g.id,
+        expired + rbitcoin_net::tx_relay::TXID_RELAY_DELAY_SECS,
+    );
+    assert_eq!(due_g.len(), 1);
+    assert_eq!(due_g[0].hash, exp_parent.to_byte_array());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A notfound for the in-flight wtxid makes the waiting announcer due now.
 #[tokio::test]
 async fn notfound_makes_the_waiting_wtxid_peer_due() {
@@ -9784,6 +10375,224 @@ async fn notfound_for_txid_inventory_wakes_the_waiter() {
         assert!(!due[0].wtxid);
         assert_eq!(due[0].hash, txid.to_byte_array());
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Core `ReceivedNotFound` / `TxRequestTracker::ReceivedResponse`: duplicate
+/// entries and non-inflight hashes in a `MAX_INV_SIZE` `notfound` do not rescan
+/// `ParentTracker` slots, a peer with zero in-flight requests short-circuits
+/// with zero slot reads, and legitimate multi-hash `notfound`s still wake all
+/// waiting announcers.
+#[tokio::test]
+async fn notfound_deduplicates_repeats_and_skips_when_peer_has_nothing_inflight() {
+    use bitcoin::{Txid, Wtxid};
+
+    let (dir, hub) = relay_hub("notfound-dedup");
+    let mp = hub.mempool().unwrap();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let noted = 1_000_000u64;
+    peers.set_mock_now(noted);
+    let peer_count = 20u16;
+    let live: Vec<_> = (0..peer_count)
+        .map(|i| preferred_peer(&peers, 18600 + i))
+        .collect();
+    let (out_tx, _rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+
+    let w1 = Wtxid::from_byte_array([0x11; 32]);
+    let w2 = Wtxid::from_byte_array([0x22; 32]);
+    let w_other = Wtxid::from_byte_array([0x33; 32]);
+    for peer in &live {
+        let _ = getdata_after_inv(&hub, peer, &[Inventory::WTx(w1), Inventory::WTx(w2)]).await;
+    }
+    for peer in &live[1..] {
+        let _ = getdata_after_inv(&hub, peer, &[Inventory::WTx(w_other)]).await;
+    }
+
+    // Peer 0 keeps w2 in flight while flooding 50,000 notfound entries
+    // repeating w1 (in-flight) and w_other (held by peer 1 with 19 rows).
+    let mut flood = Vec::with_capacity(MAX_INV_SIZE);
+    flood.resize(MAX_INV_SIZE / 2, Inventory::WTx(w1));
+    flood.resize(MAX_INV_SIZE, Inventory::WTx(w_other));
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    handle_peer_inventory_msg(
+        &NetworkMessage::NotFound(flood),
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&live[0]),
+    )
+    .unwrap();
+    let steps = mp.parent_req.lock().unwrap().by_hash.take_steps();
+    assert!(
+        steps <= 4 * u64::from(peer_count),
+        "duplicate/non-inflight notfound scanned {steps} rows for one in-flight hash"
+    );
+    let due = mp.take_due_parent_getdata(live[1].id, noted);
+    assert_eq!(
+        due.len(),
+        1,
+        "waiter wakes for w1 only while w2 stays in flight"
+    );
+    assert_eq!(due[0].hash, w1.to_byte_array());
+    assert!(due[0].wtxid);
+    assert!(
+        mp.take_due_parent_getdata(live[2].id, noted).is_empty(),
+        "w_other stays in flight at peer 1"
+    );
+
+    // Repeating peer 0's last in-flight hash 50,000 times clears it once and breaks early.
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    handle_peer_inventory_msg(
+        &NetworkMessage::NotFound(vec![Inventory::WTx(w2); MAX_INV_SIZE]),
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&live[0]),
+    )
+    .unwrap();
+    let steps = mp.parent_req.lock().unwrap().by_hash.take_steps();
+    assert!(
+        steps <= 4 * u64::from(peer_count),
+        "50,000 repeats of the last in-flight hash scanned {steps} rows"
+    );
+    let due = mp.take_due_parent_getdata(live[1].id, noted);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].hash, w2.to_byte_array());
+    assert!(due[0].wtxid);
+
+    // Peer 0 now has zero in-flight requests: a 50,000-entry notfound reads zero slots.
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    handle_peer_inventory_msg(
+        &NetworkMessage::NotFound(vec![Inventory::WTx(w_other); MAX_INV_SIZE]),
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&live[0]),
+    )
+    .unwrap();
+    assert_eq!(
+        mp.parent_req.lock().unwrap().by_hash.take_steps(),
+        0,
+        "peer with zero in-flight requests must not touch by_hash"
+    );
+
+    // Legitimate multi-hash notfound mixing block, txid, and wtxid entries wakes waiters.
+    let txid_a = Txid::from_byte_array([0x44; 32]);
+    let wtxid_b = Wtxid::from_byte_array([0x55; 32]);
+    let _ = getdata_after_inv(
+        &hub,
+        &live[2],
+        &[
+            Inventory::WitnessTransaction(txid_a),
+            Inventory::WTx(wtxid_b),
+        ],
+    )
+    .await;
+    let _ = getdata_after_inv(
+        &hub,
+        &live[3],
+        &[
+            Inventory::WitnessTransaction(txid_a),
+            Inventory::WTx(wtxid_b),
+        ],
+    )
+    .await;
+    handle_peer_inventory_msg(
+        &NetworkMessage::NotFound(vec![
+            Inventory::Block(BlockHash::from_byte_array([0x99; 32])),
+            Inventory::Transaction(txid_a),
+            Inventory::WTx(wtxid_b),
+        ]),
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&live[2]),
+    )
+    .unwrap();
+    let mut due_3: Vec<([u8; 32], bool)> = mp
+        .take_due_parent_getdata(live[3].id, noted)
+        .into_iter()
+        .map(|d| (d.hash, d.wtxid))
+        .collect();
+    due_3.sort_unstable();
+    assert_eq!(
+        due_3,
+        vec![
+            (txid_a.to_byte_array(), false),
+            (wtxid_b.to_byte_array(), true),
+        ]
+    );
+
+    // Block-only notfound skips ParentTracker entirely even when the peer has
+    // in-flight transactions; trailing block entries after the peer's last
+    // in-flight match also do not touch ParentTracker.
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    handle_peer_inventory_msg(
+        &NetworkMessage::NotFound(vec![
+            Inventory::Block(BlockHash::from_byte_array([0x88; 32]));
+            100
+        ]),
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&live[1]),
+    )
+    .unwrap();
+    assert_eq!(mp.parent_req.lock().unwrap().by_hash.take_steps(), 0);
+
+    // Same peer holding both txid and wtxid in flight for identical bytes releases
+    // both kinds from a single notfound entry, stopping before trailing blocks.
+    let same = [0x66; 32];
+    let same_txid = Txid::from_byte_array(same);
+    let same_wtxid = Wtxid::from_byte_array(same);
+    let _ = getdata_after_inv(
+        &hub,
+        &live[4],
+        &[
+            Inventory::WitnessTransaction(same_txid),
+            Inventory::WTx(same_wtxid),
+        ],
+    )
+    .await;
+    let _ = getdata_after_inv(&hub, &live[5], &[Inventory::WitnessTransaction(same_txid)]).await;
+    let _ = getdata_after_inv(&hub, &live[6], &[Inventory::WTx(same_wtxid)]).await;
+    mp.parent_req.lock().unwrap().by_hash.take_steps();
+    let mut single_plus_blocks = Vec::with_capacity(MAX_INV_SIZE);
+    single_plus_blocks.push(Inventory::WTx(same_wtxid));
+    single_plus_blocks.resize(
+        MAX_INV_SIZE,
+        Inventory::Block(BlockHash::from_byte_array([0x77; 32])),
+    );
+    handle_peer_inventory_msg(
+        &NetworkMessage::NotFound(single_plus_blocks),
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&live[4]),
+    )
+    .unwrap();
+    let steps = mp.parent_req.lock().unwrap().by_hash.take_steps();
+    assert!(
+        steps <= 4 * 6,
+        "single entry clearing both kinds must not rescan slots, scanned {steps}"
+    );
+    let due_5 = mp.take_due_parent_getdata(live[5].id, noted);
+    assert_eq!(due_5.len(), 1);
+    assert_eq!(due_5[0].hash, same);
+    assert!(!due_5[0].wtxid);
+    handle_peer_inventory_msg(
+        &NetworkMessage::NotFound(vec![Inventory::WitnessTransaction(same_txid)]),
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&live[5]),
+    )
+    .unwrap();
+    let due_6 = mp.take_due_parent_getdata(live[6].id, noted);
+    assert_eq!(due_6.len(), 1);
+    assert_eq!(due_6[0].hash, same);
+    assert!(due_6[0].wtxid);
     let _ = std::fs::remove_dir_all(dir);
 }
 
