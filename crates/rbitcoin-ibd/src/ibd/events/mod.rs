@@ -346,13 +346,16 @@ pub fn on_headers_batch(
 }
 
 #[doc(hidden)]
-pub fn on_empty_headers(st: &mut IbdWorkState, hub: &ChainHub) -> bool {
+pub fn on_empty_headers(st: &mut IbdWorkState, hub: &ChainHub, peer: usize) -> bool {
     st.empty_header_streak = st.empty_header_streak.saturating_add(1);
+    if st.slots.iter().any(|s| s.alive && s.id == peer) {
+        st.empty_header_peers.insert(peer);
+    }
     let tip_h = hub.tip_height().unwrap_or(0);
     let lag = header_lag_behind_peers(st, tip_h);
     let path_idle = st.ordered.is_empty() && st.inflight.is_empty();
-    let peers_n = st.slots.iter().filter(|s| s.alive).count() as u32;
-    if st.empty_header_streak >= peers_n.max(2) && path_idle {
+    let confirmed = super::exit::empty_headers_peers_confirmed(st, tip_h);
+    if confirmed && st.empty_header_streak >= 2 && path_idle {
         st.headers_done = true;
     } else if lag > 2 {
         if should_log_empty_headers_lag(st.empty_header_streak) {
@@ -383,7 +386,7 @@ pub fn on_empty_headers(st: &mut IbdWorkState, hub: &ChainHub) -> bool {
         }
     } else if st.empty_header_streak < 8 && st.ordered_set.len() < ORDERED_HEADERS_SOFT_CAP {
         let _ = super::header_walk::send_getheaders(st, hub);
-    } else if st.empty_header_streak >= 8 && lag <= 2 {
+    } else if confirmed && st.empty_header_streak >= 8 && lag <= 2 {
         st.headers_done = true;
     }
     false
@@ -656,25 +659,17 @@ pub fn plan_header_batch(
     {
         return (mark, HeaderPlan::Done);
     }
-    if mark.outer_len > 0 {
-        note_announcement(st, peer, headers.iter().map(|h| h.block_hash()));
-        note_peer_headers(st, hub, peer, &headers);
-    } else {
-        if st.header_walk.reserved != Some(peer) {
-            if let Some(s) = st.slots.iter_mut().find(|s| s.id == peer) {
-                s.chain.forget_probe();
-            }
+    if mark.outer_len == 0 {
+        let Some(plan) = plan_empty_header_reply(st, hub, peer, &mark) else {
+            return (mark, HeaderPlan::Done);
+        };
+        if matches!(plan, HeaderPlan::Done) {
+            finish_mark(st, hub, peer, &mark);
         }
-        super::header_walk::settle_walk_peer(
-            st,
-            hub,
-            peer,
-            mark.tip_before,
-            mark.queued_before,
-            mark.challenger_work_before,
-            mark.outer_len,
-        );
+        return (mark, plan);
     }
+    note_announcement(st, peer, headers.iter().map(|h| h.block_hash()));
+    note_peer_headers(st, hub, peer, &headers);
     let clock_refused = st.header_walk.clock_refused;
     // Failed proof disconnects in `plan_header_reply`. This mark is the
     // low-work miss, so a proof failure must not take it. Headers that do
@@ -689,6 +684,75 @@ pub fn plan_header_batch(
     (mark, plan)
 }
 
+/// Match an empty `headers` message against the oldest queued ask for `peer`.
+/// Returns `None` when the message is unsolicited, answers a probe/witness ask,
+/// or answers an ask for an older walk tip — skipping retirement and
+/// `finish_mark`.
+fn plan_empty_header_reply(
+    st: &mut IbdWorkState,
+    hub: &ChainHub,
+    peer: usize,
+    mark: &BatchMark,
+) -> Option<HeaderPlan> {
+    if st.header_walk.clock_refused {
+        let _ = super::header_walk::take_asked_tip(st, peer);
+        let _ = super::header_walk::take_lane_ask(st, peer);
+        return None;
+    }
+    let asked = super::header_walk::take_asked_tip(st, peer);
+    let tip_now = st.header_walk.tip_hash();
+    let asked_tip = match asked {
+        Some(super::header_walk::AskedKind::Probe) => {
+            if !super::header_walk::has_queued_ask(st, peer) {
+                let _ = super::header_walk::take_lane_ask(st, peer);
+            }
+            return None;
+        }
+        Some(super::header_walk::AskedKind::Walk(tip)) if tip != tip_now => {
+            if !super::header_walk::has_queued_ask(st, peer) {
+                let _ = super::header_walk::take_lane_ask(st, peer);
+            }
+            return None;
+        }
+        Some(super::header_walk::AskedKind::Walk(tip)) => {
+            let _ = super::header_walk::take_lane_ask(st, peer);
+            tip
+        }
+        None => {
+            if super::header_walk::take_lane_ask(st, peer)
+                == super::header_walk::HeaderAsk::Unsolicited
+            {
+                return None;
+            }
+            None
+        }
+    };
+    let mut inflight = super::header_walk::InFlight::capture(st);
+    if st.header_walk.reserved != Some(peer) {
+        if let Some(s) = st.slots.iter_mut().find(|s| s.id == peer) {
+            s.chain.forget_probe();
+        }
+    }
+    super::header_walk::settle_walk_peer(
+        st,
+        hub,
+        peer,
+        mark.tip_before,
+        mark.queued_before,
+        mark.challenger_work_before,
+        mark.outer_len,
+    );
+    inflight.hold(st);
+    if super::header_walk::note_empty(st, hub, peer, asked_tip) {
+        return Some(HeaderPlan::Done);
+    }
+    Some(if on_empty_headers(st, hub, peer) {
+        HeaderPlan::Resume
+    } else {
+        HeaderPlan::Done
+    })
+}
+
 #[doc(hidden)]
 pub fn plan_header_reply(
     st: &mut IbdWorkState,
@@ -696,21 +760,21 @@ pub fn plan_header_reply(
     peer: usize,
     headers: Vec<bitcoin::block::Header>,
 ) -> HeaderPlan {
-    let asked = super::header_walk::take_asked_tip(st, peer);
     // Failed proof is not a low-work miss. Drop the sender and the ask so
     // the next live peer can walk. Leaving the ask in flight blocks that peer.
     if headers
         .iter()
         .any(|hdr| hdr.validate_pow(hdr.target()).is_err())
     {
-        let _ = super::header_walk::take_header_ask(st, peer);
+        let _ = super::header_walk::take_lane_ask(st, peer);
         super::header_walk::forget_walk_peer(st, peer);
         super::header_walk::punish_header_peer(st, peer);
         return HeaderPlan::Done;
     }
     if st.header_walk.clock_refused {
         if st.header_walk.probe_open != Some(peer) {
-            let _ = super::header_walk::take_header_ask(st, peer);
+            let _ = super::header_walk::take_asked_tip(st, peer);
+            let _ = super::header_walk::take_lane_ask(st, peer);
         }
         return HeaderPlan::Done;
     }
@@ -718,20 +782,10 @@ pub fn plan_header_reply(
     let ask = if st.header_walk.probe_open == Some(peer) {
         super::header_walk::HeaderAsk::Unsolicited
     } else {
-        super::header_walk::take_header_ask(st, peer)
+        let _ = super::header_walk::take_asked_tip(st, peer);
+        super::header_walk::take_lane_ask(st, peer)
     };
-    let mut inflight = super::header_walk::InFlight::capture(st);
-    if headers.is_empty() {
-        inflight.hold(st);
-        if super::header_walk::note_empty(st, hub, peer, asked) {
-            return HeaderPlan::Done;
-        }
-        return if on_empty_headers(st, hub) {
-            HeaderPlan::Resume
-        } else {
-            HeaderPlan::Done
-        };
-    }
+    let inflight = super::header_walk::InFlight::capture(st);
     if super::header_walk::short_below_floor(st, hub, &headers) {
         return HeaderPlan::Done;
     }
@@ -867,8 +921,7 @@ pub fn complete_stored_headers(
 ) -> bool {
     inflight.hold(st);
     if added > 0 {
-        st.empty_header_streak = 0;
-        st.headers_done = false;
+        st.reset_empty_headers();
         let live = st.ordered_set.len();
         let need_ready_headroom = want_headers_beyond_soft_cap(
             live,
@@ -1119,7 +1172,7 @@ fn answer_probe(
     // This reply does not reach `plan_header_reply`, which takes the entry
     // for every other headers message.
     let _ = super::header_walk::take_asked_tip(st, peer);
-    let _ = super::header_walk::take_header_ask(st, peer);
+    let _ = super::header_walk::take_lane_ask(st, peer);
     let past_tip = headers.first().is_some_and(|first| {
         parent_height(&st.hash_height, hub, first.prev_blockhash)
             .is_some_and(|h| h.saturating_add(headers.len() as u32) > tip.saturating_add(1))
@@ -1725,7 +1778,7 @@ fn apply_soft_wire_reject(
     };
     let retry_tip_child = parent != BadPrevParent::OffPath;
     if bad_prev {
-        st.headers_done = false;
+        st.unlatch_headers_done();
         if let Some(h) = hub {
             st.reorg
                 .register_explore(std::iter::empty::<bitcoin::BlockHash>(), Some(hash));

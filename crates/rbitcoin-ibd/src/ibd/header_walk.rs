@@ -127,6 +127,17 @@ pub struct Challenger {
     pub checkpoints: Vec<Checkpoint>,
 }
 
+/// Role and walk tip named by one sent `getheaders` ask.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskedKind {
+    /// Probe or witness-lead ask; an empty reply never retires the peer or
+    /// counts toward IBD header EOF.
+    Probe,
+    /// Walk or challenge ask at the given walk tip (`None` before origin).
+    Walk(Option<BlockHash>),
+}
+
 #[derive(Debug, Default)]
 pub struct HeaderWalk {
     pub report_epoch: Option<rbitcoin_net::chain::IbdHeaderEpoch>,
@@ -194,10 +205,10 @@ pub struct HeaderWalk {
     /// Expired asks. Not written to `header.adopt`.
     pub header_misses: HashMap<usize, u8>,
     /// Walk tip each unanswered headers ask to a peer named, oldest first;
-    /// none for a probe or checkpoint replay. A headers message has no request
-    /// id, so each one from that peer answers the oldest. Not written to
-    /// `header.adopt`.
-    pub asked_tips: HashMap<usize, std::collections::VecDeque<Option<BlockHash>>>,
+    /// [`AskedKind::Probe`] for a probe or checkpoint replay. A headers
+    /// message has no request id, so each one from that peer answers the
+    /// oldest. Not written to `header.adopt`.
+    pub asked_tips: HashMap<usize, std::collections::VecDeque<AskedKind>>,
     /// Difficulty at `base_hash`, restored when every checkpoint is rewound.
     pub base_diff: DiffSnap,
     /// Heavier-so-far alternate that has not yet passed the candidate.
@@ -739,6 +750,7 @@ pub fn settle_walk_peer(
 pub fn note_block_inv(st: &mut IbdWorkState, peer: usize) {
     st.header_walk.challenge_external = false;
     st.header_walk.walk_quiet.remove(&peer);
+    st.empty_header_peers.remove(&peer);
     let above = st.header_walk.tip_height();
     let walk_will_ask = st.header_walk.reserved == Some(peer)
         && wants_lookahead(st)
@@ -865,6 +877,7 @@ pub fn forget_walk_peer(st: &mut IbdWorkState, peer: usize) {
     st.header_walk.header_misses.remove(&peer);
     st.header_walk.asked_tips.remove(&peer);
     st.header_walk.emptied.remove(&peer);
+    st.empty_header_peers.remove(&peer);
     if st.header_walk.reserved == Some(peer) {
         st.header_walk.reserved = None;
     }
@@ -1426,6 +1439,7 @@ pub(crate) fn drop_dead_path(
     st.header_walk.reserved = None;
     st.header_walk.walk_quiet.clear();
     st.header_walk.emptied.clear();
+    st.empty_header_peers.clear();
     clear_off_path(st);
 }
 
@@ -1505,6 +1519,7 @@ pub fn rewind_to(st: &mut IbdWorkState, hub: &ChainHub, height: u32, dead: Optio
     // named.
     if dead.is_some() || st.header_walk.tip_hash() != tip_before {
         st.header_walk.emptied.clear();
+        st.empty_header_peers.clear();
     }
     if let Some(dead) = marked {
         rbitcoin_log::warn!("ibd: headers dead-end hash={dead} height={dead_height} rewind={keep}");
@@ -1902,6 +1917,7 @@ fn promote_challenger(st: &mut IbdWorkState, hub: &ChainHub) {
     }
     publish_work(st, hub);
     st.header_walk.emptied.clear();
+    st.empty_header_peers.clear();
     st.header_walk.dead_ends.clear();
     st.header_walk.dead_end_order.clear();
     clear_off_path(st);
@@ -2253,6 +2269,7 @@ pub fn adopt_heavier(
     }
     publish_work(st, hub);
     st.header_walk.emptied.clear();
+    st.empty_header_peers.clear();
     st.header_walk.dead_ends.clear();
     st.header_walk.dead_end_order.clear();
     clear_off_path(st);
@@ -2944,6 +2961,7 @@ fn extend_connected(
         stamp_supplier(&mut st.header_walk.checkpoints, supplier);
     }
     st.header_walk.emptied.clear();
+    st.empty_header_peers.clear();
     st.header_walk.restored_unproved = false;
     publish_work(st, hub);
     if adopt_checkpoint_due(
@@ -3187,9 +3205,10 @@ pub enum HeaderAsk {
     Late,
 }
 
-/// The peer answered. A late reply from the peer we asked, or from the peer
-/// we skipped after one miss, is [`HeaderAsk::Late`].
-pub fn take_header_ask(st: &mut IbdWorkState, peer: usize) -> HeaderAsk {
+/// Consume `peer`'s lane ask without touching `asked_tips`. Callers that
+/// already popped `asked_tips` via [`take_asked_tip`] use this so they do not
+/// pop twice.
+pub(crate) fn take_lane_ask(st: &mut IbdWorkState, peer: usize) -> HeaderAsk {
     let lane = &mut st.header_walk.walk;
     let current = lane.peer == Some(peer);
     let previous = lane.prev_peer == Some(peer);
@@ -3215,6 +3234,16 @@ pub fn take_header_ask(st: &mut IbdWorkState, peer: usize) -> HeaderAsk {
     }
 }
 
+/// The peer answered. A late reply from the peer we asked, or from the peer
+/// we skipped after one miss, is [`HeaderAsk::Late`].
+pub fn take_header_ask(st: &mut IbdWorkState, peer: usize) -> HeaderAsk {
+    let ask = take_lane_ask(st, peer);
+    if ask != HeaderAsk::Unsolicited {
+        let _ = take_asked_tip(st, peer);
+    }
+    ask
+}
+
 /// Count an expired ask on this lane. The peer is skipped on this pick. A
 /// second expiry deprioritizes their header role if solicited blocks are progressing;
 /// otherwise it disconnects them. Existing block-stall checks remain active.
@@ -3223,7 +3252,6 @@ pub fn expire_header_ask(st: &mut IbdWorkState) -> Option<usize> {
     let peer = {
         let lane = &mut st.header_walk.walk;
         let peer = lane.peer?;
-        lane.prev_peer = Some(peer);
         lane.peer = None;
         lane.at = None;
         peer
@@ -3250,6 +3278,7 @@ pub fn expire_header_ask(st: &mut IbdWorkState) -> Option<usize> {
         }
         return None;
     }
+    st.header_walk.walk.prev_peer = Some(peer);
     if st.header_walk.challenge_open == Some(peer) {
         st.header_walk.challenge_open = None;
         st.header_walk.challenge_external = false;
@@ -3452,7 +3481,7 @@ pub fn arm_header_ask(
         )?;
         if sent {
             note_lane(st, peer);
-            note_ask(st, peer, None);
+            note_ask(st, peer, AskedKind::Probe);
             st.header_walk.witness_lead.open = Some(peer);
             return Ok(true);
         }
@@ -3489,7 +3518,7 @@ pub fn arm_header_ask(
             }
         };
         if sent {
-            note_ask(st, peer, None);
+            note_ask(st, peer, AskedKind::Probe);
             st.header_walk.probe_open = Some(peer);
             let now = Instant::now();
             if let Some(slot) = st.slots.iter_mut().find(|s| s.id == peer) {
@@ -3518,22 +3547,29 @@ pub fn arm_header_ask(
 #[doc(hidden)]
 pub fn note_asked_tip(st: &mut IbdWorkState, peer: usize) {
     let tip = st.header_walk.tip_hash();
-    note_ask(st, peer, tip);
+    note_ask(st, peer, AskedKind::Walk(tip));
 }
 
 /// Queue one sent headers ask behind the asks `peer` has not answered.
-fn note_ask(st: &mut IbdWorkState, peer: usize, tip: Option<BlockHash>) {
+fn note_ask(st: &mut IbdWorkState, peer: usize, kind: AskedKind) {
     let asks = st.header_walk.asked_tips.entry(peer).or_default();
     if asks.len() == ASKED_TIPS_MAX {
         asks.pop_front();
     }
-    asks.push_back(tip);
+    asks.push_back(kind);
 }
 
-/// The walk tip named by the ask this headers message from `peer` answers.
+/// The ask role and walk tip this headers message from `peer` answers.
 #[doc(hidden)]
-pub fn take_asked_tip(st: &mut IbdWorkState, peer: usize) -> Option<BlockHash> {
-    st.header_walk.asked_tips.get_mut(&peer)?.pop_front()?
+pub fn take_asked_tip(st: &mut IbdWorkState, peer: usize) -> Option<AskedKind> {
+    st.header_walk.asked_tips.get_mut(&peer)?.pop_front()
+}
+
+pub(crate) fn has_queued_ask(st: &IbdWorkState, peer: usize) -> bool {
+    st.header_walk
+        .asked_tips
+        .get(&peer)
+        .is_some_and(|asks| !asks.is_empty())
 }
 
 /// Time from connect to the first block body. `None` until a body arrives.
@@ -3575,17 +3611,30 @@ fn header_peer_rank_key(
     }
 }
 
+fn peer_answered_empty(st: &IbdWorkState, id: usize) -> bool {
+    st.header_walk.emptied.contains(&id) || st.empty_header_peers.contains(&id)
+}
+
 /// A live peer when nobody's connect-time height is above the stored path.
-/// Peers still on the walk come first.
+/// Peers still on the walk come first; peers that have not yet answered empty
+/// come before peers that already did so resets still rotate across every peer.
 #[doc(hidden)]
 pub fn pick_any_header_peer(st: &IbdWorkState, skip: Option<usize>) -> Option<usize> {
-    fn rank(st: &IbdWorkState, skip: Option<usize>, quiet_ok: bool) -> Option<usize> {
+    fn rank(
+        st: &IbdWorkState,
+        skip: Option<usize>,
+        quiet_ok: bool,
+        empty_ok: bool,
+    ) -> Option<usize> {
         let mut best: Option<(bool, u8, u64, usize)> = None;
         for slot in &st.slots {
             if !slot.alive || skip == Some(slot.id) {
                 continue;
             }
             if !quiet_ok && st.header_walk.walk_quiet.contains(&slot.id) {
+                continue;
+            }
+            if !empty_ok && st.empty_header_peers.contains(&slot.id) {
                 continue;
             }
             let key = header_peer_rank_key(st, slot);
@@ -3598,15 +3647,20 @@ pub fn pick_any_header_peer(st: &IbdWorkState, skip: Option<usize>) -> Option<us
             return Some(id);
         }
         // The first pass refuses a quiet skip so another quiet peer can be
-        // ranked. The second pass asks that skip when they are the last
-        // live peer.
+        // ranked. The fallback asks that skip when they are the last live peer.
         skip.filter(|&id| {
             st.slots.iter().any(|s| {
-                s.alive && s.id == id && (quiet_ok || !st.header_walk.walk_quiet.contains(&id))
+                s.alive
+                    && s.id == id
+                    && (quiet_ok || !st.header_walk.walk_quiet.contains(&id))
+                    && (empty_ok || !st.empty_header_peers.contains(&id))
             })
         })
     }
-    rank(st, skip, false).or_else(|| rank(st, skip, true))
+    rank(st, skip, false, false)
+        .or_else(|| rank(st, skip, false, true))
+        .or_else(|| rank(st, skip, true, false))
+        .or_else(|| rank(st, skip, true, true))
 }
 
 /// Lowest time-to-first-byte among peers still on the walk. A peer with no
@@ -3626,7 +3680,7 @@ pub fn pick_header_peer(st: &IbdWorkState, above: u32, skip: Option<usize>) -> O
             if !peer_can_head(st, slot.id, above) || skip == Some(slot.id) {
                 continue;
             }
-            if !accept_emptied && st.header_walk.emptied.contains(&slot.id) {
+            if !accept_emptied && peer_answered_empty(st, slot.id) {
                 continue;
             }
             let key = header_peer_rank_key(st, slot);
@@ -3639,8 +3693,7 @@ pub fn pick_header_peer(st: &IbdWorkState, above: u32, skip: Option<usize>) -> O
             return Some(id);
         }
         skip.filter(|&id| {
-            peer_can_head(st, id, above)
-                && (accept_emptied || !st.header_walk.emptied.contains(&id))
+            peer_can_head(st, id, above) && (accept_emptied || !peer_answered_empty(st, id))
         })
     }
     // A peer that answered empty at this tip cannot extend it. Another taller
@@ -3660,10 +3713,11 @@ pub fn ensure_reserved(st: &mut IbdWorkState, above: u32, skip: Option<usize>) {
         // A peer that answered empty at this tip cannot head it. Give the ask
         // to another taller peer that has not answered empty here.
         let tip = st.header_walk.tip_height();
-        let another_can_head = st.slots.iter().any(|s| {
-            s.id != id && !st.header_walk.emptied.contains(&s.id) && peer_can_head(st, s.id, tip)
-        });
-        let empty_at_tip = st.header_walk.emptied.contains(&id) && another_can_head;
+        let another_can_head = st
+            .slots
+            .iter()
+            .any(|s| s.id != id && !peer_answered_empty(st, s.id) && peer_can_head(st, s.id, tip));
+        let empty_at_tip = peer_answered_empty(st, id) && another_can_head;
         if unjudged_external || (peer_can_head(st, id, above) && skip != Some(id) && !empty_at_tip)
         {
             return;
@@ -4835,7 +4889,7 @@ pub fn answer_witness_ask(
         return false;
     }
     let _ = take_asked_tip(st, peer);
-    let _ = take_header_ask(st, peer);
+    let _ = take_lane_ask(st, peer);
     let matched = st.header_walk.witness_lead.matched;
     let locator = st.header_walk.witness_lead.locator;
     let target = st.header_walk.witness_lead.target;

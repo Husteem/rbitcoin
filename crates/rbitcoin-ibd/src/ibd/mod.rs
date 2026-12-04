@@ -1038,7 +1038,7 @@ pub async fn ibd_cancellable(
                     st.header_walk.has_checkpoints(),
                 );
                 if should_unlatch_headers_done(st, hub.tip_height().unwrap_or(0)) {
-                    st.headers_done = false;
+                    st.unlatch_headers_done();
                 }
                 let tip_h = hub.tip_height().unwrap_or(0);
                 let lag = header_lag_behind_peers(st, tip_h);
@@ -1075,7 +1075,7 @@ pub async fn ibd_cancellable(
                     last_progress.elapsed(),
                     st.ordered.len()
                 );
-                st.headers_done = false;
+                st.unlatch_headers_done();
                 cadence.mark_headers(Instant::now());
                 last_progress = Instant::now();
             }
@@ -1164,7 +1164,7 @@ pub async fn ibd_cancellable(
                             );
                             continue;
                         }
-                        st.max_peer_height = st.max_peer_height.max(s.peer_height);
+                        exit::note_peer_connected(st, s.peer_height, hub.tip_height().unwrap_or(0));
                         info!(
                             "ibd: peer[{}] {} connected (peer_height={})",
                             s.id, s.addr, s.peer_height
@@ -1510,7 +1510,7 @@ pub async fn ibd_cancellable(
                         header_lag_behind_peers(st, tip_h),
                         st.slots.iter().filter(|s| s.alive).count()
                     );
-                    st.headers_done = false;
+                    st.unlatch_headers_done();
                     enqueue_header_cmd(st, HeaderCmd::Ask);
                     last_progress = Instant::now();
                 }

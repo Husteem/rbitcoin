@@ -464,11 +464,11 @@ pub fn request_headers_from(
     let Some(s) = slots.iter().find(|s| s.id == peer && s.alive) else {
         return Ok(false);
     };
-    let sent = s.cmd_tx.send(PeerCmd::GetHeaders { locator }).is_ok();
-    if sent {
-        s.headers_asks.note_ask(ibd_mono_ms());
+    if s.cmd_tx.is_closed() {
+        return Ok(false);
     }
-    Ok(sent)
+    s.headers_asks.note_ask(ibd_mono_ms());
+    Ok(s.cmd_tx.send(PeerCmd::GetHeaders { locator }).is_ok())
 }
 
 /// Locator for IBD getheaders: `refill`, then every other hash by descending

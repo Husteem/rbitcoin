@@ -367,6 +367,7 @@ pub struct IbdWorkState {
     pub max_ordered_height: u32,
     pub headers_done: bool,
     pub empty_header_streak: u32,
+    pub(crate) empty_header_peers: HashSet<usize>,
     pub header_req_seq: u32,
     /// Rotates which peer is offered work first.
     pub assign_rot: usize,
@@ -481,6 +482,17 @@ impl IbdWorkState {
         self.confirm_quiesce = ConfirmQuiesce::Refund;
     }
 
+    pub(crate) fn unlatch_headers_done(&mut self) {
+        self.headers_done = false;
+        self.empty_header_peers.clear();
+    }
+
+    pub(crate) fn reset_empty_headers(&mut self) {
+        self.headers_done = false;
+        self.empty_header_streak = 0;
+        self.empty_header_peers.clear();
+    }
+
     pub fn new(slots: Vec<PeerSlot>, tip_hash: Option<BlockHash>, tip_height: Option<u32>) -> Self {
         let mut known_headers = BlockHashSet::default();
         let mut hash_height = BlockHashMap::default();
@@ -517,6 +529,7 @@ impl IbdWorkState {
             max_ordered_height: start_tip,
             headers_done: false,
             empty_header_streak: 0,
+            empty_header_peers: HashSet::new(),
             header_req_seq: 0,
             assign_rot: 0,
             addr_cooldown: HashMap::new(),
