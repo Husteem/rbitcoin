@@ -2,6 +2,7 @@
 
 use crate::config::NodeConfig;
 use crate::error::NodeError;
+#[cfg(unix)]
 use rbitcoin_primitives::DisjointBits;
 use std::fs::{File, OpenOptions};
 use std::io;
