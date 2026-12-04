@@ -137,9 +137,9 @@ impl FramedMessage {
     /// Block hash from the wire header (first 80 payload bytes) — no full deserialize.
     ///
     /// Used so IBD can free getdata in-flight as soon as the TCP frame is complete,
-    /// while `block` payload decode still runs on the blocking pool. Waiting for
-    /// full deserialize to free slots made healthy peers look stalled (socket idle
-    /// with `in_flight` still full).
+    /// while `block` payload decode still runs on the blocking pool. Freeing slots
+    /// only after full deserialize leaves healthy peers looking stalled: the socket
+    /// is idle with `in_flight` still full.
     pub fn block_hash_from_header(&self) -> Option<bitcoin::BlockHash> {
         if !self.is_block() || self.payload.len() < 80 {
             return None;

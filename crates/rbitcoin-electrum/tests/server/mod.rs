@@ -4248,8 +4248,8 @@ async fn sp_scan_stops_when_the_session_drops_it() {
 
 /// One connection runs at most `MAX_SP_SCANS_PER_CONN` history scans; its
 /// other subscribes are accepted and wait for one of its slots. Two stalled
-/// clients with five and three addresses fit in six slots, where the first
-/// alone used to take five.
+/// clients with five and three addresses fit in six slots, where without the
+/// per-connection cap the first alone would take five.
 #[tokio::test]
 async fn sp_scans_per_connection_leave_slots_for_others() {
     let chain = sp_chain_paying_every_height("el-sp-per-conn", 15);

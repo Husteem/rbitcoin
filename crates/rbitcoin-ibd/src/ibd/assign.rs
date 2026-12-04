@@ -727,12 +727,6 @@ fn bq_wire_queued(hub: &ChainHub, ht: u32, want: BlockHash, queued: Option<[u8; 
     }
 }
 
-/// Hash at `ht` that still needs a new single-peer getdata (not inflight/pending/done).
-///
-/// Order matters: BQ hash-match before pending. Pending with matching wire is done;
-/// **zombie** pending (flag set, wrong/no wire) must demote and re-get — skipping
-/// all pending first left densify-ahead heights frozen (tip advances past tip-batch
-/// cover, soft filled, conf stuck on a later hole).
 #[doc(hidden)]
 pub fn inflight_needs_racer(req: &state::InflightReq) -> bool {
     req.is_empty() && !req.retired_is_empty()
@@ -746,6 +740,12 @@ pub fn densify_issue_allowed(room: usize, req: Option<&state::InflightReq>) -> b
     room > 0 || req.is_some_and(inflight_needs_racer)
 }
 
+/// Hash at `ht` that still needs a new single-peer getdata (not inflight/pending/done).
+///
+/// Order matters: a pending body whose body-queue wire matches is done, so the
+/// wire check comes first. A **zombie** pending (flag set, wrong or no wire)
+/// must demote and re-get; treating every pending height as done first would
+/// freeze densify-ahead heights once the tip passes tip-batch cover.
 #[doc(hidden)]
 pub fn need_hash_at(
     st: &mut IbdWorkState,
@@ -1219,15 +1219,16 @@ pub fn fifo_blocked_owner_to_drop(
 /// - Owner `in_flight.len() > 1` → densify may be in front; drop when it has
 ///   held the hash ≥ [`TIP_HOLE_FIFO_MIN_HOLD`] and a free peer would start it
 ///   clearly sooner (peer-level 64 KiB ticks are not progress on this hash).
-/// - No owner has recent rx → none (too early / first 64 KiB still in flight).
-/// - Some have recent rx, some do not → drop a no-rx owner (quick dead-racer).
-/// - All have recent rx → [`relative_slow_pick`] among those owners (`min_samples` =
-///   owner count). Tight cluster → none.
-/// - Solo owner: drop when it has held the hash (its own ask time)
-///   ≥ [`TIP_HOLE_RX_STALE`] and another alive peer exists. Getdata
-///   cannot be cancelled, so we stop counting that owner and race a faster
-///   drain instead. One live peer stays so we do not drop the only remaining
-///   request.
+/// - Several owners, none with recent rx → none (too early / first 64 KiB still
+///   in flight).
+/// - Several owners, some with recent rx, some not → drop a no-rx owner (quick
+///   dead-racer).
+/// - Several owners, all with recent rx → [`relative_slow_pick`] among those
+///   owners (`min_samples` = owner count). Tight cluster → none.
+/// - Solo owner: drop once it has held the hash (its own ask time) ≥
+///   [`TIP_HOLE_RX_STALE`]; an owner with recent rx stays when it is the only
+///   alive peer. Getdata cannot be cancelled, so we stop counting that owner
+///   and race a faster drain instead.
 pub fn tip_hole_owner_to_drop(
     req: &state::InflightReq,
     hash: &BlockHash,

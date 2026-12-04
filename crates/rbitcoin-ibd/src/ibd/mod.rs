@@ -291,9 +291,6 @@ pub fn settle_disconnected_heavier_for_test(
 /// path; this only limits how many bodies we pull at once (backpressure + RAM).
 pub const DEFAULT_IBD_WINDOW: usize = 1024;
 
-/// Soft cap on `ordered` length while still requesting more headers.
-/// Keeps header sync from unbounded growth if peers never signal done; large
-/// enough for full signet / long mainnet catch-up in one run.
 /// Hard ceiling on the ordered work path (memory / hygiene bound).
 pub const MAX_ORDERED_HEADERS: usize = 500_000;
 /// Soft cap: stop **requesting** more headers once we have this many on the path.
@@ -333,7 +330,7 @@ pub const TIP_HOLE_MAX: usize = 32;
 /// not this race.
 pub const TIP_HOLE_MAX_PEERS: usize = 4;
 /// Max concurrent getdata peers for a **pre-hole** (first in-window gap after
-/// a claim-ready prefix). One extra racer vs the frozen-prefix cap of 4.
+/// a claim-ready prefix): one racer, or two when the pre-hole is raced.
 pub const PRE_HOLE_MAX_PEERS: usize = 2;
 /// Cap on IBD dial pool after getaddr learning (seeds + discovered).
 ///
@@ -647,8 +644,6 @@ pub async fn ibd_cancellable(
         ctrl: ctrl_tx,
     };
 
-    // Nested `ibd-net` runtime panicked on SIGINT (`Cannot drop a runtime in an
-    // async context`) when the outer select dropped this future.
     {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -1013,7 +1008,7 @@ pub async fn ibd_cancellable(
             }
 
             // Soft-cap `ordered_set` (not deque ghosts). Bypass only when the path is dense
-            // (sparse far-ready used to look empty forever → header flood / drain livelock).
+            // (sparse far-ready reads as empty → header flood / drain livelock).
             // Full-batch continuation still fires from apply_peer_event; this is the poll.
             let path_empty = header_path_empty(st.ordered.is_empty(), st.headers_done);
             // A block inv is not a queue-depth event. Ask on this turn, not
@@ -1495,9 +1490,8 @@ pub async fn ibd_cancellable(
                     halt_err = Some(msg);
                     break;
                 }
-                // Stall with an empty work path: only Ok-exit when truly caught up.
-                // Previously this bare `break` treated "no progress for 30s at tip=0
-                // while peers die" as success → node entered tip mode at height 0.
+                // Stall with an empty work path: exit only when truly caught up,
+                // so peer death at tip=0 is not success (tip mode at height 0).
                 if last_progress.elapsed() > cfg.stall
                     && st.ordered.is_empty()
                     && !best_chain_remainder(st, hub.tip_height().unwrap_or(0))

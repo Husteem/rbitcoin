@@ -1,4 +1,4 @@
-//! Tests for rbitcoin_ibd::ibd::events:: events helpers (peeled from events.rs).
+//! Tests for the `ibd::events` helpers.
 
 use bitcoin::consensus::Encodable;
 use rbitcoin_consensus::{genesis_block, ChainParams};

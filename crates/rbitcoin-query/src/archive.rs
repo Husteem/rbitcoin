@@ -1779,10 +1779,9 @@ impl Query {
             .map(|((pin, _), fk)| (pin.tx().txid, *fk))
             .collect();
 
-        // Finish is cheap: body_est + batch_creates only.
-        // No `count_bodies` / far-ahead scan — Class A never leads tip (unified
-        // confirm commit is the sole Class A appender); body DONTNEED lead
-        // heuristics were dead work that cost O(headers) RwLock gets per plan.
+        // Finish is cheap: body_est + batch_creates only. No `count_bodies`
+        // or far-ahead scan: Class A never leads tip (unified confirm commit
+        // is the sole Class A appender).
         let finish_ns = t_finish.elapsed().as_nanos() as u64;
 
         self.confirm_stats()
@@ -1952,8 +1951,6 @@ impl Query {
     }
 
     /// Drain write-behind `tx.head` inserts (page-grouped).
-    ///
-    /// Insert queued `tx.head` and publish drain-fk HWM.
     pub fn drain_pending_tx_head(&self) -> Result<u64, QueryError> {
         let batch = self.store.txs.take_pending_queued();
         let n = self.store.txs.head_insert_queued(&batch)?;

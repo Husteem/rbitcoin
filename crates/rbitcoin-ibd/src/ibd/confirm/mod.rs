@@ -1410,14 +1410,14 @@ pub const INFLIGHT_RETAIN_STEP: u32 = 64;
 pub const INFLIGHT_RETAIN_OWNED_LIMIT: u64 = 1 << 30;
 /// Pin-estimate bytes kept when the rest of that heap already fills the line.
 pub const INFLIGHT_PIN_FLOOR_BYTES: u64 = 50 * 1024 * 1024;
-/// `height_by_hash` entry estimate from the old `ibd: sizes` accounted total.
+/// `height_by_hash` entry estimate used in [`AccountedHeap`].
 #[doc(hidden)]
 pub const H2H_ENTRY_BYTES: u64 = 48;
-/// Height-fence run estimate from that same total.
+/// Height-fence run estimate used in [`AccountedHeap`].
 #[doc(hidden)]
 pub const FENCE_RUN_BYTES: u64 = 16;
 
-/// Process heap the old `ibd: sizes` line called `accounted`.
+/// Process heap the perf line reports as `accounted`.
 ///
 /// Body queue, in-flight CreatePins, write-loc packs, the hash→height map,
 /// the height fence, confirm-queue wire, the heap parts of fuse / MPHF /
@@ -1648,8 +1648,6 @@ pub struct ConfirmQueueCaps {
 /// | lookup→load (`loadq`) | **14** |
 /// | load→scripts (`scriptq`) | **4** |
 /// | scripts→write (`writeq`) | **14** |
-///
-/// Env overrides removed (Q-04): change defaults in code if needed.
 #[inline]
 pub fn confirm_queue_caps() -> ConfirmQueueCaps {
     ConfirmQueueCaps {
@@ -2115,12 +2113,6 @@ pub fn stamp_reject_operator_msg(err: &str, stats: &rbitcoin_query::ConfirmStats
     }
 }
 
-/// Drain scripts→write after `first` is already dequeued (and accounted):
-/// non-blocking `try_recv` until empty, merge contiguous into one batch.
-///
-/// `on_extra` runs only for additionally drained parts (queue depth). Non-contig
-/// leftover is returned for the next write iteration (ordered scripts should
-/// never hit that path).
 /// Archived-body clear waiting on the write thread. Not pushed back onto the
 /// channel: `std` mpsc has no unread.
 #[doc(hidden)]
@@ -2129,6 +2121,12 @@ pub struct ArchivedBodyClear {
     pub reply: std::sync::mpsc::Sender<Result<bool, rbitcoin_store::StoreError>>,
 }
 
+/// Drain scripts→write after `first` is already dequeued (and accounted):
+/// non-blocking `try_recv` until empty, merge contiguous into one batch.
+///
+/// `on_extra` runs only for additionally drained parts (queue depth). Non-contig
+/// leftover is returned for the next write iteration (ordered scripts should
+/// never hit that path).
 #[doc(hidden)]
 pub fn drain_script_ok_write_queue(
     query: &rbitcoin_query::Query,

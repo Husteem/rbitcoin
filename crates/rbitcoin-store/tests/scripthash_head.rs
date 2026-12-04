@@ -87,7 +87,7 @@ fn open_large_without_occ_skips_scan_not_empty() {
     ));
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(occ_sidecar_path(&path));
-    // body = slots * 32 B; need body > 16 MiB ⇒ slots > 16MiB/32 = 524_288.
+    // body = slots * 24 B; need body > 16 MiB ⇒ slots ≥ 699_051.
     let min_slots = (OCC_SCAN_BYTE_CAP / SH_HEAD_SLOT_SIZE as u64) + 1;
     let slots = min_slots.next_power_of_two();
     assert!(slots * SH_HEAD_SLOT_SIZE as u64 > OCC_SCAN_BYTE_CAP);

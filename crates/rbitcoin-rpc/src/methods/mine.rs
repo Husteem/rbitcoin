@@ -402,7 +402,6 @@ pub fn generateblock_validity_error(e: &str) -> Value {
 }
 
 /// Core `generateblock` output: descriptor first, then address (not bare hex).
-/// Core `generateblock` output: descriptor first, then address (not bare hex).
 pub fn parse_generateblock_output(ctx: &RpcContext, output: &str) -> Result<ScriptBuf, Value> {
     let invalid = || {
         rpc_error(
@@ -455,7 +454,6 @@ pub const GENERATE_REPLACED: &str =
     "generate\n\nhas been replaced by the -generate cli option. Refer to -help for more information.\n";
 
 /// MiniWallet uses `raw(HEX)#checksum`. Not a full descriptor language.
-/// MiniWallet uses `raw(HEX)#checksum`. Not a full descriptor language.
 pub fn parse_raw_descriptor(desc: &str) -> Option<ScriptBuf> {
     let bare = desc.split('#').next()?.trim();
     let inner = bare.strip_prefix("raw(")?.strip_suffix(")")?;
@@ -464,14 +462,12 @@ pub fn parse_raw_descriptor(desc: &str) -> Option<ScriptBuf> {
 }
 
 /// `addr(bech32)#checksum` — same script as the bare address.
-/// `addr(bech32)#checksum` — same script as the bare address.
 pub fn parse_addr_descriptor(ctx: &RpcContext, desc: &str) -> Option<ScriptBuf> {
     let bare = desc.split('#').next()?.trim();
     let inner = bare.strip_prefix("addr(")?.strip_suffix(")")?;
     decode_output_script(ctx, inner).ok()
 }
 
-/// Core `combo(pubkey)` for `generateblock`: compressed → P2WPKH, else P2PKH.
 /// Core `combo(pubkey)` for `generateblock`: compressed → P2WPKH, else P2PKH.
 pub fn parse_combo_descriptor(ctx: &RpcContext, desc: &str) -> Option<ScriptBuf> {
     use bitcoin::key::CompressedPublicKey;
@@ -488,7 +484,6 @@ pub fn parse_combo_descriptor(ctx: &RpcContext, desc: &str) -> Option<ScriptBuf>
     Some(spk)
 }
 
-/// `sh(multi(...))` / `wsh(multi(...))` / `sh(wsh(multi(...)))` → scriptPubKey.
 /// `sh(multi(...))` / `wsh(multi(...))` / `sh(wsh(multi(...)))` → scriptPubKey.
 pub fn parse_wrapped_multi(desc: &str) -> Option<ScriptBuf> {
     let bare = desc.split('#').next()?.trim();

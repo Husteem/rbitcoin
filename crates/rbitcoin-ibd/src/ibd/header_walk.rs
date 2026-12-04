@@ -176,7 +176,8 @@ pub struct HeaderWalk {
     pub challenge_external: bool,
     /// Challenge ask already sent. Judged when that peer replies or times out.
     pub challenge_open: Option<usize>,
-    /// Block peer owed one chain probe: a headers ask from the confirmed tip.
+    /// Block peer owed one chain probe: a headers ask that shows what it holds
+    /// above the confirmed chain, from the path top or the confirmed tip.
     /// Not a walk ask. Not written to `header.adopt`.
     pub probe: Option<usize>,
     /// Probe ask already sent. Its reply is read into that peer's chain
@@ -193,8 +194,9 @@ pub struct HeaderWalk {
     /// Expired asks. Not written to `header.adopt`.
     pub header_misses: HashMap<usize, u8>,
     /// Walk tip each unanswered headers ask to a peer named, oldest first;
-    /// none for a probe. A headers message has no request id, so each one
-    /// from that peer answers the oldest. Not written to `header.adopt`.
+    /// none for a probe or checkpoint replay. A headers message has no request
+    /// id, so each one from that peer answers the oldest. Not written to
+    /// `header.adopt`.
     pub asked_tips: HashMap<usize, std::collections::VecDeque<Option<BlockHash>>>,
     /// Difficulty at `base_hash`, restored when every checkpoint is rewound.
     pub base_diff: DiffSnap,
@@ -2519,9 +2521,10 @@ pub fn judge_refill(
 }
 
 /// Queue that continues the stored tip but has not met the next checkpoint.
-/// The hash is the proved parent those headers extend: the highest
-/// checkpoint under the queue front. A queue that reaches a checkpoint at or
-/// above its front is already proved and has no anchor.
+/// The hash is the proved parent those headers extend: the highest checkpoint
+/// under the queue front, or the confirmed tip when the front is tip+1 and no
+/// checkpoint sits below it. A queue that reaches a checkpoint at or above its
+/// front is already proved and has no anchor.
 #[doc(hidden)]
 pub fn unproved_anchor(st: &IbdWorkState, hub: &ChainHub) -> Option<(BlockHash, u32)> {
     let front = st.ordered.front().copied()?;
@@ -3334,12 +3337,13 @@ pub fn punish_header_peer(st: &mut IbdWorkState, peer: usize) {
     super::dial::disconnect_peer(st, peer);
 }
 
-/// Ask for the next header when it is not already stored. The locator is the
-/// stored path tip. A request still inside its window stays in flight. One
-/// miss moves the reservation when another peer can take it. A second miss
-/// deprioritizes a productive block peer for headers, or disconnects an idle one.
-/// A block-inv challenge is one ask to that peer and does not
-/// replace the reservation until the reply beats the candidate.
+/// Ask for the next header when it is not already stored. The locator starts
+/// at the stored path tip while the queue has room ([`header_ask_locator`]
+/// supplies the other tips). A request still inside its window stays in
+/// flight. One miss moves the reservation when another peer can take it. A
+/// second miss deprioritizes a productive block peer for headers, or
+/// disconnects an idle one. A block-inv challenge is one ask to that peer and
+/// does not replace the reservation until the reply beats the candidate.
 pub fn send_getheaders(
     st: &mut IbdWorkState,
     hub: &ChainHub,
@@ -4315,9 +4319,6 @@ pub fn retire_adopt_if_confirmed(st: &mut IbdWorkState, hub: &ChainHub) {
     forget_adopt(hub);
 }
 
-/// Read `header.adopt`. A file that does not parse does not restore
-/// checkpoints. Headers already queued and linked from the confirmed tip are
-/// still noted on the milestone path.
 /// Ancestors walked to find a stored failure's height.
 const FAILURE_HEIGHT_WALK: usize = 64;
 
@@ -4346,6 +4347,9 @@ fn clock_warning_due(logged: bool) -> bool {
     !logged
 }
 
+/// Read `header.adopt`. A file that does not parse does not restore
+/// checkpoints. Headers already queued and linked from the confirmed tip are
+/// still noted on the milestone path.
 pub fn restore_adopt(st: &mut IbdWorkState, hub: &ChainHub) -> bool {
     let report_epoch = hub.ibd_header_epoch();
     retire_adopt_if_confirmed(st, hub);

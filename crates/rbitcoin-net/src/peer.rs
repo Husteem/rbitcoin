@@ -944,7 +944,6 @@ impl RequestedBlocks {
 /// not caught filters up.
 pub fn local_service_flags(pruned: bool, peers: Option<&crate::peers::PeerHub>) -> ServiceFlags {
     let mut base = if pruned {
-        // NETWORK_LIMITED, WITNESS, and P2P_V2 are distinct bits.
         let mut flags = ServiceFlags::NETWORK_LIMITED;
         flags.add(ServiceFlags::WITNESS);
         flags.add(ServiceFlags::P2P_V2);
@@ -998,7 +997,6 @@ pub fn expected_services_disconnect_log(offered: u64, expected: u64) -> String {
     )
 }
 
-// Feeler completion sentence. The disconnect path does not read it.
 pub fn feeler_connection_completed_log() -> &'static str {
     "p2p: feeler connection completed"
 }
@@ -1046,7 +1044,6 @@ impl AddrTokenBucket {
     /// Refill for the time since the last call (only below the cap), then
     /// take up to `want` tokens. Returns how many addresses may be processed.
     pub fn take(&mut self, want: usize, now_ms: u64) -> usize {
-        // At the cap, time adds nothing.
         let at_cap = self.tokens >= MAX_ADDR_PROCESSING_TOKEN_BUCKET;
         if !at_cap {
             let dt = now_ms.saturating_sub(self.at_ms) as f64 / 1000.0;
@@ -1969,8 +1966,6 @@ pub async fn wait_peer_verack<R: FrameRead>(
         if apply_pre_verack(policy.session, peer_version, msg.payload(), cmd) {
             return Ok(());
         }
-        // The read already applied the handshake deadline. Repeating it
-        // here cannot fail, including for a wtxid or addr preface.
     }
 }
 
@@ -1998,8 +1993,7 @@ pub fn apply_pre_verack(
             }
             false
         }
-        // A ping before verack only changes the log line. Both arms return
-        // false, so the suite cannot tell this arm from the fallback.
+        // A ping before verack only changes the log line.
         NetworkMessage::Ping(_) => {
             if let Some(s) = session {
                 rbitcoin_log::debug!(P2p, "{}", ping_prior_to_verack_log(s.id));
@@ -3367,7 +3361,8 @@ pub fn locator_from_height(hub: &ChainHub, start: u32) -> Vec<BlockHash> {
             _ => break,
         }
         if out.len() >= 10 {
-            // `saturating_mul` stays positive. A dividing step sticks at zero.
+            // Core doubles the locator step after ten hashes; `saturating_mul`
+            // cannot wrap negative.
             step = step.saturating_mul(2);
         }
         h -= step;

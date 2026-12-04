@@ -1827,7 +1827,7 @@ fn asof_query_is_gated_to_documented_routes() {
     assert!(parse_hash32("zz".repeat(32).as_str()).is_err());
 }
 
-/// No-hub Esplora: empty mempool, flat fee estimates, POST /tx is 503.
+/// No-hub Esplora: empty mempool, no fee estimates, POST /tx is 503.
 /// Live `esplora_broadcast` always has a hub.
 #[tokio::test]
 async fn remaining_routes_fixture() {

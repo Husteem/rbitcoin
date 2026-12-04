@@ -385,7 +385,6 @@ impl Query {
     /// Uses an in-process `hash → height` map (~74 MiB at a ~962k tip). Any
     /// tip extend/shrink is incremental; a full `0..=tip` walk runs only on
     /// open or after [`Self::invalidate_height_by_hash_index`].
-    /// Confirmed height when the in-memory index already has this hash.
     ///
     /// A lagging index does not read headers and does not extend itself.
     /// Hashes at or below the indexed tip still count. Anything the index
@@ -699,8 +698,8 @@ impl Query {
         Ok(wire_header(rec, prev_blockhash))
     }
 
-    /// Reconstruct a full wire block from Class A archive by header hash
-    /// (confirmed or not). Requires `header_txs` body.
+    /// Block locator from the tip back: Core's 10-then-doubling steps, ending
+    /// at genesis.
     pub fn locator_hashes(&self) -> Result<Vec<BlockHash>, QueryError> {
         let Some(tip) = self.tip_height() else {
             return Ok(vec![BlockHash::from_byte_array([0u8; 32])]);

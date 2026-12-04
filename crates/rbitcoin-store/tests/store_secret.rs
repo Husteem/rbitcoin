@@ -120,11 +120,10 @@ fn load_rejects_overlong_secret_file() {
         StoreSecret::load_from_store_dir(&dir),
         Err(StoreError::Corrupt(_))
     ));
-    // generate forces first byte nonzero path when unlucky zeros — just call once more.
     let mut s = StoreSecret::generate();
     let mut b = *s.as_bytes();
     b[0] = 0;
-    // from_bytes keeps zero first byte (generate would fix)
+    // from_bytes keeps a zero first byte (not generate's all-zero fix)
     s = StoreSecret::from_bytes(b);
     assert_eq!(s.as_bytes()[0], 0);
     let _ = std::fs::remove_dir_all(&dir);

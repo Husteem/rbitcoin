@@ -1296,7 +1296,7 @@ fn ingest_many_unique_keys_reopen() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Empty SHAL v1 (schema-13 body) opens and is rewritten to alloc v2.
+/// Empty SHAL v1 (schema-13 body) opens and is rewritten to the current alloc version.
 #[test]
 fn open_empty_alloc_v1_upgrades_to_v2() {
     let dir = tmp();

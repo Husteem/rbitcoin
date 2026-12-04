@@ -211,11 +211,9 @@ impl BlockFilterTable {
         }
     }
 
-    /// A failed put may have made one length durable and not the other.
-    /// Reopen fits the files to each other, so writers wait for it.
-    /// A failed put poisoned its segment files, and a length may be
-    /// durable in one of a pair and not the other. Reopen fits the pairs, so
-    /// every put, cut, and repair waits for it.
+    /// A failed put poisons its segment files, and a length may be durable in
+    /// one of a pair and not the other. Reopen fits the pairs, so every put,
+    /// cut, and repair waits for it.
     fn refuse_after_failed_put(&self) -> Result<(), StoreError> {
         for seg in &self.read().segs {
             seg.idx.refuse_if_poisoned()?;
@@ -456,8 +454,6 @@ impl BlockFilterTable {
         filter: &[u8],
     ) -> Result<bool, StoreError> {
         let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        // A failed put may have made one length durable and not the other.
-        // Reopen fits the pair before a repair writes into it.
         self.refuse_after_failed_put()?;
         let inner = self.read();
         let Some((si, local)) = inner.locate(height) else {

@@ -148,8 +148,8 @@ impl TxRecord {
     }
 }
 
-/// Schema-17 thin `txout` meta flags (codec only until Class A cutover).
-/// Bit 7 must be set so a v1 schema-15 prefix (`01 00 00 00`) cannot decode.
+/// Schema-17 thin `txout` meta flags. Bit 7 must be set so a v1 schema-15
+/// prefix (`01 00 00 00`) cannot decode.
 #[doc(hidden)]
 pub const BODY_META_V17_LAYOUT17: u8 = 1 << 7;
 #[doc(hidden)]
@@ -734,7 +734,6 @@ pub struct TxTable {
     pub create_loc: crate::create_loc::CreateLoc,
     pub seqsigwit_loc: crate::delta_loc::DeltaLoc,
     /// Segmented fixed-bits heads + seal-time fuse8.
-    /// Segmented fixed-bits heads + seal-time fuse8.
     pub head: SegmentedTxHead,
     /// Dense create_fk-ordered txids (schema 13+).
     pub txids: crate::txid_body::TxidBody,
@@ -1103,7 +1102,6 @@ pub fn class_a_skew_assert_aligned(
 }
 
 #[doc(hidden)]
-///
 /// `named` is the highest create a durable record names: a `header_txs`
 /// range, or [`CLASS_A_SYNCED_NAME`]. Every such record was written after a
 /// Class A sync, so every create through `named` is on the device and every
@@ -1444,8 +1442,6 @@ fn note_spend_meta_read(groups: usize) {
     }
 }
 
-/// `spent.body` as the spend delta folds into it. Every folded slot is below
-/// the published end.
 /// `spent.body` as the spend delta's fold target. After open, `table` is
 /// the table whose Class A latch the sync runs under: the barrier syncs the
 /// same fd. Open has no table yet, and no barrier runs before it returns.
@@ -2888,9 +2884,9 @@ impl TxTable {
 
     /// Bulk 8-byte spender meta reads at absolute `spent.body` file offsets.
     ///
-    /// Returns `(spender_field, flags)` — multi = `flags & MULTI_SPENDER`.
-    /// Backend from [`spend_meta_backend`] / global `RBITCOIN_IO` /
-    /// global `RBITCOIN_IO` (`uring` \| `pread`). Out-of-range / short → `None`.
+    /// Returns `(spender_field, flags, vin)` per offset; `spent.ovf` uses
+    /// `flags & MULTI_SPENDER`. Backend from [`spend_meta_backend`] (global
+    /// `RBITCOIN_IO`). Out-of-range / short → `None`.
     pub fn get_spender_meta_at_abs_batch(
         &self,
         abs_offs: &[u64],

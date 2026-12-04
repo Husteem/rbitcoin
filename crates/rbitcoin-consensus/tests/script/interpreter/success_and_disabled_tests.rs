@@ -252,11 +252,9 @@ fn tapscript_empty_pubkey_reports_weight_when_budget_exhausted() {
 #[test]
 fn tapscript_allows_scripts_over_10k() {
     // Legacy would reject; tapscript must accept (BIP342).
-    let mut script = vec![0x51]; // OP_TRUE
-    script.resize(10_001, 0x61); // pad with OP_NOP
-    script.push(0x51); // end with TRUE so cleanstack ok if executed
-                       // Actually NOPs leave stack; final TRUE needed as only element — start empty,
-                       // fill with NOPs, end OP_1.
+    let mut script = vec![0x51];
+    script.resize(10_001, 0x61);
+    script.push(0x51);
     let mut script = vec![0x61; 10_001];
     script.push(0x51);
     let need = eval(&script, SigVersion::TapScript).expect("tapscript large script");

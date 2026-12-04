@@ -149,8 +149,8 @@ pub fn block_summary_json(
 ///
 /// [`rbitcoin_query::median_time_past`] owns the window, including an MTP-cache
 /// hit. A missing best-chain header in that window stays [`StoreError::NotFound`]:
-/// a confirm-parent plan or a warm cache must not fill a hole the old walk
-/// reported missing. `BadPrev` on that gap is the same 404, not HTTP 500.
+/// a confirm-parent plan or a warm cache must not fill a hole in that window.
+/// `BadPrev` on that gap is the same 404, not HTTP 500.
 #[doc(hidden)]
 pub fn block_median_time(query: &Query, height: Height) -> Result<u32, StoreError> {
     if best_chain_window_has_a_hole(query, height)? {

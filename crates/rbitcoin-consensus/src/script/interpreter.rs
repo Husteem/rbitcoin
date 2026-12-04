@@ -276,11 +276,8 @@ impl PreTapscript {
     }
 }
 
-/// BIP342 OP_SUCCESSx opcode numbers (decimal).
-///
-/// If any of these appears in a **tapscript** during decoding, the script is
-/// unconditionally valid.
-/// Classic disabled opcodes (legacy / witness v0) — consensus fail if executed.
+/// Classic disabled opcodes (legacy / witness v0) — consensus fail even in an
+/// unexecuted branch.
 #[doc(hidden)]
 pub fn is_disabled_legacy(code: u8) -> bool {
     matches!(
@@ -303,6 +300,10 @@ pub fn is_disabled_legacy(code: u8) -> bool {
     )
 }
 
+/// BIP342 OP_SUCCESSx opcode numbers (decimal).
+///
+/// If any of these appears in a **tapscript** during decoding, the script is
+/// unconditionally valid.
 #[doc(hidden)]
 pub fn is_op_success(code: u8) -> bool {
     matches!(
@@ -1087,7 +1088,6 @@ pub fn eval_script(
                         push(stack, altstack.len(), digest.to_vec())?;
                     }
                     0xa7 => {
-                        // OP_SHA1 is consensus-enabled (was stubbed → would fail post-milestone).
                         let v = pop(stack)?;
                         push(stack, altstack.len(), crypto::sha1(&v).to_vec())?;
                     }

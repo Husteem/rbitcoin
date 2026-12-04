@@ -136,11 +136,9 @@ impl LoopSample {
     pub fn assign_ms(&self) -> u64 {
         Self::ms(self.assign_ns)
     }
-    // Milliseconds for the perf sample. Decisions read the nanosecond counters.
     pub fn drain_ms(&self) -> u64 {
         Self::ms(self.drain_ns)
     }
-    // Milliseconds for the perf sample. Decisions read the nanosecond counters.
     pub fn status_scan_ms(&self) -> u64 {
         Self::ms(self.status_scan_ns)
     }

@@ -4098,8 +4098,7 @@ fn most_work_reorg_depth16_and_invalid_mid_branch_restores_tip() {
     assert_eq!(hub.tip_hash().unwrap(), branch.last().unwrap().block_hash());
     assert_ne!(hub.tip_hash().unwrap(), main_tip);
 
-    // Weaker shorter branch from height 17 → IgnoredWeaker.
-    let weak = mine(hub.tip_hash().unwrap(), t + 10, 19); // extends tip — Accepted
+    let weak = mine(hub.tip_hash().unwrap(), t + 10, 19);
     let _ = weak;
     let weak_side = mine(fork_prev, t + 9000, 3);
     let weak_out = hub.accept_branch(&arcs(&[weak_side])).unwrap();

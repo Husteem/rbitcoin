@@ -61,7 +61,7 @@ pub use scriptnum::{
 
 use std::fmt;
 
-/// Workspace schema / API version string for diagnostics.
+/// Workspace package version string for diagnostics.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Maximum byte length of a P2P `version` user-agent string (Bitcoin Core `MAX_SUBVERSION_LENGTH`).

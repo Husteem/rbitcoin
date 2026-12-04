@@ -1,8 +1,7 @@
 //! Work-chain progress snapshot, percent helpers, and rate/ETA for IBD logs.
 //!
 //! The operator `ibd: progress` line reports tip pace and in-RAM block-queue
-//! occupancy. It does **not** print a retired dual-track Class A high-water or
-//! "archive lead" (`arch_hwm` / `lead=`).
+//! occupancy.
 
 use super::body::BodyPresence;
 use super::state::HeightOccupants;

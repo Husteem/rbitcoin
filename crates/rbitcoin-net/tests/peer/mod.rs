@@ -3945,7 +3945,6 @@ fn handle_peer_frame_control_and_inv_paths() {
         .await
         .unwrap();
         // Already have tip → no getdata; if different hash would request.
-        // Genesis is already known so "already have" arm.
         let _ = out_rx.try_recv();
 
         // Unknown command (including the retired rbtpkg name) is a no-op.
@@ -12020,8 +12019,6 @@ fn month_old_side_block_is_not_rebuilt_for_getdata() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Core `PrepareBlockFilterRequest`: start past stop, or a range of 1000+
-/// cfilters / 2000+ cfheaders, disconnects instead of being clamped.
 #[test]
 fn headers_poll_expires_a_stale_tx_off_the_tokio_worker() {
     use bitcoin::absolute::LockTime;
@@ -12255,6 +12252,8 @@ fn serve_filters(
         ))
 }
 
+/// Core `PrepareBlockFilterRequest`: start past stop, or a range of 1000+
+/// cfilters / 2000+ cfheaders, disconnects instead of being clamped.
 #[test]
 fn compact_filter_ranges_past_core_limits_disconnect() {
     assert!(compact_filter_range(5, 4, MAX_GETCFILTERS).is_err());

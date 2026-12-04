@@ -329,9 +329,9 @@ fn tx_matches_bip352_simple_send() {
     assert!(!tx_matches(&sub, &miss));
 }
 
-/// A pruned scan used to ask for the witness walk, which refuses, and the
-/// server turned that error into an empty history. The sealed index still
-/// has the payment.
+/// A pruned scan must not ask for the witness walk (which refuses), and the
+/// server must not turn that error into an empty history: the sealed index
+/// still has the payment.
 #[test]
 fn pruned_scan_returns_a_sealed_payment() {
     use bitcoin::secp256k1::{PublicKey, Scalar, SecretKey};

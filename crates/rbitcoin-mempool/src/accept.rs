@@ -374,7 +374,6 @@ pub fn check_transaction(tx: &Transaction, waive: bool) -> Result<(), AcceptErro
         tx,
         tx.base_size(),
     ))?;
-    // One input cannot repeat an outpoint.
     if tx.input.len() >= 2 {
         let mut seen = BTreeSet::new();
         if !tx.input.iter().all(|inp| seen.insert(inp.previous_output)) {
@@ -452,12 +451,6 @@ fn check_coin_locks(
     Ok(())
 }
 
-/// Run consensus script verification for every input (mempool / tip height assumed
-/// post-all-softforks: BIP16/65/66/112 active).
-///
-/// Always uses the shared `rbtc-scripts` detached path (same family as IBD
-/// confirm) so the caller stack — peer session or tokio — never runs the
-/// interpreter.
 #[doc(hidden)]
 pub fn tx_has_witness(tx: &Transaction) -> bool {
     tx.input.iter().any(|i| !i.witness.is_empty())
@@ -546,6 +539,12 @@ pub fn first_missing_outpoint(
         .find(|op| missing.contains(&op.txid) && extra(op))
 }
 
+/// Run consensus script verification for every input (mempool / tip height assumed
+/// post-all-softforks: BIP16/65/66/112 active).
+///
+/// Always uses the shared `rbtc-scripts` detached path (same family as IBD
+/// confirm) so the caller stack — peer session or tokio — never runs the
+/// interpreter.
 #[doc(hidden)]
 pub fn verify_tx_scripts(tx: &Transaction, prevouts: Vec<TxOut>) -> Result<(), AcceptError> {
     if prevouts.len() != tx.input.len() {
@@ -1167,8 +1166,8 @@ impl ActiveMempool {
         // The store adopts its packed images before the last fallible steps
         // (reopen and meta). Rebuild from the slots it now reports on either
         // outcome; an earlier failure reloads the unchanged image. Returning
-        // with the old graph and packed store is what let a later removal
-        // mark the wrong slot.
+        // with the old graph and packed store would let a later removal mark
+        // the wrong slot.
         let loaded = self.store.load_live_txs()?;
         let live = loaded.len() as u32;
         // The same entries in new slots: each keeps the sequence its insert took.
@@ -2897,7 +2896,8 @@ impl ActiveMempool {
         Ok((n, gone))
     }
 
-    /// Like `remove_for_block`, then promote orphans of confirmed parents via `utxos`.
+    /// Remove the block's confirmed txs, then promote orphans of confirmed
+    /// parents via `utxos`.
     pub fn remove_for_block_with_utxo(
         &mut self,
         block_txids: &[Txid],
@@ -3301,7 +3301,7 @@ pub fn rbf_allows_replacement(
         || pure_rbfr_pays(new_fee, new_weight, direct_fee, direct_weight)
 }
 
-/// Bump sentence. The floor is assigned either way.
+/// Whether this eviction logs a bump. The floor is assigned either way.
 fn rolling_min_bumped(next: u64, prev: u64) -> bool {
     next > prev
 }

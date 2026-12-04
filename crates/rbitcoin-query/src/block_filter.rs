@@ -278,8 +278,8 @@ impl Query {
     fn fill_pruned_tweak_inputs(&self, window: &mut IndexWindow) -> Result<(), QueryError> {
         for block in &mut window.blocks {
             let mut file_wants = Vec::new();
-            // Keep this lookup. Confirm can evict the RAM row before the
-            // second pass, and the spill file is still the right copy.
+            // Confirm can evict a RAM row between the passes; the spill file
+            // is still the right copy.
             let mut ram_hits = std::collections::HashMap::new();
             for tx in &block.txs {
                 if !tx.need_seqsigwit {

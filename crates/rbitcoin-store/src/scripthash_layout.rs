@@ -3,8 +3,8 @@
 //! Head key = first 16 B of SHA256(spk). Value = pack8 (8 B).
 //!
 //! **Schema 18:** Empty / Inline (1 FK) / **Slab** `{class,used,off}` /
-//! **Paged** (megakey last 4 KiB page off) / **Extent** (mode 11).
-//! See [`crate::scripthash_pages`] for page buffer layout.
+//! **Extent** (mode 11, megakey last 4 KiB page off). Mode 10 (old Paged)
+//! refuses on unpack. See [`crate::scripthash_pages`] for page buffer layout.
 //!
 //! Store open refuses a durable pre-15 SH index.
 
@@ -124,7 +124,7 @@ impl ShHeadValue {
         }
     }
 
-    /// All create_tx_fks in this value (inline only; paged needs body read).
+    /// All create_tx_fks in this value (inline only; an extent needs a body read).
     pub fn inline_fks(&self) -> Vec<Fk> {
         self.inline_entries().to_vec()
     }

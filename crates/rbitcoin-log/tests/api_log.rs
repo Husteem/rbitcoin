@@ -196,7 +196,8 @@ fn logged_prefix_redacts_a_straddling_secret_and_drops_one_past_the_cap() {
 
 #[test]
 fn ext_key_scan_keeps_a_bare_tag_and_stops_at_the_cap() {
-    // Tag sits at index 3 so `i * 4` starts past the tag and still clears `j > i + 4`.
+    // Tag at index 3 with no base58 after it: `j == i + 4`, so neither scanner
+    // treats it as a key.
     let bare = "abcxprv!";
     assert_eq!(redact_ext_privkeys(bare), bare);
     assert_eq!(secret_cover_end("rpc", bare, bare.len()), None);
@@ -256,7 +257,7 @@ fn quoted_hex_scan_covers_each_secret_and_leaves_a_short_quote() {
         shifted_end.is_some(),
         "quoted hex not at the start is covered"
     );
-    // Quote at index 1. `i * 66` is one byte short of `i + 66` and does not spin.
+    // Quote at index 1; the cover extends PARAMS_MAX past the closing quote.
     let wide = format!("Z\"{hex}\"{}", "M".repeat(500));
     let end = secret_cover_end("blockchain.silentpayments.unsubscribe", &wide, wide.len())
         .expect("cover");

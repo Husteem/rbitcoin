@@ -87,7 +87,7 @@ fn make_p2wpkh_spend() -> (ScriptCheckJob, bool) {
 #[test]
 fn p2wpkh_bad_signature_rejects() {
     let (mut job, _) = make_p2wpkh_spend();
-    // Corrupt last byte of witness sig
+    // Corrupt the DER body, leaving the trailing sighash byte.
     let mut sig = job.tx.input[0].witness.nth(0).unwrap().to_vec();
     let n = sig.len();
     sig[n - 2] ^= 0xff;
@@ -627,7 +627,6 @@ fn mainnet_block_170060_pre_bip16_p2sh_as_bare() {
     );
     let vout = spend.input[0].previous_output.vout as usize;
     assert_eq!(vout, 1);
-    // Outer spk is P2SH template.
     let spk = prev.output[vout].script_pubkey.as_bytes();
     assert_eq!(spk[0], 0xa9);
     assert_eq!(spk[spk.len() - 1], 0x87);

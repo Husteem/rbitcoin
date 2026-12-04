@@ -1,4 +1,4 @@
-//! sigop_cost_tests (peeled from block.rs).
+//! Sigop cost of one transaction and its prevouts.
 use bitcoin::hashes::Hash;
 use bitcoin::script::{Script, ScriptBuf};
 use bitcoin::{Amount, Transaction, TxOut, Witness};

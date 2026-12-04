@@ -230,7 +230,7 @@ async fn test_count_refusals(sock: &std::path::Path, hex: &str) {
     );
 }
 
-/// `/txs/test` dry-runs; `POST /tx` admits. `GET /broadcast` is gone.
+/// `/txs/test` dry-runs; `POST /tx` admits. `GET /broadcast` answers 404.
 async fn test_then_broadcast(sock: &std::path::Path, pad: &Pad, txs: &[Transaction]) {
     use bitcoin::consensus::encode::serialize_hex;
 

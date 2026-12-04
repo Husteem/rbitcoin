@@ -1,4 +1,4 @@
-//! Tx table unit tests (peeled).
+//! Tx table unit tests.
 mod publish;
 
 use rbitcoin_primitives::{read_uleb128, write_uleb128, Fk};
@@ -1578,7 +1578,6 @@ fn denserels_layout_exact_matches_encode_decode_shapes() {
                         create_fk: Fk(99),
                         vout: 300,
                     },
-                    // compact size 3 bytes
                     sequence: u32::MAX,
                     script_sig: vec![],
                     witness: vec![],
