@@ -19,7 +19,9 @@ fn assert_matches(rec: &InputRecord, secret: Option<&rbitcoin_store::store_secre
     );
     assert_eq!(owned, from_wire);
     let upper = seqsigwit_input_len_upper(rec.script_sig.len(), wit.iter().map(|i| i.len()));
-    assert!(upper >= rec.encoded_len_exact());
+    let mut plain = Vec::new();
+    rec.encode_into(&mut plain);
+    assert!(upper >= plain.len());
     assert_eq!(upper, rec.encoded_len());
 }
 

@@ -1333,7 +1333,6 @@ fn shutdown_flag_and_node_handle_smoke() {
         64,
         "tiny_regtest must create Tiny header heads"
     );
-    assert!(handle.mempool.is_none());
     let _ = format!("{:?}", handle);
     handle.shutdown().expect("shutdown flush");
     let _ = std::fs::remove_dir_all(&dir);
@@ -1691,27 +1690,6 @@ async fn run_p2p_refused_connect_flushes_book_and_dials_proxy() {
             .is_none(),
         "loopback is not restored from the peers file"
     );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn node_handle_shutdown_with_mempool() {
-    use rbitcoin_net::MempoolHub;
-    use std::sync::Arc;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-handle-mp-{nanos}"));
-    let cfg = tiny_regtest(&dir);
-    let mut handle = run_node(cfg).expect("run_node");
-    // Dual-open same store for MempoolHub's Arc<Query> (flush only).
-    // Same layout as run_node — Tiny here, Mainnet would mismatch.
-    let q = Arc::new(Query::open_or_create_layout(handle.config.store_layout()).unwrap());
-    let mp = MempoolHub::open(handle.config.mempool_path(), q).expect("mempool");
-    handle.mempool = Some(mp);
-    let _ = format!("{:?}", handle);
-    handle.shutdown().expect("flush query+mempool");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

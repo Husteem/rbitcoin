@@ -37,9 +37,6 @@ use tokio::sync::{broadcast, Notify};
 pub struct NodeHandle {
     pub config: NodeConfig,
     pub query: Query,
-    /// Durable cluster mempool (opened in `run_p2p` and attached to `ChainHub`).
-    /// Smoke-only `run_node` leaves this `None`.
-    pub mempool: Option<std::sync::Arc<MempoolHub>>,
     /// Exclusive datadir flock (released on drop).
     pub _dir_locks: crate::lock::DirLocks,
 }
@@ -49,10 +46,6 @@ impl std::fmt::Debug for NodeHandle {
         f.debug_struct("NodeHandle")
             .field("config", &self.config)
             .field("network", &self.config.network)
-            .field(
-                "mempool_gen",
-                &self.mempool.as_ref().map(|m| m.generation()),
-            )
             .finish()
     }
 }
@@ -64,10 +57,6 @@ impl NodeHandle {
 
     pub fn shutdown(self) -> Result<(), NodeError> {
         self.query.flush()?;
-        if let Some(mp) = &self.mempool {
-            mp.flush()
-                .map_err(|e| NodeError::Config(format!("mempool flush: {e}")))?;
-        }
         Ok(())
     }
 }
@@ -423,7 +412,6 @@ pub fn run_node(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     Ok(NodeHandle {
         config,
         query,
-        mempool: None,
         _dir_locks: dir_locks,
     })
 }

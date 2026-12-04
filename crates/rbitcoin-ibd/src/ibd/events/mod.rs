@@ -61,18 +61,6 @@ pub fn disconnect_all_peers(st: &mut IbdWorkState) {
     info!("ibd: disconnected {n} peer(s)");
 }
 
-/// First 80 bytes of a consensus-serialized block → header (no full block decode).
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn decode_block_header_prefix(payload: &[u8]) -> Option<bitcoin::block::Header> {
-    use bitcoin::consensus::Decodable;
-    if payload.len() < 80 {
-        return None;
-    }
-    let mut cur = std::io::Cursor::new(&payload[..80]);
-    bitcoin::block::Header::consensus_decode(&mut cur).ok()
-}
-
 /// Header/control events per turn (anti-livelock under multi-peer header spam).
 const CTRL_DRAIN_EVENT_BUDGET: u64 = 512;
 const CTRL_DRAIN_TIME_BUDGET: Duration = Duration::from_millis(5);

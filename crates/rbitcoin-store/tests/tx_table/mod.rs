@@ -1593,24 +1593,6 @@ fn denserels_layout_exact_matches_encode_decode_shapes() {
     for (tx, inputs, outputs) in cases {
         assert_eq!(inputs.len() as u32, tx.input_count);
         assert_eq!(outputs.len() as u32, tx.output_count);
-        for i in &inputs {
-            let mut buf = Vec::new();
-            i.encode_into(&mut buf);
-            assert_eq!(
-                i.encoded_len_exact(),
-                buf.len(),
-                "input exact len vs encode"
-            );
-        }
-        for o in &outputs {
-            let mut buf = Vec::new();
-            o.encode_into(&mut buf);
-            assert_eq!(
-                o.encoded_len_exact(),
-                buf.len(),
-                "output exact len vs encode"
-            );
-        }
         let mut raw = Vec::new();
         encode_packed_tx_with_secret(&tx, &inputs, &outputs, &mut raw, None);
         let (_, _, decode_rels) =
@@ -2617,7 +2599,6 @@ fn output_1btc_uses_exp_nibble_and_uleb_mantissa() {
     assert_eq!(enc.len(), 2);
     assert_eq!(OutputRecord::decode(&enc).unwrap().value, 100_000_000);
     assert_eq!(OutputRecord::skip_at(&enc).unwrap(), enc.len());
-    assert_eq!(rec.encoded_len_exact(), enc.len());
 }
 
 #[test]
@@ -2658,7 +2639,6 @@ fn output_live_utxo_mantissa_stays_one_byte() {
         assert_eq!(enc[1], mantissa, "{sats}");
         assert_eq!(enc.len(), 2, "{sats}");
         assert_eq!(OutputRecord::decode(&enc).unwrap().value, sats);
-        assert_eq!(rec.encoded_len_exact(), enc.len());
     }
 }
 
@@ -2989,7 +2969,6 @@ fn packed_encode_decode_flags_and_error_arms() {
             InputRecord::decode_prevout_at(&e),
             Err(StoreError::Corrupt("seqsigwit prevout is on inputs"))
         ));
-        assert_eq!(r.encoded_len_exact(), e.len());
         let _ = r.encoded_len();
     }
     assert!(matches!(
