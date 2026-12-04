@@ -212,6 +212,191 @@ async fn feeler_does_not_dial_a_discouraged_address() {
     );
 }
 
+/// A ban that lands while a feeler connect is still pending must stop
+/// the handshake: the feeler branch re-reads the ban list after
+/// `connect_net` returns, before `run_feeler` sends a version. A gated
+/// SOCKS proxy holds the connect, so only that re-check can stop this
+/// feeler: the pre-connect check already passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn feeler_banned_during_connect_never_handshakes() {
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let at_gate = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (gate_seen, gate_release) = (Arc::clone(&at_gate), Arc::clone(&release));
+    let (bytes_tx, mut bytes_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+    let gate = tokio::spawn(async move {
+        let (mut c, _) = proxy.accept().await.unwrap();
+        let mut greet = [0u8; 2];
+        c.read_exact(&mut greet).await.unwrap();
+        let mut methods = vec![0u8; greet[1] as usize];
+        c.read_exact(&mut methods).await.unwrap();
+        if methods.contains(&0x02) {
+            c.write_all(&[5, 0x02]).await.unwrap();
+            let mut ver = [0u8; 1];
+            c.read_exact(&mut ver).await.unwrap();
+            let mut ulen = [0u8; 1];
+            c.read_exact(&mut ulen).await.unwrap();
+            let mut user = vec![0u8; ulen[0] as usize];
+            c.read_exact(&mut user).await.unwrap();
+            let mut plen = [0u8; 1];
+            c.read_exact(&mut plen).await.unwrap();
+            let mut pass = vec![0u8; plen[0] as usize];
+            c.read_exact(&mut pass).await.unwrap();
+            c.write_all(&[1, 0]).await.unwrap();
+        } else {
+            c.write_all(&[5, 0x00]).await.unwrap();
+        }
+        let mut hdr = [0u8; 4];
+        c.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[1], 1, "test gate expects a CONNECT");
+        assert_eq!(hdr[3], 1, "test gate expects an IPv4 CONNECT");
+        let mut a = [0u8; 6];
+        c.read_exact(&mut a).await.unwrap();
+        gate_seen.notify_one();
+        gate_release.notified().await;
+        c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        // A version message is the first thing a feeler sends once the
+        // connect lands. The banned path must send nothing.
+        let mut buf = [0u8; 1];
+        let spoke =
+            match tokio::time::timeout(std::time::Duration::from_millis(500), c.read(&mut buf))
+                .await
+            {
+                Ok(Ok(n)) => n > 0,
+                _ => false,
+            };
+        let _ = bytes_tx.send(spoke);
+    });
+
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("feeler-ban-race");
+    let far = SocketAddr::from(([127, 0, 0, 1], 8333));
+    let feeler = {
+        let peers = Arc::clone(&peers);
+        tokio::spawn(async move {
+            run_outbound_session(
+                rbitcoin_net::peers::DialTarget::Socket(far),
+                None,
+                Magic::REGTEST,
+                SocketAddr::from(([127, 0, 0, 1], 0)),
+                Arc::new(hub),
+                peers,
+                "/rbitcoin:test/".into(),
+                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                rbitcoin_net::peers::PeerConnType::Feeler,
+                rbitcoin_net::socks::Dialer::socks(proxy_addr, false),
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), at_gate.notified())
+        .await
+        .expect("the feeler never reached the proxy gate");
+    let target = rbitcoin_net::parse_ban_target("127.0.0.1").unwrap();
+    peers
+        .ban_add(target, peers.now_secs() + 3600, false)
+        .unwrap();
+    release.notify_one();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(5), feeler)
+        .await
+        .expect("the feeler did not return after the gate released")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(err, NetError::Protocol("banned")),
+        "feeler banned during connect, got {err:?}"
+    );
+    let spoke = tokio::time::timeout(std::time::Duration::from_secs(5), bytes_rx.recv())
+        .await
+        .expect("the gate never reported")
+        .expect("the gate closed early");
+    assert!(!spoke, "the feeler sent a version to a banned target");
+    let _ = std::fs::remove_dir_all(dir.path());
+    gate.abort();
+}
+
+/// A Tor-only dialer has no clearnet proxy, so a hostname dial resolves
+/// and connects locally even though the dialer is the proxy variant:
+/// the connected address is the endpoint, and a ban on it refuses the
+/// dial before the handshake, exactly as for a direct dial.
+#[tokio::test]
+async fn tor_only_hostname_dial_is_checked_against_the_resolved_address() {
+    use std::net::SocketAddr;
+
+    // "localhost" may resolve to either family: listen on both, on
+    // one port, and ban both loopbacks.
+    let v6 = TcpListener::bind("[::1]:0").await.unwrap();
+    let port = v6.local_addr().unwrap().port();
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let hold = tokio::spawn(async move {
+        tokio::select! {
+            s = listener.accept() => { let _ = s; }
+            s = v6.accept() => { let _ = s; }
+        }
+        let _ = accepted_tx.send(());
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    });
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    peers.set_mock_now(1_700_000_000);
+    for host in ["127.0.0.1", "::1"] {
+        peers
+            .ban_add(
+                rbitcoin_net::ban::parse_ban_target(host).unwrap(),
+                1_700_100_000,
+                false,
+            )
+            .unwrap();
+    }
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tor-only-host-ban");
+    // The Tor proxy address is never contacted for a clearnet name.
+    let dialer = rbitcoin_net::socks::Dialer::with_proxies(
+        None,
+        Some(SocketAddr::from(([127, 0, 0, 1], 9050))),
+        true,
+    );
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        prepare_outbound_session(
+            rbitcoin_net::peers::DialTarget::Domain {
+                host: "localhost".into(),
+                port,
+            },
+            None,
+            Magic::REGTEST,
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Arc::new(hub),
+            peers,
+            "/rbitcoin:test/".into(),
+            Arc::new(AtomicUsize::new(0)),
+            PeerConnType::OutboundFullRelay,
+            dialer,
+        ),
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(dir.path());
+    let err = match result.expect("the dial did not return") {
+        Ok(_) => panic!("a banned resolved address must refuse the dial"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, NetError::Protocol("banned")),
+        "tor-only hostname dial to a banned address, got {err:?}"
+    );
+    // The refusal came after the connect, from the resolved-address
+    // check: the listener accepted a connection. (A pre-dial refusal
+    // would leave it unaccepted.)
+    tokio::time::timeout(std::time::Duration::from_secs(5), accepted_rx.recv())
+        .await
+        .expect("the listener never accepted")
+        .expect("the listener closed early");
+    hold.abort();
+}
+
 /// `--proxy` turns the DNS seeds into addr-fetch dials by name. The
 /// proxy resolves the name, so the node holds no address for it.
 #[tokio::test]
@@ -1969,4 +2154,118 @@ async fn cancelled_outbound_preparation_releases_its_row_and_socket() {
     assert!(node.peers.disconnect_id(completed.id));
     drop(remote_handshake);
     node.shutdown().await;
+}
+
+/// A ban that lands while an outbound dial is still connecting must
+/// not leave a live session: publication re-checks the ban list after
+/// the handshake and refuses the session. A gated SOCKS proxy holds the
+/// dial inside `connect_net`, before any session row exists, so nothing
+/// but the re-check can stop this session: `ban_add` has no live or
+/// provisional row to disconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ban_added_during_dial_blocks_session_publication() {
+    use rbitcoin_net::peer::{connect_and_handshake_timed, HandshakePolicy};
+    use std::net::{Ipv4Addr, SocketAddr};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let far = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let far_addr = far.local_addr().unwrap();
+
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let at_gate = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (gate_seen, gate_release) = (Arc::clone(&at_gate), Arc::clone(&release));
+    let gate = tokio::spawn(async move {
+        let (mut c, _) = proxy.accept().await.unwrap();
+        let mut ver_n = [0u8; 2];
+        c.read_exact(&mut ver_n).await.unwrap();
+        let mut methods = vec![0u8; ver_n[1] as usize];
+        c.read_exact(&mut methods).await.unwrap();
+        if methods.contains(&0x02) {
+            c.write_all(&[5, 0x02]).await.unwrap();
+            let mut ver = [0u8; 1];
+            c.read_exact(&mut ver).await.unwrap();
+            let mut ulen = [0u8; 1];
+            c.read_exact(&mut ulen).await.unwrap();
+            let mut user = vec![0u8; ulen[0] as usize];
+            c.read_exact(&mut user).await.unwrap();
+            let mut plen = [0u8; 1];
+            c.read_exact(&mut plen).await.unwrap();
+            let mut pass = vec![0u8; plen[0] as usize];
+            c.read_exact(&mut pass).await.unwrap();
+            c.write_all(&[1, 0]).await.unwrap();
+        } else {
+            c.write_all(&[5, 0x00]).await.unwrap();
+        }
+        let mut hdr = [0u8; 4];
+        c.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[1], 1, "test gate expects an IPv4 CONNECT");
+        let mut a = [0u8; 4];
+        c.read_exact(&mut a).await.unwrap();
+        let mut p = [0u8; 2];
+        c.read_exact(&mut p).await.unwrap();
+        let dest = SocketAddr::from((Ipv4Addr::new(a[0], a[1], a[2], a[3]), u16::from_be_bytes(p)));
+        gate_seen.notify_one();
+        gate_release.notified().await;
+        let mut peer = tokio::net::TcpStream::connect(dest).await.unwrap();
+        c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut c, &mut peer).await;
+    });
+
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("ban-race");
+    let mut node = P2PNode::start_outbound_only(
+        q,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        "/rbitcoin:0.1.0(ban-race)/".into(),
+        0,
+        rbitcoin_net::socks::Dialer::socks(proxy_addr, false),
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .unwrap();
+    let peers = Arc::clone(&node.peers);
+    let dial = tokio::spawn(async move { node.follow_from(far_addr).await });
+    tokio::time::timeout(Duration::from_secs(5), at_gate.notified())
+        .await
+        .expect("the dial never reached the proxy gate");
+    assert!(
+        peers.snapshot().is_empty(),
+        "no session row exists while the dial is held"
+    );
+    let target = rbitcoin_net::parse_ban_target("127.0.0.1").unwrap();
+    peers
+        .ban_add(target, peers.now_secs() + 3600, false)
+        .unwrap();
+    release.notify_one();
+    // The far end answers the handshake once the splice is up; its own
+    // result does not matter, the dial side may close on refusal.
+    let far_side = tokio::spawn(async move {
+        let (stream, _) = far.accept().await.unwrap();
+        let _ = connect_and_handshake_timed(
+            Duration::from_secs(5),
+            stream,
+            Magic::REGTEST,
+            far_addr,
+            far_addr,
+            0,
+            true,
+            "/rbitcoin:test/",
+            HandshakePolicy::plain(),
+        )
+        .await;
+    });
+    let err = dial
+        .await
+        .unwrap()
+        .expect_err("a session banned mid-dial is refused");
+    assert!(err.to_string().contains("banned"), "dial error: {err}");
+    assert!(
+        peers.snapshot().is_empty(),
+        "no session is published: {:?}",
+        peers.snapshot()
+    );
+    far_side.abort();
+    gate.abort();
 }

@@ -165,6 +165,7 @@ still wait for durable SH when shindex is on.
 | `getnodeaddresses` | `getnodeaddresses` is documented below. Details follow. |
 | `addpeeraddress` | Hidden Core name. Inserts `{address,port}` into addrman RAM (does not rewrite `peers` per call), stamped at the node clock's call time. |
 | `addnode` / `disconnectnode` / `addconnection` | `addnode` / `disconnectnode` / `addconnection` are documented below. Details follow. |
+| `setban` / `listbanned` / `clearbanned` | `setban` / `listbanned` / `clearbanned` are documented below. Details follow. |
 | `getmempoolinfo` / `getrawmempool` / `getmempoolentry` | `getmempoolinfo` / `getrawmempool` / `getmempoolentry` are documented below. Details follow. |
 | `getorphantxs` | `getorphantxs` is documented below. Details follow. |
 | `getrawtransaction` | `getrawtransaction` is documented below. Details follow. |
@@ -173,6 +174,7 @@ still wait for durable SH when shindex is on.
 | `validateaddress` | `validateaddress` is documented below. Details follow. |
 | `sendrawtransaction` / `testmempoolaccept` | `sendrawtransaction` / `testmempoolaccept` are documented below. Details follow. |
 | `estimatesmartfee` | `estimatesmartfee` is documented below. Details follow. |
+
 | `estimaterawfee` | Same 10-minute frontier product as `estimatesmartfee` (Core RPC name for harness scripts), except target 1, which keeps the 1-block quote and `blocks` 1 as Core's `estimateRawFee` does. Not Core historical `estimaterawfee` buckets. |
 | `getnetworkhashps` | `getnetworkhashps` is documented below. Details follow. |
 | `generatetoaddress` / `generatetodescriptor` / `generateblock` / `generate` | `generatetoaddress` / `generatetodescriptor` / `generateblock` / `generate` are documented below. Details follow. |
@@ -595,6 +597,62 @@ All networks. Disconnect/re-accept via `ChainHub`. Precious prefers equal-work s
 
 When a block of the next fork fails connect, `invalidateblock` marks it invalid, tries the next fork, and returns null, as Core.
 
+
+## Manual bans (`setban` / `listbanned` / `clearbanned`)
+
+`setban <subnet> <add|remove> (bantime) (absolute)` bans an IPv4/IPv6
+address or CIDR subnet, or an onion (`.onion`) / I2P (`.b32.i2p`) identity,
+which is banned as an identity on any port. A prefix wider than /8 (IPv4)
+or /16 (IPv6) is refused.
+
+- **Persistence.** Manual bans live in `{datadir}/banlist.json`, in Core's
+  `banned_nets` shape. The file is rewritten on every change (a synced
+  temporary file renamed over the old one, with the datadir synced after
+  the rename, so a crash cannot leave an empty list behind) and reloaded
+  at startup; entries whose time has run out are dropped on load. If the
+  file exists at startup but cannot be read, the node starts with an
+  empty in-memory list and does not write the file, so the unreadable
+  file is never overwritten by a later change; while it cannot be
+  loaded, `setban`, its `remove` form, and `clearbanned` fail with an
+  error instead of reporting a change that would not be saved. If the
+  datadir sync after a rename fails, the change still takes effect and
+  the file on disk shows it, but the call reports an error; repeating
+  the same command then retries the sync instead of failing as a
+  duplicate.
+- **Expiry.** `bantime` is seconds from now; omitted, 0, or negative
+  means the default 86400 (24 hours). With `absolute` true, `bantime` is
+  a unix time instead (an omitted one is 0), and one in the past is
+  refused with `-8` ("Error: Absolute timestamp is in the past") rather
+  than stored already expired; one equal to now is stored.
+- **Enforcement and precedence.** Adding a ban disconnects every live
+  session it matches, including a catch-up (IBD) session, which the sync
+  loop drops on its next pass. A banned source is refused at inbound accept and a
+  banned target is refused before an outbound dial, until the ban expires
+  or is removed. A ban takes precedence over `addnode`, `--connect`, and
+  `--trust-peer`: a banned peer is disconnected and refused even if it
+  was added by hand or is trusted.
+- **Loopback.** A manual ban matches loopback: `setban` can ban
+  `127.0.0.1` or `::1`. This is Core parity (Core's own ban tests ban
+  `127.0.0.0/24`) and differs from automatic discouragement, which never
+  records a loopback peer.
+- **Overlay identities.** An onion/I2P ban is enforced before an outbound
+  dial to that identity and against live outbound sessions to it. An
+  inbound connection from a Tor peer arrives through the local proxy and
+  is seen as a loopback connection, so an onion ban cannot match it at
+  accept; banning the proxy's loopback address instead would ban every
+  Tor peer at once. A native inbound I2P connection is matched by its
+  destination: a ban of that destination refuses it at accept, and a ban
+  of `127.0.0.1` does not.
+- **Hostnames.** A session dialed by hostname is matched against IP bans
+  by the address the name resolves to when the node resolves it itself
+  (a direct dial): the dial is refused before the handshake and a later
+  ban disconnects the session. A name resolved by a proxy has no address
+  known to the node, so an IP ban cannot match it.
+- **Clearing.** `setban <subnet> remove` lifts one ban (`-30` when the
+  target is not banned); `clearbanned` drops every manual ban and
+  persists the empty list. `listbanned` lists manual bans only. Automatic
+  discouragement for misbehavior is a separate in-memory set: these
+  methods neither list nor clear it, and it is gone at restart.
 
 ## Permanent gaps (will not match Core)
 

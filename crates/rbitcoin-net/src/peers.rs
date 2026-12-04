@@ -812,6 +812,12 @@ impl LivePeer {
         self.send_queue.wake();
     }
 
+    /// A disconnect was requested (ban, stall kick, operator): the
+    /// session task winds down and unregisters itself.
+    pub fn disconnect_requested(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
     /// Wake a session that is blocked in a read or a send pause. The session
     /// task is left running so it can apply frames already taken off the socket.
     pub fn wake_for_disconnect(&self) {
@@ -2389,6 +2395,9 @@ pub struct PeerHub {
     pub(crate) inbound_policy_entries: AtomicUsize,
     /// Misbehavior keys → unix second the refusal ends. In memory only.
     pub discouraged_addrs: Mutex<HashMap<DiscourageKey, u64>>,
+    /// Manual bans (`setban`): targets → expiry, persisted when the node
+    /// wired a ban file with [`Self::set_ban_file`].
+    pub bans: Mutex<crate::ban::BanList>,
     /// Netgroup → unix second a slot-loss refusal ends.
     pub discouraged_groups: Mutex<HashMap<u64, u64>>,
     /// This process's secret SipHash key for keyed netgroups (Core
@@ -2644,6 +2653,21 @@ impl Drop for IncompleteInbound {
     }
 }
 
+/// Whether a manual ban target matches a live session. A session
+/// dialed by hostname keys on its name, which no IP ban matches; for a
+/// name the node resolved itself the session also carries the resolved
+/// socket address, and the ban matches on that. A name resolved by a
+/// proxy carries the placeholder address (an unspecified IP) and is
+/// not matched: the node never learned its endpoint.
+fn ban_matches_session(target: &crate::ban::BanTarget, p: &LivePeer) -> bool {
+    if target.matches_net(p.net) {
+        return true;
+    }
+    matches!(p.net, crate::NetAddr::Name { .. })
+        && !p.addr.ip().is_unspecified()
+        && target.matches_ip(p.addr.ip())
+}
+
 impl PeerHub {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -2713,6 +2737,7 @@ impl PeerHub {
             #[cfg(debug_assertions)]
             inbound_policy_entries: AtomicUsize::new(0),
             discouraged_addrs: Mutex::new(HashMap::new()),
+            bans: Mutex::new(crate::ban::BanList::default()),
             discouraged_groups: Mutex::new(HashMap::new()),
             netgroup_key: std::hash::RandomState::new(),
             rate_strikes: Mutex::new(HashMap::new()),
@@ -3837,6 +3862,177 @@ impl PeerHub {
             .contains_key(&group)
     }
 
+    /// Wire the manual ban list to `path` (the datadir's `banlist.json`)
+    /// and load the entries stored there. Without this the list is
+    /// in-memory only, as in tests.
+    pub fn set_ban_file(&self, path: std::path::PathBuf) {
+        let now = self.now_secs();
+        self.bans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_file(path, now);
+    }
+
+    /// Add a manual ban ending at `banned_until` (unix seconds) and
+    /// disconnect every live session it matches. A ban file write failure
+    /// leaves the list unchanged and is reported to the caller.
+    /// `bare_host` is the caller's target as written without a `/`: a
+    /// bare host already covered by a banned subnet is already banned
+    /// (Core's `IsBanned(CNetAddr)`), while a slashed target is an
+    /// exact-key add even under a covering subnet. The coverage check
+    /// runs here, under the same lock as the insert, so a subnet added
+    /// concurrently cannot slip between the check and the add.
+    pub fn ban_add(
+        &self,
+        target: crate::ban::BanTarget,
+        banned_until: u64,
+        bare_host: bool,
+    ) -> Result<crate::ban::BanEntry, crate::ban::BanUpdateError> {
+        self.ban_add_with(target, bare_host, |_| banned_until)
+    }
+
+    /// Ban for `secs` from the moment the add takes the ban lock, so a
+    /// relative ban is never born expired while it waits on a slow
+    /// update ahead of it.
+    pub fn ban_add_relative(
+        &self,
+        target: crate::ban::BanTarget,
+        secs: u64,
+        bare_host: bool,
+    ) -> Result<crate::ban::BanEntry, crate::ban::BanUpdateError> {
+        self.ban_add_with(target, bare_host, |now| now.saturating_add(secs))
+    }
+
+    fn ban_add_with(
+        &self,
+        target: crate::ban::BanTarget,
+        bare_host: bool,
+        until: impl FnOnce(u64) -> u64,
+    ) -> Result<crate::ban::BanEntry, crate::ban::BanUpdateError> {
+        // The add and the live scan are one step under the ban lock:
+        // publication takes the same lock (register_handshaken_net), so
+        // a session being published while this runs is either refused
+        // there or already in the table here and disconnected below.
+        // The clock is read inside the lock, like the checks.
+        let (result, ids) = {
+            let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+            let now = self.now_secs();
+            if bare_host {
+                let covered = match &target {
+                    crate::ban::BanTarget::V4 { addr, .. } => {
+                        bans.is_banned_ip(std::net::IpAddr::V4(*addr), now)
+                    }
+                    crate::ban::BanTarget::V6 { addr, .. } => {
+                        bans.is_banned_ip(std::net::IpAddr::V6(*addr), now)
+                    }
+                    _ => false,
+                };
+                // A repeat of the very change whose directory sync
+                // failed is not a duplicate: it falls through to the
+                // add, which retries the write. Any other covering
+                // ban refuses here.
+                if covered && !bans.pending_retry(&target) {
+                    return Err(crate::ban::BanUpdateError::AlreadyBanned(
+                        crate::ban::AlreadyBanned,
+                    ));
+                }
+            }
+            let banned_until = until(now);
+            let result = bans.add(target, now, banned_until);
+            // The scan runs whenever the change applied: a plain
+            // success, or a directory-sync failure, which leaves the
+            // ban in force. A rolled-back write disconnects nobody.
+            // Read the clock again for the scan: the add can wait on
+            // the file write, and a ban that expired in between
+            // disconnects nobody.
+            let now = self.now_secs();
+            // A ban that is already inactive (it expires now) is listed
+            // but enforces nothing, so it disconnects nobody: admission
+            // would let the same endpoint straight back in.
+            let applied = matches!(result, Ok(_) | Err(crate::ban::BanUpdateError::Unsynced(_)));
+            let ids: Vec<u64> = if applied && banned_until > now {
+                self.live_peers()
+                    .into_iter()
+                    .filter(|p| ban_matches_session(&target, p))
+                    .map(|p| p.id)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (result, ids)
+        };
+        for id in ids {
+            self.disconnect_id(id);
+        }
+        result
+    }
+
+    /// Lift one manual ban. `None` when the target is not banned.
+    pub fn ban_remove(
+        &self,
+        target: crate::ban::BanTarget,
+    ) -> Result<crate::ban::RemovedBan, crate::ban::BanUpdateError> {
+        let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.now_secs();
+        bans.remove(target, now)
+    }
+
+    /// Whether `target` is the change whose directory sync failed, so
+    /// repeating it retries the write instead of failing as a
+    /// duplicate.
+    pub fn ban_pending_retry(&self, target: crate::ban::BanTarget) -> bool {
+        self.bans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_retry(&target)
+    }
+
+    /// Drop every manual ban. Returns how many entries were stored.
+    pub fn ban_clear(&self) -> Result<usize, crate::ban::BanUpdateError> {
+        let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.now_secs();
+        bans.clear(now)
+    }
+
+    /// Current manual bans, oldest first, with expired entries swept,
+    /// alongside the clock sample the sweep used, so callers compute
+    /// remaining times against the same second.
+    pub fn ban_list(&self) -> (u64, Vec<crate::ban::BanEntry>) {
+        let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.now_secs();
+        (now, bans.list(now))
+    }
+
+    /// A manual ban names this peer identity (subnet or overlay).
+    pub fn net_banned(&self, net: crate::NetAddr) -> bool {
+        // The clock is read under the lock: a sample taken before
+        // waiting on a ban update could judge expiry against a second
+        // the update has already moved past.
+        let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.now_secs();
+        bans.is_banned_net(net, now)
+    }
+
+    /// A manual ban names this inbound source address.
+    pub fn ip_banned(&self, ip: IpAddr) -> bool {
+        let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.now_secs();
+        bans.is_banned_ip(ip, now)
+    }
+
+    /// A manual ban names this inbound endpoint. The identity is
+    /// `endpoint.net`: a native I2P peer carries the placeholder
+    /// `0.0.0.0:0` in `endpoint.addr`, so the address is checked only
+    /// when it is a real one — an unspecified placeholder must not
+    /// let a ban on `0.0.0.0` refuse every I2P peer, nor let a banned
+    /// I2P destination pass as an unbanned placeholder.
+    pub fn inbound_endpoint_banned(&self, endpoint: &PeerEndpoint) -> bool {
+        let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.now_secs();
+        bans.is_banned_net(endpoint.net, now)
+            || (!endpoint.addr.ip().is_unspecified() && bans.is_banned_ip(endpoint.addr.ip(), now))
+    }
+
     pub fn now_secs(&self) -> u64 {
         let mock = self.mock_now.load(Ordering::Acquire);
         if mock != 0 {
@@ -4067,6 +4263,12 @@ impl PeerHub {
     /// same id. It keeps `from`'s `conntime`, negotiated flags and socket
     /// counters, and is complete before it is in the table, so no reader
     /// sees it half set.
+    ///
+    /// `None` when a manual ban names the endpoint: the ban check and
+    /// the row swap are one step under the ban lock, and `ban_add`
+    /// scans the live table under the same lock, so a ban added at any
+    /// moment either refuses this publication or sees the published
+    /// row and disconnects it. The caller drops the connecting row.
     pub fn register_handshaken_net(
         self: &Arc<Self>,
         from: &LivePeer,
@@ -4074,7 +4276,25 @@ impl PeerHub {
         ver: &VersionMessage,
         conn_type: PeerConnType,
         wire: crate::v2::WireBytes,
-    ) -> Arc<LivePeer> {
+    ) -> Option<Arc<LivePeer>> {
+        let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+        // The clock is read under the lock, as in the ban checks: a
+        // sample taken before waiting on a ban update could refuse a
+        // ban that has since expired.
+        let now = self.now_secs();
+        if bans.is_banned_net(endpoint.net, now) {
+            return None;
+        }
+        // A session dialed by a hostname the node resolved itself
+        // carries the resolved address in `endpoint.addr`: an IP ban
+        // on that address refuses publication too. A proxy-resolved
+        // name carries the unspecified placeholder and is not matched.
+        if matches!(endpoint.net, crate::NetAddr::Name { .. })
+            && !endpoint.addr.ip().is_unspecified()
+            && bans.is_banned_ip(endpoint.addr.ip(), now)
+        {
+            return None;
+        }
         let peer = self.new_live(from.id, endpoint, ver, from.inbound, conn_type);
         peer.conntime
             .store(from.conntime.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -4099,7 +4319,7 @@ impl PeerHub {
         peer.attach_wire(wire);
         peer.mark_handshake_complete();
         self.unregister(from.id);
-        self.insert_live(peer)
+        Some(self.insert_live(peer))
     }
 
     fn new_live(

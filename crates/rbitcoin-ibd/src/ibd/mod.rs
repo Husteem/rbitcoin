@@ -71,8 +71,8 @@ pub use assign::{assign_work_ordered, AssignDepth};
 use cadence::IbdLoopCadence;
 use dial::{
     admit_cooldown_fallback, alive_dial_addrs, apply_dial_result, dial_batch, dial_blocked_addrs,
-    disconnect_relative_slow_block_peers, disconnect_stalled_block_peers, expire_addr_cooldown,
-    redial_want, release_peer_block_work,
+    dial_result_banned, disconnect_relative_slow_block_peers, disconnect_stalled_block_peers,
+    drop_banned_slots, expire_addr_cooldown, redial_want, release_peer_block_work,
 };
 pub use events::drain_ready_peer_and_body_events;
 #[cfg(debug_assertions)]
@@ -710,6 +710,22 @@ pub async fn ibd_cancellable(
             return Ok(0);
         }
         slots.retain(|s| s.alive);
+        // A ban that landed while a dial was handshaking is not
+        // rechecked by the dial itself: drop those slots here, inside
+        // the wave, so a wave whose only success is banned dials the
+        // next wave instead of starting IBD with no peers.
+        if let Some(p) = perms.as_deref() {
+            slots.retain(|s| {
+                if p.net_banned(s.net) {
+                    warn!("ibd: drop banned initial peer[{}] {}", s.id, s.net);
+                    let _ = s.cmd_tx.send(PeerCmd::Shutdown);
+                    s.task.abort();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         if !slots.is_empty() {
             break slots;
         }
@@ -1131,6 +1147,7 @@ pub async fn ibd_cancellable(
                 cadence.mark_peer_slow(now);
             }
             st.slots.retain(|s| s.alive);
+            drop_banned_slots(st);
             if redial_handle
                 .as_ref()
                 .map(|h| h.is_finished())
@@ -1162,6 +1179,14 @@ pub async fn ibd_cancellable(
                                 "ibd: drop duplicate/cooldown dial peer[{}] {}",
                                 s.id, s.addr
                             );
+                            continue;
+                        }
+                        // A ban that landed while the dial was in
+                        // flight keeps the slot out now, not at the
+                        // next sweep: an installed slot takes header
+                        // and block work at once.
+                        if dial_result_banned(st.perms.as_deref(), s.net) {
+                            warn!("ibd: drop banned dial peer[{}] {}", s.id, s.addr);
                             continue;
                         }
                         exit::note_peer_connected(st, s.peer_height, hub.tip_height().unwrap_or(0));
@@ -1353,6 +1378,10 @@ pub async fn ibd_cancellable(
 
                 last_status = Instant::now();
             }
+
+            // A manual ban lands on IBD sessions too: hub sessions are
+            // disconnected by `ban_add`, IBD slots by this sweep.
+            drop_banned_slots(st);
 
             // Exit when the connected best chain has no remainder. Empty-EOF
             // (`headers_done`) means we do not chase advertised height (less-work

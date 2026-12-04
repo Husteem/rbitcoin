@@ -1358,13 +1358,17 @@ pub async fn write_ibd_peer(
 #[doc(hidden)]
 pub struct PeerIoTasks {
     pub reader: tokio::task::JoinHandle<()>,
-    pub writer: tokio::task::JoinHandle<()>,
+    /// Set once the writer spawns; the guard is created with the
+    /// reader alone so an abort before that still aborts the reader.
+    pub writer: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for PeerIoTasks {
     fn drop(&mut self) {
         self.reader.abort();
-        self.writer.abort();
+        if let Some(w) = self.writer.as_ref() {
+            w.abort();
+        }
     }
 }
 
@@ -1397,6 +1401,9 @@ pub async fn spawn_peer(
 ) -> Result<PeerSlot, NetError> {
     if perms.as_ref().is_some_and(|p| p.net_discouraged(addr)) {
         return Err(NetError::Protocol("discouraged"));
+    }
+    if perms.as_ref().is_some_and(|p| p.net_banned(addr)) {
+        return Err(NetError::Protocol("banned"));
     }
     if let Some(p) = perms.as_ref() {
         if let Err(msg) = p.trust_allows_net(addr) {
@@ -1462,10 +1469,16 @@ pub async fn spawn_peer(
             if provisional.stop.load(Ordering::SeqCst) {
                 return Err(NetError::Disconnected);
             }
-            let session =
+            // Publication refuses a peer banned while it handshook:
+            // the registration guard unregisters the provisional row
+            // on the way out.
+            let Some(session) =
                 guard
                     .peers
-                    .register_handshaken_net(&provisional, endpoint, &ver, conn_type, wire);
+                    .register_handshaken_net(&provisional, endpoint, &ver, conn_type, wire)
+            else {
+                return Err(NetError::Protocol("banned"));
+            };
             guard.peer = Arc::downgrade(&session);
             session.attach_tcp_shutdown(tcp_shutdown);
             if provisional.stop.load(Ordering::SeqCst) || session.stop.load(Ordering::SeqCst) {
@@ -1532,6 +1545,14 @@ pub async fn spawn_peer(
             session.clone(),
         ));
 
+        // Guard the reader before the yield: aborting this task while
+        // it is suspended there must abort the reader too, not detach
+        // it with the socket still open.
+        let mut guard = PeerIoTasks {
+            reader: reader_task,
+            writer: None,
+        };
+
         // Let the reader poll once before we accept write work (getheaders).
         tokio::task::yield_now().await;
 
@@ -1550,14 +1571,12 @@ pub async fn spawn_peer(
         if let Some(peer) = session.as_ref() {
             peer.set_writer_abort(writer_task.abort_handle());
         }
+        guard.writer = Some(writer_task);
 
-        let mut guard = PeerIoTasks {
-            reader: reader_task,
-            writer: writer_task,
-        };
+        let writer = guard.writer.as_mut().expect("writer spawned above");
         tokio::select! {
             _ = &mut guard.reader => {}
-            _ = &mut guard.writer => {}
+            _ = writer => {}
         }
         if session
             .as_ref()
