@@ -296,7 +296,7 @@ fn serialize_coin(c: &OracleCoin) -> Vec<u8> {
     let mut out = Vec::with_capacity(50 + c.script.len());
     out.extend_from_slice(&c.txid);
     out.extend_from_slice(&c.vout.to_le_bytes());
-    let code = rbitcoin_rpc::txoutset::txout_code(c.height, c.coinbase);
+    let code = (c.height << 1) | u32::from(c.coinbase);
     out.extend_from_slice(&code.to_le_bytes());
     out.extend_from_slice(&c.value.to_le_bytes());
     write_compact(&mut out, c.script.len() as u64);

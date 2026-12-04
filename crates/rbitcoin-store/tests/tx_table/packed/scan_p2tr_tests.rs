@@ -162,7 +162,5 @@ fn encode_unspent_puts_exp_above_the_script_kind() {
     let script = vec![0x51];
     let mut raw = Vec::new();
     OutputRecord::encode_unspent_into(10, &script, &mut raw);
-    let (kind, exp) = rbitcoin_store::compact::split_output_flags(raw[0]).unwrap();
-    assert!(kind > 0 && exp > 0);
-    assert_eq!(raw[0], kind + (exp << 4));
+    assert_eq!(raw[0], 0x12);
 }
