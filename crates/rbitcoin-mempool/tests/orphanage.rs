@@ -553,3 +553,37 @@ fn erase_pooled_children_keeps_other_peers_and_unpooled() {
     assert_eq!(o.len(), 2);
     assert_eq!(o.snapshot().len(), 2, "the fifo holds no erased id");
 }
+
+#[test]
+fn has_announcer_for_tracks_parked_peers() {
+    let mut o = Orphanage::new();
+    let p1 = txid_n(23);
+    let p2 = txid_n(24);
+    let mut tx = make_orphan(p1, 1);
+    tx.input.push(bitcoin::TxIn {
+        previous_output: OutPoint::new(p1, 1),
+        ..Default::default()
+    });
+    tx.input.push(bitcoin::TxIn {
+        previous_output: OutPoint::new(p2, 0),
+        ..Default::default()
+    });
+    let wtxid = tx.compute_wtxid();
+    assert!(!o.has_announcer_for(&wtxid, 1));
+    assert!(o.input_parents_of(&wtxid).is_empty());
+    assert!(o.insert_from(tx, BTreeSet::from([p2]), Some(1)));
+    let mut want = vec![p1, p2];
+    want.sort_unstable();
+    assert_eq!(o.input_parents_of(&wtxid), want);
+    assert!(o.has_announcer_for(&wtxid, 1));
+    assert!(!o.has_announcer_for(&wtxid, 2));
+    assert!(o.add_announcer(&wtxid, 2));
+    assert!(o.has_announcer_for(&wtxid, 2));
+    assert!(!o.remove_announcer(&wtxid, 99));
+    assert!(o.remove_announcer(&wtxid, 1));
+    assert!(!o.has_announcer_for(&wtxid, 1));
+    assert!(o.has_announcer_for(&wtxid, 2));
+    assert!(o.remove_announcer(&wtxid, 2));
+    assert!(!o.contains_wtxid(&wtxid));
+    assert!(!o.remove_announcer(&wtxid, 2));
+}

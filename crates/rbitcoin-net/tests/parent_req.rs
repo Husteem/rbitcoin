@@ -443,3 +443,61 @@ fn parent_tracker_schedule_rearm_select_neighborhood() {
         "a preferred announcer still in its delay does not win"
     );
 }
+
+#[test]
+fn try_schedule_orphan_parents_reuses_existing_txid_rows_at_cap() {
+    let mut t = ParentTracker::new();
+    let peer = 7;
+    let now = 5_000;
+    let existing_txid = [0x11; 32];
+    let existing_wtxid = [0x22; 32];
+    let new_parent = [0x33; 32];
+    t.schedule(existing_txid, peer, true, now);
+    t.note_inv(InvSource::new(peer, true), existing_wtxid, now, true);
+    for i in 0..(MAX_PARENT_ANN_PER_PEER - 3) as u32 {
+        let mut h = [0x99; 32];
+        h[..4].copy_from_slice(&i.to_le_bytes());
+        t.schedule(h, peer, true, now);
+    }
+    assert_eq!(
+        t.ann_per_peer.get(&peer).copied(),
+        Some(MAX_PARENT_ANN_PER_PEER - 1)
+    );
+    assert_indexes_match_rows(&t);
+
+    assert!(
+        t.try_schedule_orphan_parents([existing_txid, new_parent].into_iter(), peer, true, now),
+        "only one new row is needed when the other parent already has a txid row"
+    );
+    assert_eq!(
+        t.ann_per_peer.get(&peer).copied(),
+        Some(MAX_PARENT_ANN_PER_PEER)
+    );
+    assert!(
+        t.hashes_by_peer
+            .get(&peer)
+            .is_some_and(|s| s.contains(&new_parent)),
+        "the genuinely new parent must be scheduled"
+    );
+    assert_indexes_match_rows(&t);
+
+    assert!(
+        t.try_schedule_orphan_parents([existing_txid, new_parent].into_iter(), peer, true, now),
+        "zero new rows are needed when all missing parents already have txid rows"
+    );
+    assert_eq!(
+        t.ann_per_peer.get(&peer).copied(),
+        Some(MAX_PARENT_ANN_PER_PEER)
+    );
+    assert_indexes_match_rows(&t);
+
+    assert!(
+        !t.try_schedule_orphan_parents([existing_wtxid].into_iter(), peer, true, now),
+        "a wtxid row does not satisfy a txid parent ask at the cap"
+    );
+    assert_eq!(
+        t.ann_per_peer.get(&peer).copied(),
+        Some(MAX_PARENT_ANN_PER_PEER)
+    );
+    assert_indexes_match_rows(&t);
+}

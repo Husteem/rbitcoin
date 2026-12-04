@@ -6163,13 +6163,16 @@ fn tx_inv_source(s: &crate::peers::LivePeer, wtxid_peers: bool) -> crate::tx_rel
     }
 }
 
+fn session_can_ask_back_local(session: Option<&crate::peers::LivePeer>) -> bool {
+    session.is_some_and(|s| s.conn_type != crate::peers::PeerConnType::BlockRelay)
+}
+
 fn asks_back_local_tx(
     mp: &crate::tx_relay::MempoolHub,
     session: Option<&crate::peers::LivePeer>,
     txid: &bitcoin::Txid,
 ) -> bool {
-    session.is_some_and(|s| s.conn_type != crate::peers::PeerConnType::BlockRelay)
-        && mp.skip_standing_inv(txid)
+    session_can_ask_back_local(session) && mp.skip_standing_inv(txid)
 }
 
 #[doc(hidden)]
@@ -6184,50 +6187,42 @@ pub fn on_inv_wtxid(
         return None;
     }
     let mp = hub.mempool()?;
-    if mp.try_recent_reject(wtxid) {
-        return None;
-    }
-    let ask_back = mp
-        .try_txid_for_wtxid(wtxid)
-        .is_some_and(|txid| asks_back_local_tx(mp, session, &txid));
-    if ask_back || !mp.try_contains_wtxid(wtxid) {
-        if let Some(s) = session {
-            match mp.note_inv_tx_requested(
-                tx_inv_source(s, false),
-                wtxid.to_byte_array(),
+    match mp.classify_wtxid_inv(
+        wtxid,
+        session.map(|s| (s.id, s)),
+        session_can_ask_back_local(session),
+    ) {
+        crate::tx_relay::WtxidInvState::Have => None,
+        crate::tx_relay::WtxidInvState::NewOrphanAnnouncer(s, missing) => {
+            if mp.try_schedule_orphan_parents(
+                &missing,
+                s.id,
+                tx_download_preferred(s),
                 s.clock_now(),
-                true,
             ) {
-                crate::tx_relay::ParentNote::RequestNow => {}
-                crate::tx_relay::ParentNote::Deferred => return None,
-                crate::tx_relay::ParentNote::PeerCapped => {
-                    *parent_capped = true;
-                    return None;
+                let _ = mp.add_orphan_announcer(wtxid, s.id);
+            }
+            None
+        }
+        crate::tx_relay::WtxidInvState::NeedFetch => {
+            if let Some(s) = session {
+                match mp.note_inv_tx_requested(
+                    tx_inv_source(s, false),
+                    wtxid.to_byte_array(),
+                    s.clock_now(),
+                    true,
+                ) {
+                    crate::tx_relay::ParentNote::RequestNow => {}
+                    crate::tx_relay::ParentNote::Deferred => return None,
+                    crate::tx_relay::ParentNote::PeerCapped => {
+                        *parent_capped = true;
+                        return None;
+                    }
                 }
             }
+            Some(Inventory::WTx(*wtxid))
         }
-        return Some(Inventory::WTx(*wtxid));
     }
-    let s = session?;
-    let tx = mp.try_orphan_tx_wtxid(wtxid)?;
-    note_parked_announcer(mp, s, &tx);
-    None
-}
-
-/// Core `AddTxAnnouncement` for a parked orphan: `s` becomes an announcer
-/// and is asked for the missing parents. An orphan with no parent left to
-/// fetch, such as one whose txid is already pooled, takes no announcer.
-fn note_parked_announcer(
-    mp: &crate::tx_relay::MempoolHub,
-    s: &crate::peers::LivePeer,
-    parked: &Transaction,
-) {
-    let missing = mp.orphan_getdata_parents(parked);
-    if missing.is_empty() {
-        return;
-    }
-    let _ = mp.add_orphan_announcer(&parked.compute_wtxid(), s.id);
-    mp.schedule_orphan_parents(&missing, s.id, tx_download_preferred(s), s.clock_now());
 }
 
 struct HeadersApply {
@@ -8181,23 +8176,36 @@ pub fn schedule_orphan_parent_getdata(
     session: Option<&crate::peers::LivePeer>,
     extra_from: &[u64],
 ) {
+    let missing: Vec<bitcoin::Txid> = mp.orphan_getdata_parents(tx).into_iter().collect();
+    let _ = schedule_orphan_parents_for_missing(mp, &missing, session, extra_from);
+}
+
+fn schedule_orphan_parents_for_missing(
+    mp: &crate::tx_relay::MempoolHub,
+    missing: &[bitcoin::Txid],
+    session: Option<&crate::peers::LivePeer>,
+    extra_from: &[u64],
+) -> (bool, Vec<u64>) {
     let Some(s) = session else {
-        return;
+        return (false, Vec::new());
     };
-    let missing = mp.orphan_getdata_parents(tx);
     let now = s.clock_now();
-    mp.schedule_orphan_parents(&missing, s.id, tx_download_preferred(s), now);
+    let sender_ok = mp.try_schedule_orphan_parents(missing, s.id, tx_download_preferred(s), now);
+    let mut scheduled_extra = Vec::new();
     let Some(ph) = s.peer_hub() else {
-        return;
+        return (sender_ok, scheduled_extra);
     };
     for id in extra_from {
         if *id == s.id {
             continue;
         }
         if let Some(p) = ph.live_peers().into_iter().find(|p| p.id == *id) {
-            mp.schedule_announcer_parents(&missing, p.id, tx_download_preferred(&p), now);
+            if mp.try_schedule_announcer_parents(missing, p.id, tx_download_preferred(&p), now) {
+                scheduled_extra.push(p.id);
+            }
         }
     }
+    (sender_ok, scheduled_extra)
 }
 
 #[doc(hidden)]
@@ -8243,22 +8251,24 @@ fn note_blocksonly_sender(
     }
 }
 
-/// The other announcers of a parked `tx` become its announcers. With a
-/// `session`, its missing parents are asked for from it and from the
-/// announcers still live.
-fn fetch_parked_parents(
-    mp: &crate::tx_relay::MempoolHub,
-    tx: &Transaction,
-    wtxid: &bitcoin::Wtxid,
+/// Record each live announcer only after `ParentTracker` accepts all missing
+/// parent rows for it (Core `MempoolRejectedTx` / `MaybeAddOrphanResolutionCandidate`),
+/// and roll back the sender's announcer entry off-reactor when its own tracker
+/// capacity is full.
+async fn fetch_parked_parents(
+    mp: &Arc<crate::tx_relay::MempoolHub>,
+    wtxid: bitcoin::Wtxid,
     session: Option<&crate::peers::LivePeer>,
     extra_from: &[u64],
 ) {
-    for p in extra_from {
-        let _ = mp.add_orphan_announcer(wtxid, *p);
-    }
-    if mp.try_orphan_missing(wtxid).is_some() {
-        schedule_orphan_parent_getdata(mp, tx, session, extra_from);
-    }
+    let Some(missing) = mp.parked_orphan_getdata_parents(wtxid).await else {
+        return;
+    };
+    let (sender_ok, scheduled_extra) =
+        schedule_orphan_parents_for_missing(mp, &missing, session, extra_from);
+    let remove_sender = session.filter(|_| !sender_ok).map(|s| s.id);
+    mp.finish_parked_orphan_announcers(wtxid, scheduled_extra, remove_sender)
+        .await;
 }
 
 /// Core `AlreadyHaveTx` for a received tx, which is dropped unvalidated: a
@@ -8372,10 +8382,10 @@ pub async fn on_tx(
                         }
                         TxAcceptLog::Park(_missing) => {
                             rbitcoin_log::debug!(Txrelay, "park {txid} missingorspent");
-                            fetch_parked_parents(mp, tx, &wtxid, session, &extra_from);
+                            fetch_parked_parents(mp, wtxid, session, &extra_from).await;
                         }
                         TxAcceptLog::ParentFetch(_missing) => {
-                            fetch_parked_parents(mp, tx, &wtxid, session, &extra_from);
+                            fetch_parked_parents(mp, wtxid, session, &extra_from).await;
                         }
                         TxAcceptLog::Reject => {
                             follow.ban_score =

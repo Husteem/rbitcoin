@@ -333,6 +333,49 @@ impl ParentTracker {
         );
     }
 
+    fn has_peer_txid_row(&self, peer: u64, hash: &[u8; 32]) -> bool {
+        self.hashes_by_peer
+            .get(&peer)
+            .is_some_and(|hashes| hashes.contains(hash))
+            && self
+                .by_hash
+                .get(hash)
+                .is_some_and(|slot| slot.anns.iter().any(|a| a.peer == peer && !a.wtxid))
+    }
+
+    /// Core `MaybeAddOrphanResolutionCandidate` capacity check: schedule all
+    /// `missing` parents only when `peer` has room under
+    /// [`MAX_PARENT_ANN_PER_PEER`], so a capped peer is not recorded as an
+    /// orphan announcer before its parent fetches fit. Parents that already
+    /// have a txid row for `peer` do not consume new slots.
+    pub fn try_schedule_orphan_parents(
+        &mut self,
+        missing: impl ExactSizeIterator<Item = [u8; 32]>,
+        peer: u64,
+        preferred: bool,
+        reqtime: u64,
+    ) -> bool {
+        let current = self.ann_per_peer.get(&peer).copied().unwrap_or(0);
+        if current.saturating_add(missing.len()) <= MAX_PARENT_ANN_PER_PEER {
+            for hash in missing {
+                self.schedule(hash, peer, preferred, reqtime);
+            }
+            return true;
+        }
+        let mut to_add: Vec<[u8; 32]> = missing
+            .filter(|hash| !self.has_peer_txid_row(peer, hash))
+            .collect();
+        to_add.sort_unstable();
+        to_add.dedup();
+        if current.saturating_add(to_add.len()) > MAX_PARENT_ANN_PER_PEER {
+            return false;
+        }
+        for hash in to_add {
+            self.schedule(hash, peer, preferred, reqtime);
+        }
+        true
+    }
+
     /// `Some` when this peer already had this kind of announcement for `hash`.
     #[doc(hidden)]
     pub fn rearm_existing(
