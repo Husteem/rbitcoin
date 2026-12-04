@@ -663,8 +663,9 @@ impl Query {
         let out = self
             .confirm_blocks_run(std::slice::from_ref(&prepared))
             .inspect_err(|_| {
-                let published = self.store.confirmed.get(height).ok().flatten() == Some(header_fk);
-                if prior_pending.is_none() && !published {
+                let unpublished =
+                    matches!(self.store.confirmed.get(height), Ok(got) if got != Some(header_fk));
+                if prior_pending.is_none() && unpublished {
                     self.store.clear_spend_annotate_pending(pending);
                 }
             })?;
