@@ -99,7 +99,7 @@ fn count_drain_event(events: &mut u64) {
 /// Delivered block bytes must not wait on header floods (single-FIFO waste).
 /// Headers remain budgeted so apply cannot livelock.
 ///
-/// Archive-job dual-track is gone: sole Class A path is body queue → confirm.
+/// Sole Class A path is body queue → confirm.
 pub fn drain_ready_peer_and_body_events(
     st: &mut IbdWorkState,
     hub: &ChainHub,
@@ -1381,11 +1381,6 @@ fn log_learned_addrs(from_peer: usize, added: usize, book_len: usize) {
     }
 }
 
-/// Permanent confirm failure: drop from the work path and never re-offer.
-///
-/// Without this, `offer_confirm_ready` re-noted ghost/re-queued hashes and the
-/// confirm engine spun on the same BadPrev / missing-prevout tip+1 (signet log:
-/// same hash every ~30s with tip frozen).
 pub fn update_confirm_lag(lag: &AtomicU32, tip: Option<u32>, max_ready: u32) {
     let t = tip.unwrap_or(0);
     lag.store(max_ready.saturating_sub(t), Ordering::Relaxed);

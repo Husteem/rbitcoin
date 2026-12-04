@@ -773,7 +773,7 @@ pub const DEFAULT_MAX_TIP_AGE_SECS: u64 = 24 * 60 * 60;
 /// IBD fee filter (`p2p_ibd_txrelay.py` `MAX_FEE_FILTER`).
 pub const IBD_FEEFILTER_SAT_KVB: u64 = 9_936_506;
 
-/// Stale blocks older than this vs the best header are not served (`p2p_fingerprint`).
+/// Stale blocks older than this vs the tip header are not served (`p2p_fingerprint`).
 pub const STALE_RELAY_AGE_LIMIT_SECS: u64 = 30 * 24 * 60 * 60;
 
 #[path = "header_report.rs"]
@@ -1023,7 +1023,8 @@ pub fn ancestor_walk(
 
 /// Record an already-stored header, including a walk that returned `None`.
 ///
-/// Omitting that row made every later header in the run walk to the cap again.
+/// The row is recorded even on `None`; without it every later header in the
+/// run walks to the cap again.
 #[doc(hidden)]
 pub fn remember_stored_header(
     in_batch: &mut HashMap<[u8; 32], HeaderSyncNode>,
@@ -1472,7 +1473,7 @@ impl ChainHub {
         ibd
     }
 
-    /// Active-chain always; stale only if best-header time minus block time
+    /// Active-chain always; stale only if tip-header time minus block time
     /// is under one month.
     pub fn stale_relay_allowed(&self, hash: &BlockHash) -> bool {
         if self.is_connected(hash) {
@@ -2109,8 +2110,8 @@ impl ChainHub {
     /// (avoids a second hash-head probe on the hot write path).
     ///
     /// **Fail closed:** non-genesis headers require the parent row to already
-    /// exist. Never write `prev_fk = NULL` for a missing parent (that created
-    /// millions of orphan rows and false resume edges on mainnet).
+    /// exist. Writing `prev_fk = NULL` for a missing parent creates orphan
+    /// rows and false resume edges at mainnet scale.
     pub fn ensure_header_fk(&self, header: &Header) -> Result<Fk, NetError> {
         let prev_fk = self.header_sync_prev_fk(header, &HashMap::new())?;
         let rec = header_to_record(prev_fk, header, header.block_hash().to_byte_array());

@@ -306,7 +306,8 @@ pub fn read_witness_stack(rdr: &mut &[u8]) -> Result<Witness, ConsensusError> {
     Ok(Witness::from_slice(&refs))
 }
 
-/// An odd leaf count is at least one. An even count is not duplicated.
+/// Leaves with an odd count. The level fold duplicates the last one; an even
+/// count is left alone.
 struct OddLeafCount<'a>(&'a [[u8; 32]]);
 
 impl<'a> OddLeafCount<'a> {

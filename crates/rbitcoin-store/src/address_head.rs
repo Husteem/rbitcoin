@@ -35,7 +35,8 @@
 //! [`PAGE_SLOTS`] (2¹⁰) slots; within the page, **double hashing** with the next
 //! key bits (`h1` / odd `h2`). Depth is capped at [`MAX_PROBE`] (= page size).
 //! Lookup and insert hop the private slots. Foreign occupants with the same fingerprint (or none yet):
-//! body mismatch ⇒ continue. Keyless slots cannot Robin-Hood. First insert at depth > [`PROBE_DEPTH_WARN`] requests online
+//! body mismatch ⇒ continue. Keyless slots cannot Robin-Hood. An insert past
+//! [`PROBE_DEPTH_WARN`] logs one warning.
 //!
 //! **Segment default:** BITS=**25** → **128 MiB** @ 4 B relative create ids per
 //! segment (`2^15` pages × 4 KiB). Capacity ends at [`HEAD_LOAD_START`] (0.80);
@@ -70,8 +71,8 @@ pub const PROBE_REGION_BYTES: usize = (PAGE_SLOTS as usize) * (ENTRY_BYTES as us
 #[doc(hidden)]
 pub static PROBE_INSERT_DEPTH_WARN_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Depth threshold above which inserts count as “deep” for ops visibility and
-/// trigger an early online resize request (first event only).
+/// Depth threshold above which inserts count as “deep” for ops visibility.
+/// The first such insert logs one warning.
 pub const PROBE_DEPTH_WARN: u32 = 128;
 
 /// Segment address width (2^25 slots × 4 B = 128 MiB). Fixed per segment; roll to grow.

@@ -727,7 +727,6 @@ fn sparse_set_after_truncate_is_corrupt() {
 }
 
 /// Open copies each flushed 8-byte slot into the in-RAM image.
-/// A body that is not a multiple of 8 stays corrupt.
 #[test]
 fn array_open_reads_flushed_slots() {
     let path = tmp_path();
@@ -748,6 +747,7 @@ fn array_open_reads_flushed_slots() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// A body that is not a multiple of 8 stays corrupt.
 #[test]
 fn array_open_rejects_a_ragged_body() {
     let path = tmp_path();

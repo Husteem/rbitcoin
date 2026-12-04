@@ -120,7 +120,7 @@ fn sh_page_delta_refuses_raw_u64_leftover() {
 
 #[test]
 fn layout_constants_pin_32b_slot_and_4k_page() {
-    // Full OA slot stays 32 B (documented contract; head module owns key len).
+    // Head slot is key16 + pack8 = 24 B (head module owns key len).
     assert_eq!(rbitcoin_store::scripthash_layout::SH_HEAD_SLOT_SIZE, 24);
     assert_eq!(rbitcoin_store::scripthash_layout::SH_HEAD_VALUE_LEN, 8);
     assert_eq!(SH_PAGE_SIZE, 4096);

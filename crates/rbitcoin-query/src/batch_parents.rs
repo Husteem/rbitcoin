@@ -546,7 +546,7 @@ impl SharedParentPin {
         });
     }
 
-    #[allow(clippy::type_complexity)] // packed (fk, range) / span row is the on-disk shape
+    #[allow(clippy::type_complexity)] // widened (live outs, checked) travels as one pair
     /// Single-snap apply for free-pin Occupied path: outs widen and/or layout
     /// merge, one publish per half (a no-op keeps that half's `Arc`).
     #[doc(hidden)]
@@ -1127,7 +1127,7 @@ impl BatchParents {
         }
     }
 
-    #[allow(clippy::type_complexity)] // packed (fk, range) / span row is the on-disk shape
+    #[allow(clippy::type_complexity)] // returned row is (tx, live outs, covered)
     pub fn get_parent_outs_needed(
         &self,
         fk: Fk,

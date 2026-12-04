@@ -1295,7 +1295,6 @@ impl Store {
         self.txs.txstat.get_range(first, last, Some(&blob))
     }
 
-    /// Overwrite one existing `txstat` row that fits in 8 B (tests / placeholders).
     /// `n_in` from `input.loc`, or `None` when that create is unstamped.
     pub fn input_n_in(&self, fk: Fk) -> Result<Option<u32>, StoreError> {
         self.txs.input.n_in(fk)
@@ -2374,18 +2373,6 @@ impl Store {
         Ok(())
     }
 
-    /// Full Class C **connect** barrier: pre-tip tables **then** `confirmed[]` last.
-    ///
-    /// Complete-or-fail per table. Call **before** body-queue dequeue so a kill
-    /// mid-commit can re-drive from BQ when the barrier had not finished.
-    ///
-    /// **Tip last on connect:** `confirmed` is published after the pre-tip
-    /// tables, so a kill cannot advance the tip ahead of that barrier. Open
-    /// sets a missing fence bit in `restore_strong_from_fence` and clears a
-    /// bit the fence does not name. A missing fence bit is not permanent.
-    ///
-    /// After confirmed is durable, publish soft `crate::TIP_SEAL_NAME` so open
-    /// can clamp an incomplete extension that never finished this barrier.
     /// Height whose spend annotations were `sync_data`'d. Missing means none.
     pub fn spend_annotated_through(&self) -> Result<Option<u32>, StoreError> {
         Ok(crate::spend_durable::SpendDurable::load(self.path())?.map(|m| m.annotated_through()))
@@ -2782,6 +2769,23 @@ impl Store {
         crate::spend_durable::SpendDurable::new(annotated, durable).store(self.path())
     }
 
+    /// Full Class C **connect** barrier: Class A `sync_data`, the pre-tip
+    /// tables, then `confirmed[]` last, then the soft
+    /// [`crate::integrity::TIP_SEAL_NAME`].
+    ///
+    /// The barrier is complete-or-fail: a failed table leaves the page-guard
+    /// mark in place, and reopen restores the group from its images. Publishing
+    /// `confirmed` last means a kill cannot advance the tip ahead of the
+    /// pre-tip tables. Open then repairs a missing strong bit from the fence
+    /// ([`Self::restore_strong_from_fence`]) and clears a bit the fence does
+    /// not name; a missing fence bit is not permanent. The tip seal lets open
+    /// clamp an incomplete extension that never finished this barrier.
+    ///
+    /// IBD lookup moves each batch body from the body queue into `loadq`
+    /// before this barrier starts. A kill before the barrier completes loses
+    /// every uncommitted in-memory body, including `loadq` and the
+    /// process-local body queue; restart re-downloads them.
+    ///
     /// The tip this call sealed, `None` for an empty chain. After a failed
     /// Class A write or sync, the latch fails this call.
     pub fn flush_class_c_tip(&self) -> Result<Option<Height>, StoreError> {

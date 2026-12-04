@@ -1,4 +1,4 @@
-//! Tests for rbitcoin_ibd::ibd::events:: events helpers (peeled from events.rs).
+//! Tests for the `ibd::events` helpers.
 use bitcoin::hashes::Hash;
 use bitcoin::BlockHash;
 use rbitcoin_ibd::ibd::state::IbdWorkState;

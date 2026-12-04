@@ -3584,9 +3584,8 @@ impl PeerHub {
     }
 
     /// Core: only one initial headers-sync peer unless the tip is within 24h.
-    /// A peer already leaving must not take the slot. `disconnect_id` used
-    /// to release it, the drain then took it again, and the session's
-    /// unregister no longer saw the row.
+    /// A peer already leaving must not take the slot: releasing it lets the
+    /// drain take it again, and the session's unregister then finds no row.
     pub fn try_start_headers_sync(&self, peer: &LivePeer, now: u64, best_header_time: u64) -> bool {
         if peer.stop.load(Ordering::Relaxed) || peer.sync_started.load(Ordering::Relaxed) {
             return false;

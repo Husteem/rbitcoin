@@ -736,13 +736,12 @@ pub fn read_platform_rss() -> ProcessRss {
 ///
 /// Darwin has no `/proc`, so this asks `proc_pid_rusage`. That flavor gives
 /// `rss` alone: no anon/file resident split and no resident peak, so `anon` /
-/// `file` / `hwm` / `locked` stay zero and the `ibd: sizes` `residual≈` heap
-/// cross-check (anon minus accounted) reads as `0` here rather than meaning
-/// the heap matched. Darwin's only lifetime peak is over `phys_footprint`,
+/// `file` / `hwm` / `locked` stay zero because they are not measurable there,
+/// not because the values are zero.
+/// Darwin's only lifetime peak is over `phys_footprint`,
 /// which excludes clean file-backed pages and so can read below a mapped-file
 /// RSS — a "peak" under the current value is worse than none, so `hwm` is
 /// left at zero instead.
-// macOS RSS via `proc_pid_rusage`. The Linux suite never compiles this call.
 #[cfg(target_os = "macos")]
 pub fn read_platform_rss() -> ProcessRss {
     let mut out = ProcessRss::default();
@@ -770,7 +769,6 @@ pub fn read_platform_rss_fast() -> ProcessRss {
     ProcessRss::default()
 }
 
-// macOS resident-size fill. The Linux suite never compiles this call.
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub fn fill_rss_from_rusage(out: &mut ProcessRss) {

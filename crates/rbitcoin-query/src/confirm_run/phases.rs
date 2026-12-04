@@ -518,8 +518,6 @@ pub fn class_c_commit(
     Ok(out)
 }
 
-/// Returns spend-annotate wall ns measured with a local `Instant`.
-///
 /// Pure-write annotate from structural slots (no pin `get_spender_abs`).
 pub fn post_commit(
     query: &Query,

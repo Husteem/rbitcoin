@@ -279,7 +279,7 @@ pub fn with_bulk_session<R>(
     match crate::uring_session::with_thread_local(RING_ENTRIES, f) {
         Ok(r) => Some(r),
         Err(_) => {
-            // Permanent disable only on setup failure (same as prior TL open path).
+            // Permanent disable only on setup failure.
             URING_MODE.store(2, Ordering::Relaxed);
             None
         }

@@ -1717,8 +1717,6 @@ pub fn buried_row(height: u32, at: u32) -> Value {
 
 /// Buried deployments from the node's `ChainParams` (overlay heights included).
 /// No BIP9 / testdummy / versionbits invention.
-/// Buried deployments from the node's `ChainParams` (overlay heights included).
-/// No BIP9 / testdummy / versionbits invention.
 pub fn buried_deployments(params: &rbitcoin_consensus::ChainParams, at: u32) -> Value {
     json!({
         "bip34": buried_row(params.btc.bip34_height, at),

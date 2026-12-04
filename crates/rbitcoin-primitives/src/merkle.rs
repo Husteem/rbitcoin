@@ -32,7 +32,7 @@ pub fn merkle_root_mutated(leaves: &[[u8; 32]]) -> ([u8; 32], bool) {
 
 /// Sibling hashes from `leaves[index]` up to the root, deepest first. Empty for
 /// one leaf. Folding the leaf with them (left when the index bit is 0)
-/// reproduces [`merkle_root_from_txids`]. The leaf's own value feeds no entry.
+/// reproduces [`merkle_root_from_txids`]. An unpaired node is its own sibling.
 pub fn merkle_branch(leaves: &[[u8; 32]], mut index: usize) -> Vec<[u8; 32]> {
     let mut branch = Vec::new();
     let mut level: Vec<[u8; 32]> = leaves.to_vec();

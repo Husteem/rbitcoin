@@ -16,8 +16,6 @@ fn tiny_regtest(dir: impl AsRef<std::path::Path>) -> NodeConfig {
         .with_tiny_heads()
 }
 
-/// Perf (5s) and RPC-stop (50ms) ticks must still evaluate stale redial.
-/// A one-shot sleep in the same `select!` is reset on every such wake.
 /// `--sh-index` off still binds Electrum/Esplora. Address methods fail
 /// closed inside the servers; the listeners themselves are not the gate.
 #[test]

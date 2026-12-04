@@ -1,4 +1,3 @@
-//! Confirm_run unit tests (peeled from confirm_run.rs).
 use rbitcoin_consensus::{ChainParams, Milestone};
 
 use rbitcoin_query::confirm_run::{

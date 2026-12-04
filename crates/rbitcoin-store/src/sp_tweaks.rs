@@ -278,11 +278,9 @@ impl SpTweaksTable {
         })
     }
 
-    /// A failed put may have made one length durable and not the other.
-    /// Reopen fits the files to each other, so writers wait for it.
-    /// A failed put poisoned its segment files, and a length may be
-    /// durable in one of a pair and not the other. Reopen fits the last
-    /// record, so every put and cut waits for it.
+    /// A failed put poisons its segment files, and a length may be durable
+    /// in one of a pair and not the other. Reopen fits the last record, so
+    /// every put and cut waits for it.
     fn refuse_after_failed_put(inner: &Inner) -> Result<(), StoreError> {
         for seg in &inner.segs {
             seg.idx.refuse_if_poisoned()?;

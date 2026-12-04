@@ -278,8 +278,8 @@ impl Query {
         stored_outputs: Vec<OutputRecord>,
         stored_inputs: Vec<InputRecord>,
     ) -> Transaction {
-        // Soft prev_txid may be zero after disk decode — fill from create body below
-        // only when caller used fill_input_prev_txids first. Prefer non-zero soft.
+        // A soft `prev_txid` can still be zero after disk decode; callers run
+        // `fill_input_prev_txids_cached` before this point. A set value wins.
         let mut input = Vec::with_capacity(stored_inputs.len());
         for inp in stored_inputs {
             let prev_txid = inp.prev_txid;

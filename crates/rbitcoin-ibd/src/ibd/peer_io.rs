@@ -173,7 +173,6 @@ pub struct PeerSlot {
 pub const LATE_ANSWER_MS: u64 = 120_000;
 
 /// Empty side-set and solicited counters for a new [`PeerSlot`].
-/// New counters at zero. `Default` builds the same triple.
 pub fn solicit_track() -> (
     Arc<Mutex<super::state::BlockHashSet>>,
     Arc<AtomicU64>,
@@ -1507,9 +1506,8 @@ pub async fn spawn_peer(
         let _sam_session = sam_session;
         let _registration = registration;
         // Reader first: Core pipelines sendheaders/sendcmpct/… right after verack.
-        // July 18 cold-start worked with **no** post-handshake getaddr/sendaddrv2
-        // before getheaders; those writes raced Core's pipeline and peers closed
-        // (ordered=0 / inflight=0 / never archive).
+        // A post-handshake getaddr/sendaddrv2 before getheaders races that
+        // pipeline and peers close (ordered=0 / inflight=0 / never archive).
         let sinks_r = sinks.clone();
         let reader_task = tokio::spawn(read_ibd_peer(
             id,

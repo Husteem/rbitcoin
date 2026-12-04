@@ -3,8 +3,7 @@
 //! Heavy relay is **gated** on [`MempoolHub::set_relay_enabled`] (false during IBD).
 //! Package admit is RPC `submitpackage` / Esplora `POST /txs/package` /
 //! [`MempoolHub::accept_package`]. There is no P2P package command (BIP331
-//! is not in rust-bitcoin 0.32 `NetworkMessage`; the old private `rbtpkg`
-//! name is gone).
+//! is not in rust-bitcoin 0.32 `NetworkMessage`).
 
 use crate::broadcast_reject::BroadcastReject;
 use crate::fee_history::{FeeHistory, HistoricalFeeBlock};
@@ -234,8 +233,8 @@ impl Drop for PromoteWalk {
 pub mod parent_req;
 pub use parent_req::{DueParent, InvSource, ParentNote};
 
-/// Max age of a published fee snapshot before refresh (request path is still Arc-load only
-/// after a concurrent refresh has finished; see [`MempoolHub::maybe_refresh_fee_snapshot`]).
+/// Max age of a published fee snapshot before a lazy refresh (see
+/// [`MempoolHub::maybe_refresh_fee_snapshot`]).
 #[doc(hidden)]
 pub const FEE_SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(1);
 
@@ -829,8 +828,8 @@ pub enum TxOrigin {
     Relay(Option<u64>),
 }
 
-/// What a broadcast from this node's own client did. Every arm answers the
-/// txid, as Core `BroadcastTransaction` does.
+/// What a broadcast from this node's own client did. A txid already pooled
+/// counts as success, as Core `BroadcastTransaction` does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalBroadcast {
     /// Admitted now.
@@ -3394,11 +3393,6 @@ impl MempoolHub {
         ctx
     }
 
-    /// Accept a peer (or local) transaction when relay is enabled.
-    ///
-    /// **Staged:** exclusive lock for prepare + commit only. Consensus script
-    /// verify runs on the shared `rbtc-scripts` path **outside** the mempool
-    /// mutex so concurrent readers are not blocked by interpreter CPU.
     /// Remember the live session that is the trusted peer. `None` clears it.
     pub fn set_trusted_session(&self, id: Option<u64>) {
         self.trusted_session
@@ -3511,8 +3505,8 @@ impl MempoolHub {
 
     /// Record script time and a warn-and-apply waiver. A hard failure stays an error.
     ///
-    /// A waived failure counts the script time twice, matching the previous
-    /// inline path.
+    /// A waived failure counts the script time twice: once before the waiver
+    /// check and once after.
     #[doc(hidden)]
     pub fn apply_script_admit(
         mut prep: rbitcoin_mempool::PreparedAdmit,
@@ -3719,6 +3713,12 @@ impl MempoolHub {
         }
     }
 
+    /// Accept a peer (or local) transaction when relay is enabled.
+    ///
+    /// **Staged:** prepare takes a read lock and commit a write lock. Consensus
+    /// script verify runs on the shared `rbtc-scripts` path between them,
+    /// **outside** the mempool mutex, so interpreter CPU does not block
+    /// concurrent readers.
     #[doc(hidden)]
     pub fn accept_with_utxo(
         &self,
@@ -5799,7 +5799,6 @@ impl MempoolHub {
     #[doc(hidden)]
     pub fn maybe_refresh_fee_snapshot(&self) {
         let snap = self.fee_snapshot.load_full();
-        // Always refresh when never populated with real data and dirty (first admit path).
         self.singleflight_if_stale(
             snap.computed_at,
             self.fee_dirty.load(Ordering::Acquire),
@@ -5920,7 +5919,7 @@ impl MempoolHub {
 
     #[doc(hidden)]
     pub fn refresh_tx_snapshot(&self) {
-        // Same order as `refresh_fee_snapshot`.
+        // Clear before the pool read, as in `refresh_fee_snapshot`.
         self.tx_snap_dirty.store(false, Ordering::Release);
         let t0 = Instant::now();
         let old = self.tx_snapshot.load_full();

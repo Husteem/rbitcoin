@@ -1210,8 +1210,8 @@ async fn esplora_max_connections_spans_every_route() {
     let mut cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     cfg.limits.max_connections = MAX;
     // A GET /blocks takes a listener slot, then waits on the one store
-    // permit the test holds. A stalled body no longer holds a slot: it is
-    // read before the request is admitted.
+    // permit the test holds. A stalled body holds no slot: it is read before
+    // the request is admitted.
     q.set_api_read_budget(1);
     let q = Arc::new(q);
     let store = q.api_read_budget().acquire(rbitcoin_query::ApiSurface::Rpc).await;
@@ -1284,8 +1284,8 @@ async fn esplora_request_timeout_covers_the_wait_for_a_slot() {
     cfg.limits.max_connections = 1;
     cfg.limits.idle_timeout = Duration::from_secs(1);
     // A GET /blocks takes a listener slot, then waits on the one store
-    // permit the test holds. A stalled body no longer holds a slot: it is
-    // read before the request is admitted.
+    // permit the test holds. A stalled body holds no slot: it is read before
+    // the request is admitted.
     q.set_api_read_budget(1);
     let q = Arc::new(q);
     let _store = q.api_read_budget().acquire(rbitcoin_query::ApiSurface::Rpc).await;
@@ -1357,8 +1357,8 @@ async fn dropped_admit_waiter_clears_waiting() {
     let mut cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     cfg.limits.max_connections = 1;
     // A GET /blocks takes a listener slot, then waits on the one store
-    // permit the test holds. A stalled body no longer holds a slot: it is
-    // read before the request is admitted.
+    // permit the test holds. A stalled body holds no slot: it is read before
+    // the request is admitted.
     q.set_api_read_budget(1);
     let q = Arc::new(q);
     let _store = q.api_read_budget().acquire(rbitcoin_query::ApiSurface::Rpc).await;

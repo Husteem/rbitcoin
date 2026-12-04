@@ -360,8 +360,6 @@ pub fn getnodeaddresses(ctx: &RpcContext, params: &RpcParams) -> Result<Value, V
 
 /// Live P2P sessions (Core `getconnectioncount`). Inbound + outbound.
 /// Falls back to the outbound-follow counter when no PeerHub is attached.
-/// Live P2P sessions (Core `getconnectioncount`). Inbound + outbound.
-/// Falls back to the outbound-follow counter when no PeerHub is attached.
 pub fn connection_count(ctx: &RpcContext) -> u64 {
     if let Some(hub) = ctx.peers.as_ref() {
         hub.snapshot().len() as u64

@@ -15,7 +15,7 @@ use bitcoin::{Transaction, TxOut, Weight};
 /// Minimum relay feerate: **0.1 sat/vB** = 100 sat/kvB.
 pub const MIN_RELAY_FEE_RATE_SAT_PER_KVB: u64 = 100;
 
-/// Absolute weight cap for a single transaction (4_000_000 = block weight).
+/// Core `MAX_STANDARD_TX_WEIGHT` (400_000 WU, one tenth of the block weight).
 pub const MAX_STANDARD_TX_WEIGHT: u64 = 400_000;
 
 /// `getmempoolinfo.maxdatacarriersize`: Core 32.1's default cap

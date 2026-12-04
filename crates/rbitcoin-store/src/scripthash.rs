@@ -1,8 +1,8 @@
 //! Class B scripthash multimap (Electrum: SHA256(scriptPubKey)).
 //!
 //! Hybrid layout: head key = 16 B hash prefix; value = pack8 (inline / slab /
-//! paged / extent). Body slabs pack ULEB128 fk deltas; vouts expanded from
-//! Class A at query.
+//! extent). Body slabs pack ULEB128 fk deltas; vouts expanded from Class A at
+//! query.
 
 use crate::error::StoreError;
 use crate::file::{GrowPolicy, TableFile, FILE_HEADER_LEN};

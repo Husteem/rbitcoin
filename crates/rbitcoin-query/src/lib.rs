@@ -1611,8 +1611,8 @@ impl Query {
             }
             if !stem_names_rows && self.pruneheight().is_none() {
                 // The stem is already a header. Record the drop before the
-                // leftover body is cut. A crash in between used to reopen as
-                // "nothing dropped" with the witnesses already gone. Tip
+                // leftover body is cut. A crash in between would otherwise
+                // reopen as "nothing dropped" with the witnesses already gone. Tip
                 // below the keep depth still drops nothing. A tweak hold
                 // leaves the sidecar unset and keeps the window file. A
                 // window that already starts above height 0 keeps that floor
@@ -3990,8 +3990,7 @@ impl Query {
     /// the spend-delta lock that confirm holds while it notes spends, and only
     /// the perf line ([`Self::publish_progress_snapshots`]) reads it.
     pub fn process_owned_size_snapshot(&self) -> ProcessOwnedSizes {
-        // Header + tx_fks plans (not the unused scan-watermark `plans` BTreeMap).
-        // Wire path always put_header_plan; conf_plans=0 was a metering bug.
+        // Wire path always calls `put_header_plan`, so this is the full plan count.
         let conf_plans = self.confirm_parents.header_plan_count();
         let mem = process_mem_stats::load();
         let h2h_keys = self
@@ -4349,8 +4348,8 @@ impl Query {
 
     /// True if the full block body is in Class A (`header_txs` present).
     ///
-    /// Does **not** walk the confirmed chain (that was O(tip) per call and froze
-    /// IBD when thousands of header-only rows existed). Callers that need
+    /// Does **not** walk the confirmed chain: that is O(tip) per call, and it
+    /// froze IBD when thousands of header-only rows existed. Callers that need
     /// "confirmed or archived" should check the height index / tip first.
     pub fn is_block_archived(&self, hash: &[u8; 32]) -> Result<bool, QueryError> {
         let Some((fk, _)) = self.get_header_by_hash(hash)? else {
@@ -4369,10 +4368,8 @@ impl Query {
         self.store.header_txs.has_body(fk)
     }
 
-    /// Drop Class A body association for `hash` (header row kept; txs not freed).
-    ///
-    /// Use when reconstruct fails header checks (merkle mismatch): peer re-getdata
-    /// can supply a good body for the same block hash.
+    /// Install the confirm-write sender while `ibd-confirm-write` is alive.
+    /// Archive body clears then run on that thread.
     pub fn attach_confirm_write(&self, tx: std::sync::mpsc::SyncSender<crate::ConfirmWriteMsg>) {
         *self.confirm_write.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     }
@@ -4383,6 +4380,10 @@ impl Query {
         *self.confirm_write.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
+    /// Drop Class A body association for `hash` (header row kept; txs not freed).
+    ///
+    /// Use when reconstruct fails header checks (merkle mismatch): peer re-getdata
+    /// can supply a good body for the same block hash.
     pub fn clear_archived_body(&self, hash: &[u8; 32]) -> Result<bool, QueryError> {
         debug_assert!(
             !rbitcoin_store::coord_shared_lock_held(),
@@ -4437,10 +4438,8 @@ impl Query {
 
     /// Rebuild the post-tip work path from durable headers + Class A bodies.
     ///
-    /// IBD only remembered the ordered path in RAM. On restart it re-ran
-    /// getheaders/getdata even though Class A was already on disk. This walks
-    /// Build a prev→children map over all header rows and walk a most-work path
-    /// for IBD ordered seeding.
+    /// Builds a prev→children map over all header rows and walks the
+    /// most-work path for IBD ordered seeding.
     ///
     /// Prefer a **sibling of the confirmed tip** under tip’s parent when that
     /// sibling’s header subtree has **strictly more work** than tip’s own
@@ -4688,13 +4687,12 @@ impl Query {
     /// over body-only archived losers. Work comes from `nBits` captured while
     /// the child index was built.
     ///
-    /// **Iterative** post-order walk into a **shared** `memo` (one map per resume).
-    /// Recursive DFS stack-overflowed (SIGSEGV) on mid-IBD restart; a fresh memo
-    /// per call was O(depth²) on long header bands (each path step re-walked the
-    /// remaining chain).
+    /// **Iterative** post-order walk into a **shared** `memo` (one map per resume):
+    /// recursive DFS overflows the stack on a long header band, and a fresh memo
+    /// per call is O(depth²).
     ///
-    /// Gray (`on_stack`) nodes are not re-pushed: a `prev_fk` cycle used to spin
-    /// the IBD thread after `resume seed walk start` with no further log.
+    /// Gray (`on_stack`) nodes are not re-pushed, so a `prev_fk` cycle cannot
+    /// spin the walk.
     pub fn resume_subtree_score(
         index: &ResumeHeaderIndex,
         root: Fk,

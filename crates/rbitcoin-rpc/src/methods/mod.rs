@@ -447,8 +447,9 @@ pub fn rpc_error(code: i64, message: impl Into<String>) -> Value {
 }
 
 pub const ERR_MISC: i64 = -1;
-/// Core `RPC_CLIENT_IN_INITIAL_DOWNLOAD`.
+/// Core `RPC_CLIENT_NOT_CONNECTED`.
 pub const ERR_CLIENT_NOT_CONNECTED: i64 = -9;
+/// Core `RPC_CLIENT_IN_INITIAL_DOWNLOAD`.
 pub const ERR_CLIENT_IN_INITIAL_DOWNLOAD: i64 = -10;
 /// Core `RPC_TYPE_ERROR`.
 pub const ERR_TYPE_ERROR: i64 = -3;

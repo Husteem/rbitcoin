@@ -265,7 +265,8 @@ fn plan_from_reserves_fks_for_overlap_then_commit_in_order() {
     let (dir, q) = temp_query("plan-from");
     // Seed one body so count starts at 1.
     let seed = vec![(Fk(1), vec![coinbase_apply(1)])];
-    // Need a real header_fk path: plan only needs Vec<(Fk, Vec<TxApply>)>.
+    // The fk is the block's header fk: commit writes it as the `header_txs`
+    // range, which rejects a null fk. No header record itself is needed.
     let need0 = seed;
     let p0 = plan_applies(
         &q,

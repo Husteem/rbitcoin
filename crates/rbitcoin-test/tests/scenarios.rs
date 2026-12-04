@@ -374,8 +374,6 @@ fn pin_operator_smokes(td: &TestDatadir) {
     ])));
 }
 
-// ─── Lifecycle / CLI / surface smoke (collapsed) ────────────────────────────
-
 #[allow(clippy::cognitive_complexity)] // one fixture, many CLI/surface arms
 #[test]
 fn node_cli_and_surface_smoke() {
@@ -1777,7 +1775,6 @@ fn consensus_mature_chain_spend_reconstruct_and_scripthash() {
     let q = Query::open_or_create_tiny(td.store_path()).unwrap();
     let params = ChainParams::regtest();
 
-    // ONE maturity pad for spend, reconstruct, and scripthash contracts.
     let chain = build_mature_regtest_with_spend(&q, &params);
     let tip_h = chain.tip_height();
     assert_eq!(q.tip_height(), Some(Height(tip_h)));

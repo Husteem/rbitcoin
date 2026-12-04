@@ -1,4 +1,3 @@
-//! structure_rule_tests (peeled from block.rs).
 use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
 use bitcoin::transaction::Version as TxVersion;

@@ -911,7 +911,7 @@ fn peers_file_roundtrip_preserves_flags() {
     assert!(loaded.flags(&a).is_fast());
     assert!(loaded.flags(&b).is_incompatible());
 
-    // merge does not wipe flags when re-adding seed
+    // Re-adding a loaded row keeps its flags.
     let mut merged = loaded;
     merged.add(a);
     assert!(merged.flags(&a).is_fast());

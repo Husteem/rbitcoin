@@ -1,7 +1,7 @@
 //! Line-delimited JSON-RPC Electrum server (TCP).
 //!
 //! Confirmed history from the store; unconfirmed + broadcast via optional
-//! [`MempoolHub`] (plan P6, libre-relay-class).
+//! [`MempoolHub`] (libre-relay-class).
 
 use bitcoin::consensus::Encodable;
 use bitcoin::hashes::Hash;
@@ -117,7 +117,7 @@ pub fn meter_dispatch_wall(us: u64) {
     METER.note(us);
 }
 
-/// Max simultaneous query-surface clients (Electrum / future Esplora).
+/// Max simultaneous query-surface clients (Electrum / Esplora).
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 /// Max request payload bytes (Electrum: one JSON-RPC line incl. `\n`; Esplora: body).
 pub const DEFAULT_MAX_LINE_BYTES: usize = 1_048_576;
@@ -1351,8 +1351,8 @@ impl Took {
     }
 }
 
-/// Store reads that also change connection state. They stay serial in a
-/// batch, and they still take the shared disk budget.
+/// Methods that take the shared store-read budget in a batch: the read-only
+/// ones, plus these subscribes, which change connection state and stay serial.
 fn method_reads_store(method: &str) -> bool {
     method_reads_only(method)
         || matches!(

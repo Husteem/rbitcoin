@@ -102,7 +102,7 @@ async fn ibd_unreachable_peer_errors() {
     let mut cfg = IbdConfig::for_test();
     cfg.target_peers = 1;
     cfg.connect_timeout = Duration::from_millis(150);
-    // TEST-NET-1 documentation address — closed / non-listening.
+    // Loopback port 1 — closed / non-listening.
     let dead: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
     let err = rbitcoin_ibd::sync(&node, &[rbitcoin_net::NetAddr::Ip(dead)], cfg)
         .await

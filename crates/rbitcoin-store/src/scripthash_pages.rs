@@ -15,7 +15,7 @@
 //! 16      …     delta stream   (uleb fk0 + uleb gaps), n = n_fks
 //! ```
 //!
-//! [`SH_PAGE_FK_CAP`] = 510 is the raw-u64 historical fill. Delta pages hold
+//! [`SH_PAGE_FK_CAP`] = 511 is the raw-u64 historical fill. Delta pages hold
 //! more when gaps are small (page full when the next uleb does not fit).
 //!
 //! Chain is **singly linked** first → … → last. Pack8 paged/extent stores the

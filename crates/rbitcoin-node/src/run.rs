@@ -2632,7 +2632,7 @@ pub fn apply_startup_index_mode(
         match query.set_sptweaks_enabled(true, origin) {
             Ok(()) => true,
             // Prune refusals stay fatal. Any other enable error on an
-            // unpruned node is the old warning: the node still starts.
+            // unpruned node is a warning; the node still starts.
             Err(e) if config.prune_seqsigwit => {
                 return Err(NodeError::Config(e.to_string()));
             }
@@ -3793,10 +3793,8 @@ pub fn seednodes_allowed(listen: &ListenOpts) -> bool {
     !listen.seednodes.is_empty() && !listen.has_pinned_connect()
 }
 
-/// Whether this wake should run the stale-tip redial check.
-///
-/// Perf (5s) and RPC-stop (50ms) ticks must still evaluate stale. A one-shot
-/// `sleep` in the same `select!` is reset on every such wake and never fires.
+/// True when the live outbound full-relay count fills `max_outbound`, so a
+/// stale-tip rotation must evict a peer rather than add one.
 pub fn stale_follow_needs_room(follow_live: usize, max_outbound: usize) -> bool {
     follow_live >= max_outbound.max(1)
 }

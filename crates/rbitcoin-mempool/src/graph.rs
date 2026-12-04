@@ -1,7 +1,7 @@
 //! In-memory TxGraph: clusters, linearization, chunk bounds.
 //!
 //! Cluster = maximal connected component via in-mempool parent/child edges
-//! (spend of another mempool output). Caps: 64 txs / 101 kvB (plan §3.2).
+//! (spend of another mempool output). Caps: 64 txs / 101 kvB.
 
 use bitcoin::{OutPoint, Transaction, Txid, Wtxid};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -19,7 +19,6 @@ pub const MAX_CLUSTER_VSIZE: u64 = 101_000;
 /// Same limit as weight units: 101_000 vB × 4 WU/vB.
 ///
 /// Kept for call sites that sum `tx.weight().to_wu()`; prefer comparing vsize when possible.
-/// **Was incorrectly 101_000 WU** (4× too tight) — mainnet logs rejected single ~25–65 kvB txs.
 pub const MAX_CLUSTER_WEIGHT: u64 = MAX_CLUSTER_VSIZE * 4;
 
 /// Consensus block sigop cost limit (BIP141 `MAX_BLOCK_SIGOPS_COST`).
@@ -98,7 +97,7 @@ impl TxEntry {
     }
 }
 
-/// Contiguous linearization segment used for fee comparison / eviction (P5).
+/// Contiguous linearization segment used for fee comparison / eviction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
     /// Txids in mining order within this chunk.
@@ -184,7 +183,7 @@ impl StockAbove {
     }
 }
 
-/// Cluster identity: sorted member set fingerprint (min txid as representative).
+/// One cluster: its member set, raw weight, and mining linearization/chunks.
 #[derive(Debug, Clone)]
 pub struct Cluster {
     pub members: BTreeSet<Txid>,
@@ -283,7 +282,7 @@ impl TxGraph {
         self.invalidate_chunk_cache();
         self.worst_chunks.clear();
         self.worst_rep_rate.clear();
-        // ponytail: one cluster walk per live tx, startup-only config.
+        // Startup-only config: one cluster walk per live tx is acceptable.
         let ids: Vec<Txid> = self.entries.keys().copied().collect();
         for t in ids {
             self.index_cluster_of(&t);
@@ -604,7 +603,7 @@ impl TxGraph {
     }
 
     /// Insert entry and wire parent/child edges. Does **not** enforce cluster limits
-    /// (caller checks via `cluster_of` after insert, and may remove).
+    /// (callers check them before insert).
     pub fn insert(&mut self, entry: TxEntry, tx: &Transaction) {
         self.invalidate_chunk_cache();
         let txid = entry.txid;
@@ -897,8 +896,9 @@ impl TxGraph {
     }
 
     /// Whether adding `extra_weight` and `extra_count` txs that connect to
-    /// `seed` members would exceed cluster limits. `seed` = parent txids already
-    /// in mempool that the new tx spends (+ the new tx itself counts as 1).
+    /// `parent_txids` members would exceed cluster limits. `parent_txids` are
+    /// the parent txids already in mempool that the new tx spends (+ the new tx
+    /// itself counts as 1).
     /// Live members count at raw weight (Libre: sigops never shrink the cap).
     /// One membership walk over the union; nothing is linearized.
     pub fn cluster_would_exceed(
@@ -1005,7 +1005,7 @@ impl TxGraph {
 
     /// All mining chunks across clusters, **best feerate first** (inclusion frontier).
     ///
-    /// Used for fee estimation and future block-template ranking. CPFP packages
+    /// Used for fee estimation and block-template ranking. CPFP packages
     /// appear as single chunks with combined fee/weight.
     ///
     /// Borrowed from the cache: callers that keep the chunks copy them.
@@ -1232,7 +1232,7 @@ impl TxGraph {
         weight_above_from_chunks(self.mining_chunks_best_first(), rate_sat_per_kvb)
     }
 
-    /// Lowest fee-rate chunk across all clusters (for P5 eviction). `None` if empty.
+    /// Lowest fee-rate chunk across all clusters. `None` if empty.
     pub fn worst_chunk(&self) -> Option<(Txid, Chunk)> {
         self.worst_chunks
             .iter()

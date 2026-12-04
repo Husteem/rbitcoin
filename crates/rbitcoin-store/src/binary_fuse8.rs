@@ -1,8 +1,8 @@
 //! In-tree Binary Fuse8 (8-bit fingerprints).
 //!
 //! Algorithm port of FastFilter binary fuse / xorf `BinaryFuse8` (MIT).
-//! Field layout matches historical bincode of xorf 0.11 so on-disk v1 bodies
-//! remain readable.
+//! Field layout matches historical bincode of xorf 0.11; the store refuses
+//! those v1 bodies instead of decoding them.
 //!
 //! References:
 //! - <https://arxiv.org/abs/1907.04749>

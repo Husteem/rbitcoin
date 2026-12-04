@@ -1,4 +1,4 @@
-//! tests (peeled from ibd/confirm.rs).
+//! `ibd::confirm` tests.
 use bitcoin::hashes::Hash;
 use bitcoin::BlockHash;
 use std::sync::Arc;
@@ -1053,7 +1053,7 @@ fn feed_stop_size_snap_and_empty_requeue() {
         g.inflight.insert(3);
     }
     assert_eq!(feed.size_snap(), (2, 1));
-    feed.requeue_wire(&[]); // no-op empty
+    feed.requeue_wire(&[]);
     assert_eq!(feed.size_snap(), (2, 1));
     feed.request_stop();
     assert!(feed.stopped());
@@ -1163,19 +1163,15 @@ fn offer_confirm_ready_walks_height_map() {
     );
     assert_eq!(n3, 0);
 
-    // Already-confirmed tip heights are skipped (continue walking).
-    // Archive+confirm height 1 so has_block is true; offer from tip=1 expects 2.
+    // h1 has no recorded parent, so the walk stops at tip+1 even with an
+    // inflight claim and an empty ready map.
     let h2 = bh(0x22);
-    // tip is still 0 (genesis only) — mark genesis-next already confirmed via
-    // has_block is only true for store tip; exercise the continue arm by
-    // re-running offer after feed has height 1 already noted (inflight path).
-    feed.note(1, h1); // already ready — note is idempotent when not inflight
+    feed.note(1, h1); // note is idempotent while not inflight
     {
         let mut g = feed.inner.lock().unwrap();
         g.inflight.insert(1);
         g.ready.remove(&1);
     }
-    // With tip+1 inflight, offer still notes if ready map empty for that height.
     let n4 = offer_confirm_ready(
         &feed,
         &h2h,
@@ -1185,10 +1181,8 @@ fn offer_confirm_ready_walks_height_map() {
         &mut max_arch,
         &shared,
     );
-    // rejected path already cleared h1 from ready; height 1 still rejected → 0.
     assert_eq!(n4, 0);
 
-    // Class A alone is not claim-ready: height 1 archived without bq → offer 0.
     body = BodyPresence::new();
     let mut h2h3 = HashMap::new();
     h2h3.insert(1u32, h1);
@@ -1210,7 +1204,6 @@ fn offer_confirm_ready_walks_height_map() {
         "Class A without body queue must not note confirm feed"
     );
 
-    // Zombie pending without BQ is still not claim-ready.
     body.mark_pending(h1);
     let n6 = offer_confirm_ready(
         &feed,

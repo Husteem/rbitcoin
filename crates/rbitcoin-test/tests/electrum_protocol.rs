@@ -613,8 +613,8 @@ async fn electrum_server_version_history_balance() {
 
     let mut stream = TcpStream::connect(handle.local_addr).await.unwrap();
 
-    // Need re-read pattern: after write we use BufReader which consumes stream.
-    // Use split request/response carefully with single stream.
+    // `BufReader` borrows `stream`, so each response block takes the stream back
+    // with `into_inner` before the next write.
     {
         let req = json!({"jsonrpc":"2.0","id":1,"method":"server.version","params":["test","1.4"]});
         let mut line = serde_json::to_string(&req).unwrap();
@@ -648,7 +648,6 @@ async fn electrum_server_version_history_balance() {
     });
     let mut line = serde_json::to_string(&req).unwrap();
     line.push('\n');
-    // reader holds &mut stream — drop reader first by re-getting stream from reader
     let stream = reader.into_inner();
     stream.write_all(line.as_bytes()).await.unwrap();
     let mut reader = BufReader::new(stream);

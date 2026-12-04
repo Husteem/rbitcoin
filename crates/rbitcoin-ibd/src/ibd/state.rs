@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use super::peer_io::PeerSlot;
 
-/// O(1) occupancy of [`IbdWorkState`] retain structures (for `ibd: sizes`).
+/// O(1) occupancy of [`IbdWorkState`] retain structures (for the perf sample).
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub struct WorkStructureSizes {
     pub ordered: usize,
@@ -361,7 +361,7 @@ pub struct IbdWorkState {
     /// Best peer-advertised tip (version.start_height + learned header heights).
     pub max_peer_height: u32,
     /// Highest claim-ready / offered body height on the work path (body queue
-    /// densify + confirm offer bookkeeping; not a dual-track Class A HWM).
+    /// densify + confirm offer bookkeeping).
     pub max_ready_height: u32,
     /// Highest header height currently on the ordered work path.
     pub max_ordered_height: u32,
@@ -549,10 +549,6 @@ impl IbdWorkState {
         }
     }
 
-    /// Record `hash` at chain height `ht` (keeps inverse map in sync).
-    ///
-    /// Tests / reorg gather may plant a slot. Header intake uses
-    /// [`Self::try_set_path_slot`] (first-wins, prev-anchored).
     /// Hashes that left `inflight` without arriving. Densify skips forward past
     /// requested heights and never walks below `densify_scan_lo`, so move the
     /// cursor back to the lowest of them or densify will not request them again.
@@ -567,6 +563,10 @@ impl IbdWorkState {
         }
     }
 
+    /// Record `hash` at chain height `ht` (keeps inverse map in sync).
+    ///
+    /// Tests / reorg gather may plant a slot. Header intake uses
+    /// [`Self::try_set_path_slot`] (first-wins, prev-anchored).
     pub fn record_height(&mut self, hash: BlockHash, ht: u32) {
         if let Some(old) = self.hash_height.insert(hash, ht) {
             if old != ht && self.height_to_hash.get(&old) == Some(&hash) {
@@ -576,16 +576,20 @@ impl IbdWorkState {
         self.height_to_hash.insert(ht, hash);
     }
 
-    /// Admit `hash` to the work-path slot `ht` only if it chains onto the
-    /// occupant of `ht-1` (or onto the store tip for tip+1). First-wins:
-    /// a competing header never displaces a connected occupant.
-    ///
-    /// Always records `hash_height`. Returns whether the path slot was set
-    /// to `hash`.
     pub fn note_path_prev(&mut self, hash: BlockHash, prev: BlockHash) {
         self.path_prev.insert(hash, prev);
     }
 
+    /// First-wins work-path admission for `hash` at `ht`.
+    ///
+    /// The header must chain onto the occupant of `ht-1`, or onto the store
+    /// tip when `ht` is tip+1. A competing header never displaces a connected
+    /// occupant.
+    ///
+    /// `hash_height` is recorded either way. Returns true only when `hash`
+    /// is anchored at `ht` and `ht` names `hash` after the call. A failed
+    /// anchor returns false even though `hash_height` still records `hash`;
+    /// an anchored slot naming another hash also returns false.
     pub fn try_set_path_slot(
         &mut self,
         hash: BlockHash,
@@ -637,7 +641,7 @@ impl IbdWorkState {
         }
     }
 
-    /// Cheap occupancy of work-path maps/deques (for `ibd: sizes`; all O(1) lens).
+    /// Cheap occupancy of work-path maps/deques (for the perf sample; all O(1) lens).
     pub fn structure_sizes(&self) -> WorkStructureSizes {
         let peer_inflight: usize = self.slots.iter().map(|s| s.in_flight.len()).sum();
         WorkStructureSizes {
