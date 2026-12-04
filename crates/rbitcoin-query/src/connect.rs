@@ -654,12 +654,20 @@ impl Query {
             tx_fks,
             hash: *header_hash,
         };
+        let prior_pending = self.store.spend_annotate_pending();
         let pending = self.store.note_spend_annotate_pending(height.0);
         let out = self
             .confirm_blocks_run(std::slice::from_ref(&prepared))
-            .inspect_err(|_| self.store.clear_spend_annotate_pending(pending))?;
+            .inspect_err(|_| {
+                let published = self.store.confirmed.get(height).ok().flatten() == Some(header_fk);
+                if prior_pending.is_none() && !published {
+                    self.store.clear_spend_annotate_pending(pending);
+                }
+            })?;
         self.annotate_spends_for_confirmed(std::slice::from_ref(&prepared))?;
-        self.store.clear_spend_annotate_pending(pending);
+        if prior_pending.is_none_or(|h| h >= height.0) {
+            self.store.clear_spend_annotate_pending(pending);
+        }
         Ok(out[0])
     }
 

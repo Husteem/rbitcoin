@@ -117,7 +117,27 @@ fn pin_stale_sh_job_after_replace(q: &Query, h1b: &HeaderRecord) {
     t2b.outputs = vec![OutputRecord::unspent(50_0000_0000, vec![0xbb])];
     t2b.tx.txid[30] = 0xbb;
     q.commit_class_a_only(&h2b, &[t2b]).unwrap();
+    assert!(q.confirm_block(Height(1), &h2b.hash).is_err());
+    assert_eq!(
+        q.store().spend_annotate_pending(),
+        None,
+        "an unpublished confirm_block failure must clear its own pending marker"
+    );
+    let _ = q.store().note_spend_annotate_pending(0);
+    assert!(q.confirm_block(Height(1), &h2b.hash).is_err());
+    assert_eq!(
+        q.store().spend_annotate_pending(),
+        Some(0),
+        "a failed confirm_block must not clear an inherited pending marker"
+    );
     q.confirm_block(Height(2), &h2b.hash).unwrap();
+    assert_eq!(
+        q.store().spend_annotate_pending(),
+        Some(0),
+        "confirming a later block must not clear pending work from an earlier height"
+    );
+    let pending_tok = q.store().spend_annotate_token();
+    q.store().clear_spend_annotate_pending(pending_tok);
 
     q.apply_sh_job(stolen).unwrap();
     q.finish_sh_job(Height(2));
