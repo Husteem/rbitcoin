@@ -1485,7 +1485,14 @@ fn chain_ops_at_genesis(
     assert_eq!(d["segwit"]["type"], "buried");
     assert_eq!(d["segwit"]["height"], hub.params.segwit_height());
     assert_eq!(d["segwit"]["active"], true, "regtest segwit height 0");
-    assert!(d.get("testdummy").is_none(), "no invented BIP9");
+    assert_eq!(
+        d["testdummy"],
+        json!({"type": "bip9", "active": false, "bip9": {
+            "start_time": 0, "timeout": i64::MAX, "min_activation_height": 0,
+            "status": "defined", "since": 0, "status_next": "defined",
+        }}),
+        "Core regtest testdummy at genesis"
+    );
     let mut over = rbitcoin_consensus::ChainParams::regtest();
     over.apply_test_activation_height("csv", 102).unwrap();
     assert_eq!(buried_deployments(&over, 100)["csv"]["height"], 102);
@@ -4617,6 +4624,11 @@ fn walk_for(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
     None
 }
 
+fn testdummy_row(ctx: &RpcContext, blockhash: Option<&Value>) -> Value {
+    let args: Vec<Value> = blockhash.into_iter().cloned().collect();
+    dispatch(ctx, "getdeploymentinfo", args).unwrap()["deployments"]["testdummy"].clone()
+}
+
 fn bip9_template(ctx: &RpcContext) -> Value {
     dispatch(ctx, "getblocktemplate", vec![json!({"rules": ["segwit"]})]).unwrap()
 }
@@ -4686,10 +4698,29 @@ fn template_versionbits_follow_regtest_testdummy() {
     hub.set_block_version(1337);
     assert_eq!(bip9_template(&ctx)["version"], 1337, "2 of 3 signals stay STARTED");
     hub.set_block_version(0);
+    assert_eq!(
+        testdummy_row(&ctx, None),
+        json!({"type": "bip9", "active": false, "bip9": {
+            "bit": 28, "start_time": 0, "timeout": i64::MAX, "min_activation_height": 0,
+            "status": "started", "since": 4, "status_next": "started",
+            "statistics": {"period": 4, "elapsed": 4, "count": 2, "threshold": 3, "possible": false},
+            "signalling": "##--",
+        }}),
+        "Core getdeploymentinfo at height 7"
+    );
 
     dispatch(&ctx, "generate", vec![json!(1)]).unwrap();
     mine_versioned(&ctx, &hub, (TOP | DUMMY) as i32, 3);
     let last_signal = best_hash(&ctx);
+    assert_eq!(
+        testdummy_row(&ctx, None)["bip9"],
+        json!({
+            "bit": 28, "start_time": 0, "timeout": i64::MAX, "min_activation_height": 0,
+            "status": "started", "since": 4, "status_next": "locked_in",
+            "statistics": {"period": 4, "elapsed": 4, "count": 3, "threshold": 3, "possible": true},
+            "signalling": "-###",
+        }),
+    );
     let locked = bip9_template(&ctx);
     assert_eq!(locked["height"], 12);
     assert_eq!(locked["version"], TOP | DUMMY, "{locked}");
@@ -4705,15 +4736,52 @@ fn template_versionbits_follow_regtest_testdummy() {
     assert_eq!(active["version"], TOP, "{active}");
     assert_eq!(active["vbavailable"], json!({}));
     assert_eq!(active["rules"], json!(["csv", "!segwit", "taproot", "testdummy"]));
+    let old_tip = best_hash(&ctx);
+    let locked_in = json!({"type": "bip9", "height": 16, "active": true, "bip9": {
+        "bit": 28, "start_time": 0, "timeout": i64::MAX, "min_activation_height": 0,
+        "status": "locked_in", "since": 12, "status_next": "active",
+        "statistics": {"period": 4, "elapsed": 4, "count": 0},
+        "signalling": "----",
+    }});
+    assert_eq!(testdummy_row(&ctx, None), locked_in);
 
-    dispatch(&ctx, "invalidateblock", vec![last_signal]).unwrap();
-    dispatch(&ctx, "generate", vec![json!(5)]).unwrap();
-    let reorged = bip9_template(&ctx);
+    testdummy_reorg_keeps_stale_state(&ctx, last_signal, old_tip, &locked_in);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A reorg takes away the signal that locked `testdummy` in. The new tip is
+/// back to STARTED, and the stale tip keeps its own chain's LOCKED_IN row.
+fn testdummy_reorg_keeps_stale_state(
+    ctx: &RpcContext,
+    last_signal: Value,
+    old_tip: Value,
+    locked_in: &Value,
+) {
+    const TOP: i64 = 0x2000_0000;
+    const DUMMY: i64 = 1 << 28;
+    dispatch(ctx, "invalidateblock", vec![last_signal]).unwrap();
+    dispatch(ctx, "generate", vec![json!(5)]).unwrap();
+    let reorged = bip9_template(ctx);
     assert_eq!(reorged["height"], 16);
     assert_eq!(reorged["version"], TOP | DUMMY, "{reorged}");
     assert_eq!(reorged["vbavailable"], json!({"testdummy": 28}));
     assert_eq!(reorged["rules"], json!(["csv", "!segwit", "taproot"]));
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        testdummy_row(ctx, Some(&old_tip)),
+        *locked_in,
+        "the stale tip keeps its own chain's state"
+    );
+    let stale = dispatch(ctx, "getdeploymentinfo", vec![old_tip]).unwrap();
+    assert_eq!(stale["height"], 15, "{stale}");
+    assert_eq!(
+        testdummy_row(ctx, None)["bip9"],
+        json!({
+            "bit": 28, "start_time": 0, "timeout": i64::MAX, "min_activation_height": 0,
+            "status": "started", "since": 4, "status_next": "started",
+            "statistics": {"period": 4, "elapsed": 4, "count": 0, "threshold": 3, "possible": false},
+            "signalling": "----",
+        }),
+    );
 }
 
 /// Core `GetStateFor` with a start time, a timeout and a minimum activation
@@ -4761,6 +4829,16 @@ fn template_versionbits_follow_start_timeout_and_min_height() {
 
     mine_versioned(&ctx, &hub, SIGNAL, 4);
     assert_eq!(bip9_template(&ctx)["version"], TOP, "FAILED is final");
+    let bip9 = |status: &str, since: u32, next: &str| {
+        json!({
+            "start_time": genesis_time + 6, "timeout": genesis_time + 10,
+            "min_activation_height": 24, "status": status, "since": since, "status_next": next,
+        })
+    };
+    assert_eq!(
+        testdummy_row(&ctx, None),
+        json!({"type": "bip9", "active": false, "bip9": bip9("failed", 16, "failed")}),
+    );
 
     dispatch(&ctx, "invalidateblock", vec![period_first]).unwrap();
     mine_versioned(&ctx, &hub, QUIET, 1);
@@ -4781,6 +4859,11 @@ fn template_versionbits_follow_start_timeout_and_min_height() {
     assert_eq!(active["height"], 24);
     assert_eq!(active["version"], TOP, "{active}");
     assert_eq!(active["rules"], json!(["csv", "!segwit", "taproot", "testdummy"]));
+    mine_versioned(&ctx, &hub, QUIET, 1);
+    assert_eq!(
+        testdummy_row(&ctx, None),
+        json!({"type": "bip9", "height": 24, "active": true, "bip9": bip9("active", 24, "active")}),
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

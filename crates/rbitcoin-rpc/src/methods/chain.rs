@@ -1716,7 +1716,6 @@ pub fn buried_row(height: u32, at: u32) -> Value {
 }
 
 /// Buried deployments from the node's `ChainParams` (overlay heights included).
-/// No BIP9 / testdummy / versionbits invention.
 pub fn buried_deployments(params: &rbitcoin_consensus::ChainParams, at: u32) -> Value {
     json!({
         "bip34": buried_row(params.btc.bip34_height, at),
@@ -1735,22 +1734,115 @@ pub fn getdeploymentinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, 
         .as_ref()
         .map(|c| c.params.clone())
         .unwrap_or_else(|| rbitcoin_consensus::ChainParams::for_network(ctx.network));
-    let (hash, height) = if let Some(hex) = params.get(0, "blockhash").and_then(Value::as_str) {
-        let want = parse_hash32_display(hex)?;
-        let h = ctx
-            .query
-            .height_of_hash(&want)
-            .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-            .ok_or_else(|| rpc_error(ERR_INVALID_ADDRESS_OR_KEY, "Block not found"))?;
-        (hash_hex_display(&want), h.0)
-    } else {
-        tip_hash_height(ctx)?
+    let block = match params.get(0, "blockhash").and_then(Value::as_str) {
+        Some(hex) => stored_block_header(ctx, &parse_hash32_display(hex)?)?,
+        None => {
+            let h = ctx
+                .query
+                .tip_height()
+                .ok_or_else(|| rpc_error(ERR_MISC, "no tip"))?;
+            chain_header_at(ctx, h)?
+        }
     };
+    let mut deployments = buried_deployments(&cp, block.height);
+    for id in rbitcoin_consensus::versionbits::DeploymentId::ALL {
+        if let Some(row) = bip9_row(ctx, &cp, id, &block)? {
+            deployments[id.name()] = row;
+        }
+    }
     Ok(json!({
-        "hash": hash,
-        "height": height,
-        "deployments": buried_deployments(&cp, height),
+        "hash": hash_hex_display(&block.rec.hash),
+        "height": block.height,
+        "deployments": deployments,
     }))
+}
+
+fn chain_header_at(ctx: &RpcContext, height: Height) -> Result<rbitcoin_query::ChainHeader, Value> {
+    let (_, rec) = ctx
+        .query
+        .header_at_height(height)
+        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
+        .ok_or_else(|| rpc_error(ERR_MISC, "tip header missing"))?;
+    Ok(rbitcoin_query::ChainHeader {
+        height: height.0,
+        rec,
+    })
+}
+
+/// Core `LookupBlockIndex`: any stored header, on the active chain or not.
+fn stored_block_header(
+    ctx: &RpcContext,
+    hash: &[u8; 32],
+) -> Result<rbitcoin_query::ChainHeader, Value> {
+    if let Some(h) = ctx
+        .query
+        .height_of_hash(hash)
+        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
+    {
+        return chain_header_at(ctx, h);
+    }
+    let side = off_chain_header(ctx, hash)?
+        .ok_or_else(|| rpc_error(ERR_INVALID_ADDRESS_OR_KEY, "Block not found"))?;
+    Ok(rbitcoin_query::ChainHeader {
+        height: side.height,
+        rec: side.rec,
+    })
+}
+
+/// Core `SoftForkDescPushBack` for a BIP9 deployment. `None` for a
+/// deployment that is never active (Core `DeploymentEnabled`).
+fn bip9_row(
+    ctx: &RpcContext,
+    cp: &rbitcoin_consensus::ChainParams,
+    id: rbitcoin_consensus::versionbits::DeploymentId,
+    block: &rbitcoin_query::ChainHeader,
+) -> Result<Option<Value>, Value> {
+    let dep = cp.deployments.get(id);
+    let rbitcoin_consensus::versionbits::DeploymentStart::Time(start_time) = dep.start else {
+        return Ok(None);
+    };
+    let info = ctx
+        .query
+        .deployment_info(cp, id, block)
+        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
+    let mut bip9 = serde_json::Map::new();
+    if info.stats.is_some() {
+        bip9.insert("bit".into(), json!(dep.bit));
+    }
+    bip9.insert("start_time".into(), json!(start_time));
+    bip9.insert("timeout".into(), json!(dep.timeout));
+    bip9.insert(
+        "min_activation_height".into(),
+        json!(dep.min_activation_height),
+    );
+    bip9.insert("status".into(), json!(info.current.name()));
+    bip9.insert("since".into(), json!(info.since));
+    bip9.insert("status_next".into(), json!(info.next.name()));
+    if let Some(stats) = &info.stats {
+        let mut statistics = json!({
+            "period": stats.period,
+            "elapsed": stats.elapsed,
+            "count": stats.count,
+        });
+        if stats.threshold > 0 || stats.possible {
+            statistics["threshold"] = json!(stats.threshold);
+            statistics["possible"] = json!(stats.possible);
+        }
+        bip9.insert("statistics".into(), statistics);
+        let signalling: String = stats
+            .signalling
+            .iter()
+            .map(|&s| if s { '#' } else { '-' })
+            .collect();
+        bip9.insert("signalling".into(), json!(signalling));
+    }
+    let mut row = json!({"type": "bip9"});
+    if let Some(height) = info.active_since {
+        row["height"] = json!(height);
+    }
+    row["active"] = json!(info.active_since.is_some_and(|h| h <= block.height + 1));
+    row["bip9"] = Value::Object(bip9);
+    Ok(Some(row))
 }
 
 pub fn waitforblock(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
