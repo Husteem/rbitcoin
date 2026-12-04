@@ -617,14 +617,13 @@ fn finish_post_commit_hashes_checked(
 
     let all_active = if let Some(drain) = drain {
         let (drain_res, restore) = join_head_drain(query, drain);
-        if drain_res.is_err() {
-            query.store().txs.head_note_pending(&restore);
+        match (&drain_res, drain_max_fk) {
+            (Ok(_), Some(fk)) => query.note_head_drain_fk(fk),
+            (Ok(_), None) => {}
+            (Err(_), _) => query.store().txs.head_note_pending(&restore),
         }
         let all_active = annotate_res?;
         drain_res.map_err(ConfirmError::from)?;
-        if let Some(fk) = drain_max_fk {
-            query.note_head_drain_fk(fk);
-        }
         all_active
     } else {
         annotate_res?

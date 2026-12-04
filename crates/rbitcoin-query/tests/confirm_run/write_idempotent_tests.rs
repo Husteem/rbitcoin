@@ -3834,12 +3834,21 @@ fn assert_annotate_pending_spends_requires_active_header_txs(
         .set_many(&write, &[(Height(2), hfk2)])
         .expect("publish height 2 without header_txs");
     let _ = q.store().note_spend_annotate_pending(2);
+    let drain_fk = q.head_drain_fk().saturating_add(1);
+    q.store()
+        .txs
+        .head_note_pending(&[([0x44; 32], rbitcoin_primitives::Fk(drain_fk))]);
     let corrupt = annotate_pending_spends(q).unwrap_err();
     assert!(
         corrupt
             .to_string()
             .contains("spend replay missing header_txs"),
         "{corrupt}"
+    );
+    assert_eq!(
+        q.head_drain_fk(),
+        drain_fk,
+        "a succeeded head drain must publish head_drain_fk even when annotation errors"
     );
     assert_eq!(
         q.store().spend_annotate_pending(),
