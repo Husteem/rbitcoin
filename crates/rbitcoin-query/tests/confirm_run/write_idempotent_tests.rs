@@ -3794,6 +3794,7 @@ fn assert_annotate_pending_spends_requires_active_header_txs(
     annotate_pending_spends(q).expect("complete replay clears");
     assert_eq!(q.store().spend_annotate_pending(), None);
 
+    let durable_before = q.store().spend_annotated_through().unwrap();
     forget_height_of_hash_on_call(1);
     let skipped = rewrite_spend_heights(q, 0, 1).unwrap_err();
     assert!(
@@ -3801,6 +3802,11 @@ fn assert_annotate_pending_spends_requires_active_header_txs(
             .to_string()
             .contains("spend replay skipped active height"),
         "{skipped}"
+    );
+    assert_eq!(
+        q.store().spend_annotated_through().unwrap(),
+        durable_before,
+        "a skipped height must return before checkpointing or advancing the spend marker"
     );
 
     let (hfk1, _) = q

@@ -788,7 +788,6 @@ fn annotate_spend_heights_with(
     let started = std::time::Instant::now();
     let mut logged_at = started;
     let mut done = 0u32;
-    let mut all_active = true;
     for chunk in heights.chunks(REPLAY_BATCH) {
         let mut items = Vec::with_capacity(chunk.len());
         for &h in chunk {
@@ -803,7 +802,7 @@ fn annotate_spend_heights_with(
             items.push((h, rec.hash));
         }
         if !finish_post_commit_hashes_checked(query, &items)? {
-            all_active = false;
+            return Ok((done, false));
         }
         let height = *chunk.last().unwrap_or(&tip);
         after_chunk(height)?;
@@ -816,7 +815,7 @@ fn annotate_spend_heights_with(
             logged_at = std::time::Instant::now();
         }
     }
-    Ok((replayed, all_active))
+    Ok((replayed, true))
 }
 
 #[doc(hidden)]
