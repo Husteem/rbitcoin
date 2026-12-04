@@ -24,8 +24,3 @@ pub use methods::{
 pub use server::{
     run_rpc, RpcConfig, RpcHandle, DEFAULT_RPC_WORK_QUEUE, REST_MAX_HTTP_BODY, RPC_MAX_HTTP_BODY,
 };
-
-/// Root HTTP path for the node RPC endpoint.
-pub fn node_rpc_path() -> &'static str {
-    "/"
-}
