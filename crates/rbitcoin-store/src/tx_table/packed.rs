@@ -346,25 +346,6 @@ impl InputRecord {
     pub fn encoded_len(&self) -> usize {
         seqsigwit_input_len_upper(self.script_sig.len(), self.witness.iter().map(|i| i.len()))
     }
-
-    /// Exact on-wire length matching [`Self::encode_into`] (for denserels layout).
-    pub fn encoded_len_exact(&self) -> usize {
-        use rbitcoin_primitives::compact_size_len;
-        let mut n = 1usize;
-        if self.sequence != u32::MAX {
-            n += 4;
-        }
-        if !self.script_sig.is_empty() {
-            n += compact_size_len(self.script_sig.len() as u64) + self.script_sig.len();
-        }
-        if !self.witness.is_empty() {
-            n += compact_size_len(self.witness.len() as u64);
-            for item in &self.witness {
-                n += compact_size_len(item.len() as u64) + item.len();
-            }
-        }
-        n
-    }
 }
 
 /// Same flags and payload as [`InputRecord::encode_into`].

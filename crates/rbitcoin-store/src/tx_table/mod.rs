@@ -555,24 +555,6 @@ impl OutputRecord {
         1 + 10 + 9 + self.script.len()
     }
 
-    /// Exact on-wire length matching [`Self::encode_into`].
-    #[inline]
-    pub fn encoded_len_exact(&self) -> usize {
-        use crate::compact::{
-            classify_script, SCRIPT_KIND_V17_OP_RETURN_PUSH, SCRIPT_KIND_V17_RAW,
-        };
-        use rbitcoin_primitives::{compact_size_len, uleb128_len};
-        let (_exp, mantissa) = amount_exp_mantissa(self.value);
-        let (kind, payload) = classify_script(&self.script);
-        let payload_len = match kind {
-            SCRIPT_KIND_V17_RAW | SCRIPT_KIND_V17_OP_RETURN_PUSH => {
-                compact_size_len(payload.len() as u64) + payload.len()
-            }
-            _ => payload.len(),
-        };
-        1 + uleb128_len(mantissa) + payload_len
-    }
-
     /// Sole-spender slot length in `spent.body`.
     pub const SPENT_SLOT_LEN: usize = 8;
 }
