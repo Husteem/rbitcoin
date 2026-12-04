@@ -2573,6 +2573,236 @@ async fn announce_restatus_waits_for_a_held_pool() {
     let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
+/// A lagged mempool announce channel while a reorg holds the pool defers the
+/// scripthash rescan to the next tick once the hold releases.
+#[tokio::test(start_paused = true)]
+async fn lagged_announce_restatus_waits_for_a_held_pool() {
+    use bitcoin::hashes::Hash;
+
+    let mut pad = held_pool_pad().await;
+    let mp = Arc::clone(&pad.mp);
+    let hold = mp.template_hold();
+    replace_block(&pad.q);
+    for i in 0u32..260 {
+        let mut txid = [0u8; 32];
+        txid[..4].copy_from_slice(&i.to_le_bytes());
+        pad.mp
+            .announce
+            .send(rbitcoin_net::tx_relay::MempoolAnnounce {
+                txid: bitcoin::Txid::from_byte_array(txid),
+                replaced: vec![],
+                replaced_scripthashes: vec![],
+                scripthashes: vec![],
+                outpoints: Default::default(),
+            })
+            .unwrap();
+    }
+    ping_then_null_push(&mut pad, hold).await;
+    let _ = std::fs::remove_dir_all(&pad.dir);
+}
+
+/// Resubscribing before reconciling on lag keeps a single concurrent announce
+/// from overwriting the oldest retained slot and trapping the session in
+/// repeated full rescans ahead of client requests.
+#[tokio::test]
+async fn lagged_announce_resubscribes_before_reconciling() {
+    use bitcoin::hashes::Hash;
+    use rbitcoin_query::ApiSurface;
+
+    let mut pad = held_pool_pad().await;
+    pad.q.set_api_read_budget(1);
+    let budget = pad.q.api_read_budget();
+    let held = budget.acquire(ApiSurface::Rpc).await;
+    let empty_ann = |i: u32| {
+        let mut txid = [0u8; 32];
+        txid[..4].copy_from_slice(&i.to_le_bytes());
+        rbitcoin_net::tx_relay::MempoolAnnounce {
+            txid: bitcoin::Txid::from_byte_array(txid),
+            replaced: vec![],
+            replaced_scripthashes: vec![],
+            scripthashes: vec![],
+            outpoints: Default::default(),
+        }
+    };
+    for i in 0u32..260 {
+        pad.mp.announce.send(empty_ann(i)).unwrap();
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while budget.waiting(ApiSurface::Electrum) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "lag reconcile never parked on api_read_budget"
+        );
+        tokio::task::yield_now().await;
+    }
+    // One more accept while the reconcile is parked would overwrite slot 0 of
+    // the full buffer and trigger `Lagged(1)` again if the receiver stayed at
+    // the stale tail.
+    pad.mp.announce.send(empty_ann(999)).unwrap();
+    drop(held);
+    let held_after = budget.acquire(ApiSurface::Rpc).await;
+    let ping = pad.call(99, "server.ping", json!([])).await;
+    assert_eq!(ping["id"], 99, "concurrent accept retriggered lag: {ping}");
+    drop(held_after);
+    let _ = std::fs::remove_dir_all(&pad.dir);
+}
+
+/// An outpoint-only lag recovery whose pool check overlaps a held pool or whose
+/// unspent status read fails `require_settled` retries on the session tick and
+/// pushes the freed status without waiting for a new block tip.
+#[cfg(debug_assertions)]
+#[tokio::test(start_paused = true)]
+async fn lagged_outpoint_rescan_retries_after_settle_refusal() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::hashes::Hash;
+    use bitcoin::script::ScriptBuf;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    use rbitcoin_query::TxApply;
+    use rbitcoin_store::{InputParent, InputRecord, OutputRecord, TxRecord};
+
+    let mut pad = pool_pad().await;
+    let mut cb1 = pad_coinbase(1, 0);
+    cb1.outputs = vec![OutputRecord::unspent(100_000, vec![0x51])];
+    let cb1_txid = cb1.tx.txid;
+    pad_block(&pad.q, 1, 0, &[cb1]);
+    let cb1_fk = pad.q.block_tx_fks(Height(1)).unwrap()[0];
+    let mut funding_txid = [0u8; 32];
+    funding_txid[0] = 0x5f;
+    let funding = TxApply {
+        tx: TxRecord {
+            txid: funding_txid,
+            version: 2,
+            locktime: 0,
+            input_count: 1,
+            output_count: 1,
+        },
+        inputs: vec![InputRecord {
+            prev_txid: cb1_txid,
+            parent: InputParent::Prevout {
+                create_fk: cb1_fk,
+                vout: 0,
+            },
+            sequence: u32::MAX,
+            script_sig: vec![],
+            witness: vec![],
+        }],
+        outputs: vec![OutputRecord::unspent(99_000, vec![0x51])],
+    };
+    pad_block(&pad.q, 2, 0, &[pad_coinbase(2, 0), funding]);
+    pad.mp.set_relay_enabled(true);
+
+    let watched_op = OutPoint {
+        txid: bitcoin::Txid::from_byte_array(funding_txid),
+        vout: 0,
+    };
+    let watched_hex = watched_op.txid.to_string();
+    let spend = |sat: u64| Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: watched_op,
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(sat),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x52]),
+        }],
+    };
+    let overflow_announce = |mp: &MempoolHub| {
+        for i in 0u32..260 {
+            let mut txid = [0u8; 32];
+            txid[..4].copy_from_slice(&i.to_le_bytes());
+            mp.announce
+                .send(rbitcoin_net::tx_relay::MempoolAnnounce {
+                    txid: bitcoin::Txid::from_byte_array(txid),
+                    replaced: vec![],
+                    replaced_scripthashes: vec![],
+                    scripthashes: vec![],
+                    outpoints: Default::default(),
+                })
+                .unwrap();
+        }
+    };
+
+    // Beat 1: lag while the pool is held defers the outpoint check until the
+    // hold drops and the tick retries, with no scripthash subs and no tip.
+    let spender_a = spend(90_000);
+    pad.mp.admit(&spender_a).expect("accept spender_a");
+    let sub = pad
+        .call(
+            1,
+            "blockchain.outpoint.subscribe",
+            json!([watched_hex.clone(), 0]),
+        )
+        .await;
+    assert_eq!(
+        sub["result"]["spending_txid"],
+        spender_a.compute_txid().to_string(),
+        "{sub}"
+    );
+    let mp = Arc::clone(&pad.mp);
+    let hold = mp.template_hold();
+    assert_eq!(pad.mp.remove_expired_roots(&[spender_a.compute_txid()]), 1);
+    overflow_announce(&pad.mp);
+    let ping = pad.call(2, "server.ping", json!([])).await;
+    assert_eq!(ping["id"], 2, "pushed while the pool was held: {ping}");
+    drop(hold);
+    tokio::time::advance(Duration::from_millis(60)).await;
+    let push = pad.read().await;
+    assert_eq!(
+        push,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "blockchain.outpoint.subscribe",
+            "params": [watched_hex.clone(), 0, {
+                "txid": watched_hex.clone(),
+                "vout": 0,
+                "spent": false,
+            }],
+        })
+    );
+
+    // Beat 2: settle generation moves mid-read inside `outpoint_status`, so
+    // `require_settled` refuses the unspent answer during lag recovery; the
+    // next tick retries and pushes the unspent status with no new tip.
+    let spender_b = spend(85_000);
+    pad.mp.admit(&spender_b).expect("accept spender_b");
+    let push = pad.read().await;
+    assert_eq!(
+        push["params"][2]["spending_txid"],
+        spender_b.compute_txid().to_string(),
+        "{push}"
+    );
+    let mp_hook = Arc::clone(&pad.mp);
+    set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::StatusSpender, move |_| {
+        drop(mp_hook.template_hold());
+        Ok(())
+    });
+    assert_eq!(pad.mp.remove_expired_roots(&[spender_b.compute_txid()]), 1);
+    overflow_announce(&pad.mp);
+    let ping = pad.call(3, "server.ping", json!([])).await;
+    assert_eq!(ping["id"], 3, "pushed despite settle refusal: {ping}");
+    tokio::time::advance(Duration::from_millis(60)).await;
+    let push = pad.read().await;
+    assert_eq!(
+        push,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "blockchain.outpoint.subscribe",
+            "params": [watched_hex.clone(), 0, {
+                "txid": watched_hex,
+                "vout": 0,
+                "spent": false,
+            }],
+        })
+    );
+
+    let _ = std::fs::remove_dir_all(&pad.dir);
+}
+
 /// An announce pushes the status of each listed outpoint the connection
 /// subscribed, on a connection with no scripthash subscription. A replaced
 /// spend frees its outpoint, so the push says unspent.
