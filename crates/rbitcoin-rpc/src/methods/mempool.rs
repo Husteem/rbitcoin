@@ -949,26 +949,23 @@ pub async fn sendrawtransaction_async(
     .expect("sendrawtransaction")
 }
 
-/// Test latch between publish and `note_unbroadcast`. Clear in production,
-/// so this returns without yielding. The wait is on the admit task: aborting
-/// the request does not cancel it.
+/// Test latch between publish and `note_unbroadcast`. Release builds return
+/// at once. The wait is on the admit task: aborting the request does not
+/// cancel it.
 async fn park_before_unbroadcast_note(mp: &MempoolHub) {
-    if !mp
-        .pause_before_unbroadcast_note
-        .load(std::sync::atomic::Ordering::Acquire)
+    #[cfg(not(debug_assertions))]
+    let _ = mp;
+    #[cfg(debug_assertions)]
     {
-        return;
+        use std::sync::atomic::Ordering;
+        if mp.pause_before_unbroadcast_note.load(Ordering::Acquire) {
+            mp.unbroadcast_note_parked.store(true, Ordering::Release);
+            while mp.pause_before_unbroadcast_note.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+            mp.unbroadcast_note_parked.store(false, Ordering::Release);
+        }
     }
-    mp.unbroadcast_note_parked
-        .store(true, std::sync::atomic::Ordering::Release);
-    while mp
-        .pause_before_unbroadcast_note
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
-        tokio::task::yield_now().await;
-    }
-    mp.unbroadcast_note_parked
-        .store(false, std::sync::atomic::Ordering::Release);
 }
 
 fn sendraw_after_accept(
