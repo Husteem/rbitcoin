@@ -4716,11 +4716,12 @@ fn template_versionbits_follow_regtest_testdummy() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Core `GetStateFor` with a start time and a timeout, as the template reports
-/// it. Block `h` is one second after its parent, so the median time past of
-/// period end 3, 7, 11 and 15 is genesis + 2, + 4, + 6 and + 10.
+/// Core `GetStateFor` with a start time, a timeout and a minimum activation
+/// height, as the template reports it. Block `h` is one second after its
+/// parent, so the median time past of period end 3, 7, 11 and 15 is
+/// genesis + 2, + 4, + 6 and + 10.
 #[test]
-fn template_versionbits_follow_start_and_timeout() {
+fn template_versionbits_follow_start_timeout_and_min_height() {
     use rbitcoin_consensus::versionbits::{DeploymentId, DeploymentStart};
     const TOP: i64 = 0x2000_0000;
     const DUMMY: i64 = 1 << 28;
@@ -4733,6 +4734,7 @@ fn template_versionbits_follow_start_and_timeout() {
     dummy.threshold = 3;
     dummy.start = DeploymentStart::Time(genesis_time + 6);
     dummy.timeout = genesis_time + 10;
+    dummy.min_activation_height = 24;
     let (ctx, dir, hub) = ctx_regtest_hub_on(params, 300_000_000);
 
     mine_versioned(&ctx, &hub, SIGNAL, 7);
@@ -4769,7 +4771,14 @@ fn template_versionbits_follow_start_and_timeout() {
     assert_eq!(locked["vbavailable"], json!({"testdummy": 28}));
 
     mine_versioned(&ctx, &hub, QUIET, 4);
+    let held = bip9_template(&ctx);
+    assert_eq!(held["height"], 20);
+    assert_eq!(held["version"], TOP | DUMMY, "LOCKED_IN below height 24: {held}");
+    assert_eq!(held["rules"], json!(["csv", "!segwit", "taproot"]));
+
+    mine_versioned(&ctx, &hub, QUIET, 4);
     let active = bip9_template(&ctx);
+    assert_eq!(active["height"], 24);
     assert_eq!(active["version"], TOP, "{active}");
     assert_eq!(active["rules"], json!(["csv", "!segwit", "taproot", "testdummy"]));
     let _ = std::fs::remove_dir_all(&dir);

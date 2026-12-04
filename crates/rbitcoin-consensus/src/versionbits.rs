@@ -86,7 +86,9 @@ pub fn next_state(
         ThresholdState::Defined if end.median_time_past >= start => ThresholdState::Started,
         ThresholdState::Started if end.signals >= dep.threshold => ThresholdState::LockedIn,
         ThresholdState::Started if end.median_time_past >= dep.timeout => ThresholdState::Failed,
-        ThresholdState::LockedIn => ThresholdState::Active,
+        ThresholdState::LockedIn if end.height + 1 >= dep.min_activation_height => {
+            ThresholdState::Active
+        }
         other => other,
     }
 }
