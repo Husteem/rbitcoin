@@ -1909,7 +1909,6 @@ impl SettleGate {
         if self.gave_up_on.load(Ordering::SeqCst) == gen {
             return gen;
         }
-        #[allow(clippy::collapsible_if)]
         if crate::reactor::on_tokio_worker() {
             if !crate::reactor::in_blocking_region() {
                 return gen;
@@ -3151,7 +3150,6 @@ impl MempoolHub {
                 // Still-unconfirmed parents are mempool dependencies, not chain
                 // outputs. A parent this call already knows is confirmed is on
                 // chain even while it sits in the pool, so its output may be spent.
-                #[allow(clippy::collapsible_if)]
                 if g.graph.contains(&op.txid) {
                     if !confirmed_resident.contains(&op.txid) {
                         continue;
@@ -4675,7 +4673,6 @@ impl MempoolHub {
             // Core `fRejectedParents`: a child of a rejected parent is rejected
             // by txid too. A consensus-invalid parent makes the child
             // `MissingPrevout` here rather than an orphan.
-            #[allow(clippy::collapsible_if)]
             if matches!(e, AcceptError::MissingPrevout(_)) {
                 if tx
                     .input
@@ -6560,7 +6557,6 @@ impl MempoolHub {
         if let Ok(mut g) = self.inner.try_write() {
             return Some(f(&mut g));
         }
-        #[allow(clippy::collapsible_if)]
         if crate::reactor::on_tokio_worker() {
             if !crate::reactor::in_blocking_region() {
                 return None;
@@ -7511,7 +7507,6 @@ impl MempoolHub {
             extra.insert(w);
             let sid = sid_of(tx);
             if needed.contains(&sid) {
-                #[allow(clippy::collapsible_if)]
                 if !fill.mempool.contains(&w) {
                     if !fill.orphan.contains(&w) {
                         fill.extra.insert(w);
@@ -8415,7 +8410,6 @@ impl MempoolHub {
         const JITTER_SECS: u64 = 300;
         let now = self.relay_now_secs();
         let due = self.unbroadcast_reattempt_at.load(Ordering::Relaxed);
-        #[allow(clippy::collapsible_if)]
         if due != 0 {
             if now < due {
                 return;
