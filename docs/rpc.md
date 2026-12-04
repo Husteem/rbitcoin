@@ -637,10 +637,12 @@ or /16 (IPv6) is refused.
   records a loopback peer.
 - **Overlay identities.** An onion/I2P ban is enforced before an outbound
   dial to that identity and against live outbound sessions to it. An
-  inbound connection from a Tor/I2P peer arrives through the local proxy
-  and is seen as a loopback connection, so an overlay ban cannot match it
-  at accept; banning the proxy's loopback address instead would ban every
-  overlay peer at once.
+  inbound connection from a Tor peer arrives through the local proxy and
+  is seen as a loopback connection, so an onion ban cannot match it at
+  accept; banning the proxy's loopback address instead would ban every
+  Tor peer at once. A native inbound I2P connection is matched by its
+  destination: a ban of that destination refuses it at accept, and a ban
+  of `127.0.0.1` does not.
 - **Hostnames.** A session dialed by hostname is matched against IP bans
   by the address the name resolves to when the node resolves it itself
   (a direct dial): the dial is refused before the handshake and a later
