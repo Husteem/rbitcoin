@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use rbitcoin_consensus::versionbits::{
-    signals, Deployment, DeploymentId, DeploymentStart, ThresholdState, VERSIONBITS_TOP_BITS,
+    next_state, signals, Deployment, DeploymentId, DeploymentStart, PeriodEnd, ThresholdState,
+    VERSIONBITS_TOP_BITS,
 };
 use rbitcoin_consensus::ChainParams;
-use rbitcoin_primitives::Height;
+use rbitcoin_primitives::{median_time_past_times, Height, MedianWindow};
 use rbitcoin_store::{HeaderRecord, StoreError};
 
 use crate::{Query, QueryError};
@@ -78,9 +79,9 @@ impl Query {
         dep: &Deployment,
         tip: Height,
     ) -> Result<ThresholdState, QueryError> {
-        if dep.start == DeploymentStart::NeverActive {
+        let DeploymentStart::Time(start) = dep.start else {
             return Ok(ThresholdState::Failed);
-        }
+        };
         let next = tip.0.saturating_add(1);
         let period_start = next - next % dep.period;
         if period_start == 0 {
@@ -97,8 +98,21 @@ impl Query {
                 state = known;
                 break;
             }
+            let median_time_past = self.median_time_past_through(&end, end_height)?;
+            if median_time_past < start {
+                self.versionbits
+                    .insert(id, end.hash, ThresholdState::Defined);
+                break;
+            }
             let (signals, prev_end) = self.period_signals(dep, &end, end_height)?;
-            uncached.push((end.hash, signals));
+            uncached.push((
+                end.hash,
+                PeriodEnd {
+                    height: end_height,
+                    median_time_past,
+                    signals,
+                },
+            ));
             match prev_end {
                 Some(prev) => {
                     end = prev;
@@ -107,17 +121,28 @@ impl Query {
                 None => break,
             }
         }
-        for (hash, signals) in uncached.into_iter().rev() {
-            state = match state {
-                // Start time 0: every median time past is at or after it.
-                ThresholdState::Defined => ThresholdState::Started,
-                ThresholdState::Started if signals >= dep.threshold => ThresholdState::LockedIn,
-                ThresholdState::LockedIn => ThresholdState::Active,
-                other => other,
-            };
+        for (hash, end) in uncached.into_iter().rev() {
+            state = next_state(dep, start, state, &end);
             self.versionbits.insert(id, hash, state);
         }
         Ok(state)
+    }
+
+    /// Core `GetMedianTimePast` of `end`, read through `prev_fk` like
+    /// [`Self::period_signals`].
+    fn median_time_past_through(
+        &self,
+        end: &HeaderRecord,
+        end_height: u32,
+    ) -> Result<i64, QueryError> {
+        let mut times = vec![end.timestamp];
+        let mut rec = end.clone();
+        for _ in 0..end_height.min(10) {
+            rec = self.store.get_header(rec.prev_fk)?;
+            times.push(rec.timestamp);
+        }
+        let window = MedianWindow::new(&times).map_err(StoreError::Corrupt)?;
+        Ok(i64::from(median_time_past_times(window)))
     }
 
     /// Core `VersionBitsConditionChecker::Condition` count over the period

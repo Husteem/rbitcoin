@@ -4716,6 +4716,65 @@ fn template_versionbits_follow_regtest_testdummy() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Core `GetStateFor` with a start time and a timeout, as the template reports
+/// it. Block `h` is one second after its parent, so the median time past of
+/// period end 3, 7, 11 and 15 is genesis + 2, + 4, + 6 and + 10.
+#[test]
+fn template_versionbits_follow_start_and_timeout() {
+    use rbitcoin_consensus::versionbits::{DeploymentId, DeploymentStart};
+    const TOP: i64 = 0x2000_0000;
+    const DUMMY: i64 = 1 << 28;
+    const SIGNAL: i32 = (TOP | DUMMY) as i32;
+    const QUIET: i32 = TOP as i32;
+    let mut params = rbitcoin_consensus::ChainParams::regtest();
+    let genesis_time = i64::from(rbitcoin_consensus::genesis_block(&params).header.time);
+    let dummy = params.deployments.get_mut(DeploymentId::TestDummy);
+    dummy.period = 4;
+    dummy.threshold = 3;
+    dummy.start = DeploymentStart::Time(genesis_time + 6);
+    dummy.timeout = genesis_time + 10;
+    let (ctx, dir, hub) = ctx_regtest_hub_on(params, 300_000_000);
+
+    mine_versioned(&ctx, &hub, SIGNAL, 7);
+    let defined = bip9_template(&ctx);
+    assert_eq!(defined["version"], TOP, "before the start: {defined}");
+    assert_eq!(defined["vbavailable"], json!({}));
+
+    mine_versioned(&ctx, &hub, QUIET, 4);
+    let started = bip9_template(&ctx);
+    assert_eq!(started["version"], TOP | DUMMY, "{started}");
+    assert_eq!(started["vbavailable"], json!({"testdummy": 28}));
+
+    mine_versioned(&ctx, &hub, SIGNAL, 1);
+    let period_first = best_hash(&ctx);
+    mine_versioned(&ctx, &hub, SIGNAL, 1);
+    mine_versioned(&ctx, &hub, QUIET, 2);
+    let failed = bip9_template(&ctx);
+    assert_eq!(failed["height"], 16);
+    assert_eq!(failed["version"], TOP, "2 of 3 signals at the timeout: {failed}");
+    assert_eq!(failed["vbavailable"], json!({}));
+    hub.set_block_version(1337);
+    assert_eq!(bip9_template(&ctx)["version"], 1337, "FAILED sets no bit");
+    hub.set_block_version(0);
+
+    mine_versioned(&ctx, &hub, SIGNAL, 4);
+    assert_eq!(bip9_template(&ctx)["version"], TOP, "FAILED is final");
+
+    dispatch(&ctx, "invalidateblock", vec![period_first]).unwrap();
+    mine_versioned(&ctx, &hub, QUIET, 1);
+    mine_versioned(&ctx, &hub, SIGNAL, 3);
+    let locked = bip9_template(&ctx);
+    assert_eq!(locked["height"], 16);
+    assert_eq!(locked["version"], TOP | DUMMY, "the count wins at the timeout: {locked}");
+    assert_eq!(locked["vbavailable"], json!({"testdummy": 28}));
+
+    mine_versioned(&ctx, &hub, QUIET, 4);
+    let active = bip9_template(&ctx);
+    assert_eq!(active["version"], TOP, "{active}");
+    assert_eq!(active["rules"], json!(["csv", "!segwit", "taproot", "testdummy"]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Core `fPreSegWit`: before segwit the template drops `!segwit`/`taproot`
 /// and the weight limit, and counts legacy sigops. Core 32 keeps the witness
 /// commitment. The mature pad is read with segwit at height 103.

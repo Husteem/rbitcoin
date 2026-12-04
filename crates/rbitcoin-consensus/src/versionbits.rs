@@ -63,6 +63,34 @@ impl Deployment {
     }
 }
 
+/// The facts about one period's last block that decide the next period's
+/// state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeriodEnd {
+    pub height: u32,
+    pub median_time_past: i64,
+    /// Blocks of the period that signal the deployment's bit.
+    pub signals: u32,
+}
+
+/// Core `GetStateFor`'s step from one period's state to the next, for a
+/// deployment that starts at median time past `start`.
+#[must_use]
+pub fn next_state(
+    dep: &Deployment,
+    start: i64,
+    state: ThresholdState,
+    end: &PeriodEnd,
+) -> ThresholdState {
+    match state {
+        ThresholdState::Defined if end.median_time_past >= start => ThresholdState::Started,
+        ThresholdState::Started if end.signals >= dep.threshold => ThresholdState::LockedIn,
+        ThresholdState::Started if end.median_time_past >= dep.timeout => ThresholdState::Failed,
+        ThresholdState::LockedIn => ThresholdState::Active,
+        other => other,
+    }
+}
+
 /// Core `Consensus::DeploymentPos`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DeploymentId {
