@@ -18,6 +18,13 @@ use serde_json::{json, Value};
 use super::{dispatch, generated_coinbase_value, named};
 
 const MOD_SUB: u64 = 1_103_717;
+
+#[test]
+fn txout_code_puts_coinbase_in_the_low_bit() {
+    assert_eq!(rbitcoin_rpc::txoutset::txout_code(5, true), (5 << 1) + 1);
+    assert_eq!(rbitcoin_rpc::txoutset::txout_code(5, false), 5 << 1);
+    assert_eq!(rbitcoin_rpc::txoutset::txout_code(0, true), 1);
+}
 const LIMBS: usize = 48;
 
 #[derive(Clone)]
@@ -289,7 +296,7 @@ fn serialize_coin(c: &OracleCoin) -> Vec<u8> {
     let mut out = Vec::with_capacity(50 + c.script.len());
     out.extend_from_slice(&c.txid);
     out.extend_from_slice(&c.vout.to_le_bytes());
-    let code = (c.height << 1) | u32::from(c.coinbase);
+    let code = rbitcoin_rpc::txoutset::txout_code(c.height, c.coinbase);
     out.extend_from_slice(&code.to_le_bytes());
     out.extend_from_slice(&c.value.to_le_bytes());
     write_compact(&mut out, c.script.len() as u64);

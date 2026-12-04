@@ -21,6 +21,16 @@ use rbitcoin_store::hashhead::HeadScale;
 use rbitcoin_store::tx_table::*;
 use std::io::{Seek, Write};
 
+#[test]
+fn pack_spent_field_keeps_vin_above_the_fk() {
+    let packed = pack_spent_field(Fk(0x11_22_33), 0x0102).unwrap();
+    assert_eq!(packed, 0x11_22_33 + (0x0102u64 << 40));
+    assert_eq!(
+        unpack_spent_field(packed).unwrap(),
+        (Fk(0x11_22_33), 0x0102)
+    );
+}
+
 fn tempfile_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "rbitcoin-tx-{name}-{}",

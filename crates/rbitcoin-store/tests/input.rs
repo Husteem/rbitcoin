@@ -68,6 +68,19 @@ fn truncate_to_count_equal_and_grow() {
 }
 
 #[test]
+fn unpack_keeps_each_vout_byte() {
+    let mut b = [0u8; 8];
+    b[0] = 1;
+    b[5] = 0x03;
+    b[6] = 0x02;
+    b[7] = 0x01;
+    let edge = InputEdge::unpack(b).unwrap();
+    assert_eq!(edge.parent, Fk(1));
+    assert_eq!(edge.vout, 0x01_02_03);
+    assert_eq!(edge.pack().unwrap(), b);
+}
+
+#[test]
 fn roundtrip_coinbase_and_parents_across_reopen() {
     let dir = TempDir::labeled("input-rt").unwrap();
     let t = Input::create(dir.path()).unwrap();

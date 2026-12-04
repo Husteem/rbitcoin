@@ -19,6 +19,7 @@
 use crate::error::StoreError;
 use crate::io_handle::IoHandle;
 use crate::io_session_pool::PoolEngine;
+use rbitcoin_primitives::DisjointBits;
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -1216,7 +1217,8 @@ pub const KIND_TXOUTSET: u8 = 18;
 /// Used by multi-stage io_uring machines (head resolve, spend annotate, bulk).
 #[inline]
 pub fn pack_ud(kind: u8, epoch: u16, slot: u32) -> u64 {
-    ((kind as u64) << 56) | ((epoch as u64) << 40) | (slot as u64)
+    let slot_epoch = DisjointBits::place_above(u64::from(slot), u64::from(epoch), 40);
+    DisjointBits::place_above(slot_epoch, u64::from(kind), 56)
 }
 
 /// Unpack [`pack_ud`].

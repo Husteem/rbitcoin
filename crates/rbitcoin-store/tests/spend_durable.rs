@@ -327,6 +327,8 @@ fn stale_annotate_clear_keeps_a_later_note() {
     let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
     let old = s.note_spend_annotate_pending(5);
     let newer = s.note_spend_annotate_pending(5);
+    assert_eq!(old, 6 + (1u64 << 32));
+    assert_eq!(newer, 6 + (2u64 << 32));
     assert_ne!(old, newer);
     s.clear_spend_annotate_pending(old);
     assert_eq!(s.spend_annotate_pending(), Some(5));

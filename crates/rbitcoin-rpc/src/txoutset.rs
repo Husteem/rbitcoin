@@ -10,7 +10,7 @@ use bitcoin::hashes::{sha256, Hash};
 use bitcoin::BlockHash;
 use rbitcoin_consensus::script_pool;
 use rbitcoin_consensus::ChainParams;
-use rbitcoin_primitives::{Fk, Height};
+use rbitcoin_primitives::{DisjointBits, Fk, Height};
 use rbitcoin_store::StoreError;
 use std::sync::mpsc;
 
@@ -318,7 +318,13 @@ fn write_compact(out: &mut Vec<u8>, n: u64) {
     }
 }
 
-/// Core `TxOutSer`: internal txid, vout, `(height << 1) | coinbase`, then `CTxOut`.
+/// Core `TxOutSer` code: height in bits 1.., coinbase in bit 0.
+#[doc(hidden)]
+pub fn txout_code(height: u32, coinbase: bool) -> u32 {
+    DisjointBits::place_above(u64::from(coinbase), u64::from(height), 1) as u32
+}
+
+/// Core `TxOutSer`: internal txid, vout, [`txout_code`], then `CTxOut`.
 fn write_coin(
     out: &mut Vec<u8>,
     txid: &[u8; 32],
@@ -330,7 +336,7 @@ fn write_coin(
 ) {
     out.extend_from_slice(txid);
     out.extend_from_slice(&vout.to_le_bytes());
-    let code = (height << 1) | u32::from(coinbase);
+    let code = txout_code(height, coinbase);
     out.extend_from_slice(&code.to_le_bytes());
     out.extend_from_slice(&value.to_le_bytes());
     write_compact(out, script.len() as u64);

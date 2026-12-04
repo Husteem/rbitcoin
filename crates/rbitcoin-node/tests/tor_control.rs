@@ -482,6 +482,8 @@ fn hex32_and_escape_quoted_neighborhood() {
     .unwrap();
     assert_eq!(a[0], 0xa0);
     assert_eq!(a[31], 0x0a);
+    let both = hex32(&"ff".repeat(32), "nonce").unwrap();
+    assert!(both.iter().all(|b| *b == 0xff));
     assert_eq!(escape_quoted(r#"pw"x\y"#), r#"pw\"x\\y"#);
     assert_eq!(escape_quoted("plain"), "plain");
 }

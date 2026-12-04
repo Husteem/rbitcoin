@@ -206,7 +206,7 @@ use bitcoin::{
     Amount, Block, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
     TxMerkleNode, TxOut, Witness,
 };
-use rbitcoin_primitives::{Fk, Height};
+use rbitcoin_primitives::{DisjointBits, Fk, Height};
 
 use rbitcoin_store::durability::Durable as _;
 #[cfg(debug_assertions)]
@@ -3396,6 +3396,12 @@ pub struct BlockQueueOffer {
     pub queue_id: u64,
 }
 
+/// Generation in the high 32 bits, height in the low 32.
+#[doc(hidden)]
+pub fn lookup_taken_word(gen: u32, hi: u32) -> u64 {
+    DisjointBits::place_above(u64::from(hi), u64::from(gen), 32)
+}
+
 impl Query {
     /// True if this outpoint is spent on the **best chain** (durable confirmed-strong).
     ///
@@ -3540,14 +3546,14 @@ impl Query {
             self.lookup_taken
                 .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |cur| {
                     let gen = ((cur >> 32) as u32).wrapping_add(1);
-                    Some((u64::from(gen) << 32) | lo)
+                    Some(lookup_taken_word(gen, lo as u32))
                 });
     }
 
     /// Lookup took `hi` off the BQ in a wave selected at generation `gen`.
     /// Returns false, leaving the mark, when a re-arm came in between.
     pub fn advance_lookup_taken_hi(&self, gen: u32, hi: u32) -> bool {
-        let next = (u64::from(gen) << 32) | u64::from(hi);
+        let next = lookup_taken_word(gen, hi);
         self.lookup_taken
             .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |cur| {
                 ((cur >> 32) as u32 == gen).then_some(next)

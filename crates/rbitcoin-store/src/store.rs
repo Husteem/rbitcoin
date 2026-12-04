@@ -7,7 +7,9 @@ use crate::point_table::{self, PointRecord};
 use crate::scripthash::ScriptHashTable;
 use crate::spender_table::SpenderTable;
 use crate::tx_table::{InputRecord, OutputRecord, TxRecord, TxTable};
-use rbitcoin_primitives::{schema_file_openable, Fk, Height, SCHEMA_VERSION, STORE_MAGIC};
+use rbitcoin_primitives::{
+    schema_file_openable, DisjointBits, Fk, Height, SCHEMA_VERSION, STORE_MAGIC,
+};
 use std::path::{Path, PathBuf};
 
 /// Drop strong bits whose create is not on the best chain at or below `limit`.
@@ -2579,7 +2581,7 @@ impl Store {
                 if gen == 0 {
                     gen = 1;
                 }
-                let next = (gen << 32) | new_h;
+                let next = DisjointBits::place_above(new_h, gen, 32);
                 (next != cur).then_some(next)
             })
             .map_or(0, |prev| {
@@ -2589,7 +2591,7 @@ impl Store {
                 if gen == 0 {
                     gen = 1;
                 }
-                let next = (gen << 32) | new_h;
+                let next = DisjointBits::place_above(new_h, gen, 32);
                 if next == prev {
                     prev
                 } else {

@@ -81,6 +81,12 @@ fn pack_ud_kinds_are_unique_and_do_not_alias() {
     );
     let (k, e, s) = unpack_ud(write);
     assert_eq!((k, e, s), (KIND_BULK_PWRITE, 1, 5));
+    let full = pack_ud(0xff, u16::MAX, u32::MAX);
+    assert_eq!(
+        full,
+        u64::from(u32::MAX) + (u64::from(u16::MAX) << 40) + (0xffu64 << 56)
+    );
+    assert_eq!(unpack_ud(full), (0xff, u16::MAX, u32::MAX));
 }
 
 #[test]

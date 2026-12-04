@@ -3,6 +3,14 @@
 //! Unix: raw fd. Windows: `HANDLE`. The session never closes the handle.
 
 use crate::durability::Durable;
+use rbitcoin_primitives::DisjointBits;
+
+/// Windows overlapped `hEvent` with the low bit set, so a completion port
+/// does not queue the packet. An event that already has the bit stays set.
+#[doc(hidden)]
+pub fn overlapped_skip_queue_event(event: usize) -> usize {
+    DisjointBits::place_above(1, (event as u64) >> 1, 1) as usize
+}
 
 /// Borrowed OS handle for one positional pread/pwrite. Copy, not an owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -812,7 +820,7 @@ pub fn win_xfer(handle: isize, offset: u64, ptr: *mut u8, len: usize, write: boo
             internal_high: 0,
             off: offset as u32,
             off_high: (offset >> 32) as u32,
-            event: ((event as usize) | 1) as *mut core::ffi::c_void,
+            event: overlapped_skip_queue_event(event as usize) as *mut core::ffi::c_void,
         };
         let mut got: u32 = 0;
         let h = handle as *mut core::ffi::c_void;
