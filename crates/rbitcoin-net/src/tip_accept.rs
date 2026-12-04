@@ -94,6 +94,7 @@ pub fn wait_idle() {
     let i = inflight();
     let mut g = i.mu.lock().unwrap_or_else(|e| e.into_inner());
     while i.n.load(Ordering::SeqCst) > 0 {
+        #[cfg(debug_assertions)]
         note_wait_seen();
         g = i.cv.wait(g).unwrap_or_else(|e| e.into_inner());
     }
@@ -127,6 +128,7 @@ pub fn wait_current_job() {
     let mut g = i.mu.lock().unwrap_or_else(|e| e.into_inner());
     let snapshot = i.gen.load(Ordering::SeqCst);
     while i.n.load(Ordering::SeqCst) > 0 && i.gen.load(Ordering::SeqCst) == snapshot {
+        #[cfg(debug_assertions)]
         note_wait_seen();
         g = i.cv.wait(g).unwrap_or_else(|e| e.into_inner());
     }
@@ -615,6 +617,7 @@ pub fn wait_seen_from(
     false
 }
 
+#[cfg(debug_assertions)]
 fn note_wait_seen() {
     let id = thread::current().id();
     let mut subs = wait_seen_subs().lock().unwrap_or_else(|e| e.into_inner());
@@ -658,6 +661,7 @@ pub fn send_parked_notify() -> &'static tokio::sync::Notify {
 
 /// `notify_waiters` stores no permit, so a park with no listener does not
 /// fire a listener created later.
+#[cfg(debug_assertions)]
 fn note_send_parked() {
     send_parked().notify_waiters();
 }
@@ -844,6 +848,7 @@ pub async fn run_on_tip_accept_async<R: Send + 'static>(
             PollEnqueue::Full(j) => job = j,
         }
         FULL_QUEUE_SPINS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(debug_assertions)]
         note_send_parked();
         notified.await;
     }

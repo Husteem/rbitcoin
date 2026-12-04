@@ -1487,6 +1487,7 @@ fn generate_over_cap_leaves_the_pool() {
 /// The block that holds the pool transactions can be accepted while a later
 /// block in the same `generate` fails. Those txids have to be gone already:
 /// the next `generate` would select them again and could not connect them.
+#[cfg(debug_assertions)]
 #[test]
 fn generate_later_block_failure_still_drops_the_mined_tx() {
     let (mut ctx, dir, hub) = ctx_from_mature_pad_relay(300_000_000, false);
@@ -8829,6 +8830,7 @@ fn generateblock_mine_leaves_the_last_assembly() {
 /// Each block of `generate` records its own assembly, so a request that
 /// fails after its first block still reports that block. A `generateblock`
 /// with a bad `submit` assembles nothing.
+#[cfg(debug_assertions)]
 #[test]
 fn getmininginfo_assembly_is_per_block() {
     let (ctx, dir, hub) = ctx_from_mature_pad(300_000_000);
@@ -8889,6 +8891,7 @@ fn http_generateblock_reports_missing_inputs() {
 
 /// `generate` on the request task is an active command until it returns, so
 /// shutdown waits for it.
+#[cfg(debug_assertions)]
 #[test]
 fn request_task_generate_is_an_active_command() {
     let (ctx, dir, hub) = ctx_from_mature_pad(300_000_000);
@@ -8942,6 +8945,7 @@ fn request_task_generate_is_an_active_command() {
 /// Two HTTP `generate` calls must not both copy the same pool transaction.
 /// The first parks after accept and before `commit_generated_txids`, still
 /// holding `generate_lock`. The second waits there, then mines what remains.
+#[cfg(debug_assertions)]
 #[test]
 fn overlapping_generate_mines_the_pool_tx_once() {
     let (ctx, dir, hub) = ctx_from_mature_pad(300_000_000);
@@ -9020,6 +9024,7 @@ fn overlapping_generate_mines_the_pool_tx_once() {
 /// Aborting the request after the tx is published still records it
 /// unbroadcast. The note shares the admit task. The latch holds that task
 /// between publish and the note, so the abort is the thing under test.
+#[cfg(debug_assertions)]
 #[test]
 fn dropped_sendraw_still_notes_unbroadcast() {
     let (ctx, dir, _hub) = ctx_from_mature_pad(300_000_000);
@@ -9085,6 +9090,7 @@ fn dropped_sendraw_still_notes_unbroadcast() {
 
 /// A peer getdata in the publish-to-note window already has the tx.
 /// `note_unbroadcast` must not put it back (`mempool_packages.py`).
+#[cfg(debug_assertions)]
 #[test]
 fn getdata_before_unbroadcast_note_stays_broadcast() {
     let (ctx, dir, _hub) = ctx_from_mature_pad(300_000_000);
@@ -9132,6 +9138,7 @@ fn getdata_before_unbroadcast_note_stays_broadcast() {
 }
 
 /// Same drop as `dropped_sendraw_still_notes_unbroadcast` for one package member.
+#[cfg(debug_assertions)]
 #[test]
 fn dropped_submitpackage_still_notes_unbroadcast() {
     let (ctx, dir, _hub) = ctx_from_mature_pad(300_000_000);

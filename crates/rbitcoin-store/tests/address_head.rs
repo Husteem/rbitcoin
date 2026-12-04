@@ -865,6 +865,13 @@ fn insert_rejects_a_null_or_wide_fk() {
     };
     assert_eq!(load_ratio(10, 0), 0.0);
     assert_eq!((100_f64 * HEAD_LOAD_START).floor() as u64, 80);
+}
+
+/// A thread's `tx.head` width wins over the scale default. An out-of-range
+/// width is ignored.
+#[cfg(debug_assertions)]
+#[test]
+fn tx_head_bits_override_wins_over_scale() {
     with_tx_head_bits("999", || {
         assert_eq!(bits_for_scale(HeadScale::Tiny), TINY_BITS);
         assert_eq!(bits_for_scale(HeadScale::Mainnet), MAINNET_BITS);
@@ -900,6 +907,7 @@ fn tx_head_bits_env_does_not_change_scale() {
 }
 
 /// One thread's head-width choice must not change another thread's scale default.
+#[cfg(debug_assertions)]
 #[test]
 fn tx_head_bits_on_one_thread_leaves_the_other_at_scale() {
     use std::sync::mpsc;

@@ -1539,9 +1539,11 @@ pub struct MempoolHub {
     unbroadcast_reattempt_at: AtomicU64,
     /// Test latch. Async admits park before `note_unbroadcast` while this is set.
     /// Production leaves it clear. Each hub has its own latch.
+    #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub pause_before_unbroadcast_note: AtomicBool,
     /// Set while an async admit is parked on [`Self::pause_before_unbroadcast_note`].
+    #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub unbroadcast_note_parked: AtomicBool,
     /// Test latch. A package or 1p1c pair parks right after it commits a
@@ -2118,7 +2120,9 @@ impl MempoolHub {
                 early: HashSet::new(),
             }),
             unbroadcast_reattempt_at: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
             pause_before_unbroadcast_note: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
             unbroadcast_note_parked: AtomicBool::new(false),
             #[cfg(debug_assertions)]
             pause_after_tentative_commit: AtomicBool::new(false),

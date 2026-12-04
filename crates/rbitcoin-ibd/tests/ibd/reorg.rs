@@ -440,6 +440,7 @@ fn consider_disconnected_from_work_path_without_resume_seed() {
 /// is planted, so the path's next height names no fork. Its stored tip is
 /// where the rewind walks back from. A walk tip that is not stored is not,
 /// and once the path is planted a second pass does not rewind again.
+#[cfg(debug_assertions)]
 #[test]
 fn a_walk_candidate_forked_below_the_tip_is_rewound_to() {
     let (dir, hub) = tmp_hub();
@@ -488,7 +489,9 @@ fn a_walk_candidate_forked_below_the_tip_is_rewound_to() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(debug_assertions)]
 struct ClearRewindHook;
+#[cfg(debug_assertions)]
 impl Drop for ClearRewindHook {
     fn drop(&mut self) {
         arm_after_header_rewind_prepare_for_test(None);
@@ -533,6 +536,7 @@ fn commit_deeper_fork_after_prepare() {
 
 /// The coordinator prepared a rewind to L1. The header thread then rewound
 /// to genesis and committed that fork. The prepared L1 commit must not run.
+#[cfg(debug_assertions)]
 #[test]
 fn stale_heavier_rewind_does_not_commit_after_the_tip_moves() {
     let _serial = AFTER_LOCK.lock().unwrap_or_else(|err| err.into_inner());
@@ -590,7 +594,9 @@ fn stale_heavier_rewind_does_not_commit_after_the_tip_moves() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(debug_assertions)]
 struct ClearBeforeRewindHook;
+#[cfg(debug_assertions)]
 impl Drop for ClearBeforeRewindHook {
     fn drop(&mut self) {
         arm_before_header_rewind_prepare_for_test(None);
@@ -651,6 +657,7 @@ fn lower_confirmed_tip_after_select() {
 /// tip past the fork before the rewind could run, so the rewind would
 /// disconnect a confirmed chain that is now the heavier one. The tip must
 /// stay, and the fork waits for the next selection against the new tip.
+#[cfg(debug_assertions)]
 #[test]
 fn an_off_lock_rewind_selected_against_an_older_tip_is_skipped() {
     let _serial = BEFORE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
@@ -705,6 +712,7 @@ fn an_off_lock_rewind_selected_against_an_older_tip_is_skipped() {
 /// The pass under `shared` selects and prepares in one call, but confirm does
 /// not take that lock. An extension that lands during its walk leaves the
 /// same stale selection, so the tip guard covers this path too.
+#[cfg(debug_assertions)]
 #[test]
 fn an_under_lock_rewind_selected_against_an_older_tip_is_skipped() {
     let _serial = BEFORE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
@@ -753,6 +761,7 @@ fn an_under_lock_rewind_selected_against_an_older_tip_is_skipped() {
 /// A concurrent rewind can lower the tip onto the fork's LCA while the
 /// selection walks, so the path reads as a plant. A plant is not a rewind:
 /// it never reaches the commit, so a busy commit cannot stall or commit it.
+#[cfg(debug_assertions)]
 #[test]
 fn a_plant_selected_against_an_older_tip_is_skipped() {
     let _before = BEFORE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
@@ -799,6 +808,7 @@ fn a_plant_selected_against_an_older_tip_is_skipped() {
 
 /// A child of the tip is a plant, not a rewrite of the path above it. The
 /// commit is free; apply still leaves it for confirm.
+#[cfg(debug_assertions)]
 #[test]
 fn a_plant_with_a_free_commit_is_not_committed() {
     let (dir, hub) = tmp_hub();
@@ -833,7 +843,9 @@ static AFTER_BLOCKS: Mutex<Option<Vec<Block>>> = Mutex::new(None);
 static AFTER_HOLD_HUB: Mutex<Option<Arc<ChainHub>>> = Mutex::new(None);
 static AFTER_RAN: AtomicBool = AtomicBool::new(false);
 
+#[cfg(debug_assertions)]
 struct ClearAfterRewindHook;
+#[cfg(debug_assertions)]
 impl Drop for ClearAfterRewindHook {
     fn drop(&mut self) {
         arm_after_header_rewind_prepare_for_test(None);
@@ -867,6 +879,7 @@ fn extend_tip_after_prepare() {
 /// state while the tip commit is down. Confirm can extend from the LCA in
 /// that gap. The commit must recheck the tip under the commit, or it clears
 /// the path and moves `lookup_taken_hi` back to an LCA the chain has left.
+#[cfg(debug_assertions)]
 #[test]
 fn an_under_lock_commit_selected_against_an_older_tip_is_skipped() {
     let _serial = AFTER_LOCK.lock().unwrap_or_else(|err| err.into_inner());
@@ -939,6 +952,7 @@ fn hold_commit_after_prepare() {
 /// the store tip at the LCA and the work state on the old path; the next pass
 /// plants where it should rewind, so `note_rewind` never runs. The state
 /// commit must wait for the commit and finish.
+#[cfg(debug_assertions)]
 #[test]
 fn an_under_lock_commit_survives_a_busy_tip_commit() {
     let _serial = AFTER_LOCK.lock().unwrap_or_else(|err| err.into_inner());
@@ -974,6 +988,7 @@ fn an_under_lock_commit_survives_a_busy_tip_commit() {
 
 /// The off-lock caller has the same rule: once its prepare disconnected, a
 /// busy commit delays the state commit rather than dropping it.
+#[cfg(debug_assertions)]
 #[test]
 fn an_off_lock_commit_survives_a_busy_tip_commit() {
     let _serial = AFTER_LOCK.lock().unwrap_or_else(|err| err.into_inner());
