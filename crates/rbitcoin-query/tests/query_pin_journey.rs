@@ -352,6 +352,49 @@ fn seqsigwit_pin_migrates_a_clear_window_after_the_stem_cut() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A tiny query whose `store.secret` starts with zero. That is the value
+/// that makes a one-byte coinbase script read the same clear and
+/// secret-encoded, so a legacy-window fixture has to outgrow it.
+fn temp_query_with_zero_secret(label: &str) -> (rbitcoin_query::testutil::TempDir, Query) {
+    let dir = rbitcoin_query::testutil::TempDir::labeled(label).expect("create temp dir");
+    drop(Query::open_or_create_tiny(dir.path()).expect("create store"));
+    let mut secret = [0x5au8; 32];
+    secret[0] = 0;
+    std::fs::write(
+        rbitcoin_store::store_secret::secret_path(dir.path()),
+        secret,
+    )
+    .expect("write store.secret");
+    let q = Query::open_or_create_tiny(dir.path()).expect("reopen store");
+    assert_eq!(q.store().txs.store_secret().as_bytes()[0], 0);
+    (dir, q)
+}
+
+/// The fixture coinbase script spans the secret cycle, so a clear legacy
+/// window still picks the clear reading when the first secret byte is zero.
+#[test]
+fn seqsigwit_pin_migrates_a_clear_window_with_a_zero_first_secret_byte() {
+    let (dir, q) = temp_query_with_zero_secret("pin-migrate-clear-zero");
+    let witness: &[u8] = b"clear-window-witness";
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 8, witness, &mut hashes);
+    let height = 7u32;
+    write_clear_legacy_bin(&q, height);
+    q.store().txs.cut_seqsigwit_stem_to_header().unwrap();
+    assert_eq!(q.store().txs.seqsigwit_loc.count(), 0);
+    q.persist_pruneheight(height - 1).unwrap();
+    q.store().sync_spend_durable(height).unwrap();
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert_eq!(q.store().txs.store_secret().as_bytes()[0], 0);
+    assert!(!q.store().path().join("seqsigwit.window").exists());
+    q.clear_seqsigwit_ram_window();
+    let fk = q.block_tx_fks(Height(height)).unwrap()[0];
+    assert_eq!(witness_of(&q, fk), vec![witness.to_vec()]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn write_wrong_script_legacy_bin(q: &Query, height: u32) {
     let mut raw = Vec::new();
     for fk in q.block_tx_fks(Height(height)).unwrap() {

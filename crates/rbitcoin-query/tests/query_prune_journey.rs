@@ -1,3 +1,16 @@
+/// A coinbase script longer than the 32-byte secret cycle and not a BIP34
+/// height. A clear legacy window and a secret-encoded one then differ at
+/// every secret byte, so the migration's txid vote can separate them. A
+/// one-byte script does not: `store.secret[0] == 0` makes both readings
+/// match and leaves the witness length as the only difference.
+fn fixture_coinbase_script_sig(h: u32) -> Vec<u8> {
+    let mut script = vec![0x00, 0x04]; // OP_0, then a four-byte height tag
+    script.extend_from_slice(&h.to_le_bytes());
+    script.extend_from_slice(b"/rbitcoin-query-fixture/");
+    script.resize(40, 0);
+    script
+}
+
 fn connect_range(
     q: &Query,
     mut prev: Fk,
@@ -9,6 +22,7 @@ fn connect_range(
     let start = hashes.len() as u32;
     for h in start..start + n {
         let (mut header, mut ta) = coinbase_block(h, prev, parent_hash);
+        ta.inputs[0].script_sig = fixture_coinbase_script_sig(h);
         if !witness.is_empty() {
             ta.inputs[0].witness = vec![witness.to_vec()];
         }
