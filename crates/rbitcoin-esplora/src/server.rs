@@ -2499,3 +2499,72 @@ pub fn encode_header_hex(hdr: &bitcoin::block::Header) -> Result<String, String>
         .map_err(|_| "header encode".to_string())?;
     Ok(rbitcoin_primitives::hex_encode(&(buf)))
 }
+
+#[cfg(debug_assertions)]
+type QueryHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(debug_assertions)]
+pub(crate) struct QueryHookSlot {
+    armed: AtomicUsize,
+    next_id: std::sync::atomic::AtomicU64,
+    hooks: Mutex<Vec<(u64, usize, QueryHook)>>,
+}
+
+#[cfg(debug_assertions)]
+impl QueryHookSlot {
+    pub(crate) const fn new() -> Self {
+        Self {
+            armed: AtomicUsize::new(0),
+            next_id: std::sync::atomic::AtomicU64::new(1),
+            hooks: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn arm(&'static self, query: &Query, hook: QueryHook) -> QueryHookGuard {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut hooks = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
+        hooks.push((id, std::ptr::from_ref(query) as usize, hook));
+        self.armed.fetch_add(1, Ordering::Release);
+        QueryHookGuard { slot: self, id }
+    }
+
+    pub(crate) fn fire(&self, query: &Query) {
+        if self.armed.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let key = std::ptr::from_ref(query) as usize;
+        let hook = {
+            let mut hooks = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
+            hooks.iter().position(|(_, k, _)| *k == key).map(|i| {
+                self.armed.fetch_sub(1, Ordering::AcqRel);
+                hooks.swap_remove(i).2
+            })
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    fn disarm(&self, id: u64) {
+        let mut hooks = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
+        let before = hooks.len();
+        hooks.retain(|(entry_id, _, _)| *entry_id != id);
+        self.armed.fetch_sub(before - hooks.len(), Ordering::AcqRel);
+    }
+}
+
+/// Drop guard that disarms a debug test hook if it has not fired yet.
+#[cfg(debug_assertions)]
+#[must_use]
+#[doc(hidden)]
+pub struct QueryHookGuard {
+    slot: &'static QueryHookSlot,
+    id: u64,
+}
+
+#[cfg(debug_assertions)]
+impl Drop for QueryHookGuard {
+    fn drop(&mut self) {
+        self.slot.disarm(self.id);
+    }
+}

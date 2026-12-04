@@ -138,11 +138,7 @@ impl Query {
 
     /// [`Self::block_txids`] for one stored header, active or not.
     pub fn header_txids(&self, header_fk: Fk) -> Result<Vec<[u8; 32]>, QueryError> {
-        let (first, n) = self
-            .store
-            .header_txs
-            .get_range(header_fk)?
-            .ok_or(StoreError::Corrupt("confirmed header missing body list"))?;
+        let (first, n) = self.tx_fk_span_of_header(header_fk)?;
         if n == 0 {
             return Ok(Vec::new());
         }
@@ -202,6 +198,18 @@ impl Query {
             .ok_or(StoreError::Corrupt("confirmed header missing body list"))
     }
 
+    /// Contiguous Class A fk span for one stored header (`header_fk`).
+    ///
+    /// Position in the block is [`rbitcoin_store::HeaderTxsTable::index_in_span`].
+    /// This does not expand the block's fk list. A header with no body span is
+    /// the same corrupt miss as [`Self::block_tx_fks`].
+    pub fn tx_fk_span_of_header(&self, header_fk: Fk) -> Result<(Fk, u32), QueryError> {
+        self.store
+            .header_txs
+            .get_range(header_fk)?
+            .ok_or(StoreError::Corrupt("confirmed header missing body list"))
+    }
+
     /// Contiguous Class A fk span for the confirmed block at `height`.
     ///
     /// Position in the block is [`rbitcoin_store::HeaderTxsTable::index_in_span`].
@@ -213,10 +221,7 @@ impl Query {
             .confirmed
             .get(height)?
             .ok_or(StoreError::NotFound)?;
-        self.store
-            .header_txs
-            .get_range(header_fk)?
-            .ok_or(StoreError::Corrupt("confirmed header missing body list"))
+        self.tx_fk_span_of_header(header_fk)
     }
 
     #[doc(hidden)]

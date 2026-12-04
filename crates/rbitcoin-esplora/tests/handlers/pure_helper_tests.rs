@@ -212,7 +212,8 @@ fn summary_time_at_height_zero_and_no_position_below() {
             tx_fk: fk,
         },
     ];
-    let v = summaries_json(&q, &items).unwrap();
+    let view = q.pin_chain_view().unwrap().expect("genesis");
+    let v = summaries_json(&q, &items, &view).unwrap();
     assert_eq!(v[0]["time"], 1, "{v}");
     assert!(v[1].get("tx_position").is_none(), "{v}");
     let _ = std::fs::remove_dir_all(dir);
