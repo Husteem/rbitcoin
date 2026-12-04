@@ -1589,22 +1589,51 @@ pub struct SubmitPackage {
     pub reason: Option<&'static str>,
 }
 
-/// Confirmed coins sampled before the write lock. `stamp` is `None` when a
-/// confirm or disconnect is already changing spentness.
-#[doc(hidden)]
-pub struct SampledCoins {
-    pub stamp: Option<u64>,
-    pub creators: Vec<bool>,
-    pub coins: Vec<Option<rbitcoin_mempool::Coin>>,
+enum RecheckedInput {
+    MempoolParent,
+    ChainCoin(Coin),
+    Missing,
+}
+
+/// Confirmed coins and tip sampled before the write lock. `stamp` is `None`
+/// when a confirm or disconnect is already changing spentness.
+struct SampledCoins {
+    stamp: Option<u64>,
+    tip_fk: Option<Fk>,
+    tip: ChainTipCtx,
+    creators: Vec<bool>,
+    coins: Vec<Option<rbitcoin_mempool::Coin>>,
+}
+
+impl SampledCoins {
+    fn stale() -> Self {
+        Self {
+            stamp: None,
+            tip_fk: None,
+            tip: ChainTipCtx::default(),
+            creators: Vec::new(),
+            coins: Vec::new(),
+        }
+    }
 }
 
 /// One commit after the script checks, plus what a failure already removed.
-#[doc(hidden)]
-pub struct CommitOutcome {
-    pub result: Result<AcceptResult, AcceptError>,
-    pub failed_evict: Vec<Txid>,
-    pub undone: Vec<Transaction>,
-    pub prevouts: Vec<TxOut>,
+struct CommitOutcome {
+    result: Result<AcceptResult, AcceptError>,
+    failed_evict: Vec<Txid>,
+    undone: Vec<Transaction>,
+    prevouts: Vec<TxOut>,
+}
+
+impl CommitOutcome {
+    fn err(e: AcceptError) -> Self {
+        Self {
+            result: Err(e),
+            failed_evict: Vec::new(),
+            undone: Vec::new(),
+            prevouts: Vec::new(),
+        }
+    }
 }
 
 std::thread_local! {
@@ -3366,31 +3395,47 @@ impl MempoolHub {
     /// Confirmed tip snapshot for mempool structural checks (height + BIP113 MTP).
     #[doc(hidden)]
     pub fn chain_tip_ctx(&self) -> ChainTipCtx {
+        self.chain_tip_snapshot().1
+    }
+
+    fn tip_height_and_fk(&self) -> (u32, Option<Fk>) {
+        let Some(h) = self.query.tip_height() else {
+            return (0, None);
+        };
+        let fk = self.query.store().confirmed.get(h).ok().flatten();
+        (h.0, fk)
+    }
+
+    fn chain_tip_snapshot(&self) -> (Option<Fk>, ChainTipCtx) {
         use rbitcoin_query::median_time_past;
-        let height = self.query.tip_height().map(|h| h.0).unwrap_or(0);
-        let fk = self.query.tip_header_fk().ok().flatten();
+        let (height, fk) = self.tip_height_and_fk();
         if let Some(fk) = fk {
             if let Ok(c) = self.tip_ctx.lock() {
                 if let Some((cached_fk, ctx)) = *c {
                     if cached_fk == fk && ctx.height == height {
-                        return ctx;
+                        return (Some(fk), ctx);
                     }
                 }
             }
         }
         let mtp = if height == 0 {
-            0
+            Some(0)
         } else {
             self.meter_tip_mtp.fetch_add(1, Ordering::Relaxed);
-            median_time_past(self.query.as_ref(), Height(height)).unwrap_or(0)
+            median_time_past(self.query.as_ref(), Height(height)).ok()
         };
-        let ctx = ChainTipCtx { height, mtp };
-        if let Some(fk) = fk {
-            if let Ok(mut c) = self.tip_ctx.lock() {
-                *c = Some((fk, ctx));
+        let ctx = ChainTipCtx {
+            height,
+            mtp: mtp.unwrap_or(0),
+        };
+        if mtp.is_some() && self.tip_height_and_fk() == (height, fk) {
+            if let Some(fk) = fk {
+                if let Ok(mut c) = self.tip_ctx.lock() {
+                    *c = Some((fk, ctx));
+                }
             }
         }
-        ctx
+        (fk, ctx)
     }
 
     /// Remember the live session that is the trusted peer. `None` clears it.
@@ -3554,19 +3599,16 @@ impl MempoolHub {
         Self::apply_script_admit(prep, verified, script_us, &spec, stages)
     }
 
-    /// Confirmed coins are read again before commit. A spend that lands while
-    /// scripts run must not commit from the prepare snapshot. An input whose
-    /// creator is still in the graph keeps its mempool parent (`chain_coins`
-    /// stays `None`). The read stays off the write lock when the UTXO view
-    /// stamp and the creator set are unchanged.
-    #[doc(hidden)]
-    pub fn sample_chain_coins(&self, tx: &Transaction, utxo: &impl UtxoProvider) -> SampledCoins {
+    /// Sample confirmed coins and the matching tip off the write lock.
+    ///
+    /// Sets `utxo.note_spender(tx)` so BIP68 time-locks resolve `create_mtp`
+    /// on both the sampled path and the locked fallback. The read stays off
+    /// the write lock when the UTXO view stamp, tip, and creator set stay
+    /// unchanged.
+    fn sample_chain_coins(&self, tx: &Transaction, utxo: &impl UtxoProvider) -> SampledCoins {
+        utxo.note_spender(tx);
         let Some(stamp) = utxo.utxo_view_stamp() else {
-            return SampledCoins {
-                stamp: None,
-                creators: Vec::new(),
-                coins: Vec::new(),
-            };
+            return SampledCoins::stale();
         };
         let creators: Vec<bool> = {
             let g = self.lock_read();
@@ -3587,15 +3629,18 @@ impl MempoolHub {
                 }
             })
             .collect();
+        let (tip_fk, tip) = self.chain_tip_snapshot();
         SampledCoins {
             stamp: Some(stamp),
+            tip_fk,
+            tip,
             creators,
             coins,
         }
     }
 
-    #[doc(hidden)]
-    pub fn sampled_coins_fresh(
+    fn sampled_coins_fresh(
+        &self,
         g: &ActiveMempool,
         tx: &Transaction,
         utxo: &impl UtxoProvider,
@@ -3607,72 +3652,83 @@ impl MempoolHub {
         if utxo.utxo_view_stamp() != Some(stamp) {
             return false;
         }
+        if self.tip_height_and_fk() != (sample.tip.height, sample.tip_fk) {
+            return false;
+        }
         tx.input
             .iter()
             .zip(&sample.creators)
             .all(|(inp, had)| g.graph.creator(&inp.previous_output).is_some() == *had)
     }
 
-    #[doc(hidden)]
-    pub fn apply_sampled_coins(
+    fn update_chain_coins(
         tx: &Transaction,
         prep: &mut rbitcoin_mempool::PreparedAdmit,
-        sample: &SampledCoins,
+        mut resolve: impl FnMut(usize, OutPoint) -> RecheckedInput,
     ) -> Result<(), AcceptError> {
-        for (i, inp) in tx.input.iter().enumerate() {
-            if sample.creators.get(i).copied().unwrap_or(false) {
-                continue;
-            }
+        for (i, ((inp, slot), prev)) in tx
+            .input
+            .iter()
+            .zip(&mut prep.chain_coins)
+            .zip(&mut prep.prevouts)
+            .enumerate()
+        {
             let op = inp.previous_output;
-            let Some(coin) = sample.coins.get(i).and_then(|c| c.clone()) else {
-                return Err(AcceptError::MissingPrevout(op));
-            };
-            let Some(prev) = prep.prevouts.get_mut(i) else {
-                return Err(AcceptError::MissingPrevout(op));
-            };
-            let Some(slot) = prep.chain_coins.get_mut(i) else {
-                return Err(AcceptError::MissingPrevout(op));
-            };
-            *prev = coin.txout.clone();
-            *slot = Some(coin);
+            match resolve(i, op) {
+                RecheckedInput::MempoolParent => *slot = None,
+                RecheckedInput::ChainCoin(coin) => {
+                    *prev = coin.txout.clone();
+                    *slot = Some(coin);
+                }
+                RecheckedInput::Missing => return Err(AcceptError::MissingPrevout(op)),
+            }
         }
         Ok(())
     }
 
-    #[doc(hidden)]
-    pub fn recheck_chain_coins(
+    fn apply_sampled_coins(
+        tx: &Transaction,
+        prep: &mut rbitcoin_mempool::PreparedAdmit,
+        sample: &SampledCoins,
+    ) -> Result<(), AcceptError> {
+        Self::update_chain_coins(tx, prep, |i, _| {
+            if sample.creators.get(i).copied().unwrap_or(false) {
+                RecheckedInput::MempoolParent
+            } else {
+                match sample.coins.get(i).and_then(|c| c.clone()) {
+                    Some(coin) => RecheckedInput::ChainCoin(coin),
+                    None => RecheckedInput::Missing,
+                }
+            }
+        })
+    }
+
+    fn recheck_chain_coins(
         g: &ActiveMempool,
         tx: &Transaction,
         prep: &mut rbitcoin_mempool::PreparedAdmit,
         utxo: &impl UtxoProvider,
     ) -> Result<(), AcceptError> {
-        for (i, inp) in tx.input.iter().enumerate() {
-            let op = inp.previous_output;
+        Self::update_chain_coins(tx, prep, |_, op| {
             if g.graph.creator(&op).is_some() {
-                continue;
+                RecheckedInput::MempoolParent
+            } else {
+                match utxo.get_coin(&op) {
+                    Some(coin) => RecheckedInput::ChainCoin(coin),
+                    None => RecheckedInput::Missing,
+                }
             }
-            let Some(coin) = utxo.get_coin(&op) else {
-                return Err(AcceptError::MissingPrevout(op));
-            };
-            let Some(prev) = prep.prevouts.get_mut(i) else {
-                return Err(AcceptError::MissingPrevout(op));
-            };
-            let Some(slot) = prep.chain_coins.get_mut(i) else {
-                return Err(AcceptError::MissingPrevout(op));
-            };
-            *prev = coin.txout.clone();
-            *slot = Some(coin);
-        }
-        Ok(())
+        })
     }
 
-    /// Recheck, then commit. A miss does not take the previous admit's
-    /// eviction list: that admit already published it.
+    /// Recheck coins and tip-dependent structural rules, then commit. A miss
+    /// does not take the previous admit's eviction list: that admit already
+    /// published it.
     ///
     /// `body` is the copy the pool keeps. Callers build it before taking
     /// the write lock `g` comes from.
-    #[doc(hidden)]
-    pub fn commit_rechecked(
+    fn commit_rechecked(
+        &self,
         g: &mut ActiveMempool,
         body: Arc<Transaction>,
         mut prep: rbitcoin_mempool::PreparedAdmit,
@@ -3681,18 +3737,19 @@ impl MempoolHub {
         sample: &SampledCoins,
     ) -> CommitOutcome {
         let tx: &Transaction = &body;
-        let rechecked = if Self::sampled_coins_fresh(g, tx, utxo, sample) {
-            Self::apply_sampled_coins(tx, &mut prep, sample)
+        let tip = if self.sampled_coins_fresh(g, tx, utxo, sample) {
+            if let Err(e) = Self::apply_sampled_coins(tx, &mut prep, sample) {
+                return CommitOutcome::err(e);
+            }
+            sample.tip
         } else {
-            Self::recheck_chain_coins(g, tx, &mut prep, utxo)
+            if let Err(e) = Self::recheck_chain_coins(g, tx, &mut prep, utxo) {
+                return CommitOutcome::err(e);
+            }
+            self.chain_tip_ctx()
         };
-        if let Err(e) = rechecked {
-            return CommitOutcome {
-                result: Err(e),
-                failed_evict: Vec::new(),
-                undone: Vec::new(),
-                prevouts: Vec::new(),
-            };
+        if let Err(e) = prep.recheck_structural(tx, tip) {
+            return CommitOutcome::err(e);
         }
         let prevouts = prep.prevouts.clone();
         let result = if defer_trim {
@@ -3728,7 +3785,6 @@ impl MempoolHub {
         path: AcceptPath,
         announcers: &[u64],
     ) -> Result<AcceptResult, AcceptError> {
-        utxo.note_spender(tx);
         let from = origin.peer();
         let t0 = Instant::now();
 
@@ -3808,7 +3864,6 @@ impl MempoolHub {
     ) -> Result<AcceptResult, AcceptError> {
         crate::reactor::assert_not_reactor("mempool import");
         let utxo = self.utxo_provider();
-        utxo.note_spender(tx);
         let t0 = Instant::now();
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
@@ -3862,7 +3917,7 @@ impl MempoolHub {
             let mut g = self.lock_write();
             g.last_accept_stages = stages;
             let committed =
-                Self::commit_rechecked(&mut g, body, prep, utxo, path.defer_trim(), &sample);
+                self.commit_rechecked(&mut g, body, prep, utxo, path.defer_trim(), &sample);
             self.note_committed(&mut g, tx, origin, &committed.result);
             if let Some(admit) = path.tentative() {
                 Self::hold_committed(&mut g, admit, &committed.result);
@@ -4116,7 +4171,7 @@ impl MempoolHub {
         let body_p = Arc::new(parent.clone());
         let parent_commit = {
             let mut g = self.lock_write();
-            let committed = Self::commit_rechecked(&mut g, body_p, prep_p, utxo, true, &sample_p);
+            let committed = self.commit_rechecked(&mut g, body_p, prep_p, utxo, true, &sample_p);
             self.note_committed(&mut g, parent, origin.pair_parent(), &committed.result);
             Self::hold_committed(&mut g, admit, &committed.result);
             committed
@@ -4152,7 +4207,7 @@ impl MempoolHub {
         let body_c = Arc::new(child.clone());
         let child_commit = {
             let mut g = self.lock_write();
-            let committed = Self::commit_rechecked(&mut g, body_c, prep_c, utxo, true, &sample_c);
+            let committed = self.commit_rechecked(&mut g, body_c, prep_c, utxo, true, &sample_c);
             self.note_committed(&mut g, child, origin, &committed.result);
             Self::hold_committed(&mut g, admit, &committed.result);
             committed
@@ -4391,7 +4446,7 @@ impl MempoolHub {
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
         let mut prep = self
-            .stage_scripts(tx, tx, spec, None, &mut stages, &mut lock_us)
+            .stage_scripts(tx, spec, None, &mut stages, &mut lock_us)
             .await?;
         prep.keep_mark = waive;
         prep.keep_accept_secs = keep_secs;
@@ -4399,10 +4454,9 @@ impl MempoolHub {
         let tx_c = Arc::new(tx.clone());
         let committed = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
-            utxo.note_spender(&tx_c);
             let sample = hub.sample_chain_coins(&tx_c, &utxo);
             let mut g = hub.lock_write();
-            Self::commit_rechecked(&mut g, tx_c, prep, &utxo, false, &sample)
+            hub.commit_rechecked(&mut g, tx_c, prep, &utxo, false, &sample)
         })
         .await;
         match committed.result {
@@ -4447,7 +4501,7 @@ impl MempoolHub {
         let body = Arc::new(tx.clone());
         let committed = {
             let mut g = self.lock_write();
-            Self::commit_rechecked(&mut g, body, prep, utxo, false, &sample)
+            self.commit_rechecked(&mut g, body, prep, utxo, false, &sample)
         };
         match committed.result {
             Ok(r) => Ok((r, committed.prevouts)),
@@ -4905,7 +4959,7 @@ impl MempoolHub {
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
         let prep = match self
-            .stage_scripts(&tx, &tx, spec, None, &mut stages, &mut lock_us)
+            .stage_scripts(&tx, spec, None, &mut stages, &mut lock_us)
             .await
         {
             Ok(p) => p,
@@ -4948,7 +5002,6 @@ impl MempoolHub {
         // drops, so an orphan's scripts do not hold the store budget.
         let (committed, us, tx_c) = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
-            utxo.note_spender(&tx_c);
             let (committed, us) =
                 hub.commit_sampled(&tx_c, prep, &utxo, origin, path, stages, lock_us, t0);
             (committed, us, tx_c)
@@ -4990,12 +5043,10 @@ impl MempoolHub {
         }
     }
 
-    /// Script verify for one admit. `note` is the tx whose BIP68 flag the coin
-    /// read uses (the admit itself, or the child during 1p1c).
+    /// Prepare under the read lock, then await script verify off-lock.
     async fn stage_scripts(
         self: &Arc<Self>,
         tx: &Transaction,
-        note: &Transaction,
         spec: AdmitSpec,
         tested: Option<Arc<rbitcoin_mempool::TestedMembers>>,
         stages: &mut rbitcoin_mempool::AcceptStageUs,
@@ -5003,12 +5054,10 @@ impl MempoolHub {
     ) -> Result<rbitcoin_mempool::PreparedAdmit, AcceptError> {
         let hub = Arc::clone(self);
         let tx_p = tx.clone();
-        let note_p = note.clone();
         let stages_in = *stages;
         let lock_in = *lock_us;
         let (prepared, stages_out, lock_out) = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
-            utxo.note_spender(&note_p);
             let mut stages = stages_in;
             let mut lock_us = lock_in;
             let prep =
@@ -5255,7 +5304,6 @@ impl MempoolHub {
         let missing_c = missing.clone();
         let lookup = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
-            utxo.note_spender(&child_c);
             let g = hub.lock_read();
             hub.untried_pair_parent(&g, &child_c, &missing_c, &utxo, origin)
         })
@@ -5317,7 +5365,7 @@ impl MempoolHub {
         })
         .await;
         let prep_p = match self
-            .stage_scripts(&parent, child, spec_p, None, &mut stages, &mut lock_us)
+            .stage_scripts(&parent, spec_p, None, &mut stages, &mut lock_us)
             .await
         {
             Ok(p) => p,
@@ -5330,14 +5378,12 @@ impl MempoolHub {
         };
         let hub = Arc::clone(self);
         let parent_c = Arc::new(parent.clone());
-        let child_note = child.clone();
         let parent_commit = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
-            utxo.note_spender(&child_note);
             let sample = hub.sample_chain_coins(&parent_c, &utxo);
             let mut g = hub.lock_write();
             let committed =
-                Self::commit_rechecked(&mut g, Arc::clone(&parent_c), prep_p, &utxo, true, &sample);
+                hub.commit_rechecked(&mut g, Arc::clone(&parent_c), prep_p, &utxo, true, &sample);
             hub.note_committed(&mut g, &parent_c, origin.pair_parent(), &committed.result);
             Self::hold_committed(&mut g, admit, &committed.result);
             committed
@@ -5374,7 +5420,7 @@ impl MempoolHub {
         })
         .await;
         let prep_c = match self
-            .stage_scripts(child, child, spec_c, None, &mut stages, &mut lock_us)
+            .stage_scripts(child, spec_c, None, &mut stages, &mut lock_us)
             .await
         {
             Ok(p) => p,
@@ -5413,11 +5459,10 @@ impl MempoolHub {
         let child_c = Arc::new(child.clone());
         let child_commit = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
-            utxo.note_spender(&child_c);
             let sample = hub.sample_chain_coins(&child_c, &utxo);
             let mut g = hub.lock_write();
             let committed =
-                Self::commit_rechecked(&mut g, Arc::clone(&child_c), prep_c, &utxo, true, &sample);
+                hub.commit_rechecked(&mut g, Arc::clone(&child_c), prep_c, &utxo, true, &sample);
             hub.note_committed(&mut g, &child_c, origin, &committed.result);
             Self::hold_committed(&mut g, admit, &committed.result);
             committed
@@ -5525,7 +5570,7 @@ impl MempoolHub {
                 sibling_eviction: rbitcoin_mempool::SiblingEviction::for_package(txs.len()),
             };
             let prep = match self
-                .stage_scripts(tx, tx, spec, None, &mut stages, &mut lock_us)
+                .stage_scripts(tx, spec, None, &mut stages, &mut lock_us)
                 .await
             {
                 Ok(p) => p,
@@ -5546,13 +5591,12 @@ impl MempoolHub {
             let tx_c = Arc::new(tx.clone());
             let committed = crate::reactor::off_pool_budgeted(move || {
                 let utxo = hub.utxo_provider();
-                utxo.note_spender(&tx_c);
                 let sample = hub.sample_chain_coins(&tx_c, &utxo);
                 let t_lock = Instant::now();
                 let mut g = hub.lock_write();
                 g.last_accept_stages = stages;
                 let committed =
-                    Self::commit_rechecked(&mut g, Arc::clone(&tx_c), prep, &utxo, true, &sample);
+                    hub.commit_rechecked(&mut g, Arc::clone(&tx_c), prep, &utxo, true, &sample);
                 hub.note_committed(&mut g, &tx_c, TxOrigin::Local, &committed.result);
                 Self::hold_committed(&mut g, admit, &committed.result);
                 let stages = g.last_accept_stages;
@@ -5655,7 +5699,7 @@ impl MempoolHub {
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
         let prep = match self
-            .stage_scripts(&tx, &tx, spec, tested, &mut stages, &mut lock_us)
+            .stage_scripts(&tx, spec, tested, &mut stages, &mut lock_us)
             .await
         {
             Ok(p) => p,
@@ -5690,7 +5734,6 @@ impl MempoolHub {
     pub fn test_accept(&self, tx: &Transaction) -> Result<AcceptResult, AcceptError> {
         let t0 = Instant::now();
         let utxo = self.utxo_provider();
-        utxo.note_spender(tx);
 
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
@@ -6053,7 +6096,6 @@ impl MempoolHub {
         // A parked member stays parked, as Core's package admit leaves the
         // orphanage alone.
         for tx in txs {
-            utxo.note_spender(tx);
             let delta = self.fee_delta(&tx.compute_txid());
             let spec = AdmitSpec {
                 report_orphans: true,
@@ -6078,7 +6120,7 @@ impl MempoolHub {
             let committed = {
                 let mut g = self.lock_write();
                 g.last_accept_stages = stages;
-                let committed = Self::commit_rechecked(&mut g, body, prep, &utxo, true, &sample);
+                let committed = self.commit_rechecked(&mut g, body, prep, &utxo, true, &sample);
                 self.note_committed(&mut g, tx, TxOrigin::Local, &committed.result);
                 Self::hold_committed(&mut g, admit, &committed.result);
                 stages = g.last_accept_stages;
@@ -6580,7 +6622,6 @@ impl MempoolHub {
         tx: &Transaction,
         utxo: &impl rbitcoin_mempool::UtxoProvider,
     ) -> Result<Vec<TxOut>, AcceptError> {
-        utxo.note_spender(tx);
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
         // Parents come first, so a missing input is a parent that did not
@@ -6598,7 +6639,7 @@ impl MempoolHub {
         let body = Arc::new(tx.clone());
         let committed = {
             let mut g = self.lock_write();
-            Self::commit_rechecked(&mut g, body, prep, utxo, false, &sample)
+            self.commit_rechecked(&mut g, body, prep, utxo, false, &sample)
         };
         let prevouts = match committed.result {
             Ok(r) => {

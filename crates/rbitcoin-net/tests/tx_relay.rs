@@ -9051,3 +9051,451 @@ fn bip68_time_lock_and_api_script_lane_neighborhood() {
     let n = api_script_lane_permits();
     assert_eq!(n, (w / 2).max(1));
 }
+
+#[derive(Clone, Copy)]
+enum ReorgAt {
+    BeforeSample,
+    DuringSample,
+}
+
+struct ReorgBeforeCommit<'a, F: Fn()> {
+    inner: QueryUtxoProvider<'a>,
+    on_reorg: F,
+    fired: std::sync::atomic::AtomicBool,
+    at: ReorgAt,
+}
+
+impl<'a, F: Fn()> ReorgBeforeCommit<'a, F> {
+    fn new(q: &'a Query, at: ReorgAt, on_reorg: F) -> Self {
+        Self {
+            inner: QueryUtxoProvider::new(q),
+            on_reorg,
+            fired: std::sync::atomic::AtomicBool::new(false),
+            at,
+        }
+    }
+
+    fn fire_once(&self) {
+        if !self.fired.swap(true, Ordering::SeqCst) {
+            (self.on_reorg)();
+        }
+    }
+
+    fn did_fire(&self) -> bool {
+        self.fired.load(Ordering::SeqCst)
+    }
+}
+
+impl<F: Fn()> UtxoProvider for ReorgBeforeCommit<'_, F> {
+    fn note_spender(&self, tx: &Transaction) {
+        self.inner.note_spender(tx);
+    }
+
+    fn utxo_view_stamp(&self) -> Option<u64> {
+        if matches!(self.at, ReorgAt::BeforeSample) {
+            self.fire_once();
+        }
+        self.inner.utxo_view_stamp()
+    }
+
+    fn get_coin(&self, op: &OutPoint) -> Option<Coin> {
+        if matches!(self.at, ReorgAt::DuringSample) {
+            self.fire_once();
+        }
+        self.inner.get_coin(op)
+    }
+
+    fn chain_prevout(&self, op: &OutPoint) -> ChainPrevout {
+        self.inner.chain_prevout(op)
+    }
+}
+
+fn connect_regtest_block(q: &Query, extra_txs: Vec<Transaction>, ts_bump: u32) {
+    use rbitcoin_consensus::{ChainParams, Milestone};
+    use rbitcoin_query::accept_and_connect_block;
+    let params = ChainParams::regtest();
+    let tip_h = q.tip_height().expect("tip").0;
+    let fk = q.tip_header_fk().unwrap().expect("tip header");
+    let rec = q.get_header(fk).unwrap();
+    let prev = bitcoin::BlockHash::from_byte_array(rec.hash);
+    let next = tip_h + 1;
+    let block = rbitcoin_consensus::mine_regtest_paying(
+        prev,
+        rec.timestamp + ts_bump,
+        next,
+        ScriptBuf::from_bytes(vec![0x51]),
+        extra_txs,
+    );
+    accept_and_connect_block(q, &params, Height(next), &block, Milestone::NONE).unwrap();
+}
+
+/// A reorg that finishes between prepare and commit must reject transactions
+/// that became non-final, immature, or BIP68-locked at the new tip, while
+/// still committing transactions that remain valid and updating trusted-session
+/// template exclusion from the commit tip.
+#[test]
+fn reorg_before_commit_rechecks_finality_maturity_and_bip68() {
+    use rbitcoin_store::script_hash;
+    let (store, q, cbs) = copy_maturity_pad(3);
+    let mp = tmp();
+    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let spk = |b: u8| ScriptBuf::from_bytes(vec![b]);
+    let in_template = |txid: &Txid| {
+        hub.select_block_template(hub.template_budget(0))
+            .iter()
+            .any(|(_, s)| &s.txid == txid)
+    };
+    let in_sh_mempool = |script: &ScriptBuf, txid: &Txid| {
+        let want = txid.to_byte_array();
+        hub.scripthash_mempool(&script_hash(script.as_bytes()))
+            .iter()
+            .any(|item| item.txid == want)
+    };
+    let rollback = || {
+        q.disconnect_tip().unwrap();
+        hub.evict_after_reorg();
+    };
+    let assert_rejected_with =
+        |tx: &Transaction, at: ReorgAt, expected: AcceptError, on_reorg: &dyn Fn()| {
+            let txid = tx.compute_txid();
+            let out_spk = &tx.output[0].script_pubkey;
+            let utxo = ReorgBeforeCommit::new(q.as_ref(), at, on_reorg);
+            let err = hub
+                .accept_with_utxo(tx, &utxo, TxOrigin::Relay(None), AcceptPath::Relay, &[])
+                .unwrap_err();
+            assert!(utxo.did_fire(), "reorg hook must fire before commit");
+            assert_eq!(err, expected);
+            assert!(!hub.contains(&txid));
+            assert!(!in_template(&txid));
+            assert!(!in_sh_mempool(out_spk, &txid));
+        };
+    let assert_rejected = |tx: &Transaction, at: ReorgAt, expected: AcceptError| {
+        assert_rejected_with(tx, at, expected, &rollback);
+    };
+
+    connect_regtest_block(&q, Vec::new(), 600);
+    assert_eq!(q.tip_height().unwrap().0, 104);
+
+    let mut nonfinal = spend_true(cbs[0], 1_000, spk(0x51));
+    nonfinal.lock_time = LockTime::from_height(104).unwrap();
+    nonfinal.input[0].sequence = Sequence::from_consensus(0xfffffffe);
+    assert_rejected(&nonfinal, ReorgAt::BeforeSample, AcceptError::NotFinal);
+
+    q.set_trust_peer(true);
+    let session = 19u64;
+    hub.set_trusted_session(Some(session));
+    let mut trusted_nf = spend_true(cbs[0], 1_000, spk(0x52));
+    trusted_nf.lock_time = LockTime::from_height(103).unwrap();
+    trusted_nf.input[0].sequence = Sequence::from_consensus(0xfffffffe);
+    let trusted_nf_id = trusted_nf.compute_txid();
+    let utxo = ReorgBeforeCommit::new(q.as_ref(), ReorgAt::BeforeSample, rollback);
+    hub.accept_with_utxo(
+        &trusted_nf,
+        &utxo,
+        TxOrigin::Relay(Some(session)),
+        AcceptPath::Relay,
+        &[],
+    )
+    .expect("trusted session keeps a tx that became non-final");
+    assert!(utxo.did_fire(), "reorg hook must fire before commit");
+    assert!(hub.contains(&trusted_nf_id));
+    assert!(hub.lock_read().trust_kept.contains(&trusted_nf_id));
+    assert!(!in_template(&trusted_nf_id));
+
+    assert_eq!(q.tip_height().unwrap().0, 102);
+    let mut trusted_final = spend_true(cbs[1], 1_000, spk(0x53));
+    trusted_final.lock_time = LockTime::from_height(103).unwrap();
+    trusted_final.input[0].sequence = Sequence::from_consensus(0xfffffffe);
+    let trusted_final_id = trusted_final.compute_txid();
+    let utxo = ReorgBeforeCommit::new(q.as_ref(), ReorgAt::BeforeSample, || {
+        connect_regtest_block(&q, Vec::new(), 600);
+    });
+    hub.accept_with_utxo(
+        &trusted_final,
+        &utxo,
+        TxOrigin::Relay(Some(session)),
+        AcceptPath::Relay,
+        &[],
+    )
+    .expect("trusted tx that became final before commit");
+    assert!(utxo.did_fire(), "reorg hook must fire before commit");
+    assert!(hub.contains(&trusted_final_id));
+    assert!(!hub.lock_read().trust_kept.contains(&trusted_final_id));
+    assert!(in_template(&trusted_final_id));
+    q.set_trust_peer(false);
+    hub.set_trusted_session(None);
+    rollback();
+    assert!(!hub.contains(&trusted_final_id));
+
+    assert_eq!(q.tip_height().unwrap().0, 102);
+    let immature = spend_true(cbs[2], 1_000, spk(0x54));
+    assert_rejected(
+        &immature,
+        ReorgAt::BeforeSample,
+        AcceptError::ImmatureCoinbase,
+    );
+
+    assert_eq!(q.tip_height().unwrap().0, 101);
+    let mut parent = spend_true(cbs[1], 1_000, spk(0x51));
+    let total = parent.output[0].value.to_sat();
+    parent.output = vec![
+        TxOut {
+            value: Amount::from_sat(100_000),
+            script_pubkey: spk(0x51),
+        },
+        TxOut {
+            value: Amount::from_sat(total - 100_000),
+            script_pubkey: spk(0x51),
+        },
+    ];
+    let parent_id = parent.compute_txid();
+    connect_regtest_block(&q, vec![parent.clone()], 600);
+    connect_regtest_block(&q, Vec::new(), 600);
+    assert_eq!(q.tip_height().unwrap().0, 103);
+
+    let spend_parent = |vout: u32, seq: Sequence, lock_time: LockTime, tag: u8| Transaction {
+        version: Version::TWO,
+        lock_time,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: parent_id,
+                vout,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: seq,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(parent.output[vout as usize].value.to_sat() - 1_000),
+            script_pubkey: spk(tag),
+        }],
+    };
+
+    let bip68_height = spend_parent(0, Sequence::from_consensus(2), LockTime::ZERO, 0x55);
+    assert_rejected(
+        &bip68_height,
+        ReorgAt::DuringSample,
+        AcceptError::NonBip68Final,
+    );
+
+    connect_regtest_block(&q, Vec::new(), 600);
+    let bip68_time = spend_parent(
+        0,
+        Sequence::from_consensus(rbitcoin_consensus::SEQUENCE_LOCKTIME_TYPE_FLAG | 2),
+        LockTime::ZERO,
+        0x56,
+    );
+    assert_rejected(
+        &bip68_time,
+        ReorgAt::BeforeSample,
+        AcceptError::NonBip68Final,
+    );
+
+    for _ in 0..6 {
+        connect_regtest_block(&q, Vec::new(), 600);
+    }
+    let height_before = q.tip_height().unwrap().0;
+    let fk_before = q.tip_header_fk().unwrap();
+    let mtp_before = hub.chain_tip_ctx().mtp;
+    let time_nonfinal = spend_parent(
+        0,
+        Sequence::from_consensus(0xfffffffe),
+        LockTime::from_time(mtp_before - 100).unwrap(),
+        0x58,
+    );
+    let replace_same_height_lower_mtp = || {
+        for _ in 0..6 {
+            q.disconnect_tip().unwrap();
+        }
+        for _ in 0..6 {
+            connect_regtest_block(&q, Vec::new(), 1);
+        }
+        hub.evict_after_reorg();
+    };
+    assert_rejected_with(
+        &time_nonfinal,
+        ReorgAt::BeforeSample,
+        AcceptError::NotFinal,
+        &replace_same_height_lower_mtp,
+    );
+    assert_eq!(q.tip_height().unwrap().0, height_before);
+    assert_ne!(q.tip_header_fk().unwrap(), fk_before);
+    assert!(hub.chain_tip_ctx().mtp < mtp_before);
+
+    connect_regtest_block(&q, Vec::new(), 600);
+    let still_final = spend_parent(
+        1,
+        Sequence::from_consensus(0xfffffffe),
+        LockTime::from_height(100).unwrap(),
+        0x57,
+    );
+    let still_final_id = still_final.compute_txid();
+    let utxo = ReorgBeforeCommit::new(q.as_ref(), ReorgAt::BeforeSample, rollback);
+    hub.accept_with_utxo(
+        &still_final,
+        &utxo,
+        TxOrigin::Relay(None),
+        AcceptPath::Relay,
+        &[],
+    )
+    .expect("still-final tx commits cleanly across rollback");
+    assert!(utxo.did_fire(), "reorg hook must fire before commit");
+    assert!(hub.contains(&still_final_id));
+    assert!(in_template(&still_final_id));
+    assert!(in_sh_mempool(
+        &still_final.output[0].script_pubkey,
+        &still_final_id
+    ));
+
+    let _ = std::fs::remove_dir_all(&mp);
+    let _ = std::fs::remove_dir_all(&store);
+}
+
+/// When a confirmed parent reorgs back into the mempool or re-mines higher
+/// before its child commits, stale `chain_coins` metadata must be cleared or
+/// refreshed on both the sampled and locked-recheck paths so BIP68 uses the
+/// new parent state and durable `vin_aux` drops any stale confirmed `create_fk`.
+#[test]
+fn reorg_parent_to_mempool_clears_stale_chain_coins_for_bip68() {
+    let (store, q, cbs) = copy_maturity_pad(3);
+    let mp = tmp();
+    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let in_template = |txid: &Txid| {
+        hub.select_block_template(hub.template_budget(0))
+            .iter()
+            .any(|(_, s)| &s.txid == txid)
+    };
+
+    let mut parent = spend_true(cbs[0], 1_000, spk.clone());
+    let total = parent.output[0].value.to_sat();
+    parent.output = vec![
+        TxOut {
+            value: Amount::from_sat(100_000),
+            script_pubkey: spk.clone(),
+        },
+        TxOut {
+            value: Amount::from_sat(total - 100_000),
+            script_pubkey: spk.clone(),
+        },
+    ];
+    let parent_id = parent.compute_txid();
+    let child_spending = |vout: u32, seq: Sequence, out_spk: ScriptBuf| Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: parent_id,
+                vout,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: seq,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(parent.output[vout as usize].value.to_sat() - 1_000),
+            script_pubkey: out_spk,
+        }],
+    };
+
+    for (at, tag) in [
+        (ReorgAt::BeforeSample, 0x52u8),
+        (ReorgAt::DuringSample, 0x53u8),
+    ] {
+        connect_regtest_block(&q, vec![parent.clone()], 600);
+        hub.remove_for_block(&[parent_id]);
+        assert!(!hub.contains(&parent_id));
+
+        let bip68_child = child_spending(
+            0,
+            Sequence::from_consensus(1),
+            ScriptBuf::from_bytes(vec![tag]),
+        );
+        let child_id = bip68_child.compute_txid();
+        let utxo = ReorgBeforeCommit::new(q.as_ref(), at, || {
+            q.disconnect_tip().unwrap();
+            connect_regtest_block(&q, Vec::new(), 601);
+            assert_eq!(hub.reorg_reaccept(std::slice::from_ref(&parent)), 1);
+            hub.evict_after_reorg();
+        });
+        let err = hub
+            .accept_with_utxo(
+                &bip68_child,
+                &utxo,
+                TxOrigin::Relay(None),
+                AcceptPath::Relay,
+                &[],
+            )
+            .unwrap_err();
+        assert!(utxo.did_fire(), "reorg hook must fire before commit");
+        assert_eq!(err, AcceptError::NonBip68Final);
+        assert!(hub.contains(&parent_id));
+        assert!(!hub.contains(&child_id));
+        assert!(!in_template(&child_id));
+    }
+
+    connect_regtest_block(&q, vec![parent.clone()], 600);
+    hub.remove_for_block(&[parent_id]);
+    connect_regtest_block(&q, Vec::new(), 600);
+    let remined_child = child_spending(
+        0,
+        Sequence::from_consensus(2),
+        ScriptBuf::from_bytes(vec![0x54]),
+    );
+    let remined_child_id = remined_child.compute_txid();
+    let utxo = ReorgBeforeCommit::new(q.as_ref(), ReorgAt::BeforeSample, || {
+        q.disconnect_tip().unwrap();
+        q.disconnect_tip().unwrap();
+        connect_regtest_block(&q, Vec::new(), 601);
+        connect_regtest_block(&q, vec![parent.clone()], 600);
+        hub.evict_after_reorg();
+    });
+    let err = hub
+        .accept_with_utxo(
+            &remined_child,
+            &utxo,
+            TxOrigin::Relay(None),
+            AcceptPath::Relay,
+            &[],
+        )
+        .unwrap_err();
+    assert!(utxo.did_fire(), "reorg hook must fire before commit");
+    assert_eq!(err, AcceptError::NonBip68Final);
+    assert!(!hub.contains(&remined_child_id));
+    assert!(!in_template(&remined_child_id));
+
+    let unlocked = child_spending(
+        1,
+        Sequence::ENABLE_RBF_NO_LOCKTIME,
+        ScriptBuf::from_bytes(vec![0x55]),
+    );
+    let unlocked_id = unlocked.compute_txid();
+    let utxo = ReorgBeforeCommit::new(q.as_ref(), ReorgAt::BeforeSample, || {
+        q.disconnect_tip().unwrap();
+        connect_regtest_block(&q, Vec::new(), 601);
+        assert_eq!(hub.reorg_reaccept(std::slice::from_ref(&parent)), 1);
+        hub.evict_after_reorg();
+    });
+    hub.accept_with_utxo(
+        &unlocked,
+        &utxo,
+        TxOrigin::Relay(None),
+        AcceptPath::Relay,
+        &[],
+    )
+    .expect("unlocked child commits when confirmed parent returns to mempool");
+    assert!(utxo.did_fire(), "reorg hook must fire before commit");
+    assert!(hub.contains(&unlocked_id));
+    assert!(in_template(&parent_id));
+    assert!(in_template(&unlocked_id));
+    // Durable vin_aux metadata is persisted on disk and has no separate RPC accessor.
+    assert!(
+        hub.lock_read().vin_aux(&unlocked_id)[0].create_fk.is_none(),
+        "returning parent to mempool must clear stale confirmed create_fk"
+    );
+
+    let _ = std::fs::remove_dir_all(&mp);
+    let _ = std::fs::remove_dir_all(&store);
+}
