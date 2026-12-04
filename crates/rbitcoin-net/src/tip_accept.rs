@@ -661,6 +661,7 @@ pub fn send_parked_notify() -> &'static tokio::sync::Notify {
 
 /// `notify_waiters` stores no permit, so a park with no listener does not
 /// fire a listener created later.
+#[cfg(debug_assertions)]
 fn note_send_parked() {
     send_parked().notify_waiters();
 }
@@ -847,6 +848,7 @@ pub async fn run_on_tip_accept_async<R: Send + 'static>(
             PollEnqueue::Full(j) => job = j,
         }
         FULL_QUEUE_SPINS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(debug_assertions)]
         note_send_parked();
         notified.await;
     }
