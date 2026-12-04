@@ -2569,10 +2569,14 @@ impl Store {
     ///
     /// The returned token is the word this note stored. A later note bumps
     /// the generation in the high 32 bits, so a clear of this token does not
-    /// drop the later one. The low 32 bits are `height + 1`.
+    /// drop the later one. The low 32 bits are `height + 1`. `u32::MAX` has
+    /// no successor in those bits, so that height leaves the word unchanged.
     pub fn note_spend_annotate_pending(&self, height: u32) -> u64 {
         use std::sync::atomic::Ordering;
-        let v = u64::from(height).saturating_add(1);
+        let v = u64::from(height) + 1;
+        if v > u64::from(u32::MAX) {
+            return self.spend_annotate_token();
+        }
         self.spend_annotate_from
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 let cur_h = cur & 0xffff_ffff;
