@@ -36,6 +36,21 @@ fn probe_batch(h: &AddressHead, txids: &[[u8; 32]]) -> Result<Vec<Vec<Fk>>, Stor
     Ok(h.probe_fks_batch(txids))
 }
 
+#[test]
+fn probe_index_puts_the_page_above_the_local_slot() {
+    let mut txid = [0u8; 32];
+    txid[0] = 0x80;
+    txid[1] = 0xff;
+    let bits = 20;
+    let page = page_index(&txid, bits);
+    let local = h1_in_page(&txid, bits);
+    let slot = probe_index(&txid, 0, bits);
+    assert!(page > 0 && local > 0);
+    assert_eq!(slot, page * PAGE_SLOTS + local);
+    assert_eq!(slot & (PAGE_SLOTS - 1), local);
+    assert_eq!(slot >> PAGE_SLOT_BITS, page);
+}
+
 /// Raw slot word (`rel` in the low `bits`, fingerprint above).
 fn read_slot_raw(h: &AddressHead, slot: u64) -> u32 {
     h.slot_word(slot)

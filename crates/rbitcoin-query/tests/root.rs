@@ -261,6 +261,23 @@ fn lookup_started_hi_none_until_set() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn lookup_taken_word_keeps_generation_above_height() {
+    assert_eq!(lookup_taken_word(1, 7), (1u64 << 32) + 7);
+    assert_eq!(lookup_taken_word(0, u32::MAX), u64::from(u32::MAX));
+    let (dir, q) = temp_query("lookup-taken-word");
+    q.set_lookup_taken_hi(Some(7));
+    let gen = q.lookup_taken_gen();
+    assert_ne!(gen, 0);
+    assert_eq!(q.lookup_taken_hi(), Some(7));
+    assert!(q.advance_lookup_taken_hi(gen, 9));
+    assert_eq!(q.lookup_taken_hi(), Some(9));
+    assert_eq!(q.lookup_taken_gen(), gen);
+    assert!(!q.advance_lookup_taken_hi(gen.wrapping_sub(1), 3));
+    assert_eq!(q.lookup_taken_hi(), Some(9));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Write-gate-safe: non-null `prev` requires `parent_hash` committed in header hash.
 fn coinbase_block(h: u32, prev: Fk, parent_hash: Option<[u8; 32]>) -> (HeaderRecord, TxApply) {
     let version = 1;

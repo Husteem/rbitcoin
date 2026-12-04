@@ -154,3 +154,13 @@ fn encode_unspent_into_matches_output_record() {
     encode_unspent_output_into_secret(rec.value, &rec.script, &mut via_secret, None);
     assert_eq!(from_rec, via_secret);
 }
+
+#[test]
+fn encode_unspent_puts_exp_above_the_script_kind() {
+    // Ten satoshis is exponent 1. Exponent 8 shifts by 128, and adding or
+    // subtracting 128 is the same byte.
+    let script = vec![0x51];
+    let mut raw = Vec::new();
+    OutputRecord::encode_unspent_into(10, &script, &mut raw);
+    assert_eq!(raw[0], 0x12);
+}

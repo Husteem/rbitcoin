@@ -7,7 +7,7 @@ use crate::error::StoreError;
 use crate::hashhead::HeadOpenOpts;
 use crate::segmented_head::SegmentedTxHead;
 use crate::var_table::VarTable;
-use rbitcoin_primitives::{le_i32, read_uleb128, write_uleb128, Fk, TableKind};
+use rbitcoin_primitives::{le_i32, read_uleb128, write_uleb128, DisjointBits, Fk, TableKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -476,7 +476,7 @@ impl OutputRecord {
         let (exp, mantissa) = amount_exp_mantissa(value);
         write_uleb128(out, mantissa);
         let kind = encode_script_kind_v17(script, out);
-        out[flags_at] = kind | (exp << 4);
+        out[flags_at] = DisjointBits::place_above(u64::from(kind), u64::from(exp), 4) as u8;
     }
 
     /// Capacity upper bound matching [`Self::encoded_len`] without an [`OutputRecord`].

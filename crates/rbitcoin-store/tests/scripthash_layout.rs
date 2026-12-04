@@ -60,6 +60,27 @@ fn pack8_roundtrip_modes() {
 }
 
 #[test]
+fn pack8_slab_fields_stay_in_their_bits() {
+    let off = SH8_OFF_MASK;
+    let used = 0xffffu16;
+    let class = SH8_CLASS_MASK as u8;
+    let v = ShHeadValue::slab(class, used, off);
+    let w = pack8(&v).unwrap();
+    assert_eq!(w & SH8_OFF_MASK, off);
+    assert_eq!((w >> SH8_USED_SHIFT) & SH8_USED_MASK, u64::from(used));
+    assert_eq!((w >> SH8_CLASS_SHIFT) & SH8_CLASS_MASK, u64::from(class));
+    assert_eq!(w >> SH8_MODE_SHIFT, 1);
+    assert_eq!(
+        w,
+        off + (u64::from(used) << SH8_USED_SHIFT)
+            + (u64::from(class) << SH8_CLASS_SHIFT)
+            + (1u64 << SH8_MODE_SHIFT)
+    );
+    let extent = pack8(&ShHeadValue::extent(8192)).unwrap();
+    assert_eq!(extent, 8192 + (3u64 << SH8_MODE_SHIFT));
+}
+
+#[test]
 fn pack8_mode_11_extent_roundtrip() {
     let v = ShHeadValue::extent(8192);
     let w = pack8(&v).unwrap();

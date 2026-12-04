@@ -88,7 +88,9 @@ use crate::file::{
     fsync_parent_dir, write_synced_tmp_rename, GrowPolicy, TableFile, FILE_HEADER_LEN,
 };
 use crate::tx_table::BODY_PAGE_SIZE;
-use rbitcoin_primitives::{schema_file_openable, TableKind, SCHEMA_VERSION, STORE_MAGIC};
+use rbitcoin_primitives::{
+    schema_file_openable, DisjointBits, TableKind, SCHEMA_VERSION, STORE_MAGIC,
+};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasherDefault;
@@ -691,12 +693,10 @@ impl Placed {
         {
             return Err(StoreError::Corrupt("spent.delta record out of range"));
         }
-        Ok(Self(
-            u64::from(seg) << (OFF_BITS + LEN_BITS + BASE_BITS)
-                | (off / 2) << (LEN_BITS + BASE_BITS)
-                | (len as u64 / 2) << BASE_BITS
-                | u64::from(base.0),
-        ))
+        let word = DisjointBits::place_above(u64::from(base.0), len as u64 / 2, BASE_BITS);
+        let word = DisjointBits::place_above(word, off / 2, LEN_BITS + BASE_BITS);
+        let word = DisjointBits::place_above(word, u64::from(seg), OFF_BITS + LEN_BITS + BASE_BITS);
+        Ok(Self(word))
     }
 
     /// A page whose slots are all in `spent.body` over `base`: zero when the

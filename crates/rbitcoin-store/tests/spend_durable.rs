@@ -327,11 +327,34 @@ fn stale_annotate_clear_keeps_a_later_note() {
     let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
     let old = s.note_spend_annotate_pending(5);
     let newer = s.note_spend_annotate_pending(5);
+    assert_eq!(old, 6 + (1u64 << 32));
+    assert_eq!(newer, 6 + (2u64 << 32));
     assert_ne!(old, newer);
     s.clear_spend_annotate_pending(old);
     assert_eq!(s.spend_annotate_pending(), Some(5));
     s.clear_spend_annotate_pending(newer);
     assert_eq!(s.spend_annotate_pending(), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `u32::MAX + 1` does not fit in the low 32 bits. Noting it must not add
+/// that bit into the generation.
+#[test]
+fn max_height_does_not_carry_into_the_annotate_generation() {
+    let dir = std::env::temp_dir().join(format!(
+        "rbitcoin-spend-pending-max-{}-{}",
+        std::process::id(),
+        unix_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
+    assert_eq!(s.note_spend_annotate_pending(u32::MAX), 0);
+    assert_eq!(s.spend_annotate_pending(), None);
+    let noted = s.note_spend_annotate_pending(u32::MAX - 1);
+    assert_eq!(noted, u64::from(u32::MAX) + (1u64 << 32));
+    assert_eq!(s.spend_annotate_pending(), Some(u32::MAX - 1));
+    assert_eq!(s.note_spend_annotate_pending(u32::MAX), noted);
+    assert_eq!(s.spend_annotate_token(), noted);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

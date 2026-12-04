@@ -7,7 +7,9 @@ use crate::point_table::{self, PointRecord};
 use crate::scripthash::ScriptHashTable;
 use crate::spender_table::SpenderTable;
 use crate::tx_table::{InputRecord, OutputRecord, TxRecord, TxTable};
-use rbitcoin_primitives::{schema_file_openable, Fk, Height, SCHEMA_VERSION, STORE_MAGIC};
+use rbitcoin_primitives::{
+    schema_file_openable, DisjointBits, Fk, Height, SCHEMA_VERSION, STORE_MAGIC,
+};
 use std::path::{Path, PathBuf};
 
 /// Drop strong bits whose create is not on the best chain at or below `limit`.
@@ -2567,10 +2569,14 @@ impl Store {
     ///
     /// The returned token is the word this note stored. A later note bumps
     /// the generation in the high 32 bits, so a clear of this token does not
-    /// drop the later one. The low 32 bits are `height + 1`.
+    /// drop the later one. The low 32 bits are `height + 1`. `u32::MAX` has
+    /// no successor in those bits, so that height leaves the word unchanged.
     pub fn note_spend_annotate_pending(&self, height: u32) -> u64 {
         use std::sync::atomic::Ordering;
-        let v = u64::from(height).saturating_add(1);
+        let v = u64::from(height) + 1;
+        if v > u64::from(u32::MAX) {
+            return self.spend_annotate_token();
+        }
         self.spend_annotate_from
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 let cur_h = cur & 0xffff_ffff;
@@ -2579,7 +2585,7 @@ impl Store {
                 if gen == 0 {
                     gen = 1;
                 }
-                let next = (gen << 32) | new_h;
+                let next = DisjointBits::place_above(new_h, gen, 32);
                 (next != cur).then_some(next)
             })
             .map_or(0, |prev| {
@@ -2589,7 +2595,7 @@ impl Store {
                 if gen == 0 {
                     gen = 1;
                 }
-                let next = (gen << 32) | new_h;
+                let next = DisjointBits::place_above(new_h, gen, 32);
                 if next == prev {
                     prev
                 } else {

@@ -4,6 +4,15 @@
 
 use crate::durability::Durable;
 
+/// Windows overlapped `hEvent` with the low bit set, so a completion port
+/// does not queue the packet. An event that already has the bit stays set.
+/// The other bits stay, including the top bit. Shifting the handle down
+/// and back up drops that bit.
+#[doc(hidden)]
+pub fn overlapped_skip_queue_event(event: usize) -> usize {
+    event | 1
+}
+
 /// Borrowed OS handle for one positional pread/pwrite. Copy, not an owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct IoHandle {
@@ -812,7 +821,7 @@ pub fn win_xfer(handle: isize, offset: u64, ptr: *mut u8, len: usize, write: boo
             internal_high: 0,
             off: offset as u32,
             off_high: (offset >> 32) as u32,
-            event: ((event as usize) | 1) as *mut core::ffi::c_void,
+            event: overlapped_skip_queue_event(event as usize) as *mut core::ffi::c_void,
         };
         let mut got: u32 = 0;
         let h = handle as *mut core::ffi::c_void;

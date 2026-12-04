@@ -1,7 +1,7 @@
 //! Packed tx body encode/decode (schema Class A payload).
 
 use super::*;
-use rbitcoin_primitives::{read_compact_size, write_compact_size};
+use rbitcoin_primitives::{read_compact_size, write_compact_size, DisjointBits};
 
 /// Encode a per-tx output run (concat of compact outputs; count is loc `n_out`).
 pub fn encode_output_run_secret(
@@ -788,7 +788,7 @@ pub fn check_spent_flags(flags: u8) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Pack spender fk + vin into 56 bits: `(vin as u64) << 40 | (fk.0 & (2^40-1))`.
+/// Pack spender fk + vin into 56 bits: fk in the low 40, vin above them.
 pub fn pack_spent_field(fk: Fk, vin: u32) -> Result<u64, StoreError> {
     if fk.0 > SPENT_FK_U40_MAX {
         return Err(StoreError::Corrupt("spent fk exceeds u40"));
@@ -796,7 +796,7 @@ pub fn pack_spent_field(fk: Fk, vin: u32) -> Result<u64, StoreError> {
     if vin > SPENT_VIN_U16_MAX {
         return Err(StoreError::Corrupt("spent vin exceeds u16"));
     }
-    Ok(((vin as u64) << 40) | fk.0)
+    Ok(DisjointBits::place_above(fk.0, u64::from(vin), 40))
 }
 
 /// Unpack [`pack_spent_field`]. High 8 bits of the u64 must be zero.

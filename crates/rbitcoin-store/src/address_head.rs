@@ -223,7 +223,7 @@ pub fn h2_in_page(txid: &[u8; 32], bits: u32) -> u64 {
 
 /// Global slot at probe depth `d`: page from high bits, double-hash within page.
 ///
-/// `slot = (page << 10) | ((h1 + d·h2) mod 1024)` when `bits > 10`.
+/// `slot = page * 1024 + ((h1 + d·h2) mod 1024)` when `bits > 10`.
 #[inline]
 pub fn probe_index(txid: &[u8; 32], d: u32, bits: u32) -> u64 {
     debug_assert!((MIN_BITS..=MAX_BITS).contains(&bits));
@@ -235,7 +235,7 @@ pub fn probe_index(txid: &[u8; 32], d: u32, bits: u32) -> u64 {
     }
     let page = page_index(txid, bits);
     let local = h1.wrapping_add(u64::from(d).wrapping_mul(h2)) & (PAGE_SLOTS - 1);
-    (page << PAGE_SLOT_BITS) | local
+    DisjointBits::place_above(local, page, PAGE_SLOT_BITS)
 }
 
 /// Number of slots in the probe page for this table width.

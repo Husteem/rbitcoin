@@ -8,7 +8,7 @@
 use crate::delta_loc::{checkpoint_prefix, loc_window, loc_within, LOC_WINDOW};
 use crate::error::StoreError;
 use crate::file::{TableFile, FILE_HEADER_LEN};
-use rbitcoin_primitives::{le_u64, Fk, TableKind};
+use rbitcoin_primitives::{le_u64, DisjointBits, Fk, TableKind};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
@@ -63,7 +63,11 @@ impl InputEdge {
         let mut fk_b = [0u8; 8];
         fk_b[..5].copy_from_slice(&b[..5]);
         let parent = Fk(u64::from_le_bytes(fk_b));
-        let vout = u32::from(b[5]) | (u32::from(b[6]) << 8) | (u32::from(b[7]) << 16);
+        let vout = DisjointBits::place_above(
+            DisjointBits::place_above(u64::from(b[5]), u64::from(b[6]), 8),
+            u64::from(b[7]),
+            16,
+        ) as u32;
         let edge = Self { parent, vout };
         if parent.is_null() && vout != 0 {
             return Err(StoreError::Corrupt("input coinbase vout"));
