@@ -182,7 +182,7 @@ pub(crate) fn build_stamped(
     let height = tip.0 + 1;
     let deployments = chain
         .query
-        .deployment_states(&chain.params, tip)
+        .deployment_states(&chain.params, tip, &prev)
         .map_err(|e| io::Error::other(format!("sv2: versionbits: {e}")))?;
     let header_timestamp = stamp.header_timestamp;
     let bits = bitcoin::CompactTarget::from_consensus(stamp.n_bits);

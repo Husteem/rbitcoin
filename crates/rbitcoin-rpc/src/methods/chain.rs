@@ -1770,23 +1770,38 @@ fn chain_header_at(ctx: &RpcContext, height: Height) -> Result<rbitcoin_query::C
 }
 
 /// Core `LookupBlockIndex`: any stored header, on the active chain or not.
+/// The header is the one `hash` names. Its height walks `prev_fk` to the
+/// first ancestor in the active-chain index; a height never changes, so a
+/// concurrent reorg cannot make it wrong. A side branch longer than
+/// [`OFF_CHAIN_WALK_MAX`] errors.
 fn stored_block_header(
     ctx: &RpcContext,
     hash: &[u8; 32],
 ) -> Result<rbitcoin_query::ChainHeader, Value> {
-    if let Some(h) = ctx
+    let misc = |e: rbitcoin_store::StoreError| rpc_error(ERR_MISC, e.to_string());
+    let (_, rec) = ctx
         .query
-        .height_of_hash(hash)
-        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-    {
-        return chain_header_at(ctx, h);
-    }
-    let side = off_chain_header(ctx, hash)?
+        .get_header_by_hash(hash)
+        .map_err(misc)?
         .ok_or_else(|| rpc_error(ERR_INVALID_ADDRESS_OR_KEY, "Block not found"))?;
-    Ok(rbitcoin_query::ChainHeader {
-        height: side.height,
-        rec: side.rec,
-    })
+    let mut cur = rec.clone();
+    for steps in 0..=OFF_CHAIN_WALK_MAX {
+        if let Some(h) = ctx
+            .query
+            .confirmed_height_of_hash(&cur.hash)
+            .map_err(misc)?
+        {
+            return Ok(rbitcoin_query::ChainHeader {
+                height: h.0 + steps,
+                rec,
+            });
+        }
+        if cur.prev_fk.is_null() {
+            return Ok(rbitcoin_query::ChainHeader { height: steps, rec });
+        }
+        cur = ctx.query.get_header(cur.prev_fk).map_err(misc)?;
+    }
+    Err(rpc_error(ERR_MISC, "side header walk exceeded"))
 }
 
 /// Core `SoftForkDescPushBack` for a BIP9 deployment. `None` for a

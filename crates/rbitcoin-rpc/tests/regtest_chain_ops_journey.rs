@@ -4771,8 +4771,19 @@ fn testdummy_reorg_keeps_stale_state(
         *locked_in,
         "the stale tip keeps its own chain's state"
     );
-    let stale = dispatch(ctx, "getdeploymentinfo", vec![old_tip]).unwrap();
+    let stale = dispatch(ctx, "getdeploymentinfo", vec![old_tip.clone()]).unwrap();
     assert_eq!(stale["height"], 15, "{stale}");
+    let old_tip = rbitcoin_rpc::methods::parse_hash32_display(old_tip.as_str().unwrap()).unwrap();
+    let params = &ctx.chain.as_ref().unwrap().params;
+    let on_old_tip = ctx
+        .query
+        .deployment_states(params, Height(15), &old_tip)
+        .unwrap();
+    assert_eq!(
+        on_old_tip[0].state,
+        rbitcoin_consensus::versionbits::ThresholdState::Active,
+        "a template on the stale parent follows that parent's branch"
+    );
     assert_eq!(
         testdummy_row(ctx, None)["bip9"],
         json!({
@@ -4782,6 +4793,22 @@ fn testdummy_reorg_keeps_stale_state(
             "signalling": "----",
         }),
     );
+}
+
+/// A network where no deployment has a start time reads no header for the
+/// template's version bits.
+#[test]
+fn deployment_states_read_nothing_when_nothing_is_timed() {
+    use rbitcoin_consensus::versionbits::{DeploymentId, DeploymentStart, ThresholdState};
+    let mut params = rbitcoin_consensus::ChainParams::regtest();
+    params.deployments.get_mut(DeploymentId::TestDummy).start = DeploymentStart::NeverActive;
+    let (ctx, dir, hub) = ctx_regtest_hub_on(params.clone(), 300_000_000);
+    let tip = hub.tip_hash().unwrap().to_byte_array();
+    let lookups = rbitcoin_query::header_lookup_count();
+    let states = ctx.query.deployment_states(&params, Height(0), &tip).unwrap();
+    assert_eq!(rbitcoin_query::header_lookup_count(), lookups);
+    assert_eq!(states[0].state, ThresholdState::Failed);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Core `GetStateFor` with a start time, a timeout and a minimum activation

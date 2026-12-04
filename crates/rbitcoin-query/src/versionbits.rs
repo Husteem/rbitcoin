@@ -89,14 +89,29 @@ impl VersionBitsCache {
 }
 
 impl Query {
-    /// Core `GetStateFor` of every deployment for the block after `tip`.
+    /// Core `GetStateFor` of every deployment for the block after the
+    /// template parent `tip_hash` at height `tip`. The parent is read by hash,
+    /// so a reorg after the caller picked it cannot swap in another branch,
+    /// and not at all when no deployment has a start time.
     pub fn deployment_states(
         &self,
         params: &ChainParams,
         tip: Height,
+        tip_hash: &[u8; 32],
     ) -> Result<Vec<DeploymentState>, QueryError> {
-        let (_, rec) = self.header_at_height(tip)?.ok_or(StoreError::NotFound)?;
-        let tip = ChainHeader { height: tip.0, rec };
+        let timed = DeploymentId::ALL
+            .into_iter()
+            .any(|id| matches!(params.deployments.get(id).start, DeploymentStart::Time(_)));
+        // `state_after` answers a deployment without a start time before it
+        // reads the parent, so `None` is never taken for genesis here.
+        let tip = if timed {
+            let (_, rec) = self
+                .get_header_by_hash(tip_hash)?
+                .ok_or(StoreError::NotFound)?;
+            Some(ChainHeader { height: tip.0, rec })
+        } else {
+            None
+        };
         DeploymentId::ALL
             .into_iter()
             .map(|id| {
@@ -104,7 +119,7 @@ impl Query {
                 Ok(DeploymentState {
                     id,
                     bit: dep.bit,
-                    state: self.state_after(id, dep, Some(&tip))?,
+                    state: self.state_after(id, dep, tip.as_ref())?,
                 })
             })
             .collect()
@@ -283,15 +298,20 @@ impl Query {
 
     /// `from`'s ancestor at `height`. Reads `prev_fk` until the walk meets the
     /// active chain, then the height index.
+    ///
+    /// A reorg empties confirmed slots from the tip down and fills them from
+    /// the fork up, so `cur` still holding its slot after the ancestor is read
+    /// means that ancestor was `cur`'s. Otherwise the walk goes on by
+    /// `prev_fk`.
     fn ancestor(&self, from: &ChainHeader, height: u32) -> Result<ChainHeader, QueryError> {
         let mut cur = from.clone();
         while cur.height > height {
-            let active = self.header_at_height(Height(cur.height))?;
-            if active.is_some_and(|(_, rec)| rec.hash == cur.rec.hash) {
-                let (_, rec) = self
-                    .header_at_height(Height(height))?
-                    .ok_or(StoreError::NotFound)?;
-                return Ok(ChainHeader { height, rec });
+            if self.holds_slot(&cur)? {
+                if let Some((_, rec)) = self.header_at_height(Height(height))? {
+                    if self.holds_slot(&cur)? {
+                        return Ok(ChainHeader { height, rec });
+                    }
+                }
             }
             cur = ChainHeader {
                 height: cur.height - 1,
@@ -299,6 +319,12 @@ impl Query {
             };
         }
         Ok(cur)
+    }
+
+    fn holds_slot(&self, at: &ChainHeader) -> Result<bool, QueryError> {
+        Ok(self
+            .header_at_height(Height(at.height))?
+            .is_some_and(|(_, rec)| rec.hash == at.rec.hash))
     }
 
     /// Core `GetMedianTimePast` of `end`, read through `prev_fk` like

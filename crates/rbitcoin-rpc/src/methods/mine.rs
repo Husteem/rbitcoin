@@ -1010,7 +1010,7 @@ fn gbt_sketch(ctx: &RpcContext) -> Result<GbtSketch, Value> {
     let legacy_scale = if pre_segwit { 4 } else { 1 };
     let deployments = ctx
         .query
-        .deployment_states(&params, Height(tip_h))
+        .deployment_states(&params, Height(tip_h), &parse_hash32_display(&prev_hex)?)
         .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
     let NextBlock {
         mintime,
