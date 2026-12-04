@@ -844,6 +844,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     // Accepted inbound is grouped by asmap and told whether this node prunes,
     // so both are set before the listeners open below.
     let asmap = load_asmap(config.datadir.path(), config.asmap.as_deref());
+    node.peers
+        .set_ban_file(config.datadir.path().join("banlist.json"));
     node.peers.set_pruned(config.prune_seqsigwit);
     node.peers.set_asmap(asmap.clone());
     node.peers
@@ -3937,7 +3939,21 @@ pub fn stale_follow_replacement(
     if let Some(evicted) = peers.get(evict_id) {
         slots.represented.retain(|net| *net != evicted.net);
     }
-    outbound_full_relay_candidates(shared_peers, 1, &slots)
+    // Rotation disconnects the current peer before the replacement
+    // dial runs, and the dial refuses a manually banned target: a
+    // banned candidate is no replacement. Pick one candidate at a
+    // time (a wider batch would change the selector's own overlay
+    // rule) and set each banned pick aside, so a banned-only book
+    // leaves the current peer in place and an eligible row behind a
+    // banned one is picked instead.
+    loop {
+        let picked = outbound_full_relay_candidates(shared_peers, 1, &slots);
+        match picked.into_iter().next() {
+            None => return Vec::new(),
+            Some(net) if peers.net_banned(net) => slots.busy.push(net),
+            Some(net) => return vec![net],
+        }
+    }
 }
 
 fn outbound_full_relay_candidates(

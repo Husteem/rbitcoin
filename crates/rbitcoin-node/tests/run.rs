@@ -2844,6 +2844,40 @@ fn stale_rotation_replacement_skips_occupied_groups() {
     );
 }
 
+/// A manually banned candidate is no replacement: rotation runs the
+/// eviction before the dial, so a banned-only book must leave the
+/// current peer in place, and an eligible row behind the banned one
+/// is picked instead of being crowded out by it.
+#[test]
+fn stale_rotation_replacement_skips_banned_candidates() {
+    let peers = rbitcoin_net::PeerHub::new();
+    let a: SocketAddr = "45.1.0.1:8333".parse().unwrap();
+    let evicted = peers.register(
+        a,
+        a,
+        &version_for(a),
+        false,
+        PeerConnType::OutboundFullRelay,
+    );
+    let banned: SocketAddr = "45.3.0.1:8333".parse().unwrap();
+    let shared = book_of(&[banned]);
+    let target = rbitcoin_net::ban::parse_ban_target("45.3.0.1").unwrap();
+    peers
+        .ban_add(target, peers.now_secs() + 3600, false)
+        .unwrap();
+    assert!(
+        stale_follow_replacement(&peers, &shared, evicted.id, 2).is_empty(),
+        "the only candidate is banned, so the current peer stays"
+    );
+    let free: SocketAddr = "45.4.0.1:8333".parse().unwrap();
+    shared.lock().unwrap().add(free);
+    assert_eq!(
+        stale_follow_replacement(&peers, &shared, evicted.id, 2),
+        vec![rbitcoin_net::NetAddr::Ip(free)],
+        "the eligible row behind the banned one is the replacement"
+    );
+}
+
 fn onion_book(
     clearnet: &[SocketAddr],
     onion: rbitcoin_net::NetAddr,

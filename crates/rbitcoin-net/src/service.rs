@@ -589,6 +589,10 @@ impl InboundService {
             rbitcoin_log::info!("p2p: reject discouraged inbound {peer}");
             return None;
         }
+        if self.peers.inbound_endpoint_banned(endpoint) {
+            rbitcoin_log::info!("p2p: reject banned inbound {peer}");
+            return None;
+        }
         if self.shutdown.load(Ordering::SeqCst) {
             return None;
         }
@@ -873,6 +877,9 @@ pub async fn prepare_outbound_session(
     if peers.net_discouraged(peer_net) {
         return Err(NetError::Protocol("discouraged"));
     }
+    if peers.net_banned(peer_net) {
+        return Err(NetError::Protocol("banned"));
+    }
     let connect = async {
         match &peer {
             DialTarget::Socket(_) => dialer.connect_net(peer_net).await,
@@ -885,6 +892,31 @@ pub async fn prepare_outbound_session(
     )
     .await
     .map_err(|_| NetError::Timeout)??;
+    // A hostname dial keys the session on its name, which no IP ban
+    // matches. When the node resolved the name itself, the connected
+    // address is the endpoint: a manual ban on it refuses the dial
+    // here, before any handshake traffic, and the address is carried
+    // into the session so a later ban matches it too. Resolution is
+    // local not only for a direct dialer: a proxy dialer with no
+    // clearnet proxy (a Tor-only setup) also resolves and connects
+    // itself. Through a real proxy the name is resolved there and the
+    // stream's address is the proxy's, so nothing is carried or
+    // checked; overlay names are resolved by their proxy as well.
+    let resolved = match &peer {
+        DialTarget::Domain { host, .. }
+            if !host.ends_with(".onion")
+                && !host.ends_with(".b32.i2p")
+                && dialer.proxy_for(crate::OnlyNet::Ipv4).is_none() =>
+        {
+            connection.stream.peer_addr().ok()
+        }
+        _ => None,
+    };
+    if let Some(addr) = resolved {
+        if peers.ip_banned(addr.ip()) {
+            return Err(NetError::Protocol("banned"));
+        }
+    }
     let peer_hint = peer.version_socket();
     let bind = connection.local;
     let session = connection.session;
@@ -893,7 +925,7 @@ pub async fn prepare_outbound_session(
     // Core adds CNode before VERSION. Provisional row so getpeerinfo is non-empty
     // during handshake (p2p_handshake self-connect wait_until + assert_debug_log).
     let endpoint = PeerEndpoint {
-        addr: peer_hint,
+        addr: resolved.unwrap_or(peer_hint),
         net: peer_net,
         addrbind: bind,
     };
@@ -924,7 +956,14 @@ pub async fn prepare_outbound_session(
         },
     )
     .await?;
-    let sess = peers.register_handshaken_net(&provisional, endpoint, &ver, typ, wire);
+    // A ban added while this dial was connecting or handshaking must
+    // not leave a live session behind: publication checks the ban
+    // list under the ban lock and refuses a banned endpoint. The
+    // registration guard unregisters the provisional row on the way
+    // out.
+    let Some(sess) = peers.register_handshaken_net(&provisional, endpoint, &ver, typ, wire) else {
+        return Err(NetError::Protocol("banned"));
+    };
     sess.attach_tcp_shutdown(tcp_shutdown);
     if let Some(mp) = hub.mempool() {
         sess.set_inv_gen_floor(mp.next_accept_gen());
@@ -993,9 +1032,18 @@ pub async fn run_outbound_session(
         if peers.net_discouraged(peer_net) {
             return Err(NetError::Protocol("discouraged"));
         }
+        if peers.net_banned(peer_net) {
+            return Err(NetError::Protocol("banned"));
+        }
         let connection = dialer.connect_net(peer_net).await?;
         let _sam_session = connection.session;
         let stream = connection.stream;
+        // A ban can land while the connect is pending: re-check before
+        // the handshake, the same publication rule the full session
+        // path applies after its handshake.
+        if peers.net_banned(peer_net) {
+            return Err(NetError::Protocol("banned"));
+        }
         let height = hub.tip_height().map(|h| h as i32).unwrap_or(0);
         return crate::peer::run_feeler(
             stream,

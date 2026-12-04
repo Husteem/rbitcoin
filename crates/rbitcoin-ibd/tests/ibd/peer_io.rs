@@ -80,10 +80,10 @@ fn pio_pin_dropping_io_tasks_aborts_both_halves() {
                 let _hold = read_tx;
                 std::future::pending::<()>().await;
             }),
-            writer: tokio::spawn(async move {
+            writer: Some(tokio::spawn(async move {
                 let _hold = write_tx;
                 std::future::pending::<()>().await;
-            }),
+            })),
         };
         drop(tasks);
         tokio::task::yield_now().await;
@@ -1698,4 +1698,49 @@ fn ibd_learns_i2p_addrv2_port_zero_without_accepting_ip_port_zero() {
         Some(rbitcoin_net::netgroup::netgroup_net(source, None)),
         "the logical I2P sender is charged for its gossip"
     );
+}
+/// Aborting the parent while it is suspended after the reader spawn
+/// but before the writer exists still aborts the reader: the guard is
+/// created with the reader, before the yield. A detached reader would
+/// leave its oneshot open.
+#[test]
+fn pio_pin_abort_before_writer_spawn_aborts_reader() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (read_tx, read_rx) = tokio::sync::oneshot::channel::<()>();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let parent = tokio::spawn(async move {
+            let mut guard = PeerIoTasks {
+                reader: tokio::spawn(async move {
+                    let _hold = read_tx;
+                    std::future::pending::<()>().await;
+                }),
+                writer: None,
+            };
+            // The guard exists and the writer does not. Signal that
+            // instead of yielding: yield_now does not order the two
+            // tasks, so the abort could land before this first poll
+            // and the test would pass without the guard ever existing.
+            let _ = ready_tx.send(());
+            // The abort lands here, before the writer is spawned.
+            std::future::pending::<()>().await;
+            guard.writer = Some(tokio::spawn(async {}));
+            let _ = &mut guard;
+        });
+        ready_rx.await.expect("the parent created its guard");
+        parent.abort();
+        // The reader's held sender closes only when the reader is
+        // dropped, which is the guard's drop doing its work. Wait for
+        // the close: one yield does not guarantee the drop has run,
+        // and a surviving reader would leave the channel open until
+        // the timeout instead of passing or failing on a sample.
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), read_rx).await;
+        assert!(
+            matches!(closed, Ok(Err(_))),
+            "the reader survived the parent's abort: {closed:?}"
+        );
+    });
 }
