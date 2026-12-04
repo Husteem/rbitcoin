@@ -999,7 +999,6 @@ pub fn expected_services_disconnect_log(offered: u64, expected: u64) -> String {
 }
 
 // Feeler completion sentence. The disconnect path does not read it.
-#[cfg_attr(false, mutants::skip)]
 pub fn feeler_connection_completed_log() -> &'static str {
     "p2p: feeler connection completed"
 }
@@ -2001,7 +2000,6 @@ pub fn apply_pre_verack(
         }
         // A ping before verack only changes the log line. Both arms return
         // false, so the suite cannot tell this arm from the fallback.
-        #[cfg_attr(false, mutants::skip)]
         NetworkMessage::Ping(_) => {
             if let Some(s) = session {
                 rbitcoin_log::debug!(P2p, "{}", ping_prior_to_verack_log(s.id));
@@ -2760,7 +2758,6 @@ pub async fn peer_session_with(
             // flips after that frame is queued and before this loop polls it.
             // The read arm does not start while the budget is already blown,
             // so the suite cannot place that frame.
-            #[cfg_attr(false, mutants::skip)]
             if !over_budget {
                 hold_front = false;
             }

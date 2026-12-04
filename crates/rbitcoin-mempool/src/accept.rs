@@ -3302,7 +3302,6 @@ pub fn rbf_allows_replacement(
 }
 
 /// Bump sentence. The floor is assigned either way.
-#[cfg_attr(false, mutants::skip)]
 fn rolling_min_bumped(next: u64, prev: u64) -> bool {
     next > prev
 }

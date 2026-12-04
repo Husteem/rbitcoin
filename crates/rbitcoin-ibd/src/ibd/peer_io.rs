@@ -174,7 +174,6 @@ pub const LATE_ANSWER_MS: u64 = 120_000;
 
 /// Empty side-set and solicited counters for a new [`PeerSlot`].
 /// New counters at zero. `Default` builds the same triple.
-#[cfg_attr(false, mutants::skip)]
 pub fn solicit_track() -> (
     Arc<Mutex<super::state::BlockHashSet>>,
     Arc<AtomicU64>,
@@ -670,7 +669,6 @@ pub fn ibd_mono_ms() -> u64 {
 
 /// `0` means no stamp yet. A running test is already past that millisecond.
 #[doc(hidden)]
-#[cfg_attr(false, mutants::skip)]
 pub fn wait_past_mono_sentinel() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
     while ibd_mono_ms() == 0 {
@@ -836,7 +834,6 @@ pub fn send_threshold_dead(sinks: &PeerEventSinks, id: usize) {
 }
 
 /// One debug line. The misbehavior score is applied either way.
-#[cfg_attr(false, mutants::skip)]
 fn first_invalid_v2(logged: &mut bool) -> bool {
     if *logged {
         return false;

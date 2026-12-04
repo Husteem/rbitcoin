@@ -3074,7 +3074,6 @@ pub fn settled_restatus_notes(
 pub const TICK_SCAN_MAX_GAP: u32 = 32;
 
 // `seen == now` already returned, so `>=` matches `>`.
-#[cfg_attr(feature = "mutants", mutants::skip)]
 fn tick_forward(b: u32, a: u32) -> bool {
     b > a
 }
@@ -3098,7 +3097,6 @@ pub fn tick_scan(seen: Option<u32>, now: Option<u32>) -> Option<Option<Vec<u32>>
 }
 
 // A same-sized leftover is not pushed. The sweep runs only once the map is larger.
-#[cfg_attr(feature = "mutants", mutants::skip)]
 fn last_sent_outgrew(last_sent: usize, subs: usize) -> bool {
     last_sent > subs
 }

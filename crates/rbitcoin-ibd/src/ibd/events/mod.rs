@@ -88,7 +88,6 @@ pub fn ordered_live_has_header_room(live: usize, need_ready_headroom: bool) -> b
 }
 
 // Perf meter only. `drain_events` is not a session result; the drain returns `Ok(true)` either way.
-#[cfg_attr(feature = "mutants", mutants::skip)]
 fn count_drain_event(events: &mut u64) {
     *events += 1;
 }
@@ -1368,13 +1367,11 @@ pub fn inject_learned_addrs(
 }
 
 // Learned-address tally only feeds the debug line. The book insert is the session result.
-#[cfg_attr(false, mutants::skip)]
 fn tally_learned_addr(added: &mut usize) {
     *added += 1;
 }
 
 // The total only chooses whether the debug line is emitted.
-#[cfg_attr(feature = "mutants", mutants::skip)]
 fn log_learned_addrs(from_peer: usize, added: usize, book_len: usize) {
     if added > 0 {
         rbitcoin_log::debug!(
@@ -2083,7 +2080,6 @@ fn apply_tip_child_bad_prev(
 }
 
 // Clock-wait log rate only. The halt reads `cascade_at`, not this sample.
-#[cfg_attr(false, mutants::skip)]
 fn log_time_too_new_wait(height: u32, hash: BlockHash, err: &str) {
     static N: AtomicU32 = AtomicU32::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2169,7 +2165,6 @@ pub fn apply_engine_fault_reject(
 }
 
 // Consensus-invalid log rate only. Stuck, rewind, and the height map do not read it.
-#[cfg_attr(false, mutants::skip)]
 fn log_consensus_invalid(height: u32, hash: BlockHash, err: &str) {
     static N: AtomicU32 = AtomicU32::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed) + 1;
