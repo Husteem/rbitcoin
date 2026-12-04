@@ -838,13 +838,16 @@ pub struct ChainHub {
     pub generate_lock: tokio::sync::Mutex<()>,
     /// Tests stop one `generate` before this 0-based block index. `0` mines
     /// the whole call. Production never sets it.
+    #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub generate_fail_before: AtomicU32,
     /// Test latch. Async generate parks after accept and before
     /// `commit_generated_txids` while this is set. Production leaves it clear.
+    #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub pause_before_generate_commit: AtomicBool,
     /// Set while async generate is parked on [`Self::pause_before_generate_commit`].
+    #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub generate_commit_parked: AtomicBool,
     /// Optional cluster mempool (tip-mode tx relay + confirm remove).
@@ -1074,8 +1077,11 @@ impl ChainHub {
             tip_tx,
             connect_lock: std::sync::Mutex::new(()),
             generate_lock: tokio::sync::Mutex::new(()),
+            #[cfg(debug_assertions)]
             generate_fail_before: AtomicU32::new(0),
+            #[cfg(debug_assertions)]
             pause_before_generate_commit: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
             generate_commit_parked: AtomicBool::new(false),
             mempool: std::sync::OnceLock::new(),
             self_weak: std::sync::OnceLock::new(),
@@ -2887,6 +2893,7 @@ impl ChainHub {
         Ok(())
     }
 
+    #[cfg(debug_assertions)]
     fn generate_stopped(stop: u32, index: u32) -> bool {
         stop != 0 && index == stop
     }
@@ -2998,8 +3005,8 @@ impl ChainHub {
                 }
             };
             for i in 0..nblocks {
-                let stop = hub.generate_fail_before.load(Ordering::Relaxed);
-                if Self::generate_stopped(stop, i) {
+                #[cfg(debug_assertions)]
+                if Self::generate_stopped(hub.generate_fail_before.load(Ordering::Relaxed), i) {
                     return Err(NetError::Consensus(
                         "generate lost the tip during proof-of-work".into(),
                     ));
@@ -3035,18 +3042,20 @@ impl ChainHub {
         .expect("generate")
     }
 
-    /// Test latch between accept and `commit_generated_txids`. Clear in
-    /// production, so this returns without yielding. The wait is on the
-    /// generate task: aborting the request does not cancel it.
+    /// Test latch between accept and `commit_generated_txids`. Release builds
+    /// return at once. The wait is on the generate task: aborting the request
+    /// does not cancel it.
     async fn park_before_generate_commit(hub: &ChainHub) {
-        if !hub.pause_before_generate_commit.load(Ordering::Acquire) {
-            return;
+        #[cfg(not(debug_assertions))]
+        let _ = hub;
+        #[cfg(debug_assertions)]
+        if hub.pause_before_generate_commit.load(Ordering::Acquire) {
+            hub.generate_commit_parked.store(true, Ordering::Release);
+            while hub.pause_before_generate_commit.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+            hub.generate_commit_parked.store(false, Ordering::Release);
         }
-        hub.generate_commit_parked.store(true, Ordering::Release);
-        while hub.pause_before_generate_commit.load(Ordering::Acquire) {
-            tokio::task::yield_now().await;
-        }
-        hub.generate_commit_parked.store(false, Ordering::Release);
     }
 
     fn drain_generate_indexes(&self) {
