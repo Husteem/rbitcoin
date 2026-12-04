@@ -173,11 +173,52 @@ pub fn path_drained(st: &IbdWorkState) -> bool {
     st.ordered.is_empty() && !on_path_inflight(st)
 }
 
+/// Record a newly connected peer's advertised height. Unlatches `headers_done`
+/// when the peer advertises above the current confirmed tip so header polling
+/// queries it before IBD can exit.
+pub fn note_peer_connected(st: &mut IbdWorkState, peer_height: u32, tip_h: u32) {
+    st.max_peer_height = st.max_peer_height.max(peer_height);
+    if peer_height > tip_h {
+        st.headers_done = false;
+    }
+}
+
+/// Every peer that could still extend the chain has confirmed empty.
+///
+/// When at least one live peer advertises above `tip_h`, every such peer must
+/// have confirmed empty (retired in `walk_quiet` or answered empty in
+/// `empty_header_peers`). When no live peer is taller, every live peer must
+/// have confirmed empty.
+pub(crate) fn empty_headers_peers_confirmed(st: &IbdWorkState, tip_h: u32) -> bool {
+    let has_taller = st.slots.iter().any(|s| s.alive && s.peer_height > tip_h);
+    let mut checked = 0usize;
+    for s in &st.slots {
+        if !s.alive || (has_taller && s.peer_height <= tip_h) {
+            continue;
+        }
+        checked += 1;
+        if !st.header_walk.walk_quiet.contains(&s.id) && !st.empty_header_peers.contains(&s.id) {
+            return false;
+        }
+    }
+    checked > 0
+}
+
+fn has_unqueried_taller_peer(st: &IbdWorkState, tip_h: u32) -> bool {
+    st.slots.iter().any(|s| {
+        s.alive
+            && s.peer_height > tip_h
+            && !st.header_walk.walk_quiet.contains(&s.id)
+            && !st.empty_header_peers.contains(&s.id)
+    })
+}
+
 /// IBD densify may exit: no best-chain remainder and at the most-work path tip.
 ///
 /// `max_peer_height` may sit far above that path (less-work high-height fork
 /// or bogus `version.start_height`). Empty-EOF (`headers_done`) means we do
-/// not chase that height. Neither does a proven header walk at the tip that no
+/// not chase that height once no alive peer taller than the tip remains
+/// unqueried. Neither does a proven header walk at the tip that no
 /// connected peer can extend. A 2-block connecting-header hole still holds
 /// exit.
 #[inline]
@@ -191,7 +232,7 @@ pub fn ibd_caught_up(st: &IbdWorkState, tip_h: u32) -> bool {
     match header_lag_behind_peers(st, tip_h) {
         0 => true,
         2 => false,
-        _ => st.headers_done,
+        _ => st.headers_done && !has_unqueried_taller_peer(st, tip_h),
     }
 }
 

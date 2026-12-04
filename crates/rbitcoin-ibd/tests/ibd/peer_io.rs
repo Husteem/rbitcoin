@@ -527,6 +527,48 @@ async fn one_solicited_headers_reply_stays_off_the_session_window() {
     assert!(body_rx.try_recv().is_err(), "the overflow stays connected");
 }
 
+/// An unsolicited empty `headers` frame is charged to the session window and
+/// dropped after decode so it cannot race ahead of a later `getheaders` ask
+/// across the async decode pool. A solicited empty reply still reaches `ctrl`.
+#[tokio::test]
+async fn unsolicited_empty_headers_is_dropped_at_reader_before_later_ask() {
+    use rbitcoin_net::peer_dos::DEFAULT_MAX_BYTES_PER_SEC;
+
+    let (mut ctx, _out, _body_rx, mut ctrl_rx) = test_ctx(1);
+    ctx.rate = PeerRateLimiter::new(4, DEFAULT_MAX_BYTES_PER_SEC);
+    assert!(!ctx.handle(Ok(headers_frame(&[]))));
+    assert_eq!(ctx.rate.cur_msgs, 1, "unsolicited empty frame is charged");
+
+    // A later ask arrives while the unsolicited empty frame may still decode,
+    // followed by a solicited non-empty reply. Only the solicited reply may
+    // arrive on `ctrl`, never the earlier unsolicited empty frame.
+    ctx.headers_asks.note_ask(ibd_mono_ms());
+    assert!(!ctx.handle(Ok(headers_frame(&[one_header()]))));
+    let ev = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+        .await
+        .expect("solicited reply reaches ctrl")
+        .expect("ctrl open");
+    match ev {
+        PeerEvent::Headers { headers, .. } => assert_eq!(
+            headers.len(),
+            1,
+            "the earlier unsolicited empty frame must not reach ctrl"
+        ),
+        _ => panic!("expected solicited headers event"),
+    }
+
+    ctx.headers_asks.note_ask(ibd_mono_ms());
+    assert!(!ctx.handle(Ok(headers_frame(&[]))));
+    let ev = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+        .await
+        .expect("solicited empty reply reaches ctrl")
+        .expect("ctrl open");
+    match ev {
+        PeerEvent::Headers { headers, .. } => assert!(headers.is_empty()),
+        _ => panic!("expected solicited empty headers event"),
+    }
+}
+
 /// A `notfound` is not a headers reply: it neither spends the ask nor skips
 /// the window.
 #[tokio::test]

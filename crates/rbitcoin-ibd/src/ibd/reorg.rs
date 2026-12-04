@@ -816,7 +816,7 @@ pub fn commit_header_rewind(
     hub.query.clear_milestone_path_above(prep.lca_h);
     super::header_walk::on_confirmed_rewind(st, hub, prep.lca_h);
     hub.query.set_lookup_taken_hi(Some(prep.lca_h));
-    st.headers_done = false;
+    st.unlatch_headers_done();
     let tip = hub.tip_height().zip(hub.tip_hash());
     let mut prev = prep.lca;
     for (i, hash) in path.iter().enumerate() {

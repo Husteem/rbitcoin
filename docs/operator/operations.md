@@ -157,7 +157,7 @@ Clean smoke:
 | `--regtest-pow-bits BITS` | `regtest_pow_bits=` | unset — regtest only. Compact bits in hex (`0x1f7fffff`, `0x` optional). Without retargeting, a block at height >= 1 must carry them in place of `0x207fffff`, except a retarget height (a multiple of 144, as in Core), which keeps the parent's bits (including the pow limit), and a block more than 2 × spacing after its parent (block 1 on a real clock), which may still use the pow-limit bits. That sets the difficulty of a chain still at the pow limit: a chain already carrying harder bits keeps them, with or without the flag and whatever its value, so a new value needs a fresh chain. With `--regtest-block-time` or `--regtest-retarget-interval`, heights 1 through the first retarget height must carry them, on a new chain or an existing one, and later heights retarget. None of those exceptions applies. `generatetoaddress` returns an error when the target does not fit one nonce span. Refused on other networks, and for zero, negative or overflowing bits and bits not harder than the limit |
 | `--regtest-block-time SECS` | `regtest_block_time=` | unset — regtest only. Turns on mainnet retargeting toward one block per SECS (600 when only the interval is set). Clears regtest's no-retarget and min-difficulty rules. Heights 1 through the first retarget height carry `--regtest-pow-bits`, or the ceiling bits when unset. A retarget holds the measured timespan between a quarter of SECS × interval, rounded down, and four times it (Core's arithmetic; a timespan that is not a multiple of 4 can rise more than 4x, 7x at 7 seconds). It stays between the floor, the smallest target whose hardest step stays above zero, and the ceiling, the largest target whose product with four timespans fits 256 bits. Refused for 0, on other networks, for SECS × interval under 4 seconds or past `u32::MAX`, and with `--regtest-pow-bits` easier than the ceiling or harder than the floor. Turned on over an existing chain, it applies to new blocks. Stored blocks are not checked again. Heights through the first retarget height expect the start bits, whatever bits the chain carries. Above it, a block keeps its parent's bits until the next retarget height, which brings them between the floor and the ceiling |
 | `--regtest-retarget-interval N` | `regtest_retarget_interval=` | unset — regtest only. Blocks per retarget period (2016 when only the block time is set); at least 2. Also turns retargeting on |
-| `--min-chain-work HEX` | `min_chain_work=` | Core's `nMinimumChainWork` on mainnet, testnet3, and testnet4. Unset on signet, testnet5, and regtest. This is the densify and relay work floor. During initial block download, a `headers` message shorter than 2,000 that ends an outbound full-relay or block-relay peer's chain under the floor disconnects that peer (`outbound_insufficient_work_disconnect`). A full 2,000-header page does not. A later shorter fork does not drop a peer whose stored best-known header already meets the floor. Inbound peers, `--connect`, and `--trust-peer` stay. An `inv`, `block`, or `cmpctblock` does not replace that best-known header with less work or with unknown work. The work measured for the header is kept after it leaves the pending map (`best_known_moves_forward`) |
+| `--min-chain-work HEX` | `min_chain_work=` | Core's `nMinimumChainWork` on mainnet, testnet3, and testnet4. Unset on signet, testnet5, and regtest. This is the densify, relay, and wallet-listener work floor: Electrum and Esplora stay unbound until tip work reaches it (then bind automatically during tip-follow once any `--sh-index` readiness is also met). During initial block download, a `headers` message shorter than 2,000 that ends an outbound full-relay or block-relay peer's chain under the floor disconnects that peer (`outbound_insufficient_work_disconnect`). A full 2,000-header page does not. A later shorter fork does not drop a peer whose stored best-known header already meets the floor. Inbound peers, `--connect`, and `--trust-peer` stay. An `inv`, `block`, or `cmpctblock` does not replace that best-known header with less work or with unknown work. The work measured for the header is kept after it leaves the pending map (`best_known_moves_forward`) |
 | `--check-blocks N` | `check_blocks=` | 6; `0` / negative = whole chain |
 | `--ua-comment STR` | `ua_comment=` | empty — BIP14 subversion |
 | `--max-run-secs N` | `max_run_secs=` | unset — process exit after N seconds |
@@ -727,11 +727,15 @@ pread/pwrite**. Full modality matrix:
 wait for peers, so `stop`, `addnode`, and status calls remain available while it
 waits. Otherwise it binds after catch-up and the scripthash materialize.
 
-Electrum and Esplora bind only after catch-up finishes and that index
-materializes. On mainnet those can take minutes (a schema backfill) to hours
-(IBD). The health listener answers through all of it. A configured listener that
-cannot bind stops the node with exit 1 when its turn comes, so a busy RPC,
-Electrum, Esplora, or SV2 port can end a run after catch-up.
+Electrum and Esplora bind only after catch-up finishes, tip work meets
+`--min-chain-work`, and (with `--sh-index`) that index materializes. On mainnet
+those can take minutes (a schema backfill) to hours (IBD). Because
+`--startup-notify` runs when the node enters tip-follow, it can fire before
+deferred Electrum or Esplora listeners bind whenever tip work is still below
+`--min-chain-work` or `--sh-index` is still catching up. The health listener
+answers through all of it. A configured listener that cannot bind stops the node
+with exit 1 when its turn comes, so a busy RPC, Electrum, Esplora, or SV2 port
+can end a run after catch-up.
 
 | Route | Answer |
 |-------|--------|
