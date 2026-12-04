@@ -559,11 +559,18 @@ pub fn finish_post_commit_hashes(
     query: &Query,
     items: &[(u32, [u8; 32])],
 ) -> Result<(), ConfirmError> {
+    finish_post_commit_hashes_checked(query, items).map(|_| ())
+}
+
+fn finish_post_commit_hashes_checked(
+    query: &Query,
+    items: &[(u32, [u8; 32])],
+) -> Result<bool, ConfirmError> {
     let pending_token = query.store().spend_annotate_token();
     let pending_height = query.store().spend_annotate_pending();
     let queued = query.store().txs.take_pending_queued();
     if queued.is_empty() && !query.spend_index_enabled() && pending_height.is_none() {
-        return Ok(());
+        return Ok(true);
     }
     let drain_max_fk = queued.iter().filter_map(|(_, fk)| fk.get()).max();
     let mut queued = Some(queued);
@@ -632,7 +639,7 @@ pub fn finish_post_commit_hashes(
             query.store().clear_spend_annotate_pending(pending_token);
         }
     }
-    Ok(())
+    Ok(all_active)
 }
 
 #[doc(hidden)]
@@ -700,9 +707,15 @@ pub fn publish_spend_marker(query: &Query, tip: u32) -> Result<(), ConfirmError>
 #[doc(hidden)]
 pub fn rewrite_spend_heights(query: &Query, annotated: u32, tip: u32) -> Result<u32, ConfirmError> {
     rbitcoin_log::info!("store: replay spend annotations ({annotated}, {tip}]");
-    let replayed = annotate_spend_heights_with(query, annotated + 1, tip, |height| {
-        checkpoint_replay_chunk(query, height)
-    })?;
+    let (replayed, all_active) =
+        annotate_spend_heights_with(query, annotated + 1, tip, |height| {
+            checkpoint_replay_chunk(query, height)
+        })?;
+    if !all_active {
+        return Err(ConfirmError::Store(StoreError::Corrupt(
+            "invariant: spend replay skipped active height",
+        )));
+    }
     publish_spend_marker(query, tip)?;
     Ok(replayed)
 }
@@ -736,23 +749,31 @@ pub fn annotate_pending_spends(query: &Query) -> Result<(), ConfirmError> {
     let Some(from) = query.store().spend_annotate_pending() else {
         return Ok(());
     };
+    let mut complete = true;
     if let Some(tip) = query.tip_height().map(|h| h.0).filter(|&t| t >= from) {
         rbitcoin_log::warn!(
             "confirm: replay spend annotations [{from}, {tip}] after a failed write"
         );
         let t = Instant::now();
-        annotate_spend_heights(query, from, tip)?;
+        let (_, all_active) = annotate_spend_heights(query, from, tip)?;
+        complete = all_active && query.tip_height().is_some_and(|now| now.0 <= tip);
         crate::note_confirm(
             &query.confirm_stats().spend_replay_ns,
             t.elapsed().as_nanos() as u64,
         );
     }
-    query.store().clear_spend_annotate_pending(token);
+    if complete {
+        query.store().clear_spend_annotate_pending(token);
+    }
     Ok(())
 }
 
 #[doc(hidden)]
-pub fn annotate_spend_heights(query: &Query, start: u32, tip: u32) -> Result<u32, ConfirmError> {
+pub fn annotate_spend_heights(
+    query: &Query,
+    start: u32,
+    tip: u32,
+) -> Result<(u32, bool), ConfirmError> {
     annotate_spend_heights_with(query, start, tip, |_| Ok(()))
 }
 
@@ -761,12 +782,13 @@ fn annotate_spend_heights_with(
     start: u32,
     tip: u32,
     mut after_chunk: impl FnMut(u32) -> Result<(), ConfirmError>,
-) -> Result<u32, ConfirmError> {
+) -> Result<(u32, bool), ConfirmError> {
     let heights: Vec<u32> = (start..=tip).collect();
     let replayed = heights.len() as u32;
     let started = std::time::Instant::now();
     let mut logged_at = started;
     let mut done = 0u32;
+    let mut all_active = true;
     for chunk in heights.chunks(REPLAY_BATCH) {
         let mut items = Vec::with_capacity(chunk.len());
         for &h in chunk {
@@ -780,7 +802,9 @@ fn annotate_spend_heights_with(
             };
             items.push((h, rec.hash));
         }
-        finish_post_commit_hashes(query, &items)?;
+        if !finish_post_commit_hashes_checked(query, &items)? {
+            all_active = false;
+        }
         let height = *chunk.last().unwrap_or(&tip);
         after_chunk(height)?;
         done = done.saturating_add(chunk.len() as u32);
@@ -792,7 +816,7 @@ fn annotate_spend_heights_with(
             logged_at = std::time::Instant::now();
         }
     }
-    Ok(replayed)
+    Ok((replayed, all_active))
 }
 
 #[doc(hidden)]
@@ -807,7 +831,9 @@ pub fn annotate_slots_from_connected_hash(
         _ => return Ok(false),
     }
     let Some((hfk, _)) = query.get_header_by_hash(hash).map_err(ConfirmError::from)? else {
-        return Ok(false);
+        return Err(ConfirmError::Store(StoreError::Corrupt(
+            "invariant: spend replay missing connected header",
+        )));
     };
     let Some(tx_fks) = query
         .store()
@@ -815,7 +841,9 @@ pub fn annotate_slots_from_connected_hash(
         .get_list(hfk)
         .map_err(ConfirmError::from)?
     else {
-        return Ok(false);
+        return Err(ConfirmError::Store(StoreError::Corrupt(
+            "invariant: spend replay missing header_txs",
+        )));
     };
     for (tx_i, &spend_fk) in tx_fks.iter().enumerate() {
         // Parent edges live in `input`. Script and witness may be pruned.

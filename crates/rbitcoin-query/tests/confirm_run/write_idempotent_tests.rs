@@ -3766,6 +3766,78 @@ fn datadir_hdd_submits_head_after_annotate() {
         );
         assert_spindle_schedule(&spindle_trace_snapshot(), hdd, false);
         spindle_trace_clear();
+        if !hdd {
+            assert_annotate_pending_spends_requires_active_header_txs(&q, &b1);
+        }
         let _ = std::fs::remove_dir_all(&path);
     }
+}
+
+fn assert_annotate_pending_spends_requires_active_header_txs(
+    q: &rbitcoin_query::Query,
+    b1: &bitcoin::Block,
+) {
+    use bitcoin::hashes::Hash;
+    use rbitcoin_primitives::Height;
+    use rbitcoin_query::chain_view::forget_height_of_hash_on_call;
+    use rbitcoin_query::confirm_run::write::{annotate_pending_spends, rewrite_spend_heights};
+    use rbitcoin_store::{ClassCWrite, HeaderRecord};
+
+    let _ = q.store().note_spend_annotate_pending(1);
+    forget_height_of_hash_on_call(1);
+    annotate_pending_spends(q).expect("inactive replay returns Ok without clearing");
+    assert_eq!(
+        q.store().spend_annotate_pending(),
+        Some(1),
+        "annotate_pending_spends must keep the marker when a replayed height was inactive"
+    );
+    annotate_pending_spends(q).expect("complete replay clears");
+    assert_eq!(q.store().spend_annotate_pending(), None);
+
+    forget_height_of_hash_on_call(1);
+    let skipped = rewrite_spend_heights(q, 0, 1).unwrap_err();
+    assert!(
+        skipped
+            .to_string()
+            .contains("spend replay skipped active height"),
+        "{skipped}"
+    );
+
+    let (hfk1, _) = q
+        .get_header_by_hash(&b1.block_hash().to_byte_array())
+        .unwrap()
+        .expect("connected height 1 header");
+    let b2 = rbitcoin_consensus::mine_empty_regtest(b1.block_hash(), b1.header.time + 600, 2);
+    let hdr2 = HeaderRecord {
+        prev_fk: hfk1,
+        version: b2.header.version.to_consensus(),
+        timestamp: b2.header.time,
+        bits: b2.header.bits.to_consensus(),
+        nonce: b2.header.nonce,
+        merkle_root: b2.header.merkle_root.to_byte_array(),
+        hash: b2.block_hash().to_byte_array(),
+        size: 0,
+        weight: 0,
+    };
+    let hfk2 = q
+        .ensure_header(&hdr2)
+        .expect("insert header without header_txs");
+    let write = ClassCWrite::for_test();
+    q.store()
+        .confirmed
+        .set_many(&write, &[(Height(2), hfk2)])
+        .expect("publish height 2 without header_txs");
+    let _ = q.store().note_spend_annotate_pending(2);
+    let corrupt = annotate_pending_spends(q).unwrap_err();
+    assert!(
+        corrupt
+            .to_string()
+            .contains("spend replay missing header_txs"),
+        "{corrupt}"
+    );
+    assert_eq!(
+        q.store().spend_annotate_pending(),
+        Some(2),
+        "missing header_txs must fail closed and retain spend_annotate_pending"
+    );
 }
