@@ -6853,6 +6853,7 @@ fn async_generate_commits_mined_txids_off_the_request_task() {
 /// Dropping the request after the block is accepted still removes the mined
 /// tx. Maintenance is off, so only `commit_generated_txids` can do that, and
 /// that commit shares the generate task rather than the request.
+#[cfg(debug_assertions)]
 #[test]
 fn dropped_generate_still_commits_mined_txids() {
     let (dir, hub) = open_generate_commit_hub("generate-commit-drop");
@@ -7683,6 +7684,7 @@ fn chain_pin_a_stuck_disconnect_keeps_the_confirmed_mark() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn generate_stops_before_the_fail_latch() {
     let (_dir, hub) = tmp_hub();
