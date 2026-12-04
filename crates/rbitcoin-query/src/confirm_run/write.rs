@@ -748,22 +748,21 @@ pub fn annotate_pending_spends(query: &Query) -> Result<(), ConfirmError> {
     let Some(from) = query.store().spend_annotate_pending() else {
         return Ok(());
     };
-    let mut complete = true;
     if let Some(tip) = query.tip_height().map(|h| h.0).filter(|&t| t >= from) {
         rbitcoin_log::warn!(
             "confirm: replay spend annotations [{from}, {tip}] after a failed write"
         );
         let t = Instant::now();
         let (_, all_active) = annotate_spend_heights(query, from, tip)?;
-        complete = all_active && query.tip_height().is_some_and(|now| now.0 <= tip);
         crate::note_confirm(
             &query.confirm_stats().spend_replay_ns,
             t.elapsed().as_nanos() as u64,
         );
+        if !all_active || query.tip_height().is_none_or(|now| now.0 > tip) {
+            return Err(ConfirmError::Store(StoreError::Stale("chain view moved")));
+        }
     }
-    if complete {
-        query.store().clear_spend_annotate_pending(token);
-    }
+    query.store().clear_spend_annotate_pending(token);
     Ok(())
 }
 

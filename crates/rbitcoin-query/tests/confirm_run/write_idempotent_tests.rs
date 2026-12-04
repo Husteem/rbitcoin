@@ -3767,7 +3767,7 @@ fn datadir_hdd_submits_head_after_annotate() {
         assert_spindle_schedule(&spindle_trace_snapshot(), hdd, false);
         spindle_trace_clear();
         if !hdd {
-            assert_annotate_pending_spends_requires_active_header_txs(&q, &b1);
+            assert_annotate_pending_spends_requires_active_header_txs(&q, &params, &b1);
         }
         let _ = std::fs::remove_dir_all(&path);
     }
@@ -3775,21 +3775,52 @@ fn datadir_hdd_submits_head_after_annotate() {
 
 fn assert_annotate_pending_spends_requires_active_header_txs(
     q: &rbitcoin_query::Query,
+    params: &ChainParams,
     b1: &bitcoin::Block,
 ) {
     use bitcoin::hashes::Hash;
     use rbitcoin_primitives::Height;
     use rbitcoin_query::chain_view::forget_height_of_hash_on_call;
     use rbitcoin_query::confirm_run::write::{annotate_pending_spends, rewrite_spend_heights};
-    use rbitcoin_store::{ClassCWrite, HeaderRecord};
+    use rbitcoin_query::confirm_run::{
+        confirm_scripts_phase, confirm_wire_load_from_plan, confirm_wire_lookup_stamp,
+        confirm_write_phase, ScriptPreverified,
+    };
+    use rbitcoin_query::ConfirmError;
+    use rbitcoin_store::{ClassCWrite, HeaderRecord, StoreError};
+    use std::sync::Arc;
+
+    let b2 = rbitcoin_consensus::mine_empty_regtest(b1.block_hash(), b1.header.time + 600, 2);
+    let items2 = [(Height(2), Arc::new(b2.clone()), None)];
+    let stamped2 =
+        confirm_wire_lookup_stamp(q, params, Milestone::NONE, &items2, None).expect("stamp b2");
+    let mat2 = confirm_wire_load_from_plan(
+        q,
+        params,
+        Milestone::NONE,
+        stamped2,
+        None,
+        &ScriptPreverified::new(),
+    )
+    .expect("load b2");
+    let ok2 = confirm_scripts_phase(mat2.batch).expect("scripts b2");
 
     let _ = q.store().note_spend_annotate_pending(1);
     forget_height_of_hash_on_call(1);
-    annotate_pending_spends(q).expect("inactive replay returns Ok without clearing");
+    let stale = confirm_write_phase(q, params, Milestone::NONE, ok2.batch).unwrap_err();
+    assert!(
+        matches!(stale, ConfirmError::Store(StoreError::Stale(_))),
+        "inactive pending replay must stop confirm_write_phase with Stale: {stale}"
+    );
+    assert_eq!(
+        q.tip_height(),
+        Some(Height(1)),
+        "confirm_write_phase must not advance tip after an incomplete pending replay"
+    );
     assert_eq!(
         q.store().spend_annotate_pending(),
         Some(1),
-        "annotate_pending_spends must keep the marker when a replayed height was inactive"
+        "confirm_write_phase must keep the marker when pending replay skips an inactive height"
     );
     annotate_pending_spends(q).expect("complete replay clears");
     assert_eq!(q.store().spend_annotate_pending(), None);
@@ -3813,7 +3844,6 @@ fn assert_annotate_pending_spends_requires_active_header_txs(
         .get_header_by_hash(&b1.block_hash().to_byte_array())
         .unwrap()
         .expect("connected height 1 header");
-    let b2 = rbitcoin_consensus::mine_empty_regtest(b1.block_hash(), b1.header.time + 600, 2);
     let hdr2 = HeaderRecord {
         prev_fk: hfk1,
         version: b2.header.version.to_consensus(),
