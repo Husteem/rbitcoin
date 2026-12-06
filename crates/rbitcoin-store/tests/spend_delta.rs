@@ -1206,6 +1206,56 @@ fn a_failed_checkpoint_holds_its_notes_sorted() {
     assert_eq!(log.slots_at(&abs).unwrap(), want);
 }
 
+/// Sealed notes far from slot zero, as a chain past genesis has them: the
+/// sealed directory's buckets are offsets from the first note's key, so
+/// every note reads back by itself and in a batch, and a slot between two
+/// notes reads zero (no note, and no fold wrote its page).
+#[test]
+fn sealed_notes_far_from_slot_zero_read_back() {
+    let d = dir();
+    let log = SpendPageLog::create(&d).unwrap();
+    let start = 4096 * 1_000_003 + 8;
+    let slots: Vec<(u64, [u8; 8])> = (0..1000u64)
+        .map(|i| (start + i * 4096 * 3 + (i % 7) * 8, (i + 1).to_le_bytes()))
+        .collect();
+    log.note_slots(&slots).unwrap();
+    let failed = log.checkpoint(
+        |l| {
+            l.freeze_open(1, None::<fn(&[u8; 8]) -> _>)?;
+            Err(rbitcoin_store::error::StoreError::Corrupt("injected"))
+        },
+        &mut MemBody::new(0),
+        None,
+    );
+    assert!(failed.is_err());
+    for &(abs, meta) in &slots {
+        assert_eq!(log.slot(abs).unwrap(), Some(meta), "abs {abs}");
+        assert_eq!(
+            log.slot(abs + 4096).unwrap(),
+            Some([0u8; 8]),
+            "abs {abs} + one page: no note, no fold"
+        );
+    }
+    // Past the last note, through the bucket just past the directory's last
+    // one and beyond: a page no note is on reads zero.
+    let last = slots.last().unwrap().0;
+    for j in 1..=600u64 {
+        assert_eq!(log.slot(last + j * 4096).unwrap(), Some([0u8; 8]), "{j}");
+    }
+    let abs: Vec<u64> = slots.iter().map(|&(a, _)| a).collect();
+    let want: Vec<Option<[u8; 8]>> = slots.iter().map(|&(_, m)| Some(m)).collect();
+    assert_eq!(log.slots_at(&abs).unwrap(), want);
+    // Sixteen bytes a note plus a directory under a quarter byte a note,
+    // however far the first key is from zero.
+    let failed_ram = log.stats().notes_bytes;
+    commit(&log, 2, 0, |_| Ok(true));
+    let held = failed_ram - log.stats().notes_bytes;
+    let n = slots.len() as u64;
+    eprintln!("sealed notes held {held} bytes for {n} notes");
+    assert!(held >= 16 * n && held <= 16 * n + n / 4, "{held}");
+    assert_eq!(log.slots_at(&abs).unwrap(), want);
+}
+
 /// A commit from an earlier schema-30 build refuses open with a wipe line
 /// instead of being read with this layout.
 #[test]
