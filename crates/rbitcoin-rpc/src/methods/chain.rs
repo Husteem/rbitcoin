@@ -156,14 +156,20 @@ fn pin_arg_height(ctx: &RpcContext, arg: &str) -> Result<u32, Value> {
     ))
 }
 
-pub(crate) fn wait_received_tip(ctx: &RpcContext) -> Result<(), Value> {
+pub(crate) const RECEIVED_TIP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+pub(crate) fn received_tip_error(e: rbitcoin_net::NetError) -> Value {
+    rpc_error(ERR_MISC, format!("waiting for received blocks: {e}"))
+}
+
+fn wait_received_tip(ctx: &RpcContext) -> Result<(), Value> {
     if super::http_wait_satisfied() {
         return Ok(());
     }
     if let Some(chain) = &ctx.chain {
         chain
-            .wait_received_tip_for_rpc(std::time::Duration::from_secs(120))
-            .map_err(|e| rpc_error(ERR_MISC, format!("waiting for received blocks: {e}")))?;
+            .wait_received_tip_for_rpc(RECEIVED_TIP_TIMEOUT)
+            .map_err(received_tip_error)?;
     }
     Ok(())
 }

@@ -239,6 +239,8 @@ pub struct AppState {
     /// acquired before `spawn_blocking`, so a second scan cannot occupy
     /// another blocking worker while the first runs.
     pub scan_gate: Arc<tokio::sync::Semaphore>,
+    /// An active IBD read on TCP cannot take the local socket's wait slot.
+    pub received_tip_wait: Arc<tokio::sync::Mutex<()>>,
     /// Separate from [`Self::work_queue`]. REST must not take an RPC slot.
     pub rest_queue: Arc<tokio::sync::Semaphore>,
     /// Built REST reply bytes not yet written. [`REST_REPLY_BYTES`] in a server.
@@ -394,6 +396,7 @@ pub async fn run_rpc(
             cookie: cookie.clone(),
             work_queue: work_queue.clone(),
             scan_gate: scan_gate.clone(),
+            received_tip_wait: Arc::default(),
             rest_queue: rest_queue.clone(),
             rest_reply_bytes: rest_reply_bytes.clone(),
             rest: config.rest,
@@ -451,6 +454,7 @@ pub async fn run_rpc(
             cookie,
             work_queue,
             scan_gate,
+            received_tip_wait: Arc::default(),
             rest_queue,
             rest_reply_bytes,
             rest: config.rest,
@@ -1007,13 +1011,7 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
         let budget = ctx.query.api_read_budget();
         #[cfg(debug_assertions)]
         let waiters = store_budget_waiters(&ctx);
-        let rpc = exec_http_rpc_async(
-            ctx,
-            parsed,
-            &state.work_queue,
-            &state.scan_gate,
-            scan_cancel,
-        );
+        let rpc = exec_http_rpc_async(&state, parsed, scan_cancel);
         #[cfg(debug_assertions)]
         let rpc = rbitcoin_net::with_store_budget_waiters(waiters, rpc);
         let out = rbitcoin_net::with_store_budget(budget, ApiSurface::Rpc, rpc).await;
@@ -1358,11 +1356,13 @@ enum QueueFull {
 }
 
 async fn park_received_tip(
-    ctx: &Arc<RpcContext>,
+    state: &AppState,
     req: &serde_json::Value,
     method: &str,
     hold: &mut Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<HttpWaitPrep, QueueFull> {
+    use crate::methods::chain::{received_tip_error, RECEIVED_TIP_TIMEOUT};
+
     let env = match parse_envelope(req) {
         Ok(env) => env,
         Err(out) => return Ok(HttpWaitPrep::Reply(out)),
@@ -1370,58 +1370,56 @@ async fn park_received_tip(
     if let Err(err) = parse_params(req).and_then(|params| params.reject_unknown(&[])) {
         return Ok(HttpWaitPrep::Reply(error_reply(&env, err)));
     }
-    let gate = Arc::clone(
-        &ctx.active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .received_tip_wait,
-    );
-    let permit = gate.try_lock_owned().map_err(|_| QueueFull::ReceivedTip)?;
-    drop(hold.take());
-    let ctx = Arc::clone(ctx);
-    let method = method.to_owned();
-    let wait = tokio::task::spawn_blocking(move || {
-        let _region = BlockingRegion::enter();
-        // A disconnected HTTP client can leave the blocking wait running.
-        let _permit = permit;
-        let _active = crate::methods::ActiveCall::enter(&ctx.active, &method);
-        crate::methods::chain::wait_received_tip(&ctx)
-    })
-    .await
-    .unwrap_or_else(|err| Err(crate::methods::rpc_error(-1, format!("rpc join: {err}"))));
-    Ok(match wait {
-        Ok(()) => HttpWaitPrep::Waited(None),
-        Err(err) => HttpWaitPrep::Reply(error_reply(&env, err)),
-    })
+    let ctx = &state.ctx;
+    let chain = ctx.chain.as_ref().expect("received mode requires a chain");
+    let _active = crate::methods::ActiveCall::enter(&ctx.active, method);
+    let failed = |err| HttpWaitPrep::Reply(error_reply(&env, received_tip_error(err)));
+    let wait = match chain.pending_ibd_tip_read() {
+        Ok(wait) => wait,
+        Err(err) => return Ok(failed(err)),
+    };
+    if let Some(wait) = wait {
+        let _slot = state
+            .received_tip_wait
+            .try_lock()
+            .map_err(|_| QueueFull::ReceivedTip)?;
+        drop(hold.take());
+        if let Err(err) = wait.wait(RECEIVED_TIP_TIMEOUT).await {
+            return Ok(failed(err));
+        }
+    } else {
+        drop(hold.take());
+    }
+    rbitcoin_net::tip_accept::wait_idle_async().await;
+    Ok(HttpWaitPrep::Waited(None))
 }
 
 async fn prepare_ordered_call(
-    ctx: &Arc<RpcContext>,
+    state: &AppState,
     req: &serde_json::Value,
     hold: &mut Option<tokio::sync::OwnedSemaphorePermit>,
-    work_queue: &Arc<tokio::sync::Semaphore>,
 ) -> Result<HttpWaitPrep, QueueFull> {
     // Refuse a full queue before any tip poll or store-budget wait.
     if hold.is_none() {
         *hold = Some(
-            Arc::clone(work_queue)
+            Arc::clone(&state.work_queue)
                 .try_acquire_owned()
                 .map_err(|_| QueueFull::Work)?,
         );
     }
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-    let prep = if waits_for_received_tip(ctx, method) {
-        park_received_tip(ctx, req, method, hold).await?
+    let prep = if waits_for_received_tip(&state.ctx, method) {
+        park_received_tip(state, req, method, hold).await?
     } else if http_call_is_longpoll(req) {
         drop(hold.take());
-        satisfy_one_http_wait(ctx, req).await
+        satisfy_one_http_wait(&state.ctx, req).await
     } else {
         return Ok(HttpWaitPrep::Skip);
     };
     // Preserve the observed result and the order of later calls in this POST.
     if hold.is_none() {
         *hold = Some(
-            Arc::clone(work_queue)
+            Arc::clone(&state.work_queue)
                 .acquire_owned()
                 .await
                 .map_err(|_| QueueFull::Work)?,
@@ -1431,17 +1429,15 @@ async fn prepare_ordered_call(
 }
 
 async fn exec_http_rpc_async(
-    ctx: Arc<RpcContext>,
+    state: &AppState,
     parsed: serde_json::Value,
-    work_queue: &Arc<tokio::sync::Semaphore>,
-    scan_gate: &Arc<tokio::sync::Semaphore>,
     scan_cancel: Option<Arc<AtomicBool>>,
 ) -> Result<HttpRpcOut, ()> {
     if let Some(arr) = parsed.as_array() {
-        return exec_http_batch_async(ctx, arr, work_queue, scan_gate, scan_cancel).await;
+        return exec_http_batch_async(state, arr, scan_cancel).await;
     }
     if parsed.is_object() {
-        return exec_http_object_async(ctx, parsed, work_queue, scan_gate, scan_cancel).await;
+        return exec_http_object_async(state, parsed, scan_cancel).await;
     }
     Ok(HttpRpcOut::Json(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1454,16 +1450,14 @@ async fn exec_http_rpc_async(
 }
 
 async fn exec_http_batch_async(
-    ctx: Arc<RpcContext>,
+    state: &AppState,
     arr: &[serde_json::Value],
-    work_queue: &Arc<tokio::sync::Semaphore>,
-    scan_gate: &Arc<tokio::sync::Semaphore>,
     scan_cancel: Option<Arc<AtomicBool>>,
 ) -> Result<HttpRpcOut, ()> {
     let mut hold = None;
     let mut out = Vec::new();
     for (i, req) in arr.iter().enumerate() {
-        let prep = match prepare_ordered_call(&ctx, req, &mut hold, work_queue).await {
+        let prep = match prepare_ordered_call(state, req, &mut hold).await {
             Ok(prep) => prep,
             Err(QueueFull::ReceivedTip) => {
                 out.extend(work_queue_exceeded_reply(req));
@@ -1490,7 +1484,7 @@ async fn exec_http_batch_async(
         } else {
             None
         };
-        match exec_one_async(&ctx, req, prep, scan_gate, one_cancel).await {
+        match exec_one_async(&state.ctx, req, prep, &state.scan_gate, one_cancel).await {
             OneOut::Reply(body) => out.push(body),
             OneOut::Notification => {}
             OneOut::BadVersion { error } => {
@@ -1512,18 +1506,16 @@ async fn exec_http_batch_async(
 }
 
 async fn exec_http_object_async(
-    ctx: Arc<RpcContext>,
+    state: &AppState,
     parsed: serde_json::Value,
-    work_queue: &Arc<tokio::sync::Semaphore>,
-    scan_gate: &Arc<tokio::sync::Semaphore>,
     scan_cancel: Option<Arc<AtomicBool>>,
 ) -> Result<HttpRpcOut, ()> {
     let mut hold = None;
-    let prep = prepare_ordered_call(&ctx, &parsed, &mut hold, work_queue)
+    let prep = prepare_ordered_call(state, &parsed, &mut hold)
         .await
         .map_err(|_| ())?;
     Ok(
-        match exec_one_async(&ctx, &parsed, prep, scan_gate, scan_cancel).await {
+        match exec_one_async(&state.ctx, &parsed, prep, &state.scan_gate, scan_cancel).await {
             OneOut::Reply(body) => {
                 let ver = parse_jsonrpc_ver(&parsed).unwrap_or(JsonRpcVer::V1);
                 let status = if ver == JsonRpcVer::V2 {

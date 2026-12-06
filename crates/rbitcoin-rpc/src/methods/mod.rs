@@ -317,8 +317,6 @@ pub struct RpcContext {
 pub struct RpcActive {
     pub next: u64,
     pub cmds: HashMap<u64, (String, Instant)>,
-    /// One peer-sync wait per RPC context, including detached blocking work.
-    pub(crate) received_tip_wait: Arc<tokio::sync::Mutex<()>>,
     /// Callers blocked on the API store-read budget. `dispatch` lists a
     /// method only after that permit is held, so this is the earlier signal.
     /// Debug builds only: tests wait on it.

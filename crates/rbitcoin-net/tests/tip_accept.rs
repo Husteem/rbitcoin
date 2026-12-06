@@ -368,6 +368,37 @@ fn rpc_wait_tip_idle_is_off_until_set() {
 }
 
 #[tokio::test]
+async fn received_tip_wait_retires_only_its_own_generation() {
+    use rbitcoin_net::NetError;
+    use std::time::Duration;
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tip-wait-drop");
+    hub.enable_rpc_wait_received_blocks();
+    let readers = hub.register_ibd_tip_readers().unwrap();
+    let request = || hub.pending_ibd_tip_read().unwrap().unwrap();
+    let expired = request().wait(Duration::ZERO).await;
+    assert!(matches!(expired, Err(NetError::Timeout)));
+    readers.release_if_idle(|| panic!("expired read still triggers a queue scan"));
+
+    let previous = request();
+    readers.release_if_idle(|| true);
+    let current = request();
+    drop(request());
+    previous.wait(Duration::ZERO).await.unwrap();
+    readers.release_if_idle(|| true);
+    current.wait(Duration::ZERO).await.unwrap();
+
+    let abandoned = request();
+    drop(readers);
+    hub.resume_rpc_tip_reads_for_follow();
+    hub.register_ibd_tip_readers().unwrap().finish();
+    assert!(matches!(
+        abandoned.wait(Duration::ZERO).await,
+        Err(NetError::Cancelled)
+    ));
+}
+
+#[tokio::test]
 async fn aborted_tip_reader_cannot_borrow_the_next_coordinator_release() {
     use rbitcoin_net::NetError;
     use std::time::Duration;

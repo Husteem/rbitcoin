@@ -829,7 +829,7 @@ enum IbdTipPhase {
 #[derive(Default)]
 struct TipReadState {
     phase: IbdTipPhase,
-    waiting: bool,
+    waiters: usize,
     completed: u64,
 }
 
@@ -837,7 +837,61 @@ struct TipReadState {
 struct IbdTipGate {
     state: std::sync::Mutex<TipReadState>,
     ready: std::sync::Condvar,
+    async_ready: Notify,
     requested: Notify,
+}
+
+impl IbdTipGate {
+    fn wake_readers(&self) {
+        self.ready.notify_all();
+        self.async_ready.notify_waiters();
+    }
+}
+
+/// One read belongs to the coordinator that observed its request.
+pub struct IbdTipWait {
+    gate: Arc<IbdTipGate>,
+    before: u64,
+}
+
+impl Drop for IbdTipWait {
+    fn drop(&mut self) {
+        // A release retired every reader of that generation at once. Only
+        // unregister a cancelled or timed-out read from its own pending set.
+        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.phase == IbdTipPhase::Active && state.completed == self.before {
+            state.waiters -= 1;
+        }
+    }
+}
+
+impl IbdTipWait {
+    fn result(&self, state: &TipReadState) -> Result<(), NetError> {
+        if state.completed != self.before {
+            Ok(())
+        } else if state.phase == IbdTipPhase::Active {
+            Err(NetError::Timeout)
+        } else {
+            Err(NetError::Cancelled)
+        }
+    }
+
+    /// A dropped HTTP request leaves no detached worker waiting on the gate.
+    pub async fn wait(self, timeout: std::time::Duration) -> Result<(), NetError> {
+        // Subscribe before checking the generation. A release between the
+        // check and the first poll is then visible to this waiter.
+        let ready = self.gate.async_ready.notified();
+        {
+            let state = self.gate.state.lock().map_err(|_| NetError::Cancelled)?;
+            if state.phase != IbdTipPhase::Active || state.completed != self.before {
+                return self.result(&state);
+            }
+            self.gate.requested.notify_one();
+        }
+        let _ = tokio::time::timeout(timeout, ready).await;
+        let state = self.gate.state.lock().map_err(|_| NetError::Cancelled)?;
+        self.result(&state)
+    }
 }
 
 /// The IBD coordinator owns this guard through confirm writer shutdown.
@@ -862,10 +916,10 @@ impl IbdTipReaders {
     /// pong. Register the read and test for idle under the same lock.
     pub fn release_if_idle(&self, idle: impl FnOnce() -> bool) {
         let mut state = self.gate.state.lock().unwrap();
-        if state.waiting && idle() {
-            state.waiting = false;
+        if state.waiters != 0 && idle() {
+            state.waiters = 0;
             state.completed += 1;
-            self.gate.ready.notify_all();
+            self.gate.wake_readers();
         }
     }
 }
@@ -879,8 +933,8 @@ impl Drop for IbdTipReaders {
         } else {
             IbdTipPhase::Aborted
         };
-        state.waiting = false;
-        self.gate.ready.notify_all();
+        state.waiters = 0;
+        self.gate.wake_readers();
     }
 }
 
@@ -1322,33 +1376,40 @@ impl ChainHub {
         })
     }
 
-    /// Opt-in RPC synchronization. Bound the wait so a stalled download
-    /// cannot permanently occupy the blocking workers needed for teardown.
-    pub fn wait_received_tip_for_rpc(&self, timeout: std::time::Duration) -> Result<(), NetError> {
-        if let Some(current) = self.ibd_tip_readers.get() {
-            let gate = current.lock().map_err(|_| NetError::Cancelled)?.clone();
+    /// Take a session snapshot only while IBD is active. The waiter signals
+    /// the coordinator after the caller has admitted the request.
+    pub fn pending_ibd_tip_read(&self) -> Result<Option<IbdTipWait>, NetError> {
+        let Some(current) = self.ibd_tip_readers.get() else {
+            return Ok(None);
+        };
+        let gate = current.lock().map_err(|_| NetError::Cancelled)?.clone();
+        let before = {
             let mut state = gate.state.lock().map_err(|_| NetError::Cancelled)?;
-            if state.phase == IbdTipPhase::Aborted {
-                return Err(NetError::Cancelled);
-            }
-            if state.phase == IbdTipPhase::Active {
-                let before = state.completed;
-                state.waiting = true;
-                gate.requested.notify_one();
-                let (state, _) = gate
-                    .ready
-                    .wait_timeout_while(state, timeout, |s| {
-                        s.phase == IbdTipPhase::Active && s.completed == before
-                    })
-                    .map_err(|_| NetError::Cancelled)?;
-                if state.completed == before {
-                    return Err(if state.phase == IbdTipPhase::Active {
-                        NetError::Timeout
-                    } else {
-                        NetError::Cancelled
-                    });
+            match state.phase {
+                IbdTipPhase::Aborted => return Err(NetError::Cancelled),
+                IbdTipPhase::Idle => return Ok(None),
+                IbdTipPhase::Active => {
+                    state.waiters += 1;
+                    state.completed
                 }
             }
+        };
+        Ok(Some(IbdTipWait { gate, before }))
+    }
+
+    /// Synchronous dispatch outside the HTTP request task.
+    pub fn wait_received_tip_for_rpc(&self, timeout: std::time::Duration) -> Result<(), NetError> {
+        if let Some(wait) = self.pending_ibd_tip_read()? {
+            let gate = &wait.gate;
+            let state = gate.state.lock().map_err(|_| NetError::Cancelled)?;
+            gate.requested.notify_one();
+            let (state, _) = gate
+                .ready
+                .wait_timeout_while(state, timeout, |s| {
+                    s.phase == IbdTipPhase::Active && s.completed == wait.before
+                })
+                .map_err(|_| NetError::Cancelled)?;
+            wait.result(&state)?;
         }
         self.wait_tip_stable_for_rpc();
         Ok(())

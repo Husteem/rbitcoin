@@ -45,6 +45,7 @@ pub struct Inflight {
     pub gen: AtomicU64,
     pub mu: Mutex<()>,
     pub cv: Condvar,
+    idle: tokio::sync::Notify,
 }
 
 #[doc(hidden)]
@@ -55,6 +56,7 @@ pub fn inflight() -> &'static Inflight {
         gen: AtomicU64::new(0),
         mu: Mutex::new(()),
         cv: Condvar::new(),
+        idle: tokio::sync::Notify::new(),
     })
 }
 
@@ -72,6 +74,7 @@ pub fn end_job() {
     if prev == 1 {
         let _g = i.mu.lock().unwrap_or_else(|e| e.into_inner());
         i.cv.notify_all();
+        i.idle.notify_waiters();
     }
 }
 
@@ -97,6 +100,19 @@ pub fn wait_idle() {
         #[cfg(debug_assertions)]
         note_wait_seen();
         g = i.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// HTTP tip reads can be cancelled while the lane is busy. Subscribe
+/// before sampling the count so the last job cannot wake us too early.
+pub async fn wait_idle_async() {
+    let i = inflight();
+    loop {
+        let idle = i.idle.notified();
+        if i.n.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        idle.await;
     }
 }
 
