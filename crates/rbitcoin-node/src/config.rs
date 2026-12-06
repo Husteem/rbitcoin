@@ -372,7 +372,8 @@ pub struct NodeEnv {
     /// `IsChildWithParents`.
     pub rpc_package_dialect: bool,
     /// `RBITCOIN_RPC_WAIT_TIP_IDLE` is on: `getblockcount`, `getbestblockhash`,
-    /// and `wait_height` wait until the tip-accept lane is empty.
+    /// and `wait_height` wait until the tip-accept lane is empty. The two RPCs
+    /// also wait for received IBD work.
     pub rpc_wait_tip_idle: bool,
 }
 

@@ -3002,6 +3002,116 @@ fn ibd_mutated_body_is_refetched_not_blacklisted() {
     rig.finish();
 }
 
+#[test]
+fn rpc_tip_waits_for_received_bodies_across_a_gap_and_a_reject() {
+    use rbitcoin_ibd::ibd::received_tip_idle;
+
+    let mut rig = WireRig::new("rpc-ibd-reject", 1);
+    let blocks = rig.valid_blocks_then_bad(1, nonfinal_coinbase);
+    rig.plant(&[&blocks[0], &blocks[1]]);
+    assert!(received_tip_idle(&rig.st, &rig.hub), "headers alone");
+    rig.give(&blocks[1]);
+    assert!(!received_tip_idle(&rig.st, &rig.hub), "child arrived first");
+    rig.st
+        .body
+        .expire_stale_pending_if(std::time::Duration::ZERO, |_| true);
+    assert!(
+        !received_tip_idle(&rig.st, &rig.hub),
+        "queued child outlived its pending marker"
+    );
+    rig.give(&blocks[0]);
+    assert!(!received_tip_idle(&rig.st, &rig.hub), "before lookup");
+    rig.start_engine();
+    let bad = blocks[1].block_hash();
+    rig.pump(
+        |_, hash| {
+            blocks
+                .iter()
+                .find(|b| b.block_hash() == hash)
+                .unwrap()
+                .clone()
+        },
+        |st, _, _| st.body.is_rejected(&bad),
+    );
+    assert_eq!(rig.hub.tip_hash(), Some(blocks[0].block_hash()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !received_tip_idle(&rig.st, &rig.hub) {
+        assert!(std::time::Instant::now() < deadline, "rejected child");
+        std::thread::yield_now();
+    }
+    rig.finish();
+}
+
+#[test]
+fn rpc_tip_waits_for_received_block_while_relay_is_already_enabled() {
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
+
+    let mut rig = WireRig::new("rpc-ibd-tip", 1);
+    let hub = Arc::clone(&rig.hub);
+    hub.set_max_tip_age_secs(1 << 62);
+    hub.set_rpc_wait_tip_idle(true);
+    assert!(!hub.in_ibd());
+    let readers = hub.register_ibd_tip_readers().unwrap();
+    let blocks = rig.valid_blocks_then_bad(1, |_, _| {});
+    let block = &blocks[0];
+    rig.plant(&[block, &blocks[1]]);
+    rig.start_engine();
+    let commit = hub.query.lock_tip_commit().expect("hold the writer");
+    rig.give(block);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !rig.feed.holds(rig.t + 1) {
+        assert!(
+            Instant::now() < deadline,
+            "the writer never claimed the body"
+        );
+        std::thread::yield_now();
+    }
+    let (tx, rx) = mpsc::channel();
+    let reader = Arc::clone(&hub);
+    let read = std::thread::spawn(move || {
+        reader
+            .wait_received_tip_for_rpc(Duration::from_secs(20))
+            .unwrap();
+        tx.send(reader.tip_hash()).unwrap();
+    });
+    // Wait for registration so a slow reader cannot make a broken wait pass.
+    assert!(!rbitcoin_ibd::ibd::received_tip_idle(&rig.st, &hub));
+    let mut registered = false;
+    while !registered {
+        assert!(Instant::now() < deadline, "reader did not register");
+        readers.release_if_idle(|| {
+            registered = true;
+            rbitcoin_ibd::ibd::received_tip_idle(&rig.st, &hub)
+        });
+        std::thread::yield_now();
+    }
+    assert!(rx.try_recv().is_err());
+    drop(commit);
+    rig.pump_opt(
+        |_, _| None,
+        |st, _, _| !st.body.is_pending(&block.block_hash()),
+    );
+    while !read.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "reader remained blocked after commit"
+        );
+        readers.release_if_idle(|| rbitcoin_ibd::ibd::received_tip_idle(&rig.st, &hub));
+        std::thread::yield_now();
+    }
+    let tip = rx.try_recv();
+    drop(readers);
+    read.join().unwrap();
+    drop(hub);
+    rig.finish();
+    assert_eq!(
+        tip.unwrap(),
+        Some(block.block_hash()),
+        "RPC returned the pre-commit tip"
+    );
+}
+
 /// Every body the confirm write takes still carries its decoded-heap
 /// charge: load hands each batch's charges on, so `owned.heap.decoded`
 /// meters the script and write queues too.

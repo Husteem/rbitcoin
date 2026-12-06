@@ -11,13 +11,11 @@ scenario's test activation heights. Answers each request on standard input:
   {"op":"tip","id":n}  ->  {"event":"tip","id":n,"tip":hash,"height":n}
   {"op":"stop"}        ->  {"event":"stopped","tip":hash,"height":n}
 
-A tip request first waits until getblockchaininfo reports initialblockdownload
-false: during catch-up the IBD confirm engine connects blocks behind RPC's
-back. That flag also needs a tip younger than --max-tip-age, and corpus blocks
-carry the time they were recorded, so the node runs with a maximum tip age
-that never expires. RBITCOIN_RPC_WAIT_TIP_IDLE=1 then makes getbestblockhash
-and getblockcount wait for the tip-accept lane, so the answer covers every
-block the node has received. Standard input closing stops the node.
+The relay flag initialblockdownload can clear at genesis. With
+RBITCOIN_RPC_WAIT_TIP_IDLE=1, getblockcount and getbestblockhash also wait
+for the IBD coordinator to drain received blocks and for the tip-accept
+lane to finish. A cancelled or timed-out read fails the check.
+Standard input closing stops the node.
 
 The runner starts this command in a process group of its own and signals the
 whole group when it gives up on it, so rbitcoin-node needs no watchdog here.
@@ -36,7 +34,7 @@ import sys
 import time
 
 NODE = os.environ["RBTC_NODE"]
-# Seconds; any tip is recent enough, so initialblockdownload ends with catch-up.
+# Corpus timestamps are fixed. Keep old tips eligible for relay.
 MAX_TIP_AGE = 2**62
 
 
@@ -95,7 +93,7 @@ class Rpc:
         return obj["result"]
 
     def tip(self):
-        # Two calls; a block connected between them shows as a height change.
+        # Both RPCs wait for received work. Retry if the height changed between reads.
         while True:
             height = self.call("getblockcount")
             best = self.call("getbestblockhash")
@@ -175,6 +173,8 @@ def main():
             if proc.poll() is not None:
                 fail("rbitcoin-node exited with %s (see %s/node.log)" % (proc.returncode, a.datadir))
             if req.get("op") == "tip":
+                # Keep the relay check. The synchronized reads in rpc.tip()
+                # wait for the independent IBD writer even if this is already false.
                 while rpc.call("getblockchaininfo")["initialblockdownload"]:
                     time.sleep(0.05)
                 best, height = rpc.tip()

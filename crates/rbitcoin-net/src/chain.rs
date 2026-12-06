@@ -818,6 +818,62 @@ fn connect_error_to_net(e: rbitcoin_query::ConfirmError, hash: BlockHash, height
     }
 }
 
+#[derive(Default)]
+struct TipReadState {
+    active: bool,
+    waiting: bool,
+    completed: u64,
+}
+
+#[derive(Default)]
+struct IbdTipGate {
+    state: std::sync::Mutex<TipReadState>,
+    ready: std::sync::Condvar,
+    requested: Notify,
+}
+
+/// The IBD coordinator owns this guard through confirm writer shutdown.
+pub struct IbdTipReaders<'a> {
+    gate: &'a IbdTipGate,
+    drained: bool,
+}
+
+impl IbdTipReaders<'_> {
+    /// Only successful teardown after the writer has joined can satisfy
+    /// reads that arrived during shutdown. All other exits cancel them.
+    pub fn finish(mut self) {
+        self.drained = true;
+    }
+
+    /// Wake the coordinator without waiting for its next housekeeping tick.
+    pub async fn requested(&self) {
+        self.gate.requested.notified().await;
+    }
+
+    /// A reader must never inherit an idle observation made before its peer's
+    /// pong. Register the read and test for idle under the same lock.
+    pub fn release_if_idle(&self, idle: impl FnOnce() -> bool) {
+        let mut state = self.gate.state.lock().unwrap();
+        if state.waiting && idle() {
+            state.waiting = false;
+            state.completed += 1;
+            self.gate.ready.notify_all();
+        }
+    }
+}
+
+impl Drop for IbdTipReaders<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.drained {
+            state.completed += 1;
+        }
+        state.active = false;
+        state.waiting = false;
+        self.gate.ready.notify_all();
+    }
+}
+
 /// Thread-safe chain façade used by peer sessions.
 pub struct ChainHub {
     pub query: Arc<Query>,
@@ -878,6 +934,7 @@ pub struct ChainHub {
     pub prefill_compact: AtomicBool,
     /// See [`Self::set_rpc_wait_tip_idle`].
     pub rpc_wait_tip_idle: AtomicBool,
+    ibd_tip_readers: IbdTipGate,
     pub prefill_plan: std::sync::Mutex<Option<crate::compact::PrefillPlan>>,
     /// Block hashes we already issued getdata for (any peer).
     pub asked_blocks: Arc<AskedBlocks>,
@@ -1098,6 +1155,7 @@ impl ChainHub {
             max_tip_age_secs: AtomicU64::new(DEFAULT_MAX_TIP_AGE_SECS),
             prefill_compact: AtomicBool::new(false),
             rpc_wait_tip_idle: AtomicBool::new(false),
+            ibd_tip_readers: Default::default(),
             script_phase: AtomicBool::new(false),
             prefill_plan: std::sync::Mutex::new(None),
             asked_blocks: Arc::default(),
@@ -1208,15 +1266,53 @@ impl ChainHub {
         self.prefill_compact.load(Ordering::Relaxed)
     }
 
-    /// [`Self::wait_tip_stable_for_rpc`] waits until the tip-accept lane is
-    /// empty, not just the running job (the node's `RBITCOIN_RPC_WAIT_TIP_IDLE`;
-    /// Core functional `sync_blocks`). Off by default.
+    /// Wait for received IBD work and the entire tip-accept lane on tip reads.
+    /// The node enables this for `RBITCOIN_RPC_WAIT_TIP_IDLE`. Off by default.
     pub fn set_rpc_wait_tip_idle(&self, on: bool) {
         self.rpc_wait_tip_idle.store(on, Ordering::Relaxed);
     }
 
     pub fn rpc_wait_tip_idle(&self) -> bool {
         self.rpc_wait_tip_idle.load(Ordering::Relaxed)
+    }
+
+    /// Install the coordinator before it can receive block bodies.
+    pub fn register_ibd_tip_readers(&self) -> Option<IbdTipReaders<'_>> {
+        if !self.rpc_wait_tip_idle() {
+            return None;
+        }
+        self.ibd_tip_readers.state.lock().unwrap().active = true;
+        Some(IbdTipReaders {
+            gate: &self.ibd_tip_readers,
+            drained: false,
+        })
+    }
+
+    /// Opt-in RPC synchronization. Bound the wait so a stalled download
+    /// cannot permanently occupy the blocking workers needed for teardown.
+    pub fn wait_received_tip_for_rpc(&self, timeout: std::time::Duration) -> Result<(), NetError> {
+        if self.rpc_wait_tip_idle() {
+            let gate = &self.ibd_tip_readers;
+            let mut state = gate.state.lock().map_err(|_| NetError::Cancelled)?;
+            if state.active {
+                let before = state.completed;
+                state.waiting = true;
+                gate.requested.notify_one();
+                let (state, _) = gate
+                    .ready
+                    .wait_timeout_while(state, timeout, |s| s.active && s.completed == before)
+                    .map_err(|_| NetError::Cancelled)?;
+                if state.completed == before {
+                    return Err(if state.active {
+                        NetError::Timeout
+                    } else {
+                        NetError::Cancelled
+                    });
+                }
+            }
+        }
+        self.wait_tip_stable_for_rpc();
+        Ok(())
     }
 
     pub fn remember_cmpct_prefill(&self, hash: BlockHash, prev: BlockHash, indexes: Vec<usize>) {

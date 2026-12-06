@@ -1709,6 +1709,9 @@ pub fn confirm_row_is_ready(
 /// guard, and none holds it across a channel send or recv.
 #[derive(Debug, Default)]
 pub struct ConfirmQueueDepths {
+    /// The lookup handle joins the pipeline indirectly. A failed writer join
+    /// must not satisfy an RPC read during shutdown.
+    pub(super) writer_joined: AtomicBool,
     counts: std::sync::Mutex<QueueCounts>,
 }
 
@@ -2856,7 +2859,8 @@ pub fn spawn_confirm_engine(
                 || confirm_stage_stopping(feed_sc.stopped(), hub_sc.query.confirm_cancelled()),
             );
             drop(write_tx);
-            let _ = write_thr.join();
+            q_sc.writer_joined
+                .store(write_thr.join().is_ok(), Ordering::Release);
             info!("ibd: confirm scripts exit");
         })
         .expect("spawn ibd-confirm");
