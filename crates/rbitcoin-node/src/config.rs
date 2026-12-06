@@ -323,6 +323,8 @@ pub struct RpcOpts {
     /// RPC tip waits drain the tip-accept lane. Set only from
     /// [`NodeEnv::rpc_wait_tip_idle`].
     pub wait_tip_idle: bool,
+    /// Also drain received IBD work for peer-sync tip reads.
+    pub wait_received_blocks: bool,
     /// `getnetworkinfo.version`. Default 190000. Bark captaind needs 310000.
     pub client_version: u64,
 }
@@ -341,6 +343,7 @@ impl Default for RpcOpts {
             rest: false,
             package_dialect: false,
             wait_tip_idle: false,
+            wait_received_blocks: false,
             client_version: rbitcoin_rpc::methods::RPC_COMPAT_VERSION,
         }
     }
@@ -372,9 +375,10 @@ pub struct NodeEnv {
     /// `IsChildWithParents`.
     pub rpc_package_dialect: bool,
     /// `RBITCOIN_RPC_WAIT_TIP_IDLE` is on: `getblockcount`, `getbestblockhash`,
-    /// and `wait_height` wait until the tip-accept lane is empty. The two RPCs
-    /// also wait for received IBD work.
+    /// and `wait_height` wait until the tip-accept lane is empty.
     pub rpc_wait_tip_idle: bool,
+    /// `RBITCOIN_RPC_WAIT_TIP_IDLE=received` also waits for the IBD writer.
+    pub rpc_wait_received_blocks: bool,
 }
 
 impl NodeEnv {
@@ -390,6 +394,8 @@ impl NodeEnv {
         let mut var = |key: &'static str| (key, get(key));
         let bq_bytes = env_num::<u64>(var("RBITCOIN_BLOCK_QUEUE_BYTES"))?;
         let bq_gib = env_num::<u64>(var("RBITCOIN_BLOCK_QUEUE_GB"))?;
+        let wait = var("RBITCOIN_RPC_WAIT_TIP_IDLE");
+        let rpc_wait_received_blocks = wait.1.as_deref() == Some(OsStr::new("received"));
         Ok(Self {
             p2p_max_inbound: env_num(var("RBITCOIN_P2P_MAX_INBOUND"))?,
             bq_assign_stop_bytes: bq_bytes
@@ -399,7 +405,8 @@ impl NodeEnv {
             sh_force_rebuild: env_flag(var("RBITCOIN_SH_FORCE_REBUILD"))?,
             sh_auto_rebuild: env_flag_set(var("RBITCOIN_SH_AUTO_REBUILD"))?,
             rpc_package_dialect: env_flag(var("RBITCOIN_RPC_PACKAGE_DIALECT"))?,
-            rpc_wait_tip_idle: env_flag(var("RBITCOIN_RPC_WAIT_TIP_IDLE"))?,
+            rpc_wait_tip_idle: rpc_wait_received_blocks || env_flag(wait)?,
+            rpc_wait_received_blocks,
         })
     }
 }

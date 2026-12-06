@@ -12,7 +12,7 @@ scenario's test activation heights. Answers each request on standard input:
   {"op":"stop"}        ->  {"event":"stopped","tip":hash,"height":n}
 
 The relay flag initialblockdownload can clear at genesis. With
-RBITCOIN_RPC_WAIT_TIP_IDLE=1, getblockcount and getbestblockhash also wait
+RBITCOIN_RPC_WAIT_TIP_IDLE=received, getblockcount and getbestblockhash also wait
 for the IBD coordinator to drain received blocks and for the tip-accept
 lane to finish. A cancelled or timed-out read fails the check.
 Standard input closing stops the node.
@@ -129,7 +129,7 @@ def main():
     for t in options.get("test", []):
         args += ["--test", t]
     env = dict(os.environ)
-    env["RBITCOIN_RPC_WAIT_TIP_IDLE"] = "1"
+    env["RBITCOIN_RPC_WAIT_TIP_IDLE"] = "received"
     log = open(os.path.join(a.datadir, "node.log"), "wb")
     proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=env)
     rpc = Rpc(port, os.path.join(a.datadir, "rpc.token"))

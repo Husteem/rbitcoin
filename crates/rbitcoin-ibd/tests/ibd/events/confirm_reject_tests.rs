@@ -3003,6 +3003,35 @@ fn ibd_mutated_body_is_refetched_not_blacklisted() {
 }
 
 #[test]
+fn rpc_tip_waits_for_received_blocks_but_ignores_disconnect_notices_at_shutdown() {
+    use rbitcoin_ibd::ibd::{close_received_bodies, peer_io::PeerEvent};
+
+    for pending in [false, true] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(PeerEvent::Dead {
+            peer: 1,
+            reason: "eof".into(),
+        })
+        .unwrap();
+        tx.send(PeerEvent::NotFound {
+            peer: 1,
+            hashes: vec![h(1)],
+        })
+        .unwrap();
+        if pending {
+            tx.send(PeerEvent::BlockFramed {
+                peer: 1,
+                hash: h(2),
+                payload: vec![0; 80],
+            })
+            .unwrap();
+        }
+        assert_eq!(close_received_bodies(&mut rx), !pending);
+        assert!(tx.is_closed());
+    }
+}
+
+#[test]
 fn rpc_tip_waits_for_received_bodies_across_a_gap_and_a_reject() {
     use rbitcoin_ibd::ibd::received_tip_idle;
 
@@ -3050,7 +3079,7 @@ fn rpc_tip_waits_for_received_block_while_relay_is_already_enabled() {
     let mut rig = WireRig::new("rpc-ibd-tip", 1);
     let hub = Arc::clone(&rig.hub);
     hub.set_max_tip_age_secs(1 << 62);
-    hub.set_rpc_wait_tip_idle(true);
+    hub.enable_rpc_wait_received_blocks();
     assert!(!hub.in_ibd());
     let readers = hub.register_ibd_tip_readers().unwrap();
     let blocks = rig.valid_blocks_then_bad(1, |_, _| {});

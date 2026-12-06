@@ -732,7 +732,11 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         node.hub.set_max_tip_age_secs(secs);
     }
     node.hub.set_prefill_compact(config.prefill_compact);
-    node.hub.set_rpc_wait_tip_idle(config.rpc.wait_tip_idle);
+    if config.rpc.wait_received_blocks {
+        node.hub.enable_rpc_wait_received_blocks();
+    } else {
+        node.hub.set_rpc_wait_tip_idle(config.rpc.wait_tip_idle);
+    }
     if let Some(t) = config.mock_time {
         node.hub.clock.set_mock(t);
     }

@@ -818,9 +818,17 @@ fn connect_error_to_net(e: rbitcoin_query::ConfirmError, hash: BlockHash, height
     }
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum IbdTipPhase {
+    #[default]
+    Idle,
+    Active,
+    Aborted,
+}
+
 #[derive(Default)]
 struct TipReadState {
-    active: bool,
+    phase: IbdTipPhase,
     waiting: bool,
     completed: u64,
 }
@@ -865,10 +873,12 @@ impl IbdTipReaders<'_> {
 impl Drop for IbdTipReaders<'_> {
     fn drop(&mut self) {
         let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
-        if self.drained {
+        state.phase = if self.drained {
             state.completed += 1;
-        }
-        state.active = false;
+            IbdTipPhase::Idle
+        } else {
+            IbdTipPhase::Aborted
+        };
         state.waiting = false;
         self.gate.ready.notify_all();
     }
@@ -934,7 +944,7 @@ pub struct ChainHub {
     pub prefill_compact: AtomicBool,
     /// See [`Self::set_rpc_wait_tip_idle`].
     pub rpc_wait_tip_idle: AtomicBool,
-    ibd_tip_readers: IbdTipGate,
+    ibd_tip_readers: std::sync::OnceLock<IbdTipGate>,
     pub prefill_plan: std::sync::Mutex<Option<crate::compact::PrefillPlan>>,
     /// Block hashes we already issued getdata for (any peer).
     pub asked_blocks: Arc<AskedBlocks>,
@@ -1266,8 +1276,7 @@ impl ChainHub {
         self.prefill_compact.load(Ordering::Relaxed)
     }
 
-    /// Wait for received IBD work and the entire tip-accept lane on tip reads.
-    /// The node enables this for `RBITCOIN_RPC_WAIT_TIP_IDLE`. Off by default.
+    /// Wait for the entire tip-accept lane on tip reads. Off by default.
     pub fn set_rpc_wait_tip_idle(&self, on: bool) {
         self.rpc_wait_tip_idle.store(on, Ordering::Relaxed);
     }
@@ -1276,14 +1285,18 @@ impl ChainHub {
         self.rpc_wait_tip_idle.load(Ordering::Relaxed)
     }
 
+    /// Peer-sync needs both writers. Enable before starting the coordinator.
+    pub fn enable_rpc_wait_received_blocks(&self) {
+        self.set_rpc_wait_tip_idle(true);
+        self.ibd_tip_readers.get_or_init(IbdTipGate::default);
+    }
+
     /// Install the coordinator before it can receive block bodies.
     pub fn register_ibd_tip_readers(&self) -> Option<IbdTipReaders<'_>> {
-        if !self.rpc_wait_tip_idle() {
-            return None;
-        }
-        self.ibd_tip_readers.state.lock().unwrap().active = true;
+        let gate = self.ibd_tip_readers.get()?;
+        gate.state.lock().unwrap().phase = IbdTipPhase::Active;
         Some(IbdTipReaders {
-            gate: &self.ibd_tip_readers,
+            gate,
             drained: false,
         })
     }
@@ -1291,19 +1304,23 @@ impl ChainHub {
     /// Opt-in RPC synchronization. Bound the wait so a stalled download
     /// cannot permanently occupy the blocking workers needed for teardown.
     pub fn wait_received_tip_for_rpc(&self, timeout: std::time::Duration) -> Result<(), NetError> {
-        if self.rpc_wait_tip_idle() {
-            let gate = &self.ibd_tip_readers;
+        if let Some(gate) = self.ibd_tip_readers.get() {
             let mut state = gate.state.lock().map_err(|_| NetError::Cancelled)?;
-            if state.active {
+            if state.phase == IbdTipPhase::Aborted {
+                return Err(NetError::Cancelled);
+            }
+            if state.phase == IbdTipPhase::Active {
                 let before = state.completed;
                 state.waiting = true;
                 gate.requested.notify_one();
                 let (state, _) = gate
                     .ready
-                    .wait_timeout_while(state, timeout, |s| s.active && s.completed == before)
+                    .wait_timeout_while(state, timeout, |s| {
+                        s.phase == IbdTipPhase::Active && s.completed == before
+                    })
                     .map_err(|_| NetError::Cancelled)?;
                 if state.completed == before {
-                    return Err(if state.active {
+                    return Err(if state.phase == IbdTipPhase::Active {
                         NetError::Timeout
                     } else {
                         NetError::Cancelled

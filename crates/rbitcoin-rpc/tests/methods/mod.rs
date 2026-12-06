@@ -2032,6 +2032,8 @@ async fn rpc_tip_waits_for_received_work_and_fails_closed_on_abort() {
     let (ctx, _dir, hub) = ctx_regtest_hub();
     assert!(hub.register_ibd_tip_readers().is_none());
     hub.set_rpc_wait_tip_idle(true);
+    assert!(hub.register_ibd_tip_readers().is_none(), "lane-only mode");
+    hub.enable_rpc_wait_received_blocks();
     hub.set_max_tip_age_secs(1 << 62);
     assert!(!hub.in_ibd());
     let ctx = Arc::new(ctx);
@@ -2048,6 +2050,10 @@ async fn rpc_tip_waits_for_received_work_and_fails_closed_on_abort() {
         assert!(
             read.join().unwrap().is_err(),
             "aborted IBD must not publish a tip"
+        );
+        assert!(
+            dispatch(&ctx, method, vec![]).is_err(),
+            "a read just after abort must also fail"
         );
         let readers = hub.register_ibd_tip_readers().unwrap();
         let rpc = Arc::clone(&ctx);

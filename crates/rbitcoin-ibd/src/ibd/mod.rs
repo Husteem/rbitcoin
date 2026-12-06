@@ -130,6 +130,20 @@ pub fn run_due_hygiene(st: &mut IbdWorkState, cadence: &mut IbdLoopCadence, now:
     }
 }
 
+/// Peer shutdown can leave disconnect or notfound notifications on the body
+/// channel. A block left on that channel still prevents a successful read.
+#[doc(hidden)]
+pub fn close_received_bodies(rx: &mut mpsc::UnboundedReceiver<PeerEvent>) -> bool {
+    rx.close();
+    loop {
+        match rx.try_recv() {
+            Ok(PeerEvent::Dead { .. } | PeerEvent::NotFound { .. }) => {}
+            Err(mpsc::error::TryRecvError::Disconnected) => return true,
+            _ => return false,
+        }
+    }
+}
+
 /// A tip read after a pong covers received bodies. Headers and outstanding
 /// getdata alone cannot hold it up, including at genesis or after a rejection.
 #[doc(hidden)]
@@ -1663,7 +1677,7 @@ pub async fn ibd_cancellable(
         !cancelled()
             && engine_joined
             && confirm_queues.writer_joined.load(Ordering::Acquire)
-            && body_rx.is_empty()
+            && close_received_bodies(&mut body_rx)
             && received_tip_idle(&HeldShared::lock(&shared), &hub)
     }) {
         readers.finish();
