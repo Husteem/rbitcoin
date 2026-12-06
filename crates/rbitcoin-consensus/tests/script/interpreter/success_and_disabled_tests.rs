@@ -1035,3 +1035,15 @@ fn find_and_delete_short_pushdata4_payload_is_not_an_opcode() {
     let truncated = fad(&short, &[0xff]);
     assert_eq!(truncated.first(), Some(&0x4e));
 }
+
+/// The byte after a PUSHDATA1 length starts the payload. A payload whose last
+/// byte is 0xab is data, not OP_CODESEPARATOR, so only the real separator
+/// after it is dropped from the scriptCode.
+#[test]
+fn strip_codeseparator_keeps_0xab_inside_a_pushdata1_payload() {
+    let s = [0x4c, 0x02, 0x00, 0xab, 0xab];
+    assert_eq!(
+        strip_op_codeseparator(&s).as_ref(),
+        &[0x4c, 0x02, 0x00, 0xab][..]
+    );
+}
