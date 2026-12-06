@@ -4515,3 +4515,38 @@ fn two_parents_and_a_child_meet_package_min_relay() {
     assert!(ActiveMempool::package_is_child_with_parents(&pkg));
     assert!(mp.package_meets_min_relay(&pkg, &utxos, policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB, 0));
 }
+
+/// One dead slot against one live slot compacts on the slot count alone.
+/// The dead payload is smaller than the live one, so the body-bytes trigger
+/// (`body_compaction_due`) does not decide it, unlike the equal-size pair in
+/// `maybe_compact_runs_when_dead_catches_live_or_nothing_live_remains`.
+#[test]
+fn maybe_compact_counts_slots_when_dead_bytes_are_under_live_bytes() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000, 80_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let mut big = spend_tx(ops[0], 75_000);
+    for _ in 0..20 {
+        big.output.push(TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        });
+    }
+    mp.accept_tx(&big, &utxos, TIP_OK).unwrap();
+    let small = mp
+        .accept_tx(&spend_tx(ops[1], 70_000), &utxos, TIP_OK)
+        .unwrap();
+    mp.store.mark_slot_dead(small.slot).unwrap();
+    let (_f, live, dead) = mp.store.slot_stats();
+    assert_eq!((live, dead), (1, 1));
+    assert!(
+        mp.store.meta().slot_cap >= 8,
+        "dead * 4 >= cap must not decide"
+    );
+    assert!(!mp.store.body_compaction_due().unwrap());
+    assert!(
+        mp.maybe_compact().unwrap().is_some(),
+        "dead slots caught up with live slots"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
