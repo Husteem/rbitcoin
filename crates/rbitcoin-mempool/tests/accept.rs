@@ -3488,6 +3488,36 @@ fn review_trust_failed_restore_drops_mark() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A reorg victim whose re-accept replaces a pool tx and then fails its
+/// append put that pool tx back: `restore_victims` restores the commit's
+/// undone replacement before it moves to the next victim.
+#[test]
+fn failed_victim_reaccept_restores_the_pool_tx_it_replaced() {
+    let dir = tmp_dir();
+    let (op, _, utxos) = chain_utxo(100_000);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let pool_tx = spend_tx(op, 90_000);
+    let pool_id = mp.accept_tx(&pool_tx, &utxos, TIP_OK).unwrap().txid;
+    let victim = spend_tx(op, 50_000);
+    let victim_id = victim.compute_txid();
+    mp.store.fail_next_append = true;
+    let noted = mp.restore_victims(
+        &[victim],
+        &HashMap::new(),
+        &utxos,
+        TIP_OK,
+        RestoreOrphans::Defer,
+    );
+    assert!(!mp.graph.contains(&victim_id), "the append failed");
+    assert!(
+        mp.graph.contains(&pool_id),
+        "the replaced pool tx is back after the failed commit"
+    );
+    assert_eq!(noted, vec![pool_id]);
+    assert!(mp.undone_replacements.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A marked tx is not mined, and neither is a child that needs it.
 /// A clean tx in the same pool still is.
 #[test]
