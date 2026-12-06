@@ -6,13 +6,13 @@
 # `release-extra` fails that PR unless it passes. release.yml calls it again
 # on the tag and `publish` needs it, so a tag that diverges from the spec's
 # Bitcoin Core does not become a GitHub Release. A `gate: true` run leaves
-# peer-sync out: it takes about an hour, and no ship PR or tag waits for it.
+# peer-sync out. The weekly and labeled runs still exercise every scenario.
 # Weekly on the default branch too, all four suites, so a regression, or a
 # known-failures.txt line that no longer fails, shows up within a week of its
 # commit rather than at the next ship PR. Also workflow_dispatch and label
 # `consensus-spec`, all four. Not a required check on other PRs.
 #
-# No build cache: this gates a publish, and a cold build fits the timeout.
+# Build once per run. The publish gate never reads a build cache from another run.
 name: consensus-spec
 
 on:
@@ -46,23 +46,17 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  # No `name`: the checks are "consensus-spec (vectors)" and so on. A skipped
-  # job never expands its matrix, so a name built from `matrix.suite` showed
-  # on every unlabeled PR as the raw expression.
-  consensus-spec:
+  build:
     if: >-
       inputs.gate ||
       github.event_name != 'pull_request' ||
       contains(github.event.pull_request.labels.*.name, 'consensus-spec')
     runs-on: ubuntu-latest
-    # peer-sync starts about 230 nodes and takes about an hour.
-    timeout-minutes: ${{ matrix.suite == 'peer-sync' && 180 || 120 }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # The first list is a gate run (ship PR, tag), the second every other
-        # run. To gate a release on peer-sync too, add it to the first.
-        suite: ${{ fromJSON(inputs.gate && '["vectors", "corpus", "interop"]' || '["vectors", "corpus", "interop", "peer-sync"]') }}
+    timeout-minutes: 120
+    outputs:
+      source: ${{ steps.pin.outputs.source }}
+      repo: ${{ steps.pin.outputs.repo }}
+      commit: ${{ steps.pin.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,6 +68,8 @@ jobs:
         run: |
           set -euo pipefail
           source scripts/consensus-spec/pin.env
+          source_sha="$(git rev-parse HEAD)"
+          echo "source=$source_sha" >> "$GITHUB_OUTPUT"
           echo "repo=$BCS_REPO" >> "$GITHUB_OUTPUT"
           echo "commit=$BCS_COMMIT" >> "$GITHUB_OUTPUT"
 
@@ -88,6 +84,52 @@ jobs:
         env:
           BCS_SPEC: .bcs
         run: ./scripts/consensus-spec/run.sh build
+
+      # Archive only the three executables. tar preserves the .bcs path and modes.
+      - name: Package conformance binaries
+        run: |
+          tar -cf "$RUNNER_TEMP/consensus-binaries.tar" \
+            target/release/rbitcoin-node target/release/bcs-harness \
+            .bcs/target/release/bcs-conformance
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: consensus-binaries
+          path: ${{ runner.temp }}/consensus-binaries.tar
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+
+  # No `name`: the checks are "consensus-spec (vectors)" and so on. A skipped
+  # job never expands its matrix, so a name built from `matrix.suite` showed
+  # on every unlabeled PR as the raw expression.
+  consensus-spec:
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.suite == 'peer-sync' && 180 || 120 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The first list is a gate run (ship PR, tag), the second every other
+        # run. To gate a release on peer-sync too, add it to the first.
+        suite: ${{ fromJSON(inputs.gate && '["vectors", "corpus", "interop"]' || '["vectors", "corpus", "interop", "peer-sync"]') }}
+    steps:
+      # A caller can supply a moving ref. Test the exact revision the build resolved.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build.outputs.source }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ needs.build.outputs.repo }}
+          ref: ${{ needs.build.outputs.commit }}
+          path: .bcs
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: consensus-binaries
+          path: ${{ runner.temp }}
+      - name: Restore conformance binaries
+        run: tar -xf "$RUNNER_TEMP/consensus-binaries.tar"
 
       # Its own pin, scripts/consensus-spec/bitcoind.toml. run.sh refuses a
       # version the spec is not pinned to. peer-sync uses it to tell the

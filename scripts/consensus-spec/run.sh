@@ -12,6 +12,7 @@
 # BCS_SPEC is a checkout of BCS_REPO at BCS_COMMIT (pin.env). A run fails on any
 # failure known-failures.txt does not name, and on an entry there that no longer
 # fails. The full log is $BCS_LOGS/<suite>.log (default target/consensus-spec).
+# Suite commands use the binaries from build. Set BCS_JOBS to override the CPU count.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -61,9 +62,11 @@ suite() {
   shift
   mkdir -p "$LOGS"
   local log="$LOGS/$name.log"
+  local JOBS
+  JOBS="${BCS_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)}"
   set +e
   (cd "$BCS_SPEC" && target/release/bcs-conformance "$@" \
-    --known-failures "$HERE/known-failures.txt" --verbose) >"$log" 2>&1
+    --jobs "$JOBS" --known-failures "$HERE/known-failures.txt" --verbose) >"$log" 2>&1
   local ec=$?
   set -e
   if grep -q '^suite ' "$log"; then
@@ -90,7 +93,8 @@ case "${1:-}" in
     suite vectors --impl "$(shq "$BIN/bcs-harness")" --exclude corpus,block-connect
     ;;
   corpus)
-    suite corpus --suite corpus --timeout 900 \
+    # CORPUS.md section 4 permits skipping restarts with unchanged options.
+    suite corpus --suite corpus --timeout 900 --restart-shortcut \
       --impl "python3 -I $(shq "$HERE/chain_harness.py")"
     ;;
   interop)

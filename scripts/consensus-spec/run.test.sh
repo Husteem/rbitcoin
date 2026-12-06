@@ -32,6 +32,13 @@ cat >"$WORKDIR/bin/git" <<'EOF'
 echo "$STUB_HEAD"
 EOF
 
+# Suite jobs have prebuilt binaries. Make the CPU probes independent of the host.
+printf '#!/bin/sh\nexit 1\n' >"$WORKDIR/bin/cargo"
+printf '#!/bin/sh\necho 6\n' >"$WORKDIR/bin/nproc"
+printf '#!/bin/sh\n[ "$*" = "-n hw.ncpu" ] || exit 1\necho 4\n' >"$WORKDIR/bin/sysctl"
+chmod +x "$WORKDIR/bin/"{cargo,nproc,sysctl}
+unset BCS_JOBS
+
 # The runner: records its arguments, then acts out one run.
 cat >"$SPEC/target/release/bcs-conformance" <<'EOF'
 #!/bin/sh
@@ -95,8 +102,12 @@ assert_fail "lines before the summary stay in the log" says "LEVEL2"
 assert_ok "the full log is kept" grep -q LEVEL2 "$WORKDIR/logs/vectors.log"
 assert_ok "the runner gets known-failures.txt" test \
   "$(arg_after --known-failures)" = "$ROOT/scripts/consensus-spec/known-failures.txt"
+assert_ok "vectors uses nproc workers" test "$(arg_after --jobs)" = 6
+assert_fail "vectors has no restart shortcut" grep -Fxq -- --restart-shortcut "$STUB_ARGS"
 
-STUB_MODE=fail run corpus
+BCS_JOBS=3 STUB_MODE=fail run corpus
+assert_ok "corpus honors BCS_JOBS" test "$(arg_after --jobs)" = 3
+assert_ok "corpus skips identical-option restarts" grep -Fxq -- --restart-shortcut "$STUB_ARGS"
 assert_ok "a failing run exits as the runner does" test "$ec" -eq 1
 assert_ok "a failing run prints its FAIL lines" says "FAIL    [corpus] feature_block.node0 check 1"
 
@@ -121,11 +132,20 @@ run interop "$WORKDIR/bitcoind-rc"
 assert_ok "a release candidate of the pinned version exits 2" test "$ec" -eq 2
 assert_ok "and the runner is not started for the release candidate" test ! -s "$STUB_ARGS"
 
+printf '#!/bin/sh\nexit 1\n' >"$WORKDIR/bin/nproc"
+run interop "$WORKDIR/bitcoind-pinned"
+assert_ok "interop falls back to sysctl" test "$(arg_after --jobs)" = 4
+assert_fail "interop has no restart shortcut" grep -Fxq -- --restart-shortcut "$STUB_ARGS"
+
+printf '#!/bin/sh\nexit 1\n' >"$WORKDIR/bin/sysctl"
 rel=0
 (cd "$WORKDIR" && run peer-sync bitcoind-pinned && exit "$ec") || rel=$?
 assert_ok "a relative bitcoind of the pinned release is accepted" test "$rel" -eq 0
 assert_ok "and reaches the runner as an absolute path" test \
   "$(arg_after --bitcoind)" = "$WORKDIR/bitcoind-pinned"
+assert_ok "peer-sync falls back to one worker" test "$(arg_after --jobs)" = 1
+assert_fail "peer-sync keeps the runner's IBD limit" grep -Fxq -- --ibd-limit "$STUB_ARGS"
+assert_fail "peer-sync has no restart shortcut" grep -Fxq -- --restart-shortcut "$STUB_ARGS"
 
 run
 assert_ok "no suite exits 2" test "$ec" -eq 2

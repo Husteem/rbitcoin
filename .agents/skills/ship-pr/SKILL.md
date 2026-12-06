@@ -130,9 +130,9 @@ entry is then stale and fails the next weekly run and ship PR until its
 line is deleted
 ([`docs/consensus-tests.md`](../../../docs/consensus-tests.md#bitcoin-consensus-spec)).
 Label it too when the PR changes block download or the initial-sync write
-path: peer-sync, about an hour, runs only under this label and weekly. A
-ship PR runs the other three suites without the label, in about 11
-minutes. It is not a required check.
+path. Peer-sync runs on labeled PRs, weekly and on manual dispatch.
+A ship PR runs the other three suites without the label. This label
+does not add a required check.
 
 Bot fetch and push on the operator VM: `~/.config/rbitcoin-grok/HOST.md`.
 

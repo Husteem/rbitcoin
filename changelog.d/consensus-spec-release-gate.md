@@ -11,5 +11,5 @@ Added
   fails the PR unless they pass. The weekly run on `master`, and label
   `consensus-spec` on any PR, add peer-sync: a sync of each chain from a
   peer that also serves the blocks Core rejects, so the node's own
-  download and validation path meets them. It takes about an hour, so no
-  release waits for it.
+  download and validation path meets them. All suites share a single
+  cold build within each workflow run.

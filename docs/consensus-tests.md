@@ -106,11 +106,14 @@ any PR with label **`consensus-spec`**.
 | interop | `interop_node.py`: `rbitcoin-node --connect` to bitcoind v32.1, BIP324 v2 | Tip and height after syncing each scenario's chain, with no `Misbehaving` line in bitcoind's log |
 | peer-sync | `sync_node.py`: `rbitcoin-node --connect` to the runner, BIP324 v2. bitcoind v32.1 only tells which corpus blocks Core rejects | The runner is our only peer and serves each scenario's chain with every recorded block Core rejects on it, through our own sync. A chain block with damaged copies (its header with bytes Core rejects) goes out after them, so the node must drop each copy and ask again. After each rejected block the tip must still be its parent: one node takes them all in chain order, then reaches the final tip (follow), and a fresh node meets each at the end of its initial block download (ibd, 32 per scenario), the shape of #1537 |
 
-peer-sync is not in the release gate. It takes about an hour on a GitHub
-runner, where the other three finish in about 11 minutes, so a ship PR and
-a tag do not wait for it. A sync regression shows in the weekly run, or
-before merge on a PR labeled `consensus-spec`. To gate a release on it
-too, add it to the first list of the matrix in `consensus-spec.yml`.
+CI builds the three executables once with `--locked` and shares them only
+within that workflow run. Each suite uses the host CPU count by default.
+Set `BCS_JOBS=1` to reproduce a run with a single worker. The corpus uses
+`--restart-shortcut` for restarts with unchanged options, as permitted by
+section 4 of the spec's `CORPUS.md`. All normative checks still run.
+
+The release gate runs the first three suites. To include peer-sync too,
+add it to the first list of the matrix in `consensus-spec.yml`.
 
 Level 2 is reported, not gated: our script error tokens are not Core's
 names, and we keep no UTXO set to hash.
@@ -130,12 +133,12 @@ git clone "https://github.com/$BCS_REPO" ../bitcoin-consensus-spec
 git -C ../bitcoin-consensus-spec checkout "$BCS_COMMIT"
 export BCS_SPEC=../bitcoin-consensus-spec          # run.sh refuses another revision
 ./scripts/consensus-spec/run.sh build
-./scripts/consensus-spec/run.sh vectors           # about a minute
-./scripts/consensus-spec/run.sh corpus            # about 20 minutes
+./scripts/consensus-spec/run.sh vectors
+./scripts/consensus-spec/run.sh corpus
 # Linux; elsewhere pass a bitcoind v32.1.
 BITCOIND="$(FETCH_BITCOIND_INVENTORY=scripts/consensus-spec/bitcoind.toml ./scripts/core-functional/fetch-bitcoind.sh)"
 ./scripts/consensus-spec/run.sh interop "$BITCOIND"
-./scripts/consensus-spec/run.sh peer-sync "$BITCOIND"   # about an hour
+./scripts/consensus-spec/run.sh peer-sync "$BITCOIND"
 ```
 
 peer-sync needs no harness of ours: `sync_node.py` answers the runner's tip

@@ -1,5 +1,6 @@
-"""The interop runner must be able to end every child in the wrapper's group."""
+"""RPC and process lifecycle tests for the live node wrappers."""
 
+import http.client
 import os
 from pathlib import Path
 import subprocess
@@ -7,11 +8,57 @@ import sys
 import tempfile
 import unittest
 from contextlib import ExitStack
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 with patch.dict(os.environ, RBTC_NODE="test-node"):
     import interop_node
+    import sync_node
+
+
+class RpcTest(unittest.TestCase):
+    def test_reuse_and_reconnect(self):
+        for node in (interop_node, sync_node):
+            first, second = Mock(), Mock()
+            first.getresponse.return_value.read.side_effect = [
+                b'{"result":1}', b'{"result":2}', http.client.IncompleteRead(b"{"),
+            ]
+            second.getresponse.return_value.read.return_value = b'{"result":3}'
+            with self.subTest(node=node), patch.object(http.client, "HTTPConnection", side_effect=[first, second]) as connect:
+                rpc = node.Rpc(1234, "unused")
+                rpc.auth = "Bearer test"
+                self.assertEqual(rpc.call("getblockcount"), 1)
+                self.assertEqual(rpc.call("getblockcount"), 2)
+                self.assertEqual(connect.call_count, 1)
+                first.close.assert_not_called()
+                self.assertEqual(rpc.call("getblockcount"), 3)
+                first.close.assert_called_once_with()
+                self.assertEqual(connect.call_count, 2)
+                self.assertEqual(first.request.call_args, second.request.call_args)
+
+    def test_retry_only_once(self):
+        for node in (interop_node, sync_node):
+            first, second = Mock(), Mock()
+            first.request.side_effect = BrokenPipeError
+            second.request.side_effect = ConnectionResetError
+            with self.subTest(node=node), patch.object(http.client, "HTTPConnection", side_effect=[first, second]):
+                rpc = node.Rpc(1234, "unused")
+                rpc.auth = "Bearer test"
+                with self.assertRaises(ConnectionResetError):
+                    rpc.call("getblockcount")
+                first.close.assert_called_once_with()
+                second.close.assert_called_once_with()
+
+    def test_rpc_error_is_not_retried(self):
+        for node in (interop_node, sync_node):
+            with self.subTest(node=node), patch.object(http.client, "HTTPConnection") as connect:
+                conn = connect.return_value
+                conn.getresponse.return_value.read.return_value = b'{"error":"unknown block"}'
+                rpc = node.Rpc(1234, "unused")
+                rpc.auth = "Bearer test"
+                with self.assertRaisesRegex(RuntimeError, "unknown block"):
+                    rpc.call("getblockheader", "tip")
+                conn.request.assert_called_once()
 
 
 class InteropProcessTest(unittest.TestCase):

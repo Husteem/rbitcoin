@@ -36,6 +36,17 @@ done
 assert_ok "consensus-spec.yml fetches from bitcoind.toml" grep -Fq \
   'FETCH_BITCOIND_INVENTORY=scripts/consensus-spec/bitcoind.toml ./scripts/core-functional/fetch-bitcoind.sh' "$WF"
 
+# Only the build job compiles binaries. Every suite must wait for that job.
+assert_ok "one build invocation per workflow" test \
+  "$(grep -Fc './scripts/consensus-spec/run.sh build' "$WF")" -eq 1
+assert_ok "the build runs outside the matrix" grep -Fq './scripts/consensus-spec/run.sh build' \
+  <(sed -n '/^  build:$/,/^  consensus-spec:$/p' "$WF")
+assert_ok "the matrix depends on the build" grep -Fq 'needs: [build]' \
+  <(sed -n '/^  consensus-spec:$/,$p' "$WF")
+assert_ok "the matrix downloads the binaries" grep -Fq 'actions/download-artifact@' \
+  <(sed -n '/^  consensus-spec:$/,$p' "$WF")
+assert_fail "no cross-run build cache" grep -Fq 'actions/cache@' "$WF"
+
 if [[ "$FAIL" -ne 0 ]]; then
   echo "pin.test.sh: $PASS passed, $FAIL failed"
   exit 1

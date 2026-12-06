@@ -1,6 +1,6 @@
 Changed
 
-- **The release gate runs bitcoin-consensus-spec at `08e0ef9`.** The
+- **The release gate runs bitcoin-consensus-spec at `8f2a9cb`.** The
   vectors suite now also checks proof of work and difficulty adjustment on
   every network, signet block solutions, and each network's consensus
   parameters. The corpus adds Core's chain tie-break scenario and the

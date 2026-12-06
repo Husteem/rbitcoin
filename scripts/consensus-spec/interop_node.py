@@ -69,18 +69,32 @@ class Rpc:
         self.token_path = token_path
         self.auth = None
         self.id = 0
+        self.conn = None
+
+    def close(self):
+        if self.conn is not None:
+            self.conn.close()
+            self.conn = None
 
     def call(self, method, *params):
         if self.auth is None:
-            self.auth = "Bearer " + open(self.token_path).read().strip()
+            with open(self.token_path) as token:
+                self.auth = "Bearer " + token.read().strip()
         self.id += 1
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
-        try:
-            body = json.dumps({"jsonrpc": "2.0", "id": self.id, "method": method, "params": list(params)})
-            conn.request("POST", "/", body, {"Authorization": self.auth, "Content-Type": "application/json"})
-            obj = json.loads(conn.getresponse().read())
-        finally:
-            conn.close()
+        body = json.dumps({"jsonrpc": "2.0", "id": self.id, "method": method, "params": list(params)})
+        headers = {"Authorization": self.auth, "Content-Type": "application/json"}
+        for attempt in range(2):
+            if self.conn is None:
+                self.conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+            try:
+                self.conn.request("POST", "/", body, headers)
+                data = self.conn.getresponse().read()
+                break
+            except (http.client.HTTPException, ConnectionError):
+                self.close()
+                if attempt:
+                    raise
+        obj = json.loads(data)
         if obj.get("error"):
             raise RuntimeError("%s: %s" % (method, obj["error"]))
         return obj["result"]
@@ -132,6 +146,8 @@ def main():
             rpc.call("stop")
         except Exception:  # noqa: BLE001
             pass
+        finally:
+            rpc.close()
         try:
             proc.wait(timeout=60)
         except subprocess.TimeoutExpired:
@@ -151,6 +167,7 @@ def main():
             if time.time() > deadline:
                 stop(1)
                 fail("rbitcoin-node RPC did not come up")
+            rpc.close()
             rpc.auth = None
             time.sleep(0.1)
 
