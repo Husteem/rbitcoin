@@ -2167,3 +2167,17 @@ fn input_edge_check_passes_a_spend_and_refuses_bad_edges() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Kills `cut_or_refuse_confirmed_hole` mutants (integrity.rs 239 `+` ->
+/// `*`, 241 `/` -> `*`, 242 `<` -> `<=`). Slot 510 is the first slot of the
+/// 4 KiB block that holds the sealed tip 520 (16 + 510 * 8 = 4096). A hole
+/// there is crash damage: open cuts the tip to 509 instead of refusing.
+#[test]
+fn null_at_the_first_slot_of_the_sealed_tip_block_cuts_the_tip() {
+    let dir = tmp();
+    sealed_chain_with_hole(&dir, 521, &[510]);
+    let s = Store::open_tiny(&dir).expect("a hole at the tip block's first slot is crash damage");
+    assert_eq!(s.confirmed.tip_height(), Some(Height(509)));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
