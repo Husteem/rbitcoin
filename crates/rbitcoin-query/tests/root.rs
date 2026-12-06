@@ -217,6 +217,49 @@ fn height_index_catchup_does_not_hold_the_lock_across_header_reads() {
 }
 
 #[test]
+fn disconnect_clears_published_tip_when_the_replacement_header_is_missing() {
+    let (_dir, q) = temp_query("disconnect-missing-header");
+    let hashes = h2h_pad_0_4(&q);
+    assert_eq!(q.published_tip().unwrap().hash, hashes[4]);
+    q.store()
+        .confirmed
+        .set_raw_for_test(&rbitcoin_store::ClassCWrite::for_test(), Height(3), 0)
+        .unwrap();
+
+    let err = q.disconnect_tip().unwrap_err();
+    assert!(matches!(
+        err,
+        StoreError::Corrupt("disconnect left a tip with no header")
+    ));
+    assert_eq!(q.tip_height(), Some(Height(3)));
+    assert!(q.published_tip().is_none(), "removed tip still published");
+}
+
+#[test]
+fn disconnect_clears_published_tip_when_the_replacement_header_read_fails() {
+    let (_dir, q) = temp_query("disconnect-header-io");
+    let hashes = h2h_pad_0_4(&q);
+    q.disconnect_tip().unwrap();
+    let tip = q.published_tip().unwrap();
+    assert_eq!((tip.height, tip.hash), (3, hashes[3]));
+
+    Query::fail_header_reads_at_height(Some(2));
+    let result = q.disconnect_tip();
+    Query::fail_header_reads_at_height(None);
+    let err = result.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            StoreError::Io { path, source }
+                if path == &q.store().path().join("header.body") && source.to_string() == "header read"
+        ),
+        "{err}"
+    );
+    assert_eq!(q.tip_height(), Some(Height(2)));
+    assert!(q.published_tip().is_none(), "removed tip still published");
+}
+
+#[test]
 fn seed_published_tip_refuses_a_tip_with_no_header() {
     let (dir, q) = temp_query("seed-no-header");
     q.store()

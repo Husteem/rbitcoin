@@ -239,8 +239,8 @@ pub struct AppState {
     /// acquired before `spawn_blocking`, so a second scan cannot occupy
     /// another blocking worker while the first runs.
     pub scan_gate: Arc<tokio::sync::Semaphore>,
-    /// An active IBD read on TCP cannot take the local socket's wait slot.
-    pub received_tip_wait: Arc<tokio::sync::Mutex<()>>,
+    /// Allow one pending IBD read per possible connection on this listener.
+    pub received_tip_waits: Arc<Semaphore>,
     /// Separate from [`Self::work_queue`]. REST must not take an RPC slot.
     pub rest_queue: Arc<tokio::sync::Semaphore>,
     /// Built REST reply bytes not yet written. [`REST_REPLY_BYTES`] in a server.
@@ -396,7 +396,7 @@ pub async fn run_rpc(
             cookie: cookie.clone(),
             work_queue: work_queue.clone(),
             scan_gate: scan_gate.clone(),
-            received_tip_wait: Arc::default(),
+            received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
             rest_queue: rest_queue.clone(),
             rest_reply_bytes: rest_reply_bytes.clone(),
             rest: config.rest,
@@ -454,7 +454,7 @@ pub async fn run_rpc(
             cookie,
             work_queue,
             scan_gate,
-            received_tip_wait: Arc::default(),
+            received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
             rest_queue,
             rest_reply_bytes,
             rest: config.rest,
@@ -1380,8 +1380,8 @@ async fn park_received_tip(
     };
     if let Some(wait) = wait {
         let _slot = state
-            .received_tip_wait
-            .try_lock()
+            .received_tip_waits
+            .try_acquire()
             .map_err(|_| QueueFull::ReceivedTip)?;
         drop(hold.take());
         if let Err(err) = wait.wait(RECEIVED_TIP_TIMEOUT).await {

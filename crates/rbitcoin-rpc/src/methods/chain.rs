@@ -162,31 +162,41 @@ pub(crate) fn received_tip_error(e: rbitcoin_net::NetError) -> Value {
     rpc_error(ERR_MISC, format!("waiting for received blocks: {e}"))
 }
 
-fn wait_received_tip(ctx: &RpcContext) -> Result<(), Value> {
-    if let Some(chain) = &ctx.chain {
+/// Received mode requires a published pair. A missing publication during
+/// recovery must not look like genesis or fall back to a separate store read.
+fn received_tip(ctx: &RpcContext) -> Result<Option<(String, u32)>, Value> {
+    let snap = if super::http_wait_satisfied() {
+        super::take_http_wait_snap()
+    } else {
+        let Some(chain) = &ctx.chain else {
+            return Ok(None);
+        };
         chain
             .wait_received_tip_for_rpc(RECEIVED_TIP_TIMEOUT)
             .map_err(received_tip_error)?;
-    }
-    Ok(())
+        if !chain.rpc_wait_received_blocks() {
+            return Ok(None);
+        }
+        ctx.query
+            .published_tip()
+            .map(|tip| (hash_hex_display(&tip.hash), tip.height))
+    };
+    snap.map(Some)
+        .ok_or_else(|| rpc_error(ERR_MISC, "tip unavailable"))
 }
 
 pub fn getblockcount(ctx: &RpcContext) -> Result<Value, Value> {
-    if super::http_wait_satisfied() {
-        return Ok(json!(super::take_http_wait_snap().map_or(0, |(_, h)| h)));
+    if let Some((_, height)) = received_tip(ctx)? {
+        return Ok(json!(height));
     }
-    wait_received_tip(ctx)?;
     let h = ctx.query.tip_height().map(|h| h.0).unwrap_or(0);
     Ok(json!(h))
 }
 
 pub fn getbestblockhash(ctx: &RpcContext) -> Result<Value, Value> {
-    if super::http_wait_satisfied() {
-        return super::take_http_wait_snap()
-            .map(|(hash, _)| json!(hash))
-            .ok_or_else(|| rpc_error(ERR_MISC, "no tip"));
+    if let Some((hash, _)) = received_tip(ctx)? {
+        return Ok(json!(hash));
     }
-    wait_received_tip(ctx)?;
     tip_hash_height(ctx).map(|(hash, _)| json!(hash))
 }
 

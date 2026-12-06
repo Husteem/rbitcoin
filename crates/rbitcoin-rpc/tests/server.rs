@@ -807,7 +807,7 @@ async fn unread_body_is_read_before_the_answer_up_to_the_cap() {
             cookie: None,
             work_queue: Arc::new(Semaphore::new(DEFAULT_RPC_WORK_QUEUE)),
             scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-            received_tip_wait: std::sync::Arc::default(),
+            received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
             rest_queue: Arc::new(Semaphore::new(DEFAULT_RPC_WORK_QUEUE)),
             rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
             rest: false,
@@ -2090,6 +2090,82 @@ async fn received_tip_wait_is_local_to_a_listener_and_ends_on_disconnect() {
 }
 
 #[tokio::test]
+async fn received_tip_wait_fails_closed_without_a_publication() {
+    use serde_json::json;
+
+    let (ctx, _dir) = http_wait_ctx();
+    let hub = ctx.chain.as_ref().unwrap();
+    hub.enable_rpc_wait_received_blocks();
+    hub.mine(1, bitcoin::ScriptBuf::from_bytes(vec![0x51]), vec![])
+        .unwrap();
+    ctx.query.clear_published_tip();
+    assert_eq!(ctx.query.tip_height().unwrap().0, 1);
+    let methods = ["getblockcount", "getbestblockhash"];
+    let batch = json!([
+        {"jsonrpc":"2.0", "method":methods[0], "id":1},
+        {"jsonrpc":"2.0", "method":methods[1], "id":2},
+        {"jsonrpc":"2.0", "method":"uptime", "id":3},
+    ]);
+    let response = rpc_post(
+        State(gbt_app(Arc::clone(&ctx))),
+        axum::extract::Request::new(Body::from(batch.to_string())),
+    )
+    .await;
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    let replies: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    for (i, method) in methods.iter().enumerate() {
+        assert_eq!(replies[i]["error"]["code"], -1, "{replies}");
+        assert!(replies[i].get("result").is_none());
+        let err = rbitcoin_rpc::methods::dispatch(&ctx, method, vec![]).unwrap_err();
+        assert_eq!(err["code"], -1);
+    }
+    assert!(replies[2]["result"].is_number());
+    ctx.query.seed_published_tip().unwrap();
+    assert_eq!(
+        rbitcoin_rpc::methods::dispatch(&ctx, methods[0], vec![]).unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn received_tip_wait_allows_concurrent_clients_on_one_listener() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let (ctx, _dir) = http_wait_ctx();
+    let hub = ctx.chain.as_ref().unwrap();
+    hub.enable_rpc_wait_received_blocks();
+    let readers = hub.register_ibd_tip_readers().unwrap();
+    let mut app = gbt_app(Arc::clone(&ctx));
+    app.work_queue = Arc::new(Semaphore::new(1));
+    let deadline = Duration::from_secs(5);
+    let mut tasks = Vec::new();
+    for method in ["getblockcount", "getbestblockhash", "getblockcount"] {
+        let req = serde_json::json!({"jsonrpc":"2.0", "method":method, "id":1});
+        let mut read = tokio::spawn(rpc_post(
+            State(app.clone()),
+            axum::extract::Request::new(Body::from(req.to_string())),
+        ));
+        tokio::select! {
+            res = &mut read => panic!("read completed before IBD was idle: {}",res.unwrap().status()),
+            res = timeout(deadline, readers.requested()) => res.unwrap(),
+        }
+        tasks.push(read);
+    }
+    assert_eq!(app.work_queue.available_permits(), 1);
+    readers.release_if_idle(|| true);
+    for task in tasks {
+        assert_eq!(
+            timeout(deadline, task).await.unwrap().unwrap().status(),
+            StatusCode::OK
+        );
+    }
+    readers.finish();
+}
+
+#[tokio::test]
 async fn received_tip_wait_preserves_snapshot_across_work_and_store_admission() {
     use std::time::Duration;
     use tokio::time::timeout;
@@ -2205,6 +2281,11 @@ async fn received_tip_wait_leaves_one_slot_rpc_queue_and_store_budget_available(
     hub.enable_rpc_wait_received_blocks();
     let mut app = gbt_app(Arc::clone(&ctx));
     app.work_queue = Arc::new(Semaphore::new(1));
+    // Fill all but the last listener slot. The parked call takes the last one.
+    let _others = app
+        .received_tip_waits
+        .try_acquire_many((RPC_MAX_CONNECTIONS - 1) as u32)
+        .unwrap();
     let post = |req: serde_json::Value| {
         rpc_post(
             State(app.clone()),
@@ -2277,6 +2358,11 @@ async fn received_tip_wait_busy_only_refuses_the_contended_batch_items() {
     let readers = hub.register_ibd_tip_readers().unwrap();
     let mut app = gbt_app(Arc::clone(&ctx));
     app.work_queue = Arc::new(Semaphore::new(1));
+    // Fill all but the last listener slot. The parked call takes the last one.
+    let _others = app
+        .received_tip_waits
+        .try_acquire_many((RPC_MAX_CONNECTIONS - 1) as u32)
+        .unwrap();
     let post = |req: serde_json::Value| {
         rpc_post(
             State(app.clone()),
@@ -2513,7 +2599,7 @@ async fn empty_work_queue_is_http_503() {
         cookie: None,
         work_queue: Arc::new(Semaphore::new(0)),
         scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-        received_tip_wait: std::sync::Arc::default(),
+        received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
         rest_queue: Arc::new(Semaphore::new(1)),
         rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
         rest: false,
@@ -2593,7 +2679,7 @@ fn rest_budget_state(budget: usize) -> (AppState, rbitcoin_store::testutil::Temp
         cookie: None,
         work_queue: Arc::new(Semaphore::new(1)),
         scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-        received_tip_wait: std::sync::Arc::default(),
+        received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
         rest_queue: Arc::new(Semaphore::new(4)),
         rest_reply_bytes: ReplyBytes::new(budget),
         rest: true,
@@ -2736,7 +2822,7 @@ async fn batch_waits_to_retake_the_queue_after_a_long_poll() {
         cookie: None,
         work_queue: Arc::clone(&work_queue),
         scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-        received_tip_wait: std::sync::Arc::default(),
+        received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
         rest_queue: Arc::new(Semaphore::new(1)),
         rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
         rest: false,
@@ -2805,7 +2891,7 @@ async fn full_work_queue_is_503_before_the_store_budget() {
         cookie: None,
         work_queue: Arc::new(Semaphore::new(0)),
         scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-        received_tip_wait: std::sync::Arc::default(),
+        received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
         rest_queue: Arc::new(Semaphore::new(1)),
         rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
         rest: false,
@@ -2838,7 +2924,7 @@ async fn long_poll_queue_full_is_503_before_the_store_budget() {
         cookie: None,
         work_queue: Arc::new(Semaphore::new(0)),
         scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-        received_tip_wait: std::sync::Arc::default(),
+        received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
         rest_queue: Arc::new(Semaphore::new(1)),
         rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
         rest: false,
@@ -2879,7 +2965,7 @@ async fn rest_waits_at_its_ceiling_of_the_store_budget() {
         cookie: None,
         work_queue: Arc::new(Semaphore::new(4)),
         scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-        received_tip_wait: std::sync::Arc::default(),
+        received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
         rest_queue: Arc::new(Semaphore::new(4)),
         rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
         rest: true,
@@ -2935,7 +3021,7 @@ async fn rpc_waits_at_its_ceiling_of_the_store_budget() {
         cookie: None,
         work_queue: Arc::new(Semaphore::new(4)),
         scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-        received_tip_wait: std::sync::Arc::default(),
+        received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
         rest_queue: Arc::new(Semaphore::new(4)),
         rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
         rest: false,
@@ -2978,7 +3064,7 @@ async fn getblockcount_finishes_while_the_store_permit_is_held() {
         cookie: None,
         work_queue: Arc::new(Semaphore::new(4)),
         scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-        received_tip_wait: std::sync::Arc::default(),
+        received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
         rest_queue: Arc::new(Semaphore::new(1)),
         rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
         rest: false,
@@ -3002,7 +3088,7 @@ async fn getblockcount_finishes_while_the_store_permit_is_held() {
         cookie: None,
         work_queue: Arc::new(Semaphore::new(4)),
         scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-        received_tip_wait: std::sync::Arc::default(),
+        received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
         rest_queue: Arc::new(Semaphore::new(1)),
         rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
         rest: false,
@@ -3031,7 +3117,7 @@ async fn getblockcount_finishes_while_the_store_permit_is_held() {
         cookie: None,
         work_queue: Arc::new(Semaphore::new(4)),
         scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-        received_tip_wait: std::sync::Arc::default(),
+        received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
         rest_queue: Arc::new(Semaphore::new(1)),
         rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
         rest: false,
@@ -3089,7 +3175,7 @@ fn store_budget_wait_does_not_need_a_pool_thread() {
             cookie: None,
             work_queue: Arc::new(Semaphore::new(4)),
             scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-            received_tip_wait: std::sync::Arc::default(),
+            received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
             rest_queue: Arc::new(Semaphore::new(1)),
             rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
             rest: false,
@@ -3352,7 +3438,7 @@ pub(crate) fn gbt_app(ctx: Arc<rbitcoin_rpc::methods::RpcContext>) -> AppState {
         cookie: None,
         work_queue: Arc::new(Semaphore::new(4)),
         scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-        received_tip_wait: std::sync::Arc::default(),
+        received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
         rest_queue: Arc::new(Semaphore::new(1)),
         rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
         rest: false,
@@ -4543,7 +4629,7 @@ async fn earlier_wait_reports_the_tip_from_when_it_finished() {
         cookie: None,
         work_queue: Arc::new(Semaphore::new(4)),
         scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-        received_tip_wait: std::sync::Arc::default(),
+        received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
         rest_queue: Arc::new(Semaphore::new(1)),
         rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
         rest: false,
