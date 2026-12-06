@@ -1352,12 +1352,17 @@ fn work_queue_exceeded_reply(req: &serde_json::Value) -> Option<serde_json::Valu
     })
 }
 
+enum QueueFull {
+    Work,
+    ReceivedTip,
+}
+
 async fn park_received_tip(
     ctx: &Arc<RpcContext>,
     req: &serde_json::Value,
     method: &str,
     hold: &mut Option<tokio::sync::OwnedSemaphorePermit>,
-) -> Result<HttpWaitPrep, ()> {
+) -> Result<HttpWaitPrep, QueueFull> {
     let env = match parse_envelope(req) {
         Ok(env) => env,
         Err(out) => return Ok(HttpWaitPrep::Reply(out)),
@@ -1371,7 +1376,7 @@ async fn park_received_tip(
             .unwrap_or_else(|e| e.into_inner())
             .received_tip_wait,
     );
-    let permit = gate.try_lock_owned().map_err(|_| ())?;
+    let permit = gate.try_lock_owned().map_err(|_| QueueFull::ReceivedTip)?;
     drop(hold.take());
     let ctx = Arc::clone(ctx);
     let method = method.to_owned();
@@ -1395,10 +1400,14 @@ async fn prepare_ordered_call(
     req: &serde_json::Value,
     hold: &mut Option<tokio::sync::OwnedSemaphorePermit>,
     work_queue: &Arc<tokio::sync::Semaphore>,
-) -> Result<HttpWaitPrep, ()> {
+) -> Result<HttpWaitPrep, QueueFull> {
     // Refuse a full queue before any tip poll or store-budget wait.
     if hold.is_none() {
-        *hold = Some(Arc::clone(work_queue).try_acquire_owned().map_err(|_| ())?);
+        *hold = Some(
+            Arc::clone(work_queue)
+                .try_acquire_owned()
+                .map_err(|_| QueueFull::Work)?,
+        );
     }
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let prep = if waits_for_received_tip(ctx, method) {
@@ -1415,7 +1424,7 @@ async fn prepare_ordered_call(
             Arc::clone(work_queue)
                 .acquire_owned()
                 .await
-                .map_err(|_| ())?,
+                .map_err(|_| QueueFull::Work)?,
         );
     }
     Ok(prep)
@@ -1453,12 +1462,15 @@ async fn exec_http_batch_async(
 ) -> Result<HttpRpcOut, ()> {
     let mut hold = None;
     let mut out = Vec::new();
-    let mut ran = false;
     for (i, req) in arr.iter().enumerate() {
         let prep = match prepare_ordered_call(&ctx, req, &mut hold, work_queue).await {
             Ok(prep) => prep,
-            Err(()) if !ran => return Err(()),
-            Err(()) => {
+            Err(QueueFull::ReceivedTip) => {
+                out.extend(work_queue_exceeded_reply(req));
+                continue;
+            }
+            Err(QueueFull::Work) if i == 0 => return Err(()),
+            Err(QueueFull::Work) => {
                 for rest in &arr[i..] {
                     if let Some(body) = work_queue_exceeded_reply(rest) {
                         out.push(body);
@@ -1489,7 +1501,6 @@ async fn exec_http_batch_async(
                 ));
             }
         }
-        ran = true;
     }
     if out.is_empty() && !arr.is_empty() {
         return Ok(HttpRpcOut::Empty(StatusCode::NO_CONTENT));
@@ -1508,7 +1519,9 @@ async fn exec_http_object_async(
     scan_cancel: Option<Arc<AtomicBool>>,
 ) -> Result<HttpRpcOut, ()> {
     let mut hold = None;
-    let prep = prepare_ordered_call(&ctx, &parsed, &mut hold, work_queue).await?;
+    let prep = prepare_ordered_call(&ctx, &parsed, &mut hold, work_queue)
+        .await
+        .map_err(|_| ())?;
     Ok(
         match exec_one_async(&ctx, &parsed, prep, scan_gate, scan_cancel).await {
             OneOut::Reply(body) => {

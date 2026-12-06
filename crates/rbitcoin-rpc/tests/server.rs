@@ -2092,6 +2092,53 @@ async fn received_tip_wait_leaves_one_slot_rpc_queue_and_store_budget_available(
 }
 
 #[tokio::test]
+async fn received_tip_wait_busy_only_refuses_the_contended_batch_items() {
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let (ctx, _dir) = http_wait_ctx();
+    let hub = ctx.chain.as_ref().unwrap();
+    hub.enable_rpc_wait_received_blocks();
+    let readers = hub.register_ibd_tip_readers().unwrap();
+    let mut app = gbt_app(Arc::clone(&ctx));
+    app.work_queue = Arc::new(Semaphore::new(1));
+    let post = |req: serde_json::Value| {
+        rpc_post(
+            State(app.clone()),
+            axum::extract::Request::new(Body::from(req.to_string())),
+        )
+    };
+    let count = json!({"jsonrpc":"2.0", "method":"getblockcount", "id":1});
+    let best = json!({"jsonrpc":"2.0", "method":"getbestblockhash", "id":2});
+    let notify = json!({"jsonrpc":"2.0", "method":"getblockcount"});
+    let admin = json!({"jsonrpc":"2.0", "method":"getrpcinfo", "id":3});
+    let deadline = Duration::from_secs(5);
+    let parked = tokio::spawn(post(count.clone()));
+    timeout(deadline, readers.requested()).await.unwrap();
+
+    let batch = json!([count, admin, notify, best, {"jsonrpc":"2.0", "method":"uptime", "id":4}]);
+    let response = timeout(deadline, post(batch)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(reply.as_array().unwrap().len(), 4);
+    assert_eq!(reply[0]["id"], 1);
+    assert_eq!(reply[0]["error"]["code"], -32603);
+    assert!(reply[1]["result"]["active_commands"].is_array());
+    assert_eq!(reply[2]["id"], 2);
+    assert_eq!(reply[2]["error"]["code"], -32603);
+    assert!(reply[3]["result"].is_number());
+    let silent = timeout(deadline, post(json!([notify]))).await.unwrap();
+    assert_eq!(silent.status(), StatusCode::NO_CONTENT);
+    assert!(!parked.is_finished());
+    readers.finish();
+    assert_eq!(parked.await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn received_tip_wait_preserves_batch_errors_and_notifications() {
     use serde_json::json;
     use std::time::Duration;

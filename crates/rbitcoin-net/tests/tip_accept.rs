@@ -368,6 +368,44 @@ fn rpc_wait_tip_idle_is_off_until_set() {
 }
 
 #[tokio::test]
+async fn aborted_tip_reader_cannot_borrow_the_next_coordinator_release() {
+    use rbitcoin_net::NetError;
+    use std::time::Duration;
+
+    let _lane = LanePermit::take();
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tip-reader-restart");
+    let hub = Arc::new(hub);
+    hub.enable_rpc_wait_received_blocks();
+    let deadline = Duration::from_secs(5);
+    for _ in 0..8 {
+        let first = hub.register_ibd_tip_readers().unwrap();
+        let old = Arc::clone(&hub);
+        let pending = thread::spawn(move || old.wait_received_tip_for_rpc(deadline));
+        tokio::time::timeout(deadline, first.requested())
+            .await
+            .unwrap();
+
+        // Restart immediately. The first reader may still be waking up.
+        drop(first);
+        hub.resume_rpc_tip_reads_for_follow();
+        let next = hub.register_ibd_tip_readers().unwrap();
+        let fresh = Arc::clone(&hub);
+        let current = thread::spawn(move || fresh.wait_received_tip_for_rpc(deadline));
+        tokio::time::timeout(deadline, next.requested())
+            .await
+            .unwrap();
+        next.release_if_idle(|| true);
+        next.finish();
+
+        assert!(matches!(pending.join().unwrap(), Err(NetError::Cancelled)));
+        current
+            .join()
+            .unwrap()
+            .expect("new session released its own reader");
+    }
+}
+
+#[tokio::test]
 async fn lane_sync_from_current_thread_runtime() {
     let _lane = LanePermit::take();
     assert_eq!(run_on_tip_accept(|| 7), 7);

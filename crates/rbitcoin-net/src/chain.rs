@@ -841,12 +841,12 @@ struct IbdTipGate {
 }
 
 /// The IBD coordinator owns this guard through confirm writer shutdown.
-pub struct IbdTipReaders<'a> {
-    gate: &'a IbdTipGate,
+pub struct IbdTipReaders {
+    gate: Arc<IbdTipGate>,
     drained: bool,
 }
 
-impl IbdTipReaders<'_> {
+impl IbdTipReaders {
     /// Only successful teardown after the writer has joined can satisfy
     /// reads that arrived during shutdown. All other exits cancel them.
     pub fn finish(mut self) {
@@ -870,7 +870,7 @@ impl IbdTipReaders<'_> {
     }
 }
 
-impl Drop for IbdTipReaders<'_> {
+impl Drop for IbdTipReaders {
     fn drop(&mut self) {
         let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
         state.phase = if self.drained {
@@ -944,7 +944,7 @@ pub struct ChainHub {
     pub prefill_compact: AtomicBool,
     /// See [`Self::set_rpc_wait_tip_idle`].
     pub rpc_wait_tip_idle: AtomicBool,
-    ibd_tip_readers: std::sync::OnceLock<IbdTipGate>,
+    ibd_tip_readers: std::sync::OnceLock<std::sync::Mutex<Arc<IbdTipGate>>>,
     pub prefill_plan: std::sync::Mutex<Option<crate::compact::PrefillPlan>>,
     /// Block hashes we already issued getdata for (any peer).
     pub asked_blocks: Arc<AskedBlocks>,
@@ -1288,7 +1288,7 @@ impl ChainHub {
     /// Peer-sync needs both writers. Enable before starting the coordinator.
     pub fn enable_rpc_wait_received_blocks(&self) {
         self.set_rpc_wait_tip_idle(true);
-        self.ibd_tip_readers.get_or_init(IbdTipGate::default);
+        self.ibd_tip_readers.get_or_init(Default::default);
     }
 
     /// Received-mode tip calls can wait on the independent IBD writer.
@@ -1299,19 +1299,23 @@ impl ChainHub {
     /// Tip-follow has its own writer. Let new reads use its lane without
     /// advancing the completion count for readers of a failed IBD session.
     pub fn resume_rpc_tip_reads_for_follow(&self) {
-        let Some(gate) = self.ibd_tip_readers.get() else {
+        let Some(current) = self.ibd_tip_readers.get() else {
             return;
         };
-        let mut state = gate.state.lock().unwrap();
-        if state.phase == IbdTipPhase::Aborted {
-            state.phase = IbdTipPhase::Idle;
+        let mut gate = current.lock().unwrap();
+        let aborted = gate.state.lock().unwrap().phase == IbdTipPhase::Aborted;
+        if aborted {
+            *gate = Arc::default();
         }
     }
 
-    /// Install the coordinator before it can receive block bodies.
-    pub fn register_ibd_tip_readers(&self) -> Option<IbdTipReaders<'_>> {
-        let gate = self.ibd_tip_readers.get()?;
+    /// Give each coordinator its own completion count and wakeups. A reader
+    /// keeps its original gate even if the next session starts before it wakes.
+    pub fn register_ibd_tip_readers(&self) -> Option<IbdTipReaders> {
+        let current = self.ibd_tip_readers.get()?;
+        let gate = Arc::new(IbdTipGate::default());
         gate.state.lock().unwrap().phase = IbdTipPhase::Active;
+        *current.lock().unwrap() = Arc::clone(&gate);
         Some(IbdTipReaders {
             gate,
             drained: false,
@@ -1321,7 +1325,8 @@ impl ChainHub {
     /// Opt-in RPC synchronization. Bound the wait so a stalled download
     /// cannot permanently occupy the blocking workers needed for teardown.
     pub fn wait_received_tip_for_rpc(&self, timeout: std::time::Duration) -> Result<(), NetError> {
-        if let Some(gate) = self.ibd_tip_readers.get() {
+        if let Some(current) = self.ibd_tip_readers.get() {
+            let gate = current.lock().map_err(|_| NetError::Cancelled)?.clone();
             let mut state = gate.state.lock().map_err(|_| NetError::Cancelled)?;
             if state.phase == IbdTipPhase::Aborted {
                 return Err(NetError::Cancelled);
