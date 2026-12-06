@@ -2886,6 +2886,40 @@ fn a_long_log_folds_into_a_new_base() {
     }
 }
 
+/// A directory base cut short of the pages its commit names refuses open
+/// with that reason. One cut exactly at the last entry still opens.
+#[test]
+fn an_idx_base_shorter_than_its_commit_refuses_open() {
+    let d = dir();
+    let pub_len = 16 * 4096u64;
+    {
+        let log = SpendPageLog::create_with(&d, REBASE).unwrap();
+        for page in 0..6u64 {
+            log.note_slots(&[(page * 4096 + 16, page_meta(page, 1))])
+                .unwrap();
+            commit(&log, page as u32 + 1, pub_len, |_| Ok(true));
+        }
+    }
+    // File header, then six 12-byte entries.
+    let full = 16 + 6 * 12;
+    let base = delta_dir(&d).join(idx_name(6));
+    let f = std::fs::OpenOptions::new().write(true).open(&base).unwrap();
+    f.set_len(full).unwrap();
+    drop(f);
+    let log = reload(&d, pub_len).unwrap();
+    assert_eq!(log.slot(5 * 4096 + 16).unwrap(), Some(page_meta(5, 1)));
+    drop(log);
+    let f = std::fs::OpenOptions::new().write(true).open(&base).unwrap();
+    f.set_len(full - 6).unwrap();
+    drop(f);
+    let err = reload(&d, pub_len).err().expect("a short base refuses");
+    assert!(
+        err.to_string()
+            .contains("idx base is shorter than its commit"),
+        "{err}"
+    );
+}
+
 /// A new base whose commit is never renamed is removed at open, and the old
 /// base and log, untouched, still hold every committed entry.
 #[cfg(debug_assertions)]
