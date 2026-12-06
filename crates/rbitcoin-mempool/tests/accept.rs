@@ -4486,3 +4486,32 @@ mod accept_mutant_pins {
         assert!(mp.dust_spender(&parent, 1, |_| false).is_none());
     }
 }
+
+/// Two parents and one child that spends both is a child-with-parents
+/// package. The min-relay check that package relay runs takes it: every
+/// test package so far had at most two members.
+#[test]
+fn two_parents_and_a_child_meet_package_min_relay() {
+    let dir = tmp_dir();
+    let mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000]);
+    let pa = spend_tx(ops[0], 99_000);
+    let pb = spend_tx(ops[1], 99_000);
+    let mut child = spend_tx(
+        OutPoint {
+            txid: pa.compute_txid(),
+            vout: 0,
+        },
+        150_000,
+    );
+    child.input.push(TxIn {
+        previous_output: OutPoint {
+            txid: pb.compute_txid(),
+            vout: 0,
+        },
+        ..child.input[0].clone()
+    });
+    let pkg = [pa, pb, child];
+    assert!(ActiveMempool::package_is_child_with_parents(&pkg));
+    assert!(mp.package_meets_min_relay(&pkg, &utxos, policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB, 0));
+}
