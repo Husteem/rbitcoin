@@ -2181,3 +2181,64 @@ fn null_at_the_first_slot_of_the_sealed_tip_block_cuts_the_tip() {
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Kills the `bit_on` mutants (chain.rs 30..37) and `get_pair_with_tip`
+/// `n != 0` -> `==` (chain.rs:84), and `put_lists_batch` (chain.rs:792). No store test reads strong bits through
+/// the batch path `StrongTx::strong_bits`, or the pair-with-tip sample.
+/// Set bits straddle the first 64-bit word; fk 1 stays unset.
+#[test]
+fn strong_bits_batch_matches_is_strong_across_words() {
+    let dir = tmp();
+    let s = Store::create_tiny(&dir).unwrap();
+    let write = rbitcoin_store::ClassCWrite::for_test();
+    let txs: Vec<_> = (1..=70u8).map(coinbase).collect();
+    s.put_tx_full_batch_indexed(&txs, false).unwrap();
+    let header_fk = s.put_header(&hdr(Fk::NULL, [0u8; 32], 0)).unwrap();
+    for fk in [2u64, 64, 65, 70] {
+        s.strong_tx.set_strong(&write, Fk(fk), header_fk).unwrap();
+    }
+    let ask: Vec<Fk> = [1u64, 2, 3, 63, 64, 65, 66, 69, 70]
+        .into_iter()
+        .map(Fk)
+        .collect();
+    let want = vec![false, true, false, false, true, true, false, false, true];
+    let each: Vec<bool> = ask
+        .iter()
+        .map(|&fk| s.strong_tx.is_strong(fk).unwrap())
+        .collect();
+    assert_eq!(each, want, "is_strong");
+    assert_eq!(s.strong_tx.strong_bits(&ask).unwrap(), want, "strong_bits");
+    assert_eq!(
+        s.strong_tx.strong_bits(&[Fk::NULL, Fk(1_000_000)]).unwrap(),
+        vec![false, false]
+    );
+
+    let mut parent_hash = [0u8; 32];
+    let mut prev = Fk::NULL;
+    let mut fks = Vec::new();
+    for h in 0u32..3 {
+        let rec = hdr(prev, parent_hash, 100 + h as u8);
+        parent_hash = rec.hash;
+        let fk = s.put_header(&rec).unwrap();
+        prev = fk;
+        fks.push(fk);
+        s.confirmed.set(&write, Height(h), fk).unwrap();
+    }
+    assert_eq!(
+        s.confirmed.get_pair_with_tip(Height(1)).unwrap(),
+        ([Some(fks[1]), Some(fks[2])], Some(Height(2)))
+    );
+
+    // Kills chain.rs:792 `id - 1` -> `id + 1` / `id / 1` in
+    // `put_lists_batch`: the batch path must write each first create to its
+    // header's slot. The existing batch test never reads the pair back.
+    s.header_txs
+        .put_lists_batch(
+            &write,
+            &[(fks[0], &[Fk(1)] as &[_]), (fks[1], &[Fk(2), Fk(3)])],
+        )
+        .unwrap();
+    assert_eq!(s.header_txs.get_range(fks[0]).unwrap(), Some((Fk(1), 1)));
+    assert_eq!(s.header_txs.get_range(fks[1]).unwrap(), Some((Fk(2), 2)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
