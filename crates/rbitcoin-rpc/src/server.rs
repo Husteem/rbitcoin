@@ -660,14 +660,19 @@ pub async fn reject_unauthorized(
 
 enum HttpWaitPrep {
     Skip,
-    /// Tip observed by waitfor* or a received-mode tip read, absent for a template.
+    /// Tip observed by waitfor*, absent for a template.
     Waited(Option<(String, u32)>),
+    /// Received-mode reads complete store admission within the same deadline.
+    Received {
+        snap: Option<(String, u32)>,
+        store_permit: Option<rbitcoin_query::StorePermit>,
+    },
     Reply(OneOut),
 }
 
 impl HttpWaitPrep {
     fn satisfied(&self) -> bool {
-        matches!(self, Self::Waited(_))
+        matches!(self, Self::Waited(_) | Self::Received { .. })
     }
 
     async fn tip(ctx: &Arc<crate::methods::RpcContext>) -> Self {
@@ -1355,6 +1360,13 @@ enum QueueFull {
     ReceivedTip,
 }
 
+async fn reacquire_work(state: &AppState) -> Result<tokio::sync::OwnedSemaphorePermit, QueueFull> {
+    Arc::clone(&state.work_queue)
+        .acquire_owned()
+        .await
+        .map_err(|_| QueueFull::Work)
+}
+
 async fn park_received_tip(
     state: &AppState,
     req: &serde_json::Value,
@@ -1372,30 +1384,44 @@ async fn park_received_tip(
     }
     let ctx = &state.ctx;
     let chain = ctx.chain.as_ref().expect("received mode requires a chain");
-    let _active = crate::methods::ActiveCall::enter(&ctx.active, method);
     let failed = |err| HttpWaitPrep::Reply(error_reply(&env, received_tip_error(err)));
-    let wait = match chain.pending_ibd_tip_read() {
-        Ok(wait) => wait,
-        Err(err) => return Ok(failed(err)),
-    };
-    if let Some(wait) = wait {
-        let _slot = state
-            .received_tip_waits
-            .try_acquire()
-            .map_err(|_| QueueFull::ReceivedTip)?;
-        drop(hold.take());
-        if let Err(err) = wait.wait(RECEIVED_TIP_TIMEOUT).await {
-            return Ok(failed(err));
+    // One budget per batch item. A busy lane or admission queue after the
+    // coordinator replies must not keep the listener connection indefinitely.
+    let read = async {
+        let active = crate::methods::ActiveCall::enter(&ctx.active, method);
+        let wait = match chain.pending_ibd_tip_read() {
+            Ok(wait) => wait,
+            Err(err) => return Ok(failed(err)),
+        };
+        if let Some(wait) = wait {
+            let _slot = state
+                .received_tip_waits
+                .try_acquire()
+                .map_err(|_| QueueFull::ReceivedTip)?;
+            drop(hold.take());
+            if let Err(err) = wait.wait(RECEIVED_TIP_TIMEOUT).await {
+                return Ok(failed(err));
+            }
+        } else {
+            drop(hold.take());
         }
-    } else {
-        drop(hold.take());
-    }
-    // A reorg can start while this call waits to regain its work or store
-    // permit. Keep the hash and height from one idle, in-memory publication.
-    let snap = rbitcoin_net::tip_accept::sample_idle(|| ctx.query.published_tip())
+        // A reorg can start during readmission. Keep the hash and height
+        // from one idle, in-memory publication.
+        let snap = rbitcoin_net::tip_accept::sample_idle(|| ctx.query.published_tip())
+            .await
+            .map(|tip| (crate::methods::hash_hex_display(&tip.hash), tip.height));
+        drop(active);
+        *hold = Some(reacquire_work(state).await?);
+        let store_permit = if crate::methods::rpc_call_reads_store(method) {
+            rbitcoin_net::acquire_armed_store_budget().await
+        } else {
+            None
+        };
+        Ok(HttpWaitPrep::Received { snap, store_permit })
+    };
+    tokio::time::timeout(RECEIVED_TIP_TIMEOUT, read)
         .await
-        .map(|tip| (crate::methods::hash_hex_display(&tip.hash), tip.height));
-    Ok(HttpWaitPrep::Waited(snap))
+        .unwrap_or_else(|_| Ok(failed(rbitcoin_net::NetError::Timeout)))
 }
 
 async fn prepare_ordered_call(
@@ -1412,23 +1438,16 @@ async fn prepare_ordered_call(
         );
     }
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-    let prep = if waits_for_received_tip(&state.ctx, method) {
-        park_received_tip(state, req, method, hold).await?
-    } else if http_call_is_longpoll(req) {
-        drop(hold.take());
-        satisfy_one_http_wait(&state.ctx, req).await
-    } else {
-        return Ok(HttpWaitPrep::Skip);
-    };
-    // Preserve the observed result and the order of later calls in this POST.
-    if hold.is_none() {
-        *hold = Some(
-            Arc::clone(&state.work_queue)
-                .acquire_owned()
-                .await
-                .map_err(|_| QueueFull::Work)?,
-        );
+    if waits_for_received_tip(&state.ctx, method) {
+        return park_received_tip(state, req, method, hold).await;
     }
+    if !http_call_is_longpoll(req) {
+        return Ok(HttpWaitPrep::Skip);
+    }
+    drop(hold.take());
+    let prep = satisfy_one_http_wait(&state.ctx, req).await;
+    // Preserve the observed result and the order of later calls in this POST.
+    *hold = Some(reacquire_work(state).await?);
     Ok(prep)
 }
 
@@ -1544,8 +1563,7 @@ async fn exec_blocking_method(
     ctx: &Arc<RpcContext>,
     req: &serde_json::Value,
     method: &str,
-    waited: bool,
-    snap: Option<(String, u32)>,
+    prep: HttpWaitPrep,
     scan_gate: &Arc<tokio::sync::Semaphore>,
     scan_cancel: Option<Arc<AtomicBool>>,
 ) -> OneOut {
@@ -1566,15 +1584,28 @@ async fn exec_blocking_method(
     };
     // A template confirms the tip after the permit, still off the connect
     // mutex. Other methods only take the permit.
-    let (store_permit, template_prev) = if method == "getblocktemplate" {
-        let sample =
-            rbitcoin_net::sample_template_prev_for_build(ctx.mempool.as_ref().map(Arc::clone))
+    let waited = prep.satisfied();
+    let (snap, store_permit, template_prev) = match prep {
+        HttpWaitPrep::Received { snap, store_permit } => (snap, store_permit, None),
+        HttpWaitPrep::Reply(out) => return out,
+        other => {
+            let snap = match other {
+                HttpWaitPrep::Waited(snap) => snap,
+                _ => None,
+            };
+            let (store, prev) = if method == "getblocktemplate" {
+                let sample = rbitcoin_net::sample_template_prev_for_build(
+                    ctx.mempool.as_ref().map(Arc::clone),
+                )
                 .await;
-        (sample.permit, sample.armed)
-    } else if !crate::methods::rpc_call_reads_store(method) {
-        (None, None)
-    } else {
-        (rbitcoin_net::acquire_armed_store_budget().await, None)
+                (sample.permit, sample.armed)
+            } else if !crate::methods::rpc_call_reads_store(method) {
+                (None, None)
+            } else {
+                (rbitcoin_net::acquire_armed_store_budget().await, None)
+            };
+            (snap, store, prev)
+        }
     };
     match tokio::task::spawn_blocking(move || {
         let _g = BlockingRegion::enter();
@@ -1675,14 +1706,9 @@ async fn exec_one_async(
     scan_gate: &Arc<tokio::sync::Semaphore>,
     scan_cancel: Option<Arc<AtomicBool>>,
 ) -> OneOut {
-    let (waited, snap) = match prep {
-        HttpWaitPrep::Skip => (false, None),
-        HttpWaitPrep::Waited(snap) => (true, snap),
-        HttpWaitPrep::Reply(out) => return out,
-    };
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
     if !crate::methods::request_task_method(method) {
-        return exec_blocking_method(ctx, req, method, waited, snap, scan_gate, scan_cancel).await;
+        return exec_blocking_method(ctx, req, method, prep, scan_gate, scan_cancel).await;
     }
     let env = match parse_envelope(req) {
         Ok(env) => env,

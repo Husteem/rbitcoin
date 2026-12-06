@@ -2165,6 +2165,85 @@ async fn received_tip_wait_allows_concurrent_clients_on_one_listener() {
     readers.finish();
 }
 
+#[tokio::test(start_paused = true)]
+async fn received_tip_wait_deadline_includes_sampling_and_readmission() {
+    use std::time::Duration;
+    use tokio::time::{advance, timeout};
+
+    for stall in ["tip-accept", "work", "store"] {
+        let (ctx, _dir) = http_wait_ctx();
+        let hub = ctx.chain.as_ref().unwrap();
+        hub.enable_rpc_wait_received_blocks();
+        let readers = hub.register_ibd_tip_readers().unwrap();
+        ctx.query.set_api_read_budget(1);
+        let budget = ctx.query.api_read_budget();
+        let mut app = gbt_app(Arc::clone(&ctx));
+        app.work_queue = Arc::new(Semaphore::new(1));
+        let method = if stall == "store" {
+            "getbestblockhash"
+        } else {
+            "getblockcount"
+        };
+        let req = serde_json::json!({"jsonrpc":"2.0", "method":method, "id":7});
+        let task = tokio::spawn(rpc_post(
+            State(app.clone()),
+            axum::extract::Request::new(Body::from(req.to_string())),
+        ));
+        timeout(Duration::from_secs(5), readers.requested())
+            .await
+            .unwrap();
+
+        // Spend most of the request budget in IBD. A fresh timeout at each
+        // later stage would allow this request to outlive its deadline.
+        advance(Duration::from_secs(100)).await;
+        let lane = (stall == "tip-accept").then(|| {
+            rbitcoin_net::tip_accept::begin_job();
+            rbitcoin_net::tip_accept::InflightEnd
+        });
+        let work = (stall == "work").then(|| app.work_queue.try_acquire().unwrap());
+        let disk = if stall == "store" {
+            Some(budget.acquire(rbitcoin_query::ApiSurface::Rpc).await)
+        } else {
+            None
+        };
+        readers.finish();
+        // Other tests can briefly hold the process-wide lane. Let it drain
+        // on real time before advancing to the admission deadline.
+        tokio::time::resume();
+        if stall == "store" {
+            wait_for_store_budget(&ctx).await;
+        } else if stall == "work" {
+            wait_for_active_call(&ctx.active, method, false).await;
+        } else {
+            tokio::task::yield_now().await;
+            assert_eq!(
+                app.received_tip_waits.available_permits(),
+                RPC_MAX_CONNECTIONS
+            );
+        }
+        tokio::time::pause();
+        assert!(!task.is_finished(), "premature completion at {stall}");
+        advance(Duration::from_secs(21)).await;
+        let response = timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap_or_else(|_| panic!("tip read exceeded deadline at {stall}"))
+            .unwrap();
+        drop((lane, work, disk));
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["id"], 7);
+        assert_eq!(reply["error"]["code"], -1);
+        assert_eq!(
+            reply["error"]["message"],
+            "waiting for received blocks: timeout"
+        );
+        assert!(ctx.active.lock().unwrap().cmds.is_empty());
+        assert_eq!(app.work_queue.available_permits(), 1);
+    }
+}
+
 #[tokio::test]
 async fn received_tip_wait_preserves_snapshot_across_work_and_store_admission() {
     use std::time::Duration;
