@@ -2104,3 +2104,66 @@ fn tip_revalidate_report_is_clean_cells() {
     };
     assert!(!bodies.is_clean());
 }
+
+fn spend(salt: u8, parents: &[(u8, u64, u32)]) -> (TxRecord, Vec<InputRecord>, Vec<OutputRecord>) {
+    let ins = parents
+        .iter()
+        .map(|&(txid_salt, fk, vout)| {
+            InputRecord::prevout([txid_salt; 32], Fk(fk), vout, 0, vec![salt], vec![])
+        })
+        .collect::<Vec<_>>();
+    (
+        TxRecord {
+            txid: [salt; 32],
+            version: 1,
+            locktime: 0,
+            input_count: ins.len() as u32,
+            output_count: 1,
+        },
+        ins,
+        vec![OutputRecord::unspent(40, vec![0x51])],
+    )
+}
+
+fn bad_reason(r: Result<(), TipFault>) -> Option<&'static str> {
+    match r {
+        Ok(()) => None,
+        Err(TipFault::Bad(why)) => Some(why),
+        Err(TipFault::Read(e)) => panic!("read fault: {e}"),
+    }
+}
+
+/// Kills `block_input_edge_reason` mutants the suite misses (integrity.rs
+/// 601 `first + i`, 607 `&&` -> `||` twice, 629 `!=` -> `==`, 636 `>=` ->
+/// `<`). No test fed it a block with a real spend: a valid spend must pass,
+/// a spend as the first tx is not a coinbase, and a vout past the parent's
+/// outputs is out of range.
+#[test]
+fn input_edge_check_passes_a_spend_and_refuses_bad_edges() {
+    let dir = tmp();
+    let s = Store::create_tiny(&dir).unwrap();
+    let txs = vec![
+        coinbase(1),                       // Fk 1
+        coinbase(2),                       // Fk 2
+        coinbase(3),                       // Fk 3: block A coinbase
+        spend(4, &[(1, 1, 0), (2, 2, 0)]), // Fk 4: block A, 2 inputs
+        spend(5, &[(3, 3, 0)]),            // Fk 5: a spend as block B's first tx
+        coinbase(6),                       // Fk 6: block C coinbase
+        spend(7, &[(4, 4, 1)]),            // Fk 7: block C, vout 1 of a 1-output tx
+    ];
+    let fks = s.put_tx_full_batch_indexed(&txs, false).unwrap();
+    assert_eq!(fks, (1..=7).map(Fk).collect::<Vec<_>>());
+
+    assert_eq!(bad_reason(s.block_input_edge_reason(3, 2)), None, "block A");
+    assert_eq!(
+        bad_reason(s.block_input_edge_reason(5, 1)),
+        Some("coinbase input edge"),
+        "block B"
+    );
+    assert_eq!(
+        bad_reason(s.block_input_edge_reason(6, 2)),
+        Some("input vout OOB"),
+        "block C"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
