@@ -654,27 +654,16 @@ pub async fn reject_unauthorized(
     next.run(req).await
 }
 
-/// One HTTP call's long-poll, finished before that call runs.
-#[doc(hidden)]
-pub struct HttpWaitPrep {
-    pub satisfied: bool,
-    /// Tip at the end of a `waitfor*` call. Absent for a template long-poll.
-    pub snap: Option<(String, u32)>,
+enum HttpWaitPrep {
+    Skip,
+    /// Only a waitfor* call needs to carry the observed tip into dispatch.
+    Waited(Option<(String, u32)>),
+    Reply(OneOut),
 }
 
 impl HttpWaitPrep {
-    fn skip() -> Self {
-        Self {
-            satisfied: false,
-            snap: None,
-        }
-    }
-
-    fn gbt() -> Self {
-        Self {
-            satisfied: true,
-            snap: None,
-        }
+    fn satisfied(&self) -> bool {
+        matches!(self, Self::Waited(_))
     }
 
     async fn tip(ctx: &Arc<crate::methods::RpcContext>) -> Self {
@@ -682,10 +671,7 @@ impl HttpWaitPrep {
         let snap =
             rbitcoin_net::off_pool_budgeted(move || crate::methods::tip_hash_height(&ctx).ok())
                 .await;
-        Self {
-            satisfied: true,
-            snap,
-        }
+        Self::Waited(snap)
     }
 }
 
@@ -705,11 +691,11 @@ pub async fn satisfy_http_wait(
     if let Some(batch) = parsed.as_array() {
         let mut flags = Vec::with_capacity(batch.len());
         for item in batch {
-            flags.push(satisfy_one_http_wait(ctx, item).await.satisfied);
+            flags.push(satisfy_one_http_wait(ctx, item).await.satisfied());
         }
         return flags;
     }
-    vec![satisfy_one_http_wait(ctx, parsed).await.satisfied]
+    vec![satisfy_one_http_wait(ctx, parsed).await.satisfied()]
 }
 
 async fn satisfy_one_http_wait(
@@ -719,13 +705,13 @@ async fn satisfy_one_http_wait(
     use crate::methods::mine::{gbt_request, GbtRequest};
     use crate::methods::{tip_hash_height, wait_timeout_ms, RpcParams};
     let Some(method) = parsed.get("method").and_then(|m| m.as_str()) else {
-        return HttpWaitPrep::skip();
+        return HttpWaitPrep::Skip;
     };
     if !matches!(
         method,
         "waitforblock" | "waitforblockheight" | "waitfornewblock" | "getblocktemplate"
     ) {
-        return HttpWaitPrep::skip();
+        return HttpWaitPrep::Skip;
     }
     let params = match parsed.get("params") {
         Some(v) => RpcParams::from_json(v).unwrap_or_else(RpcParams::empty),
@@ -746,7 +732,7 @@ async fn satisfy_one_http_wait(
             .await
         };
         let Some(want) = want else {
-            return HttpWaitPrep::skip();
+            return HttpWaitPrep::Skip;
         };
         rbitcoin_log::info!("ThreadRPCServer method=getblocktemplate");
         let _active = crate::methods::ActiveCall::enter(&ctx.active, method);
@@ -756,7 +742,7 @@ async fn satisfy_one_http_wait(
         let mut wake = crate::methods::RpcWake::arm(&ctx);
         loop {
             if ctx.stop.load(Ordering::SeqCst) || tokio::time::Instant::now() >= deadline {
-                return HttpWaitPrep::gbt();
+                return HttpWaitPrep::Waited(None);
             }
             let prev = sample_template_prev(&ctx).await;
             let ready = {
@@ -769,7 +755,7 @@ async fn satisfy_one_http_wait(
                 .await
             };
             if ready || tokio::time::Instant::now() >= deadline {
-                return HttpWaitPrep::gbt();
+                return HttpWaitPrep::Waited(None);
             }
             wake.next(deadline).await;
         }
@@ -779,24 +765,24 @@ async fn satisfy_one_http_wait(
         _ => wait_timeout_ms(&params, 1, "timeout"),
     };
     let Ok(timeout_ms) = timeout_ms else {
-        return HttpWaitPrep::skip();
+        return HttpWaitPrep::Skip;
     };
     let kind = match method {
         "waitforblock" => {
             let Ok(want) = params.req_str(0, "blockhash") else {
-                return HttpWaitPrep::skip();
+                return HttpWaitPrep::Skip;
             };
             WaitKind::Block(want.to_string())
         }
         "waitforblockheight" => {
             let Ok(h) = params.req_core_int(0, "height") else {
-                return HttpWaitPrep::skip();
+                return HttpWaitPrep::Skip;
             };
             WaitKind::Height(h)
         }
         "waitfornewblock" => {
             let Ok(baseline) = crate::methods::chain::current_tip_baseline(&params, 1) else {
-                return HttpWaitPrep::skip();
+                return HttpWaitPrep::Skip;
             };
             let start = match baseline {
                 Some(hash) => hash,
@@ -812,7 +798,7 @@ async fn satisfy_one_http_wait(
             };
             WaitKind::New(start)
         }
-        _ => return HttpWaitPrep::skip(),
+        _ => return HttpWaitPrep::Skip,
     };
     let _active = crate::methods::ActiveCall::enter(&ctx.active, method);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
@@ -1009,7 +995,7 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
     // it waits. A template that will not wait still takes the slot before
     // any store read. The build confirms `template_prev` after the disk
     // permit.
-    if http_body_awaits_tip(&parsed)
+    if http_body_awaits_tip(&ctx, &parsed)
         || http_body_has_longpoll(&parsed)
         || http_body_has_template(&parsed)
         || has_scan
@@ -1263,11 +1249,21 @@ impl Drop for ScanCancel {
     }
 }
 
-fn http_body_awaits_tip(parsed: &serde_json::Value) -> bool {
+fn waits_for_received_tip(ctx: &RpcContext, method: &str) -> bool {
+    matches!(method, "getblockcount" | "getbestblockhash")
+        && ctx
+            .chain
+            .as_ref()
+            .is_some_and(|chain| chain.rpc_wait_received_blocks())
+}
+
+fn http_body_awaits_tip(ctx: &RpcContext, parsed: &serde_json::Value) -> bool {
     let method_awaits = |req: &serde_json::Value| {
         req.get("method")
             .and_then(|m| m.as_str())
-            .is_some_and(crate::methods::request_task_method)
+            .is_some_and(|method| {
+                crate::methods::request_task_method(method) || waits_for_received_tip(ctx, method)
+            })
     };
     if let Some(arr) = parsed.as_array() {
         arr.iter().any(method_awaits)
@@ -1356,35 +1352,73 @@ fn work_queue_exceeded_reply(req: &serde_json::Value) -> Option<serde_json::Valu
     })
 }
 
+async fn park_received_tip(
+    ctx: &Arc<RpcContext>,
+    req: &serde_json::Value,
+    method: &str,
+    hold: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Result<HttpWaitPrep, ()> {
+    let env = match parse_envelope(req) {
+        Ok(env) => env,
+        Err(out) => return Ok(HttpWaitPrep::Reply(out)),
+    };
+    if let Err(err) = parse_params(req).and_then(|params| params.reject_unknown(&[])) {
+        return Ok(HttpWaitPrep::Reply(error_reply(&env, err)));
+    }
+    let gate = Arc::clone(
+        &ctx.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .received_tip_wait,
+    );
+    let permit = gate.try_lock_owned().map_err(|_| ())?;
+    drop(hold.take());
+    let ctx = Arc::clone(ctx);
+    let method = method.to_owned();
+    let wait = tokio::task::spawn_blocking(move || {
+        let _region = BlockingRegion::enter();
+        // A disconnected HTTP client can leave the blocking wait running.
+        let _permit = permit;
+        let _active = crate::methods::ActiveCall::enter(&ctx.active, &method);
+        crate::methods::chain::wait_received_tip(&ctx)
+    })
+    .await
+    .unwrap_or_else(|err| Err(crate::methods::rpc_error(-1, format!("rpc join: {err}"))));
+    Ok(match wait {
+        Ok(()) => HttpWaitPrep::Waited(None),
+        Err(err) => HttpWaitPrep::Reply(error_reply(&env, err)),
+    })
+}
+
 async fn prepare_ordered_call(
     ctx: &Arc<RpcContext>,
     req: &serde_json::Value,
     hold: &mut Option<tokio::sync::OwnedSemaphorePermit>,
     work_queue: &Arc<tokio::sync::Semaphore>,
 ) -> Result<HttpWaitPrep, ()> {
-    if http_call_is_longpoll(req) {
-        // The queue check is before any tip poll. A full queue is HTTP 503
-        // when this POST has not run a call, and it must not wait on the
-        // store budget first. The slot is then dropped for the wait itself.
-        if hold.is_none() {
-            *hold = Some(Arc::clone(work_queue).try_acquire_owned().map_err(|_| ())?);
-        }
+    // Refuse a full queue before any tip poll or store-budget wait.
+    if hold.is_none() {
+        *hold = Some(Arc::clone(work_queue).try_acquire_owned().map_err(|_| ())?);
+    }
+    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let prep = if waits_for_received_tip(ctx, method) {
+        park_received_tip(ctx, req, method, hold).await?
+    } else if http_call_is_longpoll(req) {
         drop(hold.take());
-        let prep = satisfy_one_http_wait(ctx, req).await;
-        // The wait already ran. A full queue waits for a slot; it does not
-        // throw away the tip this call just observed.
+        satisfy_one_http_wait(ctx, req).await
+    } else {
+        return Ok(HttpWaitPrep::Skip);
+    };
+    // Preserve the observed result and the order of later calls in this POST.
+    if hold.is_none() {
         *hold = Some(
             Arc::clone(work_queue)
                 .acquire_owned()
                 .await
                 .map_err(|_| ())?,
         );
-        return Ok(prep);
     }
-    if hold.is_none() {
-        *hold = Some(Arc::clone(work_queue).try_acquire_owned().map_err(|_| ())?);
-    }
-    Ok(HttpWaitPrep::skip())
+    Ok(prep)
 }
 
 async fn exec_http_rpc_async(
@@ -1444,7 +1478,7 @@ async fn exec_http_batch_async(
         } else {
             None
         };
-        match exec_one_async(&ctx, req, prep.satisfied, prep.snap, scan_gate, one_cancel).await {
+        match exec_one_async(&ctx, req, prep, scan_gate, one_cancel).await {
             OneOut::Reply(body) => out.push(body),
             OneOut::Notification => {}
             OneOut::BadVersion { error } => {
@@ -1476,16 +1510,7 @@ async fn exec_http_object_async(
     let mut hold = None;
     let prep = prepare_ordered_call(&ctx, &parsed, &mut hold, work_queue).await?;
     Ok(
-        match exec_one_async(
-            &ctx,
-            &parsed,
-            prep.satisfied,
-            prep.snap,
-            scan_gate,
-            scan_cancel,
-        )
-        .await
-        {
+        match exec_one_async(&ctx, &parsed, prep, scan_gate, scan_cancel).await {
             OneOut::Reply(body) => {
                 let ver = parse_jsonrpc_ver(&parsed).unwrap_or(JsonRpcVer::V1);
                 let status = if ver == JsonRpcVer::V2 {
@@ -1637,11 +1662,15 @@ fn dispatch_reply(env: &Envelope, result: Result<serde_json::Value, serde_json::
 async fn exec_one_async(
     ctx: &Arc<RpcContext>,
     req: &serde_json::Value,
-    waited: bool,
-    snap: Option<(String, u32)>,
+    prep: HttpWaitPrep,
     scan_gate: &Arc<tokio::sync::Semaphore>,
     scan_cancel: Option<Arc<AtomicBool>>,
 ) -> OneOut {
+    let (waited, snap) = match prep {
+        HttpWaitPrep::Skip => (false, None),
+        HttpWaitPrep::Waited(snap) => (true, snap),
+        HttpWaitPrep::Reply(out) => return out,
+    };
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
     if !crate::methods::request_task_method(method) {
         return exec_blocking_method(ctx, req, method, waited, snap, scan_gate, scan_cancel).await;

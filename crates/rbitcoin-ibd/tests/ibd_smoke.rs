@@ -81,6 +81,59 @@ async fn ibd_cancellable_exits_when_flag_set() {
     let _ = std::fs::remove_dir_all(&peer_dir);
 }
 
+/// At genesis the coordinator can drain received work without finishing IBD.
+#[tokio::test(flavor = "current_thread")]
+async fn tip_reads_follow_the_live_coordinator_at_genesis() {
+    use rbitcoin_net::NetError;
+
+    let seed_dir = tmp_dir("tip-read-seed");
+    let peer_dir = tmp_dir("tip-read-peer");
+    let seed = start_node(&seed_dir).await;
+    seed_chain(&seed, 0);
+    let peer = start_node(&peer_dir).await;
+    peer.hub.enable_rpc_wait_received_blocks();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let targets = [rbitcoin_net::NetAddr::Ip(seed.local_addr)];
+    let sync = rbitcoin_ibd::sync_cancellable(
+        &peer,
+        &targets,
+        IbdConfig::for_test(),
+        Some(Arc::clone(&cancel)),
+    );
+    let read = async {
+        while !peer.hub.query.confirm_write_attached() {
+            tokio::task::yield_now().await;
+        }
+        // The coordinator shares this task and cannot answer until we yield.
+        assert!(matches!(
+            peer.hub.wait_received_tip_for_rpc(Duration::ZERO),
+            Err(NetError::Timeout)
+        ));
+        let hub = Arc::clone(&peer.hub);
+        tokio::task::spawn_blocking(move || hub.wait_received_tip_for_rpc(Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .expect("idle coordinator must acknowledge the read");
+        cancel.store(true, Ordering::SeqCst);
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (result, ()) = tokio::join!(sync, read);
+        result.expect("cooperative cancellation");
+    })
+    .await
+    .expect("genesis sync");
+    assert!(matches!(
+        peer.hub.wait_received_tip_for_rpc(Duration::ZERO),
+        Err(NetError::Cancelled)
+    ));
+    peer.hub.resume_rpc_tip_reads_for_follow();
+    peer.hub
+        .wait_received_tip_for_rpc(Duration::ZERO)
+        .expect("tip-follow read");
+    seed.shutdown().await;
+    peer.shutdown().await;
+}
+
 /// Empty peer list is a clean protocol error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ibd_no_peers_errors() {

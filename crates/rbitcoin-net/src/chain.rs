@@ -1291,6 +1291,23 @@ impl ChainHub {
         self.ibd_tip_readers.get_or_init(IbdTipGate::default);
     }
 
+    /// Received-mode tip calls can wait on the independent IBD writer.
+    pub fn rpc_wait_received_blocks(&self) -> bool {
+        self.ibd_tip_readers.get().is_some()
+    }
+
+    /// Tip-follow has its own writer. Let new reads use its lane without
+    /// advancing the completion count for readers of a failed IBD session.
+    pub fn resume_rpc_tip_reads_for_follow(&self) {
+        let Some(gate) = self.ibd_tip_readers.get() else {
+            return;
+        };
+        let mut state = gate.state.lock().unwrap();
+        if state.phase == IbdTipPhase::Aborted {
+            state.phase = IbdTipPhase::Idle;
+        }
+    }
+
     /// Install the coordinator before it can receive block bodies.
     pub fn register_ibd_tip_readers(&self) -> Option<IbdTipReaders<'_>> {
         let gate = self.ibd_tip_readers.get()?;

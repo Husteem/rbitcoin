@@ -3002,8 +3002,8 @@ fn ibd_mutated_body_is_refetched_not_blacklisted() {
     rig.finish();
 }
 
-#[test]
-fn rpc_tip_waits_for_received_blocks_but_ignores_disconnect_notices_at_shutdown() {
+#[tokio::test]
+async fn rpc_tip_waits_for_received_blocks_but_ignores_disconnect_notices_at_shutdown() {
     use rbitcoin_ibd::ibd::{close_received_bodies, peer_io::PeerEvent};
 
     for pending in [false, true] {
@@ -3026,9 +3026,52 @@ fn rpc_tip_waits_for_received_blocks_but_ignores_disconnect_notices_at_shutdown(
             })
             .unwrap();
         }
-        assert_eq!(close_received_bodies(&mut rx), !pending);
+        assert_eq!(close_received_bodies(&mut rx).await, !pending);
         assert!(tx.is_closed());
     }
+}
+
+#[test]
+fn rpc_tip_waits_for_received_disconnect_in_flight_at_close() {
+    use rbitcoin_ibd::ibd::{close_received_bodies, peer_io::PeerEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+
+    // Race close against a peer that has started sending a disconnect.
+    // Either side may win. Neither outcome leaves an unprocessed block.
+    let (send, peers) = std::sync::mpsc::sync_channel::<UnboundedSender<PeerEvent>>(0);
+    let started = AtomicUsize::new(0);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for (n, tx) in peers.into_iter().enumerate() {
+                let notice = PeerEvent::Dead {
+                    peer: 1,
+                    reason: String::new(),
+                };
+                started.store(n + 1, Ordering::Release);
+                let _ = tx.send(notice);
+            }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        rt.block_on(async {
+            for n in 1..=4096 {
+                let (tx, mut rx) = unbounded_channel();
+                send.send(tx).unwrap();
+                while started.load(Ordering::Acquire) < n {
+                    assert!(std::time::Instant::now() < deadline, "sender stalled");
+                    std::hint::spin_loop();
+                }
+                assert!(
+                    close_received_bodies(&mut rx).await,
+                    "disconnect cancelled a tip read"
+                );
+            }
+        });
+        drop(send);
+    });
 }
 
 #[test]

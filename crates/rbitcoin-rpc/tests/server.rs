@@ -2020,6 +2020,115 @@ fn waitfor_does_not_hold_the_blocking_pool() {
 }
 
 #[tokio::test]
+async fn received_tip_wait_leaves_one_slot_rpc_queue_and_store_budget_available() {
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let (ctx, _dir) = http_wait_ctx();
+    ctx.query.set_api_read_budget(1);
+    let hub = ctx.chain.as_ref().unwrap();
+    hub.enable_rpc_wait_received_blocks();
+    let mut app = gbt_app(Arc::clone(&ctx));
+    app.work_queue = Arc::new(Semaphore::new(1));
+    let post = |req: serde_json::Value| {
+        rpc_post(
+            State(app.clone()),
+            axum::extract::Request::new(Body::from(req.to_string())),
+        )
+    };
+    let count = json!({"jsonrpc":"2.0", "method":"getblockcount", "id":1});
+    let best = json!({"jsonrpc":"2.0", "method":"getbestblockhash", "id":2});
+    let info = json!({"jsonrpc":"2.0", "method":"getrpcinfo", "id":3});
+    let batch = json!([info, best, count]);
+    let deadline = Duration::from_secs(5);
+    for req in [count.clone(), batch] {
+        let readers = hub.register_ibd_tip_readers().unwrap();
+        let full = app.work_queue.try_acquire().unwrap();
+        assert_eq!(
+            timeout(deadline, post(req.clone())).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(full);
+        let read = tokio::spawn(post(req.clone()));
+        timeout(deadline, readers.requested()).await.unwrap();
+        let admin = timeout(deadline, post(info.clone())).await.unwrap();
+        assert_eq!(
+            admin.status(),
+            StatusCode::OK,
+            "parked read blocked getrpcinfo"
+        );
+        assert_eq!(ctx.query.api_read_budget().available(), 1);
+        assert_eq!(
+            timeout(deadline, post(count.clone()))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "concurrent waits must be bounded"
+        );
+        assert!(!read.is_finished());
+        readers.release_if_idle(|| true);
+        if req.is_array() {
+            timeout(deadline, readers.requested()).await.unwrap();
+            readers.release_if_idle(|| true);
+        }
+        let response = timeout(deadline, read).await.unwrap().unwrap();
+        readers.finish();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        if req.is_array() {
+            assert_eq!(reply[0]["id"], 3);
+            assert_eq!(reply[1]["id"], 2);
+            assert_eq!(reply[1]["result"].as_str().unwrap().len(), 64);
+            assert_eq!(reply[2]["result"], 0);
+        } else {
+            assert_eq!(reply["result"], 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn received_tip_wait_preserves_batch_errors_and_notifications() {
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let (ctx, _dir) = http_wait_ctx();
+    let hub = ctx.chain.as_ref().unwrap();
+    hub.enable_rpc_wait_received_blocks();
+    let readers = hub.register_ibd_tip_readers().unwrap();
+    let batch = json!([
+        {"jsonrpc":"2.0", "method":"getblockcount", "params":{"unknown":true}, "id":1},
+        {"jsonrpc":"2.0", "method":"getbestblockhash", "id":2},
+        {"jsonrpc":"2.0", "method":"getblockcount"},
+        {"jsonrpc":"2.0", "method":"uptime", "id":3}
+    ]);
+    let read = tokio::spawn(rpc_post(
+        State(gbt_app(Arc::clone(&ctx))),
+        axum::extract::Request::new(Body::from(batch.to_string())),
+    ));
+    let deadline = Duration::from_secs(5);
+    timeout(deadline, readers.requested()).await.unwrap();
+    drop(readers);
+    let response = timeout(deadline, read).await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(reply.as_array().unwrap().len(), 3);
+    assert_eq!(reply[0]["error"]["code"], -8);
+    assert_eq!(reply[1]["id"], 2);
+    assert_eq!(reply[1]["error"]["code"], -1);
+    assert_eq!(reply[2]["id"], 3);
+    assert!(reply[2]["result"].is_number());
+}
+
+#[tokio::test]
 async fn long_poll_does_not_hold_the_work_queue() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-wait-queue").expect("dir");

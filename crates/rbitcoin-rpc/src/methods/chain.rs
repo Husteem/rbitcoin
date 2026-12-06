@@ -156,7 +156,10 @@ fn pin_arg_height(ctx: &RpcContext, arg: &str) -> Result<u32, Value> {
     ))
 }
 
-fn wait_received_tip(ctx: &RpcContext) -> Result<(), Value> {
+pub(crate) fn wait_received_tip(ctx: &RpcContext) -> Result<(), Value> {
+    if super::http_wait_satisfied() {
+        return Ok(());
+    }
     if let Some(chain) = &ctx.chain {
         chain
             .wait_received_tip_for_rpc(std::time::Duration::from_secs(120))

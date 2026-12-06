@@ -1314,6 +1314,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         }
     }
     if tip_follow_ready && !shutdown.requested() {
+        node.hub.resume_rpc_tip_reads_for_follow();
         // Pinned `--connect` / `--trust-peer` dial every target. The address
         // book fills up to `--max-outbound` on its own path below.
         let pinned_follow = config.trust_peer_set() || config.listen.has_pinned_connect();

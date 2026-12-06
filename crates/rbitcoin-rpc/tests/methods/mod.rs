@@ -2044,16 +2044,22 @@ async fn rpc_tip_waits_for_received_work_and_fails_closed_on_abort() {
         tokio::time::timeout(Duration::from_secs(5), readers.requested())
             .await
             .expect("RPC did not wait for IBD");
+        hub.resume_rpc_tip_reads_for_follow();
         readers.release_if_idle(|| false);
         assert!(!read.is_finished());
         drop(readers);
         assert!(
-            read.join().unwrap().is_err(),
-            "aborted IBD must not publish a tip"
-        );
-        assert!(
             dispatch(&ctx, method, vec![]).is_err(),
             "a read just after abort must also fail"
+        );
+        hub.resume_rpc_tip_reads_for_follow();
+        assert!(
+            read.join().unwrap().is_err(),
+            "a reader from the aborted session must still fail"
+        );
+        assert!(
+            dispatch(&ctx, method, vec![]).is_ok(),
+            "fresh tip-follow reads must recover without a new IBD session"
         );
         let readers = hub.register_ibd_tip_readers().unwrap();
         let rpc = Arc::clone(&ctx);

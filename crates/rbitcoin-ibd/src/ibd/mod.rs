@@ -133,21 +133,29 @@ pub fn run_due_hygiene(st: &mut IbdWorkState, cadence: &mut IbdLoopCadence, now:
 /// Peer shutdown can leave disconnect or notfound notifications on the body
 /// channel. A block left on that channel still prevents a successful read.
 #[doc(hidden)]
-pub fn close_received_bodies(rx: &mut mpsc::UnboundedReceiver<PeerEvent>) -> bool {
+pub async fn close_received_bodies(rx: &mut mpsc::UnboundedReceiver<PeerEvent>) -> bool {
     rx.close();
-    loop {
-        match rx.try_recv() {
-            Ok(PeerEvent::Dead { .. } | PeerEvent::NotFound { .. }) => {}
-            Err(mpsc::error::TryRecvError::Disconnected) => return true,
-            _ => return false,
+    // A sender can have reserved its slot without publishing the event yet.
+    // Only recv returning None proves every send that beat close has finished.
+    while let Some(event) = rx.recv().await {
+        if !matches!(event, PeerEvent::Dead { .. } | PeerEvent::NotFound { .. }) {
+            return false;
         }
     }
+    true
 }
 
 /// A tip read after a pong covers received bodies. Headers and outstanding
 /// getdata alone cannot hold it up, including at genesis or after a rejection.
 #[doc(hidden)]
 pub fn received_tip_idle(st: &IbdWorkState, hub: &ChainHub) -> bool {
+    match &st.confirm_feed {
+        Some(feed) => feed.tip_read_idle(|| received_tip_idle_snapshot(st, hub)),
+        None => received_tip_idle_snapshot(st, hub),
+    }
+}
+
+fn received_tip_idle_snapshot(st: &IbdWorkState, hub: &ChainHub) -> bool {
     use bitcoin::hashes::Hash as _;
     if st.halt.is_some() {
         return false;
@@ -1673,14 +1681,15 @@ pub async fn ibd_cancellable(
     if let Some(msg) = give_up {
         return Err(NetError::Protocol(msg));
     }
-    if let Some(readers) = tip_readers.filter(|_| {
-        !cancelled()
-            && engine_joined
+    if let Some(readers) = tip_readers {
+        if engine_joined
             && confirm_queues.writer_joined.load(Ordering::Acquire)
-            && close_received_bodies(&mut body_rx)
+            && close_received_bodies(&mut body_rx).await
+            && !cancelled()
             && received_tip_idle(&HeldShared::lock(&shared), &hub)
-    }) {
-        readers.finish();
+        {
+            readers.finish();
+        }
     }
     Ok(n)
 }
