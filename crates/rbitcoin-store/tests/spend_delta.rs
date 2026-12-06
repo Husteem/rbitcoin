@@ -2920,6 +2920,28 @@ fn an_idx_base_shorter_than_its_commit_refuses_open() {
     );
 }
 
+/// A directory base past one load chunk (32768 pages, a 128 MiB body; a
+/// mainnet body is ~200 times that) is read in several chunks, each at its
+/// own offset: an entry in the second chunk reads back after a reload.
+#[test]
+fn a_directory_base_past_one_load_chunk_reads_back() {
+    let d = dir();
+    let far = 40_000u64;
+    let pub_len = (far + 1) * 4096;
+    {
+        let log = SpendPageLog::create_with(&d, REBASE).unwrap();
+        log.note_slots(&[(16, page_meta(0, 1))]).unwrap();
+        commit(&log, 1, pub_len, |_| Ok(true));
+        log.note_slots(&[(far * 4096 + 16, page_meta(7, 2))])
+            .unwrap();
+        commit(&log, 2, pub_len, |_| Ok(true));
+    }
+    let log = reload(&d, pub_len).unwrap();
+    assert_eq!(log.slot(16).unwrap(), Some(page_meta(0, 1)));
+    assert_eq!(log.slot(far * 4096 + 16).unwrap(), Some(page_meta(7, 2)));
+    assert_eq!(log.slot((far - 1) * 4096 + 16).unwrap(), Some([0u8; 8]));
+}
+
 /// A new base whose commit is never renamed is removed at open, and the old
 /// base and log, untouched, still hold every committed entry.
 #[cfg(debug_assertions)]
