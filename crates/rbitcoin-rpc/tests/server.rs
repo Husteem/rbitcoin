@@ -2090,6 +2090,67 @@ async fn received_tip_wait_is_local_to_a_listener_and_ends_on_disconnect() {
 }
 
 #[tokio::test]
+async fn received_tip_wait_preserves_snapshot_across_work_and_store_admission() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let (ctx, _dir) = http_wait_ctx();
+    let hub = ctx.chain.as_ref().unwrap();
+    let old_tip = hub
+        .mine(1, bitcoin::ScriptBuf::from_bytes(vec![0x51]), vec![])
+        .unwrap()[0];
+    hub.enable_rpc_wait_received_blocks();
+    ctx.query.set_api_read_budget(1);
+    let budget = ctx.query.api_read_budget();
+    let disk = budget.acquire(rbitcoin_query::ApiSurface::Rpc).await;
+    let mut app = gbt_app(Arc::clone(&ctx));
+    app.work_queue = Arc::new(Semaphore::new(2));
+    let post = |method| {
+        let request = serde_json::json!({"jsonrpc":"2.0", "method":method, "id":1});
+        tokio::spawn(rpc_post(
+            State(app.clone()),
+            axum::extract::Request::new(Body::from(request.to_string())),
+        ))
+    };
+    let deadline = Duration::from_secs(5);
+    let best = post("getbestblockhash");
+    wait_for_store_budget(&ctx).await;
+
+    // The count needs no disk permit. Hold its work slot while it is parked
+    // at the coordinator, then let it finish observing the stable tip.
+    let readers = hub.register_ibd_tip_readers().unwrap();
+    let count = post("getblockcount");
+    timeout(deadline, readers.requested()).await.unwrap();
+    let work = app.work_queue.try_acquire().unwrap();
+    readers.finish();
+    wait_for_active_call(&ctx.active, "getblockcount", false).await;
+    assert!(!best.is_finished() && !count.is_finished());
+
+    // Between disconnecting the old branch and connecting its replacement,
+    // the published tip is the fork point. Neither call may expose it.
+    rbitcoin_net::tip_accept::begin_job();
+    let _reorg = rbitcoin_net::tip_accept::InflightEnd;
+    ctx.query.disconnect_tip().unwrap();
+    assert_eq!(ctx.query.tip_height().unwrap().0, 0);
+    drop(disk);
+    drop(work);
+    let mut results = Vec::new();
+    for request in [best, count] {
+        let response = timeout(deadline, request).await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        results.push(reply["result"].clone());
+    }
+    assert_eq!(
+        results,
+        [serde_json::json!(old_tip.to_string()), serde_json::json!(1)]
+    );
+}
+
+#[tokio::test]
 async fn received_tip_wait_does_not_serialize_reads_after_ibd() {
     use std::time::Duration;
     use tokio::time::timeout;

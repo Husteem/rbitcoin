@@ -46,6 +46,7 @@ pub struct Inflight {
     pub mu: Mutex<()>,
     pub cv: Condvar,
     idle: tokio::sync::Notify,
+    finished: AtomicU64,
 }
 
 #[doc(hidden)]
@@ -57,6 +58,7 @@ pub fn inflight() -> &'static Inflight {
         mu: Mutex::new(()),
         cv: Condvar::new(),
         idle: tokio::sync::Notify::new(),
+        finished: AtomicU64::new(0),
     })
 }
 
@@ -70,6 +72,7 @@ pub fn begin_job() {
 #[doc(hidden)]
 pub fn end_job() {
     let i = inflight();
+    i.finished.fetch_add(1, Ordering::SeqCst);
     let prev = i.n.fetch_sub(1, Ordering::SeqCst);
     if prev == 1 {
         let _g = i.mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -103,16 +106,22 @@ pub fn wait_idle() {
     }
 }
 
-/// HTTP tip reads can be cancelled while the lane is busy. Subscribe
-/// before sampling the count so the last job cannot wake us too early.
-pub async fn wait_idle_async() {
+/// Sample a published value while the lane is idle. A job still running
+/// after the sample changes the count. A job that has already finished
+/// changes the completion counter before it can make the lane idle again.
+pub async fn sample_idle<T>(mut sample: impl FnMut() -> T) -> T {
     let i = inflight();
     loop {
         let idle = i.idle.notified();
-        if i.n.load(Ordering::SeqCst) == 0 {
-            return;
+        let before = i.finished.load(Ordering::SeqCst);
+        if i.n.load(Ordering::SeqCst) != 0 {
+            idle.await;
+            continue;
         }
-        idle.await;
+        let value = sample();
+        if i.n.load(Ordering::SeqCst) == 0 && i.finished.load(Ordering::SeqCst) == before {
+            return value;
+        }
     }
 }
 

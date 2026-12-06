@@ -6,6 +6,7 @@
 
 use crate::cache::BlockCache;
 use crate::error::NetError;
+use arc_swap::ArcSwap;
 use bitcoin::block::Header;
 use bitcoin::hashes::Hash;
 use bitcoin::{
@@ -818,79 +819,60 @@ fn connect_error_to_net(e: rbitcoin_query::ConfirmError, hash: BlockHash, height
     }
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Default)]
 enum IbdTipPhase {
     #[default]
     Idle,
-    Active,
+    Active(Vec<std::sync::Weak<TipRead>>),
     Aborted,
 }
 
 #[derive(Default)]
-struct TipReadState {
-    phase: IbdTipPhase,
-    waiters: usize,
-    completed: u64,
-}
-
-#[derive(Default)]
 struct IbdTipGate {
-    state: std::sync::Mutex<TipReadState>,
-    ready: std::sync::Condvar,
-    async_ready: Notify,
+    phase: ArcSwap<IbdTipPhase>,
     requested: Notify,
 }
 
-impl IbdTipGate {
-    fn wake_readers(&self) {
-        self.ready.notify_all();
-        self.async_ready.notify_waiters();
-    }
+#[derive(Default)]
+struct TipRead {
+    drained: std::sync::OnceLock<bool>,
+    ready: Notify,
+    blocking: Option<std::sync::mpsc::Sender<()>>,
 }
 
-/// One read belongs to the coordinator that observed its request.
-pub struct IbdTipWait {
-    gate: Arc<IbdTipGate>,
-    before: u64,
-}
-
-impl Drop for IbdTipWait {
-    fn drop(&mut self) {
-        // A release retired every reader of that generation at once. Only
-        // unregister a cancelled or timed-out read from its own pending set.
-        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.phase == IbdTipPhase::Active && state.completed == self.before {
-            state.waiters -= 1;
+impl TipRead {
+    fn complete(&self, drained: bool) {
+        if self.drained.set(drained).is_ok() {
+            self.ready.notify_one();
+            if let Some(tx) = &self.blocking {
+                let _ = tx.send(());
+            }
         }
     }
+
+    fn result(&self) -> Result<(), NetError> {
+        match self.drained.get() {
+            Some(true) => Ok(()),
+            Some(false) => Err(NetError::Cancelled),
+            None => Err(NetError::Timeout),
+        }
+    }
+}
+
+/// The coordinator holds only a weak reference. Disconnect and timeout
+/// retire a read without taking a lock or waiting for an ongoing scan.
+pub struct IbdTipWait {
+    gate: Arc<IbdTipGate>,
+    read: Arc<TipRead>,
 }
 
 impl IbdTipWait {
-    fn result(&self, state: &TipReadState) -> Result<(), NetError> {
-        if state.completed != self.before {
-            Ok(())
-        } else if state.phase == IbdTipPhase::Active {
-            Err(NetError::Timeout)
-        } else {
-            Err(NetError::Cancelled)
-        }
-    }
-
-    /// A dropped HTTP request leaves no detached worker waiting on the gate.
     pub async fn wait(self, timeout: std::time::Duration) -> Result<(), NetError> {
-        // Subscribe before checking the generation. A release between the
-        // check and the first poll is then visible to this waiter.
-        let ready = self.gate.async_ready.notified();
-        {
-            let state = self.gate.state.lock().map_err(|_| NetError::Cancelled)?;
-            if state.phase != IbdTipPhase::Active || state.completed != self.before {
-                return self.result(&state);
-            }
-            self.gate.requested.notify_one();
-        }
-        let _ = tokio::time::timeout(timeout, ready).await;
-        let state = self.gate.state.lock().map_err(|_| NetError::Cancelled)?;
-        self.result(&state)
+        self.gate.requested.notify_one();
+        // Each read has its own notification. A completion before this
+        // future starts leaves a permit for its first poll.
+        let _ = tokio::time::timeout(timeout, self.read.ready.notified()).await;
+        self.read.result()
     }
 }
 
@@ -912,29 +894,42 @@ impl IbdTipReaders {
         self.gate.requested.notified().await;
     }
 
-    /// A reader must never inherit an idle observation made before its peer's
-    /// pong. Register the read and test for idle under the same lock.
+    /// Only readers registered before this particular scan can use it.
+    /// Registration publishes a new list without waiting for the scan.
     pub fn release_if_idle(&self, idle: impl FnOnce() -> bool) {
-        let mut state = self.gate.state.lock().unwrap();
-        if state.waiters != 0 && idle() {
-            state.waiters = 0;
-            state.completed += 1;
-            self.gate.wake_readers();
+        let snapshot = self.gate.phase.load_full();
+        let IbdTipPhase::Active(readers) = &*snapshot else {
+            return;
+        };
+        let pending = || {
+            readers
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .filter(|read| read.drained.get().is_none())
+        };
+        if pending().next().is_some() && idle() {
+            for read in pending() {
+                read.complete(true);
+            }
         }
     }
 }
 
 impl Drop for IbdTipReaders {
     fn drop(&mut self) {
-        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.phase = if self.drained {
-            state.completed += 1;
+        let terminal = if self.drained {
             IbdTipPhase::Idle
         } else {
             IbdTipPhase::Aborted
         };
-        state.waiters = 0;
-        self.gate.wake_readers();
+        // The swap closes registration and includes every read that won
+        // the race with teardown, even if it has not started waiting yet.
+        let last = self.gate.phase.swap(Arc::new(terminal));
+        if let IbdTipPhase::Active(readers) = &*last {
+            for read in readers.iter().filter_map(std::sync::Weak::upgrade) {
+                read.complete(self.drained);
+            }
+        }
     }
 }
 
@@ -998,7 +993,7 @@ pub struct ChainHub {
     pub prefill_compact: AtomicBool,
     /// See [`Self::set_rpc_wait_tip_idle`].
     pub rpc_wait_tip_idle: AtomicBool,
-    ibd_tip_readers: std::sync::OnceLock<std::sync::Mutex<Arc<IbdTipGate>>>,
+    ibd_tip_readers: std::sync::OnceLock<ArcSwap<IbdTipGate>>,
     pub prefill_plan: std::sync::Mutex<Option<crate::compact::PrefillPlan>>,
     /// Block hashes we already issued getdata for (any peer).
     pub asked_blocks: Arc<AskedBlocks>,
@@ -1350,66 +1345,81 @@ impl ChainHub {
         self.ibd_tip_readers.get().is_some()
     }
 
-    /// Tip-follow has its own writer. Let new reads use its lane without
-    /// advancing the completion count for readers of a failed IBD session.
+    /// Tip-follow may resume after a clean, recoverable abort. Old readers
+    /// keep their original result even when a new session starts immediately.
     pub fn resume_rpc_tip_reads_for_follow(&self) {
         let Some(current) = self.ibd_tip_readers.get() else {
             return;
         };
-        let mut gate = current.lock().unwrap();
-        let aborted = gate.state.lock().unwrap().phase == IbdTipPhase::Aborted;
-        if aborted {
-            *gate = Arc::default();
+        let gate = current.load_full();
+        if matches!(**gate.phase.load(), IbdTipPhase::Aborted) {
+            current.compare_and_swap(&gate, Arc::default());
         }
     }
 
-    /// Give each coordinator its own completion count and wakeups. A reader
-    /// keeps its original gate even if the next session starts before it wakes.
     pub fn register_ibd_tip_readers(&self) -> Option<IbdTipReaders> {
         let current = self.ibd_tip_readers.get()?;
-        let gate = Arc::new(IbdTipGate::default());
-        gate.state.lock().unwrap().phase = IbdTipPhase::Active;
-        *current.lock().unwrap() = Arc::clone(&gate);
+        let gate = Arc::new(IbdTipGate {
+            phase: ArcSwap::from_pointee(IbdTipPhase::Active(Vec::new())),
+            requested: Notify::new(),
+        });
+        current.store(Arc::clone(&gate));
         Some(IbdTipReaders {
             gate,
             drained: false,
         })
     }
 
-    /// Take a session snapshot only while IBD is active. The waiter signals
-    /// the coordinator after the caller has admitted the request.
+    /// Snapshot the current session before HTTP admission.
     pub fn pending_ibd_tip_read(&self) -> Result<Option<IbdTipWait>, NetError> {
+        self.register_tip_read(None)
+    }
+
+    fn register_tip_read(
+        &self,
+        blocking: Option<std::sync::mpsc::Sender<()>>,
+    ) -> Result<Option<IbdTipWait>, NetError> {
         let Some(current) = self.ibd_tip_readers.get() else {
             return Ok(None);
         };
-        let gate = current.lock().map_err(|_| NetError::Cancelled)?.clone();
-        let before = {
-            let mut state = gate.state.lock().map_err(|_| NetError::Cancelled)?;
-            match state.phase {
+        let gate = current.load_full();
+        let read = Arc::new(TipRead {
+            blocking,
+            ..TipRead::default()
+        });
+        loop {
+            let snapshot = gate.phase.load_full();
+            let readers = match &*snapshot {
                 IbdTipPhase::Aborted => return Err(NetError::Cancelled),
                 IbdTipPhase::Idle => return Ok(None),
-                IbdTipPhase::Active => {
-                    state.waiters += 1;
-                    state.completed
-                }
+                IbdTipPhase::Active(readers) => readers,
+            };
+            // Keep only live, unacknowledged requests. A new list cannot
+            // join an idle decision already in progress on the previous one.
+            let mut next: Vec<_> = readers
+                .iter()
+                .filter(|r| r.upgrade().is_some_and(|r| r.drained.get().is_none()))
+                .cloned()
+                .collect();
+            next.push(Arc::downgrade(&read));
+            let previous = gate
+                .phase
+                .compare_and_swap(&snapshot, Arc::new(IbdTipPhase::Active(next)));
+            if Arc::ptr_eq(&previous, &snapshot) {
+                return Ok(Some(IbdTipWait { gate, read }));
             }
-        };
-        Ok(Some(IbdTipWait { gate, before }))
+        }
     }
 
     /// Synchronous dispatch outside the HTTP request task.
     pub fn wait_received_tip_for_rpc(&self, timeout: std::time::Duration) -> Result<(), NetError> {
-        if let Some(wait) = self.pending_ibd_tip_read()? {
-            let gate = &wait.gate;
-            let state = gate.state.lock().map_err(|_| NetError::Cancelled)?;
-            gate.requested.notify_one();
-            let (state, _) = gate
-                .ready
-                .wait_timeout_while(state, timeout, |s| {
-                    s.phase == IbdTipPhase::Active && s.completed == wait.before
-                })
-                .map_err(|_| NetError::Cancelled)?;
-            wait.result(&state)?;
+        if self.rpc_wait_received_blocks() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if let Some(wait) = self.register_tip_read(Some(tx))? {
+                wait.gate.requested.notify_one();
+                let _ = rx.recv_timeout(timeout);
+                wait.read.result()?;
+            }
         }
         self.wait_tip_stable_for_rpc();
         Ok(())

@@ -163,9 +163,6 @@ pub(crate) fn received_tip_error(e: rbitcoin_net::NetError) -> Value {
 }
 
 fn wait_received_tip(ctx: &RpcContext) -> Result<(), Value> {
-    if super::http_wait_satisfied() {
-        return Ok(());
-    }
     if let Some(chain) = &ctx.chain {
         chain
             .wait_received_tip_for_rpc(RECEIVED_TIP_TIMEOUT)
@@ -175,22 +172,22 @@ fn wait_received_tip(ctx: &RpcContext) -> Result<(), Value> {
 }
 
 pub fn getblockcount(ctx: &RpcContext) -> Result<Value, Value> {
+    if super::http_wait_satisfied() {
+        return Ok(json!(super::take_http_wait_snap().map_or(0, |(_, h)| h)));
+    }
     wait_received_tip(ctx)?;
     let h = ctx.query.tip_height().map(|h| h.0).unwrap_or(0);
     Ok(json!(h))
 }
 
 pub fn getbestblockhash(ctx: &RpcContext) -> Result<Value, Value> {
+    if super::http_wait_satisfied() {
+        return super::take_http_wait_snap()
+            .map(|(hash, _)| json!(hash))
+            .ok_or_else(|| rpc_error(ERR_MISC, "no tip"));
+    }
     wait_received_tip(ctx)?;
-    let Some(tip) = ctx.query.tip_height() else {
-        return Err(rpc_error(ERR_MISC, "no tip"));
-    };
-    let (_, rec) = ctx
-        .query
-        .header_at_height(tip)
-        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-        .ok_or_else(|| rpc_error(ERR_MISC, "tip header missing"))?;
-    Ok(json!(hash_hex_display(&rec.hash)))
+    tip_hash_height(ctx).map(|(hash, _)| json!(hash))
 }
 
 pub fn getblockhash(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {

@@ -3003,9 +3003,48 @@ fn ibd_mutated_body_is_refetched_not_blacklisted() {
 }
 
 #[tokio::test]
+async fn rpc_tip_waits_for_received_blocks_except_connected_duplicates() {
+    use bitcoin::consensus::encode::serialize;
+    use rbitcoin_consensus::mine_empty_regtest;
+    use rbitcoin_ibd::ibd::{close_received_bodies, peer_io::PeerEvent};
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tip-read-duplicate");
+    let hub = std::sync::Arc::new(hub);
+    hub.ensure_genesis().unwrap();
+    let genesis = hub.tip_hash().unwrap();
+    let connected = mine_empty_regtest(genesis, 1_600_000_000, 1);
+    hub.accept_block(connected.clone()).unwrap();
+    let pending = mine_empty_regtest(connected.block_hash(), 1_600_000_600, 2);
+    let sibling = mine_empty_regtest(genesis, 1_600_000_001, 1);
+    hub.cache.push_best(1, sibling.clone());
+    assert!(hub.is_connected(&connected.block_hash()));
+    assert!(hub.has_block(&sibling.block_hash()));
+    assert!(!hub.is_connected(&sibling.block_hash()));
+    assert!(!hub.is_connected(&pending.block_hash()));
+
+    // Another peer already connected the first copy. Its duplicate cannot
+    // hide a later unconnected frame, even one in the RAM cache.
+    for extra in [Some(&pending), Some(&sibling), None] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for block in std::iter::once(&connected).chain(extra) {
+            tx.send(PeerEvent::BlockFramed {
+                peer: 2,
+                hash: block.block_hash(),
+                payload: serialize(block),
+            })
+            .unwrap();
+        }
+        assert_eq!(close_received_bodies(&mut rx, &hub).await, extra.is_none());
+        assert!(tx.is_closed());
+    }
+}
+
+#[tokio::test]
 async fn rpc_tip_waits_for_received_blocks_but_ignores_disconnect_notices_at_shutdown() {
     use rbitcoin_ibd::ibd::{close_received_bodies, peer_io::PeerEvent};
 
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tip-read-shutdown");
+    let hub = std::sync::Arc::new(hub);
     for pending in [false, true] {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         tx.send(PeerEvent::Dead {
@@ -3026,7 +3065,7 @@ async fn rpc_tip_waits_for_received_blocks_but_ignores_disconnect_notices_at_shu
             })
             .unwrap();
         }
-        assert_eq!(close_received_bodies(&mut rx).await, !pending);
+        assert_eq!(close_received_bodies(&mut rx, &hub).await, !pending);
         assert!(tx.is_closed());
     }
 }
@@ -3037,6 +3076,8 @@ fn rpc_tip_waits_for_received_disconnect_in_flight_at_close() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tip-read-close");
+    let hub = std::sync::Arc::new(hub);
     // Race close against a peer that has started sending a disconnect.
     // Either side may win. Neither outcome leaves an unprocessed block.
     let (send, peers) = std::sync::mpsc::sync_channel::<UnboundedSender<PeerEvent>>(0);
@@ -3065,7 +3106,7 @@ fn rpc_tip_waits_for_received_disconnect_in_flight_at_close() {
                     std::hint::spin_loop();
                 }
                 assert!(
-                    close_received_bodies(&mut rx).await,
+                    close_received_bodies(&mut rx, &hub).await,
                     "disconnect cancelled a tip read"
                 );
             }

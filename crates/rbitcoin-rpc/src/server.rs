@@ -660,7 +660,7 @@ pub async fn reject_unauthorized(
 
 enum HttpWaitPrep {
     Skip,
-    /// Only a waitfor* call needs to carry the observed tip into dispatch.
+    /// Tip observed by waitfor* or a received-mode tip read, absent for a template.
     Waited(Option<(String, u32)>),
     Reply(OneOut),
 }
@@ -1390,8 +1390,12 @@ async fn park_received_tip(
     } else {
         drop(hold.take());
     }
-    rbitcoin_net::tip_accept::wait_idle_async().await;
-    Ok(HttpWaitPrep::Waited(None))
+    // A reorg can start while this call waits to regain its work or store
+    // permit. Keep the hash and height from one idle, in-memory publication.
+    let snap = rbitcoin_net::tip_accept::sample_idle(|| ctx.query.published_tip())
+        .await
+        .map(|tip| (crate::methods::hash_hex_display(&tip.hash), tip.height));
+    Ok(HttpWaitPrep::Waited(snap))
 }
 
 async fn prepare_ordered_call(

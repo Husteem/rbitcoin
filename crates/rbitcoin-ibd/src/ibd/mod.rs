@@ -130,19 +130,35 @@ pub fn run_due_hygiene(st: &mut IbdWorkState, cadence: &mut IbdLoopCadence, now:
     }
 }
 
-/// Peer shutdown can leave disconnect or notfound notifications on the body
-/// channel. A block left on that channel still prevents a successful read.
+/// A late peer can send a second copy after another peer's block connected.
+/// Only the active chain proves that a residual body needs no more work.
 #[doc(hidden)]
-pub async fn close_received_bodies(rx: &mut mpsc::UnboundedReceiver<PeerEvent>) -> bool {
+pub async fn close_received_bodies(
+    rx: &mut mpsc::UnboundedReceiver<PeerEvent>,
+    hub: &Arc<ChainHub>,
+) -> bool {
     rx.close();
+    let mut late = Vec::new();
     // A sender can have reserved its slot without publishing the event yet.
     // Only recv returning None proves every send that beat close has finished.
     while let Some(event) = rx.recv().await {
-        if !matches!(event, PeerEvent::Dead { .. } | PeerEvent::NotFound { .. }) {
-            return false;
+        match event {
+            PeerEvent::Dead { .. } | PeerEvent::NotFound { .. } => {}
+            PeerEvent::BlockFramed { hash, .. } => late.push(hash),
+            _ => return false,
         }
     }
-    true
+    if late.is_empty() {
+        return true;
+    }
+    // The published height index takes a read lock. Check it off the reactor.
+    let hub = Arc::clone(hub);
+    tokio::task::spawn_blocking(move || {
+        let _region = rbitcoin_net::BlockingRegion::enter();
+        late.iter().all(|hash| hub.is_connected(hash))
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// A tip read after a pong covers received bodies. Headers and outstanding
@@ -1680,7 +1696,7 @@ pub async fn ibd_cancellable(
         // Prove the drain even on those exits before permitting that handoff.
         let drained = engine_joined
             && confirm_queues.writer_joined.load(Ordering::Acquire)
-            && close_received_bodies(&mut body_rx).await
+            && close_received_bodies(&mut body_rx, &hub).await
             && received_tip_idle(&HeldShared::lock(&shared), &hub);
         if !cancelled() {
             if !drained {
