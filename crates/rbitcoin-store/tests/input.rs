@@ -454,3 +454,65 @@ fn staged_rows_publish_only_after_their_sync() {
         vec![InputEdge::coinbase()]
     );
 }
+
+/// Kills `input.rs:169 replace > with ==` and `> with <` in
+/// `Input::open_through`: the locator was cut back below a window whose
+/// checkpoint already landed in `input.off`. Open must drop that checkpoint,
+/// or the next window reuses a stale body offset.
+#[test]
+fn open_drops_checkpoints_past_a_short_locator() {
+    let dir = TempDir::labeled("input-long-off").unwrap();
+    let t = Input::create(dir.path()).unwrap();
+    let batch: Vec<_> = (0..2049u32).map(|i| vec![edge(1, i)]).collect();
+    t.append(&batch).unwrap();
+    let path = dir.path().to_path_buf();
+    drop(t);
+
+    let header = FILE_HEADER_LEN as u64;
+    write_hwm(&path.join("input.loc"), header + 1100 * LOC_SLOT);
+    let t = Input::open(&path).expect("a long checkpoint file with a short locator opens");
+    assert_eq!(t.count(), 1100);
+    assert_eq!(
+        t.off.logical_len(),
+        header + 8,
+        "only the checkpoint of window 0 is still named"
+    );
+    let more: Vec<_> = (0..1000u32).map(|i| vec![edge(5, i), edge(6, i)]).collect();
+    t.append(&more).unwrap();
+    assert_eq!(t.count(), 2100);
+    drop(t);
+    let t = Input::open(&path).unwrap();
+    assert_eq!(t.count(), 2100);
+    assert_eq!(t.edges(Fk(1100)).unwrap().unwrap(), vec![edge(1, 1099)]);
+    assert_eq!(
+        t.edges(Fk(2049)).unwrap().unwrap(),
+        vec![edge(5, 948), edge(6, 948)]
+    );
+    assert_eq!(
+        t.edges(Fk(2100)).unwrap().unwrap(),
+        vec![edge(5, 999), edge(6, 999)]
+    );
+}
+
+/// Kills `input.rs:388 replace / with *` in `Input::truncate_to_count`:
+/// truncating back below a checkpoint window must drop that window's
+/// checkpoint from `input.off` as well.
+#[test]
+fn truncate_drops_checkpoints_past_the_new_count() {
+    let dir = TempDir::labeled("input-trunc-off").unwrap();
+    let t = Input::create(dir.path()).unwrap();
+    let batch: Vec<_> = (0..2049u32).map(|i| vec![edge(1, i)]).collect();
+    t.append(&batch).unwrap();
+    let header = FILE_HEADER_LEN as u64;
+    assert_eq!(t.off.logical_len(), header + 16);
+    t.truncate_to_count(1100).unwrap();
+    assert_eq!(t.off.logical_len(), header + 8);
+    let more: Vec<_> = (0..1000u32).map(|i| vec![edge(5, i)]).collect();
+    t.append(&more).unwrap();
+    let path = dir.path().to_path_buf();
+    drop(t);
+    let t = Input::open(&path).unwrap();
+    assert_eq!(t.count(), 2100);
+    assert_eq!(t.edges(Fk(2049)).unwrap().unwrap(), vec![edge(5, 948)]);
+    assert_eq!(t.edges(Fk(2100)).unwrap().unwrap(), vec![edge(5, 999)]);
+}
