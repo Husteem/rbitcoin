@@ -580,6 +580,31 @@ fn a_short_delta_record_is_an_error_not_an_unspent_slot() {
     assert!(log.slots_at(&[16]).is_err());
 }
 
+/// A committed record whose header names another page is corruption, not
+/// that page's spends: a single read and a batch read both refuse it.
+#[test]
+fn a_delta_record_naming_another_page_is_an_error() {
+    let d = dir();
+    let abs = 4096 * 5 + 24;
+    let log = SpendPageLog::create(&d).unwrap();
+    log.note_slots(&[(abs, [6u8; 8])]).unwrap();
+    commit(&log, 1, 0, |_| Ok(true));
+    drop(log);
+    let delta = delta_dir(&d).join(segment_name(1));
+    let mut bytes = std::fs::read(&delta).unwrap();
+    let mut head = (4096u64 * 5).to_le_bytes().to_vec();
+    head.extend_from_slice(&1u16.to_le_bytes());
+    let at = bytes
+        .windows(head.len())
+        .position(|w| w == head.as_slice())
+        .expect("the page 5 record header is in the segment");
+    bytes[at..at + 8].copy_from_slice(&(4096u64 * 6).to_le_bytes());
+    std::fs::write(&delta, &bytes).unwrap();
+    let log = reload(&d, 1 << 20).unwrap();
+    assert!(log.slot(abs).is_err(), "{:?}", log.slot(abs));
+    assert!(log.slots_at(&[abs]).is_err());
+}
+
 /// A schema-29 datadir with one confirmed create, its single spend slot at
 /// byte 16 of `spent.body`, and `meta` back at 29.
 fn schema_29_store(d: &std::path::Path) {
