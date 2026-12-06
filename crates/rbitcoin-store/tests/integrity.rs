@@ -1179,6 +1179,59 @@ fn cleared_anchor_range_still_drops_the_tip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The header ranges of several top heights were cleared and flushed, and
+/// the tip shrink did not land. Reopen finds the highest height that still
+/// has a range (a binary search over the tip window) and shrinks to it.
+/// Every cut point of a 10-block chain, so no search step is a tip-1 case.
+#[test]
+fn cleared_ranges_above_any_height_shrink_to_the_last_ranged_height() {
+    const TIP: u8 = 9;
+    for keep in 1..=TIP {
+        let dir = tmp();
+        let s = Store::create_tiny(&dir).unwrap();
+        let write = rbitcoin_store::ClassCWrite::for_test();
+        let mut fks = Vec::new();
+        let (mut prev, mut parent) = (Fk::NULL, [0u8; 32]);
+        for h in 0..=TIP {
+            let (fk, hash) = connect_coinbase(&s, &write, h, prev, parent);
+            fks.push(fk);
+            (prev, parent) = (fk, hash);
+        }
+        s.flush_class_c_tip().unwrap();
+        s.txs.flush().unwrap();
+        shorten_creates(&s, u64::from(keep));
+        for fk in &fks[usize::from(keep)..] {
+            s.header_txs.clear_body(&write, *fk).unwrap();
+        }
+        s.header_txs.flush().unwrap();
+        assert_eq!(s.confirmed.tip_height(), Some(Height(u32::from(TIP))));
+        drop(s);
+
+        let s = Store::open_tiny(&dir).unwrap();
+        assert_eq!(
+            s.confirmed.tip_height(),
+            Some(Height(u32::from(keep) - 1)),
+            "kept {keep} ranged heights"
+        );
+        assert!(s.header_txs.has_body(fks[usize::from(keep) - 1]).unwrap());
+        assert_eq!(s.txs.count(), u64::from(keep));
+        // The shrink clears the strong bit of the first dropped create and
+        // flushes it: a third open (which no longer shrinks) still sees it
+        // clear.
+        let dropped = Fk(u64::from(keep) + 1);
+        assert!(!s.strong_tx.is_strong(dropped).unwrap(), "kept {keep}");
+        drop(s);
+        let s = Store::open_tiny(&dir).unwrap();
+        assert_eq!(s.confirmed.tip_height(), Some(Height(u32::from(keep) - 1)));
+        assert!(
+            !s.strong_tx.is_strong(dropped).unwrap(),
+            "kept {keep}, reopened"
+        );
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Swaps a directory onto one table's read fd until dropped. A pread on it
 /// fails with `EISDIR`, a real OS error on the real read path.
 #[cfg(unix)]
