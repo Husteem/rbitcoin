@@ -492,6 +492,33 @@ fn clip_then_directory_regrow_does_not_resurrect_dropped_slots() {
     assert_eq!(log.slot(4096 + 24).unwrap(), Some(b));
 }
 
+/// A clip at a page boundary rewrites no record. It drops the pages past
+/// the body and keeps every page below it, across later reloads.
+#[test]
+fn a_page_aligned_clip_keeps_the_pages_below_it() {
+    let d = dir();
+    let (p1, p3, p7) = (4096 + 16, 3 * 4096 + 16, 7 * 4096 + 16);
+    let (a, b, c) = ([1u8; 8], [2u8; 8], [3u8; 8]);
+    {
+        let log = SpendPageLog::create(&d).unwrap();
+        log.note_slots(&[(p1, a), (p3, b), (p7, c)]).unwrap();
+        commit(&log, 1, 8 * 4096, |_| Ok(true));
+    }
+    {
+        let log = reload(&d, 5 * 4096).unwrap();
+        assert_eq!(log.slot(p1).unwrap(), Some(a));
+        assert_eq!(log.slot(p3).unwrap(), Some(b));
+    }
+    let log = reload(&d, 8 * 4096).unwrap();
+    assert_eq!(log.slot(p1).unwrap(), Some(a), "kept below the clip");
+    assert_eq!(log.slot(p3).unwrap(), Some(b), "kept below the clip");
+    assert_eq!(
+        log.slot(p7).unwrap(),
+        Some([0u8; 8]),
+        "dropped past the clip"
+    );
+}
+
 #[test]
 fn crash_before_commit_rename_keeps_the_old_commit_readable() {
     let d = dir();
