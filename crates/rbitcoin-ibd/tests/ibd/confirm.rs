@@ -3644,8 +3644,6 @@ fn engine_with_blocks(
 #[test]
 fn rpc_tip_read_fails_when_a_writer_cannot_extract_its_headers() {
     use rbitcoin_ibd::ibd::{received_tip_idle, state::IbdWorkState};
-    use rbitcoin_primitives::Height;
-    use rbitcoin_query::confirm_run::{Prepared, ScriptOkBatch};
     use std::time::{Duration, Instant};
 
     let e = engine_with_blocks("tip-read-writer", 0, |_| (None, 0, None));
@@ -3654,40 +3652,7 @@ fn rpc_tip_read_fails_when_a_writer_cannot_extract_its_headers() {
     let hash = BlockHash::from_byte_array([1; 32]);
     st.record_height(hash, 1);
     e.feed.inner.lock().unwrap().inflight.insert(1);
-    // One prepared height without its wire block fails wire_headers in the writer.
-    let batch = ScriptOkBatch {
-        epoch: e.feed.epoch(),
-        prepared: vec![Prepared {
-            height: Height(1),
-            header_fk: Fk(1),
-            tx_fks: vec![],
-            jobs: vec![],
-            spends: vec![],
-            fees: 0,
-            check_scripts: false,
-            time: 0,
-            bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
-            hash: hash.to_byte_array(),
-            txids: vec![],
-            prev_mtp: 0,
-        }],
-        wire_bytes: 0,
-        wire_blocks: vec![],
-        batch_parents: rbitcoin_query::BatchParents::new(),
-        archive_plan: None,
-        index_seal: Default::default(),
-        trust_script_warns: vec![],
-        holds: vec![],
-    };
-    e.hub
-        .query
-        .confirm_write
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .send(rbitcoin_query::ConfirmWriteMsg::Batch(batch))
-        .expect("writer attached");
+    crate::send_incomplete_batch(&e.hub.query, hash, e.feed.epoch());
     let deadline = Instant::now() + Duration::from_secs(5);
     while e.hub.query.confirm_write_attached() {
         assert!(Instant::now() < deadline, "writer did not detach");

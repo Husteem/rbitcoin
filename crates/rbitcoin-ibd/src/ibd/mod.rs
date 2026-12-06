@@ -1675,21 +1675,27 @@ pub async fn ibd_cancellable(
         hub.tip_height(),
         t_teardown.elapsed()
     );
+    if let Some(readers) = tip_readers {
+        // Tip-follow replaces an aborted reader gate on recoverable errors.
+        // Prove the drain even on those exits before permitting that handoff.
+        let drained = engine_joined
+            && confirm_queues.writer_joined.load(Ordering::Acquire)
+            && close_received_bodies(&mut body_rx).await
+            && received_tip_idle(&HeldShared::lock(&shared), &hub);
+        if !cancelled() {
+            if !drained {
+                return Err(NetError::IbdUndrained);
+            }
+            if halt_err.is_none() && give_up.is_none() {
+                readers.finish();
+            }
+        }
+    }
     if let Some(msg) = halt_err {
         return Err(NetError::Consensus(msg));
     }
     if let Some(msg) = give_up {
         return Err(NetError::Protocol(msg));
-    }
-    if let Some(readers) = tip_readers {
-        if engine_joined
-            && confirm_queues.writer_joined.load(Ordering::Acquire)
-            && close_received_bodies(&mut body_rx).await
-            && !cancelled()
-            && received_tip_idle(&HeldShared::lock(&shared), &hub)
-        {
-            readers.finish();
-        }
     }
     Ok(n)
 }

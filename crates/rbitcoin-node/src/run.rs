@@ -2442,12 +2442,25 @@ pub fn catch_up_after_ok(accepted: u32, tip: u32, shutdown: bool) -> CatchUp {
     }
 }
 
-pub fn catch_up_after_err(tip: u32, index_is_tip: bool, shutdown: bool) -> CatchUp {
-    if !shutdown && tip > 0 && index_is_tip {
-        CatchUp::complete_dial_failed()
+pub fn catch_up_after_err(
+    err: &rbitcoin_net::NetError,
+    tip: u32,
+    index_is_tip: bool,
+    shutdown: &Shutdown,
+) -> CatchUp {
+    if shutdown.requested() {
+        warn!("signal: IBD cancelled ({err})");
+    } else if matches!(err, rbitcoin_net::NetError::IbdUndrained) {
+        // Neither tip indexes nor a pinned genesis peer can recover a body
+        // left behind by the IBD writer. Stop before either fallback runs.
+        shutdown.fail(NodeError::Init(err.to_string()));
+    } else if tip > 0 && index_is_tip {
+        warn!("ibd: incomplete: {err}, tip={tip}, tip indexes present, continuing tip-follow");
+        return CatchUp::complete_dial_failed();
     } else {
-        CatchUp::Incomplete
+        warn!("ibd: incomplete: {err}, tip={tip}, keeping catch-up indexes (restart to resume)");
     }
+    CatchUp::Incomplete
 }
 
 /// A stored header path with more work than the confirmed tip.
@@ -2806,38 +2819,16 @@ pub async fn run_ibd_or_skip(
             }
             catch_up_after_ok(n, node.tip_height().unwrap_or(0), shutdown.requested())
         }
-        Err(e) => {
-            if shutdown.requested() {
-                warn!("signal: IBD cancelled ({e})");
-            } else {
-                let tip = node.tip_height().unwrap_or(0);
-                if tip > 0
-                    && node
-                        .hub
-                        .query
-                        .index_mode()
-                        .expect("index mode cell")
-                        .is_tip()
-                {
-                    warn!(
-                        "ibd: incomplete: {e}; tip={tip:?} — tip indexes present, continuing tip-follow"
-                    );
-                } else {
-                    warn!(
-                        "ibd: incomplete: {e}; tip={tip:?} — keeping catch-up indexes (no tip mode; restart to resume)"
-                    );
-                }
-            }
-            catch_up_after_err(
-                node.tip_height().unwrap_or(0),
-                node.hub
-                    .query
-                    .index_mode()
-                    .expect("index mode cell")
-                    .is_tip(),
-                shutdown.requested(),
-            )
-        }
+        Err(e) => catch_up_after_err(
+            &e,
+            node.tip_height().unwrap_or(0),
+            node.hub
+                .query
+                .index_mode()
+                .expect("index mode cell")
+                .is_tip(),
+            shutdown,
+        ),
     };
     if let Ok(g) = shared_peers.lock() {
         *addrman = g.clone();

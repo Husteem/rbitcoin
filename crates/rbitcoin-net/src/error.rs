@@ -77,6 +77,8 @@ pub enum NetError {
     /// Local store / engine fault during connect (IO, invariant, io_uring).
     /// Not a verdict on the block: never cached as invalid.
     Store(String),
+    /// Received-mode IBD could not account for all work before tip-follow.
+    IbdUndrained,
     /// IBD / tip-accept cooperative abort. Display matches confirm-engine logs.
     Cancelled,
     /// Compact/body does not match the header (`BLOCK_MUTATED`). Do not cache as failed.
@@ -120,6 +122,9 @@ impl fmt::Display for NetError {
             NetError::Consensus(s) => write!(f, "consensus: {s}"),
             NetError::Rules(e) => write!(f, "consensus: {e}"),
             NetError::Store(s) => write!(f, "store: {s}"),
+            NetError::IbdUndrained => {
+                f.write_str("IBD could not finish processing received blocks")
+            }
             NetError::Cancelled => f.write_str("confirm cancelled"),
             NetError::Mutated(s) => write!(f, "consensus: {s}"),
             NetError::BadPrev => f.write_str("consensus: unexpected previous header"),

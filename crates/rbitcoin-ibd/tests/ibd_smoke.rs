@@ -134,6 +134,45 @@ async fn tip_reads_follow_the_live_coordinator_at_genesis() {
     peer.shutdown().await;
 }
 
+/// A nonzero tip cannot make a failed writer safe for tip-follow.
+#[tokio::test(flavor = "current_thread")]
+async fn received_drain_failure_blocks_catch_up_at_a_nonzero_tip() {
+    let seed_dir = tmp_dir("drain-seed");
+    let peer_dir = tmp_dir("drain-peer");
+    let seed = start_node(&seed_dir).await;
+    seed_chain(&seed, 0);
+    let peer = start_node(&peer_dir).await;
+    peer.hub.enable_rpc_wait_received_blocks();
+    let targets = [rbitcoin_net::NetAddr::Ip(seed.local_addr)];
+    let sync = rbitcoin_ibd::sync(&peer, &targets, IbdConfig::for_test());
+    let fail_writer = async {
+        while !peer.hub.query.confirm_write_attached() {
+            tokio::task::yield_now().await;
+        }
+        crate::send_incomplete_batch(&peer.hub.query, BlockHash::from_byte_array([1; 32]), 0);
+        while peer.hub.query.confirm_write_attached() {
+            tokio::task::yield_now().await;
+        }
+        // Another source advances the tip past the seed while IBD winds down.
+        let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+        peer.ingest_block(mine(genesis.block_hash(), genesis.header.time + 600, 1))
+            .unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(sync, fail_writer)
+    })
+    .await
+    .expect("writer failure during sync");
+    assert_eq!(peer.tip_height(), Some(1));
+    assert!(matches!(
+        peer.hub.wait_received_tip_for_rpc(Duration::ZERO),
+        Err(rbitcoin_net::NetError::Cancelled)
+    ));
+    seed.shutdown().await;
+    peer.shutdown().await;
+    assert!(matches!(result, Err(rbitcoin_net::NetError::IbdUndrained)));
+}
+
 /// Empty peer list is a clean protocol error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ibd_no_peers_errors() {
