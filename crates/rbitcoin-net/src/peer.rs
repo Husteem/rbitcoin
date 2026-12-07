@@ -3297,6 +3297,7 @@ pub async fn peer_session_with(
     )
     .await;
     let result = match (result, drained) {
+        (Err(e), drained) if out_tx.is_closed_err(&e) => drained,
         (Err(e), _) => Err(e),
         (Ok(()), drained) => drained,
     };
@@ -4194,7 +4195,7 @@ async fn apply_queued_decodes(
         }
         let n_req = follow.requested_blocks.len();
         if let Err(e) = apply_decoded_peer_msg(decoded, hub, out_tx, follow, session).await {
-            if first_err.is_none() {
+            if !out_tx.is_closed_err(&e) && first_err.is_none() {
                 first_err = Some(e);
             }
         }
