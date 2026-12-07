@@ -3751,45 +3751,52 @@ fn confirm_engine_spends_the_byte_lead_once() {
 }
 
 /// The confirm writer seals the tip its last batches left unsealed once no
-/// batch arrives, and a stream of control messages does not put that off.
+/// batch arrives: after its receive times out, and also while a stream of
+/// control messages keeps that timeout from running out.
 #[test]
 fn confirm_writer_seals_the_tip_when_batches_stop() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
-    let LeadEngine {
-        dir,
-        hub,
-        feed,
-        engine,
-        rx: _events,
-        ..
-    } = engine_with_blocks("writer-idle-seal", 4, |_| (None, 0, None));
-    let tip = tip_within(&hub, |t| t == Some(4), Duration::from_secs(8));
-    assert_eq!(tip, Some(4));
-    let disk_seal = || {
-        rbitcoin_store::integrity::TipSeal::load(hub.query.store.path())
-            .ok()
-            .flatten()
-            .map(|seal| seal.tip_height)
-    };
-    let done = AtomicBool::new(false);
-    let sealed = std::thread::scope(|s| {
-        s.spawn(|| {
-            while !done.load(Ordering::Relaxed) {
-                let _ = hub.query.request_seqsigwit_unpin(u32::MAX);
+    for control_messages in [false, true] {
+        let LeadEngine {
+            dir,
+            hub,
+            feed,
+            engine,
+            rx: _events,
+            ..
+        } = engine_with_blocks("writer-idle-seal", 4, |_| (None, 0, None));
+        let tip = tip_within(&hub, |t| t == Some(4), Duration::from_secs(8));
+        assert_eq!(tip, Some(4));
+        let disk_seal = || {
+            rbitcoin_store::integrity::TipSeal::load(hub.query.store.path())
+                .ok()
+                .flatten()
+                .map(|seal| seal.tip_height)
+        };
+        let done = AtomicBool::new(!control_messages);
+        let sealed = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    let _ = hub.query.request_seqsigwit_unpin(u32::MAX);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while disk_seal() != Some(4) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }
+            done.store(true, Ordering::Relaxed);
+            disk_seal()
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while disk_seal() != Some(4) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        done.store(true, Ordering::Relaxed);
-        disk_seal()
-    });
-    stop_confirm_engine(&feed, engine);
-    assert_eq!(sealed, Some(4), "the idle writer sealed the last batches");
-    let _ = std::fs::remove_dir_all(dir.path());
+        stop_confirm_engine(&feed, engine);
+        assert_eq!(
+            sealed,
+            Some(4),
+            "the idle writer sealed the last batches (control messages: {control_messages})"
+        );
+        let _ = std::fs::remove_dir_all(dir.path());
+    }
 }
 
 #[test]

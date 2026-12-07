@@ -342,8 +342,9 @@ impl Query {
         )
     }
 
-    /// IBD starts a tip barrier this long after the last one finished. A kill
-    /// loses the batches committed since, and restart downloads them again.
+    /// An IBD batch that commits less than this long after the last tip
+    /// barrier finished leaves its barrier owed. A kill loses the batches
+    /// committed since that barrier, and restart downloads them again.
     pub const IBD_TIP_SEAL_PERIOD: std::time::Duration = std::time::Duration::from_secs(2);
 
     /// A batch may leave its barrier owed only while the confirm writer is
