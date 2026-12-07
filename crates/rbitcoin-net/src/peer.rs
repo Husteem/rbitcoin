@@ -4059,9 +4059,9 @@ async fn finish_decode_queue_full(
     Err(decode_queue_disconnect(session))
 }
 
-/// Apply one frame that already left the socket. A dropped decode task or a
-/// failed apply still drains frames behind it, so dropping the follow state
-/// does not release their asks.
+/// Apply one frame that already left the socket. A dropped decode task or
+/// threshold disconnect drains frames behind it; a failed apply returns to
+/// `peer_session_with`, whose epilogue drains them before follow drops.
 async fn apply_ready_decode(
     decoded: Result<Result<RawNetworkMessage, NetError>, tokio::sync::oneshot::error::RecvError>,
     slot: &mut ReadyDecode<'_>,
