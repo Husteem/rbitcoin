@@ -1977,9 +1977,9 @@ fn bip9_row(
     block: &rbitcoin_query::ChainHeader,
 ) -> Result<Option<Value>, Value> {
     let dep = cp.deployments.get(id);
-    let rbitcoin_consensus::versionbits::DeploymentStart::Time(start_time) = dep.start else {
+    if dep.start == rbitcoin_consensus::versionbits::DeploymentStart::NeverActive {
         return Ok(None);
-    };
+    }
     let info = ctx
         .query
         .deployment_info(cp, id, block)
@@ -1988,7 +1988,7 @@ fn bip9_row(
     if info.stats.is_some() {
         bip9.insert("bit".into(), json!(dep.bit));
     }
-    bip9.insert("start_time".into(), json!(start_time));
+    bip9.insert("start_time".into(), json!(dep.start.start_time()));
     bip9.insert("timeout".into(), json!(dep.timeout));
     bip9.insert(
         "min_activation_height".into(),
