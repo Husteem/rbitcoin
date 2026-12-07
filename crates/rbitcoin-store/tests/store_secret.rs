@@ -76,6 +76,16 @@ fn mix_txid_not_identity_and_stable() {
     assert_ne!(m, m2);
 }
 
+/// `tx.head` on disk is keyed by this value: SHA256(secret || txid).
+#[test]
+fn mix_txid_is_sha256_of_secret_then_txid() {
+    use bitcoin_hashes::{sha256, Hash};
+    let s = StoreSecret::from_bytes([7u8; 32]);
+    let txid = [0x11u8; 32];
+    let want = sha256::Hash::hash(&[[7u8; 32], txid].concat()).to_byte_array();
+    assert_eq!(s.mix_txid(&txid), want);
+}
+
 #[test]
 fn load_or_create_and_missing() {
     let dir = temp_dir();
