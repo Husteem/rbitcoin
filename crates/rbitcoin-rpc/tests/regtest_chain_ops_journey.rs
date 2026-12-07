@@ -4796,7 +4796,8 @@ fn testdummy_reorg_keeps_stale_state(
 }
 
 /// A network where no deployment has a start time reads no header for the
-/// template's version bits.
+/// template's version bits, and `getdeploymentinfo` omits the NEVER_ACTIVE
+/// row like Core.
 #[test]
 fn deployment_states_read_nothing_when_nothing_is_timed() {
     use rbitcoin_consensus::versionbits::{DeploymentId, DeploymentStart, ThresholdState};
@@ -4808,6 +4809,12 @@ fn deployment_states_read_nothing_when_nothing_is_timed() {
     let states = ctx.query.deployment_states(&params, Height(0), &tip).unwrap();
     assert_eq!(rbitcoin_query::header_lookup_count(), lookups);
     assert_eq!(states[0].state, ThresholdState::Failed);
+    let info = dispatch(&ctx, "getdeploymentinfo", vec![]).unwrap();
+    assert!(info["deployments"]["segwit"].is_object());
+    assert!(
+        info["deployments"].get("testdummy").is_none(),
+        "Core omits a NEVER_ACTIVE deployment: {info}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
