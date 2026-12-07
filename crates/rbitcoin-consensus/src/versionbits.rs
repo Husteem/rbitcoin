@@ -24,6 +24,20 @@ pub enum ThresholdState {
     Failed,
 }
 
+impl ThresholdState {
+    /// Core `StateName`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Defined => "defined",
+            Self::Started => "started",
+            Self::LockedIn => "locked_in",
+            Self::Active => "active",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// Core `BIP9Deployment::nStartTime`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeploymentStart {

@@ -194,7 +194,9 @@ pub use sp_read::{
     tweaks_at_height, tweaks_for_height, tweaks_from_pruned_keep, tweaks_from_thin_and_body,
 };
 pub use sp_tweaks::{BlockSpOutpoints, ThinTweakRangeLimits, ThinTweakRow};
-pub use versionbits::{compute_block_version, DeploymentState};
+pub use versionbits::{
+    compute_block_version, ChainHeader, DeploymentInfo, DeploymentState, SignalStats,
+};
 
 use bitcoin::absolute::LockTime;
 use bitcoin::block::{Header as BlockHeader, Version as BlockVersion};
