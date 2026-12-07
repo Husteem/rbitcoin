@@ -2431,6 +2431,13 @@ pub fn spawn_confirm_engine(
             // Non-contig leftover already note_write_recv'd; write it next iter.
             let mut leftover: Option<rbitcoin_query::ScriptOkBatch> = None;
             let mut pending_clear: Option<ArchivedBodyClear> = None;
+            // A receive that brings no batch seals the barrier the last
+            // batches left owed. A control message must not put that off.
+            let seal_owed = || {
+                if let Err(e) = hub_wb.query.seal_owed_tip() {
+                    warn!("ibd: tip flush with no batch to write: {e}");
+                }
+            };
             loop {
                 if let Some(clear) = pending_clear.take() {
                     finish_archived_clear(&hub_wb.query, clear);
@@ -2449,10 +2456,12 @@ pub fn spawn_confirm_engine(
                         }
                         Ok(rbitcoin_query::ConfirmWriteMsg::Pin { height, hash, reply }) => {
                             let _ = reply.send(hub_wb.query.publish_seqsigwit_pin(height, hash));
+                            seal_owed();
                             continue;
                         }
                         Ok(rbitcoin_query::ConfirmWriteMsg::Unpin { height, reply }) => {
                             let _ = reply.send(hub_wb.query.unpin_seqsigwit_height(height));
+                            seal_owed();
                             continue;
                         }
                         Ok(rbitcoin_query::ConfirmWriteMsg::ClearArchived { hash, reply }) => {
@@ -2460,6 +2469,7 @@ pub fn spawn_confirm_engine(
                                 &hub_wb.query,
                                 ArchivedBodyClear { hash, reply },
                             );
+                            seal_owed();
                             continue;
                         }
                         // Query keeps a sender so clear can arrive. That sender
@@ -2468,6 +2478,7 @@ pub fn spawn_confirm_engine(
                             if feed_wb.stopped() || hub_wb.query.confirm_cancelled() {
                                 break;
                             }
+                            seal_owed();
                             continue;
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,

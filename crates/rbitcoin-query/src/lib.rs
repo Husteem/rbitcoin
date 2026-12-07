@@ -4416,9 +4416,13 @@ impl Query {
     }
 
     /// Drop the sender when `ibd-confirm-write` exits so a later clear does
-    /// not wait on a thread that is gone.
+    /// not wait on a thread that is gone. The writer paced its barriers, so
+    /// the one it left owed runs here.
     pub fn detach_confirm_write(&self) {
         *self.confirm_write.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Err(e) = self.seal_owed_tip() {
+            rbitcoin_log::warn!("store: IBD tip flush failed as the confirm writer left: {e}");
+        }
     }
 
     /// Drop Class A body association for `hash` (header row kept; txs not freed).
