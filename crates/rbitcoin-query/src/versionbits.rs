@@ -167,7 +167,7 @@ impl Query {
         }
         Ok(Some(ChainHeader {
             height: block.height - 1,
-            rec: self.store.get_header(block.rec.prev_fk)?,
+            rec: self.parent_header(&block.rec)?,
         }))
     }
 
@@ -190,41 +190,44 @@ impl Query {
         else {
             return Ok(ThresholdState::Defined);
         };
-        let mut end_height = first_end.height;
-        let mut end = first_end.rec;
+        let mut end = first_end;
         let mut state = ThresholdState::Defined;
         let mut uncached = Vec::new();
         loop {
-            if let Some(known) = self.versionbits.get(id, &end.hash) {
+            if let Some(known) = self.versionbits.get(id, &end.rec.hash) {
                 state = known;
                 break;
             }
-            let median_time_past = self.median_time_past_through(&end, end_height)?;
+            let median_time_past = self.median_time_past_through(&end.rec, end.height)?;
             if median_time_past < start {
                 self.versionbits
-                    .insert(id, end.hash, ThresholdState::Defined);
+                    .insert(id, end.rec.hash, ThresholdState::Defined);
                 break;
             }
-            let (signals, prev_end) = self.period_signals(dep, &end, end_height)?;
-            uncached.push((
-                end.hash,
-                PeriodEnd {
-                    height: end_height,
-                    median_time_past,
-                    signals,
-                },
-            ));
-            match prev_end {
-                Some(prev) => {
-                    end = prev;
-                    end_height -= dep.period;
-                }
+            let prev = (end.height >= dep.period)
+                .then(|| self.ancestor(&end, end.height - dep.period))
+                .transpose()?;
+            uncached.push((end, median_time_past));
+            match prev {
+                Some(prev) => end = prev,
                 None => break,
             }
         }
-        for (hash, end) in uncached.into_iter().rev() {
-            state = next_state(dep, start, state, &end);
-            self.versionbits.insert(id, hash, state);
+        // Core reads a period's signals only while STARTED, the one state
+        // `next_state` counts them in.
+        for (end, median_time_past) in uncached.into_iter().rev() {
+            let signals = if state == ThresholdState::Started {
+                self.period_signals(dep, &end.rec)?
+            } else {
+                0
+            };
+            let period_end = PeriodEnd {
+                height: end.height,
+                median_time_past,
+                signals,
+            };
+            state = next_state(dep, start, state, &period_end);
+            self.versionbits.insert(id, end.rec.hash, state);
         }
         Ok(state)
     }
@@ -269,7 +272,7 @@ impl Query {
         let mut rec = block.rec.clone();
         signalling.push(signals(rec.version, dep.bit));
         for _ in 1..elapsed {
-            rec = self.store.get_header(rec.prev_fk)?;
+            rec = self.parent_header(&rec)?;
             signalling.push(signals(rec.version, dep.bit));
         }
         signalling.reverse();
@@ -314,10 +317,17 @@ impl Query {
             }
             cur = ChainHeader {
                 height: cur.height - 1,
-                rec: self.store.get_header(cur.rec.prev_fk)?,
+                rec: self.parent_header(&cur.rec)?,
             };
         }
         Ok(cur)
+    }
+
+    /// `rec`'s parent, read through `prev_fk` and counted in
+    /// [`crate::header_lookup_count`].
+    fn parent_header(&self, rec: &HeaderRecord) -> Result<HeaderRecord, QueryError> {
+        crate::chain_view::note_header_lookup();
+        self.store.get_header(rec.prev_fk)
     }
 
     /// Core `GetMedianTimePast` of `end`, read through `prev_fk` like
@@ -330,7 +340,7 @@ impl Query {
         let mut times = vec![end.timestamp];
         let mut rec = end.clone();
         for _ in 0..end_height.min(10) {
-            rec = self.store.get_header(rec.prev_fk)?;
+            rec = self.parent_header(&rec)?;
             times.push(rec.timestamp);
         }
         let window = MedianWindow::new(&times).map_err(StoreError::Corrupt)?;
@@ -339,24 +349,13 @@ impl Query {
 
     /// Core `VersionBitsConditionChecker::Condition` count over the period
     /// ending at `end`, read through `prev_fk` so a reorg cannot mix chains.
-    /// Also returns the previous period's last header, `None` before genesis.
-    fn period_signals(
-        &self,
-        dep: &Deployment,
-        end: &HeaderRecord,
-        end_height: u32,
-    ) -> Result<(u32, Option<HeaderRecord>), QueryError> {
+    fn period_signals(&self, dep: &Deployment, end: &HeaderRecord) -> Result<u32, QueryError> {
         let mut rec = end.clone();
         let mut n = u32::from(signals(rec.version, dep.bit));
         for _ in 1..dep.period {
-            rec = self.store.get_header(rec.prev_fk)?;
+            rec = self.parent_header(&rec)?;
             n += u32::from(signals(rec.version, dep.bit));
         }
-        let prev_end = if end_height < dep.period {
-            None
-        } else {
-            Some(self.store.get_header(rec.prev_fk)?)
-        };
-        Ok((n, prev_end))
+        Ok(n)
     }
 }

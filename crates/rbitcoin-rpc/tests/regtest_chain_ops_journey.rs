@@ -4843,6 +4843,41 @@ fn deploymentinfo_always_active_testdummy() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Core `GetStateFor` counts a period's signals only while STARTED. Six
+/// period ends of 20 blocks, every block signalling: STARTED after end 19,
+/// LOCKED_IN after 39, ACTIVE from 60. A cold cache reads the parent, each
+/// end's median-time window and one jump to the end before it, and the
+/// signals of period 20..=39 only.
+#[test]
+fn deployment_states_count_signals_only_while_started() {
+    use rbitcoin_consensus::versionbits::{
+        DeploymentId, DeploymentStart, ThresholdState, NO_TIMEOUT,
+    };
+    const PERIOD: u64 = 20;
+    const ENDS: u64 = 6;
+    let mut params = rbitcoin_consensus::ChainParams::regtest();
+    let genesis_time = i64::from(rbitcoin_consensus::genesis_block(&params).header.time);
+    let dummy = params.deployments.get_mut(DeploymentId::TestDummy);
+    dummy.period = PERIOD as u32;
+    dummy.threshold = 1;
+    dummy.start = DeploymentStart::Time(genesis_time);
+    dummy.timeout = NO_TIMEOUT;
+    dummy.min_activation_height = 0;
+    let (ctx, dir, hub) = ctx_regtest_hub_on(params.clone(), 300_000_000);
+    mine_versioned(&ctx, &hub, 0x2000_0000 | 1 << 28, (ENDS * PERIOD - 1) as u32);
+    let tip = hub.tip_hash().unwrap().to_byte_array();
+    let lookups = rbitcoin_query::header_lookup_count();
+    let states = ctx
+        .query
+        .deployment_states(&params, Height((ENDS * PERIOD - 1) as u32), &tip)
+        .unwrap();
+    let read = rbitcoin_query::header_lookup_count() - lookups;
+    assert_eq!(states[0].state, ThresholdState::Active);
+    let bound = 1 + ENDS * 10 + (ENDS - 1) + (PERIOD - 1);
+    assert!(read <= bound, "{read} header reads, at most {bound}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Core `GetStateFor` with a start time, a timeout and a minimum activation
 /// height, as the template reports it. Block `h` is one second after its
 /// parent, so the median time past of period end 3, 7, 11 and 15 is
