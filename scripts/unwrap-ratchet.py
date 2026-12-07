@@ -2,8 +2,9 @@
 """Per-file ceiling for bare production unwraps.
 
 Counts each `.unwrap(` and `.unwrap_err(` under crates/, not each line.
-Skips rbitcoin-test, rbitcoin-bench, tests/, benches/, *tests.rs, and
-items marked `#[cfg(test)]`. Does not count unwrap_or. A `.lock()` /
+Skips rbitcoin-test, rbitcoin-bench, tests/, benches/, `tests.rs`,
+`*_tests.rs`, and items marked `#[cfg(test)]` (including `cfg(all(..))`
+that names `test`, and `cfg(any(test))`). Does not count unwrap_or. A `.lock()` /
 `.read()` / `.write()` / `try_into()` receiver is not counted, including
 when that call sits on the previous line, including a turbofish.
 A later method on that value still counts.
@@ -26,11 +27,88 @@ EXCLUDED_TAIL = re.compile(
     r"(?:(?<![A-Za-z0-9_])try_into(?:\s*::\s*<(?:[^<>\[\]]|\[[^\]]*\]|<[^<>]*>)*>)?\s*\(\s*\)"
     r"|\.(?:lock|read|write)\s*\(\s*\))\s*$"
 )
-CFG_TEST_ATTR = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+# A cfg predicate is test-only when it cannot be true outside tests.
+# `all` needs one test-only argument. `any` needs every argument
+# test-only, so `any(test, other)` still counts. `not(test)` counts.
+# `not(not(test))` does not.
+CFG_OPEN = re.compile(r"#\s*\[\s*cfg\b")
+
+
+def _split_cfg_args(inner: str) -> list[str]:
+    args: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for c in inner:
+        if c == "(":
+            depth += 1
+            buf.append(c)
+        elif c == ")":
+            depth = max(0, depth - 1)
+            buf.append(c)
+        elif c == "," and depth == 0:
+            args.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(c)
+    tail = "".join(buf).strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+def _cfg_pred_test_only(pred: str) -> bool:
+    pred = pred.strip()
+    if pred == "test":
+        return True
+    for name in ("all", "any", "not"):
+        prefix = name + "("
+        if not (pred.startswith(prefix) and pred.endswith(")")):
+            continue
+        args = _split_cfg_args(pred[len(prefix) : -1])
+        if name == "all":
+            return any(_cfg_pred_test_only(arg) for arg in args)
+        if name == "any":
+            return bool(args) and all(_cfg_pred_test_only(arg) for arg in args)
+        # `not(not(p))` is `p`. Any other `not` can be true outside tests.
+        if len(args) == 1 and args[0].startswith("not(") and args[0].endswith(")"):
+            return _cfg_pred_test_only(args[0][len("not(") : -1])
+        return False
+    return False
+
+
+def cfg_attr_test_only(text: str) -> bool:
+    """True when `text` holds a `#[cfg(...)]` that is true only in tests."""
+    match = re.search(r"#\s*\[\s*cfg\s*\(", text)
+    if not match:
+        return False
+    i = match.end()
+    depth = 1
+    start = i
+    while i < len(text) and depth:
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+        i += 1
+    if depth != 0:
+        return False
+    return _cfg_pred_test_only(text[start : i - 1])
 SKIP_CRATES = {"rbitcoin-test", "rbitcoin-bench"}
 # `impl<T>` and `impl<'a>` have no space after the keyword. A trailing
 # space would miss them and drop the cfg(test) skip.
 ITEM_RE = re.compile(r"\b(?:mod|fn|impl|struct|enum|trait|const|static|type)\b")
+
+
+def is_test_module_filename(name: str) -> bool:
+    """`tests.rs` and `*_tests.rs` are test modules.
+
+    The boundary is the stem, so `contests.rs` and `mytests.rs` stay
+    production files.
+    """
+    if not name.endswith(".rs"):
+        return False
+    stem = name[: -len(".rs")]
+    return stem == "tests" or stem.endswith("_tests")
 
 
 def _blank(chars: list[str], start: int, end: int, mark: str | None = None) -> None:
@@ -188,36 +266,71 @@ def file_count(path: str, line_fn=bare_on_line, literal_mark: str | None = None)
     saw_item = False
     prev = ""
     n = 0
+    cfg_collect = False
+    cfg_buf: list[str] = []
     for line in lines:
         code = line
-        if CFG_TEST_ATTR.search(code):
+        # A split `#[cfg( ... )]` is one attribute. Lines before its `]`
+        # are not the item, and must not clear a skip the `]` just opened.
+        held_attr = False
+        item_code = code
+        if cfg_collect:
+            cfg_buf.append(code)
+            held_attr = True
+            if "]" in code:
+                blob = " ".join(cfg_buf)
+                cfg_collect = False
+                cfg_buf = []
+                item_code = code.split("]", 1)[1]
+                if cfg_attr_test_only(blob):
+                    pending = True
+                    saw_item = False
+            else:
+                item_code = ""
+        elif cfg_attr_test_only(code):
             pending = True
             saw_item = False
+        elif CFG_OPEN.search(code) and "]" not in code:
+            # `#[cfg(` whose `]` is on a later line. The item after the
+            # closing bracket is the one that may be test-only.
+            cfg_collect = True
+            cfg_buf = [code]
+            held_attr = True
+            item_code = ""
+        look = item_code if held_attr else code
         stripped = code.strip()
+        look_stripped = look.strip()
         in_test = bool(test_stack)
-        if pending and "{" in code:
+        skip_line = False
+        if held_attr and not look_stripped:
+            pass
+        elif pending and "{" in look:
             test_stack.append(depth)
             pending = False
             saw_item = False
             in_test = True
-        elif pending and stripped:
+        elif pending and look_stripped:
             # Attribute-only lines keep the skip open. Once the item header
             # starts, a `where` clause stays with it until `{` or `;`.
             # A braceless item ends in `;` and must not swallow the next one.
+            # The header and the `;` line are the item: do not scan them.
             attr_only = (
-                stripped.startswith("#")
-                and "{" not in stripped
-                and not stripped.endswith(";")
+                look_stripped.startswith("#")
+                and "{" not in look_stripped
+                and not look_stripped.endswith(";")
             )
             if not attr_only:
-                if ITEM_RE.search(code):
+                if ITEM_RE.search(look):
                     saw_item = True
-                if stripped.endswith(";"):
+                if look_stripped.endswith(";") and saw_item:
                     pending = False
                     saw_item = False
-                elif not saw_item:
+                    skip_line = True
+                elif saw_item:
+                    skip_line = True
+                else:
                     pending = False
-        if not in_test:
+        if not in_test and not skip_line:
             n += line_fn(code, prev)
         depth += code.count("{") - code.count("}")
         while test_stack and depth <= test_stack[-1]:
@@ -243,7 +356,7 @@ def scan(root: str, line_fn=bare_on_line) -> dict[str, int]:
         if len(parts) > 1 and parts[1] in SKIP_CRATES:
             continue
         for name in filenames:
-            if not name.endswith(".rs") or name.endswith("tests.rs"):
+            if not name.endswith(".rs") or is_test_module_filename(name):
                 continue
             rel = f"{rel_dir}/{name}"
             got = file_count(os.path.join(dirpath, name), line_fn)

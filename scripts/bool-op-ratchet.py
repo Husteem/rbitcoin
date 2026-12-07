@@ -6,9 +6,11 @@ fails. A file whose count drops passes without a baseline edit, so a
 split into separate ifs lands on its own.
 
 The count is tokens, not equivalence. Closures (`||` with no value on
-the left), `#[cfg(test)]` items, tests/, benches/, comments, and strings
-are skipped. `&&` with no value on the left is a borrow (`&&x`), not a
-boolean and.
+the left), `#[cfg(test)]` items, tests/, benches/, `tests.rs`,
+`*_tests.rs`, comments, and strings are skipped. `&&` with no value on
+the left is a borrow (`&&x`), not a boolean and. A `>` that closes
+generic arguments stays part of the value in front of the operator. A
+comparison or shift `>` does not.
 
 Default compares the work tree to the merge-base with origin/master.
 `--base REV` compares to that commit. `--baseline FILE` compares to a
@@ -122,6 +124,14 @@ class _State:
         self.fn_lead = False
         # `unsafe` or `extern` whose `fn` has not been seen yet.
         self.qual_lead = ""
+        # Generic-argument depth opened by `::<`, or by `<` in a type
+        # after `as` or `->`. A closing `>` is part of that operand.
+        # Comparison and shift `>` are not, so `&&` can still be a borrow.
+        self.angle = 0
+        self.angle_brace = 0
+        self.type_pos = False
+        # The previous token was `::`. The next `<` is turbofish.
+        self.after_sep = False
 
 
 def _ident(text: str, i: int) -> int:
@@ -141,6 +151,74 @@ def _arm_fn(state: _State) -> None:
 
 def _fn_body_here(state: _State) -> bool:
     return state.fn_at == (state.paren, state.bracket, len(state.stack))
+
+
+def _angle_shielded(state: _State) -> bool:
+    """`>` inside the `{ ... }` of a const generic is an operator."""
+    return state.angle > 0 and len(state.stack) > state.angle_brace
+
+
+def _open_angle(state: _State) -> None:
+    if state.angle == 0:
+        state.angle_brace = len(state.stack)
+    state.angle += 1
+
+
+def _closes_as_generic(text: str, i: int) -> bool:
+    """True when `<` at `i` has a matching `>` before `&&` or `||`.
+
+    A block hides operators, so `Foo::<{ a && b }>` is still generic.
+    `a < b && c` is a comparison. `<=` is not a generic closer.
+    """
+    angle = 1
+    brace = 0
+    paren = 0
+    bracket = 0
+    k = i + 1
+    n = len(text)
+    while k < n:
+        if text.startswith(("->", "=>"), k):
+            k += 2
+            continue
+        if text.startswith(">=", k) and brace == 0 and paren == 0 and bracket == 0:
+            k += 2
+            continue
+        c = text[k]
+        if c == "{":
+            brace += 1
+        elif c == "}":
+            if brace == 0:
+                return False
+            brace -= 1
+        elif c == "(":
+            paren += 1
+        elif c == ")":
+            if paren == 0 and brace == 0:
+                return False
+            paren -= 1
+        elif c == "[":
+            bracket += 1
+        elif c == "]":
+            if bracket == 0 and brace == 0:
+                return False
+            bracket -= 1
+        elif c == "<" and brace == 0:
+            angle += 1
+        elif c == ">" and brace == 0 and paren == 0 and bracket == 0:
+            angle -= 1
+            if angle == 0:
+                return True
+        elif c == ";" and brace == 0 and paren == 0 and bracket == 0:
+            return False
+        elif (
+            text.startswith(("&&", "||"), k)
+            and brace == 0
+            and paren == 0
+            and bracket == 0
+        ):
+            return False
+        k += 1
+    return False
 
 
 def _here(state: _State) -> str:
@@ -272,6 +350,9 @@ def _scan(text: str, state: _State) -> int:
         if c.isspace():
             i += 1
             continue
+        turbofish = state.after_sep and c == "<"
+        if c != "<":
+            state.after_sep = False
         if state.fn_lead:
             state.fn_lead = False
             state.qual_lead = ""
@@ -348,6 +429,8 @@ def _scan(text: str, state: _State) -> int:
                 state.pending = None
             state.prev = "other"
             state.expr_pos = False
+            if state.angle == 0:
+                state.type_pos = False
             i += 1
             continue
         if c == "}":
@@ -369,6 +452,8 @@ def _scan(text: str, state: _State) -> int:
             _drop_closed_waits(state)
             state.prev = "expr"
             state.expr_pos = False
+            if state.angle == 0:
+                state.type_pos = False
             i += 1
             continue
         if c in "]?":
@@ -482,6 +567,8 @@ def _scan(text: str, state: _State) -> int:
             elif word in NON_EXPR:
                 state.prev = "other"
                 state.expr_pos = False
+                if word == "as":
+                    state.type_pos = True
             else:
                 state.prev = "expr"
                 state.expr_pos = False
@@ -512,11 +599,63 @@ def _scan(text: str, state: _State) -> int:
                 state.pending = None
             state.prev = "other"
             state.expr_pos = False
+            if state.angle == 0:
+                state.type_pos = False
+            i += 1
+            continue
+        if text.startswith("->", i):
+            # The `>` belongs to the arrow. It does not close a generic,
+            # and the type that follows may contain `<...>`.
+            state.type_pos = True
+            state.prev = "other"
+            state.expr_pos = False
+            i += 2
+            continue
+        if c == "<":
+            nested = state.angle > 0 and not _angle_shielded(state)
+            if turbofish or nested or (
+                state.type_pos and _closes_as_generic(text, i)
+            ):
+                _open_angle(state)
+                state.prev = "other"
+                state.expr_pos = True
+            else:
+                # Comparison or shift. The operator is not a value, so
+                # `a > &&b` stays a borrow. The right-hand operand is.
+                state.prev = "other"
+                state.expr_pos = True
+            i += 1
+            continue
+        if c == ">":
+            if (
+                state.angle > 0
+                and not _angle_shielded(state)
+                and not text.startswith(">=", i)
+            ):
+                state.angle -= 1
+                state.prev = "expr"
+                state.expr_pos = False
+            else:
+                state.prev = "other"
+                state.expr_pos = True
+            i += 1
+            continue
+        if text.startswith("::", i):
+            state.after_sep = True
+            state.prev = "other"
+            state.expr_pos = False
+            i += 2
+            continue
+        if c == ":":
+            state.prev = "other"
+            state.expr_pos = False
             i += 1
             continue
         if c in "=[,":
             if c == "[":
                 state.bracket += 1
+            if state.angle == 0 and c in "=,":
+                state.type_pos = False
             state.prev = "other"
             state.expr_pos = True
             i += 1
@@ -548,7 +687,7 @@ def scan(root: str) -> dict[str, int]:
         if len(parts) > 1 and parts[1] in UNWRAP.SKIP_CRATES:
             continue
         for name in filenames:
-            if not name.endswith(".rs") or name.endswith("tests.rs"):
+            if not name.endswith(".rs") or UNWRAP.is_test_module_filename(name):
                 continue
             rel = f"{rel_dir}/{name}"
             got = _file_count(os.path.join(dirpath, name))

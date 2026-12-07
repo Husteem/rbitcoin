@@ -174,7 +174,14 @@ the same file does not. The count is per file, against the merge-base with `orig
 A drop passes, so splitting an operator does not edit a baseline. The
 count skips closures (`||` with no value on the left), borrows (`&&`
 with no value on the left), lifetimes, `#[cfg(test)]` items, `tests/`,
-and comments. A string or character literal counts as one value, and
+`tests.rs`, `*_tests.rs`, and comments. A `#[cfg]` item is skipped
+when its predicate is true only in tests (`test`, `all` that contains
+one, `any` whose arguments all are, and `not(not(...))` of one),
+including a semicolon item and an attribute split across lines.
+`cfg(any(test, other))` and `cfg(not(test))` still count. A `>` that
+closes generic arguments stays part of the value. A comparison or
+shift `>` does not, so `&&` on its right is still a borrow. A string
+or character literal counts as one value, and
 operators inside it do not. It does not know which operators the suite can already tell
 apart. It stops a net increase from landing. Do not turn this into an
 ast-grep style ban ([`quality.md`](./quality.md)).

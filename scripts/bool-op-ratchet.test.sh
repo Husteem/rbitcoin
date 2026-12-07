@@ -18,6 +18,8 @@ assert_ok "a lower count passes" \
   python3 "$PY" --root "$FIX/under" --baseline baseline.txt
 assert_ok "a closure || is not a boolean or" \
   python3 "$PY" --root "$FIX/closure" --baseline baseline.txt
+assert_fail "a cfg(test) const is not the only operator that counts" \
+  python3 "$PY" --root "$FIX/cfg-test" --baseline below.txt
 assert_ok "cfg(test) operators are not counted" \
   python3 "$PY" --root "$FIX/cfg-test" --baseline baseline.txt
 assert_ok "operators in strings and comments are not counted" \
@@ -78,6 +80,16 @@ assert_ok "|| that builds a fn() closure is not a boolean or" \
   python3 "$PY" --root "$FIX/fn-ptr" --baseline baseline.txt
 assert_ok "|| after a nested fn item is not a boolean or" \
   python3 "$PY" --root "$FIX/fn-nested" --baseline baseline.txt
+assert_fail "&& after a generic argument is a boolean operator" \
+  python3 "$PY" --root "$FIX/generic" --baseline below.txt
+assert_ok "a comparison > does not make the next && a boolean and" \
+  python3 "$PY" --root "$FIX/generic" --baseline baseline.txt
+assert_fail "contests.rs is not a test module" \
+  python3 "$PY" --root "$FIX/names" --baseline below.txt
+assert_fail "mytests.rs is not a test module" \
+  python3 "$PY" --root "$FIX/names" --baseline below-mine.txt
+assert_ok "tests.rs and *_tests.rs are test modules" \
+  python3 "$PY" --root "$FIX/names" --baseline baseline.txt
 
 # Git mode: the work tree against --base. A split passes. A new || fails.
 d="$(mktemp -d)"
