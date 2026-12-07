@@ -56,6 +56,42 @@ const SPLIT_ATTR: bool = true && false;
 )]
 const SPLIT_NOT: bool = true && false;
 
+#[cfg(unix)]
+#[cfg(test)]
+fn unix_then_test(a: bool, b: bool) -> bool {
+    a && b
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+const TEST_THEN_UNIX: bool = true && false;
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn allowed(a: bool, b: bool) -> bool {
+    a && b
+}
+
+#[cfg(any(test, unix))]
+fn wide(a: bool, b: bool) -> bool {
+    a && b
+}
+
+#[cfg(not(test))]
+#[cfg(unix)]
+fn not_test_and_unix(a: bool, b: bool) -> bool {
+    a && b
+}
+
+#[cfg(
+    test
+)]
+const HIDDEN_NEXT: bool = true && false;
+
+#[cfg(
+    test
+)] const HIDDEN_SAME: bool = true && false;
+
 fn after(a: bool, b: bool) -> bool {
     a && b
 }

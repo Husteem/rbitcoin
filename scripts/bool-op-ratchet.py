@@ -124,11 +124,11 @@ class _State:
         self.fn_lead = False
         # `unsafe` or `extern` whose `fn` has not been seen yet.
         self.qual_lead = ""
-        # Generic-argument depth opened by `::<`, or by `<` in a type
-        # after `as` or `->`. A closing `>` is part of that operand.
-        # Comparison and shift `>` are not, so `&&` can still be a borrow.
-        self.angle = 0
-        self.angle_brace = 0
+        # Each generic opening records the brace, parenthesis, and bracket
+        # depth it opened at. A `>` closes only the innermost opening that
+        # is still in those delimiters. A comparison inside a const block
+        # or a parenthesized argument does not consume an outer generic.
+        self.angles: list[tuple[int, int, int]] = []
         self.type_pos = False
         # The previous token was `::`. The next `<` is turbofish.
         self.after_sep = False
@@ -153,15 +153,17 @@ def _fn_body_here(state: _State) -> bool:
     return state.fn_at == (state.paren, state.bracket, len(state.stack))
 
 
-def _angle_shielded(state: _State) -> bool:
-    """`>` inside the `{ ... }` of a const generic is an operator."""
-    return state.angle > 0 and len(state.stack) > state.angle_brace
+def _delims(state: _State) -> tuple[int, int, int]:
+    return (len(state.stack), state.paren, state.bracket)
+
+
+def _angle_here(state: _State) -> bool:
+    """The innermost generic opened in the delimiters we are in now."""
+    return bool(state.angles) and state.angles[-1] == _delims(state)
 
 
 def _open_angle(state: _State) -> None:
-    if state.angle == 0:
-        state.angle_brace = len(state.stack)
-    state.angle += 1
+    state.angles.append(_delims(state))
 
 
 def _closes_as_generic(text: str, i: int) -> bool:
@@ -421,7 +423,17 @@ def _scan(text: str, state: _State) -> int:
             elif pending in ("unsafe", "async") or state.expr_pos or state.prev == "expr":
                 # A plain block is a value, including `{ true } && false`
                 # in statement position. Do not drop a waiting `if`.
-                state.stack.append(("value", ""))
+                # `Foo { field: ... }` is a struct literal: the path is a
+                # value and `{` is not itself an operand. A block after
+                # `=` or `&&` is not a struct.
+                mark = ""
+                if (
+                    state.prev == "expr"
+                    and not state.expr_pos
+                    and pending not in ("unsafe", "async")
+                ):
+                    mark = "struct"
+                state.stack.append(("value", mark))
                 if pending in ("unsafe", "async"):
                     state.pending = None
             else:
@@ -429,7 +441,7 @@ def _scan(text: str, state: _State) -> int:
                 state.pending = None
             state.prev = "other"
             state.expr_pos = False
-            if state.angle == 0:
+            if not state.angles:
                 state.type_pos = False
             i += 1
             continue
@@ -452,7 +464,7 @@ def _scan(text: str, state: _State) -> int:
             _drop_closed_waits(state)
             state.prev = "expr"
             state.expr_pos = False
-            if state.angle == 0:
+            if not state.angles:
                 state.type_pos = False
             i += 1
             continue
@@ -599,7 +611,7 @@ def _scan(text: str, state: _State) -> int:
                 state.pending = None
             state.prev = "other"
             state.expr_pos = False
-            if state.angle == 0:
+            if not state.angles:
                 state.type_pos = False
             i += 1
             continue
@@ -612,7 +624,7 @@ def _scan(text: str, state: _State) -> int:
             i += 2
             continue
         if c == "<":
-            nested = state.angle > 0 and not _angle_shielded(state)
+            nested = _angle_here(state)
             if turbofish or nested or (
                 state.type_pos and _closes_as_generic(text, i)
             ):
@@ -627,12 +639,8 @@ def _scan(text: str, state: _State) -> int:
             i += 1
             continue
         if c == ">":
-            if (
-                state.angle > 0
-                and not _angle_shielded(state)
-                and not text.startswith(">=", i)
-            ):
-                state.angle -= 1
+            if _angle_here(state) and not text.startswith(">=", i):
+                state.angles.pop()
                 state.prev = "expr"
                 state.expr_pos = False
             else:
@@ -647,14 +655,18 @@ def _scan(text: str, state: _State) -> int:
             i += 2
             continue
         if c == ":":
+            # A field initializer is an expression: `S { ok: { true } && ready }`.
+            # A type annotation stays out of expression position, so `x: &&T`
+            # is still a borrow.
+            in_struct = bool(state.stack) and state.stack[-1] == ("value", "struct")
             state.prev = "other"
-            state.expr_pos = False
+            state.expr_pos = in_struct
             i += 1
             continue
         if c in "=[,":
             if c == "[":
                 state.bracket += 1
-            if state.angle == 0 and c in "=,":
+            if not state.angles and c in "=,":
                 state.type_pos = False
             state.prev = "other"
             state.expr_pos = True

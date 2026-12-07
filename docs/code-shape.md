@@ -178,9 +178,12 @@ with no value on the left), lifetimes, `#[cfg(test)]` items, `tests/`,
 when its predicate is true only in tests (`test`, `all` that contains
 one, `any` whose arguments all are, and `not(not(...))` of one),
 including a semicolon item and an attribute split across lines.
-`cfg(any(test, other))` and `cfg(not(test))` still count. A `>` that
-closes generic arguments stays part of the value. A comparison or
-shift `>` does not, so `&&` on its right is still a borrow. A string
+`cfg(any(test, other))` and `cfg(not(test))` still count. One
+test-only attribute is enough, so `#[cfg(unix)] #[cfg(test)]` is
+skipped. A `>` closes only the generic that opened in the same
+braces, parentheses, and brackets. A comparison or shift `>` does
+not, so `&&` on its right is still a borrow. A `:` in a struct
+literal starts an expression. A string
 or character literal counts as one value, and
 operators inside it do not. It does not know which operators the suite can already tell
 apart. It stops a net increase from landing. Do not turn this into an

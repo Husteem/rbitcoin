@@ -77,22 +77,30 @@ def _cfg_pred_test_only(pred: str) -> bool:
 
 
 def cfg_attr_test_only(text: str) -> bool:
-    """True when `text` holds a `#[cfg(...)]` that is true only in tests."""
-    match = re.search(r"#\s*\[\s*cfg\s*\(", text)
-    if not match:
-        return False
-    i = match.end()
-    depth = 1
-    start = i
-    while i < len(text) and depth:
-        if text[i] == "(":
-            depth += 1
-        elif text[i] == ")":
-            depth -= 1
-        i += 1
-    if depth != 0:
-        return False
-    return _cfg_pred_test_only(text[start : i - 1])
+    """True when any `#[cfg(...)]` in `text` is true only in tests.
+
+    Attributes on one item are combined with and, so `#[cfg(unix)]`
+    `#[cfg(test)]` is test-only. `#[cfg(any(test, unix))]` is not.
+    """
+    i = 0
+    while True:
+        match = re.search(r"#\s*\[\s*cfg\s*\(", text[i:])
+        if not match:
+            return False
+        j = i + match.end()
+        depth = 1
+        start = j
+        while j < len(text) and depth:
+            if text[j] == "(":
+                depth += 1
+            elif text[j] == ")":
+                depth -= 1
+            j += 1
+        if depth != 0:
+            return False
+        if _cfg_pred_test_only(text[start : j - 1]):
+            return True
+        i = j
 SKIP_CRATES = {"rbitcoin-test", "rbitcoin-bench"}
 # `impl<T>` and `impl<'a>` have no space after the keyword. A trailing
 # space would miss them and drop the cfg(test) skip.
@@ -330,8 +338,16 @@ def file_count(path: str, line_fn=bare_on_line, literal_mark: str | None = None)
                     skip_line = True
                 else:
                     pending = False
-        if not in_test and not skip_line:
-            n += line_fn(code, prev)
+        if not in_test:
+            if skip_line:
+                # The closing `]` of a split attribute may share a line
+                # with the test item. The scanner must see that `]` or it
+                # treats the next production item as attribute text.
+                end = code.find("]")
+                if held_attr and end >= 0:
+                    n += line_fn(code[: end + 1], prev)
+            else:
+                n += line_fn(code, prev)
         depth += code.count("{") - code.count("}")
         while test_stack and depth <= test_stack[-1]:
             test_stack.pop()

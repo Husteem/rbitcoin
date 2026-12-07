@@ -22,6 +22,14 @@ assert_fail "a cfg(test) const is not the only operator that counts" \
   python3 "$PY" --root "$FIX/cfg-test" --baseline below.txt
 assert_ok "cfg(test) operators are not counted" \
   python3 "$PY" --root "$FIX/cfg-test" --baseline baseline.txt
+assert_fail "&& after a nested generic is still a boolean operator" \
+  python3 "$PY" --root "$FIX/angle-nest" --baseline below.txt
+assert_ok "a comparison after a nested generic is still a borrow" \
+  python3 "$PY" --root "$FIX/angle-nest" --baseline baseline.txt
+assert_fail "&& in a struct field is a boolean operator" \
+  python3 "$PY" --root "$FIX/struct-field" --baseline below.txt
+assert_ok "a borrow in a struct field is not a boolean and" \
+  python3 "$PY" --root "$FIX/struct-field" --baseline baseline.txt
 assert_ok "operators in strings and comments are not counted" \
   python3 "$PY" --root "$FIX/text" --baseline baseline.txt
 assert_ok "a leading && is a borrow, not a boolean and" \
