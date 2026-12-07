@@ -745,6 +745,41 @@ fn tip_gap_frontier_and_holes(hub: &ChainHub) {
     );
 }
 
+/// The main loop refills on the short period only for a peer an assign
+/// could fill.
+#[test]
+fn refill_starved_needs_work_room_and_a_fillable_idle_peer() {
+    let (slots, _wire) = wired_slots(2);
+    let mut st = IbdWorkState::new(slots, None, None);
+    assert!(!refill_starved(&st, 8), "nothing to download");
+    plant_work_path(&mut st, 1, 4);
+    assert!(refill_starved(&st, 8));
+
+    st.slots[0].track_insert(h(1));
+    inflight_add_peer(&mut st.inflight, h(1), 0);
+    assert!(refill_starved(&st, 8), "peer 1 is still idle");
+    assert!(!refill_starved(&st, 1), "the request window is full");
+
+    // An assign with room in the window left peer 1 idle (the header peer,
+    // or a peer without these blocks): it does not keep the short period on.
+    note_unfilled(&mut st, 8);
+    assert!(!refill_starved(&st, 8));
+    // A pass that ran into a full window leaves that mark in place.
+    note_unfilled(&mut st, 1);
+    assert!(!refill_starved(&st, 8));
+    // A later assign filled it. Once it drains it is starved again.
+    st.slots[1].track_insert(h(2));
+    note_unfilled(&mut st, 8);
+    st.slots[1].in_flight.clear();
+    assert!(refill_starved(&st, 8));
+    // An assign that ran into a full window did not try the idle peer.
+    note_unfilled(&mut st, 1);
+    assert!(refill_starved(&st, 8));
+
+    st.slots[1].pause_block_download(u64::MAX);
+    assert!(!refill_starved(&st, 8), "a paused peer takes no requests");
+}
+
 /// Tip+1 on one hub at genesis, raced by the same six peers across IBD
 /// restarts: when it is a fetch hole, who races it, which owner leaves the
 /// race, and that a peer is never asked for a hash twice. The same hub

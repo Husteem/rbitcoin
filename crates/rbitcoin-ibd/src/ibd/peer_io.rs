@@ -1235,6 +1235,24 @@ async fn write_ibd_getdata(
     Ok(())
 }
 
+/// Move the getdata commands already queued behind this one into `hashes`,
+/// so an assign pass reaches the peer in few messages, not one per block.
+/// Returns the first command that is not a getdata; it goes out after this
+/// one.
+#[doc(hidden)]
+pub fn merge_queued_getdata(
+    hashes: &mut Vec<BlockHash>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<PeerCmd>,
+) -> Option<PeerCmd> {
+    loop {
+        match cmd_rx.try_recv() {
+            Ok(PeerCmd::GetData { hashes: more }) => hashes.extend(more),
+            Ok(other) => return Some(other),
+            Err(_) => return None,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // IBD command and pong queues share the reported writer
 pub async fn write_ibd_peer(
     id: usize,
@@ -1250,6 +1268,7 @@ pub async fn write_ibd_peer(
     let mut writer = PeerWriter::V2(writer);
     let mut heartbeat = tokio::time::interval(SESSION_HEARTBEAT);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut after_getdata: Option<PeerCmd> = None;
     loop {
         if session
             .as_ref()
@@ -1286,7 +1305,12 @@ pub async fn write_ibd_peer(
                     break;
                 }
             }
-            cmd = cmd_rx.recv() => {
+            cmd = async {
+                match after_getdata.take() {
+                    Some(cmd) => Some(cmd),
+                    None => cmd_rx.recv().await,
+                }
+            } => {
                 match cmd {
                     Some(PeerCmd::GetHeaders { locator }) => {
                         let locator = if locator.len() > rbitcoin_net::codec::MAX_LOCATOR_SZ {
@@ -1313,7 +1337,8 @@ pub async fn write_ibd_peer(
                             break;
                         }
                     }
-                    Some(PeerCmd::GetData { hashes }) => {
+                    Some(PeerCmd::GetData { mut hashes }) => {
+                        after_getdata = merge_queued_getdata(&mut hashes, &mut cmd_rx);
                         if write_ibd_getdata(&mut writer, session.as_deref(), &wire, &hashes).await.is_err() {
                             sinks_w.send_body(PeerEvent::Dead {
                                 peer: id,

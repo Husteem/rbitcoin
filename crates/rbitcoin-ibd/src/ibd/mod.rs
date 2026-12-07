@@ -899,6 +899,7 @@ pub async fn ibd_cancellable(
             tokio::task::yield_now().await;
         }
 
+        let turn_tick;
         let pending_redial = {
             let mut st_guard = HeldShared::lock(&shared);
             let now_cadence = Instant::now();
@@ -952,7 +953,11 @@ pub async fn ibd_cancellable(
                 run_due_hygiene(st, &mut cadence, now_cadence);
             }
 
-            if cadence.assign_due(now_cadence, st_guard.inflight.is_empty()) {
+            let starved = assign::refill_starved(&st_guard, cfg.window)
+                && hub.query.block_queue_count() < cfg.window;
+            let assign = cadence.assign_due(now_cadence, st_guard.inflight.is_empty(), starved);
+            turn_tick = IbdLoopCadence::turn_tick(assign, starved);
+            if assign {
                 let tip_rate_opt = tip_rate_tracker.eta_rate(now_cadence);
                 let _ = hub.query.block_queue_update_soft_pressure(tip_rate_opt);
                 let (bq_bytes, bq_count) = hub.query.block_queue_stats();
@@ -981,6 +986,7 @@ pub async fn ibd_cancellable(
                     confirm_feed.clear(hub.tip_height().unwrap_or(0));
                 }
                 sample_peer_rates(&mut st_guard.slots, peer_io::ibd_mono_ms());
+                assign::note_unfilled(&mut st_guard, cfg.window);
                 cadence.mark_assign(now_cadence);
             }
 
@@ -1443,7 +1449,7 @@ pub async fn ibd_cancellable(
                 p.set_catch_up_full_outbound(full_outbound_slots(&st.slots));
             }
         }
-        let tick = tokio::time::sleep(Duration::from_millis(50));
+        let tick = tokio::time::sleep(turn_tick);
         tokio::pin!(tick);
         tokio::select! {
             biased;

@@ -5,17 +5,36 @@ use std::time::{Duration, Instant};
 fn assign_due_first_then_period_unless_inflight_empty() {
     let mut c = IbdLoopCadence::new();
     let t0 = Instant::now();
-    assert!(c.assign_due(t0, false), "first turn is due");
+    assert!(c.assign_due(t0, false, false), "first turn is due");
     c.mark_assign(t0);
     assert!(
-        !c.assign_due(t0 + Duration::from_millis(49), false),
+        !c.assign_due(t0 + Duration::from_millis(49), false, false),
         "event-rate assign is the waste"
     );
-    assert!(c.assign_due(t0 + ASSIGN_PERIOD, false));
+    assert!(c.assign_due(t0 + ASSIGN_PERIOD, false, false));
     assert!(
-        c.assign_due(t0 + Duration::from_millis(1), true),
+        c.assign_due(t0 + Duration::from_millis(1), true, false),
         "empty inflight must not wait the period"
     );
+    assert!(
+        !c.assign_due(t0 + Duration::from_millis(4), false, true),
+        "a starved peer is still not refilled on every event"
+    );
+    assert!(
+        c.assign_due(t0 + ASSIGN_STARVED_PERIOD, false, true),
+        "a starved peer must not wait the full period"
+    );
+    assert_eq!(
+        IbdLoopCadence::turn_tick(false, true),
+        ASSIGN_STARVED_PERIOD,
+        "a starved turn that did not assign wakes for its refill"
+    );
+    assert_eq!(
+        IbdLoopCadence::turn_tick(true, true),
+        ASSIGN_PERIOD,
+        "a turn that assigned does not spin the loop"
+    );
+    assert_eq!(IbdLoopCadence::turn_tick(false, false), ASSIGN_PERIOD);
 }
 
 #[test]
