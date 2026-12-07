@@ -113,6 +113,9 @@ class _State:
         # `#` or `#!` whose `[` has not been seen yet. A newline may sit
         # between them. "" | "hash" | "bang".
         self.attr_lead = ""
+        # `fn` at the end of a line. `(` next means a function pointer.
+        # A name means a function item.
+        self.fn_lead = False
 
 
 def _ident(text: str, i: int) -> int:
@@ -195,6 +198,17 @@ def _scan(text: str, state: _State) -> int:
         if c.isspace():
             i += 1
             continue
+        if state.fn_lead:
+            state.fn_lead = False
+            if c == "(":
+                # `fn\n(...)` is a function pointer, not a function item.
+                state.pending = None
+                state.prev = "expr"
+                state.expr_pos = False
+            else:
+                state.pending = "fn"
+                state.prev = "other"
+                state.expr_pos = False
         # A break label is the next token. Anything else ends that value.
         # `const {` is the next `{`. A name or other token is a declaration.
         if c != "'":
@@ -326,6 +340,24 @@ def _scan(text: str, state: _State) -> int:
                 # `loop` has no condition. The others parse an expr first.
                 state.expr_pos = word != "loop"
                 state.prev = "other"
+            elif word == "fn":
+                # `fn name` is an item. `fn(...)` is a function-pointer type,
+                # so the closure assigned to it is still an expression.
+                k = j
+                while k < length and text[k].isspace():
+                    k += 1
+                if k < length and text[k] == "(":
+                    state.pending = None
+                    state.prev = "expr"
+                    state.expr_pos = False
+                elif k >= length:
+                    state.fn_lead = True
+                    state.prev = "other"
+                    state.expr_pos = False
+                else:
+                    state.pending = "fn"
+                    state.prev = "other"
+                    state.expr_pos = False
             elif word in ITEM_BLOCK or word in ("unsafe", "async"):
                 state.pending = word
                 state.prev = "other"

@@ -72,6 +72,10 @@ assert_ok "|| after an attribute is a closure" \
   python3 "$PY" --root "$FIX/attr-or" --baseline baseline.txt
 assert_fail "&& after an index is a boolean operator" \
   python3 "$PY" --root "$FIX/array-and" --baseline baseline.txt
+assert_fail "&& inside a fn() closure is a boolean operator" \
+  python3 "$PY" --root "$FIX/fn-ptr" --baseline below.txt
+assert_ok "|| that builds a fn() closure is not a boolean or" \
+  python3 "$PY" --root "$FIX/fn-ptr" --baseline baseline.txt
 
 # Git mode: the work tree against --base. A split passes. A new || fails.
 d="$(mktemp -d)"
