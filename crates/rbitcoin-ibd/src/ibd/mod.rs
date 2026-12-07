@@ -900,6 +900,9 @@ pub async fn ibd_cancellable(
         }
 
         let turn_tick;
+        let refill_starved = |st: &IbdWorkState| {
+            assign::refill_starved(st, cfg.window) && hub.query.block_queue_count() < cfg.window
+        };
         let pending_redial = {
             let mut st_guard = HeldShared::lock(&shared);
             let now_cadence = Instant::now();
@@ -953,10 +956,8 @@ pub async fn ibd_cancellable(
                 run_due_hygiene(st, &mut cadence, now_cadence);
             }
 
-            let starved = assign::refill_starved(&st_guard, cfg.window)
-                && hub.query.block_queue_count() < cfg.window;
+            let starved = refill_starved(&st_guard);
             let assign = cadence.assign_due(now_cadence, st_guard.inflight.is_empty(), starved);
-            turn_tick = IbdLoopCadence::turn_tick(assign, starved);
             if assign {
                 let tip_rate_opt = tip_rate_tracker.eta_rate(now_cadence);
                 let _ = hub.query.block_queue_update_soft_pressure(tip_rate_opt);
@@ -1448,6 +1449,7 @@ pub async fn ibd_cancellable(
             if let Some(p) = st.perms.as_ref() {
                 p.set_catch_up_full_outbound(full_outbound_slots(&st.slots));
             }
+            turn_tick = IbdLoopCadence::turn_tick(refill_starved(st));
         }
         let tick = tokio::time::sleep(turn_tick);
         tokio::pin!(tick);

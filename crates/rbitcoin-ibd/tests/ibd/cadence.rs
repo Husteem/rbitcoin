@@ -25,16 +25,11 @@ fn assign_due_first_then_period_unless_inflight_empty() {
         "a starved peer must not wait the full period"
     );
     assert_eq!(
-        IbdLoopCadence::turn_tick(false, true),
+        IbdLoopCadence::turn_tick(true),
         ASSIGN_STARVED_PERIOD,
-        "a starved turn that did not assign wakes for its refill"
+        "a turn that ends with a starved peer wakes for its refill, even after an assign"
     );
-    assert_eq!(
-        IbdLoopCadence::turn_tick(true, true),
-        ASSIGN_PERIOD,
-        "a turn that assigned does not spin the loop"
-    );
-    assert_eq!(IbdLoopCadence::turn_tick(false, false), ASSIGN_PERIOD);
+    assert_eq!(IbdLoopCadence::turn_tick(false), ASSIGN_PERIOD);
 }
 
 #[test]

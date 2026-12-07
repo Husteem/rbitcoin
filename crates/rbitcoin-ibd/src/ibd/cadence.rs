@@ -60,11 +60,11 @@ impl IbdLoopCadence {
         inflight_empty || Self::due(self.last_assign, now, period)
     }
 
-    /// Longest sleep before the next loop turn. A starved turn that did not
-    /// assign wakes when its refill is due. Any other turn sleeps a full
-    /// [`ASSIGN_PERIOD`].
-    pub fn turn_tick(assigned: bool, starved: bool) -> Duration {
-        if starved && !assigned {
+    /// Longest sleep before the next loop turn. `starved` is the state the
+    /// turn ends in, after its assign and its drains: a peer a drain left
+    /// idle gets the next turn after the short period.
+    pub fn turn_tick(starved: bool) -> Duration {
+        if starved {
             ASSIGN_STARVED_PERIOD
         } else {
             ASSIGN_PERIOD
