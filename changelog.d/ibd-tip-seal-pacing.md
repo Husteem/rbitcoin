@@ -7,4 +7,5 @@ Changed
   a rewind, and shutdown seal first. A kill during IBD loses the blocks
   confirmed since the last barrier: 2 s of batches, plus the batch being
   written when the 2 s ran out. Restart downloads them again.
-  `--prune-seqsigwit` keeps one barrier per batch.
+  `--prune-seqsigwit`, and a store with a barrier table over the RAM cap,
+  keep one barrier per batch.
