@@ -24,3 +24,14 @@ pub fn qual_split() -> impl Fn() -> bool {
     fn()) {}
     || true
 }
+
+pub fn both() -> impl Fn() -> bool {
+    fn inner(_: unsafe extern "C" fn()) {}
+    || true
+}
+
+pub fn both_split() -> impl Fn() -> bool {
+    fn inner(_: unsafe extern
+    "C" fn()) {}
+    || true
+}

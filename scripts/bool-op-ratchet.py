@@ -100,6 +100,10 @@ class _State:
         self.pending: str | None = None
         self.expr_pos = False
         self.paren = 0
+        self.bracket = 0
+        # Delimiter depth where a `fn` item started. A `{` at that depth
+        # is the body. A `{` inside the signature is an expression.
+        self.fn_at = (0, 0, 0)
         self.else_pos = "stmt"
         self.last_bound = "stmt"
         # `break 'label expr` keeps the expression `break` opened.
@@ -125,6 +129,18 @@ def _ident(text: str, i: int) -> int:
     while j < len(text) and (text[j].isalnum() or text[j] == "_"):
         j += 1
     return j
+
+
+def _arm_fn(state: _State) -> None:
+    """A function item is waiting for the `{` at this delimiter depth."""
+    state.pending = "fn"
+    state.fn_at = (state.paren, state.bracket, len(state.stack))
+    state.prev = "other"
+    state.expr_pos = False
+
+
+def _fn_body_here(state: _State) -> bool:
+    return state.fn_at == (state.paren, state.bracket, len(state.stack))
 
 
 def _here(state: _State) -> str:
@@ -163,7 +179,7 @@ def _word_at(text: str, k: int, word: str) -> bool:
 def _fn_type_kind(text: str, k: int) -> str:
     """Classify a function-pointer type starting at `k`.
 
-    `type` is `fn(`, `unsafe fn(`, or `extern "ABI" fn(`.
+    `type` is `fn(`, with optional `unsafe` and optional `extern "ABI"`.
     `item` is `fn name` or `unsafe fn name`.
     `lead` means the line ended before that choice.
     `other` is anything else.
@@ -177,7 +193,9 @@ def _fn_type_kind(text: str, k: int) -> str:
             return "lead"
     if _word_at(text, k, "unsafe"):
         k = _skip_ws(text, k + 6)
-    elif _word_at(text, k, "extern"):
+        if k >= n:
+            return "lead"
+    if _word_at(text, k, "extern"):
         k = _skip_ws(text, k + 6)
         if k < n and text[k] == '"':
             end = text.find('"', k + 1)
@@ -265,9 +283,7 @@ def _scan(text: str, state: _State) -> int:
                 state.prev = "expr"
                 state.expr_pos = False
             else:
-                state.pending = "fn"
-                state.prev = "other"
-                state.expr_pos = False
+                _arm_fn(state)
         elif state.qual_lead:
             kind = _fn_type_kind(text, i)
             if kind == "type":
@@ -314,6 +330,10 @@ def _scan(text: str, state: _State) -> int:
                     pos = state.else_pos
                 state.stack.append(("bound", pos))
                 state.pending = None
+            elif pending == "fn" and not _fn_body_here(state):
+                # `{ ... }` inside the signature, such as a macro argument.
+                # The function item is still waiting for its real body.
+                state.stack.append(("value", ""))
             elif pending in ITEM_BLOCK:
                 state.stack.append(("stmt", ""))
                 state.pending = None
@@ -352,6 +372,8 @@ def _scan(text: str, state: _State) -> int:
             i += 1
             continue
         if c in "]?":
+            if c == "]":
+                state.bracket = max(0, state.bracket - 1)
             state.prev = "expr"
             state.expr_pos = False
             i += 1
@@ -427,9 +449,7 @@ def _scan(text: str, state: _State) -> int:
                     state.prev = "other"
                     state.expr_pos = False
                 else:
-                    state.pending = "fn"
-                    state.prev = "other"
-                    state.expr_pos = False
+                    _arm_fn(state)
             elif word in ("unsafe", "extern"):
                 kind = _fn_type_kind(text, i)
                 if kind == "type":
@@ -485,13 +505,18 @@ def _scan(text: str, state: _State) -> int:
             # An `if` recorded outside that block is still waiting for its body.
             depth = len(state.stack)
             state.waiting = [w for w in state.waiting if int(w["brace"]) < depth]
-            if not any(w["kw"] == state.pending for w in state.waiting):
+            if state.pending == "fn" and not _fn_body_here(state):
+                # A semicolon inside the signature is not the end of the item.
+                pass
+            elif not any(w["kw"] == state.pending for w in state.waiting):
                 state.pending = None
             state.prev = "other"
             state.expr_pos = False
             i += 1
             continue
         if c in "=[,":
+            if c == "[":
+                state.bracket += 1
             state.prev = "other"
             state.expr_pos = True
             i += 1
