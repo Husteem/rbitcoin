@@ -116,6 +116,8 @@ class _State:
         # `fn` at the end of a line. `(` next means a function pointer.
         # A name means a function item.
         self.fn_lead = False
+        # `unsafe` or `extern` whose `fn` has not been seen yet.
+        self.qual_lead = ""
 
 
 def _ident(text: str, i: int) -> int:
@@ -143,6 +145,60 @@ def _drop_closed_waits(state: _State) -> None:
         dropped = state.waiting.pop()
         if state.pending == dropped["kw"]:
             state.pending = None
+
+
+def _skip_ws(text: str, k: int) -> int:
+    while k < len(text) and text[k].isspace():
+        k += 1
+    return k
+
+
+def _word_at(text: str, k: int, word: str) -> bool:
+    end = k + len(word)
+    if not text.startswith(word, k):
+        return False
+    return end == len(text) or not (text[end].isalnum() or text[end] == "_")
+
+
+def _fn_type_kind(text: str, k: int) -> str:
+    """Classify a function-pointer type starting at `k`.
+
+    `type` is `fn(`, `unsafe fn(`, or `extern "ABI" fn(`.
+    `item` is `fn name` or `unsafe fn name`.
+    `lead` means the line ended before that choice.
+    `other` is anything else.
+    """
+    n = len(text)
+    k = _skip_ws(text, k)
+    if k < n and text[k] == "0" and (k + 1 == n or not (text[k + 1].isalnum() or text[k + 1] == "_")):
+        # A blanked string ABI, or that ABI alone on the next line.
+        k = _skip_ws(text, k + 1)
+        if k >= n:
+            return "lead"
+    if _word_at(text, k, "unsafe"):
+        k = _skip_ws(text, k + 6)
+    elif _word_at(text, k, "extern"):
+        k = _skip_ws(text, k + 6)
+        if k < n and text[k] == '"':
+            end = text.find('"', k + 1)
+            if end < 0:
+                return "lead"
+            k = _skip_ws(text, end + 1)
+        elif k < n and text[k] == "0" and (k + 1 == n or not text[k + 1].isalnum()):
+            # A blanked string ABI is one `0`.
+            k = _skip_ws(text, k + 1)
+        elif k >= n:
+            return "lead"
+    if _word_at(text, k, "fn"):
+        k = _skip_ws(text, k + 2)
+        if k >= n:
+            return "lead"
+        if text[k] == "(":
+            return "type"
+        return "item"
+    if k >= n:
+        return "lead"
+    return "other"
 
 
 def _scan(text: str, state: _State) -> int:
@@ -200,15 +256,28 @@ def _scan(text: str, state: _State) -> int:
             continue
         if state.fn_lead:
             state.fn_lead = False
+            state.qual_lead = ""
             if c == "(":
                 # `fn\n(...)` is a function pointer, not a function item.
-                state.pending = None
+                # An enclosing `fn` is still waiting for its body.
+                if state.pending != "fn":
+                    state.pending = None
                 state.prev = "expr"
                 state.expr_pos = False
             else:
                 state.pending = "fn"
                 state.prev = "other"
                 state.expr_pos = False
+        elif state.qual_lead:
+            kind = _fn_type_kind(text, i)
+            if kind == "type":
+                state.qual_lead = ""
+            elif kind == "item":
+                state.pending = state.qual_lead
+                state.qual_lead = ""
+            elif kind != "lead":
+                state.pending = state.qual_lead
+                state.qual_lead = ""
         # A break label is the next token. Anything else ends that value.
         # `const {` is the next `{`. A name or other token is a declaration.
         if c != "'":
@@ -347,7 +416,10 @@ def _scan(text: str, state: _State) -> int:
                 while k < length and text[k].isspace():
                     k += 1
                 if k < length and text[k] == "(":
-                    state.pending = None
+                    # A function-pointer type. Do not drop the function
+                    # item that is still waiting for its body.
+                    if state.pending != "fn":
+                        state.pending = None
                     state.prev = "expr"
                     state.expr_pos = False
                 elif k >= length:
@@ -358,7 +430,21 @@ def _scan(text: str, state: _State) -> int:
                     state.pending = "fn"
                     state.prev = "other"
                     state.expr_pos = False
-            elif word in ITEM_BLOCK or word in ("unsafe", "async"):
+            elif word in ("unsafe", "extern"):
+                kind = _fn_type_kind(text, i)
+                if kind == "type":
+                    # `unsafe fn(` and `extern "C" fn(` are types.
+                    state.prev = "other"
+                    state.expr_pos = False
+                elif kind == "lead":
+                    state.qual_lead = word
+                    state.prev = "other"
+                    state.expr_pos = False
+                else:
+                    state.pending = word
+                    state.prev = "other"
+                    state.expr_pos = False
+            elif word in ITEM_BLOCK or word == "async":
                 state.pending = word
                 state.prev = "other"
                 state.expr_pos = False
