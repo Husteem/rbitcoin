@@ -848,6 +848,34 @@ fn a_damaged_cut_offset_does_not_grow_the_body() {
     assert!(t.get_block(Height(2), 2).unwrap().is_none());
 }
 
+/// A cut slot damaged inside the kept record does not cut that record.
+#[test]
+fn a_cut_offset_inside_the_kept_record_does_not_cut_it() {
+    let dir = tmp_dir();
+    put_heights(&SpTweaksTable::create(&dir, Height(0)).unwrap(), 4);
+    poke_off(&dir, 2, FILE_HEADER_LEN as u32);
+    let t = SpTweaksTable::open(&dir).unwrap();
+    t.truncate_above(Height(1)).unwrap();
+    assert!(t.get_block(Height(0), 2).unwrap().is_some());
+    assert!(t.get_block(Height(2), 2).unwrap().is_none());
+}
+
+/// A last slot damaged below the previous record's start is dropped unread
+/// and leaves the body. The next fit cuts the previous record to `n_tx`.
+#[test]
+fn trim_of_a_last_offset_below_the_previous_record_drops_it_unread() {
+    let dir = tmp_dir();
+    put_heights(&SpTweaksTable::create(&dir, Height(0)).unwrap(), 3);
+    let len = SpTweaksTable::open(&dir).unwrap().body_logical_len();
+    poke_off(&dir, 2, FILE_HEADER_LEN as u32);
+    let t = SpTweaksTable::open(&dir).unwrap();
+    assert!(matches!(t.trim_last_record(2).unwrap(), TrimLast::Dropped));
+    assert_eq!(t.body_logical_len(), len);
+    assert!(matches!(t.trim_last_record(2).unwrap(), TrimLast::Cut));
+    assert!(t.get_block(Height(1), 2).unwrap().is_some());
+    assert!(t.get_block(Height(0), 2).unwrap().is_some());
+}
+
 /// The startup fit of a torn last slot whose offset is past the body end
 /// drops that slot without growing the body.
 #[test]

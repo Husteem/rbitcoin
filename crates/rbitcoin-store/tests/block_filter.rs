@@ -1028,15 +1028,21 @@ fn a_damaged_slot_offset_fails_the_read() {
     assert_eq!(t.filter(Height(2)).unwrap().unwrap().0, vec![2u8; 5]);
 }
 
-/// A truncate whose cut or kept slot is damaged neither grows the body nor
-/// moves the next append past it, and keeps exactly the slots asked for.
+/// A truncate whose cut or kept slot is damaged neither grows the body,
+/// moves the next append past it, nor cuts the kept record, and keeps
+/// exactly the slots asked for.
 #[test]
 fn a_damaged_slot_does_not_move_the_truncate_cut() {
-    // (slot, field): the kept slot's len, then the cut slot's off.
-    for (ix, at) in [(0u64, 4u64), (1, 0)] {
+    // (slot, field, value): the kept slot's len past the body, then the cut
+    // slot's off past the body and inside the kept record.
+    for (ix, at, v) in [
+        (0u64, 4u64, PAST_BODY),
+        (1, 0, PAST_BODY),
+        (1, 0, HDR as u32),
+    ] {
         let dir = tmp_dir();
         put_range(&BlockFilterTable::open_or_create(&dir).unwrap(), 0, 3);
-        poke_slot(&dir, ix, at, PAST_BODY);
+        poke_slot(&dir, ix, at, v);
         let t = BlockFilterTable::open_or_create(&dir).unwrap();
         t.truncate_through(Some(Height(0))).unwrap();
         assert_eq!(t.next_height(), Height(1), "slot {ix}");
@@ -1045,5 +1051,35 @@ fn a_damaged_slot_does_not_move_the_truncate_cut() {
         let len = fs::metadata(&body).unwrap().len();
         assert!(len < u64::from(PAST_BODY), "slot {ix}: body grew to {len}");
         assert_eq!(t.filter(Height(1)).unwrap().unwrap().0, vec![1u8; 4]);
+        if ix == 1 {
+            assert_eq!(t.filter(Height(0)).unwrap().unwrap().0, vec![0u8; 3], "{v}");
+        }
     }
+}
+
+/// A truncate whose body cut fails leaves the idx already cut: the pair is
+/// poisoned, so a put refuses until reopen fits the two lengths.
+#[test]
+#[cfg(debug_assertions)]
+fn a_failed_truncate_refuses_the_next_put() {
+    let dir = tmp_dir();
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    put_range(&t, 0, 3);
+    {
+        let inner = t.inner.read().unwrap();
+        let body = &inner.segs.last().unwrap().body;
+        rbitcoin_store::io_handle::arm_fail_flush(body.io_handle(), 1);
+    }
+    assert!(t.truncate_through(Some(Height(0))).is_err());
+    assert!(t
+        .put(&[BlockFilterRecord {
+            height: Height(1),
+            slot: slot(1),
+            filter: &[1, 1, 1, 1],
+        }])
+        .is_err());
+    drop(t);
+    let t = BlockFilterTable::open(&dir).unwrap();
+    assert_eq!(t.next_height(), Height(1));
+    assert_eq!(t.filter(Height(0)).unwrap().unwrap().0, vec![0u8; 3]);
 }

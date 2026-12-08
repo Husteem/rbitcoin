@@ -168,15 +168,6 @@ pub fn read_rows(seg: &SegPair, local: u64, n: u64) -> Result<Vec<SlotRow>, Stor
         .collect())
 }
 
-/// End of the last record in `seg` (`HDR` when empty).
-#[doc(hidden)]
-pub fn seg_end(seg: &SegPair) -> Result<u64, StoreError> {
-    match seg.n_slots.checked_sub(1) {
-        None => Ok(HDR),
-        Some(last) => Ok(read_rows(seg, last, 1)?[0].end()),
-    }
-}
-
 impl BlockFilterTable {
     #[doc(hidden)]
     pub fn idx_dir(dir: &Path) -> PathBuf {
@@ -660,21 +651,20 @@ impl BlockFilterTable {
         };
         let seg = &mut inner.segs[si];
         let local_keep = keep - seg.first_slot;
+        let (kept_off, kept_end) = match local_keep.checked_sub(1) {
+            None => (HDR, HDR),
+            Some(last) => {
+                let row = &read_rows(seg, last, 1)?[0];
+                (u64::from(row.off), row.end())
+            }
+        };
+        let floor = seg.first_inside(HDR, &[kept_end, kept_off]).unwrap_or(HDR);
         if local_keep < seg.n_slots {
             let cut = u64::from(read_rows(seg, local_keep, 1)?[0].off);
-            let kept_end = match local_keep.checked_sub(1) {
-                None => HDR,
-                Some(last) => read_rows(seg, last, 1)?[0].end(),
-            };
-            let body_end = seg.cut_inside_body(&[cut, kept_end], "blockfilter");
-            seg.idx.set_logical_len(HDR + local_keep * SLOT)?;
-            seg.idx.flush()?;
-            seg.body.set_logical_len(body_end)?;
-            seg.body.flush()?;
-            seg.n_slots = local_keep;
+            let body_end = seg.cut_inside_body(floor, &[cut, kept_end], "blockfilter");
+            seg.cut_to(local_keep, SLOT, body_end)?;
         }
-        let seg = &inner.segs[si];
-        inner.tail_end = seg.cut_inside_body(&[seg_end(seg)?], "blockfilter");
+        inner.tail_end = inner.segs[si].cut_inside_body(floor, &[kept_end], "blockfilter");
         self.dirs.drop_after(&mut inner.segs, si + 1);
         Ok(())
     }

@@ -8,6 +8,7 @@ Fixed
   offset (about 4.5 GiB of real disk) and moved the next append there. A
   read over a slot outside the body now fails with `Corrupt`. A truncate or
   the startup fit of the last sp_tweaks record now cuts at the first of the
-  cut slot's start, the kept slot's end, and the body end that lies inside
-  the body, logs a warning, and still keeps exactly the slots asked for
-  (#2364).
+  cut slot's start, the kept slot's end, and the body end that lies between
+  the kept records and the body end, logs a warning, and still keeps exactly
+  the slots asked for. A truncate that fails halfway refuses later writes
+  until a restart fits the pair (#2364).
