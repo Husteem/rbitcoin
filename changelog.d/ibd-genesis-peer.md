@@ -7,5 +7,7 @@ Fixed
   advertises height 0 and answers headers empty, with the proven walk at
   genesis, now ends IBD. IBD reports that it caught up, so the node enters
   tip mode whether the peer came from `--connect` or the address book. Peer
-  death at height 0 still does not end IBD, and neither does genesis below
-  the network's `-minimumchainwork` floor (Testnet4).
+  death at height 0 is not a catch-up, and neither is genesis below the
+  network's `--min-chain-work` floor (Testnet4). A `--connect` node at
+  genesis still enters tip-follow when catch-up does not complete, so it
+  stays up and redials its pinned peers.

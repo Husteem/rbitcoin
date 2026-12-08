@@ -225,7 +225,7 @@ fn has_unqueried_taller_peer(st: &IbdWorkState, tip_h: u32) -> bool {
 /// At genesis only a live peer whose chain is genesis alone ends IBD (a fresh
 /// regtest), so peer death at height 0 is not success. That peer advertises
 /// height 0 and has answered headers empty, the proven walk stands at
-/// genesis, and genesis meets the `-minimumchainwork` floor. The floor is
+/// genesis, and genesis meets the `--min-chain-work` floor. The floor is
 /// checked here: a network with a floor and no milestone anchor (Testnet4)
 /// proves a walk at genesis.
 #[inline]

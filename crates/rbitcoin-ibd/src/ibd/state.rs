@@ -366,7 +366,7 @@ pub struct IbdWorkState {
     /// Highest header height currently on the ordered work path.
     pub max_ordered_height: u32,
     pub headers_done: bool,
-    /// The hub's `-minimumchainwork` floor, read when the walk publishes. The
+    /// The hub's `--min-chain-work` floor, read when the walk publishes. The
     /// genesis exit checks it, because a network with a floor and no
     /// milestone anchor (Testnet4) proves a walk at genesis.
     pub min_chain_work: Option<[u8; 32]>,
