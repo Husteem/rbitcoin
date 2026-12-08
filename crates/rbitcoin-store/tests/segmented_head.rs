@@ -1,16 +1,10 @@
+use crate::testutil::tmp;
 use rbitcoin_primitives::Fk;
 use rbitcoin_store::address_head::HeadLayout;
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::fuse8_filter::fuse_key_from_mixed;
 use rbitcoin_store::segmented_head::*;
-use std::path::PathBuf;
 use std::sync::Arc;
-
-fn tmp() -> PathBuf {
-    let p = rbitcoin_store::testutil::fresh_path("seghead");
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
 
 fn mixed(i: u64) -> [u8; 32] {
     let mut m = [0u8; 32];
@@ -21,7 +15,7 @@ fn mixed(i: u64) -> [u8; 32] {
 
 #[test]
 fn ensure_open_reuses_unsealed_tail_and_meta_decodes() {
-    let dir = tmp();
+    let dir = tmp("seghead");
     let layout = HeadLayout::new(10).unwrap();
     let h = SegmentedTxHead::create(&dir, layout).unwrap();
     let (bits, descs) = read_meta(&dir).unwrap();
@@ -47,7 +41,7 @@ fn ensure_open_reuses_unsealed_tail_and_meta_decodes() {
 
 #[test]
 fn old_segment_without_the_mlt_bit_loads_an_empty_map() {
-    let dir = tmp();
+    let dir = tmp("seghead");
     let layout = HeadLayout::new(8).unwrap();
     let h = SegmentedTxHead::create(&dir, layout).unwrap();
     let pairs = vec![(fuse_key_from_mixed(&mixed(1)), 1u32)];
@@ -90,7 +84,7 @@ fn old_segment_without_the_mlt_bit_loads_an_empty_map() {
 
 #[test]
 fn sealed_segment_missing_mlt_is_corrupt_not_a_refuse() {
-    let dir = tmp();
+    let dir = tmp("seghead");
     let layout = HeadLayout::new(8).unwrap();
     let h = SegmentedTxHead::create(&dir, layout).unwrap();
     let pairs = vec![(fuse_key_from_mixed(&mixed(1)), 1u32)];
@@ -115,7 +109,7 @@ fn sealed_segment_missing_mlt_is_corrupt_not_a_refuse() {
 
 #[test]
 fn probe_candidates_batch_empty_is_empty() {
-    let dir = tmp();
+    let dir = tmp("seghead");
     let layout = HeadLayout::new(10).unwrap();
     let h = SegmentedTxHead::create(&dir, layout).unwrap();
     assert!(h.probe_candidates_batch(&[]).unwrap().is_empty());
@@ -124,7 +118,7 @@ fn probe_candidates_batch_empty_is_empty() {
 
 #[test]
 fn refuses_flat_head_layout_on_open() {
-    let dir = tmp();
+    let dir = tmp("seghead");
     let layout = HeadLayout::new(10).unwrap();
     {
         let h = SegmentedTxHead::create(&dir, layout).unwrap();
@@ -170,7 +164,7 @@ fn refuses_flat_head_layout_on_open() {
 /// entries before the roll must stay findable after the seal publishes.
 #[test]
 fn fk_gap_before_roll_keeps_entries_findable_after_seal() {
-    let dir = tmp();
+    let dir = tmp("seghead");
     // 8-bit head: 256 slots, max_keys = floor(0.8*256) = 204.
     let layout = HeadLayout::new(8).unwrap();
     let h = SegmentedTxHead::create(&dir, layout).unwrap();
@@ -214,7 +208,7 @@ fn fk_gap_before_roll_keeps_entries_findable_after_seal() {
 /// `first_fk + count` of one segment to equal the next segment's first_fk.
 #[test]
 fn fk_gap_at_segment_end_rolls_and_reopens() {
-    let dir = tmp();
+    let dir = tmp("seghead");
     let layout = HeadLayout::new(8).unwrap();
     let collect: SealCollect = std::sync::Arc::new(|first_fk, count| {
         Ok((0..count)
@@ -252,7 +246,7 @@ fn fk_gap_at_segment_end_rolls_and_reopens() {
 /// roll (not spin), and entries on both sides stay findable after reopen.
 #[test]
 fn fk_gap_longer_than_a_segment_rolls_empty_spans() {
-    let dir = tmp();
+    let dir = tmp("seghead");
     let layout = HeadLayout::new(8).unwrap();
     let collect: SealCollect = std::sync::Arc::new(|first_fk, count| {
         Ok((0..count)
@@ -286,7 +280,7 @@ fn fk_gap_longer_than_a_segment_rolls_empty_spans() {
 /// pass non-decreasing absolute fks; this path does not reorder them.
 #[test]
 fn fk_behind_open_segment_is_corrupt() {
-    let dir = tmp();
+    let dir = tmp("seghead");
     let layout = HeadLayout::new(8).unwrap();
     let h = SegmentedTxHead::create(&dir, layout).unwrap();
     let collect: SealCollect = std::sync::Arc::new(|first_fk, count| {
@@ -306,7 +300,7 @@ fn fk_behind_open_segment_is_corrupt() {
 
 #[test]
 fn seal_collect_runs_on_sidecar_not_insert_thread() {
-    let dir = tmp();
+    let dir = tmp("seghead");
     let layout = HeadLayout::new(8).unwrap();
     let h = SegmentedTxHead::create(&dir, layout).unwrap();
     let caller = std::thread::current().id();
@@ -334,7 +328,7 @@ fn seal_collect_runs_on_sidecar_not_insert_thread() {
 
 #[test]
 fn insert_roll_seal_lookup_roundtrip() {
-    let dir = tmp();
+    let dir = tmp("seghead");
     // 10-bit head: 1024 slots, max_keys = floor(0.8*1024)=819
     let layout = HeadLayout::new(10).unwrap();
     let h = SegmentedTxHead::create(&dir, layout).unwrap();
@@ -381,7 +375,7 @@ fn insert_roll_seal_lookup_roundtrip() {
 
 #[test]
 fn seal_mphf_one_candidate_bip30_unlinks_oa() {
-    let dir = tmp();
+    let dir = tmp("seghead");
     let layout = HeadLayout::new(10).unwrap();
     let h = SegmentedTxHead::create(&dir, layout).unwrap();
     let n = 820u64;
@@ -441,7 +435,7 @@ fn seal_mphf_one_candidate_bip30_unlinks_oa() {
 /// so reopen serves the segment unsealed.
 #[test]
 fn seal_publish_keeps_oa_when_meta_persist_fails() {
-    let dir = tmp();
+    let dir = tmp("seghead");
     let layout = HeadLayout::new(10).unwrap();
     {
         let h = SegmentedTxHead::create(&dir, layout).unwrap();
@@ -472,7 +466,7 @@ fn seal_publish_keeps_oa_when_meta_persist_fails() {
 /// table back. The next roll then records one unsealed non-tail, not two.
 #[test]
 fn failed_seal_meta_stays_sealed_for_the_next_roll() {
-    let dir = tmp();
+    let dir = tmp("seghead");
     let layout = HeadLayout::new(8).unwrap();
     let h = SegmentedTxHead::create(&dir, layout).unwrap();
     let max_keys = h.max_keys;
@@ -508,7 +502,7 @@ fn failed_seal_meta_stays_sealed_for_the_next_roll() {
 /// a prefix must snapshot that prefix, not the old span.
 #[test]
 fn partial_tail_rebuild_snapshots_only_rows_held() {
-    let dir = tmp();
+    let dir = tmp("seghead");
     let layout = HeadLayout::new(10).unwrap();
     {
         let h = SegmentedTxHead::create(&dir, layout).unwrap();
@@ -553,7 +547,7 @@ fn partial_tail_rebuild_snapshots_only_rows_held() {
 /// never read the base file).
 #[test]
 fn open_discards_leftover_oa_for_sealed_segment() {
-    let dir = tmp();
+    let dir = tmp("seghead");
     let layout = HeadLayout::new(10).unwrap();
     {
         let h = SegmentedTxHead::create(&dir, layout).unwrap();
@@ -587,7 +581,7 @@ fn open_discards_leftover_oa_for_sealed_segment() {
 /// One seal pad, then a v1 fuse file written the way seal names `.fuse8`.
 #[test]
 fn v1_fuse_and_mono_head_refuse_open() {
-    let dir = tmp();
+    let dir = tmp("seghead");
     let layout = HeadLayout::new(10).unwrap();
     // 0.8 * 1024 = 819 → seal at 820.
     let n = 820u64;
@@ -622,7 +616,7 @@ fn v1_fuse_and_mono_head_refuse_open() {
     }
 
     // Same suite budget: count-only roll + mono refuse without extra full pads.
-    let dir_roll = tmp();
+    let dir_roll = tmp("seghead");
     let layout_roll = HeadLayout::new(8).unwrap();
     let h_roll = SegmentedTxHead::create(&dir_roll, layout_roll).unwrap();
     let mut fill: Vec<_> = (0..254u64).map(|i| (mixed(i + 1), Fk(i + 1))).collect();
@@ -641,7 +635,7 @@ fn v1_fuse_and_mono_head_refuse_open() {
         .iter()
         .any(|f| f.0 == 220));
 
-    let dir_mono = tmp();
+    let dir_mono = tmp("seghead");
     std::fs::write(dir_mono.join("tx.head"), b"legacy").unwrap();
     let layout_mono = HeadLayout::new(10).unwrap();
     let err = SegmentedTxHead::create(&dir_mono, layout_mono)
@@ -659,7 +653,7 @@ fn v1_fuse_and_mono_head_refuse_open() {
 /// OA stays in the Open wave until [`SegmentedTxHead::flush`].
 #[test]
 fn roll_does_not_join_seal_open_probes_sealing_oa() {
-    let dir = tmp();
+    let dir = tmp("seghead");
     // 8-bit: 256 slots, max_keys = floor(0.8*256)=204.
     let layout = HeadLayout::new(8).unwrap();
     let h = SegmentedTxHead::create(&dir, layout).unwrap();
@@ -732,7 +726,7 @@ fn roll_does_not_join_seal_open_probes_sealing_oa() {
 /// candidates, not the whole wave.
 #[test]
 fn sealed_segment_probe_is_sized_by_active_keys() {
-    let dir = tmp();
+    let dir = tmp("seghead");
     let layout = HeadLayout::new(10).unwrap();
     let h = SegmentedTxHead::create(&dir, layout).unwrap();
     let mut entries: Vec<([u8; 32], Fk)> = (1..=820u64).map(|i| (mixed(i), Fk(i))).collect();
@@ -755,7 +749,7 @@ fn sealed_segment_probe_is_sized_by_active_keys() {
 /// and the tail is rebuilt.
 #[test]
 fn open_tail_snapshot_footer_decides_before_load() {
-    let dir = tmp();
+    let dir = tmp("seghead");
     let layout = HeadLayout::new(10).unwrap();
     {
         let h = SegmentedTxHead::create(&dir, layout).unwrap();
@@ -802,7 +796,7 @@ fn open_tail_snapshot_footer_decides_before_load() {
 /// Neighborhood of slots / unsynced_first_fk / open_map_bytes / read_meta_buf.
 #[test]
 fn segmented_head_slot_and_meta_cells() {
-    let dir = tmp();
+    let dir = tmp("seghead");
     let layout = HeadLayout::new(10).unwrap();
     let h = SegmentedTxHead::create(&dir, layout).unwrap();
     assert_eq!(h.slots(), 1u64 << 10);

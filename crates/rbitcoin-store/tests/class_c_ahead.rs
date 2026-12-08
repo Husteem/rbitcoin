@@ -1,5 +1,6 @@
 //! Class C flushes publish `store/guard/class_c` before the live pages.
 //! Open restores that forward image before any slot read.
+use crate::testutil::tmp;
 use rbitcoin_primitives::Fk;
 use rbitcoin_store::header_table::block_header_hash;
 use rbitcoin_store::header_table::HeaderRecord;
@@ -7,12 +8,6 @@ use rbitcoin_store::store::Store;
 use rbitcoin_store::tx_table::{InputRecord, OutputRecord, TxRecord};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-
-fn tmp() -> PathBuf {
-    let p = rbitcoin_store::testutil::fresh_path("class-c-ahead");
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
 
 fn coinbase(h: u32) -> (TxRecord, Vec<InputRecord>, Vec<OutputRecord>) {
     let mut txid = [0u8; 32];
@@ -78,7 +73,7 @@ fn class_c_mark(dir: &Path) -> PathBuf {
 
 #[test]
 fn crash_between_header_txs_first_and_count_is_one_mark() {
-    let dir = tmp();
+    let dir = tmp("class-c-ahead");
     let body = dir.join("header_txs_first.body");
     {
         let t = rbitcoin_store::HeaderTxsTable::create(&dir).unwrap();
@@ -107,7 +102,7 @@ fn crash_between_header_txs_first_and_count_is_one_mark() {
 
 #[test]
 fn open_restores_the_pair_when_a_retry_rewrites_one_sidecar() {
-    let dir = tmp();
+    let dir = tmp("class-c-ahead");
     let body = dir.join("header_txs_first.body");
     {
         let t = rbitcoin_store::HeaderTxsTable::create(&dir).unwrap();
@@ -131,7 +126,7 @@ fn open_restores_the_pair_when_a_retry_rewrites_one_sidecar() {
 
 #[test]
 fn header_txs_flush_dirsyncs_the_pair_once() {
-    let dir = tmp();
+    let dir = tmp("class-c-ahead");
     let t = rbitcoin_store::HeaderTxsTable::create(&dir).unwrap();
     let write = rbitcoin_store::ClassCWrite::for_test();
     t.put_range(&write, Fk(1), Fk(1), 1).unwrap();
@@ -159,7 +154,7 @@ fn header_txs_flush_dirsyncs_the_pair_once() {
 
 #[test]
 fn torn_header_txs_block_restores_from_ahead_image() {
-    let dir = tmp();
+    let dir = tmp("class-c-ahead");
     let (h600, h601);
     {
         let s = Store::create_tiny(&dir).unwrap();
@@ -233,7 +228,7 @@ fn torn_header_txs_block_restores_from_ahead_image() {
 
 #[test]
 fn leftover_ahead_pages_survive_a_later_write() {
-    let dir = tmp();
+    let dir = tmp("class-c-ahead");
     {
         let s = Store::create_tiny(&dir).unwrap();
         let write = rbitcoin_store::ClassCWrite::for_test();

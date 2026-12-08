@@ -5,7 +5,7 @@ use bitcoin::hashes::Hash;
 use bitcoin::transaction::Version as TxVersion;
 use bitcoin::Block;
 use bitcoin::{
-    Amount, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, Target, Transaction, TxIn,
+    Amount, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
     TxMerkleNode, TxOut, Txid, Witness,
 };
 use rbitcoin_consensus::mine_empty_regtest;
@@ -74,7 +74,7 @@ fn queue_parent_and_child(q: &Query, params: &ChainParams) -> (Block, [u8; 32]) 
     accept_and_connect_block(q, params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
     let parent = b1.txdata[0].compute_txid();
-    let b2 = mine_with_txs(
+    let b2 = super::mine(
         b1.block_hash(),
         b1.header.time + 600,
         2,
@@ -110,55 +110,6 @@ fn spend_op_true(prev: Txid, vout: u32, value: Amount) -> Transaction {
     }
 }
 
-fn coinbase_tx(height: u32) -> Transaction {
-    let mut ss = if height == 0 {
-        vec![0x00]
-    } else {
-        rbitcoin_consensus::bip34_height_script(height)
-    };
-    while ss.len() < 2 {
-        ss.push(0x00);
-    }
-    Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::from_bytes(ss),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    }
-}
-
-fn mine_with_txs(prev: BlockHash, time: u32, height: u32, extra: Vec<Transaction>) -> Block {
-    let bits = CompactTarget::from_consensus(0x207f_ffff);
-    let header = Header {
-        version: Version::from_consensus(4),
-        prev_blockhash: prev,
-        merkle_root: TxMerkleNode::from_byte_array([0u8; 32]),
-        time,
-        bits,
-        nonce: 0,
-    };
-    let mut txdata = vec![coinbase_tx(height)];
-    txdata.extend(extra);
-    let mut block = Block { header, txdata };
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
-    let target = Target::from_compact(bits);
-    for nonce in 0..u32::MAX {
-        block.header.nonce = nonce;
-        if block.header.validate_pow(target).is_ok() {
-            break;
-        }
-    }
-    block
-}
-
 #[test]
 fn wire_input_count_matches_serialized_block() {
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
@@ -172,7 +123,7 @@ fn wire_input_count_matches_serialized_block() {
         Some(n)
     );
     let g_cb = genesis.txdata[0].compute_txid();
-    let b1 = mine_with_txs(
+    let b1 = super::mine(
         genesis.block_hash(),
         genesis.header.time + 600,
         1,
@@ -232,7 +183,7 @@ fn push_resolve_keys_dedups_same_prev_txid() {
             bits: CompactTarget::from_consensus(0x207f_ffff),
             nonce: 0,
         },
-        txdata: vec![coinbase_tx(height), spend],
+        txdata: vec![super::coinbase(height), spend],
     };
     let pres: Vec<TxPrecompute> = block.txdata.iter().map(TxPrecompute::from_tx).collect();
     let mut keys = WaveKeys::default();
@@ -308,14 +259,14 @@ fn same_wave_create_is_not_tiponly_need() {
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let g_cb = genesis.txdata[0].compute_txid();
-    let b1 = mine_with_txs(
+    let b1 = super::mine(
         genesis.block_hash(),
         genesis.header.time + 600,
         1,
         vec![spend_op_true(g_cb, 0, Amount::from_sat(49_0000_0000))],
     );
     let h1_create = b1.txdata[1].compute_txid();
-    let b2 = mine_with_txs(
+    let b2 = super::mine(
         b1.block_hash(),
         b1.header.time + 600,
         2,
@@ -608,7 +559,7 @@ fn a_forced_tag_collision_reads_the_parent_from_tx_head_and_warns() {
     let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
     accept_and_connect_block(&q, &params, Height(1), &b1, Milestone::NONE).unwrap();
     let parent = b1.txdata[0].compute_txid();
-    let b2 = mine_with_txs(
+    let b2 = super::mine(
         b1.block_hash(),
         b1.header.time + 600,
         2,
@@ -846,13 +797,13 @@ fn bq_resolve_wave_attaches_tiponly_hits_multi_height() {
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let g_cb = genesis.txdata[0].compute_txid();
-    let b1 = mine_with_txs(
+    let b1 = super::mine(
         genesis.block_hash(),
         genesis.header.time + 600,
         1,
         vec![spend_op_true(g_cb, 0, Amount::from_sat(49_0000_0000))],
     );
-    let b2 = mine_with_txs(
+    let b2 = super::mine(
         b1.block_hash(),
         b1.header.time + 600,
         2,
@@ -907,7 +858,7 @@ fn bq_resolve_wave_connect_precompute_omits_midstates() {
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let g_cb = genesis.txdata[0].compute_txid();
-    let b1 = mine_with_txs(
+    let b1 = super::mine(
         genesis.block_hash(),
         genesis.header.time + 600,
         1,
@@ -1226,13 +1177,13 @@ fn bq_resolve_wave_skips_claimed_height() {
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let g_cb = genesis.txdata[0].compute_txid();
-    let b1 = mine_with_txs(
+    let b1 = super::mine(
         genesis.block_hash(),
         genesis.header.time + 600,
         1,
         vec![spend_op_true(g_cb, 0, Amount::from_sat(49_0000_0000))],
     );
-    let b2 = mine_with_txs(
+    let b2 = super::mine(
         b1.block_hash(),
         b1.header.time + 600,
         2,
@@ -1280,7 +1231,7 @@ fn stamp_uses_inflight_until_tip_covers_parent_height() {
         log.get_create_fk(&parent_txid).is_some(),
         "in-flight must survive drain while parent height is unconfirmed"
     );
-    let b1 = mine_with_txs(
+    let b1 = super::mine(
         genesis.block_hash(),
         genesis.header.time + 600,
         1,
@@ -1375,7 +1326,7 @@ fn stamp_uses_inflight_when_confirmed_tip_leads_fence() {
         .unwrap();
     assert_eq!(q.tip_height(), Some(Height(0)));
 
-    let b1 = mine_with_txs(
+    let b1 = super::mine(
         genesis.block_hash(),
         genesis.header.time + 600,
         1,
@@ -1509,7 +1460,7 @@ fn wave_under_confirm_cancel_returns_cancelled_and_keeps_the_decode() {
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let g_cb = genesis.txdata[0].compute_txid();
-    let b1 = mine_with_txs(
+    let b1 = super::mine(
         genesis.block_hash(),
         genesis.header.time + 600,
         1,
@@ -1565,7 +1516,7 @@ fn txid_batch_asks_cancel_before_the_identity_shot() {
     let mut time = genesis.header.time;
     for h in 1..=2u32 {
         time += 600;
-        let b = mine_with_txs(prev, time, h, vec![]);
+        let b = super::mine(prev, time, h, vec![]);
         accept_and_connect_block(&q, &params, Height(h), &b, Milestone::NONE).unwrap();
         txids.push(b.txdata[0].compute_txid().to_byte_array());
         prev = b.block_hash();
