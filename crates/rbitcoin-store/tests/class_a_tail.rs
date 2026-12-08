@@ -1,5 +1,6 @@
 //! Class A appends under the sector rule: no page images, and open keeps
 //! only the creates a durable record names.
+use crate::testutil::tmp;
 use rbitcoin_primitives::Fk;
 use rbitcoin_store::store::Store;
 use rbitcoin_store::tx_table::{InputRecord, OutputRecord, TxRecord};
@@ -8,12 +9,6 @@ use std::path::Path;
 
 #[cfg(debug_assertions)]
 const SECTOR: usize = 512;
-
-fn tmp() -> std::path::PathBuf {
-    let p = rbitcoin_store::testutil::fresh_path("class-a-tail");
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
 
 fn coinbase(txid: [u8; 32]) -> (TxRecord, Vec<InputRecord>, Vec<OutputRecord>) {
     (
@@ -42,7 +37,7 @@ fn logical_of(path: &Path) -> u64 {
 /// stores that clamped length.
 #[test]
 fn a_stem_header_past_the_file_end_is_stored_clamped() {
-    let dir = tmp();
+    let dir = tmp("class-a-tail");
     {
         let s = Store::create_tiny(&dir).unwrap();
         let batch: Vec<_> = (1..=20u64).map(|i| coinbase([i as u8; 32])).collect();
@@ -132,7 +127,7 @@ fn torn(
 #[cfg(debug_assertions)]
 #[test]
 fn open_syncs_a_cut_class_a_tail_and_keeps_the_floor() {
-    let dir = tmp();
+    let dir = tmp("class-a-tail");
     let stems: Vec<_> = CLASS_A_STEMS.iter().map(|n| dir.join(n)).collect();
     let read = |dir: &Path| APPENDED.map(|n| std::fs::read(dir.join(n)).unwrap());
     let named = {
@@ -210,7 +205,7 @@ fn open_syncs_a_cut_class_a_tail_and_keeps_the_floor() {
         ("length only", |_, _| (false, true)),
     ];
     for (image, shape) in images {
-        let case = tmp();
+        let case = tmp("class-a-tail");
         rbitcoin_store::testutil::copy_store_tree(&dir, &case);
         for (k, name) in APPENDED.iter().enumerate() {
             let len = if shape(k, 0).0 {
@@ -262,7 +257,7 @@ const CLASS_A_STEMS: [&str; 16] = [
 /// not read: the image may be the only copy of a page. Open leaves it.
 #[test]
 fn open_refuses_a_leftover_pre_0_10_class_a_image() {
-    let dir = tmp();
+    let dir = tmp("class-a-tail");
     drop(Store::create_tiny(&dir).unwrap());
     let guard = dir.join("tear_guard");
     std::fs::create_dir_all(&guard).unwrap();
@@ -291,7 +286,7 @@ fn open_refuses_a_leftover_pre_0_10_class_a_image() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_panicking_append_releases_its_writer_count() {
-    let dir = tmp();
+    let dir = tmp("class-a-tail");
     let s = std::sync::Arc::new(Store::create_tiny(&dir).unwrap());
     rbitcoin_store::tx_table::set_after_bodies_for_test(Some(Box::new(|| {
         panic!("injected panic inside a Class A append");
@@ -324,7 +319,7 @@ fn a_panicking_append_releases_its_writer_count() {
 #[cfg(debug_assertions)]
 #[test]
 fn sync_refuses_a_failure_latched_before_the_writer_count() {
-    let dir = tmp();
+    let dir = tmp("class-a-tail");
     let s = Store::create_tiny(&dir).unwrap();
     s.put_tx_full_batch_indexed(&[coinbase([0x44u8; 32])], false)
         .unwrap();
