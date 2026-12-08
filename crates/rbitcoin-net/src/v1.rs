@@ -12,9 +12,9 @@ use crate::v2::{
     wait_v1_prefix_mismatch, write_v2_contents, write_v2_msg, CountRead, CountWrite, PrefixedRead,
     V2Reader, V2Writer, WireBytes,
 };
-use bitcoin::hashes::{sha256d, Hash};
 use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::Magic;
+use rbitcoin_primitives::sha256::sha256d;
 use std::future::Future;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -27,7 +27,7 @@ pub const V1_HEADER_LEN: usize = 24;
 const V1_OFFLOAD_LEN: usize = 64 * 1024;
 
 fn checksum(payload: &[u8]) -> [u8; 4] {
-    let h = sha256d::Hash::hash(payload).to_byte_array();
+    let h = sha256d(payload);
     [h[0], h[1], h[2], h[3]]
 }
 
