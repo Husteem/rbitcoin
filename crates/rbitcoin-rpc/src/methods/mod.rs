@@ -207,6 +207,15 @@ pub fn parse_hash32_display(hex: &str) -> Result<[u8; 32], Value> {
         .map_err(|e| rpc_error(ERR_INVALID_PARAMS, e.to_string()))
 }
 
+/// The node's consensus parameters, including operator overlays such as
+/// `--version-bits-params`, or the network defaults without a chain hub.
+pub(crate) fn ctx_params(ctx: &RpcContext) -> rbitcoin_consensus::ChainParams {
+    ctx.chain
+        .as_ref()
+        .map(|c| c.params.clone())
+        .unwrap_or_else(|| rbitcoin_consensus::ChainParams::for_network(ctx.network))
+}
+
 /// Core's `ConnectBlock` returns before adding the genesis coinbase output
 /// to the coins view, and its txindex skips height 0. The coin is never
 /// unspent and the tx is not an ordinary transaction.

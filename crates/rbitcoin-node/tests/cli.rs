@@ -2219,6 +2219,32 @@ fn test_bip94_from_argv_and_conf() {
     assert!(operator_usage().contains("--test bip94"));
 }
 
+/// Core `BlockAssembler` honours `-blockversion` only when the chain mines
+/// blocks on demand (regtest). Core ignores it elsewhere without a word;
+/// rbitcoin refuses to start, so a miner cannot stop signalling by a
+/// leftover flag.
+#[test]
+fn block_version_is_regtest_only() {
+    let regtest = ready_config(["rbitcoin-node", "--network=regtest", "--block-version=1337"]);
+    regtest.validate().unwrap();
+    assert_eq!(regtest.block_version, Some(1337));
+    for network in [
+        "--network=mainnet",
+        "--network=testnet",
+        "--network=testnet4",
+        "--network=testnet5",
+        "--network=signet",
+    ] {
+        let off = ready_config(["rbitcoin-node", network, "--block-version=1337"]);
+        let err = off.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("block-version is regtest only"),
+            "{network}: {err}"
+        );
+        ready_config(["rbitcoin-node", network]).validate().unwrap();
+    }
+}
+
 #[test]
 fn store_read_budget_formula_and_flag() {
     assert_eq!(store_read_budget(true, 4, None), 1);

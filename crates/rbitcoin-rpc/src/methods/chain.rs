@@ -278,7 +278,11 @@ pub fn signet_challenge_hex(ctx: &RpcContext) -> Option<String> {
 
 pub fn rpc_warnings(ctx: &RpcContext) -> Vec<String> {
     let who = ctx.peers.as_ref().and_then(|p| p.trust_peer_label());
-    let mut w = rbitcoin_net::versionbit_warning_strings(ctx.query.as_ref(), ctx.network);
+    let mut w = rbitcoin_net::versionbit_warning_strings(
+        ctx.query.as_ref(),
+        ctx.network,
+        &super::ctx_params(ctx),
+    );
     if !w.is_empty()
         && ctx
             .alert_fired
@@ -1893,11 +1897,7 @@ pub fn buried_deployments(params: &rbitcoin_consensus::ChainParams, at: u32) -> 
 
 pub fn getdeploymentinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["blockhash"])?;
-    let cp = ctx
-        .chain
-        .as_ref()
-        .map(|c| c.params.clone())
-        .unwrap_or_else(|| rbitcoin_consensus::ChainParams::for_network(ctx.network));
+    let cp = super::ctx_params(ctx);
     let block = match params.get(0, "blockhash").and_then(Value::as_str) {
         Some(hex) => stored_block_header(ctx, &parse_hash32_display(hex)?)?,
         None => {

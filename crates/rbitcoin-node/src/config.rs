@@ -605,7 +605,8 @@ pub struct NodeConfig {
     pub mock_time: Option<i64>,
     /// `--max-tip-age` seconds (`None` = 24h default on ChainHub).
     pub max_tip_age_secs: Option<u64>,
-    /// `--block-version` GBT override (`None` = default).
+    /// `--block-version` override of the generate and template version
+    /// (`None` = Core `ComputeBlockVersion`). Regtest only.
     pub block_version: Option<i32>,
     /// `--block-min-tx-fee` as BTC/kvB text (`None` = default 1 sat/kvB).
     pub block_min_tx_fee_btc: Option<String>,
@@ -971,6 +972,12 @@ impl NodeConfig {
             return Err(NodeError::Config(
                 "signet-block-time must be greater than zero".into(),
             ));
+        }
+        // Core `BlockAssembler` reads `-blockversion` only on regtest
+        // (`MineBlocksOnDemand`) and ignores it elsewhere. Refusing keeps a
+        // leftover flag from silently stopping a miner's signals.
+        if self.block_version.is_some() && self.network != Network::Regtest {
+            return Err(NodeError::Config("block-version is regtest only".into()));
         }
         if self.metrics && self.listen.health.is_none() {
             return Err(NodeError::Config("--metrics needs --health-listen".into()));

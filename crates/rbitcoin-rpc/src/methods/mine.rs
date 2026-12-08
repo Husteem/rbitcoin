@@ -686,7 +686,7 @@ pub(crate) fn getblocktemplate(ctx: &RpcContext, params: &RpcParams) -> Result<V
             return Err(rpc_error(ERR_CLIENT_NOT_CONNECTED, "Shutting down"));
         }
     }
-    let params = gbt_params(ctx);
+    let params = super::ctx_params(ctx);
     if params.signet_challenge.is_some() && !rules.contains(&"signet") {
         return Err(rpc_error(ERR_INVALID_PARAMETER, SIGNET_RULE_REQUIRED));
     }
@@ -885,13 +885,6 @@ fn next_block(
     })
 }
 
-fn gbt_params(ctx: &RpcContext) -> rbitcoin_consensus::ChainParams {
-    ctx.chain
-        .as_ref()
-        .map(|c| c.params.clone())
-        .unwrap_or_else(|| rbitcoin_consensus::ChainParams::for_network(ctx.network))
-}
-
 #[cfg(debug_assertions)]
 #[derive(Default)]
 struct GbtRenderWait {
@@ -1005,7 +998,7 @@ fn gbt_sketch(ctx: &RpcContext) -> Result<GbtSketch, Value> {
         .map(|m| m.template_updates() as u32)
         .unwrap_or(0);
     let next_h = tip_h.saturating_add(1);
-    let params = gbt_params(ctx);
+    let params = super::ctx_params(ctx);
     let pre_segwit = next_h < params.segwit_height();
     let legacy_scale = if pre_segwit { 4 } else { 1 };
     let deployments = ctx
@@ -1283,7 +1276,7 @@ pub fn getmininginfo(ctx: &RpcContext) -> Result<Value, Value> {
         let (tip, rec) = tip_header(ctx)?;
         #[cfg(debug_assertions)]
         at(MininginfoPoint::BeforeNext);
-        let next = next_block(ctx, &gbt_params(ctx), tip.0, rec.bits)?;
+        let next = next_block(ctx, &super::ctx_params(ctx), tip.0, rec.bits)?;
         let hashps = network_hash_ps(ctx, 120, i64::from(tip.0)).unwrap_or(0.0);
         #[cfg(debug_assertions)]
         at(MininginfoPoint::BeforeRecheck);
