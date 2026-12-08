@@ -819,9 +819,14 @@ pub fn init_empty_body(body: &TableFile) -> Result<AllocState, StoreError> {
 
 /// [`read_alloc_header`] at open. A bare header is a body that
 /// [`init_empty_body`] did not finish: no flush published a record in it,
-/// so it is set up empty again.
-fn open_alloc_header(body: &TableFile) -> Result<(AllocState, u16), StoreError> {
+/// so it is set up empty again. Under `scripthash.dirty` it may be an index
+/// write a crash cut instead, so it stays `Corrupt` and the store open
+/// rebuilds the index.
+fn open_alloc_header(dir: &Path, body: &TableFile) -> Result<(AllocState, u16), StoreError> {
     if body.logical_len() != FILE_HEADER_LEN as u64 {
+        return read_alloc_header(body);
+    }
+    if sh_dirty_marked(dir) {
         return read_alloc_header(body);
     }
     rbitcoin_log::warn!(
@@ -1479,7 +1484,7 @@ impl ScriptHashTable {
         for i in 0..n_shards {
             let f = TableFile::open(sh_shard_body_path(dir, i), TableKind::ScriptHash)?;
             sh_set_body_grow(&f);
-            let (state, v) = open_alloc_header(&f)?;
+            let (state, v) = open_alloc_header(dir, &f)?;
             if i == 0 {
                 alloc_ver = v;
             }
@@ -1488,7 +1493,7 @@ impl ScriptHashTable {
         }
         let ovf = TableFile::open(sh_ovf_body_path(dir), TableKind::ScriptHash)?;
         sh_set_body_grow(&ovf);
-        let (ost, _) = open_alloc_header(&ovf)?;
+        let (ost, _) = open_alloc_header(dir, &ovf)?;
         let ovf_body = Some(ovf);
         let ovf_alloc = Some(Mutex::new(ost));
         wipe_legacy_fullsize_overflow(dir)?;

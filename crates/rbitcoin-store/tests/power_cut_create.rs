@@ -10,7 +10,7 @@ use rbitcoin_store::store::Store;
 use rbitcoin_store::testutil::TempDir;
 use rbitcoin_store::StoreError;
 use std::io::{Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 fn tmp() -> TempDir {
     TempDir::labeled("power-cut-create").unwrap()
@@ -56,6 +56,19 @@ fn a_bare_shard_header_does_not_stop_the_store_open() {
     drop(Store::create_tiny(&dir).unwrap());
     bare_shard_and_ovf(&dir);
     Store::open_tiny(&dir).expect("store opens");
+}
+
+/// Under `scripthash.dirty` a bare header may be an index write a crash
+/// cut: open leaves it to the store's rebuild instead of setting it up.
+#[test]
+fn a_bare_shard_header_under_a_dirty_mark_is_rebuilt() {
+    let dir = tmp();
+    drop(Store::create_tiny(&dir).unwrap());
+    bare_shard_and_ovf(&dir);
+    std::fs::write(dir.join(rbitcoin_store::scripthash::SH_DIRTY_NAME), [1]).unwrap();
+    assert!(ScriptHashTable::open_tiny(&dir).is_err());
+    Store::open_tiny(&dir).expect("store opens");
+    assert!(rbitcoin_store::scripthash::sh_rebuild_marked(&dir));
 }
 
 /// Shard creation syncs the length that names the SHAL page, after the
@@ -113,7 +126,7 @@ fn a_zeroed_spent_ovf_after_a_checkpoint_refuses() {
 #[test]
 fn spent_ovf_create_syncs_its_header_and_directory() {
     let dir = tmp();
-    let ovf: PathBuf = dir.join(SPENT_OVF_NAME);
+    let ovf: std::path::PathBuf = dir.join(SPENT_OVF_NAME);
     rbitcoin_store::file::arm_sync_barrier_trace(std::slice::from_ref(&ovf));
     rbitcoin_store::file::arm_fsync_dir_trace();
     drop(SpenderTable::create(&dir).unwrap());

@@ -217,7 +217,15 @@ generation, its `.mlt`, and their directory are synced at create, before any
 mark can arm over them: the first insert keeps the length, so its mark does
 not image page 0, and a restore recreates a lost name from the images alone.
 `spent.ovf` appends past its durable length and publishes the length only at
-a spend checkpoint or flush, after the nodes are synced. A scripthash write, including an
+a spend checkpoint or flush, after the nodes are synced. Its header and
+directory entry are synced at create, before store `meta`. A `spent.ovf`
+whose header reads zero (cut before that sync, by an older build) is created
+again at open when no `spend_durable` marker exists: `spent.body` names a
+spender only through a checkpoint commit, which flushes `spent.ovf` first.
+With a marker, open refuses. A scripthash body is created with its alloc
+page synced, then its length synced; a body whose length is the bare header
+(cut between the two) is set up empty at open, unless `scripthash.dirty`
+is present, where open leaves it to the rebuild. A scripthash write, including an
 in-place slab and a head word, takes no mark: it runs under
 `scripthash.dirty`, and after a crash inside it a start with the index on
 refuses until the index is rebuilt. A `txstat` stamp

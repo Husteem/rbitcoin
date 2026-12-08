@@ -422,14 +422,12 @@ pub fn run_node(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     })
 }
 
-/// `RBITCOIN_SH_FORCE_REBUILD` with the index on: request the rebuild before
-/// the store opens, so open discards an index that does not decode instead
-/// of failing on it. The finished forced rebuild clears the request.
+/// `RBITCOIN_SH_FORCE_REBUILD`: request the rebuild before the store opens,
+/// so open discards an index that does not decode instead of failing on it.
+/// The store opens that index with or without `--sh-index`. The request is
+/// the persisted form of the flag; the finished rebuild clears it.
 fn request_forced_sh_rebuild(config: &NodeConfig) -> Result<(), NodeError> {
     if !config.sh_force_rebuild {
-        return Ok(());
-    }
-    if !config.shindex {
         return Ok(());
     }
     let store = config.store_layout().dir;
