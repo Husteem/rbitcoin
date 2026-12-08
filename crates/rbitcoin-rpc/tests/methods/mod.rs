@@ -4533,6 +4533,7 @@ fn submitpackage_plan_waits_on_the_armed_store_budget() {
     let rich_w = hash_hex_display(&rich.compute_wtxid().to_byte_array());
     ctx.query.set_api_read_budget(1);
     let budget = ctx.query.api_read_budget();
+    let probe = Arc::clone(&budget);
     let mp = Arc::clone(ctx.mempool.as_ref().unwrap());
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -4553,11 +4554,20 @@ fn submitpackage_plan_waits_on_the_armed_store_budget() {
                 .await
             },
         ));
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(
-            !admit.is_finished(),
-            "the package plan read the store while the only permit was held"
-        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while probe.waiting(ApiSurface::Esplora) == 0 {
+            assert!(
+                !admit.is_finished(),
+                "the package plan read the store while the only permit was held"
+            );
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the package plan never queued on the armed store budget"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(probe.waiting(ApiSurface::Esplora), 1);
+        assert!(!admit.is_finished());
         drop(hold);
         tokio::time::timeout(Duration::from_secs(5), admit)
             .await
