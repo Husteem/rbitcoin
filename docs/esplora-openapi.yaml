@@ -1017,8 +1017,23 @@ paths:
                       properties:
                         txid: { $ref: "#/components/schemas/Hash" }
                         other-wtxid: { $ref: "#/components/schemas/Hash" }
-                        vsize: { type: integer }
-                        fees: { type: object }
+                        vsize:
+                          type: integer
+                          description: Present on an admitted member. The sigop-adjusted weight divided by 4, rounded up.
+                        vsize_adjusted:
+                          type: integer
+                          description: Present with `vsize`, same value.
+                        vsize_bip141:
+                          type: integer
+                          description: Present with `vsize`. The BIP141 virtual size, without the sigop adjustment.
+                        fees:
+                          type: object
+                          description: Present with `vsize`. A member that was already in the mempool carries only `base`.
+                          required: [base]
+                          properties:
+                            base: { type: number, description: BTC }
+                            effective-feerate: { type: number, description: BTC/kvB }
+                            effective-includes: { type: array, items: { $ref: "#/components/schemas/Hash" }, description: wtxids the effective feerate was computed over }
                         error: { type: string, description: Present when this member was not admitted }
                   replaced-transactions: { type: array, items: { $ref: "#/components/schemas/Hash" } }
         "400": { $ref: "#/components/responses/BadRequest" }
