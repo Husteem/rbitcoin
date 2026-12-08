@@ -681,6 +681,26 @@ fn a_put_failing_after_the_body_length_keeps_the_old_tip_readable() {
     assert!(on_disk > old_len, "the rollback shortened the body header");
 }
 
+/// A truncate to no slots whose cut fails poisons the pair, so a put
+/// refuses until reopen fits the two lengths.
+#[test]
+#[cfg(debug_assertions)]
+fn a_failed_truncate_to_empty_refuses_the_next_put() {
+    let dir = tmp_dir();
+    let t = SpTweaksTable::create(&dir, Height(0)).unwrap();
+    put_heights(&t, 2);
+    {
+        let inner = t.inner.lock().unwrap();
+        let body = &inner.segs[0].body;
+        rbitcoin_store::io_handle::arm_fail_flush(body.io_handle(), 1);
+    }
+    assert!(t.truncate_through_tip(None).is_err());
+    assert!(matches!(
+        t.put_block(t.next_height(), &[None]),
+        Err(StoreError::Rejected(_))
+    ));
+}
+
 /// A new table's `meta` and its two directories are durable before the
 /// first put can return. A put syncs only the segment files and their own
 /// directories.

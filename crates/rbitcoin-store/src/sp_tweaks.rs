@@ -816,9 +816,7 @@ impl SpTweaksTable {
         }
         if keep == 0 {
             let first = &mut inner.segs[0];
-            first.idx.set_logical_len(FILE_HEADER_LEN as u64)?;
-            first.body.set_logical_len(FILE_HEADER_LEN as u64)?;
-            first.n_slots = 0;
+            first.cut_to(0, SLOT, FILE_HEADER_LEN as u64)?;
             first.first_slot = 0;
             self.dirs.drop_after(&mut inner.segs, 1);
             return Ok(());

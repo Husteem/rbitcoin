@@ -1034,11 +1034,13 @@ fn a_damaged_slot_offset_fails_the_read() {
 #[test]
 fn a_damaged_slot_does_not_move_the_truncate_cut() {
     // (slot, field, value): the kept slot's len past the body, then the cut
-    // slot's off past the body and inside the kept record.
+    // slot's off past the body, inside the kept record, and between the
+    // kept record's end and the body end.
     for (ix, at, v) in [
         (0u64, 4u64, PAST_BODY),
         (1, 0, PAST_BODY),
         (1, 0, HDR as u32),
+        (1, 0, HDR as u32 + 5),
     ] {
         let dir = tmp_dir();
         put_range(&BlockFilterTable::open_or_create(&dir).unwrap(), 0, 3);
