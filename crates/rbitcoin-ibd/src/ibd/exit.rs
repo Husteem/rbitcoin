@@ -223,12 +223,14 @@ fn has_unqueried_taller_peer(st: &IbdWorkState, tip_h: u32) -> bool {
 /// exit.
 ///
 /// At genesis only a live peer whose chain is genesis alone ends IBD (a fresh
-/// regtest), so peer death at height 0 is not success. Headers have answered
-/// empty, no live peer taller than genesis is still unqueried, the proven
-/// walk stands at genesis, and genesis meets the `--min-chain-work` floor.
-/// Live peers decide, not `max_peer_height`, which keeps the height of a
-/// peer that has since disconnected. The floor is checked here: a network
-/// with a floor and no milestone anchor (Testnet4) proves a walk at genesis.
+/// regtest), so peer death at height 0 is not success. Header sync has
+/// latched, every live peer has answered headers empty or been retired from
+/// the walk ([`super::header_walk::genesis_peer_unconfirmed`] asks each one),
+/// the proven walk stands at genesis, and genesis meets the
+/// `--min-chain-work` floor. Live peers decide, not `max_peer_height`, which
+/// keeps the height of a peer that has since disconnected. The floor is
+/// checked here: a network with a floor and no milestone anchor (Testnet4)
+/// proves a walk at genesis.
 #[inline]
 pub fn ibd_caught_up(st: &IbdWorkState, tip_h: u32) -> bool {
     if best_chain_remainder(st, tip_h) {
@@ -237,7 +239,7 @@ pub fn ibd_caught_up(st: &IbdWorkState, tip_h: u32) -> bool {
     if tip_h == 0 {
         return st.headers_done
             && st.slots.iter().any(|s| s.alive)
-            && !has_unqueried_taller_peer(st, 0)
+            && !super::header_walk::genesis_peer_unconfirmed(st)
             && super::header_walk::headers_complete(st, 0)
             && st
                 .min_chain_work
