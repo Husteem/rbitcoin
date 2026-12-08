@@ -192,9 +192,19 @@ fn read_spill_rows_skips_empty_or_unretained() {
     let fk = q.block_tx_fks(Height(0)).unwrap()[0];
     q.set_prune_seqsigwit(true).unwrap();
     q.set_pruneheight(Some(Height(0))).unwrap();
+    // No keep file exists: a missing file also yields an empty map. The
+    // trace is what shows the retention guard never opened it.
+    #[cfg(debug_assertions)]
+    rbitcoin_query::arm_spill_read_trace();
     assert!(
         q.read_spill_rows(0, &[(fk, 1)]).unwrap().is_empty(),
         "a pruned unpinned height is not read"
+    );
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        rbitcoin_query::take_spill_reads(),
+        0,
+        "a pruned unpinned height must not open the keep file"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
