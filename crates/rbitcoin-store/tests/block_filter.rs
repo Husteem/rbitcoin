@@ -1001,3 +1001,49 @@ fn block_filter_short_meta_and_truncate_keep() {
         Err(StoreError::Corrupt(_))
     ));
 }
+
+/// Damage an idx slot field below the newest rows, as bit rot would.
+fn poke_slot(dir: &Path, slot_ix: u64, field_at: u64, v: u32) {
+    let idx = BlockFilterTable::seg_dirs(dir).idx_path(0);
+    let mut f = fs::OpenOptions::new().write(true).open(idx).unwrap();
+    f.seek(SeekFrom::Start(HDR + slot_ix * SLOT + field_at))
+        .unwrap();
+    f.write_all(&v.to_le_bytes()).unwrap();
+}
+
+const PAST_BODY: u32 = 16 << 20;
+
+/// A damaged `off` below the newest rows is a `Corrupt` read, not a panic
+/// or a span sized from it (issue 2364).
+#[test]
+fn a_damaged_slot_offset_fails_the_read() {
+    let dir = tmp_dir();
+    put_range(&BlockFilterTable::open_or_create(&dir).unwrap(), 0, 3);
+    poke_slot(&dir, 0, 0, PAST_BODY);
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    assert!(matches!(
+        t.filters(Height(0), Height(3)),
+        Err(StoreError::Corrupt(_))
+    ));
+    assert_eq!(t.filter(Height(2)).unwrap().unwrap().0, vec![2u8; 5]);
+}
+
+/// A truncate whose cut or kept slot is damaged neither grows the body nor
+/// moves the next append past it, and keeps exactly the slots asked for.
+#[test]
+fn a_damaged_slot_does_not_move_the_truncate_cut() {
+    // (slot, field): the kept slot's len, then the cut slot's off.
+    for (ix, at) in [(0u64, 4u64), (1, 0)] {
+        let dir = tmp_dir();
+        put_range(&BlockFilterTable::open_or_create(&dir).unwrap(), 0, 3);
+        poke_slot(&dir, ix, at, PAST_BODY);
+        let t = BlockFilterTable::open_or_create(&dir).unwrap();
+        t.truncate_through(Some(Height(0))).unwrap();
+        assert_eq!(t.next_height(), Height(1), "slot {ix}");
+        put_range(&t, 1, 1);
+        let body = BlockFilterTable::seg_dirs(&dir).body_path(0);
+        let len = fs::metadata(&body).unwrap().len();
+        assert!(len < u64::from(PAST_BODY), "slot {ix}: body grew to {len}");
+        assert_eq!(t.filter(Height(1)).unwrap().unwrap().0, vec![1u8; 4]);
+    }
+}

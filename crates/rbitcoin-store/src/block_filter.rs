@@ -426,15 +426,18 @@ impl BlockFilterTable {
         for (si, rows) in groups {
             let lo = u64::from(rows[0].off);
             let hi = rows[rows.len() - 1].end();
+            // Slots below the newest are not checked at open: a damaged one
+            // must fail this read before it sizes the span.
+            if ![HDR, lo, hi, inner.segs[si].last_record_end()].is_sorted() {
+                return Err(StoreError::Corrupt("blockfilter slot outside the body"));
+            }
             let mut span = vec![0u8; (hi - lo) as usize];
             inner.segs[si].body.read_at(lo, &mut span)?;
             for r in rows {
-                let at = (u64::from(r.off) - lo) as usize;
-                let bytes = span
-                    .get(at..at + r.len as usize)
-                    .ok_or(StoreError::Corrupt(
-                        "invariant: blockfilter slot outside span",
-                    ))?;
+                let bytes = u64::from(r.off)
+                    .checked_sub(lo)
+                    .and_then(|at| span.get(at as usize..at as usize + r.len as usize))
+                    .ok_or(StoreError::Corrupt("blockfilter slot outside the body"))?;
                 out.push((bytes.to_vec(), r.slot));
             }
         }
@@ -658,14 +661,20 @@ impl BlockFilterTable {
         let seg = &mut inner.segs[si];
         let local_keep = keep - seg.first_slot;
         if local_keep < seg.n_slots {
-            let body_end = u64::from(read_rows(seg, local_keep, 1)?[0].off);
+            let cut = u64::from(read_rows(seg, local_keep, 1)?[0].off);
+            let kept_end = match local_keep.checked_sub(1) {
+                None => HDR,
+                Some(last) => read_rows(seg, last, 1)?[0].end(),
+            };
+            let body_end = seg.cut_inside_body(&[cut, kept_end], "blockfilter");
             seg.idx.set_logical_len(HDR + local_keep * SLOT)?;
             seg.idx.flush()?;
             seg.body.set_logical_len(body_end)?;
             seg.body.flush()?;
             seg.n_slots = local_keep;
         }
-        inner.tail_end = seg_end(&inner.segs[si])?;
+        let seg = &inner.segs[si];
+        inner.tail_end = seg.cut_inside_body(&[seg_end(seg)?], "blockfilter");
         self.dirs.drop_after(&mut inner.segs, si + 1);
         Ok(())
     }

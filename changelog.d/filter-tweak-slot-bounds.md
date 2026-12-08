@@ -1,0 +1,13 @@
+Fixed
+
+- **A damaged block-filter or silent-payments idx slot no longer panics a
+  read or grows the body by gigabytes.** Open checks only the newest slots,
+  so a damaged slot further down stayed published. `getcfilters` over it
+  could panic or allocate a span sized from the bad offset, and the next
+  reorg's truncate grew `blockfilter.body` or the sp_tweaks body to the bad
+  offset (about 4.5 GiB of real disk) and moved the next append there. A
+  read over a slot outside the body now fails with `Corrupt`. A truncate or
+  the startup fit of the last sp_tweaks record now cuts at the first of the
+  cut slot's start, the kept slot's end, and the body end that lies inside
+  the body, logs a warning, and still keeps exactly the slots asked for
+  (#2364).

@@ -503,6 +503,9 @@ impl SpTweaksTable {
             }
             let run = left.min(seg.n_slots - local);
             let (starts, end) = Self::read_offs_run(seg, local, run)?;
+            if end > seg.last_record_end() {
+                return Err(StoreError::Corrupt("sp_tweaks off past body"));
+            }
             let body_start = u64::from(*starts.first().unwrap_or(&0));
             if end < body_start {
                 return Err(StoreError::Corrupt("sp_tweaks off order"));
@@ -770,10 +773,11 @@ impl SpTweaksTable {
                 Ok(TrimLast::Cut)
             }
             None => {
+                let cut = seg.cut_inside_body(&[off], "sp_tweaks");
                 seg.idx
                     .set_logical_len(FILE_HEADER_LEN as u64 + last * SLOT)?;
                 seg.idx.flush()?;
-                seg.body.set_logical_len(off.max(FILE_HEADER_LEN as u64))?;
+                seg.body.set_logical_len(cut)?;
                 seg.body.flush()?;
                 seg.n_slots = last;
                 Ok(TrimLast::Dropped)
@@ -822,13 +826,12 @@ impl SpTweaksTable {
         };
         let local_keep = last_keep - inner.segs[si].first_slot + 1;
         if local_keep < inner.segs[si].n_slots {
-            let new_body = u64::from(Self::read_off(&inner.segs[si], local_keep)?);
-            inner.segs[si]
-                .idx
+            let seg = &inner.segs[si];
+            let new_body =
+                seg.cut_inside_body(&[u64::from(Self::read_off(seg, local_keep)?)], "sp_tweaks");
+            seg.idx
                 .set_logical_len(FILE_HEADER_LEN as u64 + local_keep * SLOT)?;
-            inner.segs[si]
-                .body
-                .set_logical_len(new_body.max(FILE_HEADER_LEN as u64))?;
+            seg.body.set_logical_len(new_body)?;
             inner.segs[si].n_slots = local_keep;
         }
         self.dirs.drop_after(&mut inner.segs, si + 1);

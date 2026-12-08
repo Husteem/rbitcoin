@@ -26,6 +26,26 @@ impl SegPair {
     pub fn last_record_end(&self) -> u64 {
         self.read_end.unwrap_or_else(|| self.body.logical_len())
     }
+
+    /// The first of `picks` inside the body (header end through body end),
+    /// else the body end. A truncate takes its body cut and next append
+    /// point from idx slots below the newest, which open does not check: a
+    /// damaged one must not grow the body or move the append past it.
+    pub(crate) fn cut_inside_body(&self, picks: &[u64], table: &str) -> u64 {
+        let end = self.body.logical_len();
+        let cut = picks
+            .iter()
+            .copied()
+            .find(|p| (FILE_HEADER_LEN as u64..=end).contains(p))
+            .unwrap_or(end);
+        if picks.first() != Some(&cut) {
+            rbitcoin_log::warn!(
+                "store: {table} idx slot outside the body (picks={picks:?} body_end={end}); \
+                 cutting at {cut}"
+            );
+        }
+        cut
+    }
 }
 
 pub struct SegDirs {
