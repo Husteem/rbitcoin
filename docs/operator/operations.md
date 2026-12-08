@@ -146,7 +146,7 @@ Clean smoke:
 | `--seed-node HOST` | `seed_node=` | extra seeds (repeatable) |
 | `--mock-time UNIX` | `mock_time=` | unset — wall clock; `0` allowed |
 | `--max-tip-age SECS` | `max_tip_age=` | unset — hub relay-inhibited age (default 24h) |
-| `--block-version N` | `block_version=` | unset — generate/template version overlay |
+| `--block-version N` | `block_version=` | unset — regtest only: the version of `generate*` blocks and templates in place of Core `ComputeBlockVersion`. Other networks refuse to start with it (Core ignores `-blockversion` there) |
 | `--block-min-tx-fee BTC` | `block_min_tx_fee=` | unset — template min tx fee; garbage/negatives fail start |
 | `--bytes-per-sigop N` | `bytes_per_sigop=` | 20 — policy size is `max(weight, sigops*N)/4` for feerate; `0` disables |
 | `--block-reserved-sigops N` | `block_reserved_sigops=` | 400 — sigop budget held for coinbase/template overhead; admission and template selection allow a running cost of exactly 80_000 and reject one that would pass it; range 0–80000 |
