@@ -1691,6 +1691,9 @@ pub async fn ibd_cancellable(
         hub.tip_height(),
         t_teardown.elapsed()
     );
+    if let Some(msg) = halt_err {
+        return Err(NetError::Consensus(msg));
+    }
     if let Some(readers) = tip_readers {
         // Tip-follow replaces an aborted reader gate on recoverable errors.
         // Prove the drain even on those exits before permitting that handoff.
@@ -1702,13 +1705,10 @@ pub async fn ibd_cancellable(
             if !drained {
                 return Err(NetError::IbdUndrained);
             }
-            if halt_err.is_none() && give_up.is_none() {
+            if give_up.is_none() {
                 readers.finish();
             }
         }
-    }
-    if let Some(msg) = halt_err {
-        return Err(NetError::Consensus(msg));
     }
     if let Some(msg) = give_up {
         return Err(NetError::Protocol(msg));
