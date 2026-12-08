@@ -563,20 +563,36 @@ async fn stale_interval_fires_alongside_faster_perf_tick() {
 
 #[test]
 fn catch_up_ok_genesis_zero_accepts_is_incomplete() {
-    assert_eq!(catch_up_after_ok(0, 0, false), CatchUp::Incomplete);
-    assert_eq!(catch_up_after_ok(3, 3, true), CatchUp::Incomplete);
+    assert_eq!(catch_up_after_ok(0, false, 0, false), CatchUp::Incomplete);
+    assert_eq!(catch_up_after_ok(3, false, 3, true), CatchUp::Incomplete);
+}
+
+/// IBD that caught up at genesis (a peer whose chain is genesis alone) is
+/// complete with or without `--connect`; cancelled, it is not.
+#[test]
+fn catch_up_ok_caught_up_at_genesis_is_complete() {
+    let done = catch_up_after_ok(0, true, 0, false);
+    assert_eq!(
+        done,
+        CatchUp::Complete {
+            dial_failed_all: false
+        }
+    );
+    assert_eq!(catch_up_with_connect(done, false, false, 0), done);
+    assert_eq!(catch_up_with_connect(done, true, false, 0), done);
+    assert_eq!(catch_up_after_ok(0, true, 0, true), CatchUp::Incomplete);
 }
 
 #[test]
 fn catch_up_ok_with_blocks_is_complete() {
     assert_eq!(
-        catch_up_after_ok(3, 3, false),
+        catch_up_after_ok(3, false, 3, false),
         CatchUp::Complete {
             dial_failed_all: false
         }
     );
     assert_eq!(
-        catch_up_after_ok(0, 1, false),
+        catch_up_after_ok(0, false, 1, false),
         CatchUp::Complete {
             dial_failed_all: false
         }

@@ -224,8 +224,10 @@ fn has_unqueried_taller_peer(st: &IbdWorkState, tip_h: u32) -> bool {
 ///
 /// At genesis only a live peer whose chain is genesis alone ends IBD (a fresh
 /// regtest), so peer death at height 0 is not success. That peer advertises
-/// height 0 and has answered headers empty, and the proven walk stands at
-/// genesis, which a network with a minimum-work floor never reaches there.
+/// height 0 and has answered headers empty, the proven walk stands at
+/// genesis, and genesis meets the `-minimumchainwork` floor. The floor is
+/// checked here: a network with a floor and no milestone anchor (Testnet4)
+/// proves a walk at genesis.
 #[inline]
 pub fn ibd_caught_up(st: &IbdWorkState, tip_h: u32) -> bool {
     if best_chain_remainder(st, tip_h) {
@@ -235,7 +237,10 @@ pub fn ibd_caught_up(st: &IbdWorkState, tip_h: u32) -> bool {
         return st.headers_done
             && st.max_peer_height == 0
             && st.slots.iter().any(|s| s.alive)
-            && super::header_walk::headers_complete(st, 0);
+            && super::header_walk::headers_complete(st, 0)
+            && st
+                .min_chain_work
+                .is_none_or(|floor| st.header_walk.tip_work() >= floor);
     }
     if super::header_walk::headers_complete(st, tip_h) {
         return true;

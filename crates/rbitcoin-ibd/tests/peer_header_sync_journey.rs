@@ -1553,3 +1553,58 @@ fn three_quiet_peers_relatch_headers_done_after_reset() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// One live peer whose chain is genesis alone, and the walk installed at
+/// genesis. With no milestone anchor the walk is proven there on every
+/// network; IBD ends only when genesis meets the `-minimumchainwork` floor.
+fn genesis_peer_walk(
+    label: &str,
+    params: rbitcoin_consensus::ChainParams,
+    floor: Option<[u8; 32]>,
+) -> (rbitcoin_query::testutil::TempDir, IbdWorkState) {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
+    let hub = rbitcoin_net::chain::ChainHub::new(q, params, rbitcoin_consensus::Milestone::NONE);
+    hub.ensure_genesis().unwrap();
+    hub.set_minimum_chain_work(floor);
+    assert_eq!(hub.tip_height(), Some(0));
+    assert!(hub.milestone.anchor.is_none());
+    let (s0, _rx) = slot(0, 0);
+    let mut st = IbdWorkState::new(vec![s0], hub.tip_hash(), hub.tip_height());
+    plant_origin(&mut st, &hub);
+    // The peer advertised height 0 and answered getheaders empty.
+    st.headers_done = true;
+    assert!(st.header_walk.origin && st.header_walk.proven);
+    assert_eq!(st.header_walk.tip_height(), 0);
+    (dir, st)
+}
+
+#[test]
+fn genesis_peer_ends_ibd_on_regtest() {
+    use rbitcoin_ibd::ibd::exit::ibd_caught_up;
+    let (_dir, st) = genesis_peer_walk(
+        "genesis-peer-regtest",
+        rbitcoin_consensus::ChainParams::regtest(),
+        rbitcoin_consensus::params::default_min_chain_work_be(
+            rbitcoin_primitives::Network::Regtest,
+        ),
+    );
+    assert!(ibd_caught_up(&st, 0));
+}
+
+/// Testnet4 has a minimum-work floor and no milestone anchor, so the walk at
+/// genesis is proven, yet genesis is below the floor and IBD goes on.
+#[test]
+fn genesis_peer_below_the_testnet4_floor_holds_ibd() {
+    use rbitcoin_ibd::ibd::exit::ibd_caught_up;
+    let floor = rbitcoin_consensus::params::default_min_chain_work_be(
+        rbitcoin_primitives::Network::Testnet4,
+    );
+    assert!(floor.is_some());
+    let (_dir, st) = genesis_peer_walk(
+        "genesis-peer-testnet4",
+        rbitcoin_consensus::ChainParams::testnet4(),
+        floor,
+    );
+    assert_eq!(st.min_chain_work, floor);
+    assert!(!ibd_caught_up(&st, 0));
+}

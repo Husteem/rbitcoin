@@ -3030,6 +3030,7 @@ pub fn remember_milestone(tip: &mut WalkTip, hub: &ChainHub) {
 
 #[doc(hidden)]
 pub fn publish_work(st: &mut IbdWorkState, hub: &ChainHub) {
+    st.min_chain_work = hub.min_chain_work_floor();
     publish_header_tip(st, hub);
     if below_floor(hub, &st.header_walk.tip_work()) {
         st.header_walk.proven = false;
