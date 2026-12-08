@@ -190,6 +190,25 @@ struct InstalledLead {
     bytes_left: Option<u64>,
 }
 
+/// Rewinds can overlap across load, scripts and write. A tip read needs
+/// both ends of its queue scan in the same interval between handoffs.
+#[derive(Default)]
+struct TipReadState {
+    handoffs: usize,
+    generation: u64,
+    writer_failed: bool,
+}
+
+struct RetryHandoff<'a>(&'a std::sync::Mutex<TipReadState>);
+
+impl Drop for RetryHandoff<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.lock().unwrap();
+        state.handoffs -= 1;
+        state.generation += 1;
+    }
+}
+
 /// Shared feed of tip-extension **readiness** for the dedicated confirm engine.
 ///
 /// **Sole intake:** peer/rehydrate enqueues wire into the **body queue**, then
@@ -202,6 +221,7 @@ struct InstalledLead {
 /// them — otherwise offer re-notes tip+1 every main-loop tick and lookup
 /// re-claims the same batch (duplicate work).
 pub struct ConfirmFeed {
+    tip_reads: std::sync::Mutex<TipReadState>,
     pub inner: std::sync::Mutex<ConfirmFeedInner>,
     pub cv: std::sync::Condvar,
     pub stop: AtomicBool,
@@ -289,6 +309,7 @@ pub fn hold_active(now_ms: u64, until_ms: u64) -> bool {
 impl ConfirmFeed {
     pub fn new() -> Self {
         Self {
+            tip_reads: Default::default(),
             inner: std::sync::Mutex::new(ConfirmFeedInner {
                 ready: std::collections::BTreeMap::new(),
                 inflight: std::collections::HashSet::new(),
@@ -311,6 +332,31 @@ impl ConfirmFeed {
             lead_bounds_dirty: AtomicBool::new(false),
             lead_byte_short: AtomicBool::new(false),
         }
+    }
+
+    fn retry_handoff(&self) -> RetryHandoff<'_> {
+        self.tip_reads.lock().unwrap().handoffs += 1;
+        RetryHandoff(&self.tip_reads)
+    }
+
+    fn fail_writer(&self) {
+        self.tip_reads.lock().unwrap().writer_failed = true;
+    }
+
+    fn tip_read_generation(&self) -> Option<u64> {
+        let state = self.tip_reads.lock().unwrap();
+        (state.handoffs == 0 && !state.writer_failed).then_some(state.generation)
+    }
+
+    /// Never hold a feed lock while scanning the body queue. A complete
+    /// rewind and reinsert between that scan and the claim check also
+    /// invalidates the observation.
+    #[doc(hidden)]
+    pub fn tip_read_idle(&self, check: impl FnOnce() -> bool) -> bool {
+        let Some(before) = self.tip_read_generation() else {
+            return false;
+        };
+        check() && self.tip_read_generation() == Some(before)
     }
 
     /// `hash` left the queue as a lone consensus-invalid body and was not
@@ -875,6 +921,7 @@ pub fn requeue_on_uring_recover(
     wave: &[(u32, BlockHash, &bitcoin::Block)],
 ) {
     hub.query.uring_recover_or_abort(reason);
+    let _handoff = feed.retry_handoff();
     feed.finish(wave.iter().map(|&(h, _, _)| h));
     rearm_after_reject(hub, feed, ConfirmRejectClass::EngineFault, wave);
 }
@@ -1006,6 +1053,7 @@ pub fn rearm_after_reject(
     if class == ConfirmRejectClass::Cancelled {
         return false;
     }
+    let _handoff = feed.retry_handoff();
     let retried = class.isolate_if_batched(wave.len()) == ConfirmRejectClass::Cascade;
     let requeue = retried || class == ConfirmRejectClass::EngineFault;
     let prepared = if requeue {
@@ -1134,6 +1182,7 @@ pub fn load_fail_rewind_wave(
     let fault = class == ConfirmRejectClass::EngineFault;
     let drop_head = wave.len() == 1 && !fault && class != ConfirmRejectClass::Cascade;
     let prepared = prepare_offer_back(hub, wave[usize::from(drop_head)..].iter().copied());
+    let _handoff = feed.retry_handoff();
     lookup_ahead.clear_all(hub);
     feed.finish(std::iter::once(first_h));
     feed.clear(hub.tip_height().unwrap_or(0));
@@ -1709,6 +1758,9 @@ pub fn confirm_row_is_ready(
 /// guard, and none holds it across a channel send or recv.
 #[derive(Debug, Default)]
 pub struct ConfirmQueueDepths {
+    /// The lookup handle joins the pipeline indirectly. A panic or error
+    /// in the writer must not satisfy an RPC read during shutdown.
+    pub(super) writer_joined: AtomicBool,
     counts: std::sync::Mutex<QueueCounts>,
 }
 
@@ -2193,11 +2245,17 @@ fn finish_archived_clear(query: &rbitcoin_query::Query, clear: ArchivedBodyClear
     let _ = clear.reply.send(result);
 }
 
-struct ConfirmWriteDetach<'a>(&'a rbitcoin_query::Query);
+struct ConfirmWriteDetach<'a> {
+    query: &'a rbitcoin_query::Query,
+    feed: &'a ConfirmFeed,
+}
 
 impl Drop for ConfirmWriteDetach<'_> {
     fn drop(&mut self) {
-        self.0.detach_confirm_write();
+        if std::thread::panicking() {
+            self.feed.fail_writer();
+        }
+        self.query.detach_confirm_write();
     }
 }
 
@@ -2427,7 +2485,7 @@ pub fn spawn_confirm_engine(
             move || {
             info!("ibd: confirm write on dedicated OS thread");
             let stats = hub_wb.query.confirm_stats_arc();
-            let _detach = ConfirmWriteDetach(&hub_wb.query);
+            let _detach = ConfirmWriteDetach { query: &hub_wb.query, feed: &feed_wb };
             // Non-contig leftover already note_write_recv'd; write it next iter.
             let mut leftover: Option<rbitcoin_query::ScriptOkBatch> = None;
             let mut pending_clear: Option<ArchivedBodyClear> = None;
@@ -2493,6 +2551,8 @@ pub fn spawn_confirm_engine(
                     .fetch_add(unheld as u64, Ordering::Relaxed);
                 confirm_thr_stats::add_write_recv_wait(&stats, t_recv.elapsed());
                 if confirm_stage_stopping(feed_wb.stopped(), hub_wb.query.confirm_cancelled()) {
+                    // The writer already received a batch it will not commit.
+                    feed_wb.fail_writer();
                     break;
                 }
                 publish_confirm_progress(&hub_wb.query);
@@ -2525,6 +2585,8 @@ pub fn spawn_confirm_engine(
                     Ok(h) => h,
                     Err(e) => {
                         warn!("ibd: confirm write {e}");
+                        // Publish failure before the last claim can disappear.
+                        feed_wb.fail_writer();
                         feed_wb.finish_claim(heights_hashes.iter().map(|(h, _)| *h), batch_epoch);
                         break;
                     }
@@ -2565,6 +2627,7 @@ pub fn spawn_confirm_engine(
                                 })
                                 .is_err()
                             {
+                                feed_wb.fail_writer();
                                 feed_wb.finish_claim(heights_hashes.iter().map(|(h, _)| *h), batch_epoch);
                                 return;
                             }
@@ -2580,6 +2643,7 @@ pub fn spawn_confirm_engine(
                         let mut err = e;
                         let msg = err.to_string();
                         if confirm_stage_stopping(feed_wb.stopped(), err.is_cancelled()) {
+                            feed_wb.fail_writer();
                             info!("ibd: confirm write aborted: {msg}");
                             break;
                         }
@@ -2627,6 +2691,7 @@ pub fn spawn_confirm_engine(
                                                 })
                                                 .is_err()
                                             {
+                                                feed_wb.fail_writer();
                                                 feed_wb.finish_claim(
                                                     heights_hashes.iter().map(|(hh, _)| *hh),
                                                     batch_epoch,
@@ -2707,6 +2772,7 @@ pub fn spawn_confirm_engine(
                             );
                             continue;
                         }
+                        let _handoff = feed_wb.retry_handoff();
                         feed_wb.finish_claim(heights_hashes.iter().map(|(h, _)| *h), batch_epoch);
                         loop_stats_wb
                             .confirm_reject_stops
@@ -2830,6 +2896,7 @@ pub fn spawn_confirm_engine(
                         .first()
                         .map(|(h, raw)| (*h, BlockHash::from_byte_array(*raw)))
                         .unwrap_or((meta.first_h, BlockHash::from_byte_array([0u8; 32])));
+                    let _handoff = feed_sc.retry_handoff();
                     feed_sc.finish_claim(meta.heights_hashes.iter().map(|(h, _)| *h), meta.epoch);
                     for d in dropped {
                         feed_sc.finish_claim(d.heights_hashes.iter().map(|(h, _)| *h), d.epoch);
@@ -2856,7 +2923,9 @@ pub fn spawn_confirm_engine(
                 || confirm_stage_stopping(feed_sc.stopped(), hub_sc.query.confirm_cancelled()),
             );
             drop(write_tx);
-            let _ = write_thr.join();
+            let clean =
+                write_thr.join().is_ok() && !feed_sc.tip_reads.lock().unwrap().writer_failed;
+            q_sc.writer_joined.store(clean, Ordering::Release);
             info!("ibd: confirm scripts exit");
         })
         .expect("spawn ibd-confirm");
@@ -2925,6 +2994,7 @@ pub fn spawn_confirm_engine(
                     // Clear the stale claim and its reservation before the
                     // bodies are selectable again. A reoffered height must
                     // charge the lead when lookup takes it anew.
+                    let _handoff = feed_load.retry_handoff();
                     feed_load.finish_stale_plan(
                         lb.items.iter().map(|(h, _, _)| *h),
                         Some(claim_epoch),
@@ -3319,6 +3389,7 @@ pub fn spawn_confirm_engine(
                     continue;
                 }
                 if hub.query.take_disconnect(&mut disco_seen).is_some() {
+                    let _handoff = feed.retry_handoff();
                     hub.query.set_lookup_taken_hi(None);
                 }
                 let t_sel = Instant::now();

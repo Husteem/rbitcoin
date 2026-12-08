@@ -1836,6 +1836,24 @@ fn env_flags_take_one_true_zero_or_false() {
     }
 }
 
+#[test]
+fn rpc_tip_waits_for_received_mode_preserves_the_lane_wait() {
+    let env = env_of(&[("RBITCOIN_RPC_WAIT_TIP_IDLE", "received")]).unwrap();
+    let Ok(OperatorArgs::Ready { config, .. }) = operator_config_from_args(["rbitcoin-node"], &env)
+    else {
+        panic!("expected assembled config");
+    };
+    assert!(config.rpc.wait_tip_idle);
+    assert!(config.rpc.wait_received_blocks);
+    for value in ["1", "true", "0", "false", ""] {
+        assert!(
+            !env_of(&[("RBITCOIN_RPC_WAIT_TIP_IDLE", value)])
+                .unwrap()
+                .rpc_wait_received_blocks
+        );
+    }
+}
+
 /// `RBITCOIN_SH_AUTO_REBUILD` defaults on. Unset or empty keeps that, `0` or
 /// `false` turns it off, `1` or `true` is explicit on, and any other text
 /// (`off`, `no`) stops the start like every other flag.

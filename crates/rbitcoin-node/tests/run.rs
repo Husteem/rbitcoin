@@ -613,16 +613,55 @@ fn empty_targets_stay_open_until_a_dialable_address_exists() {
 
 #[test]
 fn catch_up_err_with_tip_indexes_dials_failed() {
+    let shutdown = Shutdown::new();
+    let err = rbitcoin_net::NetError::Disconnected;
     assert_eq!(
-        catch_up_after_err(10, true, false),
+        catch_up_after_err(&err, 10, true, &shutdown),
         CatchUp::Complete {
             dial_failed_all: true
         }
     );
     assert!(CatchUp::complete_dial_failed().dial_failed_all());
-    assert_eq!(catch_up_after_err(10, false, false), CatchUp::Incomplete);
-    assert_eq!(catch_up_after_err(0, true, false), CatchUp::Incomplete);
-    assert_eq!(catch_up_after_err(10, true, true), CatchUp::Incomplete);
+    assert_eq!(
+        catch_up_after_err(&err, 10, false, &shutdown),
+        CatchUp::Incomplete
+    );
+    assert_eq!(
+        catch_up_after_err(&err, 0, true, &shutdown),
+        CatchUp::Incomplete
+    );
+    assert!(!shutdown.requested());
+    shutdown.request();
+    assert_eq!(
+        catch_up_after_err(&err, 10, true, &shutdown),
+        CatchUp::Incomplete
+    );
+    shutdown.result().unwrap();
+}
+
+#[test]
+fn received_drain_failure_cannot_use_indexed_or_pinned_follow() {
+    let err = rbitcoin_net::NetError::IbdUndrained;
+    for tip in [0, 10] {
+        let shutdown = Shutdown::new();
+        let catch_up = catch_up_after_err(&err, tip, true, &shutdown);
+        assert_eq!(catch_up, CatchUp::Incomplete);
+        assert_eq!(
+            catch_up_with_connect(catch_up, true, shutdown.requested(), tip),
+            CatchUp::Incomplete
+        );
+        assert!(shutdown.requested());
+        assert!(shutdown.result().is_err());
+    }
+
+    // A cooperative stop racing teardown keeps its normal exit status.
+    let shutdown = Shutdown::new();
+    shutdown.request();
+    assert_eq!(
+        catch_up_after_err(&err, 10, true, &shutdown),
+        CatchUp::Incomplete
+    );
+    shutdown.result().unwrap();
 }
 
 #[test]

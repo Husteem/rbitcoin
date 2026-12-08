@@ -3641,6 +3641,122 @@ fn engine_with_blocks(
     }
 }
 
+#[test]
+fn rpc_tip_read_fails_when_a_writer_cannot_extract_its_headers() {
+    use rbitcoin_ibd::ibd::{received_tip_idle, state::IbdWorkState};
+    use std::time::{Duration, Instant};
+
+    let e = engine_with_blocks("tip-read-writer", 0, |_| (None, 0, None));
+    let mut st = IbdWorkState::new(vec![], e.hub.tip_hash(), e.hub.tip_height());
+    st.confirm_feed = Some(Arc::clone(&e.feed));
+    let hash = BlockHash::from_byte_array([1; 32]);
+    st.record_height(hash, 1);
+    e.feed.inner.lock().unwrap().inflight.insert(1);
+    crate::send_incomplete_batch(&e.hub.query, hash, e.feed.epoch());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while e.hub.query.confirm_write_attached() {
+        assert!(Instant::now() < deadline, "writer did not detach");
+        std::thread::yield_now();
+    }
+    let live = received_tip_idle(&st, &e.hub);
+    stop_confirm_engine(&e.feed, e.engine);
+    assert!(!e.feed.holds(1));
+    assert_eq!(e.hub.tip_height(), Some(0));
+    assert!(!live, "writer failed before the coordinator stopped");
+    assert!(!received_tip_idle(&st, &e.hub), "writer failed before join");
+    drop(e.hub);
+}
+
+#[test]
+fn rpc_tip_read_stays_busy_between_rewind_and_reoffer_after_pending_expires() {
+    use rbitcoin_consensus::mine_empty_regtest;
+    use rbitcoin_ibd::ibd::confirm::{load_fail_rewind_wave, LoadAheadState};
+    use rbitcoin_ibd::ibd::{received_tip_idle, state::IbdWorkState};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tip-read-retry");
+    hub.ensure_genesis().unwrap();
+    let mut st = IbdWorkState::new(vec![], hub.tip_hash(), hub.tip_height());
+    let feed = Arc::new(ConfirmFeed::new());
+    st.confirm_feed = Some(Arc::clone(&feed));
+    let first = mine_empty_regtest(hub.tip_hash().unwrap(), 1_600_000_000, 1);
+    let second = mine_empty_regtest(first.block_hash(), 1_600_000_600, 2);
+    let wave = [
+        (1, first.block_hash(), &first, None),
+        (2, second.block_hash(), &second, None),
+    ];
+    for &(h, hash, _, _) in &wave {
+        st.record_height(hash, h);
+        st.body.mark_pending(hash);
+        feed.inner.lock().unwrap().inflight.insert(h);
+    }
+    assert_eq!(
+        st.body
+            .expire_stale_pending_if(Duration::ZERO, |_| true)
+            .len(),
+        2
+    );
+    hub.query.set_lookup_taken_hi(Some(2));
+    assert!(!received_tip_idle(&st, &hub));
+    // Pause the actual retry at its queue insert, after the lookup mark fell.
+    let idle = std::thread::scope(|scope| {
+        let queue = hub.query.block_queue.lock().unwrap();
+        scope.spawn(|| {
+            load_fail_rewind_wave(
+                &feed,
+                &hub,
+                &mut LoadAheadState::new(&hub),
+                1,
+                ConfirmRejectClass::Cascade,
+                &wave,
+            );
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while hub.query.lookup_taken_hi() != Some(0) {
+            assert!(Instant::now() < deadline, "lookup did not rewind");
+            std::thread::yield_now();
+        }
+        assert_eq!(feed.size_snap().1, 0);
+        let (tx, rx) = mpsc::channel();
+        let (st, hub) = (&st, &hub);
+        scope.spawn(move || tx.send(received_tip_idle(st, hub)).ok());
+        let idle = rx.recv_timeout(Duration::from_secs(2));
+        drop(queue);
+        idle
+    });
+    assert_eq!(idle, Ok(false), "a retry owns the bodies outside the queue");
+    assert!(!received_tip_idle(&st, &hub), "both bodies requeued");
+}
+
+#[test]
+fn rpc_tip_read_rechecks_a_reoffer_that_completed_during_the_queue_scan() {
+    use rbitcoin_consensus::mine_empty_regtest;
+    use rbitcoin_ibd::ibd::confirm::rearm_after_reject;
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tip-read-scan");
+    hub.ensure_genesis().unwrap();
+    let feed = ConfirmFeed::new();
+    let block = mine_empty_regtest(hub.tip_hash().unwrap(), 1_600_000_000, 1);
+    hub.query.set_lookup_taken_hi(Some(1));
+    // An empty scan and a later empty claim set can straddle a full retry.
+    let idle = feed.tip_read_idle(|| {
+        assert!(!hub.query.block_queue_has_height(1));
+        assert!(rearm_after_reject(
+            &hub,
+            &feed,
+            ConfirmRejectClass::Cascade,
+            &[(1, block.block_hash(), &block)],
+        ));
+        assert!(!hub.query.lookup_already_taken(1));
+        assert_eq!(feed.size_snap().1, 0);
+        true
+    });
+    assert!(hub.query.block_queue_has_height(1));
+    assert!(!idle, "the scan missed the newly queued body");
+    assert!(feed.tip_read_idle(|| true), "a fresh scan can proceed");
+}
+
 fn stop_confirm_engine(feed: &ConfirmFeed, engine: std::thread::JoinHandle<()>) {
     feed.request_stop();
     feed.notify();

@@ -3002,6 +3002,229 @@ fn ibd_mutated_body_is_refetched_not_blacklisted() {
     rig.finish();
 }
 
+#[tokio::test]
+async fn rpc_tip_waits_for_received_blocks_except_connected_duplicates() {
+    use bitcoin::consensus::encode::serialize;
+    use rbitcoin_consensus::mine_empty_regtest;
+    use rbitcoin_ibd::ibd::{close_received_bodies, peer_io::PeerEvent};
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tip-read-duplicate");
+    let hub = std::sync::Arc::new(hub);
+    hub.ensure_genesis().unwrap();
+    let genesis = hub.tip_hash().unwrap();
+    let connected = mine_empty_regtest(genesis, 1_600_000_000, 1);
+    hub.accept_block(connected.clone()).unwrap();
+    let pending = mine_empty_regtest(connected.block_hash(), 1_600_000_600, 2);
+    let sibling = mine_empty_regtest(genesis, 1_600_000_001, 1);
+    hub.cache.push_best(1, sibling.clone());
+    assert!(hub.is_connected(&connected.block_hash()));
+    assert!(hub.has_block(&sibling.block_hash()));
+    assert!(!hub.is_connected(&sibling.block_hash()));
+    assert!(!hub.is_connected(&pending.block_hash()));
+
+    // Another peer already connected the first copy. Its duplicate cannot
+    // hide a later unconnected frame, even one in the RAM cache.
+    for extra in [Some(&pending), Some(&sibling), None] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for block in std::iter::once(&connected).chain(extra) {
+            tx.send(PeerEvent::BlockFramed {
+                peer: 2,
+                hash: block.block_hash(),
+                payload: serialize(block),
+            })
+            .unwrap();
+        }
+        assert_eq!(close_received_bodies(&mut rx, &hub).await, extra.is_none());
+        assert!(tx.is_closed());
+    }
+}
+
+#[tokio::test]
+async fn rpc_tip_waits_for_received_blocks_but_ignores_disconnect_notices_at_shutdown() {
+    use rbitcoin_ibd::ibd::{close_received_bodies, peer_io::PeerEvent};
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tip-read-shutdown");
+    let hub = std::sync::Arc::new(hub);
+    for pending in [false, true] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(PeerEvent::Dead {
+            peer: 1,
+            reason: "eof".into(),
+        })
+        .unwrap();
+        tx.send(PeerEvent::NotFound {
+            peer: 1,
+            hashes: vec![h(1)],
+        })
+        .unwrap();
+        if pending {
+            tx.send(PeerEvent::BlockFramed {
+                peer: 1,
+                hash: h(2),
+                payload: vec![0; 80],
+            })
+            .unwrap();
+        }
+        assert_eq!(close_received_bodies(&mut rx, &hub).await, !pending);
+        assert!(tx.is_closed());
+    }
+}
+
+#[test]
+fn rpc_tip_waits_for_received_disconnect_in_flight_at_close() {
+    use rbitcoin_ibd::ibd::{close_received_bodies, peer_io::PeerEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tip-read-close");
+    let hub = std::sync::Arc::new(hub);
+    // Race close against a peer that has started sending a disconnect.
+    // Either side may win. Neither outcome leaves an unprocessed block.
+    let (send, peers) = std::sync::mpsc::sync_channel::<UnboundedSender<PeerEvent>>(0);
+    let started = AtomicUsize::new(0);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for (n, tx) in peers.into_iter().enumerate() {
+                let notice = PeerEvent::Dead {
+                    peer: 1,
+                    reason: String::new(),
+                };
+                started.store(n + 1, Ordering::Release);
+                let _ = tx.send(notice);
+            }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        rt.block_on(async {
+            for n in 1..=4096 {
+                let (tx, mut rx) = unbounded_channel();
+                send.send(tx).unwrap();
+                while started.load(Ordering::Acquire) < n {
+                    assert!(std::time::Instant::now() < deadline, "sender stalled");
+                    std::hint::spin_loop();
+                }
+                assert!(
+                    close_received_bodies(&mut rx, &hub).await,
+                    "disconnect cancelled a tip read"
+                );
+            }
+        });
+        drop(send);
+    });
+}
+
+#[test]
+fn rpc_tip_waits_for_received_bodies_across_a_gap_and_a_reject() {
+    use rbitcoin_ibd::ibd::received_tip_idle;
+
+    let mut rig = WireRig::new("rpc-ibd-reject", 1);
+    let blocks = rig.valid_blocks_then_bad(1, nonfinal_coinbase);
+    rig.plant(&[&blocks[0], &blocks[1]]);
+    assert!(received_tip_idle(&rig.st, &rig.hub), "headers alone");
+    rig.give(&blocks[1]);
+    assert!(!received_tip_idle(&rig.st, &rig.hub), "child arrived first");
+    rig.st
+        .body
+        .expire_stale_pending_if(std::time::Duration::ZERO, |_| true);
+    assert!(
+        !received_tip_idle(&rig.st, &rig.hub),
+        "queued child outlived its pending marker"
+    );
+    rig.give(&blocks[0]);
+    assert!(!received_tip_idle(&rig.st, &rig.hub), "before lookup");
+    rig.start_engine();
+    let bad = blocks[1].block_hash();
+    rig.pump(
+        |_, hash| {
+            blocks
+                .iter()
+                .find(|b| b.block_hash() == hash)
+                .unwrap()
+                .clone()
+        },
+        |st, _, _| st.body.is_rejected(&bad),
+    );
+    assert_eq!(rig.hub.tip_hash(), Some(blocks[0].block_hash()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !received_tip_idle(&rig.st, &rig.hub) {
+        assert!(std::time::Instant::now() < deadline, "rejected child");
+        std::thread::yield_now();
+    }
+    rig.finish();
+}
+
+#[test]
+fn rpc_tip_waits_for_received_block_while_relay_is_already_enabled() {
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
+
+    let mut rig = WireRig::new("rpc-ibd-tip", 1);
+    let hub = Arc::clone(&rig.hub);
+    hub.set_max_tip_age_secs(1 << 62);
+    hub.enable_rpc_wait_received_blocks();
+    assert!(!hub.in_ibd());
+    let readers = hub.register_ibd_tip_readers().unwrap();
+    let blocks = rig.valid_blocks_then_bad(1, |_, _| {});
+    let block = &blocks[0];
+    rig.plant(&[block, &blocks[1]]);
+    rig.start_engine();
+    let commit = hub.query.lock_tip_commit().expect("hold the writer");
+    rig.give(block);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !rig.feed.holds(rig.t + 1) {
+        assert!(
+            Instant::now() < deadline,
+            "the writer never claimed the body"
+        );
+        std::thread::yield_now();
+    }
+    let (tx, rx) = mpsc::channel();
+    let reader = Arc::clone(&hub);
+    let read = std::thread::spawn(move || {
+        reader
+            .wait_received_tip_for_rpc(Duration::from_secs(20))
+            .unwrap();
+        tx.send(reader.tip_hash()).unwrap();
+    });
+    // Wait for registration so a slow reader cannot make a broken wait pass.
+    assert!(!rbitcoin_ibd::ibd::received_tip_idle(&rig.st, &hub));
+    let mut registered = false;
+    while !registered {
+        assert!(Instant::now() < deadline, "reader did not register");
+        readers.release_if_idle(|| {
+            registered = true;
+            rbitcoin_ibd::ibd::received_tip_idle(&rig.st, &hub)
+        });
+        std::thread::yield_now();
+    }
+    assert!(rx.try_recv().is_err());
+    drop(commit);
+    rig.pump_opt(
+        |_, _| None,
+        |st, _, _| !st.body.is_pending(&block.block_hash()),
+    );
+    while !read.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "reader remained blocked after commit"
+        );
+        readers.release_if_idle(|| rbitcoin_ibd::ibd::received_tip_idle(&rig.st, &hub));
+        std::thread::yield_now();
+    }
+    let tip = rx.try_recv();
+    drop(readers);
+    read.join().unwrap();
+    drop(hub);
+    rig.finish();
+    assert_eq!(
+        tip.unwrap(),
+        Some(block.block_hash()),
+        "RPC returned the pre-commit tip"
+    );
+}
+
 /// Every body the confirm write takes still carries its decoded-heap
 /// charge: load hands each batch's charges on, so `owned.heap.decoded`
 /// meters the script and write queues too.

@@ -6,6 +6,7 @@
 
 use crate::cache::BlockCache;
 use crate::error::NetError;
+use arc_swap::ArcSwap;
 use bitcoin::block::Header;
 use bitcoin::hashes::Hash;
 use bitcoin::{
@@ -818,6 +819,120 @@ fn connect_error_to_net(e: rbitcoin_query::ConfirmError, hash: BlockHash, height
     }
 }
 
+#[derive(Default)]
+enum IbdTipPhase {
+    #[default]
+    Idle,
+    Active(Vec<std::sync::Weak<TipRead>>),
+    Aborted,
+}
+
+#[derive(Default)]
+struct IbdTipGate {
+    phase: ArcSwap<IbdTipPhase>,
+    requested: Notify,
+}
+
+#[derive(Default)]
+struct TipRead {
+    drained: std::sync::OnceLock<bool>,
+    ready: Notify,
+    blocking: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl TipRead {
+    fn complete(&self, drained: bool) {
+        if self.drained.set(drained).is_ok() {
+            self.ready.notify_one();
+            if let Some(tx) = &self.blocking {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    fn result(&self) -> Result<(), NetError> {
+        match self.drained.get() {
+            Some(true) => Ok(()),
+            Some(false) => Err(NetError::Cancelled),
+            None => Err(NetError::Timeout),
+        }
+    }
+}
+
+/// The coordinator holds only a weak reference. Disconnect and timeout
+/// retire a read without taking a lock or waiting for an ongoing scan.
+pub struct IbdTipWait {
+    gate: Arc<IbdTipGate>,
+    read: Arc<TipRead>,
+}
+
+impl IbdTipWait {
+    pub async fn wait(self, timeout: std::time::Duration) -> Result<(), NetError> {
+        self.gate.requested.notify_one();
+        // Each read has its own notification. A completion before this
+        // future starts leaves a permit for its first poll.
+        let _ = tokio::time::timeout(timeout, self.read.ready.notified()).await;
+        self.read.result()
+    }
+}
+
+/// The IBD coordinator owns this guard through confirm writer shutdown.
+pub struct IbdTipReaders {
+    gate: Arc<IbdTipGate>,
+    drained: bool,
+}
+
+impl IbdTipReaders {
+    /// Only successful teardown after the writer has joined can satisfy
+    /// reads that arrived during shutdown. All other exits cancel them.
+    pub fn finish(mut self) {
+        self.drained = true;
+    }
+
+    /// Wake the coordinator without waiting for its next housekeeping tick.
+    pub async fn requested(&self) {
+        self.gate.requested.notified().await;
+    }
+
+    /// Only readers registered before this particular scan can use it.
+    /// Registration publishes a new list without waiting for the scan.
+    pub fn release_if_idle(&self, idle: impl FnOnce() -> bool) {
+        let snapshot = self.gate.phase.load_full();
+        let IbdTipPhase::Active(readers) = &*snapshot else {
+            return;
+        };
+        let pending = || {
+            readers
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .filter(|read| read.drained.get().is_none())
+        };
+        if pending().next().is_some() && idle() {
+            for read in pending() {
+                read.complete(true);
+            }
+        }
+    }
+}
+
+impl Drop for IbdTipReaders {
+    fn drop(&mut self) {
+        let terminal = if self.drained {
+            IbdTipPhase::Idle
+        } else {
+            IbdTipPhase::Aborted
+        };
+        // The swap closes registration and includes every read that won
+        // the race with teardown, even if it has not started waiting yet.
+        let last = self.gate.phase.swap(Arc::new(terminal));
+        if let IbdTipPhase::Active(readers) = &*last {
+            for read in readers.iter().filter_map(std::sync::Weak::upgrade) {
+                read.complete(self.drained);
+            }
+        }
+    }
+}
+
 /// Thread-safe chain façade used by peer sessions.
 pub struct ChainHub {
     pub query: Arc<Query>,
@@ -878,6 +993,7 @@ pub struct ChainHub {
     pub prefill_compact: AtomicBool,
     /// See [`Self::set_rpc_wait_tip_idle`].
     pub rpc_wait_tip_idle: AtomicBool,
+    ibd_tip_readers: std::sync::OnceLock<ArcSwap<IbdTipGate>>,
     pub prefill_plan: std::sync::Mutex<Option<crate::compact::PrefillPlan>>,
     /// Block hashes we already issued getdata for (any peer).
     pub asked_blocks: Arc<AskedBlocks>,
@@ -1098,6 +1214,7 @@ impl ChainHub {
             max_tip_age_secs: AtomicU64::new(DEFAULT_MAX_TIP_AGE_SECS),
             prefill_compact: AtomicBool::new(false),
             rpc_wait_tip_idle: AtomicBool::new(false),
+            ibd_tip_readers: Default::default(),
             script_phase: AtomicBool::new(false),
             prefill_plan: std::sync::Mutex::new(None),
             asked_blocks: Arc::default(),
@@ -1208,15 +1325,104 @@ impl ChainHub {
         self.prefill_compact.load(Ordering::Relaxed)
     }
 
-    /// [`Self::wait_tip_stable_for_rpc`] waits until the tip-accept lane is
-    /// empty, not just the running job (the node's `RBITCOIN_RPC_WAIT_TIP_IDLE`;
-    /// Core functional `sync_blocks`). Off by default.
+    /// Wait for the entire tip-accept lane on tip reads. Off by default.
     pub fn set_rpc_wait_tip_idle(&self, on: bool) {
         self.rpc_wait_tip_idle.store(on, Ordering::Relaxed);
     }
 
     pub fn rpc_wait_tip_idle(&self) -> bool {
         self.rpc_wait_tip_idle.load(Ordering::Relaxed)
+    }
+
+    /// Peer-sync needs both writers. Enable before starting the coordinator.
+    pub fn enable_rpc_wait_received_blocks(&self) {
+        self.set_rpc_wait_tip_idle(true);
+        self.ibd_tip_readers.get_or_init(Default::default);
+    }
+
+    /// Received-mode tip calls can wait on the independent IBD writer.
+    pub fn rpc_wait_received_blocks(&self) -> bool {
+        self.ibd_tip_readers.get().is_some()
+    }
+
+    /// Tip-follow may resume after a clean, recoverable abort. Old readers
+    /// keep their original result even when a new session starts immediately.
+    pub fn resume_rpc_tip_reads_for_follow(&self) {
+        let Some(current) = self.ibd_tip_readers.get() else {
+            return;
+        };
+        let gate = current.load_full();
+        if matches!(**gate.phase.load(), IbdTipPhase::Aborted) {
+            current.compare_and_swap(&gate, Arc::default());
+        }
+    }
+
+    pub fn register_ibd_tip_readers(&self) -> Option<IbdTipReaders> {
+        let current = self.ibd_tip_readers.get()?;
+        let gate = Arc::new(IbdTipGate {
+            phase: ArcSwap::from_pointee(IbdTipPhase::Active(Vec::new())),
+            requested: Notify::new(),
+        });
+        current.store(Arc::clone(&gate));
+        Some(IbdTipReaders {
+            gate,
+            drained: false,
+        })
+    }
+
+    /// Snapshot the current session before HTTP admission.
+    pub fn pending_ibd_tip_read(&self) -> Result<Option<IbdTipWait>, NetError> {
+        self.register_tip_read(None)
+    }
+
+    fn register_tip_read(
+        &self,
+        blocking: Option<std::sync::mpsc::Sender<()>>,
+    ) -> Result<Option<IbdTipWait>, NetError> {
+        let Some(current) = self.ibd_tip_readers.get() else {
+            return Ok(None);
+        };
+        let gate = current.load_full();
+        let read = Arc::new(TipRead {
+            blocking,
+            ..TipRead::default()
+        });
+        loop {
+            let snapshot = gate.phase.load_full();
+            let readers = match &*snapshot {
+                IbdTipPhase::Aborted => return Err(NetError::Cancelled),
+                IbdTipPhase::Idle => return Ok(None),
+                IbdTipPhase::Active(readers) => readers,
+            };
+            // Keep only live, unacknowledged requests. A new list cannot
+            // join an idle decision already in progress on the previous one.
+            let mut next: Vec<_> = readers
+                .iter()
+                .filter(|r| r.upgrade().is_some_and(|r| r.drained.get().is_none()))
+                .cloned()
+                .collect();
+            next.push(Arc::downgrade(&read));
+            let previous = gate
+                .phase
+                .compare_and_swap(&snapshot, Arc::new(IbdTipPhase::Active(next)));
+            if Arc::ptr_eq(&previous, &snapshot) {
+                return Ok(Some(IbdTipWait { gate, read }));
+            }
+        }
+    }
+
+    /// Synchronous dispatch outside the HTTP request task.
+    pub fn wait_received_tip_for_rpc(&self, timeout: std::time::Duration) -> Result<(), NetError> {
+        if self.rpc_wait_received_blocks() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if let Some(wait) = self.register_tip_read(Some(tx))? {
+                wait.gate.requested.notify_one();
+                let _ = rx.recv_timeout(timeout);
+                wait.read.result()?;
+            }
+        }
+        self.wait_tip_stable_for_rpc();
+        Ok(())
     }
 
     pub fn remember_cmpct_prefill(&self, hash: BlockHash, prev: BlockHash, indexes: Vec<usize>) {

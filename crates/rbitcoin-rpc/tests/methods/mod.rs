@@ -2026,6 +2026,58 @@ fn getmempoolentry_vsize_ceils_weight() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn rpc_tip_waits_for_received_work_and_fails_closed_on_abort() {
+    let (ctx, _dir, hub) = ctx_regtest_hub();
+    assert!(hub.register_ibd_tip_readers().is_none());
+    hub.set_rpc_wait_tip_idle(true);
+    assert!(hub.register_ibd_tip_readers().is_none(), "lane-only mode");
+    hub.enable_rpc_wait_received_blocks();
+    hub.set_max_tip_age_secs(1 << 62);
+    assert!(!hub.in_ibd());
+    let ctx = Arc::new(ctx);
+    for method in ["getblockcount", "getbestblockhash"] {
+        let readers = hub.register_ibd_tip_readers().unwrap();
+        let rpc = Arc::clone(&ctx);
+        let read = std::thread::spawn(move || dispatch(&rpc, method, vec![]));
+        tokio::time::timeout(Duration::from_secs(5), readers.requested())
+            .await
+            .expect("RPC did not wait for IBD");
+        hub.resume_rpc_tip_reads_for_follow();
+        readers.release_if_idle(|| false);
+        assert!(!read.is_finished());
+        drop(readers);
+        assert!(
+            dispatch(&ctx, method, vec![]).is_err(),
+            "a read just after abort must also fail"
+        );
+        hub.resume_rpc_tip_reads_for_follow();
+        assert!(
+            read.join().unwrap().is_err(),
+            "a reader from the aborted session must still fail"
+        );
+        assert!(
+            dispatch(&ctx, method, vec![]).is_ok(),
+            "fresh tip-follow reads must recover without a new IBD session"
+        );
+        let readers = hub.register_ibd_tip_readers().unwrap();
+        let rpc = Arc::clone(&ctx);
+        let read = std::thread::spawn(move || dispatch(&rpc, method, vec![]));
+        tokio::time::timeout(Duration::from_secs(5), readers.requested())
+            .await
+            .expect("second RPC did not wait for IBD");
+        readers.finish();
+        assert!(read.join().unwrap().is_ok(), "clean IBD shutdown");
+        assert!(dispatch(&ctx, method, vec![]).is_ok(), "after IBD");
+    }
+    let _readers = hub.register_ibd_tip_readers().unwrap();
+    assert!(matches!(
+        hub.wait_received_tip_for_rpc(Duration::ZERO),
+        Err(rbitcoin_net::error::NetError::Timeout)
+    ));
+}
+
 fn ctx_regtest_hub() -> (RpcContext, TempDir, Arc<rbitcoin_net::ChainHub>) {
     ctx_regtest_hub_with_weight(300_000_000)
 }
@@ -9455,6 +9507,9 @@ fn http_request_task_methods_mine_and_accept_a_package() {
         cookie: None,
         work_queue: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
         scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        received_tip_waits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+            rbitcoin_rpc::server::RPC_MAX_CONNECTIONS,
+        )),
         rest_queue: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
         rest_reply_bytes: rbitcoin_rpc::server::ReplyBytes::new(
             rbitcoin_rpc::server::REST_REPLY_BYTES,
@@ -9611,6 +9666,9 @@ fn http_request_task_methods_mine_and_accept_a_package() {
                 cookie: None,
                 work_queue: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
                 scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+                received_tip_waits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                    rbitcoin_rpc::server::RPC_MAX_CONNECTIONS,
+                )),
                 rest_queue: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
                 rest_reply_bytes: rbitcoin_rpc::server::ReplyBytes::new(
                     rbitcoin_rpc::server::REST_REPLY_BYTES,

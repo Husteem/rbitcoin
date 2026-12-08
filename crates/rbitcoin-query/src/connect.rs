@@ -1540,8 +1540,11 @@ impl Query {
         let _ = self.on_load_pack();
         if let Some(new_tip) = self.tip_height() {
             let (_, rec) = self
-                .header_at_height(new_tip)?
-                .ok_or(StoreError::Corrupt("disconnect left a tip with no header"))?;
+                .header_at_height(new_tip)
+                .and_then(|row| {
+                    row.ok_or(StoreError::Corrupt("disconnect left a tip with no header"))
+                })
+                .inspect_err(|_| self.clear_published_tip())?;
             self.publish_confirmed_tip(new_tip.0, rec.hash);
             let _ = self.ensure_height_by_hash_index(new_tip);
         } else {

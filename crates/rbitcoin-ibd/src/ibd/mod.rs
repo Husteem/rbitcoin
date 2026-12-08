@@ -130,6 +130,84 @@ pub fn run_due_hygiene(st: &mut IbdWorkState, cadence: &mut IbdLoopCadence, now:
     }
 }
 
+/// A late peer can send a second copy after another peer's block connected.
+/// Only the active chain proves that a residual body needs no more work.
+#[doc(hidden)]
+pub async fn close_received_bodies(
+    rx: &mut mpsc::UnboundedReceiver<PeerEvent>,
+    hub: &Arc<ChainHub>,
+) -> bool {
+    rx.close();
+    let mut late = Vec::new();
+    // A sender can have reserved its slot without publishing the event yet.
+    // Only recv returning None proves every send that beat close has finished.
+    while let Some(event) = rx.recv().await {
+        match event {
+            PeerEvent::Dead { .. } | PeerEvent::NotFound { .. } => {}
+            PeerEvent::BlockFramed { hash, .. } => late.push(hash),
+            _ => return false,
+        }
+    }
+    if late.is_empty() {
+        return true;
+    }
+    // The published height index takes a read lock. Check it off the reactor.
+    let hub = Arc::clone(hub);
+    tokio::task::spawn_blocking(move || {
+        let _region = rbitcoin_net::BlockingRegion::enter();
+        late.iter().all(|hash| hub.is_connected(hash))
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// A tip read after a pong covers received bodies. Headers and outstanding
+/// getdata alone cannot hold it up, including at genesis or after a rejection.
+#[doc(hidden)]
+pub fn received_tip_idle(st: &IbdWorkState, hub: &ChainHub) -> bool {
+    match &st.confirm_feed {
+        Some(feed) => feed.tip_read_idle(|| received_tip_idle_snapshot(st, hub)),
+        None => received_tip_idle_snapshot(st, hub),
+    }
+}
+
+fn received_tip_idle_snapshot(st: &IbdWorkState, hub: &ChainHub) -> bool {
+    use bitcoin::hashes::Hash as _;
+    if st.halt.is_some() {
+        return false;
+    }
+    let next = hub.tip_height().unwrap_or(0).saturating_add(1);
+    if st.body.pending_hashes().any(|hash| {
+        st.hash_height
+            .get(hash)
+            .is_some_and(|&h| h >= next && st.is_on_path(hash, h))
+    }) {
+        return false;
+    }
+    // A pending marker can expire for re-download while its body is still
+    // queued behind a gap. Check the queue before claims that consume it.
+    if hub
+        .query
+        .block_queue_hashes_in_span(next, u32::MAX)
+        .into_iter()
+        .any(|(h, raw)| st.is_on_path(&bitcoin::BlockHash::from_byte_array(raw), h))
+        || st
+            .confirm_feed
+            .as_ref()
+            .is_some_and(|feed| feed.size_snap().1 != 0)
+    {
+        return false;
+    }
+    let Some(hash) = st.height_to_hash.get(&next) else {
+        return true;
+    };
+    !hub.query.lookup_already_taken(next)
+        && !st
+            .confirm_feed
+            .as_ref()
+            .is_some_and(|feed| feed.dropped_body(hash))
+}
+
 /// Coordinator hold of `shared`. The flag drops with the guard.
 struct HeldShared<'a> {
     guard: MutexGuard<'a, state::IbdWorkState>,
@@ -812,6 +890,7 @@ pub async fn ibd_outcome_cancellable(
     tip_rate_tracker.push(Instant::now(), start_tip);
     let window = cfg.window;
 
+    let tip_readers = hub.register_ibd_tip_readers();
     let mut st = IbdWorkState::new(initial_slots, hub.tip_hash(), hub.tip_height());
     for hash in hub.invalid_blocks() {
         st.reorg
@@ -1058,6 +1137,12 @@ pub async fn ibd_outcome_cancellable(
                 Some(confirm_feed.as_ref()),
             )? {
                 break;
+            }
+
+            if let Some(readers) = &tip_readers {
+                readers.release_if_idle(|| {
+                    !cancelled() && body_rx.is_empty() && received_tip_idle(st, &hub)
+                });
             }
 
             // Soft-cap `ordered_set` (not deque ghosts). Bypass only when the path is dense
@@ -1523,6 +1608,11 @@ pub async fn ibd_outcome_cancellable(
                     Some(confirm_feed.as_ref()),
                 );
             }
+            _ = async {
+                if let Some(readers) = &tip_readers {
+                    readers.requested().await;
+                }
+            }, if tip_readers.is_some() => {}
             _ = &mut tick => {
                 if cancelled() {
                     warn!("ibd: cancel requested — stopping IBD");
@@ -1616,19 +1706,16 @@ pub async fn ibd_outcome_cancellable(
         "ibd: waiting for confirm engine to stop ({:?})…",
         t_teardown.elapsed()
     );
-    let confirm_join = tokio::task::spawn_blocking(move || {
-        let _ = confirm_engine.join();
-    });
-    let mut confirm_join = confirm_join;
-    loop {
+    let mut confirm_join = tokio::task::spawn_blocking(move || confirm_engine.join().is_ok());
+    let engine_joined = loop {
         match tokio::time::timeout(Duration::from_secs(5), &mut confirm_join).await {
-            Ok(Ok(())) => {
+            Ok(Ok(joined)) => {
                 info!("ibd: confirm engine stopped ({:?})", t_teardown.elapsed());
-                break;
+                break joined;
             }
             Ok(Err(e)) => {
                 warn!("ibd: confirm join task: {e}");
-                break;
+                break false;
             }
             Err(_) => {
                 warn!(
@@ -1637,7 +1724,7 @@ pub async fn ibd_outcome_cancellable(
                 );
             }
         }
-    }
+    };
 
     let n = accepted.load(Ordering::SeqCst);
     info!(
@@ -1647,6 +1734,22 @@ pub async fn ibd_outcome_cancellable(
     );
     if let Some(msg) = halt_err {
         return Err(NetError::Consensus(msg));
+    }
+    if let Some(readers) = tip_readers {
+        // Tip-follow replaces an aborted reader gate on recoverable errors.
+        // Prove the drain even on those exits before permitting that handoff.
+        let drained = engine_joined
+            && confirm_queues.writer_joined.load(Ordering::Acquire)
+            && close_received_bodies(&mut body_rx, &hub).await
+            && received_tip_idle(&HeldShared::lock(&shared), &hub);
+        if !cancelled() {
+            if !drained {
+                return Err(NetError::IbdUndrained);
+            }
+            if give_up.is_none() {
+                readers.finish();
+            }
+        }
     }
     if let Some(msg) = give_up {
         return Err(NetError::Protocol(msg));

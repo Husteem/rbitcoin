@@ -156,23 +156,48 @@ fn pin_arg_height(ctx: &RpcContext, arg: &str) -> Result<u32, Value> {
     ))
 }
 
+pub(crate) const RECEIVED_TIP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+pub(crate) fn received_tip_error(e: rbitcoin_net::NetError) -> Value {
+    rpc_error(ERR_MISC, format!("waiting for received blocks: {e}"))
+}
+
+/// Received mode requires a published pair. A missing publication during
+/// recovery must not look like genesis or fall back to a separate store read.
+fn received_tip(ctx: &RpcContext) -> Result<Option<(String, u32)>, Value> {
+    let snap = if super::http_wait_satisfied() {
+        super::take_http_wait_snap()
+    } else {
+        let Some(chain) = &ctx.chain else {
+            return Ok(None);
+        };
+        chain
+            .wait_received_tip_for_rpc(RECEIVED_TIP_TIMEOUT)
+            .map_err(received_tip_error)?;
+        if !chain.rpc_wait_received_blocks() {
+            return Ok(None);
+        }
+        ctx.query
+            .published_tip()
+            .map(|tip| (hash_hex_display(&tip.hash), tip.height))
+    };
+    snap.map(Some)
+        .ok_or_else(|| rpc_error(ERR_MISC, "tip unavailable"))
+}
+
 pub fn getblockcount(ctx: &RpcContext) -> Result<Value, Value> {
-    wait_chain_tip(ctx);
+    if let Some((_, height)) = received_tip(ctx)? {
+        return Ok(json!(height));
+    }
     let h = ctx.query.tip_height().map(|h| h.0).unwrap_or(0);
     Ok(json!(h))
 }
 
 pub fn getbestblockhash(ctx: &RpcContext) -> Result<Value, Value> {
-    wait_chain_tip(ctx);
-    let Some(tip) = ctx.query.tip_height() else {
-        return Err(rpc_error(ERR_MISC, "no tip"));
-    };
-    let (_, rec) = ctx
-        .query
-        .header_at_height(tip)
-        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-        .ok_or_else(|| rpc_error(ERR_MISC, "tip header missing"))?;
-    Ok(json!(hash_hex_display(&rec.hash)))
+    if let Some((hash, _)) = received_tip(ctx)? {
+        return Ok(json!(hash));
+    }
+    tip_hash_height(ctx).map(|(hash, _)| json!(hash))
 }
 
 pub fn getblockhash(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
