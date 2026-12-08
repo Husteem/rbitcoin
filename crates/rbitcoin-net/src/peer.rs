@@ -3218,65 +3218,15 @@ pub async fn peer_session_with(
                         return Ok(());
                     }
                     if !follow.getdata_tail.is_empty() {
-                        if let Err(e) = serve_getdata_tail(
-                            hub.as_ref(),
-                            &out_tx,
-                            follow,
-                            session.as_deref(),
-                        )
-                        .await
-                        {
-                            let _ = apply_queued_decodes(
-                                &mut decode_q,
-                                hub.as_ref(),
-                                &out_tx,
-                                follow,
-                                session.as_deref(),
-                                &mut requested_since,
-                                &peer_s,
-                            )
-                            .await;
-                            return Err(e);
-                        }
+                        serve_getdata_tail(hub.as_ref(), &out_tx, follow, session.as_deref())
+                            .await?;
                     }
                     if !follow.getblocktxn_tail.is_empty() {
-                        if let Err(e) = serve_getblocktxn_tail(
-                            hub.as_ref(),
-                            &out_tx,
-                            follow,
-                            session.as_deref(),
-                        )
-                        .await
-                        {
-                            let _ = apply_queued_decodes(
-                                &mut decode_q,
-                                hub.as_ref(),
-                                &out_tx,
-                                follow,
-                                session.as_deref(),
-                                &mut requested_since,
-                                &peer_s,
-                            )
-                            .await;
-                            return Err(e);
-                        }
+                        serve_getblocktxn_tail(hub.as_ref(), &out_tx, follow, session.as_deref())
+                            .await?;
                     }
                     if !follow.cfilter_tail.is_empty() || !follow.cfilter_requests.is_empty() {
-                        if let Err(e) =
-                            resume_cfilters(hub.as_ref(), &out_tx, follow, session.as_deref()).await
-                        {
-                            let _ = apply_queued_decodes(
-                                &mut decode_q,
-                                hub.as_ref(),
-                                &out_tx,
-                                follow,
-                                session.as_deref(),
-                                &mut requested_since,
-                                &peer_s,
-                            )
-                            .await;
-                            return Err(e);
-                        }
+                        resume_cfilters(hub.as_ref(), &out_tx, follow, session.as_deref()).await?;
                     }
                 }
             }
@@ -3284,8 +3234,19 @@ pub async fn peer_session_with(
     }
     .await;
 
-    // A `?` in the tip or tx-announce arm leaves frames that were already
-    // read. Apply them before dropping the follow state releases their asks.
+    let result = match result {
+        Err(e)
+            if out_tx.is_closed_err(&e)
+                && misbehavior_disconnects(follow.ban_score, session.as_deref()) =>
+        {
+            rbitcoin_log::warn!("{}", misbehavior_disconnect_log(&peer_s, follow.ban_score));
+            Err(threshold_disconnect(session.as_deref()))
+        }
+        other => other,
+    };
+
+    // A `?` in the loop leaves frames that were already read. Apply them
+    // before dropping the follow state releases their asks.
     let drained = apply_queued_decodes(
         &mut decode_q,
         hub.as_ref(),
@@ -3297,6 +3258,7 @@ pub async fn peer_session_with(
     )
     .await;
     let result = match (result, drained) {
+        (Err(e), drained) if out_tx.is_closed_err(&e) => drained,
         (Err(e), _) => Err(e),
         (Ok(()), drained) => drained,
     };
@@ -4097,9 +4059,9 @@ async fn finish_decode_queue_full(
     Err(decode_queue_disconnect(session))
 }
 
-/// Apply one frame that already left the socket. A dropped decode task or a
-/// failed apply still drains frames behind it, so dropping the follow state
-/// does not release their asks.
+/// Apply one frame that already left the socket. A dropped decode task or
+/// threshold disconnect drains frames behind it; a failed apply returns to
+/// `peer_session_with`, whose epilogue drains them before follow drops.
 async fn apply_ready_decode(
     decoded: Result<Result<RawNetworkMessage, NetError>, tokio::sync::oneshot::error::RecvError>,
     slot: &mut ReadyDecode<'_>,
@@ -4127,19 +4089,7 @@ async fn apply_ready_decode(
     let n_req = follow.requested_blocks.len();
     let applied = apply_decoded_peer_msg(decoded, hub, out_tx, follow, session).await;
     note_block_request_window(follow, n_req, slot.requested_since);
-    if let Err(e) = applied {
-        let _ = apply_queued_decodes(
-            slot.queue,
-            hub,
-            out_tx,
-            follow,
-            session,
-            slot.requested_since,
-            slot.peer,
-        )
-        .await;
-        return Err(e);
-    }
+    applied?;
     if misbehavior_disconnects(follow.ban_score, session) {
         rbitcoin_log::warn!(
             "{}",
@@ -4194,7 +4144,7 @@ async fn apply_queued_decodes(
         }
         let n_req = follow.requested_blocks.len();
         if let Err(e) = apply_decoded_peer_msg(decoded, hub, out_tx, follow, session).await {
-            if first_err.is_none() {
+            if !out_tx.is_closed_err(&e) && first_err.is_none() {
                 first_err = Some(e);
             }
         }

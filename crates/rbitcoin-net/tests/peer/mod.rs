@@ -2425,7 +2425,7 @@ async fn queued_decode_keeps_the_block_ahead_of_ping_and_disconnect() {
         }
         wait_decode_enqueued(&s.live, 2 + blocks).await;
         drop(held);
-        tokio::time::timeout(Duration::from_secs(8), s.session)
+        let _ = tokio::time::timeout(Duration::from_secs(8), s.session)
             .await
             .expect("a full heavy decode queue must end the session")
             .expect("session join");
@@ -2489,7 +2489,7 @@ async fn queued_decode_keeps_the_block_ahead_of_ping_and_disconnect() {
         assert_eq!(peers.headers_sync_peers.load(Ordering::Relaxed), slots);
         drop(held);
         drop(s.writer);
-        tokio::time::timeout(Duration::from_secs(5), s.session)
+        let _ = tokio::time::timeout(Duration::from_secs(5), s.session)
             .await
             .expect("session drains")
             .expect("session task");
@@ -2649,7 +2649,7 @@ struct DecodeSession {
     live: Arc<rbitcoin_net::peers::LivePeer>,
     reader: rbitcoin_net::v2::V2Reader,
     writer: rbitcoin_net::v2::V2Writer,
-    session: tokio::task::JoinHandle<()>,
+    session: tokio::task::JoinHandle<Result<(), NetError>>,
     magic: Magic,
 }
 
@@ -2687,7 +2687,7 @@ async fn open_decode_session_with(
     let tip_rx = tip_rx.unwrap_or_else(|| hub.subscribe_tips());
     let session_peer = Arc::clone(&live);
     let session = tokio::spawn(async move {
-        let _ = peer_session_with(
+        peer_session_with(
             reader.into(),
             writer.into(),
             magic,
@@ -2700,7 +2700,7 @@ async fn open_decode_session_with(
                 tip_at_handshake,
             },
         )
-        .await;
+        .await
     });
     DecodeSession {
         live,
@@ -8776,7 +8776,7 @@ async fn held_non_block_frame_does_not_suspend_the_ping_timeout() {
 
     let now = peers.now_secs();
     peers.set_mock_now(now + PING_TIMEOUT_SECS + POST_BLOCK_PONG_GRACE_SECS + 1);
-    tokio::time::timeout(Duration::from_secs(5), &mut s.session)
+    let _ = tokio::time::timeout(Duration::from_secs(5), &mut s.session)
         .await
         .expect("a held non-block frame must not hold the ping timeout")
         .expect("session task");
@@ -8880,7 +8880,7 @@ async fn held_front_keeps_a_queued_blocktxn_until_the_drain() {
 
     let now = peers.now_secs();
     peers.set_mock_now(now + PING_TIMEOUT_SECS + POST_BLOCK_PONG_GRACE_SECS + 1);
-    tokio::time::timeout(Duration::from_secs(5), &mut s.session)
+    let _ = tokio::time::timeout(Duration::from_secs(5), &mut s.session)
         .await
         .expect("the held ping must still time the writer out")
         .expect("session task");
@@ -8890,6 +8890,103 @@ async fn held_front_keeps_a_queued_blocktxn_until_the_drain() {
         "the drain applies the queued blocktxn"
     );
     let _ = std::fs::remove_dir_all(dir.path());
+}
+
+async fn wait_peer_recv_cmd(peers: &rbitcoin_net::peers::PeerHub, id: u64, cmd: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !peers
+        .snapshot()
+        .into_iter()
+        .find(|p| p.id == id)
+        .is_some_and(|p| p.bytesrecv_per_msg.contains_key(cmd))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "session never read {cmd}"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A writer that closes while a handler is queueing a reply exits cleanly
+/// unless the peer already crossed the misbehavior threshold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closed_writer_mid_handler_returns_clean_or_threshold() {
+    use bitcoin::hashes::Hash;
+    use bitcoin::{Txid, Wtxid};
+    use rbitcoin_net::v2::write_v2_msg;
+
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("closed-writer-exit");
+    hub.ensure_genesis().unwrap();
+    let hub = hub.into_arc();
+
+    // Clean exit: writer closes while `on_getheaders` waits on a permit.
+    {
+        let peers = rbitcoin_net::peers::PeerHub::new();
+        let mut s = open_decode_session(Arc::clone(&hub), &peers, 18484, hub.tip_hash()).await;
+        drain_startup(&mut s.reader, s.magic).await;
+        let permits = u32::try_from(rbitcoin_net::msg_decode::ctrl_decode_permits()).unwrap();
+        let held = rbitcoin_net::msg_decode::ctrl_decode_semaphore()
+            .clone()
+            .acquire_many_owned(permits)
+            .await
+            .expect("ctrl decode permits");
+        write_v2_msg(
+            &mut s.writer,
+            NetworkMessage::GetHeaders(GetHeadersMessage::new(vec![], BlockHash::all_zeros())),
+        )
+        .await
+        .unwrap();
+        wait_peer_recv_cmd(&peers, s.live.id, "getheaders").await;
+        let out = s.live.writer().expect("live writer");
+        s.live.wake_for_disconnect();
+        out.closed().await;
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(5), s.session)
+            .await
+            .expect("session ends")
+            .expect("session task")
+            .expect("closed writer mid-handler exits cleanly");
+    }
+
+    // Threshold exit: `serve_getdata_tail` hits the misbehavior line before
+    // `NotFound` fails on the closed writer.
+    {
+        let peers = rbitcoin_net::peers::PeerHub::new();
+        let mut s = open_decode_session(Arc::clone(&hub), &peers, 18485, hub.tip_hash()).await;
+        drain_startup(&mut s.reader, s.magic).await;
+        let held = hold_decode_permits().await;
+        let missing_tx = Txid::from_byte_array([0x11; 32]);
+        let missing_wtx = Wtxid::from_byte_array([0x11; 32]);
+        let announced = s
+            .live
+            .claim_announced_tx(missing_tx, missing_wtx)
+            .expect("announce missing tx");
+        let unknown = BlockHash::from_byte_array([0x22; 32]);
+        let mut inv = Vec::with_capacity(18);
+        inv.push(Inventory::Block(unknown));
+        inv.push(announced);
+        inv.extend(std::iter::repeat_n(Inventory::CompactBlock(unknown), 16));
+        write_v2_msg(&mut s.writer, NetworkMessage::GetData(inv))
+            .await
+            .unwrap();
+        wait_peer_recv_cmd(&peers, s.live.id, "getdata").await;
+        let out = s.live.writer().expect("live writer");
+        s.live.wake_for_disconnect();
+        out.closed().await;
+        drop(held);
+        let err = tokio::time::timeout(Duration::from_secs(5), s.session)
+            .await
+            .expect("session ends")
+            .expect("session task")
+            .expect_err("threshold disconnect must survive a closed writer");
+        assert!(
+            matches!(err, NetError::Protocol("peer misbehavior threshold")),
+            "unexpected session error: {err:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn inbound_peer(
