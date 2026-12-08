@@ -492,6 +492,33 @@ fn clip_then_directory_regrow_does_not_resurrect_dropped_slots() {
     assert_eq!(log.slot(4096 + 24).unwrap(), Some(b));
 }
 
+/// A clip at a page boundary rewrites no record. It drops the pages past
+/// the body and keeps every page below it, across later reloads.
+#[test]
+fn a_page_aligned_clip_keeps_the_pages_below_it() {
+    let d = dir();
+    let (p1, p3, p7) = (4096 + 16, 3 * 4096 + 16, 7 * 4096 + 16);
+    let (a, b, c) = ([1u8; 8], [2u8; 8], [3u8; 8]);
+    {
+        let log = SpendPageLog::create(&d).unwrap();
+        log.note_slots(&[(p1, a), (p3, b), (p7, c)]).unwrap();
+        commit(&log, 1, 8 * 4096, |_| Ok(true));
+    }
+    {
+        let log = reload(&d, 5 * 4096).unwrap();
+        assert_eq!(log.slot(p1).unwrap(), Some(a));
+        assert_eq!(log.slot(p3).unwrap(), Some(b));
+    }
+    let log = reload(&d, 8 * 4096).unwrap();
+    assert_eq!(log.slot(p1).unwrap(), Some(a), "kept below the clip");
+    assert_eq!(log.slot(p3).unwrap(), Some(b), "kept below the clip");
+    assert_eq!(
+        log.slot(p7).unwrap(),
+        Some([0u8; 8]),
+        "dropped past the clip"
+    );
+}
+
 #[test]
 fn crash_before_commit_rename_keeps_the_old_commit_readable() {
     let d = dir();
@@ -578,6 +605,31 @@ fn a_short_delta_record_is_an_error_not_an_unspent_slot() {
     f.set_len(16).unwrap();
     assert!(log.slot(16).is_err());
     assert!(log.slots_at(&[16]).is_err());
+}
+
+/// A committed record whose header names another page is corruption, not
+/// that page's spends: a single read and a batch read both refuse it.
+#[test]
+fn a_delta_record_naming_another_page_is_an_error() {
+    let d = dir();
+    let abs = 4096 * 5 + 24;
+    let log = SpendPageLog::create(&d).unwrap();
+    log.note_slots(&[(abs, [6u8; 8])]).unwrap();
+    commit(&log, 1, 0, |_| Ok(true));
+    drop(log);
+    let delta = delta_dir(&d).join(segment_name(1));
+    let mut bytes = std::fs::read(&delta).unwrap();
+    let mut head = (4096u64 * 5).to_le_bytes().to_vec();
+    head.extend_from_slice(&1u16.to_le_bytes());
+    let at = bytes
+        .windows(head.len())
+        .position(|w| w == head.as_slice())
+        .expect("the page 5 record header is in the segment");
+    bytes[at..at + 8].copy_from_slice(&(4096u64 * 6).to_le_bytes());
+    std::fs::write(&delta, &bytes).unwrap();
+    let log = reload(&d, 1 << 20).unwrap();
+    assert!(log.slot(abs).is_err(), "{:?}", log.slot(abs));
+    assert!(log.slots_at(&[abs]).is_err());
 }
 
 /// A schema-29 datadir with one confirmed create, its single spend slot at
@@ -1203,6 +1255,56 @@ fn a_failed_checkpoint_holds_its_notes_sorted() {
     commit(&log, 2, 0, |_| Ok(true));
     let held = failed_ram - log.stats().notes_bytes;
     assert!(held >= 16 * n && held <= 16 * n + n / 2, "{held}");
+    assert_eq!(log.slots_at(&abs).unwrap(), want);
+}
+
+/// Sealed notes far from slot zero, as a chain past genesis has them: the
+/// sealed directory's buckets are offsets from the first note's key, so
+/// every note reads back by itself and in a batch, and a slot between two
+/// notes reads zero (no note, and no fold wrote its page).
+#[test]
+fn sealed_notes_far_from_slot_zero_read_back() {
+    let d = dir();
+    let log = SpendPageLog::create(&d).unwrap();
+    let start = 4096 * 1_000_003 + 8;
+    let slots: Vec<(u64, [u8; 8])> = (0..1000u64)
+        .map(|i| (start + i * 4096 * 3 + (i % 7) * 8, (i + 1).to_le_bytes()))
+        .collect();
+    log.note_slots(&slots).unwrap();
+    let failed = log.checkpoint(
+        |l| {
+            l.freeze_open(1, None::<fn(&[u8; 8]) -> _>)?;
+            Err(rbitcoin_store::error::StoreError::Corrupt("injected"))
+        },
+        &mut MemBody::new(0),
+        None,
+    );
+    assert!(failed.is_err());
+    for &(abs, meta) in &slots {
+        assert_eq!(log.slot(abs).unwrap(), Some(meta), "abs {abs}");
+        assert_eq!(
+            log.slot(abs + 4096).unwrap(),
+            Some([0u8; 8]),
+            "abs {abs} + one page: no note, no fold"
+        );
+    }
+    // Past the last note, through the bucket just past the directory's last
+    // one and beyond: a page no note is on reads zero.
+    let last = slots.last().unwrap().0;
+    for j in 1..=600u64 {
+        assert_eq!(log.slot(last + j * 4096).unwrap(), Some([0u8; 8]), "{j}");
+    }
+    let abs: Vec<u64> = slots.iter().map(|&(a, _)| a).collect();
+    let want: Vec<Option<[u8; 8]>> = slots.iter().map(|&(_, m)| Some(m)).collect();
+    assert_eq!(log.slots_at(&abs).unwrap(), want);
+    // Sixteen bytes a note plus a directory under a quarter byte a note,
+    // however far the first key is from zero.
+    let failed_ram = log.stats().notes_bytes;
+    commit(&log, 2, 0, |_| Ok(true));
+    let held = failed_ram - log.stats().notes_bytes;
+    let n = slots.len() as u64;
+    eprintln!("sealed notes held {held} bytes for {n} notes");
+    assert!(held >= 16 * n && held <= 16 * n + n / 4, "{held}");
     assert_eq!(log.slots_at(&abs).unwrap(), want);
 }
 
@@ -2782,6 +2884,62 @@ fn a_long_log_folds_into_a_new_base() {
             Some(page_meta(page, 1))
         );
     }
+}
+
+/// A directory base cut short of the pages its commit names refuses open
+/// with that reason. One cut exactly at the last entry still opens.
+#[test]
+fn an_idx_base_shorter_than_its_commit_refuses_open() {
+    let d = dir();
+    let pub_len = 16 * 4096u64;
+    {
+        let log = SpendPageLog::create_with(&d, REBASE).unwrap();
+        for page in 0..6u64 {
+            log.note_slots(&[(page * 4096 + 16, page_meta(page, 1))])
+                .unwrap();
+            commit(&log, page as u32 + 1, pub_len, |_| Ok(true));
+        }
+    }
+    // File header, then six 12-byte entries.
+    let full = 16 + 6 * 12;
+    let base = delta_dir(&d).join(idx_name(6));
+    let f = std::fs::OpenOptions::new().write(true).open(&base).unwrap();
+    f.set_len(full).unwrap();
+    drop(f);
+    let log = reload(&d, pub_len).unwrap();
+    assert_eq!(log.slot(5 * 4096 + 16).unwrap(), Some(page_meta(5, 1)));
+    drop(log);
+    let f = std::fs::OpenOptions::new().write(true).open(&base).unwrap();
+    f.set_len(full - 6).unwrap();
+    drop(f);
+    let err = reload(&d, pub_len).err().expect("a short base refuses");
+    assert!(
+        err.to_string()
+            .contains("idx base is shorter than its commit"),
+        "{err}"
+    );
+}
+
+/// A directory base past one load chunk (32768 pages, a 128 MiB body; a
+/// mainnet body is ~200 times that) is read in several chunks, each at its
+/// own offset: an entry in the second chunk reads back after a reload.
+#[test]
+fn a_directory_base_past_one_load_chunk_reads_back() {
+    let d = dir();
+    let far = 40_000u64;
+    let pub_len = (far + 1) * 4096;
+    {
+        let log = SpendPageLog::create_with(&d, REBASE).unwrap();
+        log.note_slots(&[(16, page_meta(0, 1))]).unwrap();
+        commit(&log, 1, pub_len, |_| Ok(true));
+        log.note_slots(&[(far * 4096 + 16, page_meta(7, 2))])
+            .unwrap();
+        commit(&log, 2, pub_len, |_| Ok(true));
+    }
+    let log = reload(&d, pub_len).unwrap();
+    assert_eq!(log.slot(16).unwrap(), Some(page_meta(0, 1)));
+    assert_eq!(log.slot(far * 4096 + 16).unwrap(), Some(page_meta(7, 2)));
+    assert_eq!(log.slot((far - 1) * 4096 + 16).unwrap(), Some([0u8; 8]));
 }
 
 /// A new base whose commit is never renamed is removed at open, and the old

@@ -1179,6 +1179,59 @@ fn cleared_anchor_range_still_drops_the_tip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The header ranges of several top heights were cleared and flushed, and
+/// the tip shrink did not land. Reopen finds the highest height that still
+/// has a range (a binary search over the tip window) and shrinks to it.
+/// Every cut point of a 10-block chain, so no search step is a tip-1 case.
+#[test]
+fn cleared_ranges_above_any_height_shrink_to_the_last_ranged_height() {
+    const TIP: u8 = 9;
+    for keep in 1..=TIP {
+        let dir = tmp();
+        let s = Store::create_tiny(&dir).unwrap();
+        let write = rbitcoin_store::ClassCWrite::for_test();
+        let mut fks = Vec::new();
+        let (mut prev, mut parent) = (Fk::NULL, [0u8; 32]);
+        for h in 0..=TIP {
+            let (fk, hash) = connect_coinbase(&s, &write, h, prev, parent);
+            fks.push(fk);
+            (prev, parent) = (fk, hash);
+        }
+        s.flush_class_c_tip().unwrap();
+        s.txs.flush().unwrap();
+        shorten_creates(&s, u64::from(keep));
+        for fk in &fks[usize::from(keep)..] {
+            s.header_txs.clear_body(&write, *fk).unwrap();
+        }
+        s.header_txs.flush().unwrap();
+        assert_eq!(s.confirmed.tip_height(), Some(Height(u32::from(TIP))));
+        drop(s);
+
+        let s = Store::open_tiny(&dir).unwrap();
+        assert_eq!(
+            s.confirmed.tip_height(),
+            Some(Height(u32::from(keep) - 1)),
+            "kept {keep} ranged heights"
+        );
+        assert!(s.header_txs.has_body(fks[usize::from(keep) - 1]).unwrap());
+        assert_eq!(s.txs.count(), u64::from(keep));
+        // The shrink clears the strong bit of the first dropped create and
+        // flushes it: a third open (which no longer shrinks) still sees it
+        // clear.
+        let dropped = Fk(u64::from(keep) + 1);
+        assert!(!s.strong_tx.is_strong(dropped).unwrap(), "kept {keep}");
+        drop(s);
+        let s = Store::open_tiny(&dir).unwrap();
+        assert_eq!(s.confirmed.tip_height(), Some(Height(u32::from(keep) - 1)));
+        assert!(
+            !s.strong_tx.is_strong(dropped).unwrap(),
+            "kept {keep}, reopened"
+        );
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Swaps a directory onto one table's read fd until dropped. A pread on it
 /// fails with `EISDIR`, a real OS error on the real read path.
 #[cfg(unix)]
@@ -2103,4 +2156,142 @@ fn tip_revalidate_report_is_clean_cells() {
         ..TipRevalidateReport::default()
     };
     assert!(!bodies.is_clean());
+}
+
+fn spend(salt: u8, parents: &[(u8, u64, u32)]) -> (TxRecord, Vec<InputRecord>, Vec<OutputRecord>) {
+    let ins = parents
+        .iter()
+        .map(|&(txid_salt, fk, vout)| {
+            InputRecord::prevout([txid_salt; 32], Fk(fk), vout, 0, vec![salt], vec![])
+        })
+        .collect::<Vec<_>>();
+    (
+        TxRecord {
+            txid: [salt; 32],
+            version: 1,
+            locktime: 0,
+            input_count: ins.len() as u32,
+            output_count: 1,
+        },
+        ins,
+        vec![OutputRecord::unspent(40, vec![0x51])],
+    )
+}
+
+fn bad_reason(r: Result<(), TipFault>) -> Option<&'static str> {
+    match r {
+        Ok(()) => None,
+        Err(TipFault::Bad(why)) => Some(why),
+        Err(TipFault::Read(e)) => panic!("read fault: {e}"),
+    }
+}
+
+/// Kills `block_input_edge_reason` mutants the suite misses (integrity.rs
+/// 601 `first + i`, 607 `&&` -> `||` twice, 629 `!=` -> `==`, 636 `>=` ->
+/// `<`). No test fed it a block with a real spend: a valid spend must pass,
+/// a spend as the first tx is not a coinbase, and a vout past the parent's
+/// outputs is out of range.
+#[test]
+fn input_edge_check_passes_a_spend_and_refuses_bad_edges() {
+    let dir = tmp();
+    let s = Store::create_tiny(&dir).unwrap();
+    let txs = vec![
+        coinbase(1),                       // Fk 1
+        coinbase(2),                       // Fk 2
+        coinbase(3),                       // Fk 3: block A coinbase
+        spend(4, &[(1, 1, 0), (2, 2, 0)]), // Fk 4: block A, 2 inputs
+        spend(5, &[(3, 3, 0)]),            // Fk 5: a spend as block B's first tx
+        coinbase(6),                       // Fk 6: block C coinbase
+        spend(7, &[(4, 4, 1)]),            // Fk 7: block C, vout 1 of a 1-output tx
+    ];
+    let fks = s.put_tx_full_batch_indexed(&txs, false).unwrap();
+    assert_eq!(fks, (1..=7).map(Fk).collect::<Vec<_>>());
+
+    assert_eq!(bad_reason(s.block_input_edge_reason(3, 2)), None, "block A");
+    assert_eq!(
+        bad_reason(s.block_input_edge_reason(5, 1)),
+        Some("coinbase input edge"),
+        "block B"
+    );
+    assert_eq!(
+        bad_reason(s.block_input_edge_reason(6, 2)),
+        Some("input vout OOB"),
+        "block C"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Kills `cut_or_refuse_confirmed_hole` mutants (integrity.rs 239 `+` ->
+/// `*`, 241 `/` -> `*`, 242 `<` -> `<=`). Slot 510 is the first slot of the
+/// 4 KiB block that holds the sealed tip 520 (16 + 510 * 8 = 4096). A hole
+/// there is crash damage: open cuts the tip to 509 instead of refusing.
+#[test]
+fn null_at_the_first_slot_of_the_sealed_tip_block_cuts_the_tip() {
+    let dir = tmp();
+    sealed_chain_with_hole(&dir, 521, &[510]);
+    let s = Store::open_tiny(&dir).expect("a hole at the tip block's first slot is crash damage");
+    assert_eq!(s.confirmed.tip_height(), Some(Height(509)));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Kills the `bit_on` mutants (chain.rs 30..37) and `get_pair_with_tip`
+/// `n != 0` -> `==` (chain.rs:84), and `put_lists_batch` (chain.rs:792). No store test reads strong bits through
+/// the batch path `StrongTx::strong_bits`, or the pair-with-tip sample.
+/// Set bits straddle the first 64-bit word; fk 1 stays unset.
+#[test]
+fn strong_bits_batch_matches_is_strong_across_words() {
+    let dir = tmp();
+    let s = Store::create_tiny(&dir).unwrap();
+    let write = rbitcoin_store::ClassCWrite::for_test();
+    let txs: Vec<_> = (1..=70u8).map(coinbase).collect();
+    s.put_tx_full_batch_indexed(&txs, false).unwrap();
+    let header_fk = s.put_header(&hdr(Fk::NULL, [0u8; 32], 0)).unwrap();
+    for fk in [2u64, 64, 65, 70] {
+        s.strong_tx.set_strong(&write, Fk(fk), header_fk).unwrap();
+    }
+    let ask: Vec<Fk> = [1u64, 2, 3, 63, 64, 65, 66, 69, 70]
+        .into_iter()
+        .map(Fk)
+        .collect();
+    let want = vec![false, true, false, false, true, true, false, false, true];
+    let each: Vec<bool> = ask
+        .iter()
+        .map(|&fk| s.strong_tx.is_strong(fk).unwrap())
+        .collect();
+    assert_eq!(each, want, "is_strong");
+    assert_eq!(s.strong_tx.strong_bits(&ask).unwrap(), want, "strong_bits");
+    assert_eq!(
+        s.strong_tx.strong_bits(&[Fk::NULL, Fk(1_000_000)]).unwrap(),
+        vec![false, false]
+    );
+
+    let mut parent_hash = [0u8; 32];
+    let mut prev = Fk::NULL;
+    let mut fks = Vec::new();
+    for h in 0u32..3 {
+        let rec = hdr(prev, parent_hash, 100 + h as u8);
+        parent_hash = rec.hash;
+        let fk = s.put_header(&rec).unwrap();
+        prev = fk;
+        fks.push(fk);
+        s.confirmed.set(&write, Height(h), fk).unwrap();
+    }
+    assert_eq!(
+        s.confirmed.get_pair_with_tip(Height(1)).unwrap(),
+        ([Some(fks[1]), Some(fks[2])], Some(Height(2)))
+    );
+
+    // Kills chain.rs:792 `id - 1` -> `id + 1` / `id / 1` in
+    // `put_lists_batch`: the batch path must write each first create to its
+    // header's slot. The existing batch test never reads the pair back.
+    s.header_txs
+        .put_lists_batch(
+            &write,
+            &[(fks[0], &[Fk(1)] as &[_]), (fks[1], &[Fk(2), Fk(3)])],
+        )
+        .unwrap();
+    assert_eq!(s.header_txs.get_range(fks[0]).unwrap(), Some((Fk(1), 1)));
+    assert_eq!(s.header_txs.get_range(fks[1]).unwrap(), Some((Fk(2), 2)));
+    let _ = std::fs::remove_dir_all(&dir);
 }

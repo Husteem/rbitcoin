@@ -3488,6 +3488,36 @@ fn review_trust_failed_restore_drops_mark() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A reorg victim whose re-accept replaces a pool tx and then fails its
+/// append put that pool tx back: `restore_victims` restores the commit's
+/// undone replacement before it moves to the next victim.
+#[test]
+fn failed_victim_reaccept_restores_the_pool_tx_it_replaced() {
+    let dir = tmp_dir();
+    let (op, _, utxos) = chain_utxo(100_000);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let pool_tx = spend_tx(op, 90_000);
+    let pool_id = mp.accept_tx(&pool_tx, &utxos, TIP_OK).unwrap().txid;
+    let victim = spend_tx(op, 50_000);
+    let victim_id = victim.compute_txid();
+    mp.store.fail_next_append = true;
+    let noted = mp.restore_victims(
+        &[victim],
+        &HashMap::new(),
+        &utxos,
+        TIP_OK,
+        RestoreOrphans::Defer,
+    );
+    assert!(!mp.graph.contains(&victim_id), "the append failed");
+    assert!(
+        mp.graph.contains(&pool_id),
+        "the replaced pool tx is back after the failed commit"
+    );
+    assert_eq!(noted, vec![pool_id]);
+    assert!(mp.undone_replacements.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A marked tx is not mined, and neither is a child that needs it.
 /// A clean tx in the same pool still is.
 #[test]
@@ -4485,4 +4515,68 @@ mod accept_mutant_pins {
         );
         assert!(mp.dust_spender(&parent, 1, |_| false).is_none());
     }
+}
+
+/// Two parents and one child that spends both is a child-with-parents
+/// package. The min-relay check that package relay runs takes it: every
+/// test package so far had at most two members.
+#[test]
+fn two_parents_and_a_child_meet_package_min_relay() {
+    let dir = tmp_dir();
+    let mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000]);
+    let pa = spend_tx(ops[0], 99_000);
+    let pb = spend_tx(ops[1], 99_000);
+    let mut child = spend_tx(
+        OutPoint {
+            txid: pa.compute_txid(),
+            vout: 0,
+        },
+        150_000,
+    );
+    child.input.push(TxIn {
+        previous_output: OutPoint {
+            txid: pb.compute_txid(),
+            vout: 0,
+        },
+        ..child.input[0].clone()
+    });
+    let pkg = [pa, pb, child];
+    assert!(ActiveMempool::package_is_child_with_parents(&pkg));
+    assert!(mp.package_meets_min_relay(&pkg, &utxos, policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB, 0));
+}
+
+/// One dead slot against one live slot compacts on the slot count alone.
+/// The dead payload is smaller than the live one, so the body-bytes trigger
+/// (`body_compaction_due`) does not decide it, unlike the equal-size pair in
+/// `maybe_compact_runs_when_dead_catches_live_or_nothing_live_remains`.
+#[test]
+fn maybe_compact_counts_slots_when_dead_bytes_are_under_live_bytes() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000, 80_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let mut big = spend_tx(ops[0], 75_000);
+    for _ in 0..20 {
+        big.output.push(TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        });
+    }
+    mp.accept_tx(&big, &utxos, TIP_OK).unwrap();
+    let small = mp
+        .accept_tx(&spend_tx(ops[1], 70_000), &utxos, TIP_OK)
+        .unwrap();
+    mp.store.mark_slot_dead(small.slot).unwrap();
+    let (_f, live, dead) = mp.store.slot_stats();
+    assert_eq!((live, dead), (1, 1));
+    assert!(
+        mp.store.meta().slot_cap >= 8,
+        "dead * 4 >= cap must not decide"
+    );
+    assert!(!mp.store.body_compaction_due().unwrap());
+    assert!(
+        mp.maybe_compact().unwrap().is_some(),
+        "dead slots caught up with live slots"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
