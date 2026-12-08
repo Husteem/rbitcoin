@@ -228,8 +228,6 @@ pub fn arm_page_guard_group(path: &Path, pages: &[(&str, u64, &[u8])]) -> Result
     // directory sync. A failed sync then leaves the check matching the mark.
     write_file_synced_tmp_rename(path, &buf)?;
     remember_group(path, pages, &leftover);
-    #[cfg(debug_assertions)]
-    note_armed(path);
     sync_arm_dir(mark_parent(path)?)
 }
 
@@ -377,12 +375,6 @@ pub(crate) fn arm_store_flag(dir: &Path, mark: &str) -> Result<(), StoreError> {
     ensure_mark_parent(&path)?;
     crate::file::write_file_synced_tmp_rename(&path, &[])?;
     sync_arm_dir(mark_parent(&path)?)?;
-    #[cfg(debug_assertions)]
-    ARM_TRACE.with(|trace| {
-        if let Some(marks) = trace.borrow_mut().as_mut() {
-            marks.push(mark.to_string());
-        }
-    });
     Ok(())
 }
 
@@ -408,37 +400,6 @@ pub fn arm_store_group(
         return Ok(());
     }
     arm_page_guard_group(&dir.join(mark), pages)
-}
-
-#[cfg(debug_assertions)]
-thread_local! {
-    static ARM_TRACE: std::cell::RefCell<Option<Vec<String>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(debug_assertions)]
-fn note_armed(path: &Path) {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-    ARM_TRACE.with(|trace| {
-        if let (Some(marks), Some(name)) = (trace.borrow_mut().as_mut(), name) {
-            marks.push(format!("guard/{name}"));
-        }
-    });
-}
-
-/// Record the marks published on this thread, including one a later clear
-/// removes before the call returns.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn arm_store_mark_trace() {
-    ARM_TRACE.with(|trace| *trace.borrow_mut() = Some(Vec::new()));
-}
-
-/// Stop recording and return the marks armed since [`arm_store_mark_trace`].
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn take_armed_store_marks() -> Vec<String> {
-    ARM_TRACE.with(|trace| trace.borrow_mut().take().unwrap_or_default())
 }
 
 /// Whether `guard/` under `dir` holds a published `sh-*` mark. Builds before

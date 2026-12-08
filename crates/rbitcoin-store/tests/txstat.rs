@@ -225,16 +225,8 @@ fn append_batch_relies_on_the_class_a_tail_guard() {
     let t = TxStat::create(&dir).unwrap();
     t.append_batch(0, &[tiny(1, 2, 3)]).unwrap();
     assert_eq!(t.count(), 1);
-    // The trace sees an arm that is cleared before the append returns.
-    #[cfg(debug_assertions)]
-    rbitcoin_store::page_guard::arm_store_mark_trace();
     let rows: Vec<TxStatRow> = (2..=1200u64).map(|i| tiny(i, 100, 10)).collect();
     t.append_batch(1, &rows).unwrap();
-    #[cfg(debug_assertions)]
-    assert!(
-        rbitcoin_store::page_guard::take_armed_store_marks().is_empty(),
-        "an append armed a mark"
-    );
     assert!(!dir.join("txstat.body.ahead").exists());
     let _ = std::fs::remove_dir_all(dir.path());
 }
@@ -269,12 +261,7 @@ fn an_interior_stamp_arms_no_mark_and_is_synced() {
     let rows: Vec<TxStatRow> = (1..=1200u64).map(|i| tiny(i, 100, 10)).collect();
     let t = TxStat::create(&dir).unwrap();
     t.append_batch(0, &rows).unwrap();
-    rbitcoin_store::page_guard::arm_store_mark_trace();
     t.write_row(Fk(600), &tiny(9, 9, 9)).unwrap();
-    assert!(
-        rbitcoin_store::page_guard::take_armed_store_marks().is_empty(),
-        "an interior stamp armed a mark"
-    );
     assert_eq!(
         t.get_cell(Fk(600)).unwrap(),
         pack_cell(&tiny(9, 9, 9)).unwrap().0

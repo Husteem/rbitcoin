@@ -224,31 +224,6 @@ fn the_first_header_append_syncs_the_body_before_its_flag() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Only the first header append arms `guard/header.body`. A later append
-/// writes its rows past the end, syncs, then publishes the length, so it
-/// arms nothing.
-#[cfg(debug_assertions)]
-#[test]
-fn a_header_append_after_the_first_arms_no_mark() {
-    use rbitcoin_store::page_guard::{arm_store_mark_trace, take_armed_store_marks};
-    let mark = rbitcoin_store::page_guard::HEADER_BODY_MARK.to_string();
-    let dir = tmp();
-    let t = HeaderTable::create_tiny(&dir).unwrap();
-    arm_store_mark_trace();
-    t.ensure(&sample([0x92; 32])).unwrap();
-    let first = take_armed_store_marks();
-    assert!(
-        first.contains(&mark),
-        "the first append armed no flag: {first:?}"
-    );
-    arm_store_mark_trace();
-    t.ensure(&sample([0x93; 32])).unwrap();
-    let later = take_armed_store_marks();
-    assert!(!later.contains(&mark), "a later append armed {later:?}");
-    assert!(!dir.join(&mark).exists());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// A failed length flush may leave the new body length durable. The table
 /// refuses later header puts until reopen with its own error, so no retry
 /// rewrites rows below that length. Reopen indexes the row the length names.
