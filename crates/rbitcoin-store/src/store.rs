@@ -2816,6 +2816,20 @@ impl Store {
         Ok(self.confirmed.tip_height())
     }
 
+    /// Every table [`Self::flush_class_c_tip`] images is a RAM image: a
+    /// commit writes none of them to disk before that barrier. An fd-only
+    /// table (body over the RAM cap) writes its pages at commit.
+    pub fn class_c_in_ram(&self) -> bool {
+        [
+            &self.strong_tx.table,
+            &self.header_txs.first,
+            &self.header_txs.count,
+            &self.confirmed.arr,
+        ]
+        .iter()
+        .all(|t| !t.is_fd_only())
+    }
+
     /// Flush only `confirmed[]` (tip length / tip header map).
     ///
     /// Used by **disconnect** after RAM truncate so tip shrink is durable **before**

@@ -831,3 +831,88 @@ fn direct_without_shindex_leaves_the_index_flag_off() {
     assert!(!q.sh_index_enabled());
     assert!(!q.sh_run_enabled());
 }
+
+fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for ent in std::fs::read_dir(src).unwrap() {
+        let ent = ent.unwrap();
+        let to = dst.join(ent.file_name());
+        if ent.file_type().unwrap().is_dir() {
+            copy_dir(&ent.path(), &to);
+        } else {
+            std::fs::copy(ent.path(), &to).unwrap();
+        }
+    }
+}
+
+fn disk_seal(q: &Query) -> Option<u32> {
+    rbitcoin_store::integrity::TipSeal::load(q.store.path())
+        .ok()
+        .flatten()
+        .map(|seal| seal.tip_height)
+}
+
+/// IBD seals a burst of batches with one barrier. A kill inside the burst
+/// reopens at the last sealed tip. The rewind that must not wait on disk
+/// starts the owed barrier, and the confirm writer leaving runs it.
+#[test]
+fn ibd_seals_a_burst_of_batches_once() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("ibd-tip-pace");
+    let (writer, _writer_rx) = mpsc::sync_channel(1);
+    q.attach_confirm_write(writer);
+    q.enter_direct_index_mode_sh(false).unwrap();
+    let mut hashes = Vec::new();
+    let mut prev = Fk::NULL;
+    for h in 0..4 {
+        let (header, ta) = coinbase_block(h, prev, hashes.last().copied());
+        prev = q.commit_class_a_only(&header, &[ta]).unwrap();
+        hashes.push(header.hash);
+    }
+    let confirm = |h: u32| q.confirm_block(Height(h), &hashes[h as usize]).unwrap();
+
+    confirm(0);
+    q.join_tip_flush().unwrap();
+    assert_eq!(disk_seal(&q), Some(0));
+    for h in 1..4 {
+        confirm(h);
+    }
+    assert_eq!(q.tip_height(), Some(Height(3)));
+    assert_eq!(
+        disk_seal(&q),
+        Some(0),
+        "three batches inside one seal period start no barrier"
+    );
+
+    let killed = rbitcoin_query::testutil::TempDir::labeled("ibd-tip-pace-killed").unwrap();
+    copy_dir(q.store.path(), killed.path());
+    let reopened = Query::open_or_create_tiny(killed.path()).unwrap();
+    assert_eq!(
+        reopened.tip_height(),
+        Some(Height(0)),
+        "a kill loses the unsealed batches and nothing else"
+    );
+    drop(reopened);
+
+    assert!(
+        q.try_lock_tip_commit().is_none(),
+        "a rewind that must not wait on disk starts the owed barrier"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while disk_seal(&q) != Some(3) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(disk_seal(&q), Some(3), "nothing else ran that barrier");
+
+    q.disconnect_tip().unwrap();
+    assert_eq!(q.tip_height(), Some(Height(2)));
+    assert_eq!(disk_seal(&q), Some(2), "a disconnect seals its new tip");
+
+    confirm(3);
+    assert_eq!(disk_seal(&q), Some(2));
+    q.detach_confirm_write();
+    assert_eq!(
+        disk_seal(&q),
+        Some(3),
+        "the writer leaving seals the batch it owed"
+    );
+}
