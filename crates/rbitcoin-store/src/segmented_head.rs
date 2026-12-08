@@ -862,13 +862,31 @@ impl SegmentedTxHead {
     }
 
     pub fn flush(&self) -> Result<(), StoreError> {
+        let (held, snapshot) = self.flush_parts();
+        snapshot.and(held)
+    }
+
+    /// [`Self::flush`] for store open after a tail rebuild. The rebuilt
+    /// slots are in RAM, and the next open rebuilds them again without a
+    /// snapshot, so a snapshot that cannot be written (a full disk) is a
+    /// warning. The seal wait and the meta persist still fail open.
+    pub fn flush_after_rebuild(&self) -> Result<(), StoreError> {
+        let (held, snapshot) = self.flush_parts();
+        if let Err(e) = snapshot {
+            rbitcoin_log::warn!("store: tx.head snapshot after open rebuild failed: {e}");
+        }
+        held
+    }
+
+    /// `(seal wait and meta persist, snapshot)`. A seal error still leaves
+    /// the open tables on disk, and a failed snapshot leaves the previous
+    /// image, so neither skips the other steps.
+    fn flush_parts(&self) -> (Result<(), StoreError>, Result<(), StoreError>) {
         let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
-        // A seal error still leaves the open tables on disk. Returning
-        // first would skip the snapshot.
         let seal = self.wait_seal_locked();
-        self.snapshot_open_heads_locked()?;
+        let snapshot = self.snapshot_open_heads_locked();
         let meta = self.persist_meta_locked();
-        seal.and(meta)
+        (seal.and(meta), snapshot)
     }
 
     pub fn flush_async(&self) -> Result<(), StoreError> {

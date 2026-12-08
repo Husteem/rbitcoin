@@ -562,6 +562,38 @@ impl SnapshotImage {
     }
 }
 
+#[cfg(debug_assertions)]
+static SNAPSHOT_FULL: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Every [`AddressHead::write_snapshot`] to `path` fails with ENOSPC where
+/// it reserves the image, until [`clear_snapshot_full`].
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn set_snapshot_full(path: &Path) {
+    let mut armed = SNAPSHOT_FULL.lock().unwrap_or_else(|e| e.into_inner());
+    armed.insert(path.to_path_buf());
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn clear_snapshot_full(path: &Path) {
+    let mut armed = SNAPSHOT_FULL.lock().unwrap_or_else(|e| e.into_inner());
+    armed.remove(path);
+}
+
+#[cfg(debug_assertions)]
+fn refuse_if_snapshot_full(path: &Path) -> Result<(), StoreError> {
+    let armed = SNAPSHOT_FULL.lock().unwrap_or_else(|e| e.into_inner());
+    if armed.contains(path) {
+        return Err(StoreError::io(
+            path,
+            std::io::Error::from(std::io::ErrorKind::StorageFull),
+        ));
+    }
+    Ok(())
+}
+
 /// Fixed-width keyless txid → dense create_fk table.
 ///
 /// The slot array is anonymous memory. A slot is `rel | fp << bits`. The
@@ -620,15 +652,37 @@ impl AddressHead {
         self.dirty.load(Ordering::Acquire)
     }
 
-    /// Write the dense slot image, then commit `generation` in the footer.
+    /// Write the dense slot image to a sibling temp, commit `generation` in
+    /// its footer, then rename it over `path`.
     ///
     /// The image is synced while the footer generation is still 0. A crash
     /// before the second sync leaves generation 0, which segment open does
-    /// not trust. `generation` is the segment key count.
+    /// not trust. `generation` is the segment key count. A failed write
+    /// (a full disk) removes the temp and leaves the previous image at
+    /// `path`, so no stub takes its place.
     #[doc(hidden)]
     pub fn write_snapshot(&self, path: &Path, generation: u64) -> Result<(), StoreError> {
-        let _ = std::fs::remove_file(path);
-        let mut file = TableFile::create_trailing_header(path, TableKind::HashHead)?;
+        let tmp = crate::file::tmp_sidecar_path(path);
+        let _ = std::fs::remove_file(&tmp);
+        let written =
+            TableFile::create_trailing_header(&tmp, TableKind::HashHead).and_then(|file| {
+                #[cfg(debug_assertions)]
+                refuse_if_snapshot_full(path)?;
+                self.write_image(file, generation)
+            });
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return written;
+        }
+        std::fs::rename(&tmp, path).map_err(|e| StoreError::io(path, e))?;
+        if let Some(parent) = path.parent() {
+            crate::file::fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e))?;
+        }
+        self.dirty.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn write_image(&self, mut file: TableFile, generation: u64) -> Result<(), StoreError> {
         let body = self.layout.body_bytes();
         let need = body + TRAILING_FOOTER_LEN as u64;
         file.ensure_capacity(need)?;
@@ -649,9 +703,7 @@ impl AddressHead {
         }
         file.flush()?;
         file.set_trailing_ext(encode_layout_ext(self.layout, generation))?;
-        file.flush()?;
-        self.dirty.store(false, Ordering::Release);
-        Ok(())
+        file.flush()
     }
 
     #[inline]

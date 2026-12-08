@@ -14,16 +14,15 @@ fn tmp() -> rbitcoin_store::testutil::TempDir {
     rbitcoin_store::testutil::TempDir::labeled("store").unwrap()
 }
 
-/// A snapshot that cannot be written must not skip the Class A writebacks,
-/// and must not fail the shutdown flush.
+/// A `tx.head` flush that fails at stop fails the shutdown flush, so the
+/// node does not report a clean exit (issue 2370).
 #[test]
-fn shutdown_head_snapshot_error_still_returns_ok() {
+fn shutdown_head_flush_error_fails_the_shutdown_flush() {
     let dir = tmp();
     let s = Store::open_or_create_tiny(&dir).unwrap();
     let block = dir.join("tx.head").join("meta.tmp");
     std::fs::create_dir(&block).unwrap();
-    s.flush_for_shutdown(true)
-        .expect("a head snapshot error is logged, not returned");
+    assert!(s.flush_for_shutdown(true).is_err());
     let _ = std::fs::remove_dir(&block);
 }
 
