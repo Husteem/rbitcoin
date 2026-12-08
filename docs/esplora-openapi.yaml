@@ -975,12 +975,12 @@ paths:
         that passes stays in the pool when another fails. 200 carries
         `submitpackage`'s object once the package is evaluated, a failed
         member included. A request refused before evaluation (empty array,
-        undecodable member, `maxburnamount`, topology) is 400 with body
+        undecodable member, `maxfeerate`, `maxburnamount`, topology) is 400 with body
         `submitpackage RPC error: {"code":…,"message":…}`.
       parameters:
         - name: maxfeerate
           in: query
-          description: BTC/kvB. `0` means unlimited; omitted means 0.1.
+          description: BTC/kvB at satoshi precision, as bitcoind reads it. `0` means unlimited; omitted means 0.1. 1 or more, or more than 8 decimals, is 400.
           schema: { type: number, minimum: 0 }
         - name: maxburnamount
           in: query

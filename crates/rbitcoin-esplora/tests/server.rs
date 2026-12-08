@@ -4445,3 +4445,25 @@ async fn esplora_reply_bytes_timeout_and_adjust_neighborhood() {
 include!("esplora_sh_journey.rs");
 include!("esplora_http_journey.rs");
 include!("blindbit_journey.rs");
+
+/// `POST /txs/package` reads `maxfeerate` as bitcoind `submitpackage` does,
+/// at sat/kvB precision: 0.000015 BTC/kvB is 1500 sat/kvB, not 2000.
+#[test]
+fn package_maxfeerate_keeps_sat_per_kvb_precision() {
+    let ok = |s: Option<&str>| handlers::parse_package_maxfeerate(s.map(str::to_string)).ok();
+    let status = |s: &str| {
+        handlers::parse_package_maxfeerate(Some(s.to_string()))
+            .err()
+            .map(|r| r.status())
+    };
+    assert_eq!(ok(Some("0.000015")), Some(1500));
+    assert_eq!(ok(Some("0.00001501")), Some(1501));
+    assert_eq!(ok(Some("0.1")), Some(10_000_000));
+    assert_eq!(ok(None), Some(10_000_000));
+    assert_eq!(ok(Some("")), Some(10_000_000));
+    assert_eq!(ok(Some("0")), Some(0));
+    assert_eq!(status("1"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("0.000000015"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("-1"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("x"), Some(StatusCode::BAD_REQUEST));
+}

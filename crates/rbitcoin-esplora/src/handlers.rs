@@ -3288,6 +3288,33 @@ pub struct PackageQuery {
     pub maxburnamount: Option<String>,
 }
 
+/// `maxfeerate` (BTC/kvB) → sat/kvB for `POST /txs/package`. mempool/electrs
+/// parses it as a number and passes it to bitcoind `submitpackage`, which reads
+/// it at satoshi precision: `0.000015` is 1500 sat/kvB. A value bitcoind
+/// refuses (more than 8 decimals, 1 BTC/kvB or more) is 400 with its RPC
+/// error, as electrs relays it. Omitted is Core's default, `0` is unlimited.
+#[doc(hidden)]
+#[allow(clippy::result_large_err)] // axum `Response`
+pub fn parse_package_maxfeerate(s: Option<String>) -> Result<u64, Response> {
+    let Some(s) = s.filter(|s| !s.is_empty()) else {
+        return Ok(rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB);
+    };
+    let v: f64 = s
+        .parse()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid maxfeerate").into_response())?;
+    if !v.is_finite() || v < 0.0 {
+        return Err((StatusCode::BAD_REQUEST, "Invalid maxfeerate").into_response());
+    }
+    let params = rbitcoin_rpc::methods::RpcParams::positional(vec![Value::Null, json!(v)]);
+    rbitcoin_rpc::methods::mempool::opt_maxfeerate_sat_kvb(&params, 1).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("submitpackage RPC error: {e}"),
+        )
+            .into_response()
+    })
+}
+
 /// BTC → sat, as mempool/electrs parses `maxburnamount` before bitcoind sees it.
 #[allow(clippy::result_large_err)] // axum `Response`
 fn parse_maxburnamount_btc(s: Option<String>) -> Result<u64, Response> {
@@ -3312,9 +3339,7 @@ pub async fn post_tx_package(
     AxumQuery(q): AxumQuery<PackageQuery>,
     body: Bytes,
 ) -> Response {
-    let max_sat_kvb = match parse_maxfeerate_btc_kvb(MaxFeeQuery {
-        maxfeerate: q.maxfeerate,
-    }) {
+    let max_sat_kvb = match parse_package_maxfeerate(q.maxfeerate) {
         Ok(v) => v,
         Err(r) => return r,
     };

@@ -1978,6 +1978,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
         relay_cb,
         rpc_cpfp_cb,
         fail_cb,
+        cap_cb,
     ) = {
         let q = Query::open_or_create_tiny(td.store_path()).unwrap();
         accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -1988,11 +1989,11 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
             genesis.header.time,
             1,
             106,
-            9,
+            10,
         );
         q.flush().unwrap();
         (
-            cbs[0], cbs[1], cbs[2], cbs[3], cbs[4], cbs[5], cbs[6], cbs[7], cbs[8],
+            cbs[0], cbs[1], cbs[2], cbs[3], cbs[4], cbs[5], cbs[6], cbs[7], cbs[8], cbs[9],
         )
     };
 
@@ -2931,6 +2932,49 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
         !mempool_has(&mem, &script_child.compute_txid().to_string()),
         "{mem}"
     );
+
+    // `maxfeerate` is BTC/kvB at satoshi precision, as bitcoind reads it:
+    // 0.000015 caps at 1500 sat/kvB, so a transaction paying 1800 sat/kvB is
+    // refused, and the same transaction passes under 0.00002 (2000 sat/kvB).
+    let vsize =
+        acs_spend(cap_cb, 50_0000_0000, 0, ScriptBuf::from_bytes(vec![0x51])).vsize() as u64;
+    let cap_fee = vsize * 18 / 10;
+    assert!(cap_fee * 1000 > 1500 * vsize && cap_fee * 1000 <= 2000 * vsize);
+    let capped = acs_spend(
+        cap_cb,
+        50_0000_0000,
+        cap_fee,
+        ScriptBuf::from_bytes(vec![0x51]),
+    );
+    let capped_txid = capped.compute_txid().to_string();
+    let capped_body = json!([encode_tx(&capped)]).to_string();
+    let (st, body) = http_post(
+        esplora_addr,
+        "/txs/package?maxfeerate=0.000015",
+        &capped_body,
+    )
+    .await;
+    assert_eq!(st, 200, "package over maxfeerate: {body}");
+    let capped_v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(capped_v["package_msg"], "transaction failed", "{capped_v}");
+    assert_eq!(
+        capped_v["tx-results"][capped.compute_wtxid().to_string()]["error"],
+        "max feerate exceeded",
+        "{capped_v}"
+    );
+    let mem = jsonrpc(rpc_addr, "getrawmempool", json!([])).await;
+    assert!(!mempool_has(&mem, &capped_txid), "{mem}");
+    let (st, body) = http_post(
+        esplora_addr,
+        "/txs/package?maxfeerate=0.00002",
+        &capped_body,
+    )
+    .await;
+    assert_eq!(st, 200, "package under maxfeerate: {body}");
+    let under_v: Value = serde_json::from_str(&body).unwrap();
+    assert_package_rows(&under_v, "success", &[&capped]);
+    let mem = jsonrpc(rpc_addr, "getrawmempool", json!([])).await;
+    assert!(mempool_has(&mem, &capped_txid), "{mem}");
     pin_broadcast_reject_matches_sendraw(
         rpc_addr,
         electrum_addr,
