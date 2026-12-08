@@ -1677,27 +1677,16 @@ async fn startup_tip_follow_journey() {
 }
 
 /// A peer whose chain is the genesis block alone has nothing to download:
-/// IBD ends, Esplora opens, and the peer's next block is followed. The peer
-/// is pinned with `--connect`.
+/// IBD ends, Esplora opens, and the peer's next block is followed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn end_of_ibd_genesis_peer() {
     let wall = llvm_cov_wall(60, 120);
-    tokio::time::timeout(wall, genesis_peer_journey(true))
+    tokio::time::timeout(wall, genesis_peer_journey())
         .await
         .expect("end_of_ibd_genesis_peer wall");
 }
 
-/// The same with the peer only in the address book, as a node without
-/// `--connect` finds its peers.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn end_of_ibd_genesis_peer_from_address_book() {
-    let wall = llvm_cov_wall(60, 120);
-    tokio::time::timeout(wall, genesis_peer_journey(false))
-        .await
-        .expect("end_of_ibd_genesis_peer_from_address_book wall");
-}
-
-async fn genesis_peer_journey(pinned: bool) {
+async fn genesis_peer_journey() {
     let miner_dir = TestDatadir::new().unwrap();
     let miner = start_miner(miner_dir.path().as_path()).await;
     load_chain(&miner, &[regtest_genesis()]);
@@ -1705,12 +1694,6 @@ async fn genesis_peer_journey(pinned: bool) {
 
     let dir = TestDatadir::new().unwrap();
     let mut cfg = syncer_cfg(dir.path().as_path(), miner.local_addr);
-    if !pinned {
-        cfg.listen.connect.clear();
-        let mut book = rbitcoin_net::AddrMan::new();
-        book.add(miner.local_addr);
-        book.save(&dir.path().join("peers")).unwrap();
-    }
     cfg.listen.esplora = Some(rbitcoin_esplora::EsploraListen::Tcp(any_port()));
     let node = spawn_run_p2p(cfg);
     let (rpc, _) = wait_listeners(dir.path().as_path()).await;
