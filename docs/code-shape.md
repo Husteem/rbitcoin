@@ -180,8 +180,10 @@ one, `any` whose arguments all are, and `not(not(...))` of one),
 including a semicolon item and an attribute split across lines.
 `cfg(any(test, other))` and `cfg(not(test))` still count. One
 test-only attribute is enough, so `#[cfg(unix)] #[cfg(test)]` is
-skipped. A `>` closes only the generic that opened in the same
-braces, parentheses, and brackets. A comparison or shift `>` does
+skipped. Attributes bind to the next item, so a `#[cfg(test)]` item
+does not hide a production item on the same line. A `>` closes only
+the generic that opened in the same braces, parentheses, and brackets.
+A comparison or shift `>` does
 not, so `&&` on its right is still a borrow. A `:` in a struct
 literal starts an expression. A string
 or character literal counts as one value, and

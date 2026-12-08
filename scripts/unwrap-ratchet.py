@@ -265,6 +265,179 @@ def bare_on_line(code: str, prev: str) -> int:
     return n
 
 
+def _attr_end(code: str, i: int) -> int | None:
+    """Index just past `#[...]` or `#![...]` starting at `#`, or None."""
+    k = i + 1
+    n = len(code)
+    while k < n and code[k].isspace():
+        k += 1
+    if k < n and code[k] == "!":
+        k += 1
+        while k < n and code[k].isspace():
+            k += 1
+    if k >= n or code[k] != "[":
+        return None
+    depth = 0
+    while k < n:
+        if code[k] == "[":
+            depth += 1
+        elif code[k] == "]":
+            depth -= 1
+            if depth == 0:
+                return k + 1
+        k += 1
+    return n
+
+
+def _at_item(code: str, i: int) -> bool:
+    return ITEM_RE.match(code, i) is not None
+
+
+def _is_semi_item(code: str, i: int) -> bool:
+    """const, static, and type end at `;`. `const fn` is a function."""
+    matched = re.match(r"(const|static|type)\b", code[i:])
+    if not matched:
+        return False
+    j = i + matched.end()
+    while j < len(code) and code[j].isspace():
+        j += 1
+    return re.match(r"fn\b", code[j:]) is None
+
+
+def _item_end(
+    code: str, i: int, paren: int, bracket: int, brace: int, semi: bool
+) -> tuple[int, bool, int, int, int, bool, bool]:
+    """End of the item whose header starts at `i`.
+
+    Returns end, body_open, paren, bracket, brace, semi, closed.
+    `paren` and `bracket` carry an unfinished signature, so `[u8;\\n 4]`
+    does not end the item at the semicolon. A const, static, or type ends
+    at `;`, so `{ true } && other` stays inside that item. A function-like
+    item ends at its body `}` or at `;` before the body. body_open is true
+    when a `{` that belongs to the item is still open.
+    """
+    body = False
+    k = i
+    n = len(code)
+    while k < n:
+        c = code[k]
+        if c == "(":
+            paren += 1
+        elif c == ")":
+            paren = max(0, paren - 1)
+        elif c == "[":
+            bracket += 1
+        elif c == "]":
+            bracket = max(0, bracket - 1)
+        elif c == "{":
+            if not semi and paren == 0 and bracket == 0 and brace == 0:
+                body = True
+            brace += 1
+        elif c == "}":
+            brace = max(0, brace - 1)
+            if body and brace == 0 and paren == 0 and bracket == 0:
+                return k + 1, False, 0, 0, 0, False, True
+        elif c == ";" and paren == 0 and bracket == 0 and brace == 0 and (semi or not body):
+            return k + 1, False, 0, 0, 0, False, True
+        k += 1
+    return n, brace > 0 and (semi or body), paren, bracket, brace, semi, False
+
+
+def _mask_test_items(
+    code: str,
+    pending: bool,
+    saw_item: bool,
+    paren: int,
+    bracket: int,
+    brace: int,
+    semi: bool,
+) -> tuple[str, bool, bool, bool, int, int, int, bool]:
+    """Blank test-only items. Each attribute binds to the next item only.
+
+    A `#[cfg(test)]` later on the line does not hide an earlier production
+    item, and a production item after the test item still counts.
+    Returns visible text, pending, saw_item, body_open, paren, bracket,
+    brace, semi.
+    """
+    out = list(code)
+    n = len(code)
+    i = 0
+    group_test = pending
+    group_start: int | None = 0 if (pending or saw_item) else None
+
+    def blank(start: int, end: int) -> None:
+        for k in range(start, end):
+            out[k] = " "
+
+    def finish_open(body_open: bool, closed: bool, end: int) -> tuple | None:
+        if group_test:
+            blank(0 if group_start is None else group_start, end)
+        if body_open:
+            # Only a test body suppresses the following lines.
+            return "".join(out), False, False, group_test, 0, 0, 0, False
+        if not closed:
+            return "".join(out), group_test, True, False, paren, bracket, brace, semi
+        return None
+
+    while i < n:
+        if saw_item:
+            end, body_open, paren, bracket, brace, semi, closed = _item_end(
+                code, i, paren, bracket, brace, semi
+            )
+            held = finish_open(body_open, closed, end)
+            if held is not None:
+                return held
+            saw_item = False
+            group_test = False
+            group_start = None
+            pending = False
+            paren = 0
+            bracket = 0
+            brace = 0
+            semi = False
+            i = end
+            continue
+        c = code[i]
+        if c.isspace():
+            i += 1
+            continue
+        if c == "#":
+            end = _attr_end(code, i)
+            if end is None:
+                i += 1
+                continue
+            if group_start is None:
+                group_start = i
+            if cfg_attr_test_only(code[i:end]):
+                group_test = True
+            i = end
+            continue
+        if _at_item(code, i):
+            semi = _is_semi_item(code, i)
+            end, body_open, paren, bracket, brace, semi, closed = _item_end(
+                code, i, 0, 0, 0, semi
+            )
+            # Blank from this item's attributes, not from an earlier item.
+            if group_test:
+                blank(group_start if group_start is not None else i, end)
+            if body_open:
+                return "".join(out), False, False, group_test, 0, 0, 0, False
+            if not closed:
+                return "".join(out), group_test, True, False, paren, bracket, brace, semi
+            group_test = False
+            group_start = None
+            pending = False
+            paren = 0
+            bracket = 0
+            brace = 0
+            semi = False
+            i = end
+            continue
+        i += 1
+    pending = group_test if group_start is not None or saw_item else False
+    return "".join(out), pending, saw_item, False, paren, bracket, brace, semi
+
+
 def file_count(path: str, line_fn=bare_on_line, literal_mark: str | None = None) -> int:
     text = open(path, encoding="utf-8", errors="replace").read()
     lines = blank_non_code(text, literal_mark).splitlines()
@@ -272,6 +445,10 @@ def file_count(path: str, line_fn=bare_on_line, literal_mark: str | None = None)
     test_stack: list[int] = []
     pending = False
     saw_item = False
+    sig_paren = 0
+    sig_bracket = 0
+    sig_brace = 0
+    sig_semi = False
     prev = ""
     n = 0
     cfg_collect = False
@@ -293,11 +470,12 @@ def file_count(path: str, line_fn=bare_on_line, literal_mark: str | None = None)
                 if cfg_attr_test_only(blob):
                     pending = True
                     saw_item = False
+                    sig_paren = 0
+                    sig_bracket = 0
+                    sig_brace = 0
+                    sig_semi = False
             else:
                 item_code = ""
-        elif cfg_attr_test_only(code):
-            pending = True
-            saw_item = False
         elif CFG_OPEN.search(code) and "]" not in code:
             # `#[cfg(` whose `]` is on a later line. The item after the
             # closing bracket is the one that may be test-only.
@@ -307,47 +485,32 @@ def file_count(path: str, line_fn=bare_on_line, literal_mark: str | None = None)
             item_code = ""
         look = item_code if held_attr else code
         stripped = code.strip()
-        look_stripped = look.strip()
         in_test = bool(test_stack)
-        skip_line = False
-        if held_attr and not look_stripped:
-            pass
-        elif pending and "{" in look:
-            test_stack.append(depth)
-            pending = False
-            saw_item = False
-            in_test = True
-        elif pending and look_stripped:
-            # Attribute-only lines keep the skip open. Once the item header
-            # starts, a `where` clause stays with it until `{` or `;`.
-            # A braceless item ends in `;` and must not swallow the next one.
-            # The header and the `;` line are the item: do not scan them.
-            attr_only = (
-                look_stripped.startswith("#")
-                and "{" not in look_stripped
-                and not look_stripped.endswith(";")
+        visible = look
+        body_open = False
+        if not in_test and not (held_attr and not look.strip() and not saw_item):
+            visible, pending, saw_item, body_open, sig_paren, sig_bracket, sig_brace, sig_semi = (
+                _mask_test_items(
+                    look, pending, saw_item, sig_paren, sig_bracket, sig_brace, sig_semi
+                )
             )
-            if not attr_only:
-                if ITEM_RE.search(look):
-                    saw_item = True
-                if look_stripped.endswith(";") and saw_item:
-                    pending = False
-                    saw_item = False
-                    skip_line = True
-                elif saw_item:
-                    skip_line = True
-                else:
-                    pending = False
-        if not in_test:
-            if skip_line:
-                # The closing `]` of a split attribute may share a line
-                # with the test item. The scanner must see that `]` or it
-                # treats the next production item as attribute text.
-                end = code.find("]")
-                if held_attr and end >= 0:
-                    n += line_fn(code[: end + 1], prev)
+            if body_open:
+                test_stack.append(depth)
+                in_test = True
+        if not in_test or body_open:
+            # A split `#[cfg(` stays open until its `]`. Those lines are not
+            # the item, and the boolean scanner has to see every bracket or
+            # a later `||` looks like an operator. The `]` may share a line
+            # with the item. Test-only items on that line are already blank.
+            if held_attr and "]" not in code:
+                scanned = code
             else:
-                n += line_fn(code, prev)
+                prefix = ""
+                if held_attr and "]" in code:
+                    prefix = code[: code.find("]") + 1]
+                scanned = prefix + visible
+            if scanned.strip():
+                n += line_fn(scanned, prev)
         depth += code.count("{") - code.count("}")
         while test_stack and depth <= test_stack[-1]:
             test_stack.pop()
