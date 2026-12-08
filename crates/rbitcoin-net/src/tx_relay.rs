@@ -1903,11 +1903,16 @@ impl SettleGate {
     /// thread, or during a hold a read already gave up on, it does not wait.
     fn wait_even(&self) -> u64 {
         let gen = self.gen();
-        if gen.is_multiple_of(2)
-            || self.gave_up_on.load(Ordering::SeqCst) == gen
-            || (crate::reactor::on_tokio_worker() && !crate::reactor::in_blocking_region())
-        {
+        if gen.is_multiple_of(2) {
             return gen;
+        }
+        if self.gave_up_on.load(Ordering::SeqCst) == gen {
+            return gen;
+        }
+        if crate::reactor::on_tokio_worker() {
+            if !crate::reactor::in_blocking_region() {
+                return gen;
+            }
         }
         let t0 = Instant::now();
         let max = *self.wait_max.lock().unwrap_or_else(|e| e.into_inner());
@@ -1916,10 +1921,13 @@ impl SettleGate {
         let gen = loop {
             let gen = self.gen();
             let left = max.saturating_sub(t0.elapsed());
-            if gen.is_multiple_of(2)
-                || left.is_zero()
-                || self.gave_up_on.load(Ordering::SeqCst) == gen
-            {
+            if gen.is_multiple_of(2) {
+                break gen;
+            }
+            if left.is_zero() {
+                break gen;
+            }
+            if self.gave_up_on.load(Ordering::SeqCst) == gen {
                 break gen;
             }
             wake = self
@@ -3142,8 +3150,10 @@ impl MempoolHub {
                 // Still-unconfirmed parents are mempool dependencies, not chain
                 // outputs. A parent this call already knows is confirmed is on
                 // chain even while it sits in the pool, so its output may be spent.
-                if g.graph.contains(&op.txid) && !confirmed_resident.contains(&op.txid) {
-                    continue;
+                if g.graph.contains(&op.txid) {
+                    if !confirmed_resident.contains(&op.txid) {
+                        continue;
+                    }
                 }
                 match aux.get(i).and_then(|a| a.create_fk) {
                     Some(fk) if store.is_confirmed_strong(fk).map_err(|_| ())? => {
@@ -3501,8 +3511,10 @@ impl MempoolHub {
         if let Some(fk) = fk {
             if let Ok(c) = self.tip_ctx.lock() {
                 if let Some((cached_fk, ctx)) = *c {
-                    if cached_fk == fk && ctx.height == height {
-                        return (Some(fk), ctx);
+                    if cached_fk == fk {
+                        if ctx.height == height {
+                            return (Some(fk), ctx);
+                        }
                     }
                 }
             }
@@ -4661,13 +4673,14 @@ impl MempoolHub {
             // Core `fRejectedParents`: a child of a rejected parent is rejected
             // by txid too. A consensus-invalid parent makes the child
             // `MissingPrevout` here rather than an orphan.
-            if matches!(e, AcceptError::MissingPrevout(_))
-                && tx
+            if matches!(e, AcceptError::MissingPrevout(_)) {
+                if tx
                     .input
                     .iter()
                     .any(|i| self.try_recent_reject_txid(&i.previous_output.txid))
-            {
-                self.note_recent_reject_txid(tx.compute_txid());
+                {
+                    self.note_recent_reject_txid(tx.compute_txid());
+                }
             }
         }
         if let Some(rec) = rec {
@@ -6544,8 +6557,10 @@ impl MempoolHub {
         if let Ok(mut g) = self.inner.try_write() {
             return Some(f(&mut g));
         }
-        if crate::reactor::on_tokio_worker() && !crate::reactor::in_blocking_region() {
-            return None;
+        if crate::reactor::on_tokio_worker() {
+            if !crate::reactor::in_blocking_region() {
+                return None;
+            }
         }
         Some(f(&mut self.lock_write()))
     }
@@ -7492,8 +7507,10 @@ impl MempoolHub {
             extra.insert(w);
             let sid = sid_of(tx);
             if needed.contains(&sid) {
-                if !fill.mempool.contains(&w) && !fill.orphan.contains(&w) {
-                    fill.extra.insert(w);
+                if !fill.mempool.contains(&w) {
+                    if !fill.orphan.contains(&w) {
+                        fill.extra.insert(w);
+                    }
                 }
                 out.entry(sid).or_default().push(tx.clone());
             }
@@ -8393,8 +8410,10 @@ impl MempoolHub {
         const JITTER_SECS: u64 = 300;
         let now = self.relay_now_secs();
         let due = self.unbroadcast_reattempt_at.load(Ordering::Relaxed);
-        if due != 0 && now < due {
-            return;
+        if due != 0 {
+            if now < due {
+                return;
+            }
         }
         let jitter = crate::peer::rand_nonce() % JITTER_SECS;
         self.unbroadcast_reattempt_at
