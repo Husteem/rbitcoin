@@ -3315,9 +3315,13 @@ pub fn parse_package_maxfeerate(s: Option<String>) -> Result<u64, Response> {
     })
 }
 
-/// BTC → sat, as mempool/electrs parses `maxburnamount` before bitcoind sees it.
+/// `maxburnamount` (BTC) → sat for `POST /txs/package`. mempool/electrs
+/// parses it as a number and passes it to bitcoind `submitpackage`, which reads
+/// it at satoshi precision: a fraction of a satoshi is 400 with its RPC error,
+/// as electrs relays it. Omitted is 0.
+#[doc(hidden)]
 #[allow(clippy::result_large_err)] // axum `Response`
-fn parse_maxburnamount_btc(s: Option<String>) -> Result<u64, Response> {
+pub fn parse_maxburnamount_btc(s: Option<String>) -> Result<u64, Response> {
     let Some(s) = s.filter(|s| !s.is_empty()) else {
         return Ok(0);
     };
@@ -3327,7 +3331,15 @@ fn parse_maxburnamount_btc(s: Option<String>) -> Result<u64, Response> {
     if !v.is_finite() || v < 0.0 {
         return Err((StatusCode::BAD_REQUEST, "Invalid maxburnamount").into_response());
     }
-    Ok((v * 100_000_000.0).round() as u64)
+    let params =
+        rbitcoin_rpc::methods::RpcParams::positional(vec![Value::Null, Value::Null, json!(v)]);
+    rbitcoin_rpc::methods::mempool::opt_maxburn_sat(&params, 2).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("submitpackage RPC error: {e}"),
+        )
+            .into_response()
+    })
 }
 
 /// `POST /txs/package`. mempool/electrs relays bitcoind `submitpackage`, so

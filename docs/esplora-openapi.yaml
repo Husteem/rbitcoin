@@ -974,9 +974,14 @@ paths:
         Members are admitted as RPC `submitpackage` admits them, so a member
         that passes stays in the pool when another fails. 200 carries
         `submitpackage`'s object once the package is evaluated, a failed
-        member included. A request refused before evaluation (empty array,
-        undecodable member, `maxfeerate`, `maxburnamount`, topology) is 400 with body
-        `submitpackage RPC error: {"code":…,"message":…}`.
+        member included. What bitcoind refuses before evaluation (empty
+        array, undecodable member, a `maxfeerate` or `maxburnamount` it does
+        not accept, a burn over `maxburnamount`, topology) is 400 with body
+        `submitpackage RPC error: {"code":…,"message":…}`. The route's own
+        checks answer plain-text 400: `invalid json: …`, more than 25
+        members, a member of the wrong length or not hex, and
+        `Invalid maxfeerate` / `Invalid maxburnamount` for a value that is
+        not a non-negative number. A body over the limit is 413.
       parameters:
         - name: maxfeerate
           in: query
@@ -984,7 +989,7 @@ paths:
           schema: { type: number, minimum: 0 }
         - name: maxburnamount
           in: query
-          description: BTC. Omitted means 0.
+          description: BTC at satoshi precision, as bitcoind reads it. Omitted means 0. More than 8 decimals is 400.
           schema: { type: number, minimum: 0 }
       requestBody:
         required: true

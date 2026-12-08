@@ -4467,3 +4467,23 @@ fn package_maxfeerate_keeps_sat_per_kvb_precision() {
     assert_eq!(status("-1"), Some(StatusCode::BAD_REQUEST));
     assert_eq!(status("x"), Some(StatusCode::BAD_REQUEST));
 }
+
+/// `POST /txs/package` reads `maxburnamount` as bitcoind `submitpackage` does,
+/// at satoshi precision: a fraction of a satoshi is refused, not rounded.
+#[test]
+fn package_maxburnamount_keeps_satoshi_precision() {
+    let ok = |s: Option<&str>| handlers::parse_maxburnamount_btc(s.map(str::to_string)).ok();
+    let status = |s: &str| {
+        handlers::parse_maxburnamount_btc(Some(s.to_string()))
+            .err()
+            .map(|r| r.status())
+    };
+    assert_eq!(ok(None), Some(0));
+    assert_eq!(ok(Some("")), Some(0));
+    assert_eq!(ok(Some("0")), Some(0));
+    assert_eq!(ok(Some("0.00000001")), Some(1));
+    assert_eq!(ok(Some("0.5")), Some(50_000_000));
+    assert_eq!(status("0.000000006"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("-1"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("x"), Some(StatusCode::BAD_REQUEST));
+}
