@@ -2278,7 +2278,9 @@ fn strong_bits_batch_matches_is_strong_across_words() {
         s.confirmed.set(&write, Height(h), fk).unwrap();
     }
     assert_eq!(
-        s.confirmed.get_pair_with_tip(Height(1)).unwrap(),
+        s.confirmed
+            .get_pair_with_tip([Height(1), Height(2)])
+            .unwrap(),
         ([Some(fks[1]), Some(fks[2])], Some(Height(2)))
     );
 
