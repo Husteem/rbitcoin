@@ -1562,6 +1562,15 @@ fn genesis_peer_walk(
     params: rbitcoin_consensus::ChainParams,
     floor: Option<[u8; 32]>,
 ) -> (rbitcoin_query::testutil::TempDir, IbdWorkState) {
+    genesis_peer_walk_with(label, params, floor, Vec::new())
+}
+
+fn genesis_peer_walk_with(
+    label: &str,
+    params: rbitcoin_consensus::ChainParams,
+    floor: Option<[u8; 32]>,
+    others: Vec<PeerSlot>,
+) -> (rbitcoin_query::testutil::TempDir, IbdWorkState) {
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
     let hub = rbitcoin_net::chain::ChainHub::new(q, params, rbitcoin_consensus::Milestone::NONE);
     hub.ensure_genesis().unwrap();
@@ -1569,7 +1578,9 @@ fn genesis_peer_walk(
     assert_eq!(hub.tip_height(), Some(0));
     assert!(hub.milestone.anchor.is_none());
     let (s0, _rx) = slot(0, 0);
-    let mut st = IbdWorkState::new(vec![s0], hub.tip_hash(), hub.tip_height());
+    let mut slots = vec![s0];
+    slots.extend(others);
+    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
     plant_origin(&mut st, &hub);
     // The peer advertised height 0 and answered getheaders empty.
     st.headers_done = true;
@@ -1607,4 +1618,38 @@ fn genesis_peer_below_the_testnet4_floor_holds_ibd() {
     );
     assert_eq!(st.min_chain_work, floor);
     assert!(!ibd_caught_up(&st, 0));
+}
+
+/// A peer that advertised height 1 and disconnected before sending headers
+/// leaves `max_peer_height` at 1. The live peer at genesis still ends IBD.
+#[test]
+fn departed_taller_peer_does_not_hold_the_genesis_exit() {
+    use rbitcoin_ibd::ibd::exit::ibd_caught_up;
+    let (mut gone, _rx) = slot(1, 1);
+    gone.alive = false;
+    let (_dir, st) = genesis_peer_walk_with(
+        "genesis-peer-departed",
+        rbitcoin_consensus::ChainParams::regtest(),
+        None,
+        vec![gone],
+    );
+    assert_eq!(st.max_peer_height, 1);
+    assert!(ibd_caught_up(&st, 0));
+}
+
+/// A live peer taller than genesis that has not answered headers holds IBD.
+#[test]
+fn live_unqueried_taller_peer_holds_the_genesis_exit() {
+    use rbitcoin_ibd::ibd::exit::ibd_caught_up;
+    let (taller, _rx) = slot(1, 1);
+    let (_dir, mut st) = genesis_peer_walk_with(
+        "genesis-peer-taller",
+        rbitcoin_consensus::ChainParams::regtest(),
+        None,
+        vec![taller],
+    );
+    assert!(!ibd_caught_up(&st, 0));
+    // Once it answers headers empty, it no longer holds the exit.
+    st.header_walk.walk_quiet.insert(1);
+    assert!(ibd_caught_up(&st, 0));
 }
