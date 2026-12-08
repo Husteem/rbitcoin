@@ -675,7 +675,10 @@ impl AddressHead {
             let _ = std::fs::remove_file(&tmp);
             return written;
         }
-        std::fs::rename(&tmp, path).map_err(|e| StoreError::io(path, e))?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(StoreError::io(path, e));
+        }
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             crate::file::fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e))?;
         }
