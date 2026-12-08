@@ -409,7 +409,7 @@ Core `GetNetworkHashPS`: `chainwork(end) − chainwork(start)` over `(maxTime �
 
 ### `generatetoaddress` / `generatetodescriptor` / `generateblock` / `generate`
 
-**Regtest, and signet whose challenge is exactly `OP_TRUE`.** Mine through `ChainHub::accept_block` (same confirm as P2P). The `OP_TRUE` signet path uses signet bits and an empty BIP325 solution. First generated block includes `select_block_template`, then `remove_for_block`.
+**Regtest, and signet whose challenge is exactly `OP_TRUE`.** Mine through `ChainHub::accept_block` (same confirm as P2P). The `OP_TRUE` signet path uses signet bits and an empty BIP325 solution. First generated block includes `select_block_template`, then `remove_for_block`. The header version is Core `BlockAssembler`'s: `--block-version` when set on regtest, else `ComputeBlockVersion` at the parent, so generated blocks signal every `STARTED` or `LOCKED_IN` deployment. Unlike the template, an override does not add a `LOCKED_IN` bit. Default regtest `testdummy` therefore locks in after 288 generated blocks and is active from height 432, as in Core.
 
 `generatetodescriptor` accepts `raw(HEX)`, `addr(ADDRESS)`, or a bare address.
 
@@ -425,7 +425,7 @@ A proposal needs no rules. One without string `data` is `-3`. A mode other than 
 
 The template has Core's `rules` (`csv`, `!segwit` and `taproot` once segwit is active, `!signet`, `!consensuscleanup` on testnet5, `testdummy` once active), `vbavailable`, `vbrequired` `0`, `coinbaseaux` `{}`, and `signet_challenge` on signet. Before segwit it has the legacy sigop and size limits and no `weightlimit`. `default_witness_commitment` is always present, as in Core 32.
 
-`warnings` is the same string array as `getblockchaininfo` ([`COMPAT.md`](../COMPAT.md)). Proposal validates without connecting and returns Core reject needles (`bad-cb-missing`, `bad-cb-amount`, `bad-txns-premature-spend-of-coinbase`, `bad-txns-nonfinal` for BIP113 and BIP68, `bad-version`, `bad-diffbits`, `time-too-old`, …). `version` is `--block-version` when set, else Core `ComputeBlockVersion`: `VERSIONBITS_TOP_BITS` plus the bit of every deployment that is `STARTED` or `LOCKED_IN`, with Core's start time, timeout and `min_activation_height` (state cached per period-end hash). By default regtest has `testdummy` (bit 28, start 0, no timeout, 144-block periods, 108 signals to lock in) and other networks have it never active. `--version-bits-params` changes that on any network but mainnet.
+`warnings` is the same string array as `getblockchaininfo` ([`COMPAT.md`](../COMPAT.md)). Proposal validates without connecting and returns Core reject needles (`bad-cb-missing`, `bad-cb-amount`, `bad-txns-premature-spend-of-coinbase`, `bad-txns-nonfinal` for BIP113 and BIP68, `bad-version`, `bad-diffbits`, `time-too-old`, …). `version` is `--block-version` when set (regtest only), else Core `ComputeBlockVersion`: `VERSIONBITS_TOP_BITS` plus the bit of every deployment that is `STARTED` or `LOCKED_IN`, with Core's start time, timeout and `min_activation_height` (state cached per period-end hash). By default regtest has `testdummy` (bit 28, start 0, no timeout, 144-block periods, 108 signals to lock in) and other networks have it never active. `--version-bits-params` changes that on any network but mainnet.
 
 A locked-in `testdummy` sets bit 28 on an overridden version too. `longpollid` is Core's 64-hex tip followed by the mempool update counter, and waits until either changes. One whose first 64 characters are not a hash is `-8`.
 

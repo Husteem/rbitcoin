@@ -4694,7 +4694,7 @@ fn template_versionbits_follow_regtest_testdummy() {
     assert_eq!(started["rules"], json!(["csv", "!segwit", "taproot"]));
 
     mine_versioned(&ctx, &hub, (TOP | DUMMY) as i32, 2);
-    dispatch(&ctx, "generate", vec![json!(2)]).unwrap();
+    mine_versioned(&ctx, &hub, TOP as i32, 2);
     hub.set_block_version(1337);
     assert_eq!(bip9_template(&ctx)["version"], 1337, "2 of 3 signals stay STARTED");
     hub.set_block_version(0);
@@ -4709,7 +4709,7 @@ fn template_versionbits_follow_regtest_testdummy() {
         "Core getdeploymentinfo at height 7"
     );
 
-    dispatch(&ctx, "generate", vec![json!(1)]).unwrap();
+    mine_versioned(&ctx, &hub, TOP as i32, 1);
     mine_versioned(&ctx, &hub, (TOP | DUMMY) as i32, 3);
     let last_signal = best_hash(&ctx);
     assert_eq!(
@@ -4730,7 +4730,7 @@ fn template_versionbits_follow_regtest_testdummy() {
     assert_eq!(bip9_template(&ctx)["version"], 1337 | DUMMY, "LOCKED_IN sets the bit");
     hub.set_block_version(0);
 
-    dispatch(&ctx, "generate", vec![json!(4)]).unwrap();
+    mine_versioned(&ctx, &hub, TOP as i32, 4);
     let active = bip9_template(&ctx);
     assert_eq!(active["height"], 16);
     assert_eq!(active["version"], TOP, "{active}");
@@ -4745,7 +4745,52 @@ fn template_versionbits_follow_regtest_testdummy() {
     }});
     assert_eq!(testdummy_row(&ctx, None), locked_in);
 
-    testdummy_reorg_keeps_stale_state(&ctx, last_signal, old_tip, &locked_in);
+    testdummy_reorg_keeps_stale_state(&ctx, &hub, last_signal, old_tip, &locked_in);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Core `generate*` mines through `BlockAssembler`, whose version is
+/// `-blockversion` on regtest or else `ComputeBlockVersion`. Generated
+/// blocks alone walk `testdummy` from DEFINED to ACTIVE, and an override
+/// replaces the version outright: only the template adds a LOCKED_IN bit.
+#[test]
+fn generate_signals_deployments_like_core_assembler() {
+    use rbitcoin_consensus::versionbits::DeploymentId;
+    const TOP: i64 = 0x2000_0000;
+    const DUMMY: i64 = 1 << 28;
+    let mut params = rbitcoin_consensus::ChainParams::regtest();
+    let dummy = params.deployments.get_mut(DeploymentId::TestDummy);
+    dummy.period = 4;
+    dummy.threshold = 3;
+    let (ctx, dir, hub) = ctx_regtest_hub_on(params, 300_000_000);
+    let version_at = |h: u32| {
+        let hash = dispatch(&ctx, "getblockhash", vec![json!(h)]).unwrap();
+        dispatch(&ctx, "getblockheader", vec![hash]).unwrap()["version"].clone()
+    };
+    let status = || {
+        let row = testdummy_row(&ctx, None);
+        (row["bip9"]["status"].clone(), row["bip9"]["status_next"].clone())
+    };
+
+    dispatch(&ctx, "generate", vec![json!(7)]).unwrap();
+    assert_eq!(version_at(3), TOP, "DEFINED sets no bit");
+    for h in 4..=7 {
+        assert_eq!(version_at(h), TOP | DUMMY, "STARTED signals at {h}");
+    }
+    assert_eq!(status(), (json!("started"), json!("locked_in")));
+
+    hub.set_block_version(1337);
+    dispatch(&ctx, "generate", vec![json!(1)]).unwrap();
+    hub.set_block_version(0);
+    assert_eq!(version_at(8), 1337, "the override takes no LOCKED_IN bit");
+    let address = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+    dispatch(&ctx, "generatetoaddress", vec![json!(3), json!(address)]).unwrap();
+    assert_eq!(version_at(11), TOP | DUMMY, "LOCKED_IN signals");
+    assert_eq!(status(), (json!("locked_in"), json!("active")));
+
+    dispatch(&ctx, "generate", vec![json!(1)]).unwrap();
+    assert_eq!(version_at(12), TOP, "ACTIVE sets no bit");
+    assert_eq!(status(), (json!("active"), json!("active")));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4753,6 +4798,7 @@ fn template_versionbits_follow_regtest_testdummy() {
 /// back to STARTED, and the stale tip keeps its own chain's LOCKED_IN row.
 fn testdummy_reorg_keeps_stale_state(
     ctx: &RpcContext,
+    hub: &rbitcoin_net::ChainHub,
     last_signal: Value,
     old_tip: Value,
     locked_in: &Value,
@@ -4760,7 +4806,7 @@ fn testdummy_reorg_keeps_stale_state(
     const TOP: i64 = 0x2000_0000;
     const DUMMY: i64 = 1 << 28;
     dispatch(ctx, "invalidateblock", vec![last_signal]).unwrap();
-    dispatch(ctx, "generate", vec![json!(5)]).unwrap();
+    mine_versioned(ctx, hub, TOP as i32, 5);
     let reorged = bip9_template(ctx);
     assert_eq!(reorged["height"], 16);
     assert_eq!(reorged["version"], TOP | DUMMY, "{reorged}");

@@ -2831,7 +2831,9 @@ impl ChainHub {
 
     /// Regtest mines at the next-work bits. An `OP_TRUE` signet uses signet
     /// bits and an empty BIP325 solution so `generatetoaddress` can extend
-    /// that challenge the way Bitcoin Core's miner does.
+    /// that challenge the way Bitcoin Core's miner does. The header version is
+    /// Core `BlockAssembler`'s: `--block-version`, else `ComputeBlockVersion`
+    /// at `prev`.
     #[doc(hidden)]
     pub fn mine_paying_block(
         &self,
@@ -2846,6 +2848,15 @@ impl ChainHub {
             .signet_challenge
             .as_ref()
             .is_some_and(|s| s.as_bytes() == [rbitcoin_primitives::OP_TRUE]);
+        let deployments = self
+            .query
+            .deployment_states(
+                &self.params,
+                Height(height.saturating_sub(1)),
+                &prev.to_byte_array(),
+            )
+            .map_err(NetError::store)?;
+        let version = self.gbt_block_version(&deployments);
         if !op_true {
             let bits = rbitcoin_query::expected_next_bits(
                 self.query.as_ref(),
@@ -2861,6 +2872,7 @@ impl ChainHub {
                 script_pubkey,
                 extra_txs,
                 bits,
+                version,
             )
             .map_err(|e| NetError::Consensus(e.into()));
         }
@@ -2876,6 +2888,7 @@ impl ChainHub {
             bits,
             script_pubkey,
             extra_txs,
+            version,
         ))
     }
 
