@@ -3310,9 +3310,11 @@ fn try_start_headers_sync_refuses_stopped_or_already_started() {
         PeerConnType::OutboundFullRelay,
     );
     assert!(hub.try_start_headers_sync(&live, now, genesis_time));
+    // Caught up: the slot exchange is not consulted, so only `sync_started`
+    // can refuse this call. A not-caught-up retry fails the exchange either way.
     assert!(
-        !hub.try_start_headers_sync(&live, now, genesis_time),
-        "a peer that already started must not start again"
+        !hub.try_start_headers_sync(&live, now, now),
+        "a peer that already started must not start again once the tip is caught up"
     );
 }
 
