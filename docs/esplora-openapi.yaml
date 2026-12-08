@@ -976,7 +976,8 @@ paths:
         `submitpackage`'s object once the package is evaluated, a failed
         member included. What bitcoind refuses before evaluation (empty
         array, undecodable member, a `maxfeerate` or `maxburnamount` it does
-        not accept, a burn over `maxburnamount`, topology) is 400 with body
+        not accept, a burn over `maxburnamount`, members out of
+        topological order) is 400 with body
         `submitpackage RPC error: {"code":…,"message":…}`. The route's own
         checks answer plain-text 400: `invalid json: …`, more than 25
         members, a member of the wrong length or not hex, and

@@ -1705,7 +1705,9 @@ pub async fn submitpackage_admit_async(
 ) -> Value {
     let mp_p = Arc::clone(mp);
     let txs_p = txs;
-    let plan = rbitcoin_net::off_pool(move || submitpackage_plan(&mp_p, &txs_p, max_feerate)).await;
+    let plan =
+        rbitcoin_net::off_pool_budgeted(move || submitpackage_plan(&mp_p, &txs_p, max_feerate))
+            .await;
     let mp_a = Arc::clone(mp);
     // `note_unbroadcast` is inside `submitpackage_apply`. That call shares
     // the admit task so a dropped request still records each published member.

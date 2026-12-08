@@ -4520,6 +4520,58 @@ fn submitpackage_over_max_parent_leaves_the_other_parent() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Esplora `POST /txs/package` arms the store budget. The `maxfeerate`
+/// plan reads the confirmed inputs, so it waits for a permit, also when
+/// every member is refused there and none is admitted.
+#[test]
+fn submitpackage_plan_waits_on_the_armed_store_budget() {
+    use rbitcoin_query::ApiSurface;
+    let (ctx, dir, _hub) = ctx_from_mature_pad(300_000_000);
+    dispatch(&ctx, "generate", vec![json!(1)]).unwrap();
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let (_, rich) = spend_generated_coinbase(&ctx, 1, 50_0000_0000 - 1_000_000, spk);
+    let rich_w = hash_hex_display(&rich.compute_wtxid().to_byte_array());
+    ctx.query.set_api_read_budget(1);
+    let budget = ctx.query.api_read_budget();
+    let mp = Arc::clone(ctx.mempool.as_ref().unwrap());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let out = rt.block_on(async move {
+        let hold = budget.acquire(ApiSurface::Rpc).await;
+        let admit = tokio::spawn(rbitcoin_net::with_store_budget(
+            Arc::clone(&budget),
+            ApiSurface::Esplora,
+            async move {
+                submitpackage_admit_async(
+                    &mp,
+                    vec![rich],
+                    rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB,
+                )
+                .await
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !admit.is_finished(),
+            "the package plan read the store while the only permit was held"
+        );
+        drop(hold);
+        tokio::time::timeout(Duration::from_secs(5), admit)
+            .await
+            .expect("the plan finishes after the permit")
+            .expect("join")
+    });
+    assert_eq!(out["package_msg"], "transaction failed", "{out}");
+    assert_eq!(
+        out["tx-results"][&rich_w]["error"], "max feerate exceeded",
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn submitpackage_child_fail_keeps_parent() {
     use bitcoin::absolute::LockTime;
