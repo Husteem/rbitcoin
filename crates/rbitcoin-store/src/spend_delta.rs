@@ -2349,28 +2349,21 @@ impl SpendPageLog {
     ///
     /// A 29 body was written by Class A and folds alike, so every page with
     /// a nonzero slot becomes a page that reads `spent.body`, with its
-    /// count; one pass reads the body once. Each 29 image keeps only the
-    /// slots that differ from the body page, as a record over it. The page
-    /// straddling the published end keeps its slots as a record over zeroes,
-    /// so bytes a crashed 29 append left past the end are never read.
+    /// count; one pass reads the body once. The page straddling the
+    /// published end keeps its slots as a record over zeroes, so bytes a
+    /// crashed 29 append left past the end are never read.
     ///
-    /// An overlay that already published a generation adopted it on an
-    /// earlier open that stopped before the 29 files were removed.
+    /// A delta that already published a generation skips this: an earlier
+    /// open adopted the body and stopped before the 29 files were removed.
     #[doc(hidden)]
-    pub fn adopt_v29(
-        &self,
-        images: Vec<(u64, Vec<u8>)>,
-        tip: u32,
-        body: &dyn SpentBody,
-    ) -> Result<(), StoreError> {
+    pub fn adopt_v29(&self, body: &dyn SpentBody) -> Result<(), StoreError> {
         let mut w = self.writer();
         if self.lock().commit.generation != 0 {
             return Ok(());
         }
         let end = body.published_len();
-        let mut images: HashMap<u64, Vec<u8>> = images.into_iter().collect();
         let mut plan = Plan {
-            seal: Seal::Raise(tip),
+            seal: Seal::Raise(0),
             ..Plan::default()
         };
         let mut chunk = vec![0u8; (LOAD_CHUNK_PAGES * PAGE) as usize];
@@ -2381,20 +2374,6 @@ impl SpendPageLog {
             for (i, page) in chunk[..n].chunks(PAGE as usize).enumerate() {
                 let off = page_off + i as u64 * PAGE;
                 let mut slots = BTreeMap::new();
-                if let Some(image) = images.remove(&off) {
-                    for (rel, meta) in image
-                        .as_chunks::<SLOT>()
-                        .0
-                        .iter()
-                        .enumerate()
-                        .skip(first_rel(off))
-                    {
-                        let at = rel * SLOT;
-                        if page.get(at..at + SLOT) != Some(meta.as_slice()) {
-                            slots.insert(rel as u16, meta.as_slice().try_into().expect("one slot"));
-                        }
-                    }
-                }
                 let whole = off + PAGE <= end;
                 if !whole {
                     for (rel, meta) in page

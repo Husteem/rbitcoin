@@ -638,6 +638,33 @@ fn schema_29_store(d: &std::path::Path) {
     schema_29_store_with(d, |_| {});
 }
 
+/// Put a schema-29 spend slot at byte 16 of `spent.body`.
+fn write_spent_slot(d: &std::path::Path, slot: [u8; 8]) {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(d.join("spent.body"))
+        .unwrap();
+    f.seek(SeekFrom::Start(16)).unwrap();
+    f.write_all(&slot).unwrap();
+}
+
+/// A committed 29 page log may hold spends the dense body does not. It came
+/// from a development build; refuse it instead of removing it unread.
+#[test]
+fn a_committed_schema_29_page_log_is_refused() {
+    let d = dir();
+    schema_29_store(&d);
+    std::fs::write(d.join("spend.pages"), b"image").unwrap();
+    std::fs::write(d.join("spend.pages.commit"), b"RBT1").unwrap();
+    let err = rbitcoin_store::Store::open_tiny(&d)
+        .err()
+        .expect("a committed 29 page log must refuse");
+    assert!(err.to_string().contains("development build"), "{err}");
+    assert!(d.join("spend.pages.commit").exists());
+    assert!(d.join("spend.pages").exists());
+}
+
 /// [`schema_29_store`] with `chain` run on the new store first.
 fn schema_29_store_with(d: &std::path::Path, chain: impl FnOnce(&rbitcoin_store::Store)) {
     use rbitcoin_primitives::Fk;
@@ -680,82 +707,17 @@ fn schema_29_store_with(d: &std::path::Path, chain: impl FnOnce(&rbitcoin_store:
     std::fs::write(d.join("meta"), meta).unwrap();
 }
 
-/// Schema-29 page log bytes: images back to back in `spend.pages` and a
-/// commit naming them at generation 1 (`held:u16`, `height`, `generation`,
-/// `committed_len`, `n`, then `page_off | log_off | image_len | generation`
-/// records and the sealed-tip trailer).
-fn write_schema_29_log(d: &std::path::Path, pages: &[(u64, Vec<u8>)], height: u32, held: bool) {
-    let mut images = Vec::new();
-    let mut recs = Vec::new();
-    for (page_off, image) in pages {
-        recs.push((*page_off, images.len() as u64, image.len() as u32));
-        images.extend_from_slice(image);
-    }
-    std::fs::write(d.join("spend.pages"), &images).unwrap();
-    let mut c = Vec::new();
-    c.extend_from_slice(b"RBT1");
-    c.extend_from_slice(&29u16.to_le_bytes());
-    c.extend_from_slice(&u16::from(held).to_le_bytes());
-    c.extend_from_slice(&height.to_le_bytes());
-    c.extend_from_slice(&1u32.to_le_bytes());
-    c.extend_from_slice(&(images.len() as u64).to_le_bytes());
-    c.extend_from_slice(&(recs.len() as u32).to_le_bytes());
-    for (page_off, log_off, len) in recs {
-        c.extend_from_slice(&page_off.to_le_bytes());
-        c.extend_from_slice(&log_off.to_le_bytes());
-        c.extend_from_slice(&len.to_le_bytes());
-        c.extend_from_slice(&0u32.to_le_bytes());
-    }
-    c.extend_from_slice(&height.to_le_bytes());
-    std::fs::write(d.join("spend.pages.commit"), c).unwrap();
-}
-
-fn page_zero_image(meta: [u8; 8]) -> Vec<u8> {
-    let mut image = vec![0u8; 16];
-    image.extend_from_slice(&meta);
-    image
-}
-
-/// Open converts a schema-29 page log into one delta generation. The image
-/// keeps serving its slot, `spent.body` is not written, and the 29 files go.
-#[test]
-fn a_populated_schema_29_log_becomes_a_delta_generation() {
-    let d = dir();
-    schema_29_store(&d);
-    let meta =
-        rbitcoin_store::tx_table::encode_spent_slot(0, rbitcoin_primitives::Fk::NULL, 7).unwrap();
-    write_schema_29_log(&d, &[(0, page_zero_image(meta))], 0, false);
-    let s = rbitcoin_store::Store::open_tiny(&d).unwrap();
-    assert_eq!(s.spend_directory_slot(16).unwrap(), Some(meta));
-    let published = s.txs.spent.body_published_len();
-    let mut body = [0u8; 8];
-    s.txs
-        .spent
-        .read_prefix_at_published(published, 16, 8, &mut body)
-        .unwrap();
-    assert_eq!(body, [0u8; 8], "the image is not folded onto spent.body");
-    drop(s);
-    assert!(!d.join("spend.pages.commit").exists());
-    assert!(!d.join("spend.pages").exists());
-    assert_eq!(
-        rbitcoin_store::store::check_meta(&d).unwrap(),
-        rbitcoin_primitives::SCHEMA_VERSION
-    );
-    let s = rbitcoin_store::Store::open_tiny(&d).unwrap();
-    assert_eq!(s.spend_directory_slot(16).unwrap(), Some(meta));
-}
-
 /// An upgrade whose open fails after the spend delta published its
-/// adoption already says the current schema, and the 29 log is gone: no schema-29
-/// binary can open the datadir and write spends the published delta would
-/// never read.
+/// adoption already says the current schema, and the 29 files are gone: no
+/// schema-29 binary can open the datadir and write spends the published
+/// delta would never read.
 #[test]
 fn an_upgrade_open_that_fails_after_the_adoption_is_already_current() {
     let (_clean, d) = CleanDir::new();
     schema_29_store(&d);
     let meta =
         rbitcoin_store::tx_table::encode_spent_slot(0, rbitcoin_primitives::Fk::NULL, 7).unwrap();
-    write_schema_29_log(&d, &[(0, page_zero_image(meta))], 0, false);
+    write_spent_slot(&d, meta);
     // The header table opens after the tx table: its refusal fails the open
     // once the adoption published.
     let path = d.join("header.body");
@@ -873,15 +835,12 @@ fn an_upgrade_stopped_after_the_tip_hole_cut_adopts_again() {
     // The stop: a `spent.delta` that is a file fails the open after the cut
     // and before the adoption.
     std::fs::write(delta_dir(&d), b"x").unwrap();
-    rbitcoin_store::page_guard::arm_store_mark_trace();
     assert!(rbitcoin_store::Store::open_tiny(&d).is_err());
-    let marks = rbitcoin_store::page_guard::take_armed_store_marks();
     assert_eq!(
         rbitcoin_store::store::check_meta(&d).unwrap(),
         29,
         "the tip hole cut published meta before the adoption"
     );
-    assert!(marks.is_empty(), "armed before the adoption: {marks:?}");
     std::fs::remove_file(delta_dir(&d)).unwrap();
     let s = rbitcoin_store::Store::open_tiny(&d).unwrap();
     assert_eq!(s.spend_directory_slot(16).unwrap(), Some(slot));
@@ -926,26 +885,6 @@ fn a_schema_30_body_without_its_delta_refuses_whatever_its_length() {
     assert!(err.to_string().contains("spent.delta is missing"), "{err}");
 }
 
-/// A held schema-29 log is not refused: refusing after `meta` is 30 would
-/// leave no binary that opens the datadir. Its spends are sealed above any
-/// tip, so the open filter runs `keep` over them as 29 did before a fold.
-#[test]
-fn a_held_schema_29_log_opens_and_is_filtered() {
-    let d = dir();
-    schema_29_store(&d);
-    let meta =
-        rbitcoin_store::tx_table::encode_spent_slot(0, rbitcoin_primitives::Fk(9), 0).unwrap();
-    write_schema_29_log(&d, &[(0, page_zero_image(meta))], 0, true);
-    let s = rbitcoin_store::Store::open_tiny(&d).unwrap();
-    assert_eq!(
-        rbitcoin_store::store::check_meta(&d).unwrap(),
-        rbitcoin_primitives::SCHEMA_VERSION
-    );
-    assert_eq!(s.spend_directory_slot(16).unwrap(), Some(meta));
-    s.drop_spends_above_tip().unwrap();
-    assert_eq!(s.spend_directory_slot(16).unwrap(), Some([0u8; 8]));
-}
-
 /// The open filter checks only pages a generation wrote while sealing spends
 /// above the tip, and lowers the ring so a later open does not check them
 /// again.
@@ -982,40 +921,6 @@ fn open_filter_checks_pages_sealed_above_the_tip_once() {
     assert_eq!(log.slot(4096 + 16).unwrap(), Some([0u8; 8]));
     log.drop_spends_above(3, |_| panic!("a filtered ring is not checked again"))
         .unwrap();
-}
-
-/// A schema-29 page that stayed in an older generation file is read from
-/// `spend.pages.{generation}`, beside the header generation in `spend.pages`.
-#[test]
-fn a_schema_29_page_in_an_older_generation_file_is_adopted() {
-    let d = dir();
-    schema_29_store(&d);
-    let a =
-        rbitcoin_store::tx_table::encode_spent_slot(0, rbitcoin_primitives::Fk::NULL, 3).unwrap();
-    let b =
-        rbitcoin_store::tx_table::encode_spent_slot(0, rbitcoin_primitives::Fk::NULL, 4).unwrap();
-    std::fs::write(d.join("spend.pages.2"), page_zero_image(a)).unwrap();
-    let mut header_gen = vec![0u8; 16];
-    header_gen.extend_from_slice(&b);
-    std::fs::write(d.join("spend.pages"), &header_gen).unwrap();
-    let mut c = Vec::new();
-    c.extend_from_slice(b"RBT1");
-    c.extend_from_slice(&29u16.to_le_bytes());
-    c.extend_from_slice(&0u16.to_le_bytes());
-    c.extend_from_slice(&0u32.to_le_bytes());
-    c.extend_from_slice(&3u32.to_le_bytes());
-    c.extend_from_slice(&(header_gen.len() as u64).to_le_bytes());
-    c.extend_from_slice(&2u32.to_le_bytes());
-    for (page_off, log_off, len, generation) in [(0u64, 0u64, 24u32, 2u32), (4096, 8, 16, 0)] {
-        c.extend_from_slice(&page_off.to_le_bytes());
-        c.extend_from_slice(&log_off.to_le_bytes());
-        c.extend_from_slice(&len.to_le_bytes());
-        c.extend_from_slice(&generation.to_le_bytes());
-    }
-    std::fs::write(d.join("spend.pages.commit"), c).unwrap();
-    let s = rbitcoin_store::Store::open_tiny(&d).unwrap();
-    assert_eq!(s.spend_directory_slot(16).unwrap(), Some(a));
-    assert!(!d.join("spend.pages.2").exists());
 }
 
 /// A checkpoint runs `keep` over the slots it seals, not over every older
@@ -1347,9 +1252,11 @@ fn schema_29_files_left_after_an_adopt_are_only_removed() {
         rbitcoin_store::tx_table::encode_spent_slot(0, rbitcoin_primitives::Fk::NULL, 1).unwrap();
     let second =
         rbitcoin_store::tx_table::encode_spent_slot(0, rbitcoin_primitives::Fk::NULL, 2).unwrap();
-    write_schema_29_log(&d, &[(0, page_zero_image(first))], 0, false);
+    write_spent_slot(&d, first);
     drop(rbitcoin_store::Store::open_tiny(&d).unwrap());
-    write_schema_29_log(&d, &[(0, page_zero_image(second))], 0, false);
+    write_spent_slot(&d, second);
+    std::fs::write(d.join("spend.pages"), b"leftover image").unwrap();
+    std::fs::write(d.join("spend.pages.commit"), b"leftover commit").unwrap();
     let s = rbitcoin_store::Store::open_tiny(&d).unwrap();
     assert_eq!(s.spend_directory_slot(16).unwrap(), Some(first));
     assert!(!d.join("spend.pages.commit").exists());
@@ -1564,7 +1471,7 @@ fn a_torn_fold_is_copied_again_at_open() {
     }
     body.fail_writes = true;
     let log = SpendPageLog::create_with(&d, SMALL).unwrap();
-    log.adopt_v29(Vec::new(), 0, &body).unwrap();
+    log.adopt_v29(&body).unwrap();
     let mut failed = false;
     for page in 0..PAGES {
         log.note_slots(&[(page * 4096 + 16, page_meta(page, 1))])
@@ -1785,7 +1692,7 @@ fn fold_waits_for_the_threshold_and_the_segment_floor() {
 /// room in a cap this small.
 fn fill_without_folding(d: &std::path::Path, policy: Policy, body: &mut MemBody) -> SpendPageLog {
     let log = SpendPageLog::create_with(d, policy).unwrap();
-    log.adopt_v29(Vec::new(), 0, body).unwrap();
+    log.adopt_v29(body).unwrap();
     let notes: Vec<(u64, [u8; 8])> = (0..PAGES)
         .map(|page| (page * 4096 + 16, page_meta(page, 1)))
         .collect();
@@ -1957,7 +1864,7 @@ fn a_record_folds_once_it_spends_half_its_page_s_unset_slots() {
         ..CARRY
     };
     let log = SpendPageLog::create_with(&d, policy).unwrap();
-    log.adopt_v29(Vec::new(), 0, &body).unwrap();
+    log.adopt_v29(&body).unwrap();
     log.note_slots(&[folds.clone(), carried.clone(), vec![dies]].concat())
         .unwrap();
     folding_commit(&log, 1, |_| Ok(true), &mut body, None).unwrap();
@@ -2021,7 +1928,7 @@ fn a_fold_file_replays_onto_a_shorter_body() {
     }
     body.fail_writes = true;
     let log = SpendPageLog::create_with(&d, SMALL).unwrap();
-    log.adopt_v29(Vec::new(), 0, &body).unwrap();
+    log.adopt_v29(&body).unwrap();
     for page in 0..PAGES {
         log.note_slots(&[(page * 4096 + 16, page_meta(page, 1))])
             .unwrap();
@@ -2184,7 +2091,7 @@ fn many_fold_rounds_keep_each_pages_latest_note() {
         ..Policy::DEFAULT
     };
     let log = SpendPageLog::create_with(&d, policy).unwrap();
-    log.adopt_v29(Vec::new(), 0, &body).unwrap();
+    log.adopt_v29(&body).unwrap();
     let note = |round: u8| {
         let notes: Vec<(u64, [u8; 8])> = (0..FOLD_PAGES)
             .map(|page| (page * 4096 + 16, page_meta(page, round)))
@@ -2355,7 +2262,7 @@ fn a_page_over_zeroes_folds_without_the_page_before_it() {
     }
     body.bytes[4096 + 16..4096 + 24].fill(0);
     let log = SpendPageLog::create_with(&d, Policy::DEFAULT).unwrap();
-    log.adopt_v29(Vec::new(), 0, &body).unwrap();
+    log.adopt_v29(&body).unwrap();
     // Page 2 spends 300 of its 512 slots: past half, so it folds when touched.
     let page2: Vec<(u64, [u8; 8])> = (0..300u64)
         .map(|i| (2 * 4096 + 8 * i, page_meta(2, 1)))
@@ -2990,7 +2897,7 @@ fn a_dense_page_folds_when_a_checkpoint_touches_it() {
     let d = dir();
     let mut body = MemBody::new(4 * 4096);
     let log = SpendPageLog::create_with(&d, Policy::DEFAULT).unwrap();
-    log.adopt_v29(Vec::new(), 0, &body).unwrap();
+    log.adopt_v29(&body).unwrap();
     log.note_slots(&dense_notes(1, 300, 1)).unwrap();
     reporting_commit(&log, 1, |_| Ok(true), &mut body, None).unwrap();
     log.note_slots(&[(4096 + 400 * 8, [9u8; 8])]).unwrap();
@@ -3505,7 +3412,7 @@ fn a_fold_file_that_stays_fails_the_checkpoint() {
         body.bytes[at..at + 8].copy_from_slice(&[0xa5; 8]);
     }
     let log = SpendPageLog::create(&d).unwrap();
-    log.adopt_v29(Vec::new(), 0, &body).unwrap();
+    log.adopt_v29(&body).unwrap();
     log.note_slots(&half_page(2, 1)).unwrap();
     folding_commit(&log, 1, |_| Ok(true), &mut body, None).unwrap();
     log.note_slots(&[(2 * 4096 + 300 * 8, [9u8; 8])]).unwrap();
@@ -3593,7 +3500,7 @@ fn notes_a_failed_checkpoint_sealed_still_hold_the_edge_cap() {
         ..SMALL
     };
     let log = Arc::new(SpendPageLog::create_with(&d, policy).unwrap());
-    log.adopt_v29(Vec::new(), 0, &body).unwrap();
+    log.adopt_v29(&body).unwrap();
     let mut tip = 0;
     let mut failed = 0;
     while failed == 0 {

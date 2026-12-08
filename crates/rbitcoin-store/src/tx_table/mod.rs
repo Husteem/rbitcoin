@@ -863,6 +863,51 @@ fn open_or_create_seqsigwit_loc_above(
     }
 }
 
+/// Class A stems a pre-0.10 master build could leave a `.kept` image for.
+const PRE_0_10_CLASS_A_STEMS: [&str; 16] = [
+    "txout.body",
+    "seqsigwit.body",
+    "spent.body",
+    "create.loc",
+    "create.loc.ovf",
+    "create.off",
+    "seqsigwit.loc",
+    "seqsigwit.loc.ovf",
+    "seqsigwit.off",
+    "txid.body",
+    "txstat.body",
+    "txstat.ovf",
+    "txstat.blk",
+    "input.loc",
+    "input.off",
+    "input.body",
+];
+
+/// A datadir a pre-0.10 master build left a Class A tear guard in may hold
+/// the only copy of a page. 0.10 replays it; this binary refuses instead of
+/// reading a zeroed page and calling it a create. The files stay on disk.
+fn refuse_pre_0_10_class_a_images(dir: &Path, seqsigwit_dir: &Path) -> Result<(), StoreError> {
+    for name in ["tear_guard", "tear_guard.plan", "tear_guard.plan.tmp"] {
+        let path = dir.join(name);
+        if path.try_exists().map_err(|e| StoreError::io(&path, e))? {
+            return Err(StoreError::Corrupt(
+                "pre-0.10 Class A tear guard on disk; open this datadir once with 0.10",
+            ));
+        }
+    }
+    for base in [dir, seqsigwit_dir] {
+        for stem in PRE_0_10_CLASS_A_STEMS {
+            let path = base.join(format!("{stem}.kept"));
+            if path.try_exists().map_err(|e| StoreError::io(&path, e))? {
+                return Err(StoreError::Corrupt(
+                    "pre-0.10 Class A image on disk; open this datadir once with 0.10",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[doc(hidden)]
 pub fn unlink_leftover_class_a_idx(dir: &Path) -> Result<(), StoreError> {
     for stem in ["txout", "spent", "seqsigwit"] {
@@ -1474,8 +1519,8 @@ impl crate::spend_delta::SpentBody for SpentFold<'_> {
 ///
 /// A `spent.body` written up to its published end was filled by an older
 /// schema's Class A: a schema-30 body is sparse, and before its first
-/// commit no fold has extended it. Such a body, and a schema-29 page log if
-/// there is one, become the delta's first generation. `Store` removes the 29
+/// commit no fold has extended it. Such a body becomes the delta's first
+/// generation. `Store` removes the 29
 /// files only after `meta` 30 is durable. A crash before that adopts again at
 /// the next open, which skips a delta that already published. A populated
 /// schema-30 body with no `spent.delta/` refuses: its spends were only there. A sparse body can reach its published
@@ -1497,6 +1542,18 @@ fn open_spend_delta(
     let populated = body_end > crate::file::FILE_HEADER_LEN as u64;
     // 30 and 31 both keep a sparse `spent.body`. Only an older meta filled it.
     let spend_delta_meta = opened_schema.is_some_and(|v| v >= 30);
+    // A committed 29 page log may hold spends that the body does not. No
+    // release wrote one; a development build did. Refuse rather than drop it.
+    let v29_commit = dir.join(crate::spend_pages_v29::SPEND_PAGES_COMMIT_NAME);
+    if !spend_delta_meta
+        && v29_commit
+            .try_exists()
+            .map_err(|e| StoreError::io(&v29_commit, e))?
+    {
+        return Err(StoreError::Corrupt(
+            "schema-29 spend.pages log is from a development build; open once with 0.10 to adopt it",
+        ));
+    }
     let filled_by_class_a = physical >= body_end && !spend_delta_meta;
     if populated && !filled_by_class_a && !dir.join(crate::spend_delta::SPEND_DELTA_DIR).exists() {
         return Err(StoreError::Corrupt(
@@ -1508,10 +1565,8 @@ fn open_spend_delta(
         &mut SpentFold::at_open(spent),
         crate::spend_delta::Policy::DEFAULT,
     )?;
-    let v29 = crate::spend_pages_v29::read(dir, body_end)?;
     if populated && filled_by_class_a {
-        let (images, tip) = v29.map_or((Vec::new(), 0), |v| (v.images, v.tip));
-        log.adopt_v29(images, tip, &SpentFold::at_open(spent))?;
+        log.adopt_v29(&SpentFold::at_open(spent))?;
     }
     Ok(log)
 }
@@ -1777,7 +1832,7 @@ impl TxTable {
         opts: HeadOpenOpts,
         store: Option<OpenedFromStore>,
     ) -> Result<Self, StoreError> {
-        crate::class_a_legacy::replay_and_drop(dir, seqsigwit_dir)?;
+        refuse_pre_0_10_class_a_images(dir, seqsigwit_dir)?;
         crate::store::rename_legacy_inwit_files(dir)?;
         crate::store::rename_legacy_input_files(dir)?;
         crate::store::rename_legacy_inwit_files(seqsigwit_dir)?;

@@ -477,7 +477,7 @@ Those tests still run.
 A journey that executes a production line already counts that line, so a second in-crate `#[test]` is not required to make LCOV see it.
 
 Library tests live in each crate's `tests/suite` and link the normal rlib, so a `#[cfg(test)]` arm in `src/` is no longer how those tests compile.
-`./scripts/src-test-modules.sh` fails `qc` when one returns there; `rbitcoin-bench` keeps its `--lib` tests.
+`./scripts/src-test-modules.sh` fails `qc` when one returns there; `rbitcoin-bench` keeps its `--lib` tests, including the formatting, parsing, packing, and CLI units its end-to-end suite does not reach.
 `#[cfg(debug_assertions)]` hooks in production files still count.
 
 Those hooks also mean the suites link only in the `dev` / `test` profiles: `cargo test --release` does not build.
