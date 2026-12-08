@@ -31,7 +31,7 @@
 use crate::error::StoreError;
 use crate::file::{TableFile, FILE_HEADER_LEN};
 use crate::page_guard::{self, Append};
-use crate::seg_pair::{locate, SegDirs, SegPair};
+use crate::seg_pair::{locate, SegDirs, SegPair, MAX_RECORD_LEN};
 use crate::sp_tweaks::{SpTweaksTable, StagedBlocks};
 use rbitcoin_primitives::{bytes, le_u32, le_u64, Fk, Height, TableKind};
 use std::path::{Path, PathBuf};
@@ -166,6 +166,22 @@ pub fn read_rows(seg: &SegPair, local: u64, n: u64) -> Result<Vec<SlotRow>, Stor
         .iter()
         .map(decode_slot)
         .collect())
+}
+
+/// Rows a read may size its span from: each starts where the one before it
+/// ends, none is longer than [`MAX_RECORD_LEN`], and the run lies inside
+/// `HDR..=body_end`.
+fn rows_fit(rows: &[SlotRow], body_end: u64) -> bool {
+    if !rows.windows(2).all(|w| u64::from(w[1].off) == w[0].end()) {
+        return false;
+    }
+    if !rows.iter().all(|r| u64::from(r.len) <= MAX_RECORD_LEN) {
+        return false;
+    }
+    let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
+        return true;
+    };
+    [HDR, u64::from(first.off), last.end(), body_end].is_sorted()
 }
 
 impl BlockFilterTable {
@@ -419,7 +435,7 @@ impl BlockFilterTable {
             let hi = rows[rows.len() - 1].end();
             // Slots below the newest are not checked at open: a damaged one
             // must fail this read before it sizes the span.
-            if ![HDR, lo, hi, inner.segs[si].last_record_end()].is_sorted() {
+            if !rows_fit(&rows, inner.segs[si].last_record_end()) {
                 return Err(StoreError::Corrupt("blockfilter slot outside the body"));
             }
             let mut span = vec![0u8; (hi - lo) as usize];

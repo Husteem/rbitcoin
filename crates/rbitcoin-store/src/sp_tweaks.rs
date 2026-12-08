@@ -28,7 +28,7 @@
 use crate::error::StoreError;
 use crate::file::{TableFile, FILE_HEADER_LEN};
 use crate::page_guard::{self, Append};
-use crate::seg_pair::{locate, SegDirs, SegPair as Seg};
+use crate::seg_pair::{locate, SegDirs, SegPair as Seg, MAX_RECORD_LEN};
 use rbitcoin_primitives::{le_u32, Height, TableKind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -506,10 +506,20 @@ impl SpTweaksTable {
             if end > seg.last_record_end() {
                 return Err(StoreError::Corrupt("sp_tweaks off past body"));
             }
-            let body_start = u64::from(*starts.first().unwrap_or(&0));
-            if end < body_start {
+            // Record bounds, in order, each record at most MAX_RECORD_LEN, so
+            // a damaged slot inside the body cannot size a large buffer.
+            let bounds: Vec<u64> = starts
+                .iter()
+                .map(|&o| u64::from(o))
+                .chain(std::iter::once(end))
+                .collect();
+            if !bounds.is_sorted() {
                 return Err(StoreError::Corrupt("sp_tweaks off order"));
             }
+            if bounds.windows(2).any(|w| w[1] - w[0] > MAX_RECORD_LEN) {
+                return Err(StoreError::Corrupt("sp_tweaks record too long"));
+            }
+            let body_start = bounds[0];
             if body_start < FILE_HEADER_LEN as u64 {
                 return Err(StoreError::Corrupt("sp_tweaks off in header"));
             }
@@ -517,16 +527,8 @@ impl SpTweaksTable {
             if !blob.is_empty() {
                 seg.body.read_at(body_start, &mut blob)?;
             }
-            for i in 0..starts.len() {
-                let s = u64::from(starts[i]);
-                let e = if i + 1 < starts.len() {
-                    u64::from(starts[i + 1])
-                } else {
-                    end
-                };
-                if e < s {
-                    return Err(StoreError::Corrupt("sp_tweaks off order"));
-                }
+            for w in bounds.windows(2) {
+                let (s, e) = (w[0], w[1]);
                 let rel = (s - body_start) as usize;
                 let len = (e - s) as usize;
                 let slice = blob

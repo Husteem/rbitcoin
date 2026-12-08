@@ -848,16 +848,36 @@ fn a_damaged_cut_offset_does_not_grow_the_body() {
     assert!(t.get_block(Height(2), 2).unwrap().is_none());
 }
 
-/// A cut slot damaged inside the kept record does not cut that record.
+/// A cut slot damaged below the kept record's start does not cut the
+/// earlier records. The kept record's end lived in that slot, so only it
+/// reads `Corrupt`.
 #[test]
-fn a_cut_offset_inside_the_kept_record_does_not_cut_it() {
+fn a_cut_offset_below_the_kept_record_keeps_the_earlier_records() {
     let dir = tmp_dir();
     put_heights(&SpTweaksTable::create(&dir, Height(0)).unwrap(), 4);
     poke_off(&dir, 2, FILE_HEADER_LEN as u32);
     let t = SpTweaksTable::open(&dir).unwrap();
     t.truncate_above(Height(1)).unwrap();
     assert!(t.get_block(Height(0), 2).unwrap().is_some());
+    assert!(matches!(
+        t.get_block(Height(1), 2),
+        Err(StoreError::Corrupt(_))
+    ));
     assert!(t.get_block(Height(2), 2).unwrap().is_none());
+}
+
+/// A record longer than the 32 MiB cap is `Corrupt` before a buffer is
+/// sized from it, even when the body holds it.
+#[test]
+fn a_range_read_of_a_record_over_the_size_cap_is_corrupt() {
+    let dir = tmp_dir();
+    put_heights(&SpTweaksTable::create(&dir, Height(0)).unwrap(), 4);
+    set_file_hwm(&SpTweaksTable::seg_dirs(&dir).body_path(0), 64 << 20);
+    let t = SpTweaksTable::open(&dir).unwrap();
+    assert!(matches!(
+        t.read_height_bytes_range(Height(3), 1),
+        Err(StoreError::Corrupt("sp_tweaks record too long"))
+    ));
 }
 
 /// A last slot damaged below the previous record's start is dropped unread

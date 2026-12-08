@@ -1071,15 +1071,47 @@ fn a_failed_truncate_refuses_the_next_put() {
         rbitcoin_store::io_handle::arm_fail_flush(body.io_handle(), 1);
     }
     assert!(t.truncate_through(Some(Height(0))).is_err());
-    assert!(t
-        .put(&[BlockFilterRecord {
-            height: Height(1),
-            slot: slot(1),
+    let next = t.next_height();
+    assert!(matches!(
+        t.put(&[BlockFilterRecord {
+            height: next,
+            slot: slot(next.0),
             filter: &[1, 1, 1, 1],
-        }])
-        .is_err());
+        }]),
+        Err(StoreError::Rejected(_))
+    ));
     drop(t);
     let t = BlockFilterTable::open(&dir).unwrap();
     assert_eq!(t.next_height(), Height(1));
     assert_eq!(t.filter(Height(0)).unwrap().unwrap().0, vec![0u8; 3]);
+}
+
+/// A damaged `len` that stays inside the body breaks the run of records,
+/// so the read is `Corrupt` instead of returning the wrong bytes.
+#[test]
+fn a_damaged_slot_length_inside_the_body_fails_the_read() {
+    let dir = tmp_dir();
+    put_range(&BlockFilterTable::open_or_create(&dir).unwrap(), 0, 3);
+    poke_slot(&dir, 1, 4, 5);
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    assert!(matches!(
+        t.filters(Height(0), Height(3)),
+        Err(StoreError::Corrupt(_))
+    ));
+}
+
+/// A record longer than Core's 32 MiB `MAX_SIZE` is `Corrupt` before a
+/// buffer is sized from it, even when the body holds it.
+#[test]
+fn a_filter_record_over_the_size_cap_fails_the_read() {
+    let dir = tmp_dir();
+    put_range(&BlockFilterTable::open_or_create(&dir).unwrap(), 0, 3);
+    let body = BlockFilterTable::seg_dirs(&dir).body_path(0);
+    set_file_hwm(&body, 64 << 20);
+    poke_slot(&dir, 3, 4, 40 << 20);
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    assert!(matches!(
+        t.filters(Height(3), Height(3)),
+        Err(StoreError::Corrupt(_))
+    ));
 }

@@ -9,6 +9,11 @@ use rbitcoin_primitives::{le_u64, TableKind, STORE_MAGIC};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+/// Longest record a reader sizes a buffer for: Core's `MAX_SIZE` (32 MiB).
+/// A damaged idx slot that stays inside the body would otherwise size a
+/// buffer up to the whole segment body.
+pub(crate) const MAX_RECORD_LEN: u64 = 32 << 20;
+
 pub struct SegPair {
     pub file_id: u32,
     pub first_slot: u64,
