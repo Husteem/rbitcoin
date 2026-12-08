@@ -1959,6 +1959,25 @@ fn startup_sets_sh_force_rebuild_on_the_query() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `RBITCOIN_SH_FORCE_REBUILD` requests the rebuild before the store opens.
+/// Open then discards an index that does not decode instead of failing on
+/// it (issue 2354). The finished rebuild clears the request.
+#[test]
+fn sh_force_rebuild_requests_the_rebuild_before_the_store_opens() {
+    let dir = scratch_dir("sh-force-rebuild-open");
+    let mut cfg = tiny_regtest(&dir);
+    cfg.shindex = true;
+    run_node(cfg.clone()).unwrap().shutdown().unwrap();
+    let store = cfg.store_layout().dir;
+    run_node(cfg.clone()).unwrap().shutdown().unwrap();
+    assert!(!rbitcoin_store::scripthash::sh_rebuild_marked(&store));
+    cfg.sh_force_rebuild = true;
+    let handle = run_node(cfg).unwrap();
+    assert!(rbitcoin_store::scripthash::sh_rebuild_marked(&store));
+    handle.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `NodeConfig::sh_auto_rebuild` (from `RBITCOIN_SH_AUTO_REBUILD`) reaches the
 /// query the supervisor reads. On by default.
 #[test]
