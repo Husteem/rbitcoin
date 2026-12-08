@@ -2429,8 +2429,12 @@ pub fn refresh_follow_targets(
     outbound_dial_targets(trust_peer, pinned, addrman, max_out, occupied)
 }
 
-pub fn catch_up_after_ok(accepted: u32, tip: u32, shutdown: bool) -> CatchUp {
-    if shutdown || (tip == 0 && accepted == 0) {
+/// IBD returned. A run that accepted nothing and left the tip at genesis is
+/// complete only when IBD caught up with its peers there (a peer whose chain
+/// is genesis alone), whatever peers it dialed. Otherwise, or on shutdown, it
+/// is incomplete.
+pub fn catch_up_after_ok(accepted: u32, caught_up: bool, tip: u32, shutdown: bool) -> CatchUp {
+    if shutdown || (tip == 0 && accepted == 0 && !caught_up) {
         CatchUp::Incomplete
     } else {
         CatchUp::complete()
@@ -2782,8 +2786,13 @@ pub async fn run_ibd_or_skip(
     // that used to drop a nested multi-thread runtime mid-async and panic
     // (`Cannot drop a runtime in an async context`), making Ctrl+C slow/noisy.
     let cancel = Some(Arc::clone(&shutdown.flag));
-    let catch_up = match rbitcoin_ibd::sync_cancellable(node, &targets, ibd_cfg, cancel).await {
-        Ok(n) => {
+    let catch_up = match rbitcoin_ibd::sync_outcome_cancellable(node, &targets, ibd_cfg, cancel)
+        .await
+    {
+        Ok(rbitcoin_ibd::IbdOutcome {
+            accepted: n,
+            caught_up,
+        }) => {
             if shutdown.requested() {
                 warn!(
                     "ibd: catch-up interrupted accepted≈{n} tip={:?}",
@@ -2791,7 +2800,7 @@ pub async fn run_ibd_or_skip(
                 );
             } else {
                 let tip = node.tip_height().unwrap_or(0);
-                if tip == 0 && n == 0 {
+                if tip == 0 && n == 0 && !caught_up {
                     warn!(
                         "ibd: returned ok with tip=0 accepted=0 — treating as incomplete (no tip mode)"
                     );
@@ -2799,7 +2808,12 @@ pub async fn run_ibd_or_skip(
                     info!("ibd: catch-up accepted≈{n} tip={:?}", node.tip_height());
                 }
             }
-            catch_up_after_ok(n, node.tip_height().unwrap_or(0), shutdown.requested())
+            catch_up_after_ok(
+                n,
+                caught_up,
+                node.tip_height().unwrap_or(0),
+                shutdown.requested(),
+            )
         }
         Err(e) => {
             if shutdown.requested() {

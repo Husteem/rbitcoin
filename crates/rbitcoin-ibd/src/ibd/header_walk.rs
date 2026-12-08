@@ -656,6 +656,20 @@ pub fn wants_lookahead(st: &IbdWorkState) -> bool {
         .any(|s| s.alive && s.peer_height > tip && !st.header_walk.walk_quiet.contains(&s.id))
 }
 
+/// The walk stands at genesis and a live peer has not yet answered headers
+/// there. A version `start_height` of 0 is the peer's claim at connect, not
+/// its chain, so at genesis every live peer is asked before IBD can end.
+#[doc(hidden)]
+pub fn genesis_peer_unconfirmed(st: &IbdWorkState) -> bool {
+    st.header_walk.origin
+        && st.header_walk.tip_height() == 0
+        && st.slots.iter().any(|s| {
+            s.alive
+                && !st.header_walk.walk_quiet.contains(&s.id)
+                && !st.empty_header_peers.contains(&s.id)
+        })
+}
+
 /// The proven walk is at or below the confirmed tip, and every connected
 /// peer that advertised more has failed to extend it.
 pub fn headers_complete(st: &IbdWorkState, tip_h: u32) -> bool {
@@ -1080,7 +1094,7 @@ pub fn header_poll(st: &IbdWorkState, poll: HeaderPollIn) -> HeaderPoll {
         return HeaderPoll::Wait;
     }
     if poll.live == 0 {
-        return if poll.fan == 0 && !walk_ahead_of_stored(st) {
+        return if poll.fan == 0 && !walk_ahead_of_stored(st) && !genesis_peer_unconfirmed(st) {
             HeaderPoll::LatchDone
         } else {
             HeaderPoll::Ask
@@ -3030,6 +3044,7 @@ pub fn remember_milestone(tip: &mut WalkTip, hub: &ChainHub) {
 
 #[doc(hidden)]
 pub fn publish_work(st: &mut IbdWorkState, hub: &ChainHub) {
+    st.min_chain_work = hub.min_chain_work_floor();
     publish_header_tip(st, hub);
     if below_floor(hub, &st.header_walk.tip_work()) {
         st.header_walk.proven = false;
@@ -3397,7 +3412,8 @@ pub fn send_getheaders(
         release_lane(&mut st.header_walk.walk);
         return Ok(false);
     }
-    let want = owed || wants_lookahead(st) || walk_ahead_of_queue(st, hub);
+    let want =
+        owed || wants_lookahead(st) || walk_ahead_of_queue(st, hub) || genesis_peer_unconfirmed(st);
     if !want {
         release_lane(&mut st.header_walk.walk);
         return Ok(false);

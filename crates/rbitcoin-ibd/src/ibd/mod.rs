@@ -595,7 +595,15 @@ async fn sleep_unless_cancelled(delay: Duration, cancelled: impl Fn() -> bool) -
     true
 }
 
-#[allow(clippy::cognitive_complexity)] // IBD coordination: dial, confirm, headers, stall
+/// How IBD ended: the blocks it accepted, and whether it stopped because the
+/// node caught up with its peers. A cancelled run has not caught up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IbdOutcome {
+    pub accepted: u32,
+    pub caught_up: bool,
+}
+
+/// [`ibd_outcome_cancellable`], answering the accepted block count.
 pub async fn ibd_cancellable(
     hub: Arc<ChainHub>,
     magic: Magic,
@@ -605,6 +613,21 @@ pub async fn ibd_cancellable(
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     perms: Option<Arc<rbitcoin_net::peers::PeerHub>>,
 ) -> Result<u32, NetError> {
+    ibd_outcome_cancellable(hub, magic, local_addr, peers, cfg, cancel, perms)
+        .await
+        .map(|o| o.accepted)
+}
+
+#[allow(clippy::cognitive_complexity)] // IBD coordination: dial, confirm, headers, stall
+pub async fn ibd_outcome_cancellable(
+    hub: Arc<ChainHub>,
+    magic: Magic,
+    local_addr: SocketAddr,
+    peers: &[rbitcoin_net::NetAddr],
+    cfg: IbdConfig,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    perms: Option<Arc<rbitcoin_net::peers::PeerHub>>,
+) -> Result<IbdOutcome, NetError> {
     struct IbdModeGuard(std::sync::Arc<rbitcoin_query::Query>);
     impl Drop for IbdModeGuard {
         fn drop(&mut self) {
@@ -707,7 +730,10 @@ pub async fn ibd_cancellable(
                 let _ = s.cmd_tx.send(PeerCmd::Shutdown);
                 s.task.abort();
             }
-            return Ok(0);
+            return Ok(IbdOutcome {
+                accepted: 0,
+                caught_up: false,
+            });
         }
         slots.retain(|s| s.alive);
         // A ban that landed while a dial was handshaking is not
@@ -745,7 +771,10 @@ pub async fn ibd_cancellable(
             );
             if sleep_unless_cancelled(delay, &cancelled).await {
                 warn!("ibd: cancel during initial dial — stopping");
-                return Ok(0);
+                return Ok(IbdOutcome {
+                    accepted: 0,
+                    caught_up: false,
+                });
             }
             continue;
         }
@@ -889,6 +918,7 @@ pub async fn ibd_cancellable(
     let mut rss_cadence = perf_log::RssCadence::default();
     let mut halt_err: Option<String> = None;
     let mut give_up: Option<&'static str> = None;
+    let mut caught_up = false;
     loop {
         if cancelled() {
             warn!("ibd: cancel requested — stopping IBD");
@@ -1412,6 +1442,7 @@ pub async fn ibd_cancellable(
                     "ibd: catch-up complete tip={tip_h} max_peer_height={} max_ready={} headers_done={} — exiting IBD",
                     st.max_peer_height, st.max_ready_height, st.headers_done
                 );
+                    caught_up = true;
                     break;
                 }
             }
@@ -1424,6 +1455,7 @@ pub async fn ibd_cancellable(
                         "ibd: catch-up complete (no live peers) tip={tip_h} max_peer_height={} max_ready={} — exiting IBD",
                         st.max_peer_height, st.max_ready_height
                     );
+                        caught_up = true;
                         break;
                     }
                     AllPeersDead::GiveUpMidCatchup => {
@@ -1539,6 +1571,7 @@ pub async fn ibd_cancellable(
                             "ibd: catch-up complete (stall, path empty) tip={tip_h} max_peer_height={} — exiting IBD",
                             st.max_peer_height
                         );
+                        caught_up = true;
                         break;
                     }
                     warn!(
@@ -1618,5 +1651,8 @@ pub async fn ibd_cancellable(
     if let Some(msg) = give_up {
         return Err(NetError::Protocol(msg));
     }
-    Ok(n)
+    Ok(IbdOutcome {
+        accepted: n,
+        caught_up: caught_up && !cancelled_exit,
+    })
 }
