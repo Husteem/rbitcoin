@@ -18,10 +18,12 @@
 //! a page). Each key hops the live slots and `Release`-stores its empty slot.
 //! Readers see that slot before the next key in the batch.
 //!
-//! **Snapshot:** [`AddressHead::write_snapshot`] writes the dense image once,
-//! `fsync`s it with footer generation 0, then stores `generation` and `fsync`s
-//! again. A clean shutdown is that write. A crash leaves no trusted image;
-//! the open tail is rebuilt from `txid.body`.
+//! **Snapshot:** [`AddressHead::write_snapshot`] writes the dense image once
+//! to a sibling temp, `fsync`s it with footer generation 0, then stores
+//! `generation`, `fsync`s again, and renames it over the previous image. A
+//! clean shutdown is that write. A crash or a failed write leaves the
+//! previous image, which open trusts only when its generation is the meta
+//! count; otherwise the open tail is rebuilt from `txid.body`.
 //!
 //! **Concurrency:** at most **one** thread may insert into a given head segment
 //! (archive writer in IBD; single tip accept path after). Multi-writer races are
@@ -563,29 +565,28 @@ impl SnapshotImage {
 }
 
 #[cfg(debug_assertions)]
-static SNAPSHOT_FULL: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+thread_local! {
+    static SNAPSHOT_FULL: std::cell::RefCell<std::collections::BTreeSet<PathBuf>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
 
-/// Every [`AddressHead::write_snapshot`] to `path` fails with ENOSPC where
-/// it reserves the image, until [`clear_snapshot_full`].
+/// Every [`AddressHead::write_snapshot`] to `path` on this thread fails with
+/// ENOSPC where it reserves the image, until [`clear_snapshot_full`].
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn set_snapshot_full(path: &Path) {
-    let mut armed = SNAPSHOT_FULL.lock().unwrap_or_else(|e| e.into_inner());
-    armed.insert(path.to_path_buf());
+    SNAPSHOT_FULL.with(|armed| armed.borrow_mut().insert(path.to_path_buf()));
 }
 
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn clear_snapshot_full(path: &Path) {
-    let mut armed = SNAPSHOT_FULL.lock().unwrap_or_else(|e| e.into_inner());
-    armed.remove(path);
+    SNAPSHOT_FULL.with(|armed| armed.borrow_mut().remove(path));
 }
 
 #[cfg(debug_assertions)]
 fn refuse_if_snapshot_full(path: &Path) -> Result<(), StoreError> {
-    let armed = SNAPSHOT_FULL.lock().unwrap_or_else(|e| e.into_inner());
-    if armed.contains(path) {
+    if SNAPSHOT_FULL.with(|armed| armed.borrow().contains(path)) {
         return Err(StoreError::io(
             path,
             std::io::Error::from(std::io::ErrorKind::StorageFull),
@@ -675,7 +676,7 @@ impl AddressHead {
             return written;
         }
         std::fs::rename(&tmp, path).map_err(|e| StoreError::io(path, e))?;
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             crate::file::fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e))?;
         }
         self.dirty.store(false, Ordering::Release);

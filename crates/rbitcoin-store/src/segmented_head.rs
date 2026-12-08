@@ -879,14 +879,17 @@ impl SegmentedTxHead {
     }
 
     /// `(seal wait and meta persist, snapshot)`. A seal error still leaves
-    /// the open tables on disk, and a failed snapshot leaves the previous
-    /// image, so neither skips the other steps.
+    /// the open tables on disk, so it does not skip the snapshot. A failed
+    /// snapshot leaves the previous image, and `meta` is not persisted, so
+    /// the count it names still matches that image and open only backfills
+    /// the creates after it.
     fn flush_parts(&self) -> (Result<(), StoreError>, Result<(), StoreError>) {
         let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
         let seal = self.wait_seal_locked();
-        let snapshot = self.snapshot_open_heads_locked();
-        let meta = self.persist_meta_locked();
-        (seal.and(meta), snapshot)
+        if let Err(e) = self.snapshot_open_heads_locked() {
+            return (seal, Err(e));
+        }
+        (seal.and(self.persist_meta_locked()), Ok(()))
     }
 
     pub fn flush_async(&self) -> Result<(), StoreError> {

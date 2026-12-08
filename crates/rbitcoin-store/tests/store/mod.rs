@@ -14,16 +14,20 @@ fn tmp() -> rbitcoin_store::testutil::TempDir {
     rbitcoin_store::testutil::TempDir::labeled("store").unwrap()
 }
 
-/// A `tx.head` flush that fails at stop fails the shutdown flush, so the
-/// node does not report a clean exit (issue 2370).
+/// A `tx.head` snapshot that runs out of space at stop fails the shutdown
+/// flush, so the node does not report a clean exit (issue 2370).
+#[cfg(debug_assertions)]
 #[test]
-fn shutdown_head_flush_error_fails_the_shutdown_flush() {
+fn shutdown_snapshot_out_of_space_fails_the_shutdown_flush() {
+    use rbitcoin_store::address_head::{clear_snapshot_full, set_snapshot_full};
     let dir = tmp();
     let s = Store::open_or_create_tiny(&dir).unwrap();
-    let block = dir.join("tx.head").join("meta.tmp");
-    std::fs::create_dir(&block).unwrap();
+    let create = coinbase_item([7u8; 32], vec![OutputRecord::unspent(10, vec![0x51])]);
+    s.put_tx_full_batch_indexed(&[create], true).unwrap();
+    let oa = dir.join("tx.head").join("000000");
+    set_snapshot_full(&oa);
     assert!(s.flush_for_shutdown(true).is_err());
-    let _ = std::fs::remove_dir(&block);
+    clear_snapshot_full(&oa);
 }
 
 fn sh_put_create(s: &Store, rec: rbitcoin_store::scripthash::ScriptHashRecord) {
