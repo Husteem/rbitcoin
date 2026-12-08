@@ -1075,6 +1075,24 @@ fn a_damaged_kept_offset_does_not_cut_the_earlier_records() {
     assert!(t.filter(Height(8)).unwrap().is_some());
 }
 
+/// A damaged slot below the kept one does not move a cut the kept and cut
+/// slots agree on: the records on both sides of the reorg still read, and
+/// a reopen keeps them.
+#[test]
+fn a_damaged_slot_below_the_kept_one_does_not_move_an_agreed_cut() {
+    let dir = tmp_dir();
+    put_range(&BlockFilterTable::open_or_create(&dir).unwrap(), 0, 9);
+    poke_slot(&dir, 6, 4, 30);
+    {
+        let t = BlockFilterTable::open_or_create(&dir).unwrap();
+        t.truncate_through(Some(Height(7))).unwrap();
+        put_range(&t, 8, 8);
+        assert_eq!(t.filters(Height(7), Height(8)).unwrap().unwrap().len(), 2);
+    }
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    assert_eq!(t.next_height(), Height(9));
+}
+
 /// A truncate whose body cut fails leaves the idx already cut: the pair is
 /// poisoned, so a put refuses until reopen fits the two lengths.
 #[test]

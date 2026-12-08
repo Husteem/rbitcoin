@@ -89,7 +89,8 @@ pub struct BlockFilterRecord<'a> {
 #[doc(hidden)]
 pub struct Inner {
     pub segs: Vec<SegPair>,
-    /// End of the last committed record in the last pair (`HDR` when empty).
+    /// Append point of the last pair: its body's logical length (`HDR` when
+    /// empty).
     pub tail_end: u64,
 }
 
@@ -672,19 +673,19 @@ impl BlockFilterTable {
             Some(last) => read_rows(seg, last, 1)?[0].end(),
         };
         if local_keep < seg.n_slots {
-            // The cut stays above the record before the kept one, whose slot
-            // the damage did not reach. Then the kept slot's end first, so
-            // the next append meets the kept record; the cut slot's start
-            // when that end is damaged.
+            // In a healthy index the kept slot's end is the cut slot's start.
+            // When they agree, cut there. When they differ one of those two
+            // slots is damaged: the cut stays above the record before the
+            // kept one, then takes the kept end, then the cut start.
+            let cut = u64::from(read_rows(seg, local_keep, 1)?[0].off);
             let floor = match local_keep.checked_sub(2) {
-                None => HDR,
-                Some(prev) => {
+                Some(prev) if kept_end != cut => {
                     let row = &read_rows(seg, prev, 1)?[0];
                     seg.first_inside(HDR, &[row.end(), u64::from(row.off)])
                         .unwrap_or(HDR)
                 }
+                _ => HDR,
             };
-            let cut = u64::from(read_rows(seg, local_keep, 1)?[0].off);
             let body_end = seg.cut_inside_body(floor, &[kept_end, cut], "blockfilter");
             seg.cut_to(local_keep, SLOT, body_end)?;
         }
