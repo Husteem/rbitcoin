@@ -71,7 +71,7 @@ arc-swap = "1"
 # `v3` is mimalloc 3. libmimalloc-sys2 builds v2 unless that feature is set.
 # Secure mode stays off: mimalloc 0.1.52's default features were empty, and
 # its build selected v3 whenever `v2` was not requested.
-mimalloc-safe = { version = "0.1.71", default-features = false, features = ["v3"] }
+mimalloc-safe = { version = "0.2.0", default-features = false, features = ["v3"] }
 # Stratum v2 wire crates, pinned exactly. They move as one set: `codec_sv2`,
 # `common_messages_sv2`, and `template_distribution_sv2` each name the
 # `binary_sv2` major they build on. Messages decode with
