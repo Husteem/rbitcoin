@@ -3163,14 +3163,13 @@ async fn body_read_before_admission_keeps_the_size_limit() {
         "POST /tx HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
         MAX + 1
     );
+    // Unread request bytes at close make the kernel send RST, and the client
+    // reads ECONNRESET instead of the answer. So the client sends no byte
+    // the server stops before: no declared body, and a chunk that ends at
+    // the byte past the limit.
     let reply = post_raw(addr, &declared, b"").await;
-    assert!(
-        reply.starts_with("HTTP/1.1 413"),
-        "declared, unsent: {reply}"
-    );
-    let reply = post_raw(addr, &declared, &[b'0'; MAX + 1]).await;
-    assert!(reply.starts_with("HTTP/1.1 413"), "declared, sent: {reply}");
-    let chunk = format!("{:x}\r\n{}\r\n0\r\n\r\n", MAX + 1, "0".repeat(MAX + 1));
+    assert!(reply.starts_with("HTTP/1.1 413"), "declared: {reply}");
+    let chunk = format!("{:x}\r\n{}", MAX + 1, "0".repeat(MAX + 1));
     let reply = post_raw(
         addr,
         "POST /tx HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
