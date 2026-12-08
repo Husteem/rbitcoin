@@ -1059,6 +1059,22 @@ fn a_damaged_slot_does_not_move_the_truncate_cut() {
     }
 }
 
+/// A kept slot whose `off` is damaged low does not move the cut below the
+/// records kept before it: they still read after the truncate.
+#[test]
+fn a_damaged_kept_offset_does_not_cut_the_earlier_records() {
+    let dir = tmp_dir();
+    put_range(&BlockFilterTable::open_or_create(&dir).unwrap(), 0, 9);
+    poke_slot(&dir, 7, 0, HDR as u32 + 4);
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    t.truncate_through(Some(Height(7))).unwrap();
+    assert_eq!(t.next_height(), Height(8));
+    let kept = t.filters(Height(0), Height(6)).unwrap().unwrap();
+    assert_eq!(kept.len(), 7);
+    put_range(&t, 8, 8);
+    assert!(t.filter(Height(8)).unwrap().is_some());
+}
+
 /// A truncate whose body cut fails leaves the idx already cut: the pair is
 /// poisoned, so a put refuses until reopen fits the two lengths.
 #[test]

@@ -667,17 +667,23 @@ impl BlockFilterTable {
         };
         let seg = &mut inner.segs[si];
         let local_keep = keep - seg.first_slot;
-        let (kept_off, kept_end) = match local_keep.checked_sub(1) {
-            None => (HDR, HDR),
-            Some(last) => {
-                let row = &read_rows(seg, last, 1)?[0];
-                (u64::from(row.off), row.end())
-            }
+        let kept_end = match local_keep.checked_sub(1) {
+            None => HDR,
+            Some(last) => read_rows(seg, last, 1)?[0].end(),
         };
         if local_keep < seg.n_slots {
-            // The kept slot's end first, so the next append meets the kept
-            // record; the cut slot's start when that end is damaged.
-            let floor = seg.first_inside(HDR, &[kept_end, kept_off]).unwrap_or(HDR);
+            // The cut stays above the record before the kept one, whose slot
+            // the damage did not reach. Then the kept slot's end first, so
+            // the next append meets the kept record; the cut slot's start
+            // when that end is damaged.
+            let floor = match local_keep.checked_sub(2) {
+                None => HDR,
+                Some(prev) => {
+                    let row = &read_rows(seg, prev, 1)?[0];
+                    seg.first_inside(HDR, &[row.end(), u64::from(row.off)])
+                        .unwrap_or(HDR)
+                }
+            };
             let cut = u64::from(read_rows(seg, local_keep, 1)?[0].off);
             let body_end = seg.cut_inside_body(floor, &[kept_end, cut], "blockfilter");
             seg.cut_to(local_keep, SLOT, body_end)?;
