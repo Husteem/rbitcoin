@@ -609,6 +609,8 @@ pub struct LivePeer {
     pub minfeefilter_sat_kvb: AtomicU64,
     /// Last BIP133 feefilter we sent (`-1` = none yet).
     pub sent_feefilter_sat_kvb: AtomicI64,
+    /// BIP35 `mempool` sent on this session and the backlog of its reply.
+    pub mempool_sync: crate::mempool_sync::PeerMempoolSync,
     /// Shared with the TCP reader so split-header bytes count (`p2p_invalid_messages`).
     socket_counters: Mutex<Option<Arc<SocketCounters>>>,
     /// Compact hashes whose first `blocktxn` reconstruct already failed.
@@ -4396,6 +4398,7 @@ impl PeerHub {
             last_block_announcement: AtomicU64::new(0),
             minfeefilter_sat_kvb: AtomicU64::new(0),
             sent_feefilter_sat_kvb: AtomicI64::new(-1),
+            mempool_sync: crate::mempool_sync::PeerMempoolSync::default(),
             socket_counters: Mutex::new(None),
             failed_cmpct: Mutex::new(HashSet::new()),
             inflight: Mutex::new(Vec::new()),
