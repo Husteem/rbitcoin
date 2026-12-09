@@ -773,7 +773,9 @@ impl SpTweaksTable {
             seg.cut_to(last, SLOT, body_len)?;
             return Ok(TrimLast::Dropped);
         }
-        let mut bytes = vec![0u8; (body_len - off) as usize];
+        // A body an older truncate grew past the record runs to the body
+        // end: read no more than one record can hold.
+        let mut bytes = vec![0u8; (body_len - off).min(MAX_RECORD_LEN) as usize];
         seg.body.read_at(off, &mut bytes)?;
         let mut used = Some(0usize);
         for _ in 0..n_tx {
@@ -784,7 +786,7 @@ impl SpTweaksTable {
             });
         }
         match used {
-            Some(n) if n == bytes.len() => Ok(TrimLast::Clean),
+            Some(n) if off + n as u64 == body_len => Ok(TrimLast::Clean),
             Some(n) => {
                 seg.body.set_logical_len(off + n as u64)?;
                 seg.body.flush()?;

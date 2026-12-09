@@ -701,6 +701,31 @@ fn a_failed_truncate_to_empty_refuses_the_next_put() {
     ));
 }
 
+/// A body an older truncate grew far past the last record is cut back to
+/// the record without reading the whole tail: the trim reads at most one
+/// record's cap.
+#[test]
+#[cfg(debug_assertions)]
+fn trim_of_a_grown_body_reads_at_most_one_record() {
+    let dir = tmp_dir();
+    put_heights(&SpTweaksTable::create(&dir, Height(0)).unwrap(), 2);
+    let body = SpTweaksTable::seg_dirs(&dir).body_path(0);
+    let t = SpTweaksTable::open(&dir).unwrap();
+    let end = t.body_logical_len();
+    drop(t);
+    let grown = 64u64 << 20;
+    set_file_hwm(&body, grown);
+    let t = SpTweaksTable::open(&dir).unwrap();
+    // One block of two outputs: a 33-byte tweak and an empty slot.
+    let off = end - 35;
+    rbitcoin_store::io_handle::arm_fail_pread_len((grown - off) as usize, 1);
+    let trimmed = t.trim_last_record(2);
+    rbitcoin_store::io_handle::disarm_fail_pread_len();
+    assert_eq!(trimmed.unwrap(), TrimLast::Cut);
+    assert_eq!(t.body_logical_len(), end);
+    assert!(t.get_block(Height(1), 2).unwrap().is_some());
+}
+
 /// A new table's `meta` and its two directories are durable before the
 /// first put can return. A put syncs only the segment files and their own
 /// directories.
