@@ -4611,6 +4611,10 @@ fn open_cut_past_a_roll_rebuilds_the_in_flight_segment() {
         );
         copy_tree(&dir, &copy);
     }
+    // An insert no longer writes `meta`, so the copy's names an empty tail.
+    // A store killed by a binary that wrote it per insert names the row.
+    rbitcoin_store::segmented_head::write_meta(&copy, 8, &[(1, 204, 0, 2), (205, 1, 1, 2)])
+        .unwrap();
     let t = TxTable::open_seqsigwit(
         &copy,
         &copy,

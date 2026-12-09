@@ -343,8 +343,8 @@ impl SegmentedTxHead {
 
     /// First fk of the oldest unsealed segment. Probes read every row at or
     /// above it from open-address slot pages, which a power loss can leave
-    /// with holes under a synced `meta` count: a roll syncs `meta` but not
-    /// the open pages. A roll syncs the pages it closes, but a hole already in
+    /// with holes under a synced `meta` count: `meta` syncs apart from the
+    /// pages. A roll syncs the pages it closes, but a hole already in
     /// them stays there until that segment's seal publishes, and the open tail
     /// and the in-flight seal are both unsealed. A seal rebuilds its rows from
     /// `txid.body` and syncs its files before `meta` names it sealed, so rows

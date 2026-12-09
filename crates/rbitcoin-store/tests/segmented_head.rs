@@ -449,14 +449,16 @@ fn seal_publish_keeps_oa_when_meta_persist_fails() {
             .flush()
             .expect_err("meta persist must fail during publish");
         let _ = err;
-        std::fs::remove_dir(&block).unwrap();
     }
+    // Unblocked only after drop, whose own meta write must fail too.
+    std::fs::remove_dir(dir.join("tx.head").join("meta.tmp")).unwrap();
     let oa = dir.join("tx.head").join("000000");
     assert!(
         oa.is_file(),
         "OA must not be unlinked before sealed meta is durable"
     );
     let h2 = SegmentedTxHead::open(&dir).expect("reopen without rebuild");
+    assert_eq!(h2.sealed_segment_count(), 0, "meta never named the seal");
     let cands = h2.probe_candidates(&mixed(1)).unwrap();
     assert!(cands.iter().any(|f| f.0 == 1), "cands={cands:?}");
     let _ = std::fs::remove_dir_all(&dir);
