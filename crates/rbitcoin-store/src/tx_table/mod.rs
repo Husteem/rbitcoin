@@ -3138,6 +3138,11 @@ impl TxTable {
         self.spend_pages.stats()
     }
 
+    /// Highest tip `spent.delta/commit` says it sealed. `None` with no ring.
+    pub(crate) fn spend_commit_sealed_tip(&self) -> Option<u32> {
+        self.spend_pages.commit_sealed_tip()
+    }
+
     pub(crate) fn bind_spend_sync_wake(&self, wake: crate::spend_delta::SpendSyncWake) {
         self.spend_pages.bind_sync_wake(wake);
     }

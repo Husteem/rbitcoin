@@ -66,7 +66,10 @@ dials out and does not accept them.
 
 Stop with Ctrl+C or SIGTERM. The node flushes and exits 0. Start again with
 the same `--datadir`. There is no resume flag. `kill -9` can drop the last
-unflushed pages ([`crash-recovery.md`](../crash-recovery.md)).
+unflushed pages ([`crash-recovery.md`](../crash-recovery.md)). Stop the node
+before copying the datadir. A copy of a running node can take an older
+`store/spent.delta/` with a newer `store/spend_durable`. Open then replays
+the spends in between; a torn copy can still reject the next valid block.
 
 One stop during catch-up, on a mainnet run near height 875,000, took about
 17 s. Most of that was the spend checkpoint: the stop waits for the one in

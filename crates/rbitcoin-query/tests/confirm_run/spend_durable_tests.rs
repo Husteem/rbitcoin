@@ -5,7 +5,7 @@ use rbitcoin_consensus::{ChainParams, ConsensusError, Milestone};
 use rbitcoin_primitives::Height;
 use rbitcoin_query::ConfirmError;
 
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 use bitcoin::absolute::LockTime;
 
@@ -1739,6 +1739,171 @@ fn a_reconnected_cross_block_spend_keeps_its_multi_list() {
         q.confirm_stats().take_window().spend_meta_n,
         2,
         "the coinbase spend and the reconnected parent slot are both read"
+    );
+    let _ = dir;
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for ent in std::fs::read_dir(from).unwrap() {
+        let ent = ent.unwrap();
+        let dest = to.join(ent.file_name());
+        if ent.file_type().unwrap().is_dir() {
+            copy_dir(&ent.path(), &dest);
+        } else {
+            std::fs::copy(ent.path(), &dest).unwrap();
+        }
+    }
+}
+
+fn spent_body_slot(store: &std::path::Path, abs: u64) -> [u8; 8] {
+    let mut f = std::fs::File::open(store.join("spent.body")).unwrap();
+    let mut buf = [0u8; 8];
+    f.seek(SeekFrom::Start(abs)).unwrap();
+    let n = f.read(&mut buf).unwrap();
+    if n < 8 {
+        buf = [0u8; 8];
+    }
+    buf
+}
+
+/// An older `spent.delta` beside a newer `spend_durable` must not make the
+/// spends in between look unspent. The next open rewrites that gap once.
+#[test]
+fn stale_delta_behind_the_marker_rejects_the_respend() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("spend-delta-gap");
+    q.set_spend_index(true);
+    let params = ChainParams::regtest();
+    let ms = Milestone::NONE;
+    let maturity = params.coinbase_maturity();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, ms).unwrap();
+    let mut tip = genesis.block_hash();
+    let mut tip_time = genesis.header.time;
+    let b1 = mine(tip, tip_time + 600, 1, Vec::new());
+    let c1 = b1.txdata[0].compute_txid();
+    accept_and_connect_block(&q, &params, Height(1), &b1, ms).unwrap();
+    tip = b1.block_hash();
+    tip_time = b1.header.time;
+    let b2 = mine(tip, tip_time + 600, 2, Vec::new());
+    let c2 = b2.txdata[0].compute_txid();
+    accept_and_connect_block(&q, &params, Height(2), &b2, ms).unwrap();
+    tip = b2.block_hash();
+    tip_time = b2.header.time;
+    connect_until(&q, &params, ms, &mut tip, &mut tip_time, maturity + 2);
+
+    let h1 = maturity + 3;
+    let spend_c1 = mine(
+        tip,
+        tip_time + 600,
+        h1,
+        vec![spend_one(c1, Amount::from_sat(49_0000_0000))],
+    );
+    accept_and_connect_block(&q, &params, Height(h1), &spend_c1, ms).unwrap();
+    q.store().checkpoint_spend_through(h1).unwrap();
+    let store = q.store().path().to_path_buf();
+    let snap = dir.path().join("delta-h1");
+    copy_dir(
+        &store.join(rbitcoin_store::spend_delta::SPEND_DELTA_DIR),
+        &snap,
+    );
+
+    tip = spend_c1.block_hash();
+    tip_time = spend_c1.header.time;
+    let h2 = h1 + 1;
+    let spend_c2 = mine(
+        tip,
+        tip_time + 600,
+        h2,
+        vec![spend_one(c2, Amount::from_sat(49_0000_0000))],
+    );
+    accept_and_connect_block(&q, &params, Height(h2), &spend_c2, ms).unwrap();
+    q.store().checkpoint_spend_through(h2).unwrap();
+    assert!(q.is_outpoint_spent(c2.as_byte_array(), 0).unwrap());
+    let c2_fk = q.tx_fk_by_txid(c2.as_byte_array()).unwrap().unwrap();
+    let (off, _) = q.store().tx_spent_range(c2_fk).unwrap();
+    assert_eq!(
+        spent_body_slot(&store, spent_abs(off, 0)),
+        [0u8; 8],
+        "the later spend must live in the delta, not spent.body"
+    );
+    drop(q);
+
+    let delta = store.join(rbitcoin_store::spend_delta::SPEND_DELTA_DIR);
+    std::fs::remove_dir_all(&delta).unwrap();
+    copy_dir(&snap, &delta);
+    let q = rbitcoin_query::Query::open_or_create_tiny(&store).unwrap();
+    q.set_spend_index(true);
+    let replayed = rbitcoin_query::replay_spend_annotations(&q).unwrap();
+    assert!(
+        replayed >= 1,
+        "a marker ahead of the delta commit replays the gap, replayed {replayed}"
+    );
+    assert!(
+        q.is_outpoint_spent(c1.as_byte_array(), 0).unwrap(),
+        "the spend inside the older delta stays spent"
+    );
+    assert!(
+        q.is_outpoint_spent(c2.as_byte_array(), 0).unwrap(),
+        "the spend missing from the older delta is rewritten"
+    );
+    let tip_h = q.tip_height().unwrap();
+    let tip_hash = q.header_at_height(tip_h).unwrap().unwrap().1.hash;
+    let respend = mine(
+        bitcoin::BlockHash::from_byte_array(tip_hash),
+        tip_time + 1_800,
+        tip_h.0 + 1,
+        vec![spend_one(c2, Amount::from_sat(48_0000_0000))],
+    );
+    let err = accept_and_connect_block(&q, &params, Height(tip_h.0 + 1), &respend, ms)
+        .expect_err("a spend the stale delta omitted must stay spent");
+    assert!(
+        matches!(err, ConfirmError::Rules(ConsensusError::PrevoutSpent)),
+        "reopen must reject the respend, got {err}"
+    );
+    drop(q);
+
+    let q = rbitcoin_query::Query::open_or_create_tiny(&store).unwrap();
+    q.set_spend_index(true);
+    let again = rbitcoin_query::replay_spend_annotations(&q).unwrap();
+    assert_eq!(again, 0, "the repaired commit tip covers the marker");
+    let _ = dir;
+}
+
+/// Blocks with no spends still move the marker. The commit records that tip,
+/// so the next open does not replay the tail.
+#[test]
+fn spend_free_tail_does_not_replay_on_open() {
+    let (dir, q, params, ms, h_spend, c1, block, tip_time) = sealed_spend_chain();
+    q.store().checkpoint_spend_through(h_spend).unwrap();
+    let mut tip = block.block_hash();
+    let mut tip_time = tip_time;
+    let end = h_spend + 3;
+    connect_until(&q, &params, ms, &mut tip, &mut tip_time, end);
+    q.store().checkpoint_spend_through(end).unwrap();
+    let store = q.store().path().to_path_buf();
+    drop(q);
+
+    let q = rbitcoin_query::Query::open_or_create_tiny(&store).unwrap();
+    q.set_spend_index(true);
+    let replayed = rbitcoin_query::replay_spend_annotations(&q).unwrap();
+    assert_eq!(
+        replayed, 0,
+        "a spend-free tail is already covered by the commit tip"
+    );
+    let tip_h = q.tip_height().unwrap();
+    let tip_hash = q.header_at_height(tip_h).unwrap().unwrap().1.hash;
+    let respend = mine(
+        bitcoin::BlockHash::from_byte_array(tip_hash),
+        tip_time + 600,
+        tip_h.0 + 1,
+        vec![spend_one(c1, Amount::from_sat(48_0000_0000))],
+    );
+    let err = accept_and_connect_block(&q, &params, Height(tip_h.0 + 1), &respend, ms)
+        .expect_err("the earlier spend stays spent");
+    assert!(
+        matches!(err, ConfirmError::Rules(ConsensusError::PrevoutSpent)),
+        "{err}"
     );
     let _ = dir;
 }

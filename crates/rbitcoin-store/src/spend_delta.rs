@@ -1712,6 +1712,12 @@ impl SpendPageLog {
         self.lock().stats()
     }
 
+    /// Highest confirmed tip the committed ring vouches for.
+    /// `None` when no generation has been published.
+    pub(crate) fn commit_sealed_tip(&self) -> Option<u32> {
+        self.lock().commit.sealed_tip()
+    }
+
     pub fn bind_sync_wake(&self, wake: SpendSyncWake) {
         *self
             .pace
@@ -2488,6 +2494,9 @@ impl SpendPageLog {
         let (sealed, tip) = {
             let g = self.lock();
             let Some(sealed) = g.sealed.clone() else {
+                let tip = g.sealed_tip.unwrap_or(0);
+                drop(g);
+                self.raise_commit_sealed_tip(tip)?;
                 return Ok(report);
             };
             (sealed, g.sealed_tip.unwrap_or(0))
@@ -3036,6 +3045,43 @@ impl SpendPageLog {
         self.unlink_doomed(w);
         report.unlink_ms = ms_since(t);
         self.pace.notify_room();
+        Ok(())
+    }
+
+    /// Record `tip` on the newest ring entry when this checkpoint sealed no notes.
+    ///
+    /// The marker is about to name `tip`. Leaving the ring behind it would
+    /// make the next open replay a gap that has no spends. No new generation:
+    /// the last one already holds every spend this commit can name.
+    fn raise_commit_sealed_tip(&self, tip: u32) -> Result<(), StoreError> {
+        let commit = {
+            let g = self.lock();
+            let Some(prev) = g.commit.sealed_tip() else {
+                return Ok(());
+            };
+            if prev >= tip {
+                return Ok(());
+            }
+            let mut commit = g.commit.clone();
+            let Some(last) = commit.ring.last_mut() else {
+                return Err(StoreError::Corrupt(
+                    "spend delta sealed tip with an empty ring",
+                ));
+            };
+            last.1 = tip;
+            commit
+        };
+        let landed = self.write_commit(&commit)?;
+        {
+            let mut g = self.lock();
+            g.commit = commit;
+            if g.sealed_tip.is_none_or(|have| have < tip) {
+                g.sealed_tip = Some(tip);
+            }
+        }
+        if let Some(e) = landed {
+            return Err(e);
+        }
         Ok(())
     }
 

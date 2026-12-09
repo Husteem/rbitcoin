@@ -2393,6 +2393,19 @@ impl Store {
         Ok(crate::spend_durable::SpendDurable::load(self.path())?.map(|m| m.annotated_through()))
     }
 
+    /// Height replay rewrites above, given a marker already clamped to the tip.
+    ///
+    /// The commit ring's sealed tip is the newest height that commit holds
+    /// spends for. A marker above it skipped spends that are in neither the
+    /// delta nor a later replay. No ring is not that gap: a chain with no
+    /// spends has a marker and an empty commit.
+    pub fn spend_replay_floor(&self, annotated: u32) -> u32 {
+        match self.txs.spend_commit_sealed_tip() {
+            Some(sealed) if sealed < annotated => sealed,
+            _ => annotated,
+        }
+    }
+
     /// `sync_data` the stems replay and the tip window read, then publish the marker at `tip`.
     ///
     /// Open replay calls this while confirm is stopped. The periodic checkpoint
