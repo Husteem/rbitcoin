@@ -2288,6 +2288,14 @@ impl SpendPageLog {
         g.frozen = None;
     }
 
+    /// The in-process freeze tip never stays above `tip`.
+    fn cap_sealed_tip(&self, tip: u32) {
+        let mut g = self.lock();
+        if g.sealed_tip.is_some_and(|have| have > tip) {
+            g.sealed_tip = Some(tip);
+        }
+    }
+
     /// Zero every committed slot `keep` rejects on pages a generation wrote
     /// while sealing spends above `tip`.
     ///
@@ -2311,6 +2319,9 @@ impl SpendPageLog {
             .map(|&(g, _)| g)
             .collect();
         if suspect.is_empty() {
+            // No generation claims a height above `tip`. An in-process freeze
+            // can still remember one; the next raise would publish it.
+            self.cap_sealed_tip(tip);
             return Ok(());
         }
         let every_page = ring.len() == RING && ring[0].1 > tip;
@@ -3018,6 +3029,12 @@ impl SpendPageLog {
                 g.place(page as usize, at);
             }
             g.commit = commit;
+            // The filter is the only publish that lowers the ring. The
+            // in-process tip has to follow, or the next raise publishes the
+            // old one again.
+            if let Seal::Filtered(tip) = plan.seal {
+                g.sealed_tip = Some(tip);
+            }
             if let Some(r) = &plan.retire {
                 if g.sealed.as_ref().is_some_and(|s| Arc::ptr_eq(s, r)) {
                     g.sealed = None;

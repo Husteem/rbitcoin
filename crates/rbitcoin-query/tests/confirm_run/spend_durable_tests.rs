@@ -1907,3 +1907,105 @@ fn spend_free_tail_does_not_replay_on_open() {
     );
     let _ = dir;
 }
+
+/// Disconnect, then a copy, then a replacement spend at or below the old
+/// ring tip. The copy has to already carry the lowered tip, or open replays
+/// only above that tip and accepts the respend.
+#[test]
+fn reorg_below_the_ring_replays_the_replacement_spend() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("spend-delta-reorg");
+    q.set_spend_index(true);
+    let params = ChainParams::regtest();
+    let ms = Milestone::NONE;
+    let maturity = params.coinbase_maturity();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, ms).unwrap();
+    let mut tip = genesis.block_hash();
+    let mut tip_time = genesis.header.time;
+    let b1 = mine(tip, tip_time + 600, 1, Vec::new());
+    accept_and_connect_block(&q, &params, Height(1), &b1, ms).unwrap();
+    tip = b1.block_hash();
+    tip_time = b1.header.time;
+    let b2 = mine(tip, tip_time + 600, 2, Vec::new());
+    let c2 = b2.txdata[0].compute_txid();
+    accept_and_connect_block(&q, &params, Height(2), &b2, ms).unwrap();
+    tip = b2.block_hash();
+    tip_time = b2.header.time;
+    connect_until(&q, &params, ms, &mut tip, &mut tip_time, maturity + 2);
+
+    let h_old = maturity + 3;
+    let parent_time = tip_time;
+    let parent = tip;
+    let spent_old = mine(
+        parent,
+        parent_time + 600,
+        h_old,
+        vec![spend_one(c2, Amount::from_sat(49_0000_0000))],
+    );
+    accept_and_connect_block(&q, &params, Height(h_old), &spent_old, ms).unwrap();
+    q.store().checkpoint_spend_through(h_old).unwrap();
+    q.disconnect_tip().unwrap();
+    assert_eq!(q.tip_height(), Some(Height(h_old - 1)));
+
+    let store = q.store().path().to_path_buf();
+    let snap = dir.path().join("delta-after-disconnect");
+    copy_dir(
+        &store.join(rbitcoin_store::spend_delta::SPEND_DELTA_DIR),
+        &snap,
+    );
+
+    let spent_new = mine(
+        parent,
+        parent_time + 1_200,
+        h_old,
+        vec![spend_one(c2, Amount::from_sat(48_0000_0000))],
+    );
+    accept_and_connect_block(&q, &params, Height(h_old), &spent_new, ms).unwrap();
+    let h_next = h_old + 1;
+    let extra = mine(
+        spent_new.block_hash(),
+        spent_new.header.time + 600,
+        h_next,
+        Vec::new(),
+    );
+    accept_and_connect_block(&q, &params, Height(h_next), &extra, ms).unwrap();
+    q.store().checkpoint_spend_through(h_next).unwrap();
+    assert!(q.is_outpoint_spent(c2.as_byte_array(), 0).unwrap());
+    drop(q);
+
+    let delta = store.join(rbitcoin_store::spend_delta::SPEND_DELTA_DIR);
+    std::fs::remove_dir_all(&delta).unwrap();
+    copy_dir(&snap, &delta);
+    let q = rbitcoin_query::Query::open_or_create_tiny(&store).unwrap();
+    q.set_spend_index(true);
+    let replayed = rbitcoin_query::replay_spend_annotations(&q).unwrap();
+    assert!(
+        replayed >= 1,
+        "the replacement spend is at or below the pre-disconnect ring, replayed {replayed}"
+    );
+    assert!(
+        q.is_outpoint_spent(c2.as_byte_array(), 0).unwrap(),
+        "the replacement spend missing from the copied delta is rewritten"
+    );
+    let tip_h = q.tip_height().unwrap();
+    let tip_hash = q.header_at_height(tip_h).unwrap().unwrap().1.hash;
+    let respend = mine(
+        bitcoin::BlockHash::from_byte_array(tip_hash),
+        extra.header.time + 600,
+        tip_h.0 + 1,
+        vec![spend_one(c2, Amount::from_sat(47_0000_0000))],
+    );
+    let err = accept_and_connect_block(&q, &params, Height(tip_h.0 + 1), &respend, ms)
+        .expect_err("a replacement spend the copied delta omitted must stay spent");
+    assert!(
+        matches!(err, ConfirmError::Rules(ConsensusError::PrevoutSpent)),
+        "reopen must reject the respend, got {err}"
+    );
+    drop(q);
+
+    let q = rbitcoin_query::Query::open_or_create_tiny(&store).unwrap();
+    q.set_spend_index(true);
+    let again = rbitcoin_query::replay_spend_annotations(&q).unwrap();
+    assert_eq!(again, 0, "the repaired commit tip covers the marker");
+    let _ = dir;
+}

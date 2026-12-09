@@ -278,6 +278,45 @@ fn empty_checkpoint_does_not_seal_a_pending_height() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Pending is noted as the freeze starts, not before the checkpoint is
+/// called. The cap has to be read there, or the ring claims that height.
+#[test]
+fn freeze_reads_a_pending_annotate_noted_as_it_starts() {
+    let dir = std::env::temp_dir().join(format!(
+        "rbitcoin-spend-pending-late-{}-{}",
+        std::process::id(),
+        unix_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
+    let pairs: Vec<_> = (0..=4u32)
+        .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
+        .collect();
+    s.confirmed
+        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &pairs)
+        .unwrap();
+    s.note_open_spend_slots(&[(16, [1, 0, 0, 0, 0, 0, 0, 1])])
+        .unwrap();
+    s.checkpoint_spend_through(4).unwrap();
+
+    let more: Vec<_> = (5..=7u32)
+        .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
+        .collect();
+    s.confirmed
+        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &more)
+        .unwrap();
+    rbitcoin_store::store::note_pending_at_next_spend_freeze(6);
+    s.checkpoint_spend_through(7).unwrap();
+    let gen = s.spend_reorg_generation();
+    s.store_spend_marker(7, 7, gen).unwrap();
+    assert_eq!(
+        s.spend_replay_floor(7),
+        5,
+        "a pending note at the start of the freeze must cap the ring"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A clean stem still has to `sync_data` before the marker bytes change.
 /// Failing `spent` or `spenders` after the tx body has synced must leave
 /// the previous file alone. `flush` on a clean file would skip that and publish.

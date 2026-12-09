@@ -601,6 +601,60 @@ pub fn keep_unspent_vout_subsequence<T>(
     });
 }
 
+/// Note `height` on the pending word. The next spend freeze reads it.
+#[doc(hidden)]
+pub fn note_pending_at_next_spend_freeze(height: u32) {
+    SPEND_FREEZE_PENDING.with(|c| c.set(Some(height)));
+}
+
+fn take_spend_freeze_pending() -> Option<u32> {
+    SPEND_FREEZE_PENDING.with(|c| c.replace(None))
+}
+
+fn pending_height(word: &std::sync::atomic::AtomicU64) -> Option<u32> {
+    use std::sync::atomic::Ordering;
+    match word.load(Ordering::Acquire) & 0xffff_ffff {
+        0 => None,
+        h => Some(h.saturating_sub(1) as u32),
+    }
+}
+
+fn note_annotate_pending(word: &std::sync::atomic::AtomicU64, height: u32) -> u64 {
+    use std::sync::atomic::Ordering;
+    let v = u64::from(height) + 1;
+    if v > u64::from(u32::MAX) {
+        return word.load(Ordering::Acquire);
+    }
+    word.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        let cur_h = cur & 0xffff_ffff;
+        let new_h = if cur_h == 0 { v } else { cur_h.min(v) };
+        let mut gen = (cur >> 32).wrapping_add(1);
+        if gen == 0 {
+            gen = 1;
+        }
+        let next = DisjointBits::place_above(new_h, gen, 32);
+        (next != cur).then_some(next)
+    })
+    .map_or(0, |prev| {
+        let cur_h = prev & 0xffff_ffff;
+        let new_h = if cur_h == 0 { v } else { cur_h.min(v) };
+        let mut gen = (prev >> 32).wrapping_add(1);
+        if gen == 0 {
+            gen = 1;
+        }
+        let next = DisjointBits::place_above(new_h, gen, 32);
+        if next == prev {
+            prev
+        } else {
+            next
+        }
+    })
+}
+
+std::thread_local! {
+    static SPEND_FREEZE_PENDING: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 impl Store {
     pub fn create(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
         Self::create_layout(StoreLayout::single(path.into()))
@@ -2534,16 +2588,24 @@ impl Store {
             crate::spend_durable::SpendDurable::load(self.path())?.map(|m| m.durable_through());
         let reorgs = &self.spend_reorg_gen;
         let filtered = &self.spend_freeze_reorg_gen;
-        // A failed confirm can leave the tip ahead of spends that were never
-        // noted. The ring must not claim those heights: replay trusts it.
-        let pending = self.spend_annotate_pending();
+        let annotate_from = &self.spend_annotate_from;
         self.txs.checkpoint_spend_pages(
             |log| {
+                // A test notes a failed annotate here, after this closure
+                // starts and before the cap is read.
+                if let Some(h) = take_spend_freeze_pending() {
+                    let _ = note_annotate_pending(annotate_from, h);
+                }
                 {
                     use std::sync::atomic::Ordering;
                     let _g = hold_view(publish, view);
+                    // Tip first, then pending. A confirm notes pending before
+                    // it publishes the tip and clears that note only after it
+                    // drops this view, so a tip read here still has the note
+                    // set. The ring must not claim a height whose spends were
+                    // never noted: replay trusts the tip.
                     let mut tip = confirmed.tip_height().map(|h| h.0).unwrap_or(height);
-                    if let Some(p) = pending {
+                    if let Some(p) = pending_height(annotate_from) {
                         tip = tip.min(p.saturating_sub(1));
                     }
                     let seen = reorgs.load(Ordering::Acquire);
@@ -2593,45 +2655,12 @@ impl Store {
     /// drop the later one. The low 32 bits are `height + 1`. `u32::MAX` has
     /// no successor in those bits, so that height leaves the word unchanged.
     pub fn note_spend_annotate_pending(&self, height: u32) -> u64 {
-        use std::sync::atomic::Ordering;
-        let v = u64::from(height) + 1;
-        if v > u64::from(u32::MAX) {
-            return self.spend_annotate_token();
-        }
-        self.spend_annotate_from
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                let cur_h = cur & 0xffff_ffff;
-                let new_h = if cur_h == 0 { v } else { cur_h.min(v) };
-                let mut gen = (cur >> 32).wrapping_add(1);
-                if gen == 0 {
-                    gen = 1;
-                }
-                let next = DisjointBits::place_above(new_h, gen, 32);
-                (next != cur).then_some(next)
-            })
-            .map_or(0, |prev| {
-                let cur_h = prev & 0xffff_ffff;
-                let new_h = if cur_h == 0 { v } else { cur_h.min(v) };
-                let mut gen = (prev >> 32).wrapping_add(1);
-                if gen == 0 {
-                    gen = 1;
-                }
-                let next = DisjointBits::place_above(new_h, gen, 32);
-                if next == prev {
-                    prev
-                } else {
-                    next
-                }
-            })
+        note_annotate_pending(&self.spend_annotate_from, height)
     }
 
     /// Lowest height whose spend annotate did not finish in this process.
     pub fn spend_annotate_pending(&self) -> Option<u32> {
-        let v = self.spend_annotate_token() & 0xffff_ffff;
-        match v {
-            0 => None,
-            h => Some(h.saturating_sub(1) as u32),
-        }
+        pending_height(&self.spend_annotate_from)
     }
 
     /// Full in-process pending word, including the generation.

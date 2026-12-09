@@ -1813,6 +1813,13 @@ impl Query {
                 height.0
             );
         }
+        // After the view. The checkpoint holds the delta writer and then
+        // this view; taking the writer while the view is held deadlocks.
+        // The ring tip has to fall with the chain, or a copy of this
+        // directory paired with a later marker skips replacement spends
+        // at or below the old tip.
+        drop(_utxo_view);
+        self.store.drop_spends_above_tip()?;
         Ok(())
     }
 
