@@ -1086,10 +1086,11 @@ impl Commit {
         through
     }
 
-    /// The next commit. A checkpoint never lowers the ring tip: a record
+    /// The next commit. A `Raise` never lowers the ring tip: a record
     /// rewritten at this generation still carries every older slot on its
-    /// page. Only the open filter, which has dropped every slot above its tip,
-    /// lowers it.
+    /// page. `Seal::Filtered` lowers every ring tip to the filter's tip.
+    /// A disconnect, and a filter that rewrites no page, lower tips in
+    /// place and do not go through this function.
     #[allow(clippy::too_many_arguments)]
     fn next(
         &self,
@@ -2310,8 +2311,9 @@ impl SpendPageLog {
     /// Zero every committed slot `keep` rejects on pages a generation wrote
     /// while sealing spends above `tip`.
     ///
-    /// Open runs this after a crash may have cut blocks the delta names
-    /// spends from, and before anything is appended, so a spender fk past
+    /// Open runs this before replay, and every checkpoint runs it before
+    /// the fold. A crash may have cut blocks the delta names spends from.
+    /// On open this is before anything is appended, so a spender fk past
     /// the recovered tip has not been handed to another create yet. The ring
     /// names those generations. When all of it is above `tip`, older
     /// generations may be too, and every page is checked.
