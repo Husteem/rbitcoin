@@ -2478,7 +2478,7 @@ impl Store {
             .load(std::sync::atomic::Ordering::Acquire);
         // The checkpoint syncs spenders and Class A after its freeze, before
         // the commit names a spender; the marker below names no later create.
-        self.publish_open_spend_pages(tip, |meta| self.spend_slot_still_live(meta))?;
+        self.publish_open_spend_pages(Some(tip), |meta| self.spend_slot_still_live(meta))?;
         self.store_spend_marker(tip, tip, gen)?;
         Ok(t.elapsed().as_nanos() as u64)
     }
@@ -2600,7 +2600,7 @@ impl Store {
 
     fn publish_open_spend_pages(
         &self,
-        height: u32,
+        seal_limit: Option<u32>,
         keep: impl FnMut(&[u8; 8]) -> Result<bool, StoreError>,
     ) -> Result<(), StoreError> {
         let publish = &self.utxo_publish;
@@ -2637,14 +2637,31 @@ impl Store {
                     // drops this view, so a tip read here still has the note
                     // set. The ring must not claim a height whose spends were
                     // never noted: replay trusts the tip.
-                    let mut tip = confirmed.tip_height().map(|h| h.0).unwrap_or(height);
-                    // The caller names the height this checkpoint may seal.
-                    // Replay publishes one chunk while the chain is already
-                    // at the end of the gap. Sealing that end would make the
+                    let chain = confirmed
+                        .tip_height()
+                        .map(|h| h.0)
+                        .unwrap_or_else(|| seal_limit.unwrap_or(0));
+                    // Replay names the highest height this commit may claim.
+                    // A chunk checkpoint runs while the chain is already at
+                    // the end of the gap. Sealing that end would make the
                     // commit claim heights the marker still has ahead of it.
-                    tip = tip.min(height);
-                    if let Some(p) = pending_height(annotate_from) {
-                        tip = tip.min(p.saturating_sub(1));
+                    // The periodic checkpoint does not pass a limit: its
+                    // snapshot can lag notes already in the open map, and
+                    // sealing those notes at the snapshot puts their
+                    // spenders above the ring.
+                    let mut tip = match seal_limit {
+                        Some(limit) => chain.min(limit),
+                        None => chain,
+                    };
+                    // Pending means a confirm published the tip and has not
+                    // finished the annotate. An empty map does not hold those
+                    // spends, so the ring stays below them. A map that already
+                    // holds notes is sealed at `tip` above: lowering it would
+                    // say those notes sit below their spenders.
+                    if log.open_is_empty() {
+                        if let Some(p) = pending_height(annotate_from) {
+                            tip = tip.min(p.saturating_sub(1));
+                        }
                     }
                     let seen = reorgs.load(Ordering::Acquire);
                     let disconnected = filtered.load(Ordering::Acquire) != seen;
@@ -2754,11 +2771,10 @@ impl Store {
         let gen = self.spend_reorg_gen.load(Ordering::Acquire);
         after_first_read(self);
         let Some(height) = self.spend_snapshot_height() else {
-            let tip = self.confirmed.tip_height().map(|h| h.0).unwrap_or(0);
-            self.publish_open_spend_pages(tip, |meta| self.spend_slot_still_live(meta))?;
+            self.publish_open_spend_pages(None, |meta| self.spend_slot_still_live(meta))?;
             return Ok(());
         };
-        self.sync_spend_checkpoint(height, gen, during_sync)
+        self.sync_spend_checkpoint(height, gen, during_sync, None)
     }
 
     /// Appends above `height` do not bump the disconnect generation, so a
@@ -2772,7 +2788,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         use std::sync::atomic::Ordering;
         let gen = self.spend_reorg_gen.load(Ordering::Acquire);
-        self.sync_spend_checkpoint(height, gen, between)
+        self.sync_spend_checkpoint(height, gen, between, Some(height))
     }
 
     #[doc(hidden)]
@@ -2781,11 +2797,12 @@ impl Store {
         height: u32,
         gen: u64,
         during_sync: impl FnOnce(&Self),
+        seal_limit: Option<u32>,
     ) -> Result<(), StoreError> {
         use std::sync::atomic::Ordering;
         // The checkpoint syncs spenders and Class A after its freeze, before
         // the commit names a spender; the marker below names no later create.
-        self.publish_open_spend_pages(height, |meta| self.spend_slot_still_live(meta))?;
+        self.publish_open_spend_pages(seal_limit, |meta| self.spend_slot_still_live(meta))?;
         during_sync(self);
         if self.spend_reorg_gen.load(Ordering::Acquire) != gen {
             return Ok(());

@@ -2195,6 +2195,11 @@ impl SpendPageLog {
         Ok(())
     }
 
+    /// True when confirm has no spend notes waiting for this checkpoint.
+    pub(crate) fn open_is_empty(&self) -> bool {
+        self.lock().open.is_empty()
+    }
+
     /// Move the open notes into the sealed layer. `tip` is the confirmed tip
     /// those notes may name spends from.
     ///
