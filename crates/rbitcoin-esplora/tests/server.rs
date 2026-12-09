@@ -1720,8 +1720,18 @@ async fn body_at_max_is_not_413_and_300_slots_fit() {
     );
     codes(
         "post_tx_package",
-        handlers::post_tx_package(State(state(0, true)), at.clone()).await,
-        handlers::post_tx_package(State(state(0, true)), over.clone()).await,
+        handlers::post_tx_package(
+            State(state(0, true)),
+            AxumQuery(handlers::PackageQuery::default()),
+            at.clone(),
+        )
+        .await,
+        handlers::post_tx_package(
+            State(state(0, true)),
+            AxumQuery(handlers::PackageQuery::default()),
+            over.clone(),
+        )
+        .await,
     );
     #[cfg(unix)]
     {
@@ -4418,3 +4428,45 @@ async fn esplora_reply_bytes_timeout_and_adjust_neighborhood() {
 include!("esplora_sh_journey.rs");
 include!("esplora_http_journey.rs");
 include!("blindbit_journey.rs");
+
+/// `POST /txs/package` reads `maxfeerate` as bitcoind `submitpackage` does,
+/// at sat/kvB precision: 0.000015 BTC/kvB is 1500 sat/kvB, not 2000.
+#[test]
+fn package_maxfeerate_keeps_sat_per_kvb_precision() {
+    let ok = |s: Option<&str>| handlers::parse_package_maxfeerate(s.map(str::to_string)).ok();
+    let status = |s: &str| {
+        handlers::parse_package_maxfeerate(Some(s.to_string()))
+            .err()
+            .map(|r| r.status())
+    };
+    assert_eq!(ok(Some("0.000015")), Some(1500));
+    assert_eq!(ok(Some("0.00001501")), Some(1501));
+    assert_eq!(ok(Some("0.1")), Some(10_000_000));
+    assert_eq!(ok(None), Some(10_000_000));
+    assert_eq!(ok(Some("")), Some(10_000_000));
+    assert_eq!(ok(Some("0")), Some(0));
+    assert_eq!(status("1"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("0.000000015"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("-1"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("x"), Some(StatusCode::BAD_REQUEST));
+}
+
+/// `POST /txs/package` reads `maxburnamount` as bitcoind `submitpackage` does,
+/// at satoshi precision: a fraction of a satoshi is refused, not rounded.
+#[test]
+fn package_maxburnamount_keeps_satoshi_precision() {
+    let ok = |s: Option<&str>| handlers::parse_maxburnamount_btc(s.map(str::to_string)).ok();
+    let status = |s: &str| {
+        handlers::parse_maxburnamount_btc(Some(s.to_string()))
+            .err()
+            .map(|r| r.status())
+    };
+    assert_eq!(ok(None), Some(0));
+    assert_eq!(ok(Some("")), Some(0));
+    assert_eq!(ok(Some("0")), Some(0));
+    assert_eq!(ok(Some("0.00000001")), Some(1));
+    assert_eq!(ok(Some("0.5")), Some(50_000_000));
+    assert_eq!(status("0.000000006"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("-1"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("x"), Some(StatusCode::BAD_REQUEST));
+}

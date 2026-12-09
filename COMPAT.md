@@ -617,7 +617,7 @@ App `ServeLimits` always on (same model as Electrum).
 | `/mempool/removed` | dialect | `/mempool/removed` lists committed removals. Details follow. |
 | `POST /tx` | done | `POST /tx` broadcasts a transaction. Details follow. |
 | `POST /txs/test` | done | `POST /txs/test` tests transactions without admitting them. Details follow. |
-| `POST /txs/package` | done | JSON array of hex txs → `accept_package`; **503** without hub; max 25 txs |
+| `POST /txs/package` | done | JSON array of at most 25 hex txs, `?maxfeerate=` in BTC/kvB (satoshi precision, as bitcoind reads it) and `?maxburnamount=` in BTC, as mempool/electrs. Answers RPC `submitpackage`'s object (200 once evaluated, a failed member included). Refused before evaluation: the route's own checks answer plain-text 400 (`invalid json: …`, more than 25 members, a member of the wrong length or not hex, `Invalid maxfeerate` / `Invalid maxburnamount` for a value that is not a non-negative number); what bitcoind refuses (empty array, undecodable member, a fee rate or burn amount it does not accept, a burn over `maxburnamount`, members out of topological order) is 400 `submitpackage RPC error: {…}`. The route evaluates like default `submitpackage`: Core's `IsChildWithParentsTree` `-25` does not run; a body over the limit is **413**. **503** without hub |
 | electrs `/internal/*` | done | `POST /internal/txs`, `/internal/mempool/txs`, `/internal/block/:hash/txs`, `/internal/txs/outspends/*`, `/internal/address/*` and `/internal/scripthash/*` serve electrs internals. Details follow. |
 | Unix listen | done | `--esplora-listen` takes a filesystem path (mode **0660**) for public REST plus `/internal/*`. Details follow. |
 | Unknown path | 404 | plain body (including `/address-prefix`) |
