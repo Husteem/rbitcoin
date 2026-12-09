@@ -823,17 +823,23 @@ fn segmented_head_slot_and_meta_cells() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An insert writes no `meta`: the tail's count is written at a roll, on
-/// flush, and on drop. A kill after a flush reopens that flush's snapshot,
-/// and the caller backfills only the creates after it.
+/// Only a segment's first insert writes `meta`. After it the tail's count is
+/// written at a roll, on flush, and on drop. A kill after a flush reopens
+/// that flush's snapshot, and the caller backfills only the creates after it.
 #[test]
 fn insert_defers_meta_and_a_kill_keeps_the_flushed_snapshot() {
     let dir = tmp("seghead");
     let layout = HeadLayout::new(10).unwrap();
     let rows = |r: std::ops::Range<u64>| -> Vec<_> { r.map(|i| (mixed(i), Fk(i))).collect() };
     let h = SegmentedTxHead::create(&dir, layout).unwrap();
-    h.insert_many(&mut rows(1..51)).unwrap();
-    assert_eq!(read_meta(&dir).unwrap().1[0].count, 0, "insert wrote meta");
+    h.insert_many(&mut rows(1..11)).unwrap();
+    assert_eq!(
+        read_meta(&dir).unwrap().1[0].count,
+        10,
+        "first rows unnamed"
+    );
+    h.insert_many(&mut rows(11..51)).unwrap();
+    assert_eq!(read_meta(&dir).unwrap().1[0].count, 10, "insert wrote meta");
     h.flush().unwrap();
     h.insert_many(&mut rows(51..101)).unwrap();
     // A kill: neither the snapshot nor `meta` is written.
@@ -860,8 +866,8 @@ fn insert_defers_meta_and_a_kill_keeps_the_flushed_snapshot() {
 }
 
 /// A snapshot whose writer died before the footer commit is generation 0.
-/// `meta` can still hold count 0 beside it, because insert does not write
-/// `meta`. Open must not load those slots as an empty segment's.
+/// `meta` can hold count 0 beside it when the segment's first `meta` write
+/// failed. Open must not load those slots as an empty segment's.
 #[test]
 fn generation_zero_snapshot_is_not_trusted_at_count_zero() {
     let dir = tmp("seghead");

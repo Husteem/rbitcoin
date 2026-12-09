@@ -4425,6 +4425,26 @@ fn assert_finds(t: &TxTable, n: u64, what: &str) {
     }
 }
 
+/// A kill before the first roll or flush reopens the first segment as a tail
+/// to refill in RAM, not as a lost head to seal again from Class A.
+#[test]
+fn kill_in_the_first_segment_reopens_a_tail() {
+    let dir = tempfile_dir("head-first-kill");
+    let copy = tempfile_dir("head-first-kill-copy");
+    {
+        let t = create_tiny(&dir);
+        t.put_full_batch_indexed(&meta_only_items(&numbered_txs(1, 8)), true)
+            .unwrap();
+        copy_tree(&dir, &copy);
+    }
+    let t = TxTable::open_tiny(&copy).unwrap();
+    assert_eq!(t.head.sealed_segment_count(), 0, "open sealed a lost head");
+    assert_finds(&t, 8, "refilled tail");
+    drop(t);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&copy);
+}
+
 /// A snapshot that runs out of space keeps the last good image, and the
 /// next open still starts: it refills the tail past that image and cannot
 /// write a snapshot either (issue 2370).
@@ -4614,10 +4634,6 @@ fn open_cut_past_a_roll_rebuilds_the_in_flight_segment() {
         );
         copy_tree(&dir, &copy);
     }
-    // An insert no longer writes `meta`, so the copy's names an empty tail.
-    // A store killed by a binary that wrote it per insert names the row.
-    rbitcoin_store::segmented_head::write_meta(&copy, 8, &[(1, 204, 0, 2), (205, 1, 1, 2)])
-        .unwrap();
     let t = TxTable::open_seqsigwit(
         &copy,
         &copy,

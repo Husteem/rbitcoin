@@ -93,7 +93,8 @@ pub struct SegmentedTxHead {
     /// Background seal of the previous open segment (not joined on insert).
     pub seal_rx: Mutex<Option<Receiver<Result<SealPublish, StoreError>>>>,
     /// An insert moved the open tail's count past the one in `meta`. The
-    /// next roll, seal publish, flush, or drop writes it.
+    /// next roll, seal publish, flush, or drop writes it. A segment's first
+    /// insert writes it at once.
     meta_dirty: AtomicBool,
 }
 
@@ -578,6 +579,12 @@ impl SegmentedTxHead {
                 .insert_many_in_place(batch)?;
             last.count.fetch_max(max_rel, Ordering::Relaxed);
             self.meta_dirty.store(true, Ordering::Relaxed);
+            if count == 0 {
+                // A segment's first rows are named at once, so a tail that
+                // holds rows never reopens at count 0: open rebuilds a tail,
+                // not a head that looks empty.
+                self.persist_meta_locked()?;
+            }
             i += take;
 
             if max_rel >= self.max_keys {
@@ -1334,7 +1341,8 @@ impl Drop for SegmentedTxHead {
         let _ = self.wait_seal_locked();
         if let Err(e) = self.snapshot_open_heads_locked() {
             rbitcoin_log::warn!("store: tx.head snapshot on drop failed: {e}");
-            // As in `flush_parts`: `meta` stays with the image that is kept.
+            // As in `flush_parts`. A write that failed before its rename
+            // kept the previous image, which `meta` still matches.
             return;
         }
         // The snapshot's generation is the tail's count, and open trusts it
@@ -1366,8 +1374,8 @@ fn load_trusted_snapshot(
     if image.layout().bits != layout.bits {
         return Err(StoreError::Corrupt("tx.head segment layout mismatch"));
     }
-    // Insert does not write `meta`, so a count of 0 can sit beside the torn
-    // image of a tail that held rows.
+    // A count of 0 can sit beside the torn image of a tail that held rows,
+    // when that segment's first `meta` write failed.
     if image.generation() == 0 || image.generation() != count {
         return Ok(None);
     }
