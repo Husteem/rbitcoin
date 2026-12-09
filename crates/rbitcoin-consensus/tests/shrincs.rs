@@ -55,7 +55,8 @@ fn interop() -> Vec<Vector> {
     csv_vectors(include_str!("fixtures/shrincs/interop.csv"), COLUMNS)
 }
 
-/// Row 1 of `signatures_valid.csv`: UXMSS depth 6, first leaf (height 254, index 1).
+/// Row 1 of `signatures_valid.csv`: the first leaf of a depth-6 UXMSS key,
+/// at leaf depth 1 (height 254, index 1).
 fn stateful_shallow() -> Vector {
     upstream().swap_remove(0)
 }
@@ -174,4 +175,17 @@ fn shrincs_rejects_a_tampered_stateless_signature() {
             "byte {at}"
         );
     }
+}
+
+#[test]
+fn shrincs_binds_each_path_to_the_other_root() {
+    const SL_ROOT: usize = 16;
+    const SF_ROOT: usize = 32;
+    let flip = |v: &Vector, at: usize| {
+        let mut pubkey = v.pubkey.clone();
+        pubkey[at] ^= 1;
+        verify(&pubkey, &v.message, &v.ctx, &v.signature)
+    };
+    assert_eq!(flip(&stateful_shallow(), SL_ROOT), Err(Reject::Grind));
+    assert_eq!(flip(&stateless(), SF_ROOT), Err(Reject::Root));
 }
