@@ -686,6 +686,20 @@ fn received_drain_failure_cannot_use_indexed_or_pinned_follow() {
 }
 
 #[test]
+fn incomplete_catch_up_exits_non_zero_unless_the_run_is_capped() {
+    let shutdown = Shutdown::new();
+    end_incomplete_catch_up(Some(406), None, &shutdown);
+    assert!(
+        shutdown.result().is_err(),
+        "an unfinished catch-up exited 0, so Restart=on-failure leaves the node down"
+    );
+
+    let capped = Shutdown::new();
+    end_incomplete_catch_up(Some(406), Some(60), &capped);
+    capped.result().unwrap();
+}
+
+#[test]
 fn connect_genesis_incomplete_enters_tip_follow() {
     assert_eq!(
         catch_up_with_connect(CatchUp::Incomplete, true, false, 0),
