@@ -392,7 +392,6 @@ fn seqsigwit_pin_migrates_a_clear_window_with_a_zero_first_secret_byte() {
     q.clear_seqsigwit_ram_window();
     let fk = q.block_tx_fks(Height(height)).unwrap()[0];
     assert_eq!(witness_of(&q, fk), vec![witness.to_vec()]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn write_wrong_script_legacy_bin(q: &Query, height: u32) {

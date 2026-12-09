@@ -73,7 +73,7 @@ fn vin_inner_scripts_follow_prevout_type() {
         ));
     let spks = [p2pkh, p2sh, p2wpkh, p2wsh, p2tr];
 
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("inner-scripts");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("inner-scripts");
     let mut txid = [0u8; 32];
     txid[31] = 0xcb;
     let parent = TxApply {
@@ -224,7 +224,6 @@ fn vin_inner_scripts_follow_prevout_type() {
         "key path {}",
         keypath["vin"][4]
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -272,7 +271,7 @@ fn prevout_json_uses_the_stored_create() {
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
 
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("esplora-prevout-fk");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("esplora-prevout-fk");
     let mut txid = [0u8; 32];
     txid[31] = 0xcb;
     let header = HeaderRecord {
@@ -316,7 +315,6 @@ fn prevout_json_uses_the_stored_create() {
         .unwrap()
         .expect("stored create");
     assert_eq!(prev["value"], serde_json::json!(50_0000_0000u64));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -606,7 +604,7 @@ fn pruned_tx_json_has_fee_from_txstat() {
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord, TxStatRow};
 
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("esplora-pruned-txstat");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("esplora-pruned-txstat");
     let mut merkle = [0u8; 32];
     merkle[0] = 0xaa;
     let h0 = HeaderRecord {
@@ -719,7 +717,6 @@ fn pruned_tx_json_has_fee_from_txstat() {
     assert!(raw.get("size").is_none(), "{raw}");
     assert!(raw.get("weight").is_none(), "{raw}");
     assert!(raw.get("sigops").is_none(), "{raw}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Prune mode is on and this height is still served. The JSON is the full
@@ -729,7 +726,7 @@ fn kept_pruned_tx_json_serves_the_witness() {
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
 
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("esplora-kept-prune");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("esplora-kept-prune");
     q.set_prune_seqsigwit(true).unwrap();
     let mut merkle = [0u8; 32];
     merkle[0] = 0xab;
@@ -767,5 +764,4 @@ fn kept_pruned_tx_json_serves_the_witness() {
     assert!(v.get("pruned").is_none(), "{v}");
     assert_eq!(v["vin"][0]["is_coinbase"], true);
     assert_eq!(v["vin"][0]["scriptsig"], "1122");
-    let _ = std::fs::remove_dir_all(&dir);
 }

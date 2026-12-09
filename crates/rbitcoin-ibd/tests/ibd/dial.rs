@@ -1999,7 +1999,7 @@ fn disconnect_stalled_releases_and_cools_addr() {
 
 #[test]
 fn request_headers_no_alive_returns_false() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("dial-hdr");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("dial-hdr");
     let mut seq = 0u32;
     let mut dead = dummy_slot(1, addr(1), false);
     dead.alive = false;
@@ -2007,7 +2007,6 @@ fn request_headers_no_alive_returns_false() {
     // Locator alone (empty work tips + no tip) still returns genesis zero.
     let loc = ibd_header_locator(&hub, &[], &[], &[]);
     assert!(!loc.is_empty());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A sent `getheaders` opens one exemption for the reply that answers it.
@@ -2048,7 +2047,7 @@ fn a_closed_command_channel_does_not_open_a_reply_exemption() {
 /// The protocol maximum drops the lowest heights. A hash named twice counts once.
 #[test]
 fn the_locator_cap_keeps_the_refill_and_the_highest_hashes() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("dial-loc-cap");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("dial-loc-cap");
     let max = rbitcoin_net::codec::MAX_LOCATOR_SZ as u32;
     let at = |height: u32| {
         let mut bytes = [0u8; 32];
@@ -2064,7 +2063,6 @@ fn the_locator_cap_keeps_the_refill_and_the_highest_hashes() {
     assert_eq!(loc[1], at(max + 5));
     assert_eq!(loc[2], at(max + 4));
     assert_eq!(loc.last().copied(), Some(at(7)));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// median / pick edge matrix + mature-sample early exits + relative-slow early exits.

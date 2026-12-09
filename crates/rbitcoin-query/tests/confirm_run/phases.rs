@@ -32,7 +32,7 @@ fn tiny() -> (rbitcoin_query::testutil::TempDir, rbitcoin_query::Query) {
 
 #[test]
 fn signet_challenge_applies_above_genesis() {
-    let (path, q) = tiny();
+    let (_path, q) = tiny();
     let mut params = ChainParams::regtest();
     params.signet_challenge = Some(ScriptBuf::from_bytes(vec![0x51]));
     let genesis = constants::genesis_block(bitcoin::Network::Regtest);
@@ -86,7 +86,6 @@ fn signet_challenge_applies_above_genesis() {
         msg.contains("signet"),
         "height 1 with a challenge must check the solution, got {msg}"
     );
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 fn prepared_at(height: u32, hash: [u8; 32]) -> Prepared {
@@ -144,7 +143,7 @@ fn bip34_header_in_write_neighborhood() {
 /// look up a hash this write does not own.
 #[test]
 fn bip34_ancestor_for_write_none_on_either_side() {
-    let (dir, q) = tiny();
+    let (_dir, q) = tiny();
     let main = ChainParams::mainnet();
     q.remember_bip34_ancestor(
         main.btc.bip34_height,
@@ -163,5 +162,4 @@ fn bip34_ancestor_for_write_none_on_either_side() {
         None,
         "a write at or below BIP34 does not read the ancestor"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }

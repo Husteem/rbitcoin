@@ -93,7 +93,7 @@ fn frame_for(msg: NetworkMessage) -> FramedMessage {
 
 #[test]
 fn p2p_serve_line_names_tx_bytes_wall() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("serve-line");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("serve-line");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let (served_n, served_bytes) = rbitcoin_net::serve_perf::serve_perf_totals();
@@ -122,7 +122,6 @@ fn p2p_serve_line_names_tx_bytes_wall() {
     assert!(!line.contains("ntx="), "{line}");
     assert!(line.contains("avg_us="), "{line}");
     assert!(line.contains("max_us="), "{line}");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -207,21 +206,19 @@ fn capped_set_reinsert_keeps_insertion_order() {
 
 #[test]
 fn tip_follow_locator_empty_store_has_genesis_zero() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("empty");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("empty");
     let loc = tip_follow_locator(&hub);
     assert!(!loc.is_empty());
     assert_eq!(loc.last().unwrap().to_byte_array(), [0u8; 32]);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn tip_follow_locator_includes_tip_after_genesis() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("gen");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("gen");
     hub.ensure_genesis().unwrap();
     let loc = tip_follow_locator(&hub);
     assert!(!loc.is_empty());
     assert_eq!(loc[0], hub.tip_hash().unwrap());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -231,7 +228,7 @@ fn ibd_connect_does_not_start_headers_sync() {
     use bitcoin::p2p::ServiceFlags;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ibd-no-sync");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ibd-no-sync");
     hub.ensure_genesis().unwrap();
     assert!(hub.in_ibd(), "regtest genesis is older than 24h");
     let peers = rbitcoin_net::peers::PeerHub::new();
@@ -312,7 +309,6 @@ fn ibd_connect_does_not_start_headers_sync() {
         rx3.try_recv().unwrap().expect_msg(),
         bitcoin::p2p::message::NetworkMessage::GetHeaders(_)
     ));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -321,7 +317,7 @@ fn ignored_full_header_batch_does_not_page() {
     use bitcoin::CompactTarget;
     use bitcoin::TxMerkleNode;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ibd-no-page");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ibd-no-page");
     hub.ensure_genesis().unwrap();
     hub.set_minimum_chain_work(Some([0xff; 32]));
     let mut prev = hub.tip_hash().unwrap();
@@ -350,7 +346,6 @@ fn ignored_full_header_batch_does_not_page() {
         rx.try_recv().is_err(),
         "an ignored 2,000-header batch does not ask for the next page"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn run_on_inv(
@@ -371,7 +366,7 @@ fn run_on_inv(
 fn ibd_unknown_block_inv_does_not_getheaders() {
     use bitcoin::p2p::message_blockdata::Inventory;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ibd-no-inv");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ibd-no-inv");
     hub.ensure_genesis().unwrap();
     assert!(hub.in_ibd());
     let (tx, mut rx) = peer_out_channel();
@@ -404,23 +399,21 @@ fn ibd_unknown_block_inv_does_not_getheaders() {
         rx.try_recv().unwrap().expect_msg(),
         bitcoin::p2p::message::NetworkMessage::GetHeaders(_)
     ));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn headers_sync_locator_from_unknown_starts_at_that_hash() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("loc-unk");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("loc-unk");
     hub.ensure_genesis().unwrap();
     let start = BlockHash::from_byte_array([0xab; 32]);
     let loc = headers_sync_locator(&hub, Some(start));
     assert_eq!(loc[0], start);
     assert_eq!(loc.last().copied(), hub.tip_hash());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn headers_sync_locator_from_mid_height_starts_there() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("loc-mid");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("loc-mid");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     let hashes = hub
@@ -429,12 +422,11 @@ fn headers_sync_locator_from_mid_height_starts_there() {
     let mid = hashes[0];
     let loc = headers_sync_locator(&hub, Some(mid));
     assert_eq!(loc[0], mid);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn should_poll_peer_headers_skips_behind_and_weaker_fork() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("poll-skip");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("poll-skip");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
@@ -468,13 +460,12 @@ fn should_poll_peer_headers_skips_behind_and_weaker_fork() {
         !should_poll_peer_headers(&hub, Some(fork.block_hash())),
         "persisted weaker fork cannot beat our tip"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A session that connects to a tip already in place does not inv that tip.
 #[tokio::test]
 async fn session_start_does_not_announce_a_quiet_tip() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("quiet-tip");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("quiet-tip");
     let hub = hub.into_arc();
     hub.ensure_genesis().unwrap();
     hub.mine(3, bitcoin::ScriptBuf::from_bytes(vec![0x51]), vec![])
@@ -490,7 +481,6 @@ async fn session_start_does_not_announce_a_quiet_tip() {
     );
     assert_eq!(sess.live.header_marks().0, None);
     sess.session.abort();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A block mined after the handshake snapshot is offered once, as an inv.
@@ -498,7 +488,7 @@ async fn session_start_does_not_announce_a_quiet_tip() {
 /// sends nothing.
 #[tokio::test]
 async fn session_start_announces_a_tip_mined_during_handshake() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("moved-tip");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("moved-tip");
     let hub = hub.into_arc();
     hub.ensure_genesis().unwrap();
     let at_handshake = hub.tip_hash().unwrap();
@@ -537,14 +527,13 @@ async fn session_start_announces_a_tip_mined_during_handshake() {
         "the same tip is not offered twice"
     );
     sess.session.abort();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A tip already queued on the receiver when the session starts is announced
 /// once. The header cursor stays empty, and a second offer sends nothing.
 #[tokio::test]
 async fn queued_tip_before_session_start_is_one_inv() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("queued-tip");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("queued-tip");
     hub.ensure_genesis().unwrap();
     let at_handshake = hub.tip_hash().unwrap();
     let hub = hub.into_arc();
@@ -590,7 +579,6 @@ async fn queued_tip_before_session_start_is_one_inv() {
         "the same tip is not offered twice"
     );
     sess.session.abort();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// An inv with an empty header cursor is the tip we offered. A burst of
@@ -598,7 +586,7 @@ async fn queued_tip_before_session_start_is_one_inv() {
 /// as one announcement. The header cursor stays empty.
 #[tokio::test]
 async fn inv_then_non_descendant_waits_out_the_batch() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("inv-batch");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("inv-batch");
     hub.ensure_genesis().unwrap();
     let genesis = hub.tip_hash().unwrap();
     let hub = hub.into_arc();
@@ -651,13 +639,12 @@ async fn inv_then_non_descendant_waits_out_the_batch() {
         "an inv does not set the header cursor"
     );
     sess.session.abort();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A child of an inv is a descendant, so it is announced at once.
 #[tokio::test]
 async fn child_of_an_inv_is_not_held() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("inv-child");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("inv-child");
     hub.ensure_genesis().unwrap();
     let genesis = hub.tip_hash().unwrap();
     let hub = hub.into_arc();
@@ -682,7 +669,6 @@ async fn child_of_an_inv_is_not_held() {
     );
     assert_eq!(sess.live.header_marks().0, None);
     sess.session.abort();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// getheaders that ends on the reorg tip is the offer the next block follows.
@@ -691,7 +677,7 @@ async fn child_of_an_inv_is_not_held() {
 async fn getheaders_of_a_reorg_tip_does_not_hold_its_child() {
     use rbitcoin_net::v2::write_v2_msg;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("gh-reorg-child");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("gh-reorg-child");
     hub.ensure_genesis().unwrap();
     let genesis = hub.tip_hash().unwrap();
     let hub = hub.into_arc();
@@ -775,7 +761,6 @@ async fn getheaders_of_a_reorg_tip_does_not_hold_its_child() {
         "a child of the headers we just sent goes out before another reorg batch, got {early:?}"
     );
     sess.session.abort();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A getheaders reply that ends on the parent of our tip is still the offer.
@@ -783,7 +768,7 @@ async fn getheaders_of_a_reorg_tip_does_not_hold_its_child() {
 /// ancestor of the tip, so it is not recorded.
 #[tokio::test]
 async fn getheaders_parent_of_the_tip_is_the_offer() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("gh-parent-offer");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("gh-parent-offer");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     let script = bitcoin::ScriptBuf::from_bytes(vec![0x51]);
@@ -843,14 +828,13 @@ async fn getheaders_parent_of_the_tip_is_the_offer() {
         !tip_is_reorg_vs_sent(&hub, Some(&session), &child_ev),
         "the tip is a child of the headers we sent"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A getheaders reply that ends on the parent does not replace a newer offer.
 /// A reorg off that newer block still waits.
 #[tokio::test]
 async fn getheaders_keeps_a_newer_offer() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("gh-keep-newer");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("gh-keep-newer");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     let script = bitcoin::ScriptBuf::from_bytes(vec![0x51]);
@@ -920,7 +904,6 @@ async fn getheaders_keeps_a_newer_offer() {
         tip_is_reorg_vs_sent(&hub, Some(&session), &sibling_ev),
         "a reorg off the newer offer still waits"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// An empty getheaders reply to a locator that names none of our blocks
@@ -928,7 +911,7 @@ async fn getheaders_keeps_a_newer_offer() {
 /// chain work every reply is empty and, as in Core, marks nothing.
 #[tokio::test]
 async fn getheaders_empty_reply_without_a_peer_block_marks_nothing() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("gh-empty-mark");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("gh-empty-mark");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     let genesis = hub.tip_hash().unwrap();
@@ -1018,7 +1001,6 @@ async fn getheaders_empty_reply_without_a_peer_block_marks_nothing() {
         None,
         "an empty reply below minimum chain work marks nothing"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A block that connects while an empty getheaders reply is built is still
@@ -1026,7 +1008,7 @@ async fn getheaders_empty_reply_without_a_peer_block_marks_nothing() {
 /// tip.
 #[tokio::test]
 async fn getheaders_announces_a_block_connected_during_the_reply() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("gh-connect-during");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("gh-connect-during");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     let script = bitcoin::ScriptBuf::from_bytes(vec![0x51]);
@@ -1101,7 +1083,6 @@ async fn getheaders_announces_a_block_connected_during_the_reply() {
         panic!("the block that connected during the reply should be announced");
     };
     assert_eq!(announced.last().map(|h| h.block_hash()), Some(child_hash));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 async fn collect_header_tips(
@@ -1285,16 +1266,15 @@ fn rand_nonce_changes() {
 
 #[test]
 fn block_for_peer_empty_store_none() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("block-none");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("block-none");
     let cache = BlockCache::new();
     let miss = BlockHash::from_byte_array([0xab; 32]);
     assert!(block_for_peer(&cache, &q, &miss).unwrap().is_none());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn cmpct_helpers_without_mempool_and_queue_out_closed() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cmpct-none");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cmpct-none");
     hub.ensure_genesis().unwrap();
     assert!(hub.mempool().is_none());
 
@@ -1390,8 +1370,6 @@ fn cmpct_helpers_without_mempool_and_queue_out_closed() {
         hub.is_block_invalid(&bh),
         "consensus-invalid body must be cached as failed"
     );
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A regtest hub with a mempool and 102 blocks to OP_TRUE, so blocks
@@ -1565,7 +1543,7 @@ async fn partial_for_a_block_connected_elsewhere_frees_the_slot() {
 #[tokio::test]
 async fn unknown_compact_getdata_does_not_take_a_decode_permit() {
     let held = hold_decode_permits().await;
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("compact-miss-permit");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("compact-miss-permit");
     hub.ensure_genesis().unwrap();
     let (out_tx, _out_rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
@@ -1584,14 +1562,13 @@ async fn unknown_compact_getdata_does_not_take_a_decode_permit() {
     );
     assert_eq!(follow.ban_score, 0);
     drop(held);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Sixteen unknown compact items in one getdata are scored once. The rest
 /// of that message is not probed.
 #[tokio::test]
 async fn sixteen_unknown_compact_getdata_items_ban_once() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("compact-miss-ban");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("compact-miss-ban");
     hub.ensure_genesis().unwrap();
     let (out_tx, _out_rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
@@ -1615,13 +1592,12 @@ async fn sixteen_unknown_compact_getdata_items_ban_once() {
         follow.getdata_tail.is_empty(),
         "the rest of that getdata is not probed later"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Full-block and getblocktxn reconstruction wait for a decode permit.
 #[tokio::test]
 async fn full_block_and_getblocktxn_wait_for_a_reconstruct_permit() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("reconstruct-permit");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("reconstruct-permit");
     hub.ensure_genesis().unwrap();
     let hash = hub.tip_hash().unwrap();
     let held = hold_decode_permits().await;
@@ -1659,14 +1635,13 @@ async fn full_block_and_getblocktxn_wait_for_a_reconstruct_permit() {
         .await
         .expect("releasing a permit unblocks getblocktxn")
         .unwrap();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A compact getdata for a block we have does not read the body until a
 /// reconstruct permit is free.
 #[tokio::test]
 async fn known_compact_getdata_reads_the_body_once_under_the_permit() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("compact-known-permit");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("compact-known-permit");
     hub.ensure_genesis().unwrap();
     let hash = hub.tip_hash().unwrap();
     let _ = hub.cache.take_body_loads();
@@ -1699,14 +1674,13 @@ async fn known_compact_getdata_reads_the_body_once_under_the_permit() {
         .expect("releasing a permit serves the compact block")
         .unwrap();
     assert_eq!(hub.cache.take_body_loads(), 1, "the body is read once");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Unknown full-block and getblocktxn hashes do not hold the reconstruct permit.
 #[tokio::test]
 async fn unknown_block_and_getblocktxn_do_not_take_a_decode_permit() {
     let held = hold_decode_permits().await;
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("unknown-block-permit");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("unknown-block-permit");
     hub.ensure_genesis().unwrap();
     let _ = hub.cache.take_body_loads();
     let hash = BlockHash::from_byte_array([0x33; 32]);
@@ -1738,13 +1712,12 @@ async fn unknown_block_and_getblocktxn_do_not_take_a_decode_permit() {
     assert_eq!(follow.ban_score, 0);
     assert_eq!(hub.cache.take_body_loads(), 0);
     drop(held);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Compact getdata for a known stale header is not a miss and does not ban.
 #[tokio::test]
 async fn stale_compact_getdata_is_not_a_miss() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("stale-compact-miss");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("stale-compact-miss");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let t0 = 1_700_000_000u32;
@@ -1778,13 +1751,12 @@ async fn stale_compact_getdata_is_not_a_miss() {
     );
     assert_eq!(hub.cache.take_body_loads(), 0);
     drop(held);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The miss limit drops the rest of that getdata message and leaves the next one queued.
 #[tokio::test]
 async fn compact_miss_limit_keeps_the_next_getdata_message() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("compact-miss-next-msg");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("compact-miss-next-msg");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     let (out_tx, mut out_rx) = peer_out_channel();
@@ -1821,13 +1793,12 @@ async fn compact_miss_limit_keeps_the_next_getdata_message() {
         out_rx.try_recv().map(served_block).is_ok(),
         "the queued block is served after the limited message"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Unknown compact misses keep counting when one message is served in two passes.
 #[tokio::test]
 async fn compact_misses_accumulate_across_a_paused_message() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("compact-miss-resume");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("compact-miss-resume");
     hub.ensure_genesis().unwrap();
     let (out_tx, _out_rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
@@ -1860,7 +1831,6 @@ async fn compact_misses_accumulate_across_a_paused_message() {
         "the same message reaches sixteen misses on the second pass"
     );
     assert!(follow.getdata_tail.is_empty());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 async fn heartbeat_once(
@@ -1889,7 +1859,7 @@ async fn heartbeat_once(
 /// 10s stall clock before that frame was applied.
 #[tokio::test]
 async fn queued_decode_holds_block_requests_across_heartbeat() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("decode-hold-getdata");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("decode-hold-getdata");
     hub.ensure_genesis().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
     let peer = outbound_test_peer(&peers, 18449);
@@ -1944,7 +1914,6 @@ async fn queued_decode_holds_block_requests_across_heartbeat() {
         "once the decode queue is empty the stall clock still expires"
     );
     assert!(!hub.already_have_or_asked_block(&hash));
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// A `blocktxn` that does not answer a pending compact request is not stored.
@@ -1999,7 +1968,6 @@ async fn unsolicited_blocktxn_does_not_enter_extra_compact() {
         follow.ban_score >= 5,
         "the unsolicited reply is still scored"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A `blocktxn` that answers a pending compact request is stored.
@@ -2068,7 +2036,6 @@ async fn blocktxn_for_a_pending_compact_enters_extra_compact() {
         mp.lock_read().extra_by_txid(tx.compute_txid()).is_some(),
         "a blocktxn for a pending compact request enters the extra-compact pool"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A `blocktxn` queued behind a front held for the send budget is already
@@ -2080,7 +2047,7 @@ async fn held_front_keeps_a_queued_blocktxn_pending() {
     use bitcoin::bip152::HeaderAndShortIds;
     use bitcoin::blockdata::constants::genesis_block;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("held-front-blocktxn");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("held-front-blocktxn");
     hub.ensure_genesis().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
     let peer = outbound_test_peer(&peers, 18481);
@@ -2151,7 +2118,6 @@ async fn held_front_keeps_a_queued_blocktxn_pending() {
             .any(|m| matches!(m, NetworkMessage::GetData(_))),
         "the expired compact asks for the full body"
     );
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// Past the 10s getdata stall, a hash the download timer still owns stays
@@ -2159,7 +2125,7 @@ async fn held_front_keeps_a_queued_blocktxn_pending() {
 /// reaches one block interval, not at the stall clock.
 #[tokio::test]
 async fn getdata_stall_keeps_a_hash_the_download_timer_owns() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("getdata-keeps-window");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("getdata-keeps-window");
     hub.ensure_genesis().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
     let asked = peers.now_secs();
@@ -2218,14 +2184,13 @@ async fn getdata_stall_keeps_a_hash_the_download_timer_owns() {
         peer.stop.load(Ordering::SeqCst),
         "the block-interval timeout did not disconnect"
     );
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// The block-download window must not drop a peer whose body is already in
 /// `decode_q`. That frame is still the oldest block in flight.
 #[tokio::test]
 async fn queued_decode_holds_the_block_download_window() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("decode-hold-download");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("decode-hold-download");
     hub.ensure_genesis().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
     let start = 1_700_000_000_u64;
@@ -2277,14 +2242,13 @@ async fn queued_decode_holds_the_block_download_window() {
         peer.stop.load(Ordering::Relaxed),
         "an empty decode queue still times the window out"
     );
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// A pong the peer already sent can sit unread while heavy frames wait on
 /// a decode permit. That wait must not trip the ping timeout.
 #[tokio::test]
 async fn queued_decode_holds_the_ping_timeout() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("decode-hold-ping");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("decode-hold-ping");
     hub.ensure_genesis().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
     let start = 1_700_000_000_u64;
@@ -2332,7 +2296,6 @@ async fn queued_decode_holds_the_ping_timeout() {
         peer.stop.load(Ordering::Relaxed),
         "an empty decode queue still times the ping out"
     );
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// One peer, then the next, on a chain that is still at genesis. A block
@@ -2346,7 +2309,7 @@ async fn queued_decode_keeps_the_block_ahead_of_ping_and_disconnect() {
     use rbitcoin_net::chain::TipEvent;
     use rbitcoin_net::v2::write_v2_msg;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("decode-queue-journey");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("decode-queue-journey");
     hub.ensure_genesis().unwrap();
     let hub = hub.into_arc();
     let mut held = hold_decode_permits().await;
@@ -2515,8 +2478,6 @@ async fn queued_decode_keeps_the_block_ahead_of_ping_and_disconnect() {
         assert_eq!(peers.headers_sync_peers.load(Ordering::Relaxed), 0);
         assert_eq!(peers.peers_downloading_from.load(Ordering::Relaxed), 0);
     }
-
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 async fn hold_decode_permits() -> tokio::sync::OwnedSemaphorePermit {
@@ -3505,7 +3466,6 @@ async fn blocktxn_verdict_is_not_fetched_again_and_a_retry_keeps_its_claim() {
         !asked_witness(&sent(&mut ann_rx), bad),
         "the header path does not fetch the invalid body"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -3638,7 +3598,7 @@ fn same_peer_pending_cmpct_does_not_getblocktxn_again() {
 /// handshake fixed does not change.
 #[test]
 fn wtxidrelay_after_verack_disconnects() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("wtxidrelay-late");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("wtxidrelay-late");
     hub.ensure_genesis().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
     peers.set_noban(true);
@@ -3666,7 +3626,6 @@ fn wtxidrelay_after_verack_disconnects() {
         "the relay mode stays as the handshake fixed it"
     );
     assert_eq!(follow.ban_score, 0, "Core scores no misbehavior for it");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -4640,7 +4599,6 @@ fn resent_parked_tx_is_not_validated_again() {
         logs.iter().any(|(_, m)| m.contains(&needle)),
         "a pooled tx is relayed for a forcerelay peer, got {logs:?}"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Core `AlreadyHaveTx` asks the mempool, not the orphanage, by txid, and
@@ -4772,7 +4730,6 @@ fn inv_of_a_pooled_tx_that_is_also_parked_is_not_requested() {
         rx.try_recv().is_err(),
         "a txid in the mempool is not requested, whatever is parked"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Core `AlreadyHaveTx`: a tx in `m_lazy_recent_rejects` is not requested
@@ -5128,8 +5085,6 @@ fn cmpct_helpers_with_mempool_skip_list_live() {
             "blocktxn apply must consume the pending compact"
         );
     });
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Tip-follow receive: max-work fork held then applied via `accept_received_block`.
@@ -5143,7 +5098,7 @@ fn p2p_side_chain_reorgs_via_held_bodies() {
         Amount, CompactTarget, OutPoint, Sequence, Target, Transaction, TxIn, TxOut, Witness,
     };
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pending-reorg");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pending-reorg");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
 
@@ -5223,7 +5178,6 @@ fn p2p_side_chain_reorgs_via_held_bodies() {
     const {
         assert!(MAX_PENDING_BLOCKS_FOR_TEST >= 128);
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -5309,7 +5263,7 @@ fn inv_of_already_asked_block_does_not_getdata() {
 fn bloom_disabled_messages_request_disconnect() {
     use bitcoin::p2p::message_bloom::FilterAdd;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("bloom-off");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("bloom-off");
     hub.ensure_genesis().unwrap();
     let (out_tx, _out_rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
@@ -5336,7 +5290,6 @@ fn bloom_disabled_messages_request_disconnect() {
             follow.ban_score
         );
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// An `addr`, `addrv2`, locator, `cfheaders` or `getblocktxn` frame that
@@ -5344,7 +5297,7 @@ fn bloom_disabled_messages_request_disconnect() {
 /// sizes a vector from that count, and scores like any oversize frame.
 #[test]
 fn short_counted_frames_disconnect_before_decode() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("short-counted");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("short-counted");
     hub.ensure_genesis().unwrap();
     let (out_tx, _out_rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
@@ -5382,7 +5335,6 @@ fn short_counted_frames_disconnect_before_decode() {
             follow.ban_score
         );
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// `p2p_invalid_locator.py`: getheaders/getblocks with locator > MAX_LOCATOR_SZ disconnect.
@@ -5390,7 +5342,7 @@ fn short_counted_frames_disconnect_before_decode() {
 fn oversize_locator_request_disconnect() {
     use bitcoin::p2p::message_blockdata::{GetBlocksMessage, GetHeadersMessage};
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("locator-oversize");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("locator-oversize");
     hub.ensure_genesis().unwrap();
     let (out_tx, _out_rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
@@ -5440,8 +5392,6 @@ fn oversize_locator_request_disconnect() {
         .unwrap();
     });
     assert_eq!(follow.ban_score, 0, "max-sized locator must not disconnect");
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -6378,7 +6328,7 @@ async fn aborted_follow_session_releases_its_block_asks() {
 /// peer must be free to fetch the body once the chain meets the floor.
 #[tokio::test]
 async fn closed_session_releases_a_body_parked_below_minimum_chain_work() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-ask");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-ask");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_header().unwrap();
     let block = rbitcoin_consensus::mine_regtest_paying(
@@ -6406,7 +6356,6 @@ async fn closed_session_releases_a_body_parked_below_minimum_chain_work() {
         !hub.already_have_or_asked_block(&hash),
         "a closed session must release the ask of a body it parked"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Unknown BIP324 short id on a live follow session counts as `*other*`
@@ -8545,7 +8494,6 @@ fn on_tx_announce_none_lagged_closed_are_ok() {
 
     follow.from_this_peer.insert(txid, FROM_THIS_PEER_CAP);
     assert!(on_tx_announce(&hub, &out_tx, &follow, None, Some(Ok(ann))).is_ok());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Each `headers` message persists the pending path from the last stored
@@ -8556,7 +8504,7 @@ fn on_tx_announce_none_lagged_closed_are_ok() {
 fn persist_pending_path_starts_after_the_last_stored_header() {
     use bitcoin::ScriptBuf;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("persist-path");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("persist-path");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     hub.mine(20, ScriptBuf::from_bytes(vec![0x51]), vec![])
@@ -8603,7 +8551,6 @@ fn persist_pending_path_starts_after_the_last_stored_header() {
         1,
         "only the new header is checked, not the stored fork path"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -8611,7 +8558,7 @@ async fn inv_and_getdata_at_cap_stay_one_past_disconnects() {
     use bitcoin::hashes::Hash;
     use bitcoin::Txid;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("inv-cap");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("inv-cap");
     hub.ensure_genesis().unwrap();
     let (out_tx, _rx) = peer_out_channel();
     let block = Inventory::CompactBlock(hub.tip_hash().unwrap());
@@ -8655,7 +8602,6 @@ async fn inv_and_getdata_at_cap_stay_one_past_disconnects() {
         follow.ban_score >= BAN_SCORE_THRESHOLD,
         "one past the getdata cap disconnects"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 #[tokio::test]
 async fn over_budget_reader_waits_until_one_byte_is_written() {
@@ -8739,7 +8685,7 @@ async fn held_non_block_frame_does_not_suspend_the_ping_timeout() {
     use bitcoin::blockdata::constants::genesis_block;
     use rbitcoin_net::v2::write_v2_msg;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("held-front-timeout");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("held-front-timeout");
     hub.ensure_genesis().unwrap();
     let hub = hub.into_arc();
     let peers = rbitcoin_net::peers::PeerHub::new();
@@ -8784,7 +8730,6 @@ async fn held_non_block_frame_does_not_suspend_the_ping_timeout() {
         s.live.stop.load(Ordering::SeqCst),
         "the ping timeout disconnected the stalled writer"
     );
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// The held frame can be a ping with a `blocktxn` still behind it. The
@@ -8916,7 +8861,7 @@ async fn closed_writer_mid_handler_returns_clean_or_threshold() {
     use bitcoin::{Txid, Wtxid};
     use rbitcoin_net::v2::write_v2_msg;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("closed-writer-exit");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("closed-writer-exit");
     hub.ensure_genesis().unwrap();
     let hub = hub.into_arc();
 
@@ -8985,8 +8930,6 @@ async fn closed_writer_mid_handler_returns_clean_or_threshold() {
             "unexpected session error: {err:?}"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn inbound_peer(
@@ -9649,7 +9592,6 @@ async fn inbound_tx_inv_is_asked_after_the_nonpref_delay() {
     peers.set_mock_now(10_000 + rbitcoin_net::tx_relay::NONPREF_PEER_TX_DELAY_SECS);
     rbitcoin_net::peer::queue_due_parent_getdata(&hub, &peer, &out_tx);
     assert_eq!(getdata(&mut rx), vec![Inventory::WTx(wtxid)]);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -9679,7 +9621,6 @@ async fn inv_getdata_charges_send_budget() {
         peer.send_queued() > 0,
         "inv getdata must charge the send budget"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn relay_hub(label: &str) -> (rbitcoin_query::testutil::TempDir, ChainHub) {
@@ -9709,7 +9650,7 @@ fn sole_getdata(rx: &mut PeerOutRx) -> Vec<Inventory> {
 async fn inv_drops_repeated_tx_ids_within_one_message() {
     use bitcoin::{Txid, Wtxid};
 
-    let (dir, hub) = relay_hub("inv-dedupe");
+    let (_dir, hub) = relay_hub("inv-dedupe");
     let t = Txid::from_byte_array([0x61; 32]);
     let w = Wtxid::from_byte_array([0x77; 32]);
     let w_same_bytes = Wtxid::from_byte_array([0x61; 32]);
@@ -9745,7 +9686,6 @@ async fn inv_drops_repeated_tx_ids_within_one_message() {
         3,
         "the inv meter counts each id once"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The repeat filter is scoped to one INV message.
@@ -9753,7 +9693,7 @@ async fn inv_drops_repeated_tx_ids_within_one_message() {
 async fn inv_repeat_filter_resets_per_message() {
     use bitcoin::Wtxid;
 
-    let (dir, hub) = relay_hub("inv-dedupe-scope");
+    let (_dir, hub) = relay_hub("inv-dedupe-scope");
     let w = Wtxid::from_byte_array([0x78; 32]);
     let (out_tx, mut rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
@@ -9767,7 +9707,6 @@ async fn inv_repeat_filter_resets_per_message() {
             "round {round}: a later inv asks again"
         );
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Core `HaveTxFromPeer` / `MaybeAddOrphanResolutionCandidate`: repeat WTx INVs
@@ -9780,7 +9719,7 @@ async fn repeat_orphan_inv_from_existing_announcer_skips_parent_rescan_and_write
     use bitcoin::transaction::Version as TxVersion;
     use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness, Wtxid};
 
-    let (dir, hub) = relay_hub("orphan-inv-repeat");
+    let (_dir, hub) = relay_hub("orphan-inv-repeat");
     let hub = Arc::new(hub);
     let mp = hub.mempool().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
@@ -10358,7 +10297,6 @@ async fn repeat_orphan_inv_from_existing_announcer_skips_parent_rescan_and_write
     );
     assert_eq!(due_g.len(), 1);
     assert_eq!(due_g[0].hash, exp_parent.to_byte_array());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A notfound for the in-flight wtxid makes the waiting announcer due now.
@@ -10413,7 +10351,6 @@ async fn notfound_makes_the_waiting_wtxid_peer_due() {
     );
     assert!(due[0].wtxid);
     assert_eq!(due[0].hash, wtxid.to_byte_array());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// `notfound` for a txid inventory (with or without witness) clears that request.
@@ -10472,7 +10409,6 @@ async fn notfound_for_txid_inventory_wakes_the_waiter() {
         assert!(!due[0].wtxid);
         assert_eq!(due[0].hash, txid.to_byte_array());
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Core `ReceivedNotFound` / `TxRequestTracker::ReceivedResponse`: duplicate
@@ -10484,7 +10420,7 @@ async fn notfound_for_txid_inventory_wakes_the_waiter() {
 async fn notfound_deduplicates_repeats_and_skips_when_peer_has_nothing_inflight() {
     use bitcoin::{Txid, Wtxid};
 
-    let (dir, hub) = relay_hub("notfound-dedup");
+    let (_dir, hub) = relay_hub("notfound-dedup");
     let mp = hub.mempool().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
     let noted = 1_000_000u64;
@@ -10690,7 +10626,6 @@ async fn notfound_deduplicates_repeats_and_skips_when_peer_has_nothing_inflight(
     assert_eq!(due_6.len(), 1);
     assert_eq!(due_6[0].hash, same);
     assert!(due_6[0].wtxid);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Two inbound peers announce the same unknown wtxid. Only the first is
@@ -10746,7 +10681,6 @@ async fn second_wtxid_inv_waits_while_first_request_is_inflight() {
     );
     assert!(due[0].wtxid);
     assert_eq!(due[0].hash, wtxid.to_byte_array());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Rows other peers hold under their own cap do not skip a fresh peer's
@@ -10835,7 +10769,6 @@ async fn other_peers_rows_do_not_skip_a_fresh_announcement() {
         vec![peer.id],
         "the fresh announcement is recorded"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A regtest hub out of IBD with relay on, so `on_inv` asks for announced txs.
@@ -10918,7 +10851,6 @@ async fn overloaded_peer_waits_before_it_is_asked_for_one_more() {
     assert_eq!(due.len(), 1, "asked when the delay ends");
     assert_eq!(due[0].hash, extra);
     assert!(due[0].wtxid);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A peer with the relay permission is never overloaded (Core
@@ -10945,7 +10877,6 @@ async fn relay_permitted_peer_is_asked_at_once_past_a_full_window() {
         vec![extra],
         "the relay permission keeps a full window from delaying the ask"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Core `TXID_RELAY_DELAY`: a txid announcement waits while any wtxid-relay
@@ -10992,7 +10923,6 @@ async fn txid_announcement_waits_while_a_wtxid_relay_peer_is_connected() {
         vec![by_wtxid],
         "a wtxid announcement never waits for the txid delay"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// `unregister` forgets a peer's rows before the peer leaves the live list.
@@ -11045,7 +10975,6 @@ async fn forgotten_announcer_takes_no_orphan_parent_row() {
         vec![sender.id],
         "the forgotten announcer has no row left to clean"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// 1001 due wtxids drain under the global count cap, and each INV charges
@@ -11172,7 +11101,6 @@ async fn tx_inv_drains_one_thousand_under_the_count_cap() {
         peer.send_queued() > before,
         "batched inv must charge the send budget"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// FNV-1a of the address bytes. Duplicated here so a broken mixer in
@@ -11215,7 +11143,7 @@ fn headers_store_runs_off_the_reactor() {
     use bitcoin::CompactTarget;
     use bitcoin::TxMerkleNode;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("headers-off-reactor");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("headers-off-reactor");
     hub.ensure_genesis().unwrap();
     let prev = hub.tip_hash().unwrap();
     let hdr = Header {
@@ -11248,13 +11176,12 @@ fn headers_store_runs_off_the_reactor() {
         .await
         .expect("reactor task")
     });
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Inbound compact reconstruction must not run on the session worker.
 #[test]
 fn inbound_cmpct_reconstruct_runs_off_the_reactor() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cmpct-recon-off-reactor");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cmpct-recon-off-reactor");
     hub.ensure_genesis().unwrap();
     let block = block_for_peer(&hub.cache, &hub.query, &hub.tip_hash().unwrap())
         .unwrap()
@@ -11281,7 +11208,6 @@ fn inbound_cmpct_reconstruct_runs_off_the_reactor() {
         .await
         .expect("reactor task")
     });
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A store error on an announced tip wtxid is `notfound`, not a dropped peer.
@@ -11315,7 +11241,7 @@ async fn cmpct_relay_join_failure_is_protocol() {
 /// budget is spent. The locator latch clears and nothing else is queued.
 #[tokio::test]
 async fn over_budget_headers_are_stored_without_a_follow_up() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("hdr-over-budget");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("hdr-over-budget");
     hub.ensure_genesis().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
     let peer = live_peer(&peers, 18510, 31, false);
@@ -11355,14 +11281,13 @@ async fn over_budget_headers_are_stored_without_a_follow_up() {
         !hub.already_have_or_asked_block(&hash),
         "an unsent body is not left in flight"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A closed writer fails the getdata. The claim from that attempt is released
 /// so another peer can ask.
 #[tokio::test]
 async fn failed_body_queue_releases_the_ask() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("hdr-ask-release");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("hdr-ask-release");
     hub.ensure_genesis().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
     let peer = live_peer(&peers, 18511, 32, false);
@@ -11385,7 +11310,6 @@ async fn failed_body_queue_releases_the_ask() {
     assert!(!hub.already_have_or_asked_block(&hash));
     assert!(!follow.requested_blocks.contains(&hash));
     assert!(hub.header_of(&hash).is_some(), "the header is stored");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn hb_tip_child(hub: &rbitcoin_net::chain::ChainHub) -> bitcoin::Block {
@@ -11403,7 +11327,7 @@ fn hb_tip_child(hub: &rbitcoin_net::chain::ChainHub) -> bitcoin::Block {
 /// persists the header, so its absence shows the build was skipped.
 #[test]
 fn hb_relay_skips_the_build_when_no_peer_is_offered_it() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("hb-relay-no-peer");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("hb-relay-no-peer");
     hub.ensure_genesis().unwrap();
     hub.set_prefill_compact(true);
     let peers = rbitcoin_net::peers::PeerHub::new();
@@ -11420,7 +11344,6 @@ fn hb_relay_skips_the_build_when_no_peer_is_offered_it() {
         !hub.knows_header(&block.block_hash()),
         "a peer that was not offered the block does not persist its header"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Outbound compact push follows transaction relay. A fresh tip with relay
@@ -11629,7 +11552,6 @@ fn hb_compact_announce_serves_the_missing_tx() {
         matches!(staged, CompactServe::Cmpct(_)),
         "a staged tip child stays a compact block when the tip is past the compact depth"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A sibling wins the tip after the compact announce. Accept of the announced
@@ -11736,7 +11658,6 @@ fn hb_announce_stays_servable_when_a_sibling_wins() {
     )
     .expect("getblocktxn after invalidate");
     assert!(reply.is_none(), "an invalidated block is not served");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Accept of the announced block can return `Accepted` because a different
@@ -11846,7 +11767,6 @@ fn hb_announce_stays_servable_when_another_held_branch_connects() {
         panic!("accepting a different branch must not forget the announced body");
     };
     assert_eq!(bt.transactions[0].compute_txid(), coinbase);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A compact announce of a block the clock still calls too new stays
@@ -11921,7 +11841,6 @@ fn hb_announce_stays_servable_when_the_block_is_too_new() {
         panic!("a not-yet-valid timestamp must not forget the announced body");
     };
     assert_eq!(bt.transactions[0].compute_txid(), coinbase);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The parent was invalidated after the compact announce. `bad-prevblk` is
@@ -12004,7 +11923,6 @@ fn hb_announce_stays_servable_when_the_parent_is_invalid() {
         panic!("bad-prevblk must not forget the announced body");
     };
     assert_eq!(bt.transactions[0].compute_txid(), coinbase);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn hb_relay_ready(
@@ -12152,7 +12070,6 @@ fn hb_announce_ages_out_of_the_compact_window() {
         matches!(cmpct, CompactServe::Full(_)),
         "a loser more than five below the tip is not a compact block"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A one-block reorg disconnects the announced block's parent. The served
@@ -12237,7 +12154,6 @@ fn hb_announce_ages_after_its_parent_is_disconnected() {
         matches!(req(13), Some(GetBlockTxnServe::Block(_))),
         "a disconnected parent does not keep the loser in the transaction reply"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The confirmed ancestor of this side body is past the walk cap, and the
@@ -12289,7 +12205,6 @@ fn hb_announce_long_side_chain_is_not_height_zero() {
         matches!(reply, Some(GetBlockTxnServe::Txns(_))),
         "a side body past the walk cap is not height 0"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A side body a month behind the best header is not served on any path.
@@ -12371,7 +12286,6 @@ fn hb_announce_month_old_side_body_is_not_served() {
         matches!(cmpct, CompactServe::Missing),
         "compact getdata is silent for a month-old side body"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Connecting the announced block drops the staged copy. The store answers
@@ -12420,14 +12334,13 @@ fn hb_announce_drops_servable_once_connected() {
         matches!(reply, Some(GetBlockTxnServe::Txns(_))),
         "the store still serves the connected body"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// One offered high-bandwidth peer builds the prefill and short ids off the
 /// worker. `assert_not_reactor` panics if that build stays on `tokio-rt-worker`.
 #[test]
 fn hb_relay_offered_build_runs_off_the_reactor() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("hb-relay-off-reactor");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("hb-relay-off-reactor");
     hub.ensure_genesis().unwrap();
     hub.set_prefill_compact(true);
     let genesis = hub.tip_hash().unwrap();
@@ -12459,13 +12372,12 @@ fn hb_relay_offered_build_runs_off_the_reactor() {
         .await
         .expect("reactor task")
     });
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Compact tip short ids are built with the body load, off the session worker.
 #[test]
 fn cmpct_tip_announce_shortids_run_off_the_reactor() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cmpct-tip-off-reactor");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cmpct-tip-off-reactor");
     hub.ensure_genesis().unwrap();
     let hub = hub.into_arc();
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -12500,7 +12412,6 @@ fn cmpct_tip_announce_shortids_run_off_the_reactor() {
         .await
         .expect("reactor task")
     });
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn panic_text(err: Box<dyn std::any::Any + Send>) -> String {
@@ -12517,7 +12428,7 @@ fn panic_text(err: Box<dyn std::any::Any + Send>) -> String {
 /// block on the worker. That read is the reactor check.
 #[test]
 fn served_block_read_is_the_reactor_check() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("serve-reactor-check");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("serve-reactor-check");
     hub.ensure_genesis().unwrap();
     let hash = hub.tip_hash().unwrap();
     let cache = Arc::clone(&hub.cache);
@@ -12570,14 +12481,13 @@ fn served_block_read_is_the_reactor_check() {
         .await
         .expect("worker")
     });
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Compact getdata and an announced tip wtxid reconstruct off the reactor.
 /// `assert_not_reactor` panics when `block_for_peer` runs on `tokio-rt-worker`.
 #[test]
 fn compact_and_wtxid_serve_run_off_the_reactor() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("compact-off-reactor");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("compact-off-reactor");
     hub.ensure_genesis().unwrap();
     let hash = hub.tip_hash().unwrap();
     let block = block_for_peer(&hub.cache, &hub.query, &hash)
@@ -12652,14 +12562,13 @@ fn compact_and_wtxid_serve_run_off_the_reactor() {
         .await
         .expect("reactor task")
     });
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Several announced wtxid getdatas, including ones the tip does not contain,
 /// walk that tip once. A later getdata for the same tip does not walk again.
 #[test]
 fn announced_wtxid_getdata_scans_the_tip_once() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tip-wtx-once");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tip-wtx-once");
     hub.ensure_genesis().unwrap();
     let hash = hub.tip_hash().unwrap();
     let block = block_for_peer(&hub.cache, &hub.query, &hash)
@@ -12738,7 +12647,6 @@ fn announced_wtxid_getdata_scans_the_tip_once() {
         4,
         "each missing wtxid is notfound: {notfound:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A peer without `wtxidrelay` heard of a tx by txid. When the tx confirms in
@@ -12824,14 +12732,13 @@ fn announced_txid_getdata_serves_the_tip_tx() {
         1,
         "both items share one tip index"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A stored side block a month behind the best header is not reconstructed
 /// for a full-block getdata, a compact getdata, or getblocktxn. The tip still is.
 #[test]
 fn month_old_side_block_is_not_rebuilt_for_getdata() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("stale-getdata-nobody");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("stale-getdata-nobody");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let t0 = 1_700_000_000u32;
@@ -12922,7 +12829,6 @@ fn month_old_side_block_is_not_rebuilt_for_getdata() {
         "the tip body is queued"
     );
     assert_eq!(hub.cache.take_body_loads(), 1, "the tip body is read once");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -13004,7 +12910,7 @@ fn headers_poll_expires_a_stale_tx_off_the_tokio_worker() {
 /// replies still go out.
 #[test]
 fn compact_filter_requests_read_the_store_off_the_reactor() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cfilter-off-reactor");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cfilter-off-reactor");
     hub.query.set_block_filter_index(true).unwrap();
     hub.ensure_genesis().unwrap();
     let heights = hub.query.index_heights(0, 0, None).unwrap();
@@ -13064,14 +12970,13 @@ fn compact_filter_requests_read_the_store_off_the_reactor() {
         .await
         .expect("reactor task")
     });
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Block `inv` lookups run on the blocking pool, not on `tokio-rt-worker`
 /// (`assert_not_reactor` panics there), with bounded header-store probes.
 #[test]
 fn block_inv_reads_the_header_store_off_the_reactor() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("inv-off-reactor");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("inv-off-reactor");
     hub.ensure_genesis().unwrap();
     hub.set_max_tip_age_secs(u64::MAX);
     let tip = hub.tip_header().unwrap();
@@ -13134,7 +13039,6 @@ fn block_inv_reads_the_header_store_off_the_reactor() {
         .await
         .expect("reactor task")
     });
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// [`on_compact_filters`] on a one-off runtime. A stack hub runs the
@@ -13168,7 +13072,7 @@ fn compact_filter_ranges_past_core_limits_disconnect() {
     assert!(compact_filter_range(1, 2000, MAX_GETCFHEADERS).is_ok());
     assert!(compact_filter_range(0, 2000, MAX_GETCFHEADERS).is_err());
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cf-stop");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cf-stop");
     hub.query.set_block_filter_index(true).unwrap();
     hub.ensure_genesis().unwrap();
     let heights = hub.query.index_heights(0, 0, None).unwrap();
@@ -13217,7 +13121,6 @@ fn compact_filter_ranges_past_core_limits_disconnect() {
     };
     serve_filters(&hub, &tx, None, NetworkMessage::GetCFilters(basic.clone())).unwrap();
     assert!(rx.try_recv().is_err(), "filters off is silence");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn outbound_peer() -> Arc<rbitcoin_net::peers::LivePeer> {
@@ -13249,7 +13152,7 @@ fn outbound_peer() -> Arc<rbitcoin_net::peers::LivePeer> {
 /// (#2078).
 #[test]
 fn getcfilters_parks_the_rest_past_the_send_budget() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cf-budget");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cf-budget");
     let hub = std::sync::Arc::new(hub);
     hub.query.set_block_filter_index(true).unwrap();
     hub.ensure_genesis().unwrap();
@@ -13315,7 +13218,6 @@ fn getcfilters_parks_the_rest_past_the_send_budget() {
         "the drained writer takes the rest"
     );
     assert!(follow.cfilter_tail.is_empty());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A compact-filter request that the session applies while an earlier
@@ -13323,7 +13225,7 @@ fn getcfilters_parks_the_rest_past_the_send_budget() {
 /// its replies on the tail: at most one range is ever held (#2078).
 #[test]
 fn a_second_getcfilters_does_not_stack_on_a_parked_range() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cf-stack");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cf-stack");
     let hub = std::sync::Arc::new(hub);
     hub.query.set_block_filter_index(true).unwrap();
     hub.ensure_genesis().unwrap();
@@ -13364,7 +13266,6 @@ fn a_second_getcfilters_does_not_stack_on_a_parked_range() {
         );
         drop(at_cap);
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A `getcfilters` whose replies cross the 4 MiB send budget is not cut
@@ -13471,7 +13372,7 @@ async fn getcfilters_past_the_send_budget_sends_the_whole_range() {
 /// `checkpoint_headers_are_every_thousandth_slot`.
 #[test]
 fn getcfcheckpt_returns_a_header_every_thousand_heights() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cf-checkpt");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cf-checkpt");
     hub.query.set_block_filter_index(true).unwrap();
     hub.ensure_genesis().unwrap();
     hub.confirm_empty_regtest(999).unwrap();
@@ -13512,7 +13413,6 @@ fn getcfcheckpt_returns_a_header_every_thousand_heights() {
         other => panic!("expected cfcheckpt, got {other:?}"),
     }
     assert!(rx.try_recv().is_err(), "one checkpoint message");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn addrfetch_peer() -> Arc<rbitcoin_net::peers::LivePeer> {
@@ -13544,7 +13444,7 @@ fn addrfetch_peer() -> Arc<rbitcoin_net::peers::LivePeer> {
 /// returns the send budget to its previous value. Nonce 0 is a real nonce.
 #[test]
 fn one_charged_pong_keeps_the_queued_nonce() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pong-one");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pong-one");
     hub.ensure_genesis().unwrap();
     let peer = addrfetch_peer();
     let (tx, mut rx) = peer.open_out();
@@ -13632,7 +13532,6 @@ fn one_charged_pong_keeps_the_queued_nonce() {
         bare_rx.try_recv().map(Queued::into_out),
         Ok(PeerOut::Msg(NetworkMessage::Pong(2)))
     ));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Drive `run_writer_task` on a v1 socket. `peer` is the session the writer
@@ -13787,7 +13686,7 @@ async fn writer_does_not_count_a_failed_write() {
 #[tokio::test(flavor = "current_thread")]
 async fn getheaders_written_ahead_keeps_a_queued_reply_charged() {
     use tokio::io::AsyncReadExt;
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("sendq-ahead");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("sendq-ahead");
     hub.ensure_genesis().unwrap();
     let peer = addrfetch_peer();
     // Small socket buffers hold the reply mid-write until this side reads.
@@ -13845,7 +13744,6 @@ async fn getheaders_written_ahead_keeps_a_queued_reply_charged() {
     );
     task.abort();
     peer.clear_out_tx();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The session start writes `sendheaders`, `sendcmpct`, the first `ping`
@@ -13856,7 +13754,7 @@ async fn getheaders_written_ahead_keeps_a_queued_reply_charged() {
 #[tokio::test]
 async fn session_start_messages_count_in_bytes_sent() {
     use rbitcoin_net::v2::read_v2_frame;
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("start-sent");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("start-sent");
     hub.ensure_genesis().unwrap();
     let hub = hub.into_arc();
     let peers = rbitcoin_net::peers::PeerHub::new();
@@ -13893,7 +13791,6 @@ async fn session_start_messages_count_in_bytes_sent() {
         assert_eq!(sent.get("feefilter"), Some(&(1 + 8 + 20)), "{sent:?}");
     }
     sess.session.abort();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The writer puts the nonce from the queued pong on the wire. A newer
@@ -13986,7 +13883,7 @@ async fn writer_sends_the_queued_pong_then_a_later_nonce_behind_the_replies() {
 /// second ping replaces the parked nonce.
 #[tokio::test(flavor = "current_thread")]
 async fn ping_pong_waits_until_both_serve_tails_are_empty() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pong-tail");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pong-tail");
     hub.ensure_genesis().unwrap();
     let peer = addrfetch_peer();
     let (tx, mut rx) = peer_out_channel();
@@ -14040,14 +13937,13 @@ async fn ping_pong_waits_until_both_serve_tails_are_empty() {
         Ok(PeerOut::Msg(NetworkMessage::Pong(14))) => {}
         other => panic!("a ping with both tails empty queues its pong, got {other:?}"),
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A ping parked behind only a getdata tail. The flush at the end of
 /// `serve_getdata_tail` is what queues the pong, after that tail's reply.
 #[tokio::test(flavor = "current_thread")]
 async fn ping_pong_follows_a_getdata_tail_alone() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pong-getdata");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pong-getdata");
     hub.ensure_genesis().unwrap();
     let peer = addrfetch_peer();
     let (tx, mut rx) = peer_out_channel();
@@ -14079,7 +13975,6 @@ async fn ping_pong_follows_a_getdata_tail_alone() {
         other => panic!("the parked ping is queued after that notfound, got {other:?}"),
     }
     assert!(rx.try_recv().is_err(), "one pong for the parked ping");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A ping parked behind a getblocktxn for a block we hold. The flush at
@@ -14130,7 +14025,7 @@ async fn ping_pong_follows_a_getblocktxn_reply() {
 /// Bytes after the 8-byte nonce used to decode as `Unknown` and get no pong.
 #[test]
 fn ping_with_bytes_after_the_nonce_still_gets_a_pong() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pong-extra");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pong-extra");
     hub.ensure_genesis().unwrap();
     let peer = addrfetch_peer();
     let (tx, mut rx) = peer_out_channel();
@@ -14161,7 +14056,6 @@ fn ping_with_bytes_after_the_nonce_still_gets_a_pong() {
         "a ping shorter than eight bytes is not answered"
     );
     assert!(rx.try_recv().is_err(), "a short ping queues no pong");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A pong that waited in `decode_q` decodes as `Unknown` when the payload
@@ -14170,7 +14064,7 @@ fn ping_with_bytes_after_the_nonce_still_gets_a_pong() {
 /// until the timeout.
 #[test]
 fn pong_with_extra_or_short_bytes_still_updates_the_ping() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pong-unknown");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pong-unknown");
     hub.ensure_genesis().unwrap();
     let peer = addrfetch_peer();
     let (tx, _rx) = peer_out_channel();
@@ -14206,14 +14100,13 @@ fn pong_with_extra_or_short_bytes_still_updates_the_ping() {
         0,
         "a short pong must clear the outstanding ping"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A ping that lands after a write batch was taken does not rewrite the
 /// pong in that batch. Its pong is queued behind a reply already waiting.
 #[test]
 fn later_ping_pong_waits_behind_a_reply_already_queued() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pong-later");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pong-later");
     hub.ensure_genesis().unwrap();
     let peer = addrfetch_peer();
     let (tx, mut rx) = peer.open_out();
@@ -14239,7 +14132,6 @@ fn later_ping_pong_waits_behind_a_reply_already_queued() {
         other => panic!("the later ping must still be answered, got {other:?}"),
     }
     assert!(rx.try_recv().is_err());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 mod log_text_tests;
@@ -14255,7 +14147,7 @@ async fn addrfetch_learns_the_getaddr_reply_then_disconnects() {
     use bitcoin::p2p::ServiceFlags;
     use std::sync::atomic::Ordering;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("addrfetch-reply");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("addrfetch-reply");
     let peers = rbitcoin_net::peers::PeerHub::new();
     let book = std::sync::Arc::new(std::sync::Mutex::new(rbitcoin_net::seeds::AddrMan::new()));
     peers.set_addrman(std::sync::Arc::clone(&book));
@@ -14367,7 +14259,6 @@ async fn addrfetch_learns_the_getaddr_reply_then_disconnects() {
         relayed.try_recv().is_err(),
         "a v1 addr-fetch reply is not relayed"
     );
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 #[cfg(test)]
@@ -15258,7 +15149,7 @@ mod peer_session_pins {
     /// A deep-chain compact child of genesis is ignored.
     #[test]
     fn peer_cmpct_stamps_heavier_and_ignores_low_work() {
-        let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cmpct-stamp");
+        let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cmpct-stamp");
         hub.ensure_genesis().expect("genesis");
         hub.confirm_empty_regtest(160).expect("deep tip");
         let tip = hub.tip_header().expect("tip");
@@ -15340,7 +15231,6 @@ mod peer_session_pins {
                 .load(std::sync::atomic::Ordering::Relaxed),
             0
         );
-        let _ = std::fs::remove_dir_all(dir.path());
     }
 
     /// The peer who announced the orphan is asked for the missing parent.

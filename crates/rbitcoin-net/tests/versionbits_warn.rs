@@ -74,7 +74,7 @@ fn put_chain(q: &Query, n: u32, signal: impl Fn(u32) -> bool, salt: u8, mask: u3
 #[test]
 fn unknown_bit_scan_activates_and_keeps_its_place() {
     let rt = ChainParams::regtest();
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("vb-active");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("vb-active");
     assert!(UnknownBitsScan::new()
         .advance(&q, &rt, 0, 4, 2, 0)
         .is_empty());
@@ -125,7 +125,7 @@ fn unknown_bit_scan_activates_and_keeps_its_place() {
 
     // Period 1 signals only at its last two blocks. Threshold 3 stays
     // empty; threshold 2 locks. A wider or shorter window would disagree.
-    let (dir3, wide) = rbitcoin_query::testutil::tiny_query_labeled("vb-wide");
+    let (_dir3, wide) = rbitcoin_query::testutil::tiny_query_labeled("vb-wide");
     put_chain(&wide, 13, |h| h < 4 || h == 6 || h == 7, 2, 1 << 3);
     let (_, wide_boundary) = wide.header_at_height(Height(3)).unwrap().unwrap();
     let mut under = UnknownBitsScan::new();
@@ -140,21 +140,21 @@ fn unknown_bit_scan_activates_and_keeps_its_place() {
     over.boundary = wide_boundary.hash;
     assert_eq!(over.advance(&wide, &rt, 12, 4, 2, 0), vec![3]);
 
-    let (dir2, other) = rbitcoin_query::testutil::tiny_query_labeled("vb-other");
+    let (_dir2, other) = rbitcoin_query::testutil::tiny_query_labeled("vb-other");
     put_chain(&other, 9, |_| false, 1, 1 << 3);
     assert!(
         scan.advance(&other, &rt, 8, 4, 2, 0).is_empty(),
         "a different header at the counted boundary starts over"
     );
     assert_eq!(scan.scanned_periods, 1);
-    let (dir4, both) = rbitcoin_query::testutil::tiny_query_labeled("vb-both");
+    let (_dir4, both) = rbitcoin_query::testutil::tiny_query_labeled("vb-both");
     put_chain(&both, 13, |h| h < 4, 4, (1 << 3) | (1 << 27));
     assert_eq!(
         UnknownBitsScan::new().advance(&both, &rt, 8, 4, 2, 0),
         vec![3],
         "bit 27 is outside the BIP 323 window"
     );
-    let (dir5, high) = rbitcoin_query::testutil::tiny_query_labeled("vb-high");
+    let (_dir5, high) = rbitcoin_query::testutil::tiny_query_labeled("vb-high");
     put_chain(&high, 13, |h| h < 4, 5, 1 << 27);
     assert!(
         UnknownBitsScan::new()
@@ -162,7 +162,7 @@ fn unknown_bit_scan_activates_and_keeps_its_place() {
             .is_empty(),
         "a reserved bit does not warn"
     );
-    let (dir6, ignored) = rbitcoin_query::testutil::tiny_query_labeled("vb-bit5");
+    let (_dir6, ignored) = rbitcoin_query::testutil::tiny_query_labeled("vb-bit5");
     put_chain(&ignored, 13, |h| h < 4, 6, 1 << 5);
     assert!(
         UnknownBitsScan::new()
@@ -170,13 +170,6 @@ fn unknown_bit_scan_activates_and_keeps_its_place() {
             .is_empty(),
         "bit 5 is reserved"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&dir2);
-    let _ = std::fs::remove_dir_all(&dir3);
-    let _ = std::fs::remove_dir_all(&dir4);
-    let _ = std::fs::remove_dir_all(&dir5);
-    let _ = std::fs::remove_dir_all(&dir6);
 }
 
 /// Regtest params whose `testdummy` signals bit 2 from the second 4-block
@@ -238,7 +231,7 @@ fn unknown_bit_scan_skips_the_nodes_own_signals() {
     let dummy = short.deployments.get_mut(DeploymentId::TestDummy);
     dummy.period = 2;
     dummy.threshold = 2;
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("vb-short");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("vb-short");
     put_chain(&q, 13, |h| (1..8).contains(&h), 9, 1 << 2);
     assert_eq!(
         UnknownBitsScan::new().advance(&q, &short, 12, 4, 2, 4),
@@ -251,7 +244,6 @@ fn unknown_bit_scan_skips_the_nodes_own_signals() {
             .is_empty(),
         "only height 1 counts before them"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A deployment outside bits 0–4, or one that is not timed, reads no extra

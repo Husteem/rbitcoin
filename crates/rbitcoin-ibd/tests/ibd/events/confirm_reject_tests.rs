@@ -49,7 +49,7 @@ fn apply_confirm_reject(
 #[test]
 fn batched_off_path_bad_prev_frees_the_height() {
     let err = "unexpected previous header";
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("off-path-bad-prev");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("off-path-bad-prev");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     let parent = h(0xab);
@@ -169,7 +169,6 @@ fn batched_off_path_bad_prev_frees_the_height() {
         queued.contains(&30) && queued.contains(&31),
         "a committing parent keeps the body queue: {queued:?}"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// SoftWire/Cascade/EngineFault/ConsensusInvalid/Cancelled class map.
@@ -365,7 +364,7 @@ fn zero_hash_confirm_reject_follows_its_class() {
 /// It is not blacklisted.
 #[test]
 fn missing_header_consensus_reject_is_not_blacklisted() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("missing-header-reject");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("missing-header-reject");
     hub.ensure_genesis().unwrap();
     let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
     let hash = h(0x11);
@@ -381,7 +380,6 @@ fn missing_header_consensus_reject_is_not_blacklisted() {
     assert!(!st.reorg.invalid.contains(hash.to_byte_array()));
     assert!(st.engine_fault_seen.contains(&hash));
     assert!(st.halt.is_none());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// BadPrev on the block that spends the current tip is a missing parent
@@ -389,7 +387,7 @@ fn missing_header_consensus_reject_is_not_blacklisted() {
 /// back to it. Dropping it leaves `asked` empty until the pump deadline.
 #[test]
 fn bad_prev_on_the_tip_child_is_fetched_again() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("bad-prev-tip-child");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("bad-prev-tip-child");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     let t = hub.tip_height().unwrap();
@@ -419,7 +417,6 @@ fn bad_prev_on_the_tip_child_is_fetched_again() {
         "scan_lo={}",
         st.densify_scan_lo
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Load can stamp tip+2 while tip+1 is still committing, and its BadPrev
@@ -429,7 +426,7 @@ fn bad_prev_on_the_tip_child_is_fetched_again() {
 /// race, so repeats do not take the tip-child strikes and cannot halt IBD.
 #[test]
 fn bad_prev_racing_its_parents_commit_is_fetched_again() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("bad-prev-parent-commit");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("bad-prev-parent-commit");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     let t = hub.tip_height().unwrap();
@@ -460,14 +457,13 @@ fn bad_prev_racing_its_parents_commit_is_fetched_again() {
         );
     }
     assert_eq!(hub.tip_hash(), Some(tip));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A tip-child BadPrev that a new body cannot fix stops after three tries.
 /// The hash is not fetched again and is not blacklisted.
 #[test]
 fn tip_child_bad_prev_halts_on_the_third_retry() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("bad-prev-tip-child-halt");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("bad-prev-tip-child-halt");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     let t = hub.tip_height().unwrap();
@@ -495,13 +491,12 @@ fn tip_child_bad_prev_halts_on_the_third_retry() {
     );
     assert!(!st.body.is_missing(&hash));
     assert!(!st.body.is_rejected(&hash));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Another block's soft reject must not zero the tip-child count.
 #[test]
 fn tip_child_bad_prev_survives_another_soft_reject() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("bad-prev-tip-child-mixed");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("bad-prev-tip-child-mixed");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     let t = hub.tip_height().unwrap();
@@ -545,7 +540,6 @@ fn tip_child_bad_prev_survives_another_soft_reject() {
         st.halt
     );
     assert!(!st.body.is_missing(&hash));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// `body.rejected ⊆ consensus-invalid set` — Cascade / SoftWire / EngineFault
@@ -616,7 +610,7 @@ fn multi_hop_bad_prev_applies_when_full_path_bodies_ready() {
         Witness,
     };
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("multi-hop-ready");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("multi-hop-ready");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let coinbase = |height: u32| {
@@ -703,8 +697,6 @@ fn multi_hop_bad_prev_applies_when_full_path_bodies_ready() {
     );
     assert_eq!(st.height_to_hash.get(&1), Some(&w1.block_hash()));
     assert_eq!(st.height_to_hash.get(&3), Some(&w3.block_hash()));
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Multi-hop fork (log shape): tip already on loser **child**; heavier path
@@ -723,7 +715,7 @@ fn multi_hop_bad_prev_densifies_full_path_and_reorgs() {
         Witness,
     };
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("multi-hop");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("multi-hop");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let coinbase = |height: u32| {
@@ -820,7 +812,6 @@ fn multi_hop_bad_prev_densifies_full_path_and_reorgs() {
         !st.body.is_missing(&w3.block_hash()),
         "must not mark_missing the winning-path hash"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Wire-path soft budget charged on receive must release on script reject
@@ -1005,7 +996,7 @@ fn apply_peer_event_body_and_control_surface() {
         h
     }
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ev-apply");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ev-apply");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
 
@@ -1289,8 +1280,6 @@ fn apply_peer_event_body_and_control_surface() {
     assert!(ok);
     drop(body_tx);
     drop(ctrl_tx);
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Raw BlockFramed → body queue; redelivery keeps one rec; far horizon skipped.
@@ -1399,7 +1388,7 @@ fn apply_peer_event_block_framed_bq_horizon_and_headers_done() {
         v
     }
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ev-block");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ev-block");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
 
@@ -1605,7 +1594,6 @@ fn apply_peer_event_block_framed_bq_horizon_and_headers_done() {
             .load(std::sync::atomic::Ordering::Relaxed)
             >= 1
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 fn coinbase(height: u32) -> bitcoin::Transaction {
     use bitcoin::absolute::LockTime;
@@ -1685,7 +1673,7 @@ fn ibd_bad_prev_fork() {
     use std::sync::atomic::AtomicU32;
     use std::time::{Duration, Instant};
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("bad-prev-fork");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("bad-prev-fork");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let write_next = AtomicU32::new(1);
@@ -2318,8 +2306,6 @@ fn ibd_bad_prev_fork() {
     );
     assert!(!st.body.is_rejected(&a1) && !st.body.is_known_archived(&a1));
     assert!(!hub.query.store().header_txs.has_body(hfk).unwrap());
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 type Reject = (BlockHash, ConfirmRejectClass, usize);
@@ -4137,7 +4123,7 @@ fn mutated_clear_is_deferred_without_the_debug_lock_flag() {
     use std::sync::Arc;
     use std::time::Instant;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("clear-deferred-no-flag");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("clear-deferred-no-flag");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     let height = hub.tip_height().unwrap() + 1;
@@ -4196,7 +4182,6 @@ fn mutated_clear_is_deferred_without_the_debug_lock_flag() {
         !saw.load(Ordering::Relaxed),
         "no clear was sent after take_confirm_events returned"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A mutated soft reject clears the archived body without the coordinator
@@ -4207,7 +4192,7 @@ fn mutated_clear_drops_the_coordinator_lock_before_mark_missing() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("clear-drops-coord-lock");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("clear-drops-coord-lock");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     let height = hub.tip_height().unwrap() + 1;
@@ -4254,7 +4239,6 @@ fn mutated_clear_drops_the_coordinator_lock_before_mark_missing() {
     );
     assert!(st.body.is_missing(&hash));
     hub.query.detach_confirm_write();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A header that takes the height while the clear waits is not marked missing.
@@ -4263,7 +4247,7 @@ fn mutated_clear_skips_mark_missing_when_the_height_changes_hands() {
     use rbitcoin_ibd::ibd::confirm::ConfirmEvent;
     use std::sync::{Arc, Mutex};
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("clear-height-replaced");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("clear-height-replaced");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     let height = hub.tip_height().unwrap() + 1;
@@ -4308,7 +4292,6 @@ fn mutated_clear_skips_mark_missing_when_the_height_changes_hands() {
     assert!(!st.body.is_missing(&other));
     assert_eq!(st.height_to_hash.get(&height), Some(&other));
     hub.query.detach_confirm_write();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Peer 2 serves a mutated tip+1 in one wave with tip+2. The wave reject
@@ -4556,7 +4539,7 @@ fn ibd_flag_zero_tx_block_is_consensus_invalid() {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("flag-zero-tx");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("flag-zero-tx");
     hub.query.enter_direct_index_mode().unwrap();
     let hub = Arc::new(hub);
     hub.ensure_genesis().unwrap();
@@ -4663,8 +4646,6 @@ fn ibd_flag_zero_tx_block_is_consensus_invalid() {
     );
     assert!(st.body.is_rejected(&hash) && st.slots[0].alive);
     assert_eq!(hub.tip_hash(), Some(gen));
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A block whose header a clock stepped back left more than 2 hours ahead
@@ -4687,7 +4668,7 @@ fn a_block_too_far_ahead_waits_and_then_connects() {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("too-far-ahead");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("too-far-ahead");
     hub.query.enter_direct_index_mode().unwrap();
     let hub = Arc::new(hub);
     hub.ensure_genesis().unwrap();
@@ -4777,7 +4758,6 @@ fn a_block_too_far_ahead_waits_and_then_connects() {
         rejects <= 3 * waited + 2,
         "{rejects} rejects in {waited}s: the engine waits between tries"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// tip+1 spends a txid no block created. Its body matches its header, so
@@ -5238,7 +5218,7 @@ fn ibd_refused_body_is_asked_again() {
     use std::sync::atomic::AtomicU32;
     use std::time::Instant;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("refused-body-reask");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("refused-body-reask");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let a: Vec<bitcoin::Block> = (1..=4u32).fold(Vec::new(), |mut a, ht| {
@@ -5329,8 +5309,6 @@ fn ibd_refused_body_is_asked_again() {
         st.inflight.contains_key(&a2),
         "soft-rejected body is asked again"
     );
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A requested body and a confirm reject apply from facts already on the event.
@@ -5433,7 +5411,7 @@ fn coord_loop_body_and_reject_apply_from_event_facts() {
         v
     }
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ev-loop-facts");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ev-loop-facts");
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let b1 = shell(gen, 1, 1);
@@ -5506,7 +5484,6 @@ fn coord_loop_body_and_reject_apply_from_event_facts() {
         !st.body.is_rejected(&rejected),
         "a parent that is not the tip is a cascade"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// #1811: re-gets for a hash whose body only arrives mutated are bounded. The
@@ -5625,7 +5602,7 @@ fn abandoning_a_planted_sibling_plants_the_next_recorded_one() {
     use bitcoin::Network;
     use rbitcoin_ibd::ibd::header_walk::retire_unservable;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("plant-next-sibling");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("plant-next-sibling");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     let t = hub.tip_height().unwrap();
@@ -5669,7 +5646,6 @@ fn abandoning_a_planted_sibling_plants_the_next_recorded_one() {
     );
     assert!(!st.tip_siblings.contains(&next_hash));
     assert!(st.unservable.contains(&planted_hash));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Lookup took a copy of the abandoned header off the queue. That batch goes
@@ -5687,7 +5663,7 @@ fn abandoning_a_header_re_arms_lookup_at_the_cut() {
     use std::sync::atomic::AtomicU32;
     use std::time::Instant;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("abandon-lookup-mark");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("abandon-lookup-mark");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     let t = hub.tip_height().unwrap();
@@ -5730,7 +5706,6 @@ fn abandoning_a_header_re_arms_lookup_at_the_cut() {
     assert_eq!(hub.query.lookup_taken_hi(), Some(t));
     assert_ne!(hub.query.lookup_taken_gen(), gen);
     hub.query.set_lookup_taken_hi(None);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A cut above the confirmed tip still stales every batch above that tip, so
@@ -5745,7 +5720,7 @@ fn abandoning_a_header_above_the_tip_re_arms_lookup_at_the_tip() {
     use std::sync::atomic::AtomicU32;
     use std::time::Instant;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("abandon-above-tip");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("abandon-above-tip");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     let t = hub.tip_height().unwrap();
@@ -5790,7 +5765,6 @@ fn abandoning_a_header_above_the_tip_re_arms_lookup_at_the_tip() {
 
     assert_eq!(hub.query.lookup_taken_hi(), Some(t));
     hub.query.set_lookup_taken_hi(None);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A header-walk rewind drops the plan like a cut does, so a batch lookup took
@@ -5804,7 +5778,7 @@ fn a_header_walk_rewind_re_arms_lookup_at_the_tip() {
     use std::sync::atomic::AtomicU32;
     use std::time::Instant;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("rewind-lookup-mark");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("rewind-lookup-mark");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     let t = hub.tip_height().unwrap();
@@ -5829,7 +5803,6 @@ fn a_header_walk_rewind_re_arms_lookup_at_the_tip() {
     assert_ne!(feed.epoch(), epoch);
     assert_eq!(hub.query.lookup_taken_hi(), Some(t));
     hub.query.set_lookup_taken_hi(None);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The confirmed tip retires the siblings it reached and keeps the ones above
@@ -5932,7 +5905,7 @@ fn abandoning_an_unwritable_planted_sibling_clears_the_path_and_plants_the_next(
     use bitcoin::Network;
     use rbitcoin_ibd::ibd::events::abandon_unwritable_sibling;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("unwritable-sibling");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("unwritable-sibling");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     let t = hub.tip_height().unwrap();
@@ -5973,7 +5946,6 @@ fn abandoning_an_unwritable_planted_sibling_clears_the_path_and_plants_the_next(
         "the next recorded sibling must be planted at the freed height"
     );
     assert!(st.ordered_set.contains(&next_hash));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A resume path loaded outside the lock can contain a hash abandoned while it
@@ -5985,7 +5957,7 @@ fn resume_installation_refuses_an_unservable_entry_and_bounds_the_explore_tip() 
     use bitcoin::Network;
     use rbitcoin_ibd::ibd::path::install_resume;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("resume-unservable");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("resume-unservable");
     hub.ensure_genesis().unwrap();
     let time = bitcoin::blockdata::constants::genesis_block(Network::Regtest)
         .header
@@ -6034,7 +6006,6 @@ fn resume_installation_refuses_an_unservable_entry_and_bounds_the_explore_tip() 
         &[first],
         "the explore tip stops at the installed prefix, not the last entry"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// #1992: three mutated copies from one kept peer abandon a header, but not
@@ -6051,7 +6022,7 @@ fn an_abandoned_header_reopens_for_a_peer_that_never_sent_a_mutated_copy() {
     };
     use rbitcoin_ibd::ibd::header_walk::may_serve;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("reopen-abandoned");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("reopen-abandoned");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     let t = hub.tip_height().unwrap();
@@ -6136,7 +6107,6 @@ fn an_abandoned_header_reopens_for_a_peer_that_never_sent_a_mutated_copy() {
     }
     apply_headers_event(&mut st, &hub, fifth, vec![a.header]);
     assert!(st.unservable.contains(&hash), "the reopen bound is spent");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A fresh announcer's reply to an open probe skips the batch path, so it
@@ -6150,7 +6120,7 @@ fn a_probe_reply_asks_again_for_an_abandoned_header() {
         DeferredArchivedClear, MUTATED_COPIES_BEFORE_ABANDON,
     };
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("reopen-probe");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("reopen-probe");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
     let t = hub.tip_height().unwrap();
@@ -6207,7 +6177,6 @@ fn a_probe_reply_asks_again_for_an_abandoned_header() {
     let _ = plan_header_batch(&mut st, &hub, other, vec![a.header]);
     assert!(!st.unservable.contains(&hash), "the peer's batch reopens A");
     assert_ne!(st.mutated_copies[&hash], before, "that reopen is counted");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A regtest hub at genesis with header A (height 1) abandoned for three

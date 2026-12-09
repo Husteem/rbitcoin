@@ -152,7 +152,7 @@ fn page_without_full_slot_follows_the_create_cap() {
 /// is filled. Deleting the inner `if` would keep it.
 #[test]
 fn newest_page_keeps_older_rows_when_the_cursor_is_absent() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-after-absent-and");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-after-absent-and");
     q.set_spend_index(true);
     let (h0, ta0) = coinbase(0, Fk::NULL, None);
     let prev = q.connect_block(Height(0), &h0, &[ta0]).unwrap();
@@ -175,14 +175,13 @@ fn newest_page_keeps_older_rows_when_the_cursor_is_absent() {
         vec![0],
         "strict after_height must drop the same-height create"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A window of [`MAX_HISTORY_WINDOW`] blocks is served. One more is refused.
 /// The wide-window journey sits past that bound.
 #[test]
 fn history_window_of_exactly_eight_weeks_is_served() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-page-span");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-page-span");
     let script = [9u8; 32];
     let ok_view = ChainView {
         height: Height(MAX_HISTORY_WINDOW - 1),
@@ -207,7 +206,6 @@ fn history_window_of_exactly_eight_weeks_is_served() {
         ),
         "{err}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Heights on `from` and on `high` stay. The height under `from` does not.

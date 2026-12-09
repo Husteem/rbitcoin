@@ -21,7 +21,6 @@ fn generate_write_load_roundtrip() {
     s.write_to_store_dir(&dir).unwrap();
     let s2 = StoreSecret::load_from_store_dir(&dir).unwrap();
     assert_eq!(s, s2);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -93,7 +92,6 @@ fn load_or_create_and_missing() {
     let s = StoreSecret::load_or_create(&dir).unwrap();
     let s2 = StoreSecret::load_existing(&dir).unwrap();
     assert_eq!(s, s2);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -117,7 +115,6 @@ fn open_refuses_missing_store_secret() {
         !path.exists(),
         "a failed open must not write a replacement secret"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -136,7 +133,6 @@ fn load_rejects_overlong_secret_file() {
     // from_bytes keeps a zero first byte (not generate's all-zero fix)
     s = StoreSecret::from_bytes(b);
     assert_eq!(s.as_bytes()[0], 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The secret is published by a synced rename: the directory entry is

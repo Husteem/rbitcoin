@@ -77,8 +77,6 @@ async fn ibd_cancellable_exits_when_flag_set() {
 
     seed.shutdown().await;
     peer.shutdown().await;
-    let _ = std::fs::remove_dir_all(&seed_dir);
-    let _ = std::fs::remove_dir_all(&peer_dir);
 }
 
 /// At genesis the coordinator can drain received work without finishing IBD.
@@ -332,7 +330,6 @@ async fn ibd_no_peers_errors() {
         .unwrap_err();
     assert!(err.to_string().contains("no peers") || err.to_string().contains("protocol"));
     node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Unreachable peer → dial fail / no peers connected (main-loop error arm).
@@ -354,7 +351,6 @@ async fn ibd_unreachable_peer_errors() {
         "unexpected: {s}"
     );
     node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Under `Peerless::Redial` the last initial wave is not the end of
@@ -437,8 +433,6 @@ async fn ibd_redial_keeps_dialing_until_a_peer_or_cancel() {
     let _ = std::fs::remove_dir_all(&dark_dir);
     seed.shutdown().await;
     peer.shutdown().await;
-    let _ = std::fs::remove_dir_all(&seed_dir);
-    let _ = std::fs::remove_dir_all(&peer_dir);
 }
 
 /// A row added to the shared book after catch-up starts (the deferred DNS
@@ -504,8 +498,6 @@ async fn ibd_dials_a_row_added_to_the_shared_book_mid_catch_up() {
 
     seed.shutdown().await;
     peer.shutdown().await;
-    let _ = std::fs::remove_dir_all(&seed_dir);
-    let _ = std::fs::remove_dir_all(&peer_dir);
 }
 
 fn logs_from_sync() -> impl Fn() -> Vec<String> {
@@ -570,8 +562,6 @@ async fn ibd_redials_immediately_and_does_not_invent_a_rehydrate() {
     }
     seed.shutdown().await;
     peer.shutdown().await;
-    let _ = std::fs::remove_dir_all(&seed_dir);
-    let _ = std::fs::remove_dir_all(&peer_dir);
 }
 
 /// A block left in the RAM body queue above the tip is noted into confirm.
@@ -615,8 +605,6 @@ async fn ibd_notes_a_body_queue_row_above_the_tip() {
     );
     seed.shutdown().await;
     peer.shutdown().await;
-    let _ = std::fs::remove_dir_all(&seed_dir);
-    let _ = std::fs::remove_dir_all(&peer_dir);
 }
 
 /// A first dial wave that reaches no one is not the end of catch-up while the
@@ -681,8 +669,6 @@ async fn ibd_dials_a_second_wave_when_the_first_reaches_no_one() {
     let _ = std::fs::remove_dir_all(&fresh_dir);
     seed.shutdown().await;
     peer.shutdown().await;
-    let _ = std::fs::remove_dir_all(&seed_dir);
-    let _ = std::fs::remove_dir_all(&peer_dir);
 }
 
 /// A seeded header batch and the getdata that connects it reach the seed's
@@ -717,8 +703,6 @@ async fn seeded_catch_up_passes_an_unrelated_invalid_header() {
     assert_eq!(peer.hub.best_header_height(), 2);
     seed.shutdown().await;
     peer.shutdown().await;
-    let _ = std::fs::remove_dir_all(&seed_dir);
-    let _ = std::fs::remove_dir_all(&peer_dir);
 }
 
 #[test]

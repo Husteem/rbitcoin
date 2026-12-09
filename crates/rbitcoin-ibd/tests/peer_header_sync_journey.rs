@@ -578,7 +578,7 @@ fn getheaders_locator_stops_at_eight_hashes() {
 
 #[test]
 fn successor_at_the_walk_tip_is_what_gets_asked() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("next-h");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("next-h");
     let (s0, mut rx) = slot(0, 50_000);
     let mut st = IbdWorkState::new(vec![s0], None, None);
     let parent = BlockHash::from_byte_array([0x11; 32]);
@@ -591,7 +591,6 @@ fn successor_at_the_walk_tip_is_what_gets_asked() {
         took_getheaders(&mut rx),
         "the ask is a getheaders, not a skipped successor"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
