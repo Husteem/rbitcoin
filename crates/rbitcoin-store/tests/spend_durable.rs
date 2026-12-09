@@ -278,6 +278,41 @@ fn empty_checkpoint_does_not_seal_a_pending_height() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A checkpoint asked to seal `height` must not record the chain tip
+/// when the chain is ahead. Replay treats that record as covered.
+#[test]
+fn a_checkpoint_through_a_height_does_not_seal_the_later_tip() {
+    let dir = std::env::temp_dir().join(format!(
+        "rbitcoin-spend-chunk-tip-{}-{}",
+        std::process::id(),
+        unix_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
+    let pairs: Vec<_> = (0..=4u32)
+        .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
+        .collect();
+    s.confirmed
+        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &pairs)
+        .unwrap();
+    s.note_open_spend_slots(&[(16, [1, 0, 0, 0, 0, 0, 0, 1])])
+        .unwrap();
+    s.checkpoint_spend_through(4).unwrap();
+    let later: Vec<_> = (5..=7u32)
+        .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
+        .collect();
+    s.confirmed
+        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &later)
+        .unwrap();
+    s.checkpoint_spend_through(5).unwrap();
+    assert_eq!(
+        s.spend_replay_floor(7),
+        5,
+        "sealing through 5 must leave 6 and 7 for replay"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Pending is noted as the freeze starts, not before the checkpoint is
 /// called. The cap has to be read there, or the ring claims that height.
 #[test]

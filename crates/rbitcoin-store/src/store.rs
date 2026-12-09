@@ -2584,10 +2584,13 @@ impl Store {
         self.txs.cap_sealed_tip(tip);
     }
 
-    /// The newest committed ring tip falls to the chain. No new generation.
+    /// The newest committed ring tip falls to `tip`. No new generation.
     /// An older ring entry keeps the height this tip used to name.
-    pub fn lower_spend_ring_tip(&self) -> Result<(), StoreError> {
-        let tip = self.confirmed.tip_height().map_or(0, |h| h.0);
+    ///
+    /// `tip` is the chain height sampled while the utxo view was held.
+    /// Reading it again after the writer wait can see a reconnect, and
+    /// the lower would then keep no record of the disconnect.
+    pub fn lower_spend_ring_tip(&self, tip: u32) -> Result<(), StoreError> {
         self.txs.lower_sealed_tip(tip)
     }
 
@@ -2635,6 +2638,11 @@ impl Store {
                     // set. The ring must not claim a height whose spends were
                     // never noted: replay trusts the tip.
                     let mut tip = confirmed.tip_height().map(|h| h.0).unwrap_or(height);
+                    // The caller names the height this checkpoint may seal.
+                    // Replay publishes one chunk while the chain is already
+                    // at the end of the gap. Sealing that end would make the
+                    // commit claim heights the marker still has ahead of it.
+                    tip = tip.min(height);
                     if let Some(p) = pending_height(annotate_from) {
                         tip = tip.min(p.saturating_sub(1));
                     }

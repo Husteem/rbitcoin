@@ -3194,6 +3194,12 @@ impl SpendPageLog {
         let commit = {
             let g = self.lock();
             let mut commit = g.commit.clone();
+            // A disconnect parked the old height on the previous entry
+            // and lowered the newest. Raising that newest tip in place
+            // would hide the parked height from the filter.
+            if commit.ring.windows(2).any(|pair| pair[1].1 < pair[0].1) {
+                return Ok(());
+            }
             let Some(last) = commit.ring.last_mut() else {
                 return Ok(());
             };
