@@ -1070,14 +1070,20 @@ impl Commit {
         self.ring.last().map(|&(_, tip)| tip)
     }
 
-    /// Newest generation whose sealed tip is at or below `durable`. Ring tips
-    /// never fall except all together, so every older generation qualifies
-    /// too. Zero when the ring cannot vouch for any generation.
+    /// Newest generation whose own tip, and every older ring tip, is at or
+    /// below `durable`. A disconnect can lower the newest tip and leave the
+    /// previous one above it; that older generation has not been filtered,
+    /// so it does not fold. Zero when the ring cannot vouch for any
+    /// generation.
     fn folds_through(&self, durable: u32) -> u32 {
-        match self.ring.iter().rev().find(|&&(_, tip)| tip <= durable) {
-            Some(&(generation, _)) => generation,
-            None => 0,
+        let mut through = 0;
+        for &(generation, tip) in &self.ring {
+            if tip > durable {
+                break;
+            }
+            through = generation;
         }
+        through
     }
 
     /// The next commit. A checkpoint never lowers the ring tip: a record
@@ -2289,7 +2295,7 @@ impl SpendPageLog {
     }
 
     /// The in-process freeze tip never stays above `tip`.
-    fn cap_sealed_tip(&self, tip: u32) {
+    pub(crate) fn cap_sealed_tip(&self, tip: u32) {
         let mut g = self.lock();
         if g.sealed_tip.is_some_and(|have| have > tip) {
             g.sealed_tip = Some(tip);
@@ -2313,18 +2319,28 @@ impl SpendPageLog {
             let g = self.lock();
             (g.commit.ring.clone(), g.commit.dir_pages)
         };
-        let suspect: Vec<u32> = ring
+        // A disconnect lowers the newest tip and leaves the previous entry
+        // above it. That decrease is the only one a publish does not write.
+        // Every named generation can still hold a spend from before the
+        // lower, including after the chain tip has caught the old height.
+        let decreased = ring.windows(2).any(|pair| pair[1].1 < pair[0].1);
+        let low = ring.iter().map(|&(_, t)| t).min().unwrap_or(tip);
+        let mut suspect: Vec<u32> = ring
             .iter()
-            .filter(|&&(_, t)| t > tip)
+            .filter(|&&(_, t)| t > tip || decreased)
             .map(|&(g, _)| g)
             .collect();
+        suspect.sort_unstable();
+        suspect.dedup();
         if suspect.is_empty() {
             // No generation claims a height above `tip`. An in-process freeze
             // can still remember one; the next raise would publish it.
             self.cap_sealed_tip(tip);
             return Ok(());
         }
-        let every_page = ring.len() == RING && ring[0].1 > tip;
+        // Fallen generations are only at risk once the reorg passed the
+        // oldest ring tip. A one-block reorg stays inside the ring.
+        let every_page = ring.len() == RING && (ring[0].1 > tip || (decreased && low < ring[0].1));
         if every_page {
             rbitcoin_log::warn!(
                 "store: every spent.delta generation in the ring sealed spends above tip {tip}; checking every page"
@@ -2353,10 +2369,25 @@ impl SpendPageLog {
                 pages.abandon(start);
             }
         }
+        // The chain tip selects what is stale. The seal stays at a newer
+        // ring tip that is already behind the chain: that gap is what open
+        // replays, and sealing at the chain tip would skip it.
+        let seal_tip = self
+            .lock()
+            .commit
+            .sealed_tip()
+            .map_or(tip, |have| have.min(tip));
+        if pages.is_empty() {
+            // The scan found nothing above `tip`. Drop parked heights in
+            // place. A new generation would fill the ring and make the next
+            // disconnect read every page.
+            self.lower_all_ring_tips(&mut w, seal_tip)?;
+            return Ok(());
+        }
         let plan = Plan {
             pages,
             dir_pages,
-            seal: Seal::Filtered(tip),
+            seal: Seal::Filtered(seal_tip),
             ..Plan::default()
         };
         self.publish(&mut w, plan, &mut CheckpointReport::default())
@@ -3062,6 +3093,95 @@ impl SpendPageLog {
         self.unlink_doomed(w);
         report.unlink_ms = ms_since(t);
         self.pace.notify_room();
+        Ok(())
+    }
+
+    /// Lower the newest ring tip to `tip` without publishing a generation.
+    ///
+    /// The height that entry used to name stays on the ring, so a later
+    /// filter can still see spends sealed there. A one-entry ring gains a
+    /// second entry with the same generation. A longer ring parks that
+    /// height on the previous entry and then lowers the newest. Calling
+    /// again only moves the newest tip.
+    pub(crate) fn lower_sealed_tip(&self, tip: u32) -> Result<(), StoreError> {
+        let mut w = self.writer();
+        self.settle(&mut w)?;
+        let commit = {
+            let mut g = self.lock();
+            if g.sealed_tip.is_some_and(|have| have > tip) {
+                g.sealed_tip = Some(tip);
+            }
+            let mut commit = g.commit.clone();
+            let Some(&(_, old)) = commit.ring.last() else {
+                return Ok(());
+            };
+            if old <= tip {
+                return Ok(());
+            }
+            let n = commit.ring.len();
+            if n == 1 {
+                let generation = commit.ring[0].0;
+                commit.ring.push((generation, tip));
+            } else if commit.ring[n - 1].0 == commit.ring[n - 2].0
+                && commit.ring[n - 1].1 < commit.ring[n - 2].1
+            {
+                commit.ring[n - 1].1 = tip;
+            } else {
+                let old = commit.ring[n - 1].1;
+                if commit.ring[n - 2].1 < old {
+                    commit.ring[n - 2].1 = old;
+                }
+                commit.ring[n - 1].1 = tip;
+            }
+            commit
+        };
+        self.commit_ring_tips(&mut w, commit, tip)
+    }
+
+    /// The filter rewrote nothing. Every ring tip above `tip` falls to it.
+    /// A tip already behind `tip` stays: that is the replay cursor.
+    fn lower_all_ring_tips(&self, w: &mut Writer, tip: u32) -> Result<(), StoreError> {
+        self.settle(w)?;
+        let commit = {
+            let g = self.lock();
+            let mut commit = g.commit.clone();
+            let mut changed = false;
+            for entry in &mut commit.ring {
+                if entry.1 > tip {
+                    entry.1 = tip;
+                    changed = true;
+                }
+            }
+            if !changed {
+                drop(g);
+                self.cap_sealed_tip(tip);
+                return Ok(());
+            }
+            commit
+        };
+        self.commit_ring_tips(w, commit, tip)
+    }
+
+    /// Install `commit` as the ring on disk. Caps the in-process tip at
+    /// `cap_to` and no lower: the ring's newest tip can sit under the chain.
+    fn commit_ring_tips(
+        &self,
+        w: &mut Writer,
+        commit: Commit,
+        cap_to: u32,
+    ) -> Result<(), StoreError> {
+        let landed = self.write_commit(&commit)?;
+        {
+            let mut g = self.lock();
+            g.commit = commit;
+            if g.sealed_tip.is_some_and(|have| have > cap_to) {
+                g.sealed_tip = Some(cap_to);
+            }
+        }
+        if let Some(e) = landed {
+            w.dir_unsynced = true;
+            return Err(e);
+        }
         Ok(())
     }
 

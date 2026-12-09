@@ -2009,3 +2009,62 @@ fn reorg_below_the_ring_replays_the_replacement_spend() {
     assert_eq!(again, 0, "the repaired commit tip covers the marker");
     let _ = dir;
 }
+
+fn commit_generation_and_tip(store: &std::path::Path) -> (u32, Option<u32>) {
+    let raw = std::fs::read(
+        store
+            .join(rbitcoin_store::spend_delta::SPEND_DELTA_DIR)
+            .join(rbitcoin_store::spend_delta::SPEND_DELTA_COMMIT_NAME),
+    )
+    .unwrap();
+    let generation = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+    let ring_len = u32::from_le_bytes(raw[20..24].try_into().unwrap()) as usize;
+    let tip = (ring_len > 0).then(|| {
+        let at = 80 + (ring_len - 1) * 8 + 4;
+        u32::from_le_bytes(raw[at..at + 4].try_into().unwrap())
+    });
+    (generation, tip)
+}
+
+/// More disconnects than the ring holds must not publish a generation each.
+/// That fills the ring and makes every later disconnect read every page.
+#[test]
+fn a_deep_reorg_does_not_publish_a_spend_generation_per_block() {
+    let (dir, q, _params, _ms, h_spend, c1, _block, _tip_time) = sealed_spend_chain();
+    q.store().checkpoint_spend_through(h_spend).unwrap();
+    let store = q.store().path().to_path_buf();
+    let (before, _) = commit_generation_and_tip(&store);
+    let create_fk = q.tx_fk_by_txid(c1.as_byte_array()).unwrap().unwrap();
+    let (off, _) = q.store().tx_spent_range(create_fk).unwrap();
+    let abs = spent_abs(off, 0);
+    // The ring holds eight generations. One past that is the full-page scan.
+    let blocks = 9u32;
+    for _ in 0..blocks {
+        q.disconnect_tip().unwrap();
+    }
+    let now = q.tip_height().unwrap().0;
+    assert_eq!(now, h_spend - blocks);
+    let (after, tip_after) = commit_generation_and_tip(&store);
+    assert_eq!(
+        after, before,
+        "each disconnect published a generation ({before} -> {after})"
+    );
+    assert_eq!(
+        tip_after,
+        Some(now),
+        "the ring tip has to fall with the chain"
+    );
+    let stale = q.store().spend_directory_slot(abs).unwrap();
+    assert!(
+        stale.is_some_and(|slot| slot != [0u8; 8]),
+        "the disconnected spend stays until the next checkpoint, got {stale:?}"
+    );
+    q.store().checkpoint_spend_through(now).unwrap();
+    let cleared = q.store().spend_directory_slot(abs).unwrap();
+    assert_eq!(
+        cleared,
+        Some([0u8; 8]),
+        "the checkpoint drops the spend that left the chain"
+    );
+    let _ = dir;
+}

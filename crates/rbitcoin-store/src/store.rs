@@ -602,11 +602,13 @@ pub fn keep_unspent_vout_subsequence<T>(
 }
 
 /// Note `height` on the pending word. The next spend freeze reads it.
+#[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn note_pending_at_next_spend_freeze(height: u32) {
     SPEND_FREEZE_PENDING.with(|c| c.set(Some(height)));
 }
 
+#[cfg(debug_assertions)]
 fn take_spend_freeze_pending() -> Option<u32> {
     SPEND_FREEZE_PENDING.with(|c| c.replace(None))
 }
@@ -651,6 +653,7 @@ fn note_annotate_pending(word: &std::sync::atomic::AtomicU64, height: u32) -> u6
     })
 }
 
+#[cfg(debug_assertions)]
 std::thread_local! {
     static SPEND_FREEZE_PENDING: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
@@ -2484,6 +2487,10 @@ impl Store {
     ///
     /// A disconnect bumps [`Self::spend_reorg_gen`] before it takes the same
     /// lock. A publish sampled at `gen` writes nothing when that word moved.
+    ///
+    /// The marker write does not read the spend delta. The disconnect
+    /// lowers the newest ring tip on its own, after it releases the utxo
+    /// view.
     #[doc(hidden)]
     pub fn store_spend_marker(
         &self,
@@ -2570,6 +2577,20 @@ impl Store {
             .drop_spends_above(tip, |meta| self.spend_slot_still_live(meta))
     }
 
+    /// The in-process freeze tip falls to the chain. Takes no writer, so
+    /// the caller can do it while it still holds the utxo view.
+    pub fn cap_spend_sealed_tip(&self) {
+        let tip = self.confirmed.tip_height().map_or(0, |h| h.0);
+        self.txs.cap_sealed_tip(tip);
+    }
+
+    /// The newest committed ring tip falls to the chain. No new generation.
+    /// An older ring entry keeps the height this tip used to name.
+    pub fn lower_spend_ring_tip(&self) -> Result<(), StoreError> {
+        let tip = self.confirmed.tip_height().map_or(0, |h| h.0);
+        self.txs.lower_sealed_tip(tip)
+    }
+
     pub fn relax_spend_pace(&self) {
         self.txs.relax_spend_pace();
     }
@@ -2583,16 +2604,25 @@ impl Store {
         let view = &self.utxo_view;
         let confirmed = &self.confirmed;
         let spenders = &self.spenders;
-        let txs = &self.txs;
         let durable =
             crate::spend_durable::SpendDurable::load(self.path())?.map(|m| m.durable_through());
         let reorgs = &self.spend_reorg_gen;
         let filtered = &self.spend_freeze_reorg_gen;
         let annotate_from = &self.spend_annotate_from;
+        // A disconnect leaves the newest ring tip at the chain and an
+        // older entry above it. Drop those spends once, before this
+        // checkpoint can fold them. An unchanged ring returns here
+        // without a new generation.
+        let chain_tip = confirmed.tip_height().map_or(0, |h| h.0);
+        self.txs
+            .drop_spends_above(chain_tip, |meta| self.spend_slot_still_live(meta))?;
+        let txs = &self.txs;
         self.txs.checkpoint_spend_pages(
             |log| {
                 // A test notes a failed annotate here, after this closure
-                // starts and before the cap is read.
+                // starts and before the cap is read. Debug builds only,
+                // same as the commit-rename fault hook.
+                #[cfg(debug_assertions)]
                 if let Some(h) = take_spend_freeze_pending() {
                     let _ = note_annotate_pending(annotate_from, h);
                 }
@@ -2797,8 +2827,9 @@ impl Store {
     /// annotated until its write finishes, so the checkpoint must not publish
     /// the old snapshot over it. The generation bump is what the in-flight
     /// checkpoint observes, including when this datadir has no marker file yet.
-    /// The spend delta is left alone: its checkpoint is the commit's only
-    /// writer, and readers already require a best-chain spender.
+    /// This does not write the spend delta. The caller lowers the newest
+    /// ring tip after it releases the utxo view, and the next checkpoint
+    /// drops committed spends above the chain.
     pub fn clamp_spend_durable(&self) -> Result<(), StoreError> {
         use std::sync::atomic::Ordering;
         self.spend_reorg_gen.fetch_add(1, Ordering::AcqRel);

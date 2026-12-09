@@ -1813,13 +1813,24 @@ impl Query {
                 height.0
             );
         }
-        // After the view. The checkpoint holds the delta writer and then
-        // this view; taking the writer while the view is held deadlocks.
-        // The ring tip has to fall with the chain, or a copy of this
-        // directory paired with a later marker skips replacement spends
-        // at or below the old tip.
+        // Cap before the view drops. A checkpoint waiting on this view
+        // would otherwise freeze the pre-disconnect tip and publish it.
+        // The disk write is after the view: the checkpoint holds the
+        // delta writer and then this view, so taking the writer while
+        // the view is held deadlocks. The newest ring tip has to fall
+        // with the chain, or a copy of this directory paired with a
+        // later marker skips replacement spends at or below the old tip.
+        // A failed write leaves that tip high. The next checkpoint and
+        // open still see it and drop the spends. Failing this disconnect
+        // would drop transactions the reorg caller already read.
+        self.store.cap_spend_sealed_tip();
         drop(_utxo_view);
-        self.store.drop_spends_above_tip()?;
+        if let Err(e) = self.store.lower_spend_ring_tip() {
+            rbitcoin_log::warn!(
+                "spend delta: disconnect at height {} left the ring tip unchanged ({e})",
+                height.0
+            );
+        }
         Ok(())
     }
 

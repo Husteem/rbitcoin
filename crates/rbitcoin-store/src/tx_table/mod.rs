@@ -3171,6 +3171,14 @@ impl TxTable {
         self.spend_pages.drop_spends_above(tip, keep)
     }
 
+    pub(crate) fn cap_sealed_tip(&self, tip: u32) {
+        self.spend_pages.cap_sealed_tip(tip);
+    }
+
+    pub(crate) fn lower_sealed_tip(&self, tip: u32) -> Result<(), StoreError> {
+        self.spend_pages.lower_sealed_tip(tip)
+    }
+
     /// Record one decided spend slot as a delta note. Class A writes no
     /// `spent.body` bytes; a fold is their only writer. A slot past the
     /// published body is refused.
