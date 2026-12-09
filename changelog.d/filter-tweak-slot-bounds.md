@@ -10,6 +10,6 @@ Fixed
   to start, or a record over 32 MiB (Core's `MAX_SIZE`) now fails with
   `Corrupt` before any buffer is sized. A truncate, and the startup fit of
   the last sp_tweaks record, now cut only inside the body and above the
-  records kept before the cut, with a warning when a slot is out of place,
-  and still keep exactly the slots asked for. A truncate that fails halfway
+  records kept before the cut, with a warning when the cut moves off the
+  slot it would use first, and still keep exactly the slots asked for. A truncate that fails halfway
   refuses later writes until a restart fits the pair (#2364).

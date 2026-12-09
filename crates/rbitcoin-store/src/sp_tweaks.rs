@@ -39,7 +39,8 @@ pub enum TrimLast {
     Clean,
     /// Cut body bytes past the record.
     Cut,
-    /// Dropped the record's slot (short or bad length).
+    /// Dropped the record's slot: a short or bad length, or an offset
+    /// outside the body or below the previous record.
     Dropped,
 }
 
