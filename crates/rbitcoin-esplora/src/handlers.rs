@@ -3302,7 +3302,7 @@ pub fn parse_package_maxfeerate(s: Option<String>) -> Result<u64, Response> {
     let v: f64 = s
         .parse()
         .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid maxfeerate").into_response())?;
-    if !v.is_finite() || v < 0.0 {
+    if !(0.0..f64::INFINITY).contains(&v) {
         return Err((StatusCode::BAD_REQUEST, "Invalid maxfeerate").into_response());
     }
     let params = rbitcoin_rpc::methods::RpcParams::positional(vec![Value::Null, json!(v)]);
@@ -3328,7 +3328,7 @@ pub fn parse_maxburnamount_btc(s: Option<String>) -> Result<u64, Response> {
     let v: f64 = s
         .parse()
         .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid maxburnamount").into_response())?;
-    if !v.is_finite() || v < 0.0 {
+    if !(0.0..f64::INFINITY).contains(&v) {
         return Err((StatusCode::BAD_REQUEST, "Invalid maxburnamount").into_response());
     }
     let params =
