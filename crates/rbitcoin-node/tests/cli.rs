@@ -1312,7 +1312,6 @@ fn startup_keep_depth_is_applied_before_the_prune_advance() {
         "{err:?}"
     );
     drop(q);
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// A refused restart must not cut the stem. The sidecar can be on disk
@@ -1480,7 +1479,7 @@ fn startup_without_prune_does_not_cut_an_unfinished_wider_window() {
 /// off is stored and reported, and it does not warn about disk.
 #[test]
 fn startup_warns_about_keep_disk_only_when_prune_is_on() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-keep-warn");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-keep-warn");
     let high = (rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS_WARN + 1).to_string();
     let off = ready_config([
         "rbitcoin-node",
@@ -1517,7 +1516,6 @@ fn startup_warns_about_keep_disk_only_when_prune_is_on() {
         "{logs:?}"
     );
     drop(q);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The sidecar can say nothing was dropped while the witness stem still

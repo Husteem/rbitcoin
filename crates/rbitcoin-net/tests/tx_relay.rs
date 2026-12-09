@@ -70,7 +70,6 @@ fn recent_rejects_roll_instead_of_refusing() {
     assert!(!hub.try_recent_reject(&w(0)), "the oldest reject rolls out");
     assert!(hub.try_recent_reject(&w(1)));
     assert!(hub.try_recent_reject(&w(cap)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -8815,7 +8814,6 @@ async fn inv_bucket_caps_a_burst_and_outbound_drains_faster() {
     let (_, outbound) = mp.take_released_invs(InvDirection::Outbound, out_cursor, usize::MAX);
     assert_eq!(inbound.len(), 98, "14 tx/s * 7 s from the -70 floor");
     assert_eq!(outbound.len(), 210, "35 tx/s * 7 s drains the rest faster");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A released tx that confirmed before a slow session read it is dropped from
@@ -9814,5 +9812,4 @@ fn chain_tip_ctx_misses_cache_on_a_same_height_reorg() {
     let again = mp.chain_tip_ctx();
     assert_eq!(again.height, second.height);
     assert_eq!(again.mtp, second.mtp);
-    let _ = std::fs::remove_dir_all(dir);
 }

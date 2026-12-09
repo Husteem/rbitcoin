@@ -2299,7 +2299,7 @@ fn enter_tip_mode_waits_for_an_in_flight_sh_rebuild() {
         TipEntryWaits,
         TipEntryDone(bool),
     }
-    let (dir, q, key) = degraded_heavy_query("tip-owner");
+    let (_dir, q, key) = degraded_heavy_query("tip-owner");
     let (tx, rx) = mpsc::channel::<Ev>();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let rebuild = {
@@ -2351,7 +2351,6 @@ fn enter_tip_mode_waits_for_an_in_flight_sh_rebuild() {
         before + 1,
         "the head still takes appends"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A degraded index at tip entry is the supervisor's to rebuild: tip entry
@@ -2359,7 +2358,7 @@ fn enter_tip_mode_waits_for_an_in_flight_sh_rebuild() {
 /// rebuild a second entry sees a ready head.
 #[test]
 fn enter_tip_mode_leaves_a_degraded_index_to_the_supervisor() {
-    let (dir, q, _key) = degraded_heavy_query("tip-degraded");
+    let (_dir, q, _key) = degraded_heavy_query("tip-degraded");
     let gates = enter_tip_mode(&q, None, true);
     assert!(gates.tip_follow_ready);
     assert!(!gates.sh_tip_ready, "address routes stay closed");
@@ -2370,19 +2369,17 @@ fn enter_tip_mode_leaves_a_degraded_index_to_the_supervisor() {
     assert!(!q.index_mode().unwrap().is_direct());
     assert!(q.rebuild_sh_if_degraded(None).unwrap());
     assert!(enter_tip_mode(&q, None, true).sh_tip_ready);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The wait for the build owner ends at shutdown.
 #[test]
 fn enter_tip_mode_cancel_ends_the_wait_for_the_build_owner() {
-    let (dir, q, _key) = degraded_heavy_query("tip-cancel-owner");
+    let (_dir, q, _key) = degraded_heavy_query("tip-cancel-owner");
     let _owner = q.sh_build_acquire(None).unwrap();
     let cancel = Arc::new(AtomicBool::new(true));
     let gates = enter_tip_mode(&q, Some(cancel), true);
     assert!(gates.tip_follow_ready);
     assert!(!gates.sh_tip_ready);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Cancel before any extract file exists must not tell the operator to

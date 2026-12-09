@@ -26,7 +26,7 @@ fn pin(id: u64) -> CreatePin {
 
 #[test]
 fn skeleton_hit_skips_leftover_head() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let mut txid = [0u8; 32];
     txid[0] = 0x11;
     let mut ids = IdMap::default();
@@ -45,12 +45,11 @@ fn skeleton_hit_skips_leftover_head() {
     assert_eq!(st.resolved.get(&txid), Some(&Fk(7)));
     assert_eq!(st.idents.get(&7).and_then(|e| e.body), Some((10, 20)));
     assert_eq!(st.idents.get(&7).and_then(|e| e.spent), Some((30, 40)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn inflight_hit_without_skeleton() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let p = pin(42);
     let mut inflight = InFlight::new();
     inflight.note_pins([(Fk(42), &p)], Some(1));
@@ -59,25 +58,23 @@ fn inflight_hit_without_skeleton() {
         stamp_external_parents(q.store(), &[txid], &inflight, None, q.confirm_stats()).unwrap();
     assert_eq!(st.head_need_n, 0);
     assert_eq!(st.resolved.get(&txid), Some(&Fk(42)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn null_txid_is_skipped() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let empty = InFlight::new();
     let st =
         stamp_external_parents(q.store(), &[[0u8; 32]], &empty, None, q.confirm_stats()).unwrap();
     assert!(st.resolved.is_empty());
     assert_eq!(st.head_need_n, 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// IBD skeleton miss + InFlight pin + loc on disk: load does not loc-by-fk.
 /// Spent stays unset for write TLS / `CreatePin::set_loc` (mainnet 133433).
 #[test]
 fn inflight_hit_skeleton_miss_leaves_spent_unset_despite_disk_loc() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let p = pin(1);
     let txid = p.tx().txid;
     let fks = q
@@ -118,12 +115,11 @@ fn inflight_hit_skeleton_miss_leaves_spent_unset_despite_disk_loc() {
     assert_eq!(ident.spent, None, "IBD stamp must not loc-by-fk");
     assert_eq!(ident.body, None);
     assert_eq!(ident.n_out, None);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn inflight_hit_uses_pin_loc_without_disk() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let p = pin(1);
     let txid = p.tx().txid;
     let fks = q
@@ -171,12 +167,11 @@ fn inflight_hit_uses_pin_loc_without_disk() {
     assert_eq!(ident.spent, Some(pair.spent));
     assert_eq!(ident.body, Some(pair.txout));
     assert_eq!(ident.n_out, Some(pair.n_out));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn inflight_hit_skeleton_miss_body_without_loc_count_leaves_spent_unset() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let p = pin(1);
     let txid = p.tx().txid;
     let fks = q
@@ -215,12 +210,11 @@ fn inflight_hit_skeleton_miss_body_without_loc_count_leaves_spent_unset() {
     let ident = st.idents.get(&1).expect("inflight ident");
     assert!(ident.pin.is_some());
     assert_eq!(ident.spent, None);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn inflight_hit_skeleton_miss_without_loc_leaves_spent_unset() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let p = pin(42);
     let mut inflight = InFlight::new();
     inflight.note_pins([(Fk(42), &p)], Some(1));
@@ -238,12 +232,11 @@ fn inflight_hit_skeleton_miss_without_loc_leaves_spent_unset() {
     assert!(ident.pin.is_some());
     assert_eq!(ident.spent, None);
     assert_eq!(ident.body, None);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn inflight_hit_adopts_skeleton_loc() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let p = pin(42);
     let mut inflight = InFlight::new();
     inflight.note_pins([(Fk(42), &p)], Some(1));
@@ -273,7 +266,6 @@ fn inflight_hit_adopts_skeleton_loc() {
     assert_eq!(ident.body, Some((10, 20)));
     assert_eq!(ident.spent, Some((30, 40)));
     assert_eq!(ident.n_out, Some(1));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// IBD: a key in neither in-flight nor the skeleton is read from `tx.head`.
@@ -285,7 +277,7 @@ fn skeleton_miss_binds_only_what_tx_head_holds() {
     use bitcoin::hashes::Hash;
     use rbitcoin_consensus::{ChainParams, Milestone};
     use rbitcoin_primitives::Height;
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     rbitcoin_query::accept_and_connect_block(
@@ -334,13 +326,12 @@ fn skeleton_miss_binds_only_what_tx_head_holds() {
     .unwrap_err();
     let msg = format!("{err}");
     assert!(msg.contains("parent create_fk unresolved"), "got: {msg}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Loc fill runs when any range is missing. `&&` would skip a body-only hole.
 #[test]
 fn fill_missing_parent_ranges_fills_a_body_hole() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let p = pin(1);
     let txid = p.tx().txid;
     let fks = q
@@ -370,7 +361,6 @@ fn fill_missing_parent_ranges_fills_a_body_hole() {
     fill_missing_parent_ranges(q.store(), &InFlight::new(), &mut idents).unwrap();
     let got = idents.get(&id).expect("ident");
     assert!(got.body.is_some(), "body hole must be filled from loc");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn put_one_pin(q: &rbitcoin_query::Query, id: u64) -> u64 {
@@ -400,7 +390,7 @@ fn put_one_pin(q: &rbitcoin_query::Query, id: u64) -> u64 {
 /// that field unset.
 #[test]
 fn fill_missing_parent_ranges_fills_spent_or_n_out_holes() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let spent_id = put_one_pin(&q, 2);
     let n_out_id = put_one_pin(&q, 3);
     let mut idents = U64Map::default();
@@ -436,5 +426,4 @@ fn fill_missing_parent_ranges_fills_spent_or_n_out_holes() {
         idents.get(&n_out_id).expect("n_out").n_out.is_some(),
         "n_out hole must be filled from loc"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }

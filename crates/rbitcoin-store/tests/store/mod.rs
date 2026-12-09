@@ -102,7 +102,6 @@ fn spindle_wait_blocks_only_while_datadir_hdd_is_held() {
             }
         });
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -114,7 +113,6 @@ fn open_tiny_reopen_still_works() {
     }
     let s = Store::open_tiny(&dir).unwrap();
     drop(s);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -174,7 +172,6 @@ fn occupied_schema23_header_body_opens_as_24() {
     drop(s);
     let meta = std::fs::read(dir.join("meta")).unwrap();
     assert_eq!(u16::from_le_bytes([meta[4], meta[5]]), SCHEMA_VERSION);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -197,7 +194,6 @@ fn open_refuses_shared_file_scripthash_body() {
         Err(other) => panic!("expected INDEX_REFUSE_SHARED_SH_BODY, got {other}"),
     }
     assert!(dir.join("txout.body").exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -235,7 +231,6 @@ fn open_refuses_pack8_paged_mode_10() {
         Err(other) => panic!("expected INDEX_REFUSE_PAGED_SH, got {other}"),
     }
     assert!(dir.join("txout.body").exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -386,7 +381,6 @@ fn coinbase_fk_at_heights_matches_first_tx() {
     assert!(!map.contains_key(&1)); // no confirmed height 1
     assert!(!map.contains_key(&99));
     assert_ne!(map.get(&0).copied().unwrap(), fks[1]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[allow(clippy::cognitive_complexity)] // one fixture, many error arms
@@ -678,10 +672,7 @@ fn store_create_open_archive_spend_and_meta_errors() {
             Err(StoreError::Corrupt(m)) => assert_eq!(m, "meta too short"),
             other => panic!("short meta: {other:?}"),
         }
-        let _ = std::fs::remove_dir_all(&bad);
     }
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&dir2);
 }
 
 #[test]
@@ -726,7 +717,6 @@ fn open_refuses_a_legacy_generation_ahead_sidecar() {
         Err(other) => panic!("header.head.g1.ahead: {other}"),
     }
     assert!(ahead.is_file(), "header.head.g1.ahead must stay");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A header row on disk that `header.head` does not name is the crash after
@@ -764,7 +754,6 @@ fn open_indexes_header_rows_the_head_does_not_name() {
     assert_eq!(s.put_header(&late).unwrap(), Fk(2));
     assert_eq!(s.header_count(), 2, "a second row for one hash");
     drop(s);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The schema-24 header conversion writes a temp file and renames it. It
@@ -796,7 +785,6 @@ fn v24_header_conversion_publishes_no_mark() {
         !dir.join("guard").exists(),
         "the conversion armed a mark over its temp file"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A store with no chain yet but with a guard mark is not an incomplete
@@ -815,7 +803,6 @@ fn an_unreadable_mark_is_not_an_incomplete_creation() {
         "an unreadable mark was replaced as an incomplete creation"
     );
     assert!(dir.join("guard/class_c").is_file());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A crash during the very first header append can leave that row on disk
@@ -828,7 +815,6 @@ fn open_indexes_a_first_header_row_the_head_does_not_name() {
     let s = Store::open_tiny(&dir).expect("the first unindexed row was refused");
     assert_first_header_row_indexed(&s, &first);
     drop(s);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An open that stops after it reads the flag and before the head names the
@@ -854,7 +840,6 @@ fn open_keeps_the_header_body_mark_until_the_head_names_the_row() {
     assert!(!dir
         .join(rbitcoin_store::page_guard::HEADER_BODY_MARK)
         .exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An empty store with one first header row durable in `header.body`, its
@@ -912,7 +897,6 @@ fn open_marks_scripthash_dirty_on_a_corrupt_sh_mark() {
         .join(rbitcoin_store::scripthash::SH_REBUILD_NAME)
         .exists());
     assert!(!dir.join("guard/sh-ovf").exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A crash inside a scripthash write can leave bytes the index open cannot
@@ -941,7 +925,6 @@ fn open_rebuilds_a_dirty_scripthash_index_it_cannot_decode() {
     assert!(dir
         .join(rbitcoin_store::scripthash::SH_REBUILD_NAME)
         .is_file());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A torn first sector fails the scripthash open with `BadMagic`, not
@@ -966,7 +949,6 @@ fn open_rebuilds_a_dirty_scripthash_index_with_torn_magic() {
     assert!(dir
         .join(rbitcoin_store::scripthash::SH_REBUILD_NAME)
         .is_file());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A corrupt sh mark beside a torn scripthash alloc header still opens. The
@@ -994,7 +976,6 @@ fn open_rebuilds_scripthash_on_a_corrupt_sh_mark_and_a_torn_body() {
     assert!(dir
         .join(rbitcoin_store::scripthash::SH_REBUILD_NAME)
         .is_file());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Meta 31 beside a 96-byte `header.body` is not a schema-24 store. Only
@@ -1103,7 +1084,6 @@ fn open_schema24_occupied_creates_zero_txstat() {
     drop(s);
     assert_eq!(read_store_meta_ver(&dir), SCHEMA_VERSION);
     assert!(dir.join("txstat.body").is_file());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn poke_logical_len(path: &Path, logical: u64) {
@@ -1126,7 +1106,6 @@ fn schema_27_rewrites_meta_so_an_older_build_refuses() {
     let s = Store::open_tiny(&dir).unwrap();
     drop(s);
     assert_eq!(read_store_meta_ver(&dir), SCHEMA_VERSION);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Every `RBT1` stamp under `dir`, as (file, offset, version).
@@ -1185,7 +1164,6 @@ fn plain_open_of_meta_30_rewrites_meta_to_31() {
     drop(Store::open_tiny(&dir).unwrap());
     assert_eq!(read_store_meta_ver(&dir), SCHEMA_VERSION);
     assert_eq!(SCHEMA_VERSION, 31);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Open moves a schema-30 `meta` to 31 before anything else it writes, so
@@ -1204,7 +1182,6 @@ fn open_of_meta_30_writes_31_before_a_later_failure() {
     std::fs::write(&delta, b"x").unwrap();
     assert!(Store::open_tiny(&dir).is_err());
     assert_eq!(read_store_meta_ver(&dir), SCHEMA_VERSION);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A 26 datadir whose witness locator is already the finished cut must open,
@@ -1242,7 +1219,6 @@ fn pruned_schema_26_rewrites_meta_before_the_creates_are_read() {
         synced.iter().any(|p| p == dir.path()),
         "the meta rewrite must be durable before the witness cut; synced {synced:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1256,7 +1232,6 @@ fn check_meta_refuses_schema_past_this_binary() {
         check_meta(&dir),
         Err(StoreError::BadSchema(v)) if v == SCHEMA_VERSION + 1
     ));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn write_store_meta_ver(dir: &Path, ver: u16) {
@@ -1292,7 +1267,6 @@ fn open_schema_before_22_refuses_wipe_and_ibd() {
             ver,
             "meta {ver} must not rewrite"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1363,7 +1337,6 @@ fn put_full_fat_txout_past_u16_strides() {
     let s = Store::open_tiny(&dir).unwrap();
     let (_tx, _ins, outs) = s.get_tx_full(fk).unwrap();
     assert_eq!(outs[0].script.len(), 524_288);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1389,7 +1362,6 @@ fn open_schema22_occupied_rewrites_create_ovf_12_to_16() {
     drop(s);
     assert_eq!(read_store_meta_ver(&dir), SCHEMA_VERSION);
     assert_eq!(ovf_data_len(&dir), 16);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1412,7 +1384,6 @@ fn put_full_and_seqsigwit_prevouts_at() {
     assert_eq!(m.input_count, 1);
     assert_eq!(prevs.len(), 1);
     assert!(s.tx_seqsigwit_range(fk).unwrap().1 > 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1439,8 +1410,6 @@ fn open_unlinks_scripthash_run_leftovers_and_keeps_seal() {
     }
     assert!(!dir2.join("scripthash.runs").exists());
     Store::open_tiny(&dir2).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&dir2);
 }
 
 #[test]
@@ -1460,7 +1429,6 @@ fn open_fails_when_scripthash_runs_cannot_be_read() {
         msg.contains("scripthash.runs"),
         "open must fail when leftovers cannot be read: {msg}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1592,7 +1560,6 @@ fn class_a_v17_roundtrip_templates() {
     let s2 = Store::open_tiny(&dir).unwrap();
     let (_, outs) = s2.get_tx_meta_and_outputs(fks[1]).unwrap();
     assert_eq!(outs[0].script, p2tr);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Mid-barrier kill: pre-tip flush only must not advance durable tip.
@@ -1650,7 +1617,6 @@ fn class_c_barrier_pre_tip_only_does_not_advance_tip() {
     assert!(!s.is_confirmed_strong(Fk(2)).unwrap());
     assert!(!s.is_confirmed_strong(Fk(3)).unwrap());
     assert!(s.is_confirmed_strong(Fk(1)).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Full barrier: tip + strong both durable; reopen matches.
@@ -1690,7 +1656,6 @@ fn class_c_barrier_full_flush_reopen_tip_with_strong() {
     assert!(s.is_confirmed_strong(Fk(2)).unwrap());
     assert!(s.is_confirmed_strong(Fk(3)).unwrap());
     assert_eq!(s.repair_class_c_above_tip().unwrap(), 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// RPC TipOnly misses write-behind until drain. Confirm leftover is load-owned.
@@ -1720,7 +1685,6 @@ fn get_fk_by_txid_tip_hits_pending_before_head_drain() {
     );
     assert_eq!(s.txs.head_drain_pending().unwrap(), 1);
     assert_eq!(s.get_fk_by_txid_tip(&[0x51; 32]).unwrap(), Some(fks[0]));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `confirmed.set` publishes tip HWM; fence stays at the last extend.
@@ -1761,7 +1725,6 @@ fn fence_tip_height_lags_unextended_confirmed() {
     s.height_fence_extend(Height(1), Fk(2)).unwrap();
     assert_eq!(s.fence_tip_height(), Some(1));
     assert_eq!(s.tx_height_get(Fk(2)).unwrap(), Some(1));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Confirmed tip + missing `header_txs` range: extend must not return `Ok`
@@ -1795,7 +1758,6 @@ fn height_fence_extend_missing_header_txs_is_not_ok_hole() {
         "must not invent a connected height"
     );
     assert_eq!(s.fence_tip_height(), Some(0));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Unknown prev_txid: no probe cands → leftover miss is `head`, not body/idx.
@@ -1809,7 +1771,6 @@ fn tiponly_unknown_txid_miss_on_head() {
     let (on, cands) = rbitcoin_store::head_resolve_stats::take_leftover_miss().expect("classified");
     assert_eq!(on, LeftoverMissOn::Head);
     assert_eq!(cands, 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Head + txid.body exist, no fence run → TipOnly leftover miss is `fence`.
@@ -1843,7 +1804,6 @@ fn tiponly_unconnected_identity_miss_on_fence() {
         cands >= 1,
         "open-head probe must have produced the create fk"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Same-page foreigner: leftover TipOnly miss is `body`, and the shipped
@@ -1928,7 +1888,6 @@ fn tiponly_same_page_foreigner_records_probe_diag() {
             .map(|c| (c.abs_fk, c.body_match))
             .collect::<Vec<_>>()
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Open `tx.head` page is `page_base_for_txid(mix_txid(txid))`, not raw txid.
@@ -1955,7 +1914,6 @@ fn open_head_page_uses_mix_txid_not_raw() {
         }
     }
     assert!(found, "need a txid whose mix moves the open-head page");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Lookup / BQ-ahead also use TipOnly `get_fk_by_txid_batch`. A miss there
@@ -1975,7 +1933,6 @@ fn tiponly_resolve_miss_does_not_dump_probe_diag() {
         !logs.iter().any(|(_, l)| l.contains("leftover probe diag")),
         "resolve TipOnly miss must not log a hop dump: {logs:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Kill after the tip shrink, before unstrong, is repairable.
@@ -2029,7 +1986,6 @@ fn class_c_disconnect_tip_first_mid_barrier_is_repairable() {
     );
     assert!(s.is_confirmed_strong(Fk(1)).unwrap());
     assert!(!s.is_confirmed_strong(Fk(2)).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Full disconnect barrier sequence (tip shrink → unstrong/height → flush).
@@ -2076,7 +2032,6 @@ fn class_c_disconnect_full_sequence_reopen_clean() {
     assert!(!s.strong_tx.is_strong(Fk(2)).unwrap());
     assert_eq!(s.tx_height_get(Fk(2)).unwrap(), None);
     assert_eq!(s.repair_class_c_above_tip().unwrap(), 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2114,7 +2069,6 @@ fn orphan_class_c_at_tip_height_not_confirmed_strong_and_repairable() {
     assert_eq!(s.tx_height_get(Fk(3)).unwrap(), None);
     assert!(s.is_confirmed_strong(Fk(1)).unwrap());
     assert_eq!(s.repair_class_c_above_tip().unwrap(), 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// No tip → repair is a no-op; gapped orphans clear as separate runs.
@@ -2166,7 +2120,6 @@ fn repair_class_c_above_tip_empty_tip_and_gapped_orphans() {
         assert_eq!(s.repair_class_c_above_tip().unwrap(), 1);
         assert!(!s.strong_tx.is_strong(Fk(20)).unwrap());
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Upgrade open paths: missing optional tables recreated; unspent without range.
@@ -2207,7 +2160,6 @@ fn store_open_upgrade_missing_tables_and_unspent_no_range() {
         assert_eq!(s.repair_class_c_above_tip().unwrap(), 0);
         drop(s);
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2249,7 +2201,6 @@ fn unspent_create_vouts_batch_matches_serial() {
         ),
         "missing create is the spent_range error, not a metas error: {err:?} vs {range_err:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2365,7 +2316,6 @@ fn resolve_txid_prefers_connected_over_newer_unconnected() {
         spender,
         "spenders walk the connected create"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Connected sibling in a **cold** sealed age must beat a newer unconnected
@@ -2605,7 +2555,6 @@ fn create_does_not_write_archive_epoch() {
     assert!(!dir.join("sp_tweaks.idx").is_file());
     assert!(!dir.join("sp_tweaks.body").is_file());
     drop(s);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2646,7 +2595,6 @@ fn create_does_not_write_tx_height_and_fence_has_reorg_holes() {
     assert!(!dir.join("tx_height.body").exists());
     assert_eq!(s.tx_height_get(Fk(5)).unwrap(), None);
     assert_eq!(s.tx_height_get(Fk(6)).unwrap(), Some(1));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2659,7 +2607,6 @@ fn open_renames_legacy_inwit_stem() {
     assert!(dir.join("seqsigwit.body").is_file());
     assert!(dir.join("seqsigwit.loc").is_file());
     assert!(!dir.join("inwit.body").exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2673,7 +2620,6 @@ fn open_renames_legacy_inputs_stem() {
     assert!(dir.join("input.loc").is_file());
     assert!(dir.join("input.body").is_file());
     assert!(!dir.join("inputs.loc").exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2703,7 +2649,6 @@ fn split_create_puts_seqsigwit_only_on_cold() {
     let cold_n = dir_file_bytes(&cold);
     assert!(hot_n > 0 && cold_n > 0);
     assert_eq!(s.datadir_bytes(), hot_n.saturating_add(cold_n));
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -2720,7 +2665,6 @@ fn split_open_without_cold_flag_refuses_reloc() {
             assert!(msg.contains(SEQSIGWIT_RELOC_NAME), "{msg}");
         }
     }
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -2740,7 +2684,6 @@ fn seqsigwit_one_filename_is_present() {
         std::fs::write(dir.join(name), []).unwrap();
     }
     assert!(seqsigwit_files_present(&dir));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2758,7 +2701,6 @@ fn split_refuses_seqsigwit_left_in_hot() {
             assert!(msg.contains("seqsigwit.loc"), "{msg}");
         }
     }
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -2776,7 +2718,6 @@ fn split_refuses_seqsigwit_in_both_dirs() {
             assert!(msg.contains("both"), "{msg}");
         }
     }
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -2795,7 +2736,6 @@ fn split_refuses_blockfilter_left_in_hot() {
             assert!(msg.contains(cold.to_str().unwrap()), "{msg}");
         }
     }
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -2814,7 +2754,6 @@ fn split_refuses_sp_tweaks_in_both_dirs() {
             assert!(msg.contains("both"), "{msg}");
         }
     }
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -2840,7 +2779,6 @@ fn split_roundtrip_create_fk_and_seqsigwit_range() {
     let range = s.tx_seqsigwit_range(fks[0]).unwrap();
     assert!(range.1 > 0);
     assert!(!hot.join("seqsigwit.body").exists());
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// One output of a wide transaction is read without decoding its siblings:
@@ -2880,7 +2818,6 @@ fn get_tx_outputs_at_decodes_only_the_requested_outputs() {
         s.get_tx_outputs_at(fk, &[1_000]).unwrap().is_empty(),
         "a vout past the output count is left out"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A two-output row whose second output's kind byte says `OP_RETURN_PUSH`
@@ -2925,7 +2862,6 @@ fn get_tx_outputs_at_rejects_a_corrupt_sibling_output() {
         matches!(s.get_tx_outputs_at(fk, &[0]), Err(StoreError::Corrupt(_))),
         "the single-output read rejects the row too"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A read of only past-end vouts decodes nothing but still walks the row,
@@ -2939,7 +2875,6 @@ fn get_tx_outputs_at_past_end_read_still_rejects_a_corrupt_row() {
         matches!(s.get_tx_outputs_at(fk, &[2]), Err(StoreError::Corrupt(_))),
         "a past-end read of a corrupt row is corrupt, not empty"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn shard_mphf_val(head: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -2994,7 +2929,6 @@ fn missing_meta_with_guard_mark_is_kept() {
         b"mark"
     );
     assert!(!dir.join("meta").exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A `guard` that cannot be listed may hold a mark. Open must return that
@@ -3013,7 +2947,6 @@ fn missing_meta_with_an_unlistable_guard_is_kept() {
         b"not a directory"
     );
     assert!(!dir.join("meta").exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3081,7 +3014,6 @@ fn kill_first_start_interrupted_creation_reopens_empty_chain() {
     drop(s);
     let s = Store::open_or_create_layout(StoreLayout::tiny(&hot).with_cold_dir(&cold)).unwrap();
     assert!(s.tip_height().is_none());
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A finished empty store whose table is unreadable is not an incomplete
@@ -3109,7 +3041,6 @@ fn kill_first_start_unreadable_empty_store_is_not_replaced() {
     assert!(secret.is_file());
     assert!(confirmed.is_file());
     std::fs::set_permissions(&confirmed, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let _ = std::fs::remove_dir_all(&locked);
 }
 
 /// Hot meta and hot chain bodies are gone. The cold directory already holds
@@ -3153,7 +3084,6 @@ fn kill_first_start_cold_chain_without_hot_meta_is_kept() {
     }
     assert_eq!(std::fs::read(&seq_path).unwrap(), seq_bytes);
     assert!(hot_chain.join("store.secret").is_file());
-    let _ = std::fs::remove_dir_all(&chained);
 }
 
 /// Every chain body fails to open, and each file is still one small create.
@@ -3218,7 +3148,6 @@ fn kill_first_start_torn_small_chain_bodies_stay() {
     }
     assert!(dir.join("meta").is_file());
     assert!(dir.join("store.secret").is_file());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Empty-create slack is zeros past the header. A torn magic on that file
@@ -3243,7 +3172,6 @@ fn kill_first_start_torn_empty_txid_still_reopens() {
     let s = Store::open_or_create_tiny(&dir).unwrap();
     assert_eq!(s.header_count(), 0);
     drop(s);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `txid.body` fails to open, but `txout.body` already has a create.
@@ -3276,7 +3204,6 @@ fn kill_first_start_torn_txid_keeps_txout() {
         opened.is_err(),
         "a torn txid beside a published txout is not a fresh empty chain"
     );
-    let _ = std::fs::remove_dir_all(&torn_txid);
 }
 
 #[test]
@@ -3320,7 +3247,6 @@ fn kill_first_start_leftover_oa_without_flag_opens_and_with_flag_materializes() 
     assert_eq!(s.get_tx_full(fk).unwrap().0.txid, txid);
     assert_eq!(std::fs::read(dir.join("txid.body")).unwrap(), txid_bytes);
     assert!(!s.scripthash.entries(&sh).unwrap().is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3362,7 +3288,6 @@ fn kill_first_start_finished_index_survives_reopen() {
     assert_eq!(std::fs::read(&mphf_path).unwrap(), mphf);
     assert_eq!(std::fs::read(&val_path).unwrap(), val);
     assert_eq!(s.get_tx_full(fk).unwrap().0.txid, txid);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Neighborhood of store fence / unsynced-head / prune / seqsigwit-present cells.

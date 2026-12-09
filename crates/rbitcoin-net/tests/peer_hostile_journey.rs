@@ -534,7 +534,7 @@ async fn hostile_peer_session() {
     use bitcoin::block::Header;
     use bitcoin::p2p::message_compact_blocks::CmpctBlock;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("hostile-session");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("hostile-session");
     hub.ensure_genesis().unwrap();
     hub.confirm_empty_regtest(200)
         .unwrap();
@@ -770,7 +770,6 @@ async fn hostile_peer_session() {
 
     hostile_addr_relay(&peers, &peer, &ver, &mut follow).await;
 
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// True once the node answers `nonce`. False when the session closes first.
@@ -1902,7 +1901,7 @@ async fn cap_already_stored_tip_frees_no_slot() {
 /// every ctrl-decode permit held it still finishes.
 #[test]
 fn empty_headers_takes_no_header_permit() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("empty-headers");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("empty-headers");
     let hub = rbitcoin_net::ChainHub::into_arc(hub);
     hub.ensure_genesis().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
@@ -1936,7 +1935,6 @@ fn empty_headers_takes_no_header_permit() {
             drop(held);
         });
     assert!(!peer.is_awaiting_headers());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Core `ProcessAddrs` relays an `addrv2` only when the incoming message

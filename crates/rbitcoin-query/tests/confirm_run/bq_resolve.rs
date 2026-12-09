@@ -254,7 +254,7 @@ fn push_resolve_keys_dedups_same_prev_txid() {
 
 #[test]
 fn same_wave_create_is_not_tiponly_need() {
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -295,7 +295,6 @@ fn same_wave_create_is_not_tiponly_need() {
         wave.items[1].2.spend_keys.contains(&h1),
         "h=2 spend_keys must name the same-wave parent so load stamp can in-flight bind"
     );
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Block 1 went to load in an earlier wave and is not connected. Load holds
@@ -303,7 +302,7 @@ fn same_wave_create_is_not_tiponly_need() {
 /// `tx.head`.
 #[test]
 fn earlier_wave_create_above_the_snapshot_is_not_tiponly_need() {
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let (_b1, parent) = queue_parent_and_child(&q, &params);
     let mut undrained = UndrainedCreates::default();
@@ -323,14 +322,13 @@ fn earlier_wave_create_above_the_snapshot_is_not_tiponly_need() {
         second.items[0].2.spend_keys.contains(&parent),
         "spend_keys still name the parent so load can bind it in-flight"
     );
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Once the drain and the fence have passed block 1, load may have dropped
 /// its pack: the wave reads the parent from `tx.head` again.
 #[test]
 fn create_the_snapshot_has_passed_is_tiponly_need_again() {
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let (b1, parent) = queue_parent_and_child(&q, &params);
     let mut undrained = UndrainedCreates::default();
@@ -345,14 +343,13 @@ fn create_the_snapshot_has_passed_is_tiponly_need_again() {
     assert_eq!(second.stats.hits, 1);
     assert_eq!(second.stats.undrained_skip, 0);
     assert!(second.parent_ids.get(&parent).is_some());
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// A re-arm makes load drop every in-flight pack, so the next wave reads
 /// every parent again.
 #[test]
 fn rearm_makes_the_next_wave_read_every_parent() {
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let (_b1, parent) = queue_parent_and_child(&q, &params);
     let mut undrained = UndrainedCreates::default();
@@ -368,14 +365,13 @@ fn rearm_makes_the_next_wave_read_every_parent() {
     );
     assert_eq!(second.stats.hits, 0, "block 1 is not connected");
     assert!(second.parent_ids.get(&parent).is_none());
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Rows a wave decoded but did not send are selected again, and their
 /// creates are still this wave's own.
 #[test]
 fn unsent_heights_walked_again_are_still_the_waves_own_creates() {
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let (_b1, _parent) = queue_parent_and_child(&q, &params);
     let mut undrained = UndrainedCreates::default();
@@ -385,7 +381,6 @@ fn unsent_heights_walked_again_are_still_the_waves_own_creates() {
     let again = resolve_wave_with(&q, &params, Milestone::NONE, &[1, 2], &mut undrained);
     assert_eq!(again.items.len(), 2);
     assert_eq!(again.stats.keys, 0, "the parent is this wave's own create");
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// The table never grows. A create that finds its bucket full overwrites
@@ -448,7 +443,7 @@ fn a_skipped_parent_binds_from_in_flight_or_not_at_all() {
     };
     use std::sync::Arc;
 
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let (b1, parent) = queue_parent_and_child(&q, &params);
     let mut undrained = UndrainedCreates::default();
@@ -517,7 +512,6 @@ fn a_skipped_parent_binds_from_in_flight_or_not_at_all() {
             stamp.resolved.get(&parent)
         ),
     }
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Hashes every txid to one value, so all of them share one bucket and one
@@ -552,7 +546,7 @@ fn a_forced_tag_collision_reads_the_parent_from_tx_head_and_warns() {
     use rbitcoin_query::{confirm_wire_lookup_stamp, InFlight, WireLoadPipeline};
     use std::sync::Arc;
 
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -654,7 +648,6 @@ fn a_forced_tag_collision_reads_the_parent_from_tx_head_and_warns() {
     rbitcoin_query::archive::stamp_wire_plan_txstat(&q, &mut plan).unwrap();
     q.archive_commit_plan(plan).unwrap();
     assert!(stamp().plan.is_none(), "block 2's body is archived");
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// A height decoded again replaces that height and every height above it.
@@ -792,7 +785,7 @@ fn undrained_set_cost_per_block() {
 
 #[test]
 fn bq_resolve_wave_attaches_tiponly_hits_multi_height() {
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -848,12 +841,11 @@ fn bq_resolve_wave_attaches_tiponly_hits_multi_height() {
         "a legacy spend stores no bip143 midstates"
     );
     assert_eq!(spend_pre.txid, b1.txdata[1].compute_txid().to_byte_array());
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
 fn bq_resolve_wave_connect_precompute_omits_midstates() {
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -874,12 +866,11 @@ fn bq_resolve_wave_connect_precompute_omits_midstates() {
     assert_eq!(spend_pre.sha_prevouts(), None);
     assert_eq!(spend_pre.sha_sequences(), None);
     assert_eq!(spend_pre.sha_outputs(), None);
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
 fn resolve_wave_takes_nine_tiny_heights() {
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -905,7 +896,6 @@ fn resolve_wave_takes_nine_tiny_heights() {
         "take after send dequeues the BQ row"
     );
     assert!(q.block_queue_resolved(1).is_none());
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
@@ -1007,7 +997,7 @@ fn hold_partial_table() {
 
 #[test]
 fn fat_bq_holds_short_unresolved_tail() {
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -1047,12 +1037,11 @@ fn fat_bq_holds_short_unresolved_tail() {
     let st = resolve_and_take(&q, &params, &[8]);
     assert_eq!(st.heights, 1, "unknown window must allow a short wave");
     assert!(!q.block_queue_has_height(8));
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
 fn fat_bq_emits_short_wave_when_gap_is_at_load_frontier() {
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -1076,12 +1065,11 @@ fn fat_bq_emits_short_wave_when_gap_is_at_load_frontier() {
         "unresolved height in the first half of the soft window must emit"
     );
     assert!(!q.block_queue_has_height(1));
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
 fn tip_block_emits_under_min_inputs_while_bq_filling() {
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -1104,12 +1092,11 @@ fn tip_block_emits_under_min_inputs_while_bq_filling() {
     );
     assert!(!q.block_queue_has_height(1));
     assert!(!q.block_queue_has_height(10));
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
 fn far_thin_wave_holds_under_min_inputs_when_more_remain() {
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -1139,7 +1126,6 @@ fn far_thin_wave_holds_under_min_inputs_when_more_remain() {
         "hold_partial must not bump started_hi; got {:?}",
         q.lookup_started_hi()
     );
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
@@ -1147,7 +1133,7 @@ fn resolve_wave_emits_a_promoted_height() {
     use rbitcoin_query::{ResolvedWire, TxPrecompute};
     use std::sync::Arc;
 
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -1167,12 +1153,11 @@ fn resolve_wave_emits_a_promoted_height() {
         wave.stats.heights, 1,
         "a promoted row is still part of the wave"
     );
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
 fn bq_resolve_wave_skips_claimed_height() {
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -1198,7 +1183,6 @@ fn bq_resolve_wave_skips_claimed_height() {
     assert_eq!(st.heights, 1);
     assert!(!q.block_queue_has_height(1), "emitted height is dequeued");
     assert!(q.block_queue_has_height(2));
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Head occupied may already cover the parent fk; prune until the parent
@@ -1207,7 +1191,7 @@ fn bq_resolve_wave_skips_claimed_height() {
 fn stamp_uses_inflight_until_tip_covers_parent_height() {
     use rbitcoin_query::InFlight;
     use rbitcoin_store::{OutputRecord, TxRecord};
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -1269,7 +1253,6 @@ fn stamp_uses_inflight_until_tip_covers_parent_height() {
         log.get_create_fk(&parent_txid).is_none(),
         "after a later wave snapshots drain+fence past the pack, TipOnly owns it"
     );
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Simulated torn publish (`confirmed.set` ahead of the fence). Confirm now
@@ -1279,7 +1262,7 @@ fn stamp_uses_inflight_until_tip_covers_parent_height() {
 fn stamp_uses_inflight_when_confirmed_tip_leads_fence() {
     use rbitcoin_query::InFlight;
     use rbitcoin_store::{OutputRecord, TxRecord};
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -1359,12 +1342,11 @@ fn stamp_uses_inflight_when_confirmed_tip_leads_fence() {
         .find(|e| e.vout != u32::MAX)
         .expect("spend");
     assert_eq!(inp.create_fk, parent_fk);
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
 fn taken_hi_tracks_sent_load_batches_not_unsent_wave() {
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -1414,7 +1396,6 @@ fn taken_hi_tracks_sent_load_batches_not_unsent_wave() {
     );
     assert!(!q.block_queue_has_height(1));
     assert!(q.block_queue_has_height(4));
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// A re-arm between selection and take wins: the take reports it lost,
@@ -1422,7 +1403,7 @@ fn taken_hi_tracks_sent_load_batches_not_unsent_wave() {
 /// move the mark. A take at the live generation consumes the rows.
 #[test]
 fn take_after_a_rearm_leaves_its_rows_queued() {
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -1446,7 +1427,6 @@ fn take_after_a_rearm_leaves_its_rows_queued() {
     assert!(take_wave_items_for_load(&q, &wave.items, q.lookup_taken_gen()).unwrap());
     assert_eq!(q.lookup_taken_hi(), Some(2));
     assert!(!q.block_queue_has_height(1) && !q.block_queue_has_height(2));
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// IBD teardown sets the confirm cancel, then joins the lookup thread. A wave
@@ -1455,7 +1435,7 @@ fn take_after_a_rearm_leaves_its_rows_queued() {
 /// height is promoted as it decodes, so its raw bytes never wait on that read.
 #[test]
 fn wave_under_confirm_cancel_returns_cancelled_and_keeps_the_decode() {
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -1498,7 +1478,6 @@ fn wave_under_confirm_cancel_returns_cancelled_and_keeps_the_decode() {
         wave.stats.decode_ns, 0,
         "the promoted row is not decoded again"
     );
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// The cancellable batch is one resolve of the whole need. Uncancelled it
@@ -1507,7 +1486,7 @@ fn wave_under_confirm_cancel_returns_cancelled_and_keeps_the_decode() {
 /// returns cancelled and never resolves.
 #[test]
 fn txid_batch_asks_cancel_before_the_identity_shot() {
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -1545,5 +1524,4 @@ fn txid_batch_asks_cancel_before_the_identity_shot() {
         "{err:?}"
     );
     assert_eq!(asked.get(), 1, "the resolve asks before any identity shot");
-    let _ = std::fs::remove_dir_all(&path);
 }

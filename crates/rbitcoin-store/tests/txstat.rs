@@ -174,7 +174,6 @@ fn open_refuses_a_legacy_txstat_ahead_journal() {
         StoreError::Corrupt(msg) => assert!(msg.contains("txstat.body.ahead"), "{msg}"),
         other => panic!("{other:?}"),
     }
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// A journal entry open cannot stat is not proof it is absent. A dangling
@@ -192,7 +191,6 @@ fn open_refuses_a_dangling_txstat_ahead_entry() {
         Err(StoreError::Corrupt(msg)) => assert!(msg.contains("txstat.body.ahead"), "{msg}"),
         Err(other) => panic!("{other:?}"),
     }
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// The IBD archive syncs `txstat.ovf` once for the batch before any slot,
@@ -216,7 +214,6 @@ fn ibd_overflows_sync_the_overflow_once_per_batch() {
         let want = encode_ovf_blob(&[(0, vec![fk as u8; 4])]).unwrap();
         assert_eq!(t.header_blob(Fk(fk)).unwrap(), want);
     }
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 #[test]
@@ -228,7 +225,6 @@ fn append_batch_relies_on_the_class_a_tail_guard() {
     let rows: Vec<TxStatRow> = (2..=1200u64).map(|i| tiny(i, 100, 10)).collect();
     t.append_batch(1, &rows).unwrap();
     assert!(!dir.join("txstat.body.ahead").exists());
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// The slot sync in `put_header_blob` must not publish a slot whose blob
@@ -268,5 +264,4 @@ fn an_interior_stamp_arms_no_mark_and_is_synced() {
     );
     rbitcoin_store::io_handle::arm_fail_sync(t.body.io_handle(), 1);
     assert!(t.write_row(Fk(700), &tiny(8, 8, 8)).is_err());
-    let _ = std::fs::remove_dir_all(dir.path());
 }

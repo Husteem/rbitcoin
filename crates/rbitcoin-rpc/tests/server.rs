@@ -261,7 +261,6 @@ async fn rpc_smoke_getblockcount_and_help() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The scan is an ordinary RPC method: the TCP listener's auth middleware
@@ -291,7 +290,6 @@ async fn gettxoutsetinfo_requires_tcp_auth() {
         "{text}"
     );
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A second scan is refused before it can take another blocking worker.
@@ -375,7 +373,6 @@ async fn rest_is_404_without_the_flag() {
     let text = String::from_utf8_lossy(&buf);
     assert!(text.contains("404"), "REST is off unless --rest: {text}");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 async fn post_raw(
@@ -626,7 +623,6 @@ async fn jsonrpc_v2_batch_and_http_codes() {
     assert_eq!(st, 404);
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -837,7 +833,6 @@ async fn unread_body_is_read_before_the_answer_up_to_the_cap() {
         assert!(answer.starts_with("HTTP/1.1 408"), "{answer}");
     }
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The whole answer, read until the server closes.
@@ -908,7 +903,6 @@ async fn oversized_bearer_body_is_413_and_small_body_still_runs() {
         "oversized getblockcount must not run: {text}"
     );
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

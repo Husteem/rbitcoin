@@ -37,7 +37,7 @@ fn split_store_puts_blockfilter_and_sp_tweaks_on_cold() {
 
 #[test]
 fn put_and_load_noop_when_disabled() {
-    let (dir, q) = tmp_q();
+    let (_dir, q) = tmp_q();
     assert!(!q.sptweaks_enabled());
     assert!(q.sptweaks_next_height().is_none());
     q.put_sp_tweaks_block(Height(0), Fk(1), &[None]).unwrap();
@@ -52,12 +52,11 @@ fn put_and_load_noop_when_disabled() {
     q.put_sp_tweaks_block(Height(3), Fk(1), &[None]).unwrap();
     assert_eq!(q.sptweaks_next_height(), Some(Height(0)));
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn put_sp_tweaks_rejects_header_fk_mismatch() {
-    let (dir, q) = tmp_q();
+    let (_dir, q) = tmp_q();
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
     let h0 = header(0, Fk::NULL, None);
     let fk0 = q
@@ -84,7 +83,6 @@ fn put_sp_tweaks_rejects_header_fk_mismatch() {
         format!("{err}").contains("sp_tweaks put header is not confirmed tip"),
         "{err}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -160,7 +158,7 @@ fn connect_one(
 /// eligible budget. A later height that would exceed the budget is cut.
 #[test]
 fn thin_tweak_range_keeps_the_first_height_over_the_eligible_cap() {
-    let (dir, q) = tmp_q();
+    let (_dir, q) = tmp_q();
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
     let tweak = [0x02; 33];
     let mut script = rbitcoin_primitives::P2TR_PREFIX.to_vec();
@@ -203,7 +201,6 @@ fn thin_tweak_range_keeps_the_first_height_over_the_eligible_cap() {
         .load_thin_tweaks_range(Height(0), ThinTweakRangeLimits::default())
         .unwrap();
     assert_eq!(both.len(), 2);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Prune and tweaks together only when the index starts before its origin,
@@ -236,7 +233,7 @@ fn prune_seqsigwit_and_sp_tweaks_follow_taproot() {
     q.set_sptweaks_enabled(true, Height(4)).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 
-    let (dir, q) = tmp_q();
+    let (_dir, q) = tmp_q();
     let _ = connect_one(&q, 0, Fk::NULL, None, false);
     q.set_prune_seqsigwit(true).unwrap();
     q.set_pruneheight(Some(Height(0))).unwrap();
@@ -244,7 +241,6 @@ fn prune_seqsigwit_and_sp_tweaks_follow_taproot() {
     let msg = err.to_string();
     assert!(msg.contains("prune-seqsigwit"), "{msg}");
     assert!(msg.contains("taproot"), "{msg}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Nothing is dropped until the tip reaches the keep window. A restart whose
@@ -252,7 +248,7 @@ fn prune_seqsigwit_and_sp_tweaks_follow_taproot() {
 /// `seqsigwit.keep` and must get through the startup gate.
 #[test]
 fn pruned_restart_allows_a_tweak_gap_before_anything_is_dropped() {
-    let (dir, q) = tmp_q();
+    let (_dir, q) = tmp_q();
     let mut prev = Fk::NULL;
     let mut prev_hash = None;
     for h in 0..3 {
@@ -275,7 +271,6 @@ fn pruned_restart_allows_a_tweak_gap_before_anything_is_dropped() {
     assert!(q.sptweaks_next_height().unwrap().0 <= 2);
     q.set_sptweaks_enabled(false, Height(0)).unwrap();
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Tip 287 drops nothing, so adding prune beside a not-yet-enabled index is
@@ -283,7 +278,7 @@ fn pruned_restart_allows_a_tweak_gap_before_anything_is_dropped() {
 /// is refused before that cut.
 #[test]
 fn adding_prune_matches_the_height_that_will_be_dropped() {
-    let (dir, q) = tmp_q();
+    let (_dir, q) = tmp_q();
     let mut prev = Fk::NULL;
     let mut prev_hash = None;
     let keep = Query::SEQSIGWIT_KEEP_HEIGHTS;
@@ -304,7 +299,6 @@ fn adding_prune_matches_the_height_that_will_be_dropped() {
     let msg = err.to_string();
     assert!(msg.contains("taproot"), "{msg}");
     assert_eq!(q.store().txs.seqsigwit_loc.count(), before);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The tweak index already covers the chain. Turning prune on drops
@@ -352,7 +346,7 @@ fn adding_prune_after_the_tweak_index_is_built_keeps_serving() {
     assert!(!rows[0].p2tr.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 
-    let (dir, q) = tmp_q();
+    let (_dir, q) = tmp_q();
     let mut prev = Fk::NULL;
     let mut prev_hash = None;
     for h in 0..=keep {
@@ -381,7 +375,6 @@ fn adding_prune_after_the_tweak_index_is_built_keeps_serving() {
     let msg = err.to_string();
     assert!(msg.contains("does not cover"), "{msg}");
     assert_eq!(q.store().txs.seqsigwit_loc.count(), before);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Prune is already on, so this call is a later start. A tweak index that
@@ -390,7 +383,7 @@ fn adding_prune_after_the_tweak_index_is_built_keeps_serving() {
 #[test]
 fn already_pruned_restart_ignores_a_tweak_hole() {
     let keep = Query::SEQSIGWIT_KEEP_HEIGHTS;
-    let (dir, q) = tmp_q();
+    let (_dir, q) = tmp_q();
     let (fk, hash) = connect_one(&q, 0, Fk::NULL, None, false);
     q.set_prune_seqsigwit(true).unwrap();
     q.apply_prune_seqsigwit_tip().unwrap();
@@ -422,7 +415,6 @@ fn already_pruned_restart_ignores_a_tweak_hole() {
         "prune is already on, so the unpruned catch-up cannot run: {msg}"
     );
     assert!(!msg.contains("taproot"), "{msg}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A caught-up index still has 288 blocks of slack. Omitting `--sp-tweaks`
@@ -490,10 +482,9 @@ fn omitting_sp_tweaks_reports_blocks_left_before_the_index_is_stranded() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 
-    let (dir, q) = tmp_q();
+    let (_dir, q) = tmp_q();
     q.set_prune_seqsigwit(true).unwrap();
     assert_eq!(q.sp_tweaks_prune_omit_warning(), None);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn header(h: u32, prev_fk: Fk, prev_hash: Option<[u8; 32]>) -> HeaderRecord {
@@ -505,7 +496,7 @@ fn header(h: u32, prev_fk: Fk, prev_hash: Option<[u8; 32]>) -> HeaderRecord {
 #[cfg(debug_assertions)]
 #[test]
 fn pruned_tweak_repair_reads_each_spill_once() {
-    let (dir, q) = tmp_q();
+    let (_dir, q) = tmp_q();
     q.set_prune_seqsigwit(true).unwrap();
     let header = header(0, Fk::NULL, None);
     let p2tr = {
@@ -533,5 +524,4 @@ fn pruned_tweak_repair_reads_each_spill_once() {
     let window = q.read_index_window(&heights).unwrap();
     assert_eq!(rbitcoin_query::take_spill_reads(), 1);
     assert!(window.blocks[0].txs.iter().all(|t| t.inputs.is_some()));
-    let _ = std::fs::remove_dir_all(&dir);
 }

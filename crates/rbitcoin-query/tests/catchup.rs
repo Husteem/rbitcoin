@@ -145,7 +145,6 @@ fn finalize_sh_runs_durable_head_missing_hwm_keeps_seal() {
         "durable head must remain"
     );
     assert!(q.store.scripthash.entry_count() >= count_before);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -165,14 +164,13 @@ fn finalize_sh_runs_empty_head_leftover_seal_is_wiped() {
     assert_eq!(q.sh_run.sealed_max_create_fk(), 0);
     assert_eq!(load_seal(&runs_dir), 0);
     assert_eq!(q.scripthash_run_count(), 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The next Class A commit stores `header_txs` while the previous tip flush
 /// can still be excluding stores. That put has to wait the flush out.
 #[test]
 fn class_a_header_store_waits_out_the_tip_flush() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-flush-wait");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-flush-wait");
     q.enter_direct_index_mode().unwrap();
     let (h0, ta0) = coinbase_block(0, Fk::NULL, None);
     let prev = q.connect_block(Height(0), &h0, &[ta0]).unwrap();
@@ -199,12 +197,11 @@ fn class_a_header_store_waits_out_the_tip_flush() {
     });
     assert!(q.store.header_txs.has_body(h2_fk).unwrap());
     drop(q);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn force_rebuild_recollects_class_a_not_empty_materialize() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-force-recol");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-force-recol");
     seed_direct_chain(&q, 6);
     let _ = q.finalize_sh_runs().unwrap();
     assert!(q.store.scripthash.has_durable_index());
@@ -221,12 +218,11 @@ fn force_rebuild_recollects_class_a_not_empty_materialize() {
         "head must not stay empty after FORCE collect+pack"
     );
     assert!(q.store.scripthash.entry_count() > 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn unsorted_shards_finalize_skips_catalog_runs() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-unsorted");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-unsorted");
     seed_direct_chain(&q, 5);
     let n_mat = q.finalize_sh_runs().expect("unsorted-shards finalize");
     assert!(
@@ -252,7 +248,6 @@ fn unsorted_shards_finalize_skips_catalog_runs() {
         "Class A creates must be queryable"
     );
     assert!(q.sh_is_tip_ready() || q.store.scripthash.entry_count() > 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -306,12 +301,11 @@ fn durable_head_hwm_lag_discards_leftover_run() {
         "leftover run fk=99 must not become include_hwm"
     );
     assert!(q.sh_is_tip_ready());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn finalize_sh_appends_unsorted_when_done_lags_before_any_shard() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-done-lag");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-done-lag");
     seed_direct_chain(&q, 3);
     let n_shards = q.store.scripthash.head_shard_count();
     let udir = rbitcoin_store::unsorted_shard_dir(q.store.path());
@@ -336,12 +330,11 @@ fn finalize_sh_appends_unsorted_when_done_lags_before_any_shard() {
     );
     assert!(q.sh_is_tip_ready());
     assert!(q.store.scripthash.include_hwm() >= q.store.txs.count());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn finalize_sh_backfills_class_a_tail_when_shards_already_sealed() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-shard-lag");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-shard-lag");
     seed_direct_chain(&q, 3);
     let _ = q.finalize_sh_runs().unwrap();
     assert!(q.store.scripthash.has_durable_index());
@@ -359,7 +352,6 @@ fn finalize_sh_backfills_class_a_tail_when_shards_already_sealed() {
     );
     assert!(q.sh_is_tip_ready());
     assert!(q.store.scripthash.include_hwm() >= q.store.txs.count());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `submitblock` confirms while the tail backfill has already sampled
@@ -367,7 +359,7 @@ fn finalize_sh_backfills_class_a_tail_when_shards_already_sealed() {
 /// materialize refuses and Esplora never binds.
 #[test]
 fn backfill_includes_create_that_lands_after_count_sample() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-backfill-race");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-backfill-race");
     seed_direct_chain(&q, 3);
     let _ = q.finalize_sh_runs().unwrap();
     assert!(q.sh_is_tip_ready());
@@ -382,7 +374,6 @@ fn backfill_includes_create_that_lands_after_count_sample() {
         "a create confirmed after the count sample stays inside include_hwm"
     );
     assert!(q.store.scripthash.include_hwm() >= q.store.txs.count());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn extend_one_during_backfill(q: &Query) {
@@ -394,7 +385,7 @@ fn extend_one_during_backfill(q: &Query) {
 /// tail has to wait on `sh.appender`.
 #[test]
 fn class_a_tail_backfill_waits_on_sh_appender() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-backfill-appender");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-backfill-appender");
     let q = Arc::new(q);
     seed_direct_chain(&q, 3);
     q.finalize_sh_runs().unwrap();
@@ -434,7 +425,6 @@ fn class_a_tail_backfill_waits_on_sh_appender() {
     );
     assert!(q.store.scripthash.include_hwm() >= q.store.txs.count());
     assert!(q.sh_is_tip_ready());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The ready sample inside the chase can miss a create that lands before
@@ -442,7 +432,7 @@ fn class_a_tail_backfill_waits_on_sh_appender() {
 /// behind the watermark, so the chase runs once more.
 #[test]
 fn finalize_chases_a_create_that_lands_after_the_ready_sample() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-ready-gap");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-ready-gap");
     seed_direct_chain(&q, 3);
     let _ = q.finalize_sh_runs().unwrap();
     assert!(q.sh_is_tip_ready());
@@ -459,7 +449,6 @@ fn finalize_chases_a_create_that_lands_after_the_ready_sample() {
     );
     assert!(q.sh_is_tip_ready());
     assert!(q.store.scripthash.include_hwm() >= q.store.txs.count());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The tail backfill syncs the Class A creates it scans before
@@ -467,7 +456,7 @@ fn finalize_chases_a_create_that_lands_after_the_ready_sample() {
 /// (and latches until restart).
 #[test]
 fn backfill_syncs_the_scanned_creates_before_the_watermark() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-backfill-sync");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-backfill-sync");
     seed_direct_chain(&q, 3);
     let _ = q.finalize_sh_runs().unwrap();
     extend_direct_chain(&q, 1);
@@ -481,7 +470,6 @@ fn backfill_syncs_the_scanned_creates_before_the_watermark() {
         "the backfill published creates whose archive did not sync"
     );
     assert_eq!(q.store.scripthash.include_hwm(), before);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn in_flight_create(q: &rbitcoin_query::Query, salt: u8) {
@@ -512,7 +500,7 @@ fn in_flight_create(q: &rbitcoin_query::Query, salt: u8) {
 /// transaction never takes a number the scripthash index already holds.
 #[test]
 fn reopen_keeps_a_create_the_backfill_names() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-backfill-mark");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-backfill-mark");
     seed_direct_chain(&q, 3);
     let _ = q.finalize_sh_runs().unwrap();
     q.join_tip_flush().unwrap();
@@ -528,7 +516,6 @@ fn reopen_keeps_a_create_the_backfill_names() {
         last,
         "open cut a create include_hwm names"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An append publishes its bodies and locator before it writes `txid.body`,
@@ -537,7 +524,7 @@ fn reopen_keeps_a_create_the_backfill_names() {
 #[cfg(debug_assertions)]
 #[test]
 fn backfill_does_not_name_an_unfinished_append() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-backfill-unfinished");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-backfill-unfinished");
     let q = Arc::new(q);
     seed_direct_chain(&q, 3);
     let _ = q.finalize_sh_runs().unwrap();
@@ -556,7 +543,6 @@ fn backfill_does_not_name_an_unfinished_append() {
     drop(q);
     let q = rbitcoin_query::Query::open_or_create_tiny(&path).unwrap();
     assert_eq!(q.store.txs.count(), finished);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// After a failed append, `count` stays one past the settled creates: every
@@ -566,7 +552,7 @@ fn backfill_does_not_name_an_unfinished_append() {
 #[cfg(debug_assertions)]
 #[test]
 fn materialize_returns_after_a_failed_append() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-failed-append");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-failed-append");
     let q = Arc::new(q);
     seed_direct_chain(&q, 3);
     let _ = q.finalize_sh_runs().unwrap();
@@ -604,7 +590,6 @@ fn materialize_returns_after_a_failed_append() {
     rx.recv_timeout(Duration::from_secs(20))
         .expect("materialize did not return after a failed append");
     assert!(q.store.scripthash.include_hwm() <= finished);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A datadir from a binary without `class_a.synced`, after a clean
@@ -613,7 +598,7 @@ fn materialize_returns_after_a_failed_append() {
 /// all stay as they were, with no rebuild.
 #[test]
 fn clean_datadir_without_the_synced_mark_opens_whole() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-upgrade-no-synced");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-upgrade-no-synced");
     seed_direct_chain(&q, 4);
     let _ = q.finalize_sh_runs().unwrap();
     q.join_tip_flush().unwrap();
@@ -644,7 +629,6 @@ fn clean_datadir_without_the_synced_mark_opens_whole() {
         "open rebuilt tx.head: {logs:?}"
     );
     assert!(q.sh_is_tip_ready());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An older binary's backfill named a create whose block range never
@@ -655,7 +639,7 @@ fn clean_datadir_without_the_synced_mark_opens_whole() {
 /// number.
 #[test]
 fn index_past_the_archive_is_recollected() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-past-archive");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-past-archive");
     seed_direct_chain(&q, 3);
     let _ = q.finalize_sh_runs().unwrap();
     q.join_tip_flush().unwrap();
@@ -681,7 +665,6 @@ fn index_past_the_archive_is_recollected() {
     let cut = rbitcoin_store::script_hash(&[0x51, 0xb1]);
     assert!(q.scripthash_history(&cut).unwrap_or_default().is_empty());
     assert!(q.sh_is_tip_ready());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Collect the unsorted keys, and with `posts` the postings, through the
@@ -712,7 +695,7 @@ fn collect_then_reopen_without_the_synced_mark(q: Query, posts: bool) -> Query {
 /// never be indexed.
 #[test]
 fn collect_past_the_archive_is_recollected() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-collect-past");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-collect-past");
     seed_direct_chain(&q, 3);
     q.join_tip_flush().unwrap();
     q.store.flush_class_c_tip().unwrap();
@@ -749,14 +732,13 @@ fn collect_past_the_archive_is_recollected() {
     );
     let cut = rbitcoin_store::script_hash(&[0x51, 0xb2]);
     assert!(q.scripthash_history(&cut).unwrap_or_default().is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Collect marks an older binary left past the archive must not reach
 /// `include_hwm` or SEAL on the next finalize.
 #[test]
 fn collect_marks_past_the_archive_do_not_publish() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-done-past");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-done-past");
     seed_direct_chain(&q, 3);
     q.join_tip_flush().unwrap();
     in_flight_create(&q, 0xb3);
@@ -771,7 +753,6 @@ fn collect_marks_past_the_archive_do_not_publish() {
         q.sh_run.sealed_max_create_fk() <= count,
         "SEAL names a create the archive cut"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A rebuild mark found at open drops the old index files there. The
@@ -803,7 +784,7 @@ fn rebuild_mark_at_open_recollects_then_clears() {
 /// is dropped so the start after that keeps the head.
 #[test]
 fn rebuild_mark_recollects_then_clears() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-rebuild-mark");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-rebuild-mark");
     seed_direct_chain(&q, 3);
     let _ = q.finalize_sh_runs().unwrap();
     assert!(q.sh_is_tip_ready());
@@ -819,7 +800,6 @@ fn rebuild_mark_recollects_then_clears() {
         q.store.scripthash.entry_count() > 0,
         "the rebuild recollected Class A"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Direct without shindex stores the flag off. The SH run worker is always
