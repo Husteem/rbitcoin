@@ -167,29 +167,16 @@ io_uring machine, or split `interpreter.rs` to silence a lint.
 lints only ask to join two `if`s into `&&` or `||`. cargo-mutants swaps
 those operators, and [`TESTING.md`](../TESTING.md) kills that miss by
 keeping the `if`s apart. Do not add a site allow for either lint.
-A net increase of `&&` or `||` in one production file fails
-`./scripts/bool-op-ratchet.sh`. Removing one and adding another in
-the same file does not. The count is per file, against the merge-base with `origin/master`
-(`--base REV` in CI, where the checkout's first parent is the base tip).
-A drop passes, so splitting an operator does not edit a baseline. The
-count skips closures (`||` with no value on the left), borrows (`&&`
-with no value on the left), lifetimes, `#[cfg(test)]` items, `tests/`,
-`tests.rs`, `*_tests.rs`, and comments. A `#[cfg]` item is skipped
-when its predicate is true only in tests (`test`, `all` that contains
-one, `any` whose arguments all are, and `not(not(...))` of one),
-including a semicolon item and an attribute split across lines.
-`cfg(any(test, other))` and `cfg(not(test))` still count. One
-test-only attribute is enough, so `#[cfg(unix)] #[cfg(test)]` is
-skipped. Attributes bind to the next item, so a `#[cfg(test)]` item
-does not hide a production item on the same line. A `>` closes only
-the generic that opened in the same braces, parentheses, and brackets.
-A comparison or shift `>` does
-not, so `&&` on its right is still a borrow. A `:` in a struct
-literal starts an expression. A string
-or character literal counts as one value, and
-operators inside it do not. It does not know which operators the suite can already tell
-apart. It stops a net increase from landing. Do not turn this into an
-ast-grep style ban ([`quality.md`](./quality.md)).
+A production `&&` or `||` stays when the two operands can differ in a
+state production reaches. Swapping the operator then changes the
+outcome. The operator to split is the one where only both-true and
+both-false are reachable, so `&&` and `||` have the same outcome and
+cargo-mutants cannot show the swap. Split that one into separate `if`s.
+Deleting either `if` has to change a result the suite sees
+([`TESTING.md`](../TESTING.md)). Identical source text (`a && a`) is
+not that test. A source count cannot see which pairs production can
+reach, so `qc` does not fail on a new `&&` or `||`. Do not turn the
+split into an ast-grep style ban ([`quality.md`](./quality.md)).
 
 Complexity still drops because the types got better, not because clippy
 denied a Core-faithful loop. That is a **site** allow on that function, not
