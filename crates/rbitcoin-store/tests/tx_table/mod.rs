@@ -4426,8 +4426,8 @@ fn assert_finds(t: &TxTable, n: u64, what: &str) {
 }
 
 /// A snapshot that runs out of space keeps the last good image, and the
-/// next open still starts: it rebuilds the tail and cannot write a snapshot
-/// either (issue 2370).
+/// next open still starts: it refills the tail past that image and cannot
+/// write a snapshot either (issue 2370).
 #[test]
 fn full_disk_snapshot_keeps_the_old_image_and_open_still_starts() {
     use rbitcoin_store::address_head::{clear_snapshot_full, set_snapshot_full};
@@ -4446,9 +4446,12 @@ fn full_disk_snapshot_keeps_the_old_image_and_open_still_starts() {
         assert!(std::fs::read(&oa).unwrap() == good, "the old image stays");
         assert!(!rbitcoin_store::file::tmp_sidecar_path(&oa).exists());
     }
+    // Drop's snapshot failed too, and wrote no `meta` past the kept image.
+    let (_, descs) = rbitcoin_store::segmented_head::read_meta(&dir).unwrap();
+    assert_eq!(descs[0].count, 4, "meta left the kept image behind");
     {
-        let t = TxTable::open_tiny(&dir).expect("open rebuilds the tail on a full disk");
-        assert_finds(&t, 8, "rebuilt tail");
+        let t = TxTable::open_tiny(&dir).expect("open refills the tail on a full disk");
+        assert_finds(&t, 8, "refilled tail");
         clear_snapshot_full(&oa);
         t.flush_head().unwrap();
     }

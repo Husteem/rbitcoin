@@ -1334,6 +1334,8 @@ impl Drop for SegmentedTxHead {
         let _ = self.wait_seal_locked();
         if let Err(e) = self.snapshot_open_heads_locked() {
             rbitcoin_log::warn!("store: tx.head snapshot on drop failed: {e}");
+            // As in `flush_parts`: `meta` stays with the image that is kept.
+            return;
         }
         // The snapshot's generation is the tail's count, and open trusts it
         // only beside a `meta` that holds the same count.
