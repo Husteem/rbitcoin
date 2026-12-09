@@ -3218,10 +3218,20 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     let stale_hash = pin_esplora_stale_block(rpc_addr, esplora_addr).await;
 
     // `cap_cb` is the height-10 coinbase: a mempool spend needs tip 109.
+    // The refill pays a P2WSH(OP_TRUE) address, not `generate`'s bare
+    // OP_TRUE, so its first block cannot hash to the invalidated one.
     let count = jsonrpc(rpc_addr, "getblockcount", json!([])).await;
     let need = 109u64.saturating_sub(count["result"].as_u64().expect("block count"));
     if need > 0 {
-        let mined = jsonrpc(rpc_addr, "generate", json!([need])).await;
+        let mined = jsonrpc(
+            rpc_addr,
+            "generatetoaddress",
+            json!([
+                need,
+                "bcrt1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsqseac85"
+            ]),
+        )
+        .await;
         assert_eq!(
             mined["result"].as_array().map(|a| a.len() as u64),
             Some(need),
