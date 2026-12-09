@@ -882,5 +882,8 @@ fn generation_zero_snapshot_is_not_trusted_at_count_zero() {
         h.probe_candidates(&mixed(1)).unwrap().is_empty(),
         "rows of a torn snapshot must not probe"
     );
+    // Left on disk, its generation could equal a count `meta` gets later.
+    assert_eq!(h.open_tail_rebuild_from().unwrap(), None);
+    assert!(!oa.is_file(), "the untrusted image is removed at count 0");
     let _ = std::fs::remove_dir_all(&dir);
 }

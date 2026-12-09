@@ -903,7 +903,9 @@ impl SegmentedTxHead {
     /// `Some(first_fk)` when the open tail's slots were not loaded from a
     /// snapshot whose generation equals its meta count. Clears that count
     /// and deletes the untrusted image, so a later snapshot names only rows
-    /// this process stores. Call before any insert in this process.
+    /// this process stores. A count of 0 has no rows to rebuild and is
+    /// `None`, with its image deleted too. Call before any insert in this
+    /// process.
     #[doc(hidden)]
     pub fn open_tail_rebuild_from(&self) -> Result<Option<u64>, StoreError> {
         let segs = self.segments_snapshot();
@@ -914,16 +916,19 @@ impl SegmentedTxHead {
             return Ok(None);
         }
         let count = tail.count.load(Ordering::Relaxed);
-        match tail.loaded_generation {
-            Some(g) if g == count => return Ok(None),
-            _ if count == 0 => return Ok(None),
-            _ => {}
+        if tail.loaded_generation == Some(count) {
+            return Ok(None);
         }
+        // Left on disk, the image's generation could equal a count `meta`
+        // gets later.
         let path = segment_head_path(&self.dir, tail.file_id);
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(StoreError::io(&path, e)),
+        }
+        if count == 0 {
+            return Ok(None);
         }
         tail.count.store(0, Ordering::Relaxed);
         Ok(Some(tail.first_fk))
