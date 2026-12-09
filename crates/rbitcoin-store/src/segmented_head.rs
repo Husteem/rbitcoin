@@ -96,6 +96,9 @@ pub struct SegmentedTxHead {
     /// next roll, seal publish, flush, or drop writes it. A segment's first
     /// insert writes it at once.
     meta_dirty: AtomicBool,
+    /// The open tail holds rows that `meta` still counts as 0: the write for
+    /// its first rows has not succeeded. The next insert retries it.
+    tail_unnamed: AtomicBool,
 }
 
 #[cfg(debug_assertions)]
@@ -136,6 +139,7 @@ impl SegmentedTxHead {
             write: Mutex::new(()),
             seal_rx: Mutex::new(None),
             meta_dirty: AtomicBool::new(false),
+            tail_unnamed: AtomicBool::new(false),
         })
     }
 
@@ -304,6 +308,7 @@ impl SegmentedTxHead {
             write: Mutex::new(()),
             seal_rx: Mutex::new(None),
             meta_dirty: AtomicBool::new(false),
+            tail_unnamed: AtomicBool::new(false),
         })
     }
 
@@ -580,9 +585,13 @@ impl SegmentedTxHead {
             last.count.fetch_max(max_rel, Ordering::Relaxed);
             self.meta_dirty.store(true, Ordering::Relaxed);
             if count == 0 {
+                self.tail_unnamed.store(true, Ordering::Relaxed);
+            }
+            if self.tail_unnamed.load(Ordering::Relaxed) {
                 // A segment's first rows are named at once, so a tail that
                 // holds rows never reopens at count 0: open rebuilds a tail,
-                // not a head that looks empty.
+                // not a head that looks empty. A write that fails is owed
+                // by the next insert, which is this batch's retry.
                 self.persist_meta_locked()?;
             }
             i += take;
@@ -1331,6 +1340,7 @@ impl SegmentedTxHead {
             .collect();
         write_meta(&self.dir, self.layout.bits, &descs)?;
         self.meta_dirty.store(false, Ordering::Relaxed);
+        self.tail_unnamed.store(false, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -1341,8 +1351,8 @@ impl Drop for SegmentedTxHead {
         let _ = self.wait_seal_locked();
         if let Err(e) = self.snapshot_open_heads_locked() {
             rbitcoin_log::warn!("store: tx.head snapshot on drop failed: {e}");
-            // As in `flush_parts`. A write that failed before its rename
-            // kept the previous image, which `meta` still matches.
+            // As in `flush_parts`. A newer count beside the image that
+            // write kept would only stop open trusting it.
             return;
         }
         // The snapshot's generation is the tail's count, and open trusts it

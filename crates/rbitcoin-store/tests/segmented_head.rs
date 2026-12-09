@@ -450,7 +450,7 @@ fn seal_publish_keeps_oa_when_meta_persist_fails() {
             .expect_err("meta persist must fail during publish");
         let _ = err;
     }
-    // Unblocked only after drop, whose own meta write must fail too.
+    // Unblocked only after drop, so drop cannot write the `meta` the publish could not.
     std::fs::remove_dir(dir.join("tx.head").join("meta.tmp")).unwrap();
     let oa = dir.join("tx.head").join("000000");
     assert!(
@@ -862,6 +862,28 @@ fn insert_defers_meta_and_a_kill_keeps_the_flushed_snapshot() {
         let cands = h.probe_candidates(&mixed(i)).unwrap();
         assert!(cands.iter().any(|f| f.0 == i), "missing {i}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A requeued batch retries its segment's first `meta` write. It must not
+/// return with rows that `meta` still counts as 0.
+#[test]
+fn a_failed_first_meta_write_is_retried_by_the_next_insert() {
+    let dir = tmp("seghead");
+    let rows = |r: std::ops::Range<u64>| -> Vec<_> { r.map(|i| (mixed(i), Fk(i))).collect() };
+    let h = SegmentedTxHead::create(&dir, HeadLayout::new(10).unwrap()).unwrap();
+    // max_keys = 819: a full segment rolls and leaves an empty tail in `meta`.
+    h.insert_many(&mut rows(1..820)).unwrap();
+    h.flush().unwrap();
+    let block = dir.join("tx.head").join("meta.tmp");
+    std::fs::create_dir(&block).unwrap();
+    h.insert_many(&mut rows(820..830))
+        .expect_err("meta write must fail");
+    std::fs::remove_dir(&block).unwrap();
+    h.insert_many(&mut rows(820..830)).unwrap();
+    let (_, descs) = read_meta(&dir).unwrap();
+    assert_eq!(descs.last().unwrap().count, 10, "rows left unnamed");
+    drop(h);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
