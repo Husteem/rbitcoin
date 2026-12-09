@@ -820,3 +820,67 @@ fn segmented_head_slot_and_meta_cells() {
     assert!(matches!(read_meta_buf(&short), Err(StoreError::Corrupt(_))));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An insert writes no `meta`: the tail's count is written at a roll, on
+/// flush, and on drop. A kill after a flush reopens that flush's snapshot,
+/// and the caller backfills only the creates after it.
+#[test]
+fn insert_defers_meta_and_a_kill_keeps_the_flushed_snapshot() {
+    let dir = tmp("seghead");
+    let layout = HeadLayout::new(10).unwrap();
+    let rows = |r: std::ops::Range<u64>| -> Vec<_> { r.map(|i| (mixed(i), Fk(i))).collect() };
+    let h = SegmentedTxHead::create(&dir, layout).unwrap();
+    h.insert_many(&mut rows(1..51)).unwrap();
+    assert_eq!(read_meta(&dir).unwrap().1[0].count, 0, "insert wrote meta");
+    h.flush().unwrap();
+    h.insert_many(&mut rows(51..101)).unwrap();
+    // A kill: neither the snapshot nor `meta` is written.
+    std::mem::forget(h);
+
+    let h = SegmentedTxHead::open(&dir).unwrap();
+    assert_eq!(
+        h.open_tail_rebuild_from().unwrap(),
+        None,
+        "the flushed snapshot still matches meta"
+    );
+    assert_eq!(h.last_inserted_fk(), 50);
+    assert!(h.probe_candidates(&mixed(51)).unwrap().is_empty());
+    h.insert_many(&mut rows(51..101)).unwrap();
+    drop(h);
+    assert_eq!(read_meta(&dir).unwrap().1[0].count, 100, "drop writes meta");
+    let h = SegmentedTxHead::open(&dir).unwrap();
+    assert_eq!(h.open_tail_rebuild_from().unwrap(), None);
+    for i in [1u64, 50, 51, 100] {
+        let cands = h.probe_candidates(&mixed(i)).unwrap();
+        assert!(cands.iter().any(|f| f.0 == i), "missing {i}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A snapshot whose writer died before the footer commit is generation 0.
+/// `meta` can still hold count 0 beside it, because insert does not write
+/// `meta`. Open must not load those slots as an empty segment's.
+#[test]
+fn generation_zero_snapshot_is_not_trusted_at_count_zero() {
+    let dir = tmp("seghead");
+    let layout = HeadLayout::new(10).unwrap();
+    {
+        let h = SegmentedTxHead::create(&dir, layout).unwrap();
+        let mut entries: Vec<_> = (0..100u64).map(|i| (mixed(i + 1), Fk(i + 1))).collect();
+        h.insert_many(&mut entries).unwrap();
+    }
+    let oa = dir.join("tx.head").join("000000");
+    let mut raw = std::fs::read(&oa).unwrap();
+    let gen_at = raw.len() - 8;
+    raw[gen_at..].fill(0);
+    std::fs::write(&oa, &raw).unwrap();
+    let (bits, descs) = read_meta(&dir).unwrap();
+    write_meta(&dir, bits, &[(1, 0, 0, descs[0].flags)]).unwrap();
+
+    let h = SegmentedTxHead::open(&dir).unwrap();
+    assert!(
+        h.probe_candidates(&mixed(1)).unwrap().is_empty(),
+        "rows of a torn snapshot must not probe"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
