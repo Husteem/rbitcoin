@@ -2496,7 +2496,7 @@ impl SpendPageLog {
             let Some(sealed) = g.sealed.clone() else {
                 let tip = g.sealed_tip.unwrap_or(0);
                 drop(g);
-                self.raise_commit_sealed_tip(tip)?;
+                self.raise_commit_sealed_tip(&mut w, tip)?;
                 return Ok(report);
             };
             (sealed, g.sealed_tip.unwrap_or(0))
@@ -3053,21 +3053,16 @@ impl SpendPageLog {
     /// The marker is about to name `tip`. Leaving the ring behind it would
     /// make the next open replay a gap that has no spends. No new generation:
     /// the last one already holds every spend this commit can name.
-    fn raise_commit_sealed_tip(&self, tip: u32) -> Result<(), StoreError> {
+    fn raise_commit_sealed_tip(&self, w: &mut Writer, tip: u32) -> Result<(), StoreError> {
         let commit = {
             let g = self.lock();
-            let Some(prev) = g.commit.sealed_tip() else {
-                return Ok(());
-            };
-            if prev >= tip {
-                return Ok(());
-            }
             let mut commit = g.commit.clone();
             let Some(last) = commit.ring.last_mut() else {
-                return Err(StoreError::Corrupt(
-                    "spend delta sealed tip with an empty ring",
-                ));
+                return Ok(());
             };
+            if last.1 >= tip {
+                return Ok(());
+            }
             last.1 = tip;
             commit
         };
@@ -3080,6 +3075,7 @@ impl SpendPageLog {
             }
         }
         if let Some(e) = landed {
+            w.dir_unsynced = true;
             return Err(e);
         }
         Ok(())

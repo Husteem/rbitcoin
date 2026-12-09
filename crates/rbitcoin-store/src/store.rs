@@ -2534,12 +2534,18 @@ impl Store {
             crate::spend_durable::SpendDurable::load(self.path())?.map(|m| m.durable_through());
         let reorgs = &self.spend_reorg_gen;
         let filtered = &self.spend_freeze_reorg_gen;
+        // A failed confirm can leave the tip ahead of spends that were never
+        // noted. The ring must not claim those heights: replay trusts it.
+        let pending = self.spend_annotate_pending();
         self.txs.checkpoint_spend_pages(
             |log| {
                 {
                     use std::sync::atomic::Ordering;
                     let _g = hold_view(publish, view);
-                    let tip = confirmed.tip_height().map(|h| h.0).unwrap_or(height);
+                    let mut tip = confirmed.tip_height().map(|h| h.0).unwrap_or(height);
+                    if let Some(p) = pending {
+                        tip = tip.min(p.saturating_sub(1));
+                    }
                     let seen = reorgs.load(Ordering::Acquire);
                     let disconnected = filtered.load(Ordering::Acquire) != seen;
                     log.freeze_open(tip, disconnected.then_some(keep))?;
