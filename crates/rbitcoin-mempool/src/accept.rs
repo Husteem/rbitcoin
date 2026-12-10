@@ -2,7 +2,7 @@
 
 use crate::error::MempoolError;
 use crate::graph::{
-    sigops_adjusted_weight, RemovalBatch, SelectBudget, Selected, TxEntry, TxGraph,
+    sigops_adjusted_weight, Chunk, RemovalBatch, SelectBudget, Selected, TxEntry, TxGraph,
     MAX_BLOCK_SIGOPS_COST,
 };
 use crate::orphanage::{OrphanSnapshot, Orphanage, PromoteOutcome};
@@ -2272,7 +2272,8 @@ impl ActiveMempool {
         // conflict (see `PreparedAdmit::restoring`), and a replacement. Its
         // conflicts are already unlinked and their deaths synced, so refusing
         // it here would leave them to a restore after the lock is released,
-        // which may not get them back. The next admit's trim takes it.
+        // which may not get them back. The trim drops other chunks instead,
+        // and drops the spared tx only if it alone is still over the cap.
         if trim_now {
             match self.evict_to_budget_sparing(spare.then_some(txid)) {
                 Ok(more) => evicted.extend(more),
@@ -2833,23 +2834,23 @@ impl ActiveMempool {
         self.evict_worst_chunks(EvictUntil::WeightBudget)
     }
 
-    /// [`Self::evict_to_budget`], but `spare` stays when it is the worst
-    /// chunk alone: the trim stops there, with the pool over its cap. Used
-    /// for a restored conflict; see `PreparedAdmit::restoring`.
+    /// [`Self::evict_to_budget`], sparing `spare` (see
+    /// `PreparedAdmit::restoring`). When it is the worst chunk alone, the
+    /// next worst chunk goes instead, so a spared insert does not stop the
+    /// trim with the pool over its cap. Only when no other chunk is left
+    /// does `spare` go too.
     fn evict_to_budget_sparing(&mut self, spare: Option<Txid>) -> Result<Vec<Txid>, AcceptError> {
         let Some(spare) = spare else {
             return self.evict_to_budget();
         };
+        let spared = |ch: &Chunk| ch.txids.as_slice() == std::slice::from_ref(&spare);
         let mut gone = Vec::new();
         while self.graph.total_weight() > self.max_weight {
-            if self
-                .graph
-                .worst_chunk()
-                .is_some_and(|(_, ch)| ch.txids.as_slice() == std::slice::from_ref(&spare))
-            {
+            let other = self.graph.worst_chunks.values().find(|ch| !spared(ch)).cloned();
+            let Some(chunk) = other.or_else(|| self.graph.worst_chunk().map(|(_, ch)| ch)) else {
                 break;
-            }
-            let n = self.evict_worst_chunk_once();
+            };
+            let n = self.evict_chunk(&chunk);
             if n.is_empty() {
                 break;
             }
@@ -2916,6 +2917,12 @@ impl ActiveMempool {
         let Some((_rep, chunk)) = self.graph.worst_chunk() else {
             return Vec::new();
         };
+        self.evict_chunk(&chunk)
+    }
+
+    /// Drop `chunk` and every descendant of its txs. `pwrite`s DEAD without
+    /// a sync.
+    fn evict_chunk(&mut self, chunk: &Chunk) -> Vec<Txid> {
         let evicted_rate = chunk.fee_rate_sat_per_kvb();
         self.note_evicted_feerate(evicted_rate);
         let mut gone = Vec::new();
