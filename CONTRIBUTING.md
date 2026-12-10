@@ -108,6 +108,10 @@ You can also run the script yourself before the first consensus test:
 ./scripts/core-functional/init-submodule.sh
 ```
 
+Run it again after a pull that moves the pin. The tests only check that
+the tree exists, so an older checkout stays in use and can lack the rows
+a new test reads.
+
 ### Day-to-day commands
 
 ```bash
