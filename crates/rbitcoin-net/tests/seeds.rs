@@ -1507,7 +1507,7 @@ fn one_peer_batch_skips_a_recently_attempted_overlay() {
 }
 
 #[test]
-fn dns_seeds_match_core_v32() {
+fn dns_seeds_match_core() {
     assert_eq!(
         dns_seeds(Network::Mainnet),
         [
