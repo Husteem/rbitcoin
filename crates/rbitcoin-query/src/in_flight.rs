@@ -160,7 +160,7 @@ impl OutWindow {
             self.slots.pop();
         }
         let live = self.slots.len() - self.start;
-        if self.start > 0 && self.start >= live {
+        if self.start >= live {
             self.compact();
         }
         Some(pin)
