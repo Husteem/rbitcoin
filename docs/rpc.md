@@ -473,7 +473,7 @@ All networks. Exclusive walks of the live cluster graph. `verbose` reuses `getme
 
 ### `getmempoolfeeratediagram`
 
-All networks. Mining chunks as `{weight, fee}` points (decreasing modified feerate). A deprioritised child is its own point and is omitted while its fee is negative.
+All networks. Core's cumulative diagram: `{weight: 0, fee: 0}`, then one point per mining chunk in decreasing exact modified feerate, each holding the running sum of sigop-adjusted weight and modified fee. A deprioritised child is its own chunk and is omitted while its fee is negative.
 
 ### `submitpackage`
 

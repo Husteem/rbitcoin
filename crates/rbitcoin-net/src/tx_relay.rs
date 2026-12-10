@@ -7809,23 +7809,30 @@ impl MempoolHub {
         ))
     }
 
-    /// Prefix-maximal mining chunks as `{weight, fee}` points (decreasing feerate).
+    /// Core `getmempoolfeeratediagram`: `(0, 0)`, then the running sum of
+    /// `(sigop-adjusted weight, modified fee)` over the positive-fee mining
+    /// chunks in decreasing exact feerate.
     pub fn feerate_diagram(&self) -> Vec<(u64, i64)> {
+        use rbitcoin_mempool::linearize::FeeFrac;
         let deltas = self.fee_deltas.lock().unwrap().clone();
         let d = |id: Txid| deltas.get(&id).copied().unwrap_or(0);
         let g = self.lock_read();
-        let mut scored: Vec<(u64, i64, u64)> = Vec::new();
+        let mut chunks: Vec<(u64, i64)> = Vec::new();
         for ch in g.graph.mining_chunks_for_delta(&d) {
             let ids: std::collections::BTreeSet<_> = ch.txids.iter().copied().collect();
             let fee = g.graph.set_modified_fee(&ids, &d);
             if fee <= 0 {
                 continue;
             }
-            let rate = rbitcoin_consensus::policy::fee_rate_sat_per_kvb(fee as u64, ch.weight);
-            scored.push((rate, fee, ch.weight));
+            chunks.push((ch.weight, fee));
         }
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        scored.into_iter().map(|(_, fee, w)| (w, fee)).collect()
+        drop(g);
+        chunks.sort_by(|a, b| FeeFrac::new(b.1, b.0).rank(&FeeFrac::new(a.1, a.0)));
+        let sums = chunks.into_iter().scan((0u64, 0i64), |sum, (weight, fee)| {
+            *sum = (sum.0.saturating_add(weight), sum.1.saturating_add(fee));
+            Some(*sum)
+        });
+        std::iter::once((0, 0)).chain(sums).collect()
     }
 
     /// Live mempool spender of `op`, if any.

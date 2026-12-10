@@ -3495,9 +3495,11 @@ fn chain_ops_deprioritised_child_keeps_parent(ctx: &RpcContext, cbs: &mut TrueCo
     assert!(chunks[1]["chunkfee"].as_f64().unwrap() < 0.0, "{cluster}");
     let diagram = dispatch(ctx, "getmempoolfeeratediagram", vec![]).unwrap();
     let points = diagram.as_array().unwrap();
-    assert_eq!(points.len(), 1, "{diagram}");
-    assert_eq!(points[0]["fee"], parent_entry["fees"]["base"]);
-    assert_eq!(points[0]["weight"], parent_entry["weight"]);
+    assert_eq!(points.len(), 2, "{diagram}");
+    assert_eq!(points[0]["weight"], 0, "{diagram}");
+    assert_eq!(points[0]["fee"].as_f64(), Some(0.0), "{diagram}");
+    assert_eq!(points[1]["fee"], parent_entry["fees"]["base"]);
+    assert_eq!(points[1]["weight"], parent_entry["weight"]);
     dispatch(
         ctx,
         "prioritisetransaction",
