@@ -6675,6 +6675,11 @@ impl MempoolHub {
         can_ask_back: bool,
     ) -> WtxidInvState<P> {
         if self.try_recent_reject(wtxid) {
+            let id = peer.as_ref().map_or(0, |(id, _)| *id);
+            rbitcoin_log::debug!(
+                Txrelay,
+                "skip inv wtxid={wtxid} from peer={id}: recently rejected"
+            );
             return WtxidInvState::Have;
         }
         let hit = self
