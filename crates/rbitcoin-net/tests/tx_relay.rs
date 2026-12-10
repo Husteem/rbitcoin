@@ -1630,19 +1630,48 @@ fn sigop_adjusted_weight_feeds_cluster_and_confirm_memory() {
 }
 
 /// Core `getmempoolfeeratediagram`: `(0, 0)`, then running totals of
-/// sigop-adjusted weight and fee in exact chunk-feerate order. Both chunks
-/// truncate to 1980 sat/kvB; the cheaper one (1000 / 2020 WU) is the
-/// higher feerate and comes first.
+/// sigop-adjusted weight and modified fee over every chunk in Core's chunk
+/// order. `high` and `low` both truncate to 1980 sat/kvB; the cheaper one
+/// (1000 / 2020 WU) is the higher feerate and comes first. A parent and its
+/// child at the same feerate stay two chunks and come out in linearization
+/// order (equal-feerate prefix weight), the larger parent first. A chunk
+/// prioritised below zero is the last point.
 #[test]
-fn feerate_diagram_is_cumulative_in_exact_feerate_order() {
+fn feerate_diagram_is_cumulative_in_core_chunk_order() {
     let (_store, q, cbs) = pad_cbs(12);
     let spk = ScriptBuf::from_bytes(vec![0x51]);
     let high = spend_true(cbs[0], 1_000, spk.clone());
-    let low = spend_true(cbs[1], 1_089, spk);
-    let (mp, hub) = hub_with_live_rows(&q, &[(&low, 1_089, 2_200, 0), (&high, 1_000, 400, 101)]);
+    let low = spend_true(cbs[1], 1_089, spk.clone());
+    let parent = spend_true(cbs[2], 600, spk.clone());
+    let child = spend_vout(
+        OutPoint {
+            txid: parent.compute_txid(),
+            vout: 0,
+        },
+        parent.output[0].value.to_sat() - 200,
+    );
+    let neg = spend_true(cbs[3], 100, spk);
+    let (mp, hub) = hub_with_live_rows(
+        &q,
+        &[
+            (&low, 1_089, 2_200, 0),
+            (&high, 1_000, 400, 101),
+            (&parent, 600, 600, 0),
+            (&child, 200, 200, 0),
+            (&neg, 100, 400, 0),
+        ],
+    );
+    hub.prioritise_tx(neg.compute_txid(), -300);
     assert_eq!(
         hub.feerate_diagram(),
-        vec![(0, 0), (2_020, 1_000), (4_220, 2_089)]
+        vec![
+            (0, 0),
+            (600, 600),
+            (800, 800),
+            (2_820, 1_800),
+            (5_020, 2_889),
+            (5_420, 2_689),
+        ]
     );
     let _ = std::fs::remove_dir_all(&mp);
 }
@@ -8490,6 +8519,7 @@ fn cpfp_package_meters_the_chunk_once() {
             txids: Vec::new(),
             fee_sat,
             weight,
+            equal_feerate_prefix_weight: weight,
         }
         .fee_rate_sat_per_kvb()
     }
@@ -8637,6 +8667,7 @@ fn admit_1p1c_meters_the_chunk_before_orphan_promotion() {
             txids: Vec::new(),
             fee_sat,
             weight,
+            equal_feerate_prefix_weight: weight,
         }
         .fee_rate_sat_per_kvb()
     }

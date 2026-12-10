@@ -7810,28 +7810,43 @@ impl MempoolHub {
     }
 
     /// Core `getmempoolfeeratediagram`: `(0, 0)`, then the running sum of
-    /// `(sigop-adjusted weight, modified fee)` over the positive-fee mining
-    /// chunks in decreasing exact feerate.
+    /// `(sigop-adjusted weight, modified fee)` over every mining chunk, in
+    /// Core's chunk order: higher exact feerate, then smaller equal-feerate
+    /// prefix weight, then smaller maximum txid.
     pub fn feerate_diagram(&self) -> Vec<(u64, i64)> {
         use rbitcoin_mempool::linearize::FeeFrac;
+        use std::cmp::Ordering;
         let deltas = self.fee_deltas.lock().unwrap().clone();
         let d = |id: Txid| deltas.get(&id).copied().unwrap_or(0);
         let g = self.lock_read();
-        let mut chunks: Vec<(u64, i64)> = Vec::new();
-        for ch in g.graph.mining_chunks_for_delta(&d) {
-            let ids: std::collections::BTreeSet<_> = ch.txids.iter().copied().collect();
-            let fee = g.graph.set_modified_fee(&ids, &d);
-            if fee <= 0 {
-                continue;
-            }
-            chunks.push((ch.weight, fee));
-        }
+        let mut chunks: Vec<((u64, i64), u64, Option<Txid>)> = g
+            .graph
+            .mining_chunks_for_delta(&d)
+            .into_iter()
+            .map(|ch| {
+                let ids: BTreeSet<_> = ch.txids.iter().copied().collect();
+                let fee = g.graph.set_modified_fee(&ids, &d);
+                let max_txid = ch.txids.iter().max().copied();
+                ((ch.weight, fee), ch.equal_feerate_prefix_weight, max_txid)
+            })
+            .collect();
         drop(g);
-        chunks.sort_by(|a, b| FeeFrac::new(b.1, b.0).rank(&FeeFrac::new(a.1, a.0)));
-        let sums = chunks.into_iter().scan((0u64, 0i64), |sum, (weight, fee)| {
-            *sum = (sum.0.saturating_add(weight), sum.1.saturating_add(fee));
-            Some(*sum)
+        chunks.sort_by(|((aw, af), a_prefix, a_max), ((bw, bf), b_prefix, b_max)| {
+            let (a, b) = (FeeFrac::new(*af, *aw), FeeFrac::new(*bf, *bw));
+            if a.higher_rate(&b) {
+                return Ordering::Less;
+            }
+            if b.higher_rate(&a) {
+                return Ordering::Greater;
+            }
+            a_prefix.cmp(b_prefix).then(a_max.cmp(b_max))
         });
+        let sums = chunks
+            .into_iter()
+            .scan((0u64, 0i64), |sum, ((weight, fee), _, _)| {
+                *sum = (sum.0.saturating_add(weight), sum.1.saturating_add(fee));
+                Some(*sum)
+            });
         std::iter::once((0, 0)).chain(sums).collect()
     }
 
