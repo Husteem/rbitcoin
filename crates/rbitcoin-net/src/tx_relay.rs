@@ -9236,8 +9236,8 @@ fn electrum_pool_height(g: &ActiveMempool, tx: &Transaction) -> i64 {
     0
 }
 
-/// The pool side of an Electrum 1.7 outpoint status. Heights are
-/// [`electrum_pool_height`]s.
+/// The pool side of an Electrum 1.7 outpoint status. A height is 0, or -1
+/// when the tx spends another live tx.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PoolOutpoint {
     /// Height of the live tx that creates the outpoint.
