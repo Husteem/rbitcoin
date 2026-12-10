@@ -4490,11 +4490,9 @@ pub fn outpoint_status(
         spender: funder_height.and(spender.or(pool.spender.map(|(t, h)| (t.to_byte_array(), h)))),
         pool,
     };
-    if status.spender.is_none() {
-        // A funder or spend that a disconnect took out may not be back in
-        // the pool yet.
-        rbitcoin_net::require_settled(mempool, settle0).map_err(|e| e.to_string())?;
-    }
+    // A disconnect between the chain reads and the pool read can leave a
+    // funder or spend in neither, or a chain height the tip no longer has.
+    rbitcoin_net::require_settled(mempool, settle0).map_err(|e| e.to_string())?;
     Ok(status)
 }
 

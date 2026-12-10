@@ -2857,29 +2857,36 @@ async fn accept_pushes_a_subscribed_outpoint_it_creates_or_replaces() {
 }
 
 /// A disconnect that takes out an outpoint's funder while its pool spender
-/// stays is refused until the pool settles, not answered `{}`.
+/// stays is refused until the pool settles, whether it lands before the
+/// funder read or after it.
 #[cfg(debug_assertions)]
 #[tokio::test]
 async fn outpoint_whose_funder_a_disconnect_took_out_waits_for_the_pool() {
-    let pad = pool_pad().await;
-    let funded = pad_funded_outpoint(&pad.q);
-    pad.mp.set_relay_enabled(true);
-    pad.mp
-        .admit(&pad_spend(funded, 90_000))
-        .expect("accept spender");
-    let mp = Arc::clone(&pad.mp);
-    set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::StatusStart, move |q| {
-        q.disconnect_tip().map_err(|e| e.to_string())?;
-        drop(mp.template_hold());
-        Ok(())
-    });
-    let status = outpoint_status(
-        &pad.q,
-        Some(pad.mp.as_ref()),
-        &json!([funded.txid.to_string(), 0]),
-    );
-    assert_eq!(status.err().as_deref(), Some("chain view moved"));
-    let _ = std::fs::remove_dir_all(&pad.dir);
+    for step in [
+        OutpointReadStep::StatusStart,
+        OutpointReadStep::StatusSpender,
+    ] {
+        let pad = pool_pad().await;
+        let funded = pad_funded_outpoint(&pad.q);
+        pad.mp.set_relay_enabled(true);
+        pad.mp
+            .admit(&pad_spend(funded, 90_000))
+            .expect("accept spender");
+        let mp = Arc::clone(&pad.mp);
+        set_outpoint_read_hook_for_test(&pad.q, step, move |q| {
+            q.disconnect_tip().map_err(|e| e.to_string())?;
+            drop(mp.template_hold());
+            Ok(())
+        });
+        let status = outpoint_status(
+            &pad.q,
+            Some(pad.mp.as_ref()),
+            &json!([funded.txid.to_string(), 0]),
+        )
+        .map(|s| s.to_json());
+        assert_eq!(status, Err("chain view moved".into()), "{step:?}");
+        let _ = std::fs::remove_dir_all(&pad.dir);
+    }
 }
 
 /// An outpoint-only lag recovery whose pool check overlaps a held pool or whose
