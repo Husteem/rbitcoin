@@ -2837,8 +2837,9 @@ impl ActiveMempool {
     /// [`Self::evict_to_budget`], sparing `spare` (see
     /// `PreparedAdmit::restoring`). When it is the worst chunk alone, the
     /// next worst chunk goes instead, so a spared insert does not stop the
-    /// trim with the pool over its cap. Only when no other chunk is left
-    /// does `spare` go too.
+    /// trim with the pool over its cap. That includes an earlier chunk of
+    /// its own cluster (see [`Self::spared_cluster_victim`]). Only when no
+    /// other chunk is left does `spare` go too.
     fn evict_to_budget_sparing(&mut self, spare: Option<Txid>) -> Result<Vec<Txid>, AcceptError> {
         let Some(spare) = spare else {
             return self.evict_to_budget();
@@ -2846,9 +2847,27 @@ impl ActiveMempool {
         let spared = |ch: &Chunk| ch.txids.as_slice() == std::slice::from_ref(&spare);
         let mut gone = Vec::new();
         while self.graph.total_weight() > self.max_weight {
-            let other = self.graph.worst_chunks.values().find(|ch| !spared(ch)).cloned();
-            let Some(chunk) = other.or_else(|| self.graph.worst_chunk().map(|(_, ch)| ch)) else {
-                break;
+            let other = self
+                .graph
+                .worst_chunks
+                .iter()
+                .find(|(_, ch)| !spared(ch))
+                .map(|(&key, ch)| (key, ch.clone()));
+            let own = self.spared_cluster_victim(&spare);
+            let chunk = match (other, own) {
+                (Some((ok, o)), Some((sk, s))) => {
+                    if sk < ok {
+                        s
+                    } else {
+                        o
+                    }
+                }
+                (Some((_, o)), None) => o,
+                (None, Some((_, s))) => s,
+                (None, None) => match self.graph.worst_chunk() {
+                    Some((_, ch)) => ch,
+                    None => break,
+                },
             };
             let n = self.evict_chunk(&chunk);
             if n.is_empty() {
@@ -2946,6 +2965,26 @@ impl ActiveMempool {
             spent.extend(tx.input.iter().map(|i| i.previous_output));
         }
         false
+    }
+
+    /// When `spared` is its cluster's tail chunk alone, the index holds only
+    /// that tail, so the cluster's earlier chunks (the other child of a fork)
+    /// are never offered. Return the worst of them that holds no ancestor of
+    /// `spared`, so evicting its tree leaves `spared` in, keyed like
+    /// [`TxGraph::worst_chunks`] to compare with the other clusters' tails.
+    fn spared_cluster_victim(&self, spared: &Txid) -> Option<((u64, Txid), Chunk)> {
+        let c = self.graph.cluster_of(spared)?;
+        if c.chunks.last()?.txids.as_slice() != std::slice::from_ref(spared) {
+            return None;
+        }
+        let rep = *c.members.iter().next()?;
+        let ancestors = self.graph.ancestor_set(spared)?;
+        // Exact chunk feerates never rise, so the last eligible one is worst.
+        c.chunks
+            .into_iter()
+            .rev()
+            .find(|ch| ch.txids.iter().all(|t| !ancestors.contains(t)))
+            .map(|ch| ((ch.fee_rate_sat_per_kvb(), rep), ch))
     }
 
     /// Count / weight / topo checks for an ancestor package (no graph lock).
