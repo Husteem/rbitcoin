@@ -8248,14 +8248,19 @@ async fn fetch_parked_parents(
 /// Core `AlreadyHaveTx` for a received tx, which is dropped unvalidated: a
 /// recent reject, or a parked wtxid whose sender is no new announcer. Unlike
 /// Core, a mempool hit is not had here; it goes on to the duplicate handling
-/// in [`on_tx`].
+/// in [`on_tx`]. Returns why the tx is had, for the DEBUG line of the drop.
 fn already_had_unvalidated(
     mp: &crate::tx_relay::MempoolHub,
     txid: &bitcoin::Txid,
     wtxid: &bitcoin::Wtxid,
-) -> bool {
-    mp.try_recent_reject(wtxid)
-        || (mp.try_orphan_missing(wtxid).is_some() && !mp.try_contains(txid))
+) -> Option<&'static str> {
+    if mp.try_recent_reject(wtxid) {
+        return Some("recently rejected");
+    }
+    if mp.try_orphan_missing(wtxid).is_some() && !mp.try_contains(txid) {
+        return Some("already parked as an orphan");
+    }
+    None
 }
 
 pub async fn on_tx(
@@ -8286,7 +8291,12 @@ pub async fn on_tx(
             let trusted = session
                 .is_some_and(|s| s.peer_hub().is_some_and(|ph| ph.session_is_trusted_peer(s)));
             // The trusted peer already accepted the tx, so judge it again.
-            if !trusted && already_had_unvalidated(mp, &txid, &wtxid) {
+            if let Some(why) = (!trusted)
+                .then(|| already_had_unvalidated(mp, &txid, &wtxid))
+                .flatten()
+            {
+                let id = session.map(|s| s.id).unwrap_or(0);
+                rbitcoin_log::debug!(Txrelay, "skip {txid} (wtxid={wtxid}) from peer={id}: {why}");
                 mp.resolve_tx_request(&txid, &wtxid, false);
                 maybe_force_relay_recent_reject(hub, session, mp, txid, wtxid);
                 return Ok(());
