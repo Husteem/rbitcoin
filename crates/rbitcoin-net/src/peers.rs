@@ -597,6 +597,7 @@ pub struct LivePeer {
     pub pingtime: Mutex<Option<f64>>,
     pub minping: Mutex<Option<f64>>,
     pub owner: std::sync::Weak<PeerHub>,
+    mock_now: Arc<AtomicU64>,
     pub recv: Mutex<HashMap<String, u64>>,
     pub sent: Mutex<HashMap<String, u64>>,
     pub last_block: AtomicU64,
@@ -696,14 +697,6 @@ pub fn tcp_has_peer_fin(_tcp: &std::net::TcpStream) -> bool {
     false
 }
 
-/// Hub clock (mock-aware), or system time once the hub is gone.
-fn hub_secs(owner: &Weak<PeerHub>) -> u64 {
-    owner
-        .upgrade()
-        .map(|h| h.now_secs())
-        .unwrap_or_else(crate::v2::system_secs)
-}
-
 impl LivePeer {
     pub fn attach_wire(&self, wire: crate::v2::WireBytes) {
         *self.wire.lock().unwrap_or_else(|e| e.into_inner()) = Some(wire);
@@ -711,8 +704,7 @@ impl LivePeer {
 
     /// Socket counters stamped with the hub clock, attached to this row.
     pub fn new_wire(&self) -> crate::v2::WireBytes {
-        let owner = self.owner.clone();
-        let wire = crate::v2::WireBytes::with_clock(Arc::new(move || hub_secs(&owner)));
+        let wire = crate::v2::WireBytes::with_clock(Arc::clone(&self.mock_now));
         self.attach_wire(wire.clone());
         wire
     }
@@ -1598,7 +1590,7 @@ impl LivePeer {
     }
 
     pub fn clock_now(&self) -> u64 {
-        hub_secs(&self.owner)
+        crate::v2::node_secs(&self.mock_now)
     }
 
     pub fn connected_at(&self) -> u64 {
@@ -2316,7 +2308,7 @@ pub struct PeerHub {
     /// Peers we asked to send us compact (BIP152 HB, max 3, prefer outbound).
     pub hb_selected: Mutex<Vec<u64>>,
     /// `setmocktime` seconds; `0` means wall clock.
-    pub mock_now: AtomicU64,
+    pub mock_now: Arc<AtomicU64>,
     /// Bumped by [`Self::set_mock_now`] so a live session runs its heartbeat
     /// on that call. A `watch` keeps the jump if it lands between waits.
     session_heartbeat: watch::Sender<u64>,
@@ -2691,7 +2683,7 @@ impl PeerHub {
             connect_default_port: AtomicU16::new(0),
             dial_tx: Mutex::new(None),
             hb_selected: Mutex::new(Vec::new()),
-            mock_now: AtomicU64::new(0),
+            mock_now: Arc::new(AtomicU64::new(0)),
             session_heartbeat: watch::channel(0).0,
             #[cfg(debug_assertions)]
             heartbeat_laps: AtomicU64::new(0),
@@ -4041,15 +4033,11 @@ impl PeerHub {
     }
 
     pub fn now_secs(&self) -> u64 {
-        let mock = self.mock_now.load(Ordering::Acquire);
-        if mock != 0 {
-            return mock;
-        }
-        crate::v2::system_secs()
+        crate::v2::node_secs(&self.mock_now)
     }
 
     pub fn set_mock_now(&self, ts: u64) {
-        self.mock_now.store(ts, Ordering::Release);
+        self.mock_now.store(ts, Ordering::Relaxed);
         let g = self.live.read().unwrap_or_else(|e| e.into_inner());
         for p in g.values() {
             p.queue_self_announce_if_due();
@@ -4379,6 +4367,7 @@ impl PeerHub {
             pingtime: Mutex::new(None),
             minping: Mutex::new(None),
             owner: Arc::downgrade(self),
+            mock_now: Arc::clone(&self.mock_now),
             recv: Mutex::new(HashMap::new()),
             sent: Mutex::new(HashMap::new()),
             last_block: AtomicU64::new(0),

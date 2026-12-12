@@ -77,14 +77,19 @@ pub fn v2_packet_decryption_failure_log() -> &'static str {
     "p2p: v2 packet did not decrypt"
 }
 
-/// Unix seconds for [`WireBytes`] stamps.
-pub type WireClock = Arc<dyn Fn() -> u64 + Send + Sync>;
-
-pub(crate) fn system_secs() -> u64 {
+fn system_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Returns `mock` if it is nonzero, else the system time in unix seconds.
+pub(crate) fn node_secs(mock: &AtomicU64) -> u64 {
+    match mock.load(Ordering::Relaxed) {
+        0 => system_secs(),
+        t => t,
+    }
 }
 
 /// Raw TCP bytes observed after connect, and the unix seconds they last
@@ -95,7 +100,8 @@ pub struct WireBytes {
     pub sent: Arc<AtomicU64>,
     pub last_recv: Arc<AtomicU64>,
     pub last_sent: Arc<AtomicU64>,
-    clock: WireClock,
+    /// A clone of `PeerHub::mock_now`.
+    clock: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for WireBytes {
@@ -117,10 +123,10 @@ impl Default for WireBytes {
 
 impl WireBytes {
     pub fn new() -> Self {
-        Self::with_clock(Arc::new(system_secs))
+        Self::with_clock(Arc::new(AtomicU64::new(0)))
     }
 
-    pub fn with_clock(clock: WireClock) -> Self {
+    pub fn with_clock(clock: Arc<AtomicU64>) -> Self {
         Self {
             recv: Arc::new(AtomicU64::new(0)),
             sent: Arc::new(AtomicU64::new(0)),
@@ -153,7 +159,7 @@ pub struct CountRead<R> {
     inner: R,
     n: Arc<AtomicU64>,
     at: Arc<AtomicU64>,
-    clock: WireClock,
+    clock: Arc<AtomicU64>,
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for CountRead<R> {
@@ -168,7 +174,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for CountRead<R> {
                 let added = buf.filled().len().saturating_sub(before);
                 if added > 0 {
                     self.n.fetch_add(added as u64, Ordering::Relaxed);
-                    self.at.store((self.clock)(), Ordering::Relaxed);
+                    self.at.store(node_secs(&self.clock), Ordering::Relaxed);
                 }
                 Poll::Ready(Ok(()))
             }
@@ -181,7 +187,7 @@ pub struct CountWrite<W> {
     inner: W,
     n: Arc<AtomicU64>,
     at: Arc<AtomicU64>,
-    clock: WireClock,
+    clock: Arc<AtomicU64>,
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for CountWrite<W> {
@@ -194,7 +200,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CountWrite<W> {
             Poll::Ready(Ok(n)) => {
                 if n > 0 {
                     self.n.fetch_add(n as u64, Ordering::Relaxed);
-                    self.at.store((self.clock)(), Ordering::Relaxed);
+                    self.at.store(node_secs(&self.clock), Ordering::Relaxed);
                 }
                 Poll::Ready(Ok(n))
             }
