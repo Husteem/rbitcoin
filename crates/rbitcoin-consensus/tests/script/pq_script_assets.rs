@@ -1,5 +1,4 @@
-//! Shared vectors for P2MR (BIP 360), bk keys in tapscript, and
-//! OP_CHECKSHRINCS, from the reference branch of Bitcoin Core
+//! Shared vectors for P2MR (BIP 360) and OP_CHECKSHRINCS, from the reference branch of Bitcoin Core
 //! (`tests/fixtures/README.md` has the commit).
 //!
 //! Each entry is one input spend, in Core's `script_assets_test.json` shape,
@@ -49,11 +48,6 @@ const ERRORS: &[(&str, &str)] = &[
     ),
     ("Push value size limit exceeded", "PUSH_SIZE"),
     ("Push value size limit exceeded", "push too large"),
-    ("Stack size limit exceeded", "stack size"),
-    (
-        "Stack size must be exactly one after execution",
-        "cleanstack",
-    ),
     ("Witness program hash mismatch", "WITNESS_PROGRAM_MISMATCH"),
     ("Empty public key in tapscript", "tapscript empty pubkey"),
     (
@@ -160,7 +154,7 @@ fn run_entries(flags_for: impl Fn(&str, &[&str]) -> Option<ScriptVerifyFlags>) -
                 let core = entry["error"].as_str().expect("error");
                 let ours: Vec<&str> = ERRORS
                     .iter()
-                    .filter(|(c, _)| core.starts_with(c))
+                    .filter(|(c, _)| core == *c)
                     .map(|(_, o)| *o)
                     .collect();
                 assert!(
