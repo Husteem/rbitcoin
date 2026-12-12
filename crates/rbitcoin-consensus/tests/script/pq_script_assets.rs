@@ -9,10 +9,16 @@
 //! of the others dropped. An entry must accept or reject as the file says,
 //! and a reject must carry the error mapped from Core's message.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use bitcoin::consensus::deserialize;
+use bitcoin::hashes::Hash;
 use bitcoin::hex::FromHex;
 use bitcoin::{ScriptBuf, Transaction, TxOut, Witness};
-use rbitcoin_consensus::block::{ScriptCheckJob, ScriptVerifyFlags};
+use rbitcoin_consensus::block::{
+    JobPrevouts, JobTx, PinParts, ScriptCheckJob, ScriptVerifyFlags, SharedPrevout,
+};
 use rbitcoin_consensus::error::ConsensusError;
 use serde_json::Value;
 
@@ -91,6 +97,36 @@ fn flags(names: &str) -> ScriptVerifyFlags {
     f
 }
 
+fn entries() -> Vec<Value> {
+    let text = include_str!("../fixtures/pq_script_assets/pq_script_assets.json");
+    serde_json::from_str(text).expect("fixture json")
+}
+
+/// The entry's transaction with `spend` (its `success` or `failure`) in the
+/// spending input, and the outputs it spends.
+fn spend_tx(entry: &Value, spend: &Value) -> (Transaction, Vec<TxOut>) {
+    let mut tx: Transaction =
+        deserialize(&hex(entry["tx"].as_str().expect("tx"))).expect("fixture tx");
+    let prevouts: Vec<TxOut> = entry["prevouts"]
+        .as_array()
+        .expect("prevouts")
+        .iter()
+        .map(|p| deserialize(&hex(p.as_str().expect("prevout"))).expect("fixture prevout"))
+        .collect();
+    let index = entry["index"].as_u64().expect("index") as usize;
+    tx.input[index].script_sig =
+        ScriptBuf::from(hex(spend["scriptSig"].as_str().expect("scriptSig")));
+    tx.input[index].witness = Witness::from_slice(
+        &spend["witness"]
+            .as_array()
+            .expect("witness")
+            .iter()
+            .map(|w| hex(w.as_str().expect("witness item")))
+            .collect::<Vec<_>>(),
+    );
+    (tx, prevouts)
+}
+
 struct Outcome {
     ran: usize,
     rejected: usize,
@@ -99,8 +135,7 @@ struct Outcome {
 /// Run each entry whose `requires` we implement under the flags
 /// `flags_for(entry flags, requires)` gives, skipping it on `None`.
 fn run_entries(flags_for: impl Fn(&str, &[&str]) -> Option<ScriptVerifyFlags>) -> Outcome {
-    let text = include_str!("../fixtures/pq_script_assets/pq_script_assets.json");
-    let entries: Vec<Value> = serde_json::from_str(text).expect("fixture json");
+    let entries = entries();
     let mut outcome = Outcome {
         ran: 0,
         rejected: 0,
@@ -119,15 +154,6 @@ fn run_entries(flags_for: impl Fn(&str, &[&str]) -> Option<ScriptVerifyFlags>) -
             continue;
         };
         let comment = entry["comment"].as_str().expect("comment");
-        let mut tx: Transaction =
-            deserialize(&hex(entry["tx"].as_str().expect("tx"))).expect("fixture tx");
-        let prevouts: Vec<TxOut> = entry["prevouts"]
-            .as_array()
-            .expect("prevouts")
-            .iter()
-            .map(|p| deserialize(&hex(p.as_str().expect("prevout"))).expect("fixture prevout"))
-            .collect();
-        let index = entry["index"].as_u64().expect("index") as usize;
         let (spend, expected) = match entry.get("success") {
             Some(spend) => (spend, None),
             None => {
@@ -144,16 +170,7 @@ fn run_entries(flags_for: impl Fn(&str, &[&str]) -> Option<ScriptVerifyFlags>) -
                 (&entry["failure"], Some(ours))
             }
         };
-        tx.input[index].script_sig =
-            ScriptBuf::from(hex(spend["scriptSig"].as_str().expect("scriptSig")));
-        tx.input[index].witness = Witness::from_slice(
-            &spend["witness"]
-                .as_array()
-                .expect("witness")
-                .iter()
-                .map(|w| hex(w.as_str().expect("witness item")))
-                .collect::<Vec<_>>(),
-        );
+        let (tx, prevouts) = spend_tx(entry, spend);
         let job = ScriptCheckJob::try_new(prevouts, tx, job_flags).expect("job");
         let got = rbitcoin_consensus::script::verify_job_all_inputs(&job);
         match (expected, got) {
@@ -196,4 +213,55 @@ fn pq_script_assets_unconfirmed_flags_enforce_the_drafts() {
             .then(ScriptVerifyFlags::unconfirmed)
     });
     assert!(outcome.rejected > 0, "no invalid entry ran");
+}
+
+/// A prevout pin that answers its first lookup and then reports the vout
+/// missing, so the spend's own lookup succeeds and the sighash's fails.
+struct PinOnce {
+    out: TxOut,
+    calls: AtomicUsize,
+}
+
+impl PinParts for PinOnce {
+    fn parts(&self, _vout: u32) -> Option<(u64, &[u8])> {
+        (self.calls.fetch_add(1, Ordering::Relaxed) == 0)
+            .then(|| (self.out.value.to_sat(), self.out.script_pubkey.as_bytes()))
+    }
+}
+
+/// A sighash that fails on a broken prevout pin is an internal error under a
+/// SHRINCS signature, as under a Schnorr one, not a hash-type reject.
+#[test]
+fn shrincs_sighash_keeps_internal_errors() {
+    let entries = entries();
+    for comment in [
+        "p2mr/secp: secp256k1 key, valid signature",
+        "p2mr/shrincs: SHRINCS key, stateful signature",
+    ] {
+        let entry = entries
+            .iter()
+            .find(|e| e["comment"] == comment)
+            .expect("fixture entry");
+        let (tx, mut prevouts) = spend_tx(entry, &entry["success"]);
+        assert_eq!(prevouts.len(), 1, "{comment}: one input");
+        let pin = PinOnce {
+            out: prevouts.remove(0),
+            calls: AtomicUsize::new(0),
+        };
+        let job = ScriptCheckJob::try_from_parts(
+            tx.compute_txid().to_byte_array(),
+            JobPrevouts::Shared(vec![SharedPrevout::Pinned {
+                outs: Arc::new(pin),
+                vout: 0,
+            }]),
+            JobTx::owned(tx),
+            flags(entry["flags"].as_str().expect("flags")),
+        )
+        .expect("job");
+        let got = rbitcoin_consensus::script::verify_job_all_inputs(&job);
+        assert!(
+            matches!(got, Err(ConsensusError::Internal(_))),
+            "{comment}: want an internal error, got {got:?}"
+        );
+    }
 }

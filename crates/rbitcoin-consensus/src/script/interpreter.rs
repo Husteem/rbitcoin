@@ -1450,10 +1450,14 @@ pub fn shrincs_sig_result(
     let exec = ctx.tapscript.as_ref().ok_or_else(|| {
         ConsensusError::Script("invariant: tapscript spend without tapleaf hash".into())
     })?;
-    // SIGHASH_SINGLE without a matching output has no message.
+    // SIGHASH_SINGLE without a matching output has no message. An internal
+    // error (missing midstate or prevout) is not the spend's fault.
     let sighash = exec
         .signature_hash(hash_type, ctx.codeseparator_pos.get(), SHRINCS_KEY_VERSION)
-        .map_err(|_| ConsensusError::Script("SHRINCS_SIG_HASHTYPE".into()))?;
+        .map_err(|e| match e {
+            ConsensusError::Script(_) => ConsensusError::Script("SHRINCS_SIG_HASHTYPE".into()),
+            e => e,
+        })?;
     crate::shrincs::verify(pubkey, &sighash, SHRINCS_CONTEXT, body)
         .map_err(|_| ConsensusError::Script("SHRINCS_SIG".into()))?;
     Ok(TapSigResult::Valid)
