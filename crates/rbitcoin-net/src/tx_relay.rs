@@ -2279,8 +2279,10 @@ impl MempoolHub {
     }
 
     /// Output + spent-input Electrum scripthashes for a live (or just-accepted) tx.
-    /// An output electrs does not index
-    /// ([`rbitcoin_query::scripthash::electrs_skips_script`]) adds none.
+    /// An output or prevout electrs does not index
+    /// ([`rbitcoin_query::scripthash::electrs_skips_script`]) adds none. A
+    /// restored input's stored hash is already absent for such a prevout
+    /// ([`rbitcoin_mempool::packed::VinAux`]).
     #[doc(hidden)]
     pub fn collect_tx_scripthashes(
         &self,
@@ -2301,12 +2303,14 @@ impl MempoolHub {
         for (i, inp) in tx.input.iter().enumerate() {
             let op = inp.previous_output;
             if let Some(creator) = mp.graph.creator(&op) {
-                if let Some(s) = mp
+                if let Some(o) = mp
                     .get_tx(&creator)
                     .and_then(|t| t.output.get(op.vout as usize))
-                    .map(|o| script_hash(o.script_pubkey.as_bytes()))
                 {
-                    out.push(s);
+                    let script = o.script_pubkey.as_bytes();
+                    if !rbitcoin_query::scripthash::electrs_skips_script(script) {
+                        out.push(script_hash(script));
+                    }
                     continue;
                 }
             }
@@ -2358,8 +2362,10 @@ impl MempoolHub {
     }
 
     /// Scripthashes of confirmed prevouts `ops`, read from the store. A
-    /// prevout with no row (unknown txid, or a vout past the outputs) gets
-    /// none. Any other read error is returned.
+    /// prevout with no row (unknown txid, or a vout past the outputs) or
+    /// whose script no scripthash view lists
+    /// ([`rbitcoin_query::scripthash::electrs_skips_script`]) gets none. Any
+    /// other read error is returned.
     #[doc(hidden)]
     pub fn batch_fill_script_hashes(
         &self,
@@ -2390,6 +2396,9 @@ impl MempoolHub {
                     Err(rbitcoin_store::StoreError::NotFound) => continue,
                     Err(e) => return Err(e),
                 };
+                if rbitcoin_query::scripthash::electrs_skips_script(&rec.script) {
+                    continue;
+                }
                 let op = OutPoint {
                     txid: Txid::from_byte_array(tid),
                     vout,
@@ -2413,7 +2422,10 @@ impl MempoolHub {
             }
         }
         for o in prevouts {
-            shs.push(script_hash(o.script_pubkey.as_bytes()));
+            let script = o.script_pubkey.as_bytes();
+            if !rbitcoin_query::scripthash::electrs_skips_script(script) {
+                shs.push(script_hash(script));
+            }
         }
         shs.sort_unstable();
         shs.dedup();
