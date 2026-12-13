@@ -9,7 +9,7 @@ use crate::peer::{
 use crate::seeds::AddrMan;
 use crate::socks::Dialer;
 use crate::tx_relay::{IsolatedLap, IsolatedTake, MempoolHub};
-use crate::v2::{read_v2_frame, write_v2_msg, V2Reader, V2Writer};
+use crate::v2::{read_v2_frame, write_v2_msg, NetTotals, V2Reader, V2Writer};
 use crate::{NetAddr, OnlyNet};
 use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::message_blockdata::Inventory;
@@ -59,17 +59,20 @@ pub fn isolated_broadcast_targets(
     out
 }
 
+/// Sends `tx` to `target` over an ephemeral connection.
 pub async fn send_tx_isolated(
     dialer: &Dialer,
+    net: &NetTotals,
     target: NetAddr,
     magic: Magic,
     tx: Transaction,
 ) -> Result<(), NetError> {
-    send_tx_isolated_timed(dialer, target, magic, tx, HANDSHAKE_TIMEOUT).await
+    send_tx_isolated_timed(dialer, net, target, magic, tx, HANDSHAKE_TIMEOUT).await
 }
 
 pub async fn send_tx_isolated_timed(
     dialer: &Dialer,
+    net: &NetTotals,
     target: NetAddr,
     magic: Magic,
     tx: Transaction,
@@ -93,7 +96,7 @@ pub async fn send_tx_isolated_timed(
         false,
         PRIVATE_BROADCAST_USER_AGENT,
         HandshakePolicy::private_broadcast(),
-        crate::v2::WireBytes::detached(),
+        net.open_socket(),
     )
     .await?;
     let handed_over =
@@ -151,6 +154,7 @@ async fn next_message(reader: &mut V2Reader, magic: Magic) -> Result<NetworkMess
 /// left the mempool meanwhile must not reach the next peer.
 pub async fn isolated_broadcast_known_tx(
     dialer: &Dialer,
+    net: &NetTotals,
     addrman: &Mutex<AddrMan>,
     magic: Magic,
     txid: bitcoin::Txid,
@@ -174,7 +178,7 @@ pub async fn isolated_broadcast_known_tx(
             rbitcoin_log::info!("isolated broadcast {txid}: left the mempool, not sent to {t}");
             return IsolatedBroadcast::Finished;
         }
-        match send_tx_isolated(dialer, t, magic, tx.clone()).await {
+        match send_tx_isolated(dialer, net, t, magic, tx.clone()).await {
             Ok(()) => rbitcoin_log::info!("isolated broadcast {txid} to {t}: sent"),
             // A failed dial is this target's attempt. The next target, or the
             // next queued tx, runs immediately. There is no poll interval.
@@ -205,6 +209,7 @@ fn note_isolated_backlog(mp: &MempoolHub, behind: usize, txid: Txid, warned: &mu
 pub fn spawn_isolated_broadcast_loop(
     mp: Arc<MempoolHub>,
     dialer: Dialer,
+    net: Arc<NetTotals>,
     addrman: Arc<Mutex<AddrMan>>,
     magic: Magic,
     resend_sweep: Duration,
@@ -257,7 +262,8 @@ pub fn spawn_isolated_broadcast_loop(
             // and this check never waits on the mempool lock.
             let in_pool = || mp.is_local_origin(&txid);
             let outcome =
-                isolated_broadcast_known_tx(&dialer, &addrman, magic, txid, tx, in_pool).await;
+                isolated_broadcast_known_tx(&dialer, &net, &addrman, magic, txid, tx, in_pool)
+                    .await;
             mp.isolated_sent(&txid);
             if outcome == IsolatedBroadcast::NoTargets {
                 mp.note_isolated_lap(IsolatedLap::NoTargets);

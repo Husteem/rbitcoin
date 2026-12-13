@@ -274,6 +274,7 @@ async fn ephemeral_broadcast_one_shot_tx_and_new_socks_creds() {
     let want = tx.compute_txid();
     send_tx_isolated_timed(
         &dialer,
+        &rbitcoin_net::NetTotals::new(Arc::default()),
         NetAddr::Ip(peer_addr),
         Magic::REGTEST,
         tx,
@@ -393,6 +394,7 @@ async fn ephemeral_broadcast() {
         spawn_isolated_broadcast_loop(
             mp.clone(),
             Dialer::Direct,
+            Arc::new(rbitcoin_net::NetTotals::new(Arc::default())),
             Arc::new(Mutex::new(am)),
             Magic::REGTEST,
             ISOLATED_RESEND_SWEEP,
@@ -455,6 +457,7 @@ async fn ephemeral_broadcast() {
     let sender = spawn_isolated_broadcast_loop(
         mp.clone(),
         Dialer::socks(proxy, true),
+        Arc::new(rbitcoin_net::NetTotals::new(Arc::default())),
         Arc::new(Mutex::new(am)),
         Magic::REGTEST,
         ISOLATED_RESEND_SWEEP,
@@ -516,6 +519,7 @@ async fn ephemeral_broadcast() {
     let sender = spawn_isolated_broadcast_loop(
         mp.clone(),
         Dialer::socks(proxy, true),
+        Arc::new(rbitcoin_net::NetTotals::new(Arc::default())),
         Arc::new(Mutex::new(am)),
         Magic::REGTEST,
         ISOLATED_RESEND_SWEEP,
@@ -558,6 +562,7 @@ async fn ephemeral_broadcast() {
     let sender = spawn_isolated_broadcast_loop(
         mp.clone(),
         Dialer::socks(proxy, true),
+        Arc::new(rbitcoin_net::NetTotals::new(Arc::default())),
         Arc::new(Mutex::new(am)),
         Magic::REGTEST,
         ISOLATED_RESEND_SWEEP,
@@ -678,6 +683,7 @@ async fn ephemeral_broadcast() {
     drop(closed);
     let err = send_tx_isolated_timed(
         &Dialer::Direct,
+        &rbitcoin_net::NetTotals::new(Arc::default()),
         NetAddr::Ip(dest),
         Magic::REGTEST,
         local.clone(),
@@ -723,6 +729,7 @@ async fn ephemeral_broadcast() {
     let sender = spawn_isolated_broadcast_loop(
         mp.clone(),
         Dialer::socks(proxy, true),
+        Arc::new(rbitcoin_net::NetTotals::new(Arc::default())),
         Arc::new(Mutex::new(am)),
         Magic::REGTEST,
         Duration::from_millis(50),
@@ -800,6 +807,7 @@ async fn ephemeral_broadcast_known_tx_one_shot() {
     let tx = dummy_tx();
     isolated_broadcast_known_tx(
         &Dialer::socks(proxy, true),
+        &rbitcoin_net::NetTotals::new(Arc::default()),
         &Mutex::new(am),
         Magic::REGTEST,
         tx.compute_txid(),
@@ -823,6 +831,7 @@ async fn onion_only_isolated_broadcast_never_reaches_clearnet() {
     let tx = dummy_tx();
     isolated_broadcast_known_tx(
         &Dialer::with_proxies(None, Some(onion_proxy.local_addr().unwrap()), true),
+        &rbitcoin_net::NetTotals::new(Arc::default()),
         &Mutex::new(am),
         Magic::REGTEST,
         tx.compute_txid(),
@@ -850,21 +859,20 @@ enum Answer {
     NoPong,
 }
 
-async fn recording_recipient(l: TcpListener, relay: bool, answer: Answer) -> Vec<NetworkMessage> {
+async fn recording_recipient(
+    l: TcpListener,
+    relay: bool,
+    answer: Answer,
+    wire: rbitcoin_net::WireBytes,
+) -> Vec<NetworkMessage> {
     use bitcoin::p2p::address::Address;
     use bitcoin::p2p::message_network::VersionMessage;
     use bitcoin::p2p::ServiceFlags;
     use rbitcoin_net::v2::{open_v2, write_v2_msg};
 
     let (stream, from) = l.accept().await.unwrap();
-    let (mut reader, mut writer, _wire, _tcp) = open_v2(
-        stream,
-        Magic::REGTEST,
-        true,
-        rbitcoin_net::WireBytes::detached(),
-    )
-    .await
-    .unwrap();
+    let (mut reader, mut writer, _wire, _tcp) =
+        open_v2(stream, Magic::REGTEST, true, wire).await.unwrap();
     let mut seen = Vec::new();
     while let Ok(Ok(frame)) = tokio::time::timeout(
         Duration::from_secs(5),
@@ -941,6 +949,44 @@ fn commands(seen: &[NetworkMessage]) -> Vec<&'static str> {
         .collect()
 }
 
+/// A private broadcast connection has no peer row, but its bytes must still
+/// count in the totals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn isolated_broadcast_bytes_count_in_net_totals() {
+    let peer_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer_l.local_addr().unwrap();
+    let peer_wire = rbitcoin_net::WireBytes::detached();
+    let recipient = tokio::spawn(recording_recipient(
+        peer_l,
+        true,
+        Answer::Core,
+        peer_wire.clone(),
+    ));
+    let (dialer, splice) = socks_to(peer_addr).await;
+    let net = rbitcoin_net::NetTotals::new(Arc::default());
+    send_tx_isolated_timed(
+        &dialer,
+        &net,
+        NetAddr::Ip(peer_addr),
+        Magic::REGTEST,
+        dummy_tx(),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    recipient.await.unwrap();
+    splice.abort();
+
+    assert!(peer_wire.recv() > 0 && peer_wire.sent() > 0);
+    assert_eq!(
+        net.totals(),
+        rbitcoin_net::NetBytes {
+            recv: peer_wire.sent(),
+            sent: peer_wire.recv(),
+        }
+    );
+}
+
 /// Core #29415 `PushNodeVersion` for a private broadcast connection: no
 /// services, time 0, both addresses unset, `/pynode:0.0.1/`, height 0,
 /// relay off. Then VERACK, INV, the tx once the peer asks with GETDATA, and
@@ -953,11 +999,17 @@ async fn isolated_broadcast_sends_core_private_broadcast_version() {
 
     let peer_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer_addr = peer_l.local_addr().unwrap();
-    let recipient = tokio::spawn(recording_recipient(peer_l, true, Answer::Core));
+    let recipient = tokio::spawn(recording_recipient(
+        peer_l,
+        true,
+        Answer::Core,
+        rbitcoin_net::WireBytes::detached(),
+    ));
     let (dialer, splice) = socks_to(peer_addr).await;
     let tx = dummy_tx();
     send_tx_isolated_timed(
         &dialer,
+        &rbitcoin_net::NetTotals::new(Arc::default()),
         NetAddr::Ip(peer_addr),
         Magic::REGTEST,
         tx.clone(),
@@ -993,7 +1045,12 @@ async fn isolated_broadcast_sends_core_private_broadcast_version() {
 
     let normal_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let normal_addr = normal_l.local_addr().unwrap();
-    let recipient = tokio::spawn(recording_recipient(normal_l, true, Answer::Core));
+    let recipient = tokio::spawn(recording_recipient(
+        normal_l,
+        true,
+        Answer::Core,
+        rbitcoin_net::WireBytes::detached(),
+    ));
     let stream = TcpStream::connect(normal_addr).await.unwrap();
     let our = stream.local_addr().unwrap();
     let (_ver, reader, writer, _wire, tcp) = connect_and_handshake_timed(
@@ -1033,10 +1090,16 @@ async fn isolated_broadcast_sends_core_private_broadcast_version() {
 async fn isolated_broadcast_skips_a_peer_that_does_not_relay() {
     let peer_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer_addr = peer_l.local_addr().unwrap();
-    let recipient = tokio::spawn(recording_recipient(peer_l, false, Answer::Core));
+    let recipient = tokio::spawn(recording_recipient(
+        peer_l,
+        false,
+        Answer::Core,
+        rbitcoin_net::WireBytes::detached(),
+    ));
     let (dialer, splice) = socks_to(peer_addr).await;
     let sent = send_tx_isolated_timed(
         &dialer,
+        &rbitcoin_net::NetTotals::new(Arc::default()),
         NetAddr::Ip(peer_addr),
         Magic::REGTEST,
         dummy_tx(),
@@ -1062,10 +1125,16 @@ async fn isolated_broadcast_needs_getdata_and_pong() {
     ] {
         let peer_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer_addr = peer_l.local_addr().unwrap();
-        let recipient = tokio::spawn(recording_recipient(peer_l, true, answer));
+        let recipient = tokio::spawn(recording_recipient(
+            peer_l,
+            true,
+            answer,
+            rbitcoin_net::WireBytes::detached(),
+        ));
         let (dialer, splice) = socks_to(peer_addr).await;
         let sent = send_tx_isolated_timed(
             &dialer,
+            &rbitcoin_net::NetTotals::new(Arc::default()),
             NetAddr::Ip(peer_addr),
             Magic::REGTEST,
             dummy_tx(),
