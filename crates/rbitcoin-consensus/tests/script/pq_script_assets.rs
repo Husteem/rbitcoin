@@ -14,11 +14,13 @@ use std::sync::Arc;
 use bitcoin::consensus::deserialize;
 use bitcoin::hashes::Hash;
 use bitcoin::hex::FromHex;
-use bitcoin::{ScriptBuf, Transaction, TxOut, Witness};
+use bitcoin::{Amount, ScriptBuf, Transaction, TxOut, Witness};
 use rbitcoin_consensus::block::{
     JobPrevouts, JobTx, PinParts, ScriptCheckJob, ScriptVerifyFlags, SharedPrevout,
 };
 use rbitcoin_consensus::error::ConsensusError;
+use rbitcoin_consensus::script::crypto::TapSpentHashes;
+use rbitcoin_consensus::script::verify_input;
 use serde_json::Value;
 
 /// The deployments this tree and its reference branch implement.
@@ -97,8 +99,8 @@ fn entries() -> Vec<Value> {
 }
 
 /// The entry's transaction with `spend` (its `success` or `failure`) in the
-/// spending input, and the outputs it spends.
-fn spend_tx(entry: &Value, spend: &Value) -> (Transaction, Vec<TxOut>) {
+/// spending input, the outputs it spends, and the spending input's index.
+fn spend_tx(entry: &Value, spend: &Value) -> (Transaction, Vec<TxOut>, usize) {
     let mut tx: Transaction =
         deserialize(&hex(entry["tx"].as_str().expect("tx"))).expect("fixture tx");
     let prevouts: Vec<TxOut> = entry["prevouts"]
@@ -118,7 +120,24 @@ fn spend_tx(entry: &Value, spend: &Value) -> (Transaction, Vec<TxOut>) {
             .map(|w| hex(w.as_str().expect("witness item")))
             .collect::<Vec<_>>(),
     );
-    (tx, prevouts)
+    (tx, prevouts, index)
+}
+
+/// Verify input `index` of `job` alone, as Core's asset test does: the other
+/// inputs of an entry carry no witness.
+fn verify_entry_input(job: &ScriptCheckJob, index: usize) -> Result<(), ConsensusError> {
+    let i = job.inputs().nth(index).expect("entry index");
+    let (value, script) = job.prevout_parts(i)?;
+    verify_input(
+        job,
+        i,
+        &job.tx,
+        &mut None,
+        job.pre()?,
+        &TapSpentHashes::default(),
+        Amount::from_sat(value),
+        script,
+    )
 }
 
 struct Outcome {
@@ -164,9 +183,9 @@ fn run_entries(flags_for: impl Fn(&str, &[&str]) -> Option<ScriptVerifyFlags>) -
                 (&entry["failure"], Some(ours))
             }
         };
-        let (tx, prevouts) = spend_tx(entry, spend);
+        let (tx, prevouts, index) = spend_tx(entry, spend);
         let job = ScriptCheckJob::try_new(prevouts, tx, job_flags).expect("job");
-        let got = rbitcoin_consensus::script::verify_job_all_inputs(&job);
+        let got = verify_entry_input(&job, index);
         match (expected, got) {
             (None, Ok(())) => {}
             (None, Err(e)) => panic!("{comment}: valid spend rejected: {e:?}"),
@@ -236,7 +255,7 @@ fn shrincs_sighash_keeps_internal_errors() {
             .iter()
             .find(|e| e["comment"] == comment)
             .expect("fixture entry");
-        let (tx, mut prevouts) = spend_tx(entry, &entry["success"]);
+        let (tx, mut prevouts, _) = spend_tx(entry, &entry["success"]);
         assert_eq!(prevouts.len(), 1, "{comment}: one input");
         let pin = PinOnce {
             out: prevouts.remove(0),
