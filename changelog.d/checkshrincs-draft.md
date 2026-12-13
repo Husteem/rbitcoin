@@ -9,8 +9,8 @@ Added
   validation weight. In a tapscript that holds one, witness stack elements
   and pushes may be up to 6000 bytes instead of 520, and every opcode
   treats them as any other element. It activates with P2MR, as one
-  deployment: Confirm enforces it
-  from regtest height 1, moved by `test_activation_height=p2mr@H`; other
-  networks never activate it. The mempool applies it on every network,
-  which only tightens what it admits.
+  deployment: Confirm enforces it from regtest height 1, moved by
+  `test_activation_height=p2mr@H`, which other networks but mainnet also
+  take. The mempool applies it on every network, which only tightens what
+  it admits.
 - `bcs-harness` takes the flag names `P2MR` and `CHECKSHRINCS`.
