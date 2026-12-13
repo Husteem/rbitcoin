@@ -1579,6 +1579,7 @@ pub fn finish_submit(
         Ok(AcceptOutcome::IgnoredWeaker) if already_held => SubmitBlockOutcome::Duplicate,
         Ok(AcceptOutcome::IgnoredWeaker) => SubmitBlockOutcome::IgnoredWeaker,
         Err(rbitcoin_net::NetError::Cancelled) => SubmitBlockOutcome::IgnoredWeaker,
+        Err(rbitcoin_net::NetError::CatchUpOwnsChain) => SubmitBlockOutcome::Warmup,
         Err(e) if e.is_local_fault() => SubmitBlockOutcome::Error(e.to_string()),
         Err(e) => {
             let reason = submit_reject_reason(&e);
@@ -1606,6 +1607,10 @@ fn submit_outcome_json(outcome: SubmitBlockOutcome) -> Result<Value, Value> {
         SubmitBlockOutcome::IgnoredWeaker => Ok(json!("inconclusive")),
         SubmitBlockOutcome::Rejected(reason) => Ok(json!(reason)),
         SubmitBlockOutcome::Error(msg) => Err(rpc_error(ERR_VERIFY_ERROR, msg)),
+        SubmitBlockOutcome::Warmup => Err(rpc_error(
+            ERR_IN_WARMUP,
+            rbitcoin_net::NetError::CatchUpOwnsChain.to_string(),
+        )),
     }
 }
 
