@@ -362,7 +362,8 @@ fn ban_file_write_failure_rolls_back_and_retries() {
 }
 
 /// A ban that lands before publication refuses it: the published
-/// table never holds the banned session.
+/// table never holds the banned session. The refused handshake's bytes
+/// stay in the totals.
 #[test]
 fn publication_refuses_a_banned_endpoint() {
     let hub = rbitcoin_net::PeerHub::new();
@@ -370,6 +371,22 @@ fn publication_refuses_a_banned_endpoint() {
     let net = rbitcoin_net::NetAddr::Ip(addr);
     let provisional =
         hub.register_connecting_net(addr, net, addr, false, PeerConnType::OutboundFullRelay);
+    let wire = provisional.new_wire();
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = [0u8; 90];
+            wire.count_read(&[0u8; 90][..])
+                .read_exact(&mut buf)
+                .await
+                .unwrap();
+            wire.count_write(Vec::new())
+                .write_all(&[0u8; 60])
+                .await
+                .unwrap();
+        });
     let target = parse_ban_target("203.0.113.9").unwrap();
     hub.ban_add(target, hub.now_secs() + 600, false).unwrap();
     let published = hub.register_handshaken_net(
@@ -381,11 +398,16 @@ fn publication_refuses_a_banned_endpoint() {
         },
         &ver(),
         PeerConnType::OutboundFullRelay,
-        rbitcoin_net::WireBytes::detached(),
+        wire.clone(),
     );
     assert!(published.is_none(), "a banned endpoint is not published");
     hub.unregister(provisional.id);
     assert!(hub.snapshot().is_empty());
+    drop((provisional, wire));
+    assert_eq!(
+        hub.byte_totals(),
+        rbitcoin_net::NetBytes { recv: 90, sent: 60 }
+    );
 }
 
 /// The interleaving the ban lock closes: `ban_add` and publication
