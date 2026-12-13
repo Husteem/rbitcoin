@@ -1,4 +1,6 @@
-use crate::config::{parse_btc_to_sat, ListenOpts, NodeConfig};
+use crate::config::{
+    parse_btc_to_sat, parse_connect_target, ListenOpts, NodeConfig, ParsedConnect,
+};
 use crate::error::NodeError;
 use crate::health::{run_health, NodeStatus, Phase};
 use bitcoin::consensus::Encodable;
@@ -1384,20 +1386,14 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         }
     }
     if seednode_now {
-        for raw in &config.listen.seednodes {
-            let addr = match resolve_seednode(raw, config.network) {
-                Ok(a) => a,
-                Err(e) => {
-                    warn!("seednode {raw}: {e}");
-                    continue;
-                }
-            };
-            let host = raw.split(':').next().unwrap_or(raw);
-            info!("Empty addrman, adding seednode ({host}) to addrfetch");
-            if let Err(e) = node.peers.dial_net(addr, PeerConnType::AddrFetch) {
-                warn!("seednode dial {addr}: {e}");
-            }
-        }
+        dial_seednodes(
+            &node.peers,
+            &config.listen.seednodes,
+            config.network,
+            config.listen.proxy.is_some(),
+            true,
+        )
+        .await;
     }
     let mut follow_now = false;
     if tip_follow_ready {
@@ -1429,6 +1425,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 arm_seednode_follow_wait(&node.hub.clock, follow_n);
                 let seeds = config.listen.seednodes.clone();
                 let network = config.network;
+                let proxied = config.listen.proxy.is_some();
                 let peers = Arc::clone(&node.peers);
                 let clock = Arc::clone(&node.hub.clock);
                 let stop = Arc::clone(&shutdown.flag);
@@ -1457,22 +1454,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                     if peers.outbound_full_relay_ids().len() >= 2 {
                         return;
                     }
-                    for raw in &seeds {
-                        let addr = match resolve_seednode(raw, network) {
-                            Ok(a) => a,
-                            Err(e) => {
-                                warn!("seednode {raw}: {e}");
-                                continue;
-                            }
-                        };
-                        let host = raw.split(':').next().unwrap_or(raw);
-                        info!(
-                        "Couldn't connect to peers from addrman after {ADD_NEXT_SEEDNODE_SECS} seconds. Adding seednode ({host}) to addrfetch"
-                    );
-                        if let Err(e) = peers.dial_net(addr, PeerConnType::AddrFetch) {
-                            warn!("seednode dial {addr}: {e}");
-                        }
-                    }
+                    dial_seednodes(&peers, &seeds, network, proxied, false).await;
                 });
             }
         }
@@ -2308,6 +2290,12 @@ pub fn proxied_connect_names(hosts: &[String], network: Network) -> Vec<rbitcoin
         .collect()
 }
 
+fn lookup_peer_host(host: &str, port: u16) -> Result<NetAddr, String> {
+    rbitcoin_net::parse_peer_addr_with_port(host, Some(port))
+        .map(NetAddr::from_socket)
+        .map_err(|e| e.to_string())
+}
+
 pub async fn resolve_connect_dns(hosts: &[String], network: Network) -> Vec<rbitcoin_net::NetAddr> {
     if hosts.is_empty() {
         return Vec::new();
@@ -2317,15 +2305,52 @@ pub async fn resolve_connect_dns(hosts: &[String], network: Network) -> Vec<rbit
     tokio::task::spawn_blocking(move || {
         hosts
             .iter()
-            .filter_map(|h| {
-                rbitcoin_net::parse_peer_addr_with_port(h, Some(port))
-                    .ok()
-                    .map(rbitcoin_net::NetAddr::from_socket)
-            })
+            .filter_map(|h| lookup_peer_host(h, port).ok())
             .collect()
     })
     .await
     .unwrap_or_default()
+}
+
+/// Dial `--seed-node` rows as addr-fetch. `empty_book` is the Core log for a
+/// book with no peers; the other log is the 10s fallback.
+async fn dial_seednodes(
+    peers: &rbitcoin_net::PeerHub,
+    raws: &[String],
+    network: Network,
+    proxied: bool,
+    empty_book: bool,
+) {
+    let raws = raws.to_vec();
+    let resolved = tokio::task::spawn_blocking(move || {
+        raws.into_iter()
+            .map(|raw| {
+                let addr = resolve_seednode(&raw, network, proxied);
+                (raw, addr)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    for (raw, addr) in resolved {
+        let addr = match addr {
+            Ok(addr) => addr,
+            Err(e) => {
+                warn!("seednode {raw}: {e}");
+                continue;
+            }
+        };
+        if empty_book {
+            info!("Empty addrman, adding seednode ({raw}) to addrfetch");
+        } else {
+            info!(
+                "Couldn't connect to peers from addrman after {ADD_NEXT_SEEDNODE_SECS} seconds. Adding seednode ({raw}) to addrfetch"
+            );
+        }
+        if let Err(e) = peers.dial_net(addr, PeerConnType::AddrFetch) {
+            warn!("seednode dial {addr}: {e}");
+        }
+    }
 }
 
 #[doc(hidden)]
@@ -4297,17 +4322,19 @@ pub fn external_endpoints_with_cjdns_bind(
     endpoints
 }
 
-/// Parse Core `-seednode` host or host:port using the chain default P2P port.
+/// One `--seed-node` row. A literal (IP, onion, I2P, CJDNS) is unchanged.
+/// A hostname is looked up, or, when `proxied`, handed to the proxy by name
+/// the same way [`proxied_connect_names`] pins `--connect`.
 #[doc(hidden)]
-pub fn resolve_seednode(raw: &str, network: Network) -> Result<NetAddr, String> {
-    if let Ok(a) = raw.parse::<NetAddr>() {
-        return Ok(a);
+pub fn resolve_seednode(raw: &str, network: Network, proxied: bool) -> Result<NetAddr, String> {
+    match parse_connect_target("seednode", raw).map_err(|e| e.to_string())? {
+        ParsedConnect::Addr(addr) => Ok(addr),
+        ParsedConnect::Dns(host) if proxied => proxied_connect_names(&[host], network)
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("bad seednode address: {raw}")),
+        ParsedConnect::Dns(host) => {
+            lookup_peer_host(&host, default_port(network)).map_err(|e| format!("dns lookup: {e}"))
+        }
     }
-    let ip: std::net::IpAddr = raw
-        .parse()
-        .map_err(|e| format!("bad seednode address: {e}"))?;
-    Ok(NetAddr::from_socket(SocketAddr::new(
-        ip,
-        default_port(network),
-    )))
 }
