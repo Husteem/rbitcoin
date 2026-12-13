@@ -938,6 +938,17 @@ impl Drop for IbdTipReaders {
 #[cfg(debug_assertions)]
 pub(crate) type TestHook = Box<dyn FnOnce() + Send>;
 
+/// Catch-up holds the chain while this lives ([`ChainHub::begin_catch_up`]).
+/// Dropping it hands block connects to tip-follow.
+#[must_use = "catch-up owns the chain only while the lease lives"]
+pub struct CatchUpLease(Arc<Query>);
+
+impl Drop for CatchUpLease {
+    fn drop(&mut self) {
+        self.0.set_ibd_mode(false);
+    }
+}
+
 /// Thread-safe chain façade used by peer sessions.
 pub struct ChainHub {
     pub query: Arc<Query>,
@@ -1681,6 +1692,32 @@ impl ChainHub {
     /// Clear a follow-session block inv once the walk has taken it.
     pub fn clear_header_inv_challenge(&self) {
         self.header_inv_challenge.store(false, Ordering::Release);
+    }
+
+    /// Hand the chain to catch-up until the lease drops. Taken under
+    /// `connect_lock`, so a tip connect already running finishes first and
+    /// none starts after. The IBD engine's own `ensure_genesis` and
+    /// `try_rewind_to_height_at` still run; every other connect returns
+    /// [`NetError::CatchUpOwnsChain`].
+    pub fn begin_catch_up(&self) -> CatchUpLease {
+        let _guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.query.set_ibd_mode(true);
+        CatchUpLease(Arc::clone(&self.query))
+    }
+
+    /// A [`CatchUpLease`] is live. Not [`Self::in_ibd`], which is Core's relay
+    /// latch and stays true into tip-follow.
+    pub fn catch_up_owns_chain(&self) -> bool {
+        self.query.ibd_mode()
+    }
+
+    /// `connect_lock` for a tip connect, refused while catch-up owns the chain.
+    fn tip_connect_lock(&self) -> Result<std::sync::MutexGuard<'_, ()>, NetError> {
+        let guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.catch_up_owns_chain() {
+            return Err(NetError::CatchUpOwnsChain);
+        }
+        Ok(guard)
     }
 
     /// Relay-inhibited: tip too old **or** work below the min-chain-work floor.
@@ -3402,7 +3439,7 @@ impl ChainHub {
         let mut template_hold = held_mp.as_ref().map(|mp| mp.template_hold());
         let was_ibd = on_tip.is_some() && self.in_ibd();
         if let Some(h) = on_tip {
-            let _guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = self.tip_connect_lock()?;
             let mut path = Vec::new();
             for ht in h.0..=tip {
                 if let Some(b) = self.block_at_height(ht)? {
@@ -3596,7 +3633,7 @@ impl ChainHub {
             let branch_tip = branch[branch.len() - 1].block_hash();
             tried.insert(branch_tip);
             let attempt = {
-                let _guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _guard = self.tip_connect_lock()?;
                 self.accept_branch_prefix(&branch)
             };
             match attempt {
@@ -3823,7 +3860,7 @@ impl ChainHub {
             ));
         }
 
-        let _guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.tip_connect_lock()?;
         // Same hash already tip/confirmed (or won a concurrent accept): drop —
         // do not plan Class A or assign create fks a second time (I4).
         if self.already_have(hash) {
@@ -3971,7 +4008,7 @@ impl ChainHub {
 
     #[doc(hidden)]
     pub fn accept_branch_inner(&self, blocks: &[Arc<Block>]) -> Result<AcceptOutcome, NetError> {
-        let _guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.tip_connect_lock()?;
         self.accept_branch_locked(blocks)
     }
 
@@ -5027,7 +5064,7 @@ impl ChainHub {
             };
             let branch_tip = branch[branch.len() - 1].block_hash();
             let attempt = {
-                let _guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _guard = self.tip_connect_lock()?;
                 self.accept_branch_prefix(&branch)
             };
             let e = match attempt {
