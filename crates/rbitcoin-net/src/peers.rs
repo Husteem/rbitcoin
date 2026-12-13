@@ -610,7 +610,7 @@ pub struct LivePeer {
     /// Last BIP133 feefilter we sent (`-1` = none yet).
     pub sent_feefilter_sat_kvb: AtomicI64,
     /// Shared with the TCP reader so split-header bytes count (`p2p_invalid_messages`).
-    pub socket_counters: Mutex<Option<Arc<SocketCounters>>>,
+    socket_counters: Mutex<Option<Arc<SocketCounters>>>,
     /// Compact hashes whose first `blocktxn` reconstruct already failed.
     pub failed_cmpct: Mutex<HashSet<BlockHash>>,
     /// Heights of blocks we have requested from this peer and not yet received
@@ -700,7 +700,7 @@ pub fn tcp_has_peer_fin(_tcp: &std::net::TcpStream) -> bool {
 }
 
 impl LivePeer {
-    pub fn attach_counters(&self, counters: Arc<SocketCounters>) {
+    fn attach_counters(&self, counters: Arc<SocketCounters>) {
         *self
             .socket_counters
             .lock()
