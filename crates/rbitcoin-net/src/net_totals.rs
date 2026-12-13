@@ -14,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Counts the bytes received and sent on all sockets since start, like
 /// Core's `nTotalBytesRecv` and `nTotalBytesSent`.
+#[doc(hidden)]
 pub struct NetTotals {
     /// A clone of `PeerHub::mock_now`.
     clock: Arc<AtomicU64>,
@@ -61,6 +62,7 @@ impl NetTotals {
 }
 
 /// A count of bytes received and sent.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NetBytes {
     pub recv: u64,
@@ -93,8 +95,7 @@ pub struct CountersHandle {
 }
 
 impl CountersHandle {
-    /// Returns a handle to counters that no [`NetTotals`] includes.
-    #[doc(hidden)]
+    /// Returns a handle to counters that no `NetTotals` includes.
     pub fn detached() -> Self {
         Self {
             counters: Arc::default(),
@@ -102,11 +103,13 @@ impl CountersHandle {
         }
     }
 
+    #[doc(hidden)]
     pub fn counters(&self) -> Arc<SocketCounters> {
         Arc::clone(&self.counters)
     }
 
     /// Wraps the two halves of the socket so they count the bytes they move.
+    #[doc(hidden)]
     pub fn wrap<R, W>(self, read: R, write: W) -> (CountRead<R>, CountWrite<W>) {
         let read = CountRead {
             inner: read,
@@ -123,6 +126,7 @@ impl CountersHandle {
 }
 
 /// Contains the counters for one socket.
+#[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct SocketCounters {
     recv: FlowCounters,
@@ -156,6 +160,7 @@ impl SocketCounters {
     }
 }
 
+#[doc(hidden)]
 pub struct CountRead<R> {
     inner: R,
     counters: Arc<SocketCounters>,
@@ -182,6 +187,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for CountRead<R> {
     }
 }
 
+#[doc(hidden)]
 pub struct CountWrite<W> {
     inner: W,
     counters: Arc<SocketCounters>,

@@ -99,15 +99,15 @@ fn snapshot_hides_fin_completed_keeps_connecting() {
     );
 }
 
-fn net_bytes(recv: u64, sent: u64) -> rbitcoin_net::NetBytes {
-    rbitcoin_net::NetBytes { recv, sent }
+fn net_bytes(recv: u64, sent: u64) -> rbitcoin_net::net_totals::NetBytes {
+    rbitcoin_net::net_totals::NetBytes { recv, sent }
 }
 
 /// Counted halves of a test socket. Reads return zeros and writes go
 /// nowhere.
 type Halves = (
-    rbitcoin_net::CountRead<tokio::io::Repeat>,
-    rbitcoin_net::CountWrite<tokio::io::Sink>,
+    rbitcoin_net::net_totals::CountRead<tokio::io::Repeat>,
+    rbitcoin_net::net_totals::CountWrite<tokio::io::Sink>,
 );
 
 fn halves(counters: rbitcoin_net::CountersHandle) -> Halves {
@@ -208,7 +208,7 @@ fn byte_totals_keep_bytes_of_disconnected_peers() {
 #[test]
 fn net_totals_sweep_closed_sockets_once() {
     let rt = current_thread_rt();
-    let net_totals = rbitcoin_net::NetTotals::new(Arc::default());
+    let net_totals = rbitcoin_net::net_totals::NetTotals::new(Arc::default());
     let mut sockets = [(); 4].map(|_| halves(net_totals.open_socket()));
     for (i, socket) in sockets.iter_mut().enumerate() {
         move_bytes(&rt, socket, 10 << i, 1 << i);
@@ -231,7 +231,7 @@ fn net_totals_sweep_closed_sockets_once() {
 #[test]
 fn net_totals_open_socket_sweeps_closed_sockets() {
     let rt = current_thread_rt();
-    let net_totals = rbitcoin_net::NetTotals::new(Arc::default());
+    let net_totals = rbitcoin_net::net_totals::NetTotals::new(Arc::default());
     let mut sockets = [(); 3].map(|_| halves(net_totals.open_socket()));
     for socket in &mut sockets {
         move_bytes(&rt, socket, 5, 2);
@@ -256,7 +256,7 @@ fn net_totals_count_bytes_of_a_kept_adapter() {
     use tokio::io::AsyncReadExt;
 
     let rt = current_thread_rt();
-    let net_totals = rbitcoin_net::NetTotals::new(Arc::default());
+    let net_totals = rbitcoin_net::net_totals::NetTotals::new(Arc::default());
     let (mut reader, writer) = halves(net_totals.open_socket());
     drop(writer);
 
@@ -284,7 +284,7 @@ fn net_totals_count_reads_and_writes_on_two_threads() {
         .worker_threads(2)
         .build()
         .unwrap();
-    let net_totals = rbitcoin_net::NetTotals::new(Arc::default());
+    let net_totals = rbitcoin_net::net_totals::NetTotals::new(Arc::default());
     let counters_handle = net_totals.open_socket();
     let counters = counters_handle.counters();
     let (mut read, mut write) = halves(counters_handle);

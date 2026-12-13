@@ -274,7 +274,7 @@ async fn ephemeral_broadcast_one_shot_tx_and_new_socks_creds() {
     let want = tx.compute_txid();
     send_tx_isolated_timed(
         &dialer,
-        &rbitcoin_net::NetTotals::new(Arc::default()),
+        &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
         NetAddr::Ip(peer_addr),
         Magic::REGTEST,
         tx,
@@ -394,7 +394,7 @@ async fn ephemeral_broadcast() {
         spawn_isolated_broadcast_loop(
             mp.clone(),
             Dialer::Direct,
-            Arc::new(rbitcoin_net::NetTotals::new(Arc::default())),
+            Arc::new(rbitcoin_net::net_totals::NetTotals::new(Arc::default())),
             Arc::new(Mutex::new(am)),
             Magic::REGTEST,
             ISOLATED_RESEND_SWEEP,
@@ -457,7 +457,7 @@ async fn ephemeral_broadcast() {
     let sender = spawn_isolated_broadcast_loop(
         mp.clone(),
         Dialer::socks(proxy, true),
-        Arc::new(rbitcoin_net::NetTotals::new(Arc::default())),
+        Arc::new(rbitcoin_net::net_totals::NetTotals::new(Arc::default())),
         Arc::new(Mutex::new(am)),
         Magic::REGTEST,
         ISOLATED_RESEND_SWEEP,
@@ -519,7 +519,7 @@ async fn ephemeral_broadcast() {
     let sender = spawn_isolated_broadcast_loop(
         mp.clone(),
         Dialer::socks(proxy, true),
-        Arc::new(rbitcoin_net::NetTotals::new(Arc::default())),
+        Arc::new(rbitcoin_net::net_totals::NetTotals::new(Arc::default())),
         Arc::new(Mutex::new(am)),
         Magic::REGTEST,
         ISOLATED_RESEND_SWEEP,
@@ -562,7 +562,7 @@ async fn ephemeral_broadcast() {
     let sender = spawn_isolated_broadcast_loop(
         mp.clone(),
         Dialer::socks(proxy, true),
-        Arc::new(rbitcoin_net::NetTotals::new(Arc::default())),
+        Arc::new(rbitcoin_net::net_totals::NetTotals::new(Arc::default())),
         Arc::new(Mutex::new(am)),
         Magic::REGTEST,
         ISOLATED_RESEND_SWEEP,
@@ -683,7 +683,7 @@ async fn ephemeral_broadcast() {
     drop(closed);
     let err = send_tx_isolated_timed(
         &Dialer::Direct,
-        &rbitcoin_net::NetTotals::new(Arc::default()),
+        &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
         NetAddr::Ip(dest),
         Magic::REGTEST,
         local.clone(),
@@ -729,7 +729,7 @@ async fn ephemeral_broadcast() {
     let sender = spawn_isolated_broadcast_loop(
         mp.clone(),
         Dialer::socks(proxy, true),
-        Arc::new(rbitcoin_net::NetTotals::new(Arc::default())),
+        Arc::new(rbitcoin_net::net_totals::NetTotals::new(Arc::default())),
         Arc::new(Mutex::new(am)),
         Magic::REGTEST,
         Duration::from_millis(50),
@@ -807,7 +807,7 @@ async fn ephemeral_broadcast_known_tx_one_shot() {
     let tx = dummy_tx();
     isolated_broadcast_known_tx(
         &Dialer::socks(proxy, true),
-        &rbitcoin_net::NetTotals::new(Arc::default()),
+        &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
         &Mutex::new(am),
         Magic::REGTEST,
         tx.compute_txid(),
@@ -831,7 +831,7 @@ async fn onion_only_isolated_broadcast_never_reaches_clearnet() {
     let tx = dummy_tx();
     isolated_broadcast_known_tx(
         &Dialer::with_proxies(None, Some(onion_proxy.local_addr().unwrap()), true),
-        &rbitcoin_net::NetTotals::new(Arc::default()),
+        &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
         &Mutex::new(am),
         Magic::REGTEST,
         tx.compute_txid(),
@@ -965,7 +965,7 @@ async fn isolated_broadcast_bytes_count_in_net_totals() {
         peer_counters_handle,
     ));
     let (dialer, splice) = socks_to(peer_addr).await;
-    let net_totals = rbitcoin_net::NetTotals::new(Arc::default());
+    let net_totals = rbitcoin_net::net_totals::NetTotals::new(Arc::default());
     send_tx_isolated_timed(
         &dialer,
         &net_totals,
@@ -982,7 +982,7 @@ async fn isolated_broadcast_bytes_count_in_net_totals() {
     assert!(peer_counters.recv() > 0 && peer_counters.sent() > 0);
     assert_eq!(
         net_totals.totals(),
-        rbitcoin_net::NetBytes {
+        rbitcoin_net::net_totals::NetBytes {
             recv: peer_counters.sent(),
             sent: peer_counters.recv(),
         }
@@ -1011,7 +1011,7 @@ async fn isolated_broadcast_sends_core_private_broadcast_version() {
     let tx = dummy_tx();
     send_tx_isolated_timed(
         &dialer,
-        &rbitcoin_net::NetTotals::new(Arc::default()),
+        &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
         NetAddr::Ip(peer_addr),
         Magic::REGTEST,
         tx.clone(),
@@ -1101,7 +1101,7 @@ async fn isolated_broadcast_skips_a_peer_that_does_not_relay() {
     let (dialer, splice) = socks_to(peer_addr).await;
     let sent = send_tx_isolated_timed(
         &dialer,
-        &rbitcoin_net::NetTotals::new(Arc::default()),
+        &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
         NetAddr::Ip(peer_addr),
         Magic::REGTEST,
         dummy_tx(),
@@ -1136,7 +1136,7 @@ async fn isolated_broadcast_needs_getdata_and_pong() {
         let (dialer, splice) = socks_to(peer_addr).await;
         let sent = send_tx_isolated_timed(
             &dialer,
-            &rbitcoin_net::NetTotals::new(Arc::default()),
+            &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
             NetAddr::Ip(peer_addr),
             Magic::REGTEST,
             dummy_tx(),

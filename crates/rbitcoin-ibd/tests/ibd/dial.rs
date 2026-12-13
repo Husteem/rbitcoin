@@ -1410,7 +1410,7 @@ async fn ibd_dial_over_ip_counts_bytes_in_net_totals() {
     assert!(peer_counters.recv() > 0 && peer_counters.sent() > 0);
     assert_eq!(
         peers.byte_totals(),
-        rbitcoin_net::NetBytes {
+        rbitcoin_net::net_totals::NetBytes {
             recv: peer_counters.sent(),
             sent: peer_counters.recv(),
         }

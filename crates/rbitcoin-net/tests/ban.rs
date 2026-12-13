@@ -401,7 +401,7 @@ fn publication_refuses_a_banned_endpoint() {
     drop((provisional, read, write));
     assert_eq!(
         hub.byte_totals(),
-        rbitcoin_net::NetBytes { recv: 90, sent: 60 }
+        rbitcoin_net::net_totals::NetBytes { recv: 90, sent: 60 }
     );
 }
 

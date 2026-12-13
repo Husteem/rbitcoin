@@ -549,7 +549,7 @@ async fn connect_isolated_net_never_dials_direct() {
         dest: [0x22; 32],
         port: 0,
     };
-    let net_totals = rbitcoin_net::NetTotals::new(Default::default());
+    let net_totals = rbitcoin_net::net_totals::NetTotals::new(Default::default());
     let err = send_tx_isolated(&Dialer::Direct, &net_totals, onion, magic, tx.clone())
         .await
         .unwrap_err();
