@@ -3276,6 +3276,85 @@ async fn compact_body_is_asked_of_another_peer_once() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A filled compact block refused because catch-up owns the chain is not the
+/// peer's fault. Like a full `block`, it costs no score and asks no body.
+#[tokio::test]
+async fn blocktxn_refused_during_catch_up_keeps_the_session() {
+    let (dir, hub, [a, _]) = compact_spend_pair("blocktxn-catch-up");
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let announcer = inbound_test_peer(&peers, 18477);
+    let other = outbound_test_peer(&peers, 18478);
+    let (ann_tx, mut ann_rx) = announcer.open_out();
+    let (_, mut other_rx) = other.open_out();
+    let mut follow = PeerFollowState::new();
+    follow.cmpct_version = 2;
+    let hash = a.block_hash();
+    on_cmpctblock(
+        &hub,
+        &ann_tx,
+        &mut follow,
+        Some(announcer.as_ref()),
+        &CmpctBlock {
+            compact_block: HeaderAndShortIds::from_block(&a, 0xbeef, 2, &[]).unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = sent(&mut ann_rx);
+    let _ = sent(&mut other_rx);
+
+    let _lease = hub.begin_catch_up();
+    let bt = BlockTransactions {
+        block_hash: hash,
+        transactions: vec![a.txdata[1].clone()],
+    };
+    on_blocktxn(&hub, &ann_tx, &mut follow, Some(announcer.as_ref()), &bt)
+        .await
+        .unwrap();
+    assert_eq!(follow.ban_score, 0, "a local refusal scores no peer");
+    assert!(
+        !asked_witness(&sent(&mut ann_rx), hash),
+        "the announcer is not asked for the full block"
+    );
+    assert!(
+        !asked_witness(&sent(&mut other_rx), hash),
+        "no other peer is asked for the body"
+    );
+    assert!(!follow.requested_blocks.contains(&hash));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// While catch-up owns the chain the IBD engine fetches bodies, so a body
+/// fallback asks no peer and leaves the body claimable.
+#[tokio::test]
+async fn body_fallback_asks_no_peer_while_catch_up_owns_the_chain() {
+    let (dir, hub, [a, _]) = compact_spend_pair("fallback-catch-up");
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let announcer = inbound_test_peer(&peers, 18479);
+    let other = outbound_test_peer(&peers, 18480);
+    let (ann_tx, mut ann_rx) = announcer.open_out();
+    let (_, mut other_rx) = other.open_out();
+    let mut follow = PeerFollowState::new();
+    let hash = a.block_hash();
+
+    let _lease = hub.begin_catch_up();
+    on_blocktxn_unconnectable(&hub, &ann_tx, &mut follow, Some(announcer.as_ref()), hash).unwrap();
+    assert!(
+        !asked_witness(&sent(&mut ann_rx), hash),
+        "the announcer is not asked"
+    );
+    assert!(
+        !asked_witness(&sent(&mut other_rx), hash),
+        "no other high-bandwidth peer is asked"
+    );
+    assert!(!follow.requested_blocks.contains(&hash));
+    assert!(
+        hub.claim_block_ask(&hash).is_some(),
+        "the body stays claimable"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Core `ProcessCompactBlockTxns` hands a filled body to `ProcessBlock` and
 /// does not ask for it again, so an invalid block is fetched from no peer.
 /// `FillBlock`'s `READ_STATUS_FAILED` asks the same peer for the full block
