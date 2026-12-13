@@ -7,7 +7,7 @@
 use crate::codec::{command_bytes_ok, FramedMessage, MAX_PROTOCOL_MESSAGE_LENGTH};
 use crate::error::NetError;
 use crate::net_permissions::NetPermissionFlags;
-use crate::net_totals::{CountRead, CountWrite, SocketBytes, WireCounters};
+use crate::net_totals::{CountRead, CountWrite, CountersHandle, SocketCounters};
 use crate::v2::{
     bip324_halves, counted_halves, encode_v2_contents, read_v2_frame_with_progress, v1_prefix,
     wait_v1_prefix_mismatch, write_v2_contents, write_v2_msg, PrefixedRead, V2Reader, V2Writer,
@@ -214,19 +214,19 @@ impl From<V2Writer> for PeerWriter {
 pub async fn open_inbound(
     stream: TcpStream,
     magic: Magic,
-    counters: WireCounters,
+    counters_handle: CountersHandle,
     perms: NetPermissionFlags,
 ) -> Result<
     (
         PeerReader,
         PeerWriter,
-        Arc<SocketBytes>,
+        Arc<SocketCounters>,
         std::net::TcpStream,
     ),
     NetError,
 > {
-    let bytes = counters.bytes();
-    let (mut reader, writer, tcp_shutdown) = counted_halves(stream, counters)?;
+    let counters = counters_handle.counters();
+    let (mut reader, writer, tcp_shutdown) = counted_halves(stream, counters_handle)?;
     let prefix = match wait_v1_prefix_mismatch(&mut reader, magic.to_bytes()).await {
         Err(NetError::V1Peer) if perms.has(NetPermissionFlags::V1) => {
             let reader = PrefixedRead {
@@ -237,14 +237,14 @@ pub async fn open_inbound(
             return Ok((
                 PeerReader::V1(V1Reader::new(reader)),
                 PeerWriter::V1(V1Writer::new(writer, magic)),
-                bytes,
+                counters,
                 tcp_shutdown,
             ));
         }
         other => other?,
     };
     let (r, w) = bip324_halves(reader, writer, prefix, magic, true).await?;
-    Ok((PeerReader::V2(r), PeerWriter::V2(w), bytes, tcp_shutdown))
+    Ok((PeerReader::V2(r), PeerWriter::V2(w), counters, tcp_shutdown))
 }
 
 /// `getpeerinfo.transport_protocol_type`.

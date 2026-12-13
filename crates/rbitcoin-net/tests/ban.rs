@@ -371,9 +371,9 @@ fn publication_refuses_a_banned_endpoint() {
     let net = rbitcoin_net::NetAddr::Ip(addr);
     let provisional =
         hub.register_connecting_net(addr, net, addr, false, PeerConnType::OutboundFullRelay);
-    let counters = provisional.new_wire();
-    let bytes = counters.bytes();
-    let (mut read, mut write) = counters.wrap(tokio::io::repeat(0), tokio::io::sink());
+    let counters_handle = provisional.open_socket();
+    let counters = counters_handle.counters();
+    let (mut read, mut write) = counters_handle.wrap(tokio::io::repeat(0), tokio::io::sink());
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
@@ -393,7 +393,7 @@ fn publication_refuses_a_banned_endpoint() {
         },
         &ver(),
         PeerConnType::OutboundFullRelay,
-        bytes,
+        counters,
     );
     assert!(published.is_none(), "a banned endpoint is not published");
     hub.unregister(provisional.id);

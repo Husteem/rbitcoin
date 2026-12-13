@@ -665,7 +665,7 @@ async fn silent_headers_peer() -> SocketAddr {
             true,
             "/rbitcoin:silent-headers/",
             HandshakePolicy::plain(),
-            rbitcoin_net::WireCounters::detached(),
+            rbitcoin_net::CountersHandle::detached(),
         )
         .await
         else {
@@ -1173,7 +1173,7 @@ async fn replay_full_fork(
             true,
             "/full-header-replay/",
             HandshakePolicy::plain(),
-            rbitcoin_net::WireCounters::detached(),
+            rbitcoin_net::CountersHandle::detached(),
         )
         .await
         .unwrap();

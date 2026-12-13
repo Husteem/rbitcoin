@@ -1,9 +1,9 @@
 //! Counts the bytes each socket reads and writes, and the node's totals.
 //!
-//! Each direction of a socket has one writer. [`WireCounters`] is not
-//! `Clone`, and [`WireCounters::wrap`] consumes it to make the socket's one
-//! [`CountRead`] and one [`CountWrite`]. Nothing else in this file writes a
-//! `Flow`, so `Flow::add` can use a plain load and store.
+//! Each direction of a socket has one writer. [`CountersHandle`] is not
+//! `Clone`, and [`CountersHandle::wrap`] consumes it to make the socket's one
+//! [`CountRead`] and one [`CountWrite`]. Nothing else in this file writes to
+//! `FlowCounters`, so `FlowCounters::add` can use a plain load and store.
 
 use crate::v2::node_secs;
 use std::pin::Pin;
@@ -28,14 +28,14 @@ impl NetTotals {
         }
     }
 
-    /// Returns counters for a new socket.
-    pub fn open_socket(&self) -> WireCounters {
-        let bytes = Arc::<SocketBytes>::default();
+    /// Returns the handle to a new socket's counters.
+    pub fn open_socket(&self) -> CountersHandle {
+        let counters = Arc::<SocketCounters>::default();
         let mut sockets = self.sockets();
         sockets.sweep();
-        sockets.open.push(Arc::clone(&bytes));
-        WireCounters {
-            bytes,
+        sockets.open.push(Arc::clone(&counters));
+        CountersHandle {
+            counters,
             clock: Arc::clone(&self.clock),
         }
     }
@@ -84,52 +84,52 @@ impl std::ops::AddAssign for NetBytes {
     }
 }
 
-/// Counts bytes read and written on one socket.
+/// The one handle to a socket's counters. Not `Clone`.
 #[derive(Debug)]
-pub struct WireCounters {
-    bytes: Arc<SocketBytes>,
+pub struct CountersHandle {
+    counters: Arc<SocketCounters>,
     /// A clone of `PeerHub::mock_now`.
     clock: Arc<AtomicU64>,
 }
 
-impl WireCounters {
-    /// Returns counters that no [`NetTotals`] includes.
+impl CountersHandle {
+    /// Returns a handle to counters that no [`NetTotals`] includes.
     #[doc(hidden)]
     pub fn detached() -> Self {
         Self {
-            bytes: Arc::default(),
+            counters: Arc::default(),
             clock: Arc::default(),
         }
     }
 
-    pub fn bytes(&self) -> Arc<SocketBytes> {
-        Arc::clone(&self.bytes)
+    pub fn counters(&self) -> Arc<SocketCounters> {
+        Arc::clone(&self.counters)
     }
 
     /// Wraps the two halves of the socket so they count the bytes they move.
     pub fn wrap<R, W>(self, read: R, write: W) -> (CountRead<R>, CountWrite<W>) {
         let read = CountRead {
             inner: read,
-            bytes: Arc::clone(&self.bytes),
+            counters: Arc::clone(&self.counters),
             clock: Arc::clone(&self.clock),
         };
         let write = CountWrite {
             inner: write,
-            bytes: self.bytes,
+            counters: self.counters,
             clock: self.clock,
         };
         (read, write)
     }
 }
 
-/// Contains the byte counters for one socket.
+/// Contains the counters for one socket.
 #[derive(Debug, Default)]
-pub struct SocketBytes {
-    recv: Flow,
-    sent: Flow,
+pub struct SocketCounters {
+    recv: FlowCounters,
+    sent: FlowCounters,
 }
 
-impl SocketBytes {
+impl SocketCounters {
     pub fn recv(&self) -> u64 {
         self.recv.bytes.load(Ordering::Relaxed)
     }
@@ -158,7 +158,7 @@ impl SocketBytes {
 
 pub struct CountRead<R> {
     inner: R,
-    bytes: Arc<SocketBytes>,
+    counters: Arc<SocketCounters>,
     clock: Arc<AtomicU64>,
 }
 
@@ -173,7 +173,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for CountRead<R> {
             Poll::Ready(Ok(())) => {
                 let added = buf.filled().len().saturating_sub(before);
                 if added > 0 {
-                    self.bytes.recv.add(added as u64, &self.clock);
+                    self.counters.recv.add(added as u64, &self.clock);
                 }
                 Poll::Ready(Ok(()))
             }
@@ -184,7 +184,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for CountRead<R> {
 
 pub struct CountWrite<W> {
     inner: W,
-    bytes: Arc<SocketBytes>,
+    counters: Arc<SocketCounters>,
     clock: Arc<AtomicU64>,
 }
 
@@ -197,7 +197,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CountWrite<W> {
         match Pin::new(&mut self.inner).poll_write(cx, buf) {
             Poll::Ready(Ok(n)) => {
                 if n > 0 {
-                    self.bytes.sent.add(n as u64, &self.clock);
+                    self.counters.sent.add(n as u64, &self.clock);
                 }
                 Poll::Ready(Ok(n))
             }
@@ -220,7 +220,7 @@ struct Sockets {
     closed: NetBytes,
     /// The counters of open sockets. A closed socket stays here until the
     /// next sweep.
-    open: Vec<Arc<SocketBytes>>,
+    open: Vec<Arc<SocketCounters>>,
 }
 
 impl Sockets {
@@ -250,12 +250,12 @@ impl Sockets {
 /// read and write tasks.
 #[derive(Debug, Default)]
 #[repr(align(128))]
-struct Flow {
+struct FlowCounters {
     bytes: AtomicU64,
     last_secs: AtomicU64,
 }
 
-impl Flow {
+impl FlowCounters {
     /// Only the one adapter for this flow calls this, so a load and a store
     /// count every byte without a locked `fetch_add`.
     fn add(&self, n: u64, clock: &AtomicU64) {

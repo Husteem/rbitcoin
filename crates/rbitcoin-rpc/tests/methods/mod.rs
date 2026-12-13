@@ -6905,7 +6905,7 @@ fn getpeerinfo_lists_registered_session() {
     // p2p_invalid_messages.py:96 — a 12-byte header fragment must bump
     // totalbytesrecv before the frame is complete.
     let (mut read, _write) = live
-        .new_wire()
+        .open_socket()
         .wrap(tokio::io::repeat(0), tokio::io::sink());
     tokio::runtime::Builder::new_current_thread()
         .build()
@@ -7341,7 +7341,7 @@ fn getpeerinfo_sent_pingwait_and_limited_services() {
     assert!(live.on_pong(&nonce.to_le_bytes(), 1_700_000_029).is_none());
     hub.set_mock_now(1_700_000_029);
     let (mut read, mut write) = live
-        .new_wire()
+        .open_socket()
         .wrap(tokio::io::repeat(0), tokio::io::sink());
     tokio::runtime::Builder::new_current_thread()
         .build()

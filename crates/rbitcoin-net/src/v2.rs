@@ -13,7 +13,7 @@ use crate::codec::{
     MAX_LOCATOR_SZ, MAX_PROTOCOL_MESSAGE_LENGTH, MAX_SUBVERSION_LENGTH,
 };
 use crate::error::NetError;
-use crate::net_totals::{CountRead, CountWrite, SocketBytes, WireCounters};
+use crate::net_totals::{CountRead, CountWrite, CountersHandle, SocketCounters};
 use bip324::futures::{Protocol, ProtocolReader, ProtocolSessionReader, ProtocolWriter};
 use bip324::io::{Payload, ProtocolError, ProtocolFailureSuggestion};
 use bip324::{Error as Bip324Error, InboundCipher, PacketType, Role};
@@ -671,17 +671,17 @@ pub async fn open_v2(
     stream: TcpStream,
     magic: Magic,
     inbound: bool,
-    counters: WireCounters,
-) -> Result<(V2Reader, V2Writer, Arc<SocketBytes>, std::net::TcpStream), NetError> {
-    let bytes = counters.bytes();
-    let (mut reader, writer, tcp_shutdown) = counted_halves(stream, counters)?;
+    counters_handle: CountersHandle,
+) -> Result<(V2Reader, V2Writer, Arc<SocketCounters>, std::net::TcpStream), NetError> {
+    let counters = counters_handle.counters();
+    let (mut reader, writer, tcp_shutdown) = counted_halves(stream, counters_handle)?;
     let prefix = if inbound {
         wait_v1_prefix_mismatch(&mut reader, magic.to_bytes()).await?
     } else {
         Vec::new()
     };
     let (r, w) = bip324_halves(reader, writer, prefix, magic, inbound).await?;
-    Ok((r, w, bytes, tcp_shutdown))
+    Ok((r, w, counters, tcp_shutdown))
 }
 
 /// Buffered read half, write half, and a std handle for `shutdown`.
@@ -695,7 +695,7 @@ pub(crate) type CountedHalves = (
 /// reads; BufReader is required for performance.
 pub(crate) fn counted_halves(
     stream: TcpStream,
-    counters: WireCounters,
+    counters: CountersHandle,
 ) -> Result<CountedHalves, NetError> {
     let _ = stream.set_nodelay(true);
     let std = stream.into_std().map_err(NetError::Io)?;

@@ -1,6 +1,7 @@
 //! Live P2P session table for RPC (`getpeerinfo` / `addnode` / `disconnectnode`).
 
 use crate::error::NetError;
+use crate::net_totals::{CountersHandle, NetBytes, NetTotals, SocketCounters};
 use crate::netaddr::ExternalEndpoint;
 use crate::send_queue::{PeerOutRx, PeerOutTx, SendQueue};
 use bitcoin::hashes::Hash as _;
@@ -598,7 +599,7 @@ pub struct LivePeer {
     pub minping: Mutex<Option<f64>>,
     pub owner: std::sync::Weak<PeerHub>,
     mock_now: Arc<AtomicU64>,
-    net_totals: Arc<crate::net_totals::NetTotals>,
+    net_totals: Arc<NetTotals>,
     pub recv: Mutex<HashMap<String, u64>>,
     pub sent: Mutex<HashMap<String, u64>>,
     pub last_block: AtomicU64,
@@ -609,7 +610,7 @@ pub struct LivePeer {
     /// Last BIP133 feefilter we sent (`-1` = none yet).
     pub sent_feefilter_sat_kvb: AtomicI64,
     /// Shared with the TCP reader so split-header bytes count (`p2p_invalid_messages`).
-    pub wire_counters: Mutex<Option<Arc<crate::net_totals::SocketBytes>>>,
+    pub socket_counters: Mutex<Option<Arc<SocketCounters>>>,
     /// Compact hashes whose first `blocktxn` reconstruct already failed.
     pub failed_cmpct: Mutex<HashSet<BlockHash>>,
     /// Heights of blocks we have requested from this peer and not yet received
@@ -699,16 +700,19 @@ pub fn tcp_has_peer_fin(_tcp: &std::net::TcpStream) -> bool {
 }
 
 impl LivePeer {
-    pub fn attach_wire(&self, bytes: Arc<crate::net_totals::SocketBytes>) {
-        *self.wire_counters.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
+    pub fn attach_counters(&self, counters: Arc<SocketCounters>) {
+        *self
+            .socket_counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(counters);
     }
 
-    /// Returns counters for a new socket from the hub's totals and attaches
-    /// them to this row.
-    pub fn new_wire(&self) -> crate::net_totals::WireCounters {
-        let counters = self.net_totals.open_socket();
-        self.attach_wire(counters.bytes());
-        counters
+    /// Returns the handle to a new socket's counters from the hub's totals,
+    /// and attaches the counters to this row.
+    pub fn open_socket(&self) -> CountersHandle {
+        let counters_handle = self.net_totals.open_socket();
+        self.attach_counters(counters_handle.counters());
+        counters_handle
     }
 
     #[cfg(debug_assertions)]
@@ -1865,7 +1869,7 @@ impl LivePeer {
         let bytesrecv_per_msg = self.recv.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let bytessent_per_msg = self.sent.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let (bytesrecv, bytessent, last_recv, last_send) = match self
-            .wire_counters
+            .socket_counters
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_deref()
@@ -2294,7 +2298,7 @@ pub struct PeerHub {
     /// `setmocktime` seconds; `0` means wall clock.
     pub mock_now: Arc<AtomicU64>,
     /// Counts the bytes of every P2P socket.
-    net_totals: Arc<crate::net_totals::NetTotals>,
+    net_totals: Arc<NetTotals>,
     /// Bumped by [`Self::set_mock_now`] so a live session runs its heartbeat
     /// on that call. A `watch` keeps the jump if it lands between waits.
     session_heartbeat: watch::Sender<u64>,
@@ -2670,7 +2674,7 @@ impl PeerHub {
             connect_default_port: AtomicU16::new(0),
             dial_tx: Mutex::new(None),
             hb_selected: Mutex::new(Vec::new()),
-            net_totals: Arc::new(crate::net_totals::NetTotals::new(Arc::clone(&mock_now))),
+            net_totals: Arc::new(NetTotals::new(Arc::clone(&mock_now))),
             mock_now,
             session_heartbeat: watch::channel(0).0,
             #[cfg(debug_assertions)]
@@ -4258,7 +4262,7 @@ impl PeerHub {
         endpoint: PeerEndpoint,
         ver: &VersionMessage,
         conn_type: PeerConnType,
-        bytes: Arc<crate::net_totals::SocketBytes>,
+        counters: Arc<SocketCounters>,
     ) -> Option<Arc<LivePeer>> {
         let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
         // The clock is read under the lock, as in the ban checks: a
@@ -4299,7 +4303,7 @@ impl PeerHub {
                 peer.note_recv_v2("verack", crate::v2::V2_LONG_TYPE_LEN);
             }
         }
-        peer.attach_wire(bytes);
+        peer.attach_counters(counters);
         peer.mark_handshake_complete();
         self.unregister(from.id);
         Some(self.insert_live(peer))
@@ -4364,7 +4368,7 @@ impl PeerHub {
             last_block_announcement: AtomicU64::new(0),
             minfeefilter_sat_kvb: AtomicU64::new(0),
             sent_feefilter_sat_kvb: AtomicI64::new(-1),
-            wire_counters: Mutex::new(None),
+            socket_counters: Mutex::new(None),
             failed_cmpct: Mutex::new(HashSet::new()),
             inflight: Mutex::new(Vec::new()),
             block_download: Mutex::new(BlockDownload::default()),
@@ -4517,11 +4521,11 @@ impl PeerHub {
     }
 
     /// Returns the bytes received and sent on every P2P socket since start.
-    pub fn byte_totals(&self) -> crate::net_totals::NetBytes {
+    pub fn byte_totals(&self) -> NetBytes {
         self.net_totals.totals()
     }
 
-    pub fn net_totals(&self) -> &Arc<crate::net_totals::NetTotals> {
+    pub fn net_totals(&self) -> &Arc<NetTotals> {
         &self.net_totals
     }
 

@@ -410,7 +410,7 @@ async fn outbound_dial_uses_proxy_when_set() {
             true,
             "/rbitcoin:test/",
             HandshakePolicy::plain(),
-            rbitcoin_net::WireCounters::detached(),
+            rbitcoin_net::CountersHandle::detached(),
         )
         .await
     });
@@ -433,7 +433,7 @@ async fn outbound_dial_uses_proxy_when_set() {
         false,
         "/rbitcoin:test/",
         HandshakePolicy::plain(),
-        rbitcoin_net::WireCounters::detached(),
+        rbitcoin_net::CountersHandle::detached(),
     )
     .await
     .unwrap();
@@ -454,7 +454,7 @@ async fn outbound_dial_uses_proxy_when_set() {
             true,
             "/rbitcoin:test/",
             HandshakePolicy::plain(),
-            rbitcoin_net::WireCounters::detached(),
+            rbitcoin_net::CountersHandle::detached(),
         )
         .await
     });
@@ -469,7 +469,7 @@ async fn outbound_dial_uses_proxy_when_set() {
         false,
         "/rbitcoin:test/",
         HandshakePolicy::plain(),
-        rbitcoin_net::WireCounters::detached(),
+        rbitcoin_net::CountersHandle::detached(),
     )
     .await
     .unwrap();

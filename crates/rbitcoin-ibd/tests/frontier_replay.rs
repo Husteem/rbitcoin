@@ -63,7 +63,7 @@ async fn serve_delayed_frontier(
         true,
         "/frontier-replay/",
         HandshakePolicy::plain(),
-        rbitcoin_net::WireCounters::detached(),
+        rbitcoin_net::CountersHandle::detached(),
     )
     .await?;
     let mut released = false;

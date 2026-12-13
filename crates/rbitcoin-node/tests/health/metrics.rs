@@ -340,7 +340,7 @@ fn byte_metrics_equal_getnettotals_across_a_disconnect() {
         rbitcoin_net::PeerConnType::OutboundFullRelay,
     );
     let (mut read, mut write) = peer
-        .new_wire()
+        .open_socket()
         .wrap(tokio::io::repeat(0), tokio::io::sink());
     tokio::runtime::Builder::new_current_thread()
         .build()

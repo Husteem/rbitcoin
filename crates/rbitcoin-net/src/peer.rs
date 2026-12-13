@@ -11,7 +11,7 @@ use crate::codec::{
 };
 use crate::error::NetError;
 use crate::msg_decode::decode_framed_offload;
-use crate::net_totals::{SocketBytes, WireCounters};
+use crate::net_totals::{CountersHandle, SocketCounters};
 use crate::peer_dos::{PeerRateLimiter, OVERSIZE_BAN_SCORE, RATE_LIMIT_BAN_SCORE};
 use crate::peers::{CappedSet, PeerOut};
 use crate::send_queue::{PeerOutRx, PeerOutTx, Queued};
@@ -1299,7 +1299,7 @@ impl V2PlainSession {
     pub async fn outbound_bip324(stream: TcpStream) -> Result<Self, NetError> {
         let magic = Magic::REGTEST;
         let (reader, writer, _counters, tcp_shutdown) =
-            open_v2(stream, magic, false, WireCounters::detached()).await?;
+            open_v2(stream, magic, false, CountersHandle::detached()).await?;
         Ok(Self {
             reader,
             writer,
@@ -1326,7 +1326,7 @@ impl V2PlainSession {
             false,
             user_agent,
             HandshakePolicy::plain(),
-            WireCounters::detached(),
+            CountersHandle::detached(),
         )
         .await?;
         Ok(Self {
@@ -1368,19 +1368,19 @@ pub async fn connect_and_handshake(
     inbound: bool,
     user_agent: &str,
     policy: HandshakePolicy<'_>,
-    counters: WireCounters,
+    counters_handle: CountersHandle,
 ) -> Result<
     (
         VersionMessage,
         V2Reader,
         V2Writer,
-        Arc<SocketBytes>,
+        Arc<SocketCounters>,
         std::net::TcpStream,
     ),
     NetError,
 > {
     let (mut reader, mut writer, counters, tcp_shutdown) =
-        open_v2(stream, magic, inbound, counters).await?;
+        open_v2(stream, magic, inbound, counters_handle).await?;
     let their_version = application_handshake(
         &mut reader,
         &mut writer,
@@ -1438,7 +1438,7 @@ pub async fn inbound_connect_and_handshake(
         true,
         crate::peers::PeerConnType::Inbound,
     );
-    let counters = sess.new_wire();
+    let counters_handle = sess.open_socket();
     sess.attach_tcp_shutdown(tcp_pre);
     // One deadline from accept through key exchange and VERSION/VERACK.
     // A per-read deadline would reset on each drip byte.
@@ -1446,7 +1446,7 @@ pub async fn inbound_connect_and_handshake(
     let opened = tokio::time::timeout(limit, async {
         let perms = sess.net_perm_flags();
         let (mut reader, mut writer, counters, tcp_shutdown) =
-            match open_inbound(stream, magic, counters, perms).await {
+            match open_inbound(stream, magic, counters_handle, perms).await {
                 Ok(x) => x,
                 Err(NetError::Protocol("magic-prefixed ellswift")) => {
                     while !sess.stop.load(Ordering::SeqCst) {
@@ -1526,13 +1526,13 @@ pub async fn connect_and_handshake_timed(
     inbound: bool,
     user_agent: &str,
     policy: HandshakePolicy<'_>,
-    counters: WireCounters,
+    counters_handle: CountersHandle,
 ) -> Result<
     (
         VersionMessage,
         V2Reader,
         V2Writer,
-        Arc<SocketBytes>,
+        Arc<SocketCounters>,
         std::net::TcpStream,
     ),
     NetError,
@@ -1548,7 +1548,7 @@ pub async fn connect_and_handshake_timed(
             inbound,
             user_agent,
             policy,
-            counters,
+            counters_handle,
         ),
     )
     .await

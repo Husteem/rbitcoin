@@ -106,11 +106,11 @@ fn net_bytes(recv: u64, sent: u64) -> rbitcoin_net::NetBytes {
 /// Counted halves of a test socket. Reads return zeros and writes go
 /// nowhere.
 type Halves = (
-    rbitcoin_net::net_totals::CountRead<tokio::io::Repeat>,
-    rbitcoin_net::net_totals::CountWrite<tokio::io::Sink>,
+    rbitcoin_net::CountRead<tokio::io::Repeat>,
+    rbitcoin_net::CountWrite<tokio::io::Sink>,
 );
 
-fn halves(counters: rbitcoin_net::WireCounters) -> Halves {
+fn halves(counters: rbitcoin_net::CountersHandle) -> Halves {
     counters.wrap(tokio::io::repeat(0), tokio::io::sink())
 }
 
@@ -144,9 +144,9 @@ fn byte_totals_keep_bytes_of_disconnected_peers() {
     let a_net = NetAddr::Ip(a_addr);
     let connecting =
         hub.register_connecting_net(a_addr, a_net, bind, false, PeerConnType::OutboundFullRelay);
-    let a_counters = connecting.new_wire();
-    let a_bytes = a_counters.bytes();
-    let mut a_halves = halves(a_counters);
+    let a_counters_handle = connecting.open_socket();
+    let a_counters = a_counters_handle.counters();
+    let mut a_halves = halves(a_counters_handle);
     move_bytes(&rt, &mut a_halves, 300, 200);
     let a = hub
         .register_handshaken_net(
@@ -158,7 +158,7 @@ fn byte_totals_keep_bytes_of_disconnected_peers() {
             },
             &ver("/a/"),
             PeerConnType::OutboundFullRelay,
-            a_bytes,
+            a_counters,
         )
         .expect("endpoint is not banned");
     assert_eq!(
@@ -172,7 +172,7 @@ fn byte_totals_keep_bytes_of_disconnected_peers() {
         &hub,
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2)), 8333),
     );
-    let mut b_halves = halves(b.new_wire());
+    let mut b_halves = halves(b.open_socket());
     move_bytes(&rt, &mut b_halves, 40, 30);
     assert_eq!(hub.byte_totals(), net_bytes(1_340, 730));
 
@@ -285,9 +285,9 @@ fn net_totals_count_reads_and_writes_on_two_threads() {
         .build()
         .unwrap();
     let net_totals = rbitcoin_net::NetTotals::new(Arc::default());
-    let counters = net_totals.open_socket();
-    let bytes = counters.bytes();
-    let (mut read, mut write) = halves(counters);
+    let counters_handle = net_totals.open_socket();
+    let counters = counters_handle.counters();
+    let (mut read, mut write) = halves(counters_handle);
     rt.block_on(async {
         let reader = tokio::spawn(async move {
             for _ in 0..1_000 {
@@ -304,8 +304,8 @@ fn net_totals_count_reads_and_writes_on_two_threads() {
         reader.await.unwrap();
         writer.await.unwrap();
     });
-    assert_eq!((bytes.recv(), bytes.sent()), (7_000, 5_000));
-    drop(bytes);
+    assert_eq!((counters.recv(), counters.sent()), (7_000, 5_000));
+    drop(counters);
     assert_eq!(net_totals.totals(), net_bytes(7_000, 5_000));
     assert_eq!(net_totals.open_sockets(), 0);
 }
