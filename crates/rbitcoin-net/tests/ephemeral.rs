@@ -238,6 +238,7 @@ async fn ephemeral_broadcast_one_shot_tx_and_new_socks_creds() {
             true,
             "/rbitcoin:test/",
             HandshakePolicy::plain(),
+            rbitcoin_net::WireBytes::detached(),
         )
         .await
         .unwrap();
@@ -320,6 +321,7 @@ async fn gated_recipient(
             true,
             "/rbitcoin:test/",
             HandshakePolicy::plain(),
+            rbitcoin_net::WireBytes::detached(),
         )
         .await
         .unwrap();
@@ -778,6 +780,7 @@ async fn ephemeral_broadcast_known_tx_one_shot() {
             true,
             "/rbitcoin:test/",
             HandshakePolicy::plain(),
+            rbitcoin_net::WireBytes::detached(),
         )
         .await
         .unwrap();
@@ -854,8 +857,14 @@ async fn recording_recipient(l: TcpListener, relay: bool, answer: Answer) -> Vec
     use rbitcoin_net::v2::{open_v2, write_v2_msg};
 
     let (stream, from) = l.accept().await.unwrap();
-    let (mut reader, mut writer, _wire, _tcp) =
-        open_v2(stream, Magic::REGTEST, true).await.unwrap();
+    let (mut reader, mut writer, _wire, _tcp) = open_v2(
+        stream,
+        Magic::REGTEST,
+        true,
+        rbitcoin_net::WireBytes::detached(),
+    )
+    .await
+    .unwrap();
     let mut seen = Vec::new();
     while let Ok(Ok(frame)) = tokio::time::timeout(
         Duration::from_secs(5),
@@ -997,6 +1006,7 @@ async fn isolated_broadcast_sends_core_private_broadcast_version() {
         false,
         "/rbitcoin:test/",
         HandshakePolicy::plain(),
+        rbitcoin_net::WireBytes::detached(),
     )
     .await
     .unwrap();

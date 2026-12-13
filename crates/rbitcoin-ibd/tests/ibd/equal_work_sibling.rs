@@ -161,6 +161,7 @@ async fn serve(
         true,
         "/equal-work-sibling/",
         HandshakePolicy::plain(),
+        rbitcoin_net::WireBytes::detached(),
     )
     .await
     .map_err(|e| e.to_string())?;

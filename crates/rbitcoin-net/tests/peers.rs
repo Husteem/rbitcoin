@@ -99,6 +99,177 @@ fn snapshot_hides_fin_completed_keeps_connecting() {
     );
 }
 
+fn net_bytes(recv: u64, sent: u64) -> rbitcoin_net::NetBytes {
+    rbitcoin_net::NetBytes { recv, sent }
+}
+
+/// Reads `recv` bytes and writes `sent` bytes through counted adapters.
+fn move_bytes(
+    rt: &tokio::runtime::Runtime,
+    wire: &rbitcoin_net::WireBytes,
+    recv: usize,
+    sent: usize,
+) {
+    rt.block_on(async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = vec![0u8; recv];
+        wire.count_read(&vec![0u8; recv][..])
+            .read_exact(&mut buf)
+            .await
+            .unwrap();
+        wire.count_write(Vec::new())
+            .write_all(&vec![0u8; sent])
+            .await
+            .unwrap();
+    })
+}
+
+fn current_thread_rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+}
+
+/// The byte totals must not drop when a peer disconnects. Prometheus
+/// `increase()` treats a drop as a counter reset.
+#[test]
+fn byte_totals_keep_bytes_of_disconnected_peers() {
+    use rbitcoin_net::NetAddr;
+
+    let rt = current_thread_rt();
+    let hub = PeerHub::new();
+    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+
+    let a_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), 8333);
+    let a_net = NetAddr::Ip(a_addr);
+    let connecting =
+        hub.register_connecting_net(a_addr, a_net, bind, false, PeerConnType::OutboundFullRelay);
+    let a_wire = connecting.new_wire();
+    move_bytes(&rt, &a_wire, 300, 200);
+    let a = hub
+        .register_handshaken_net(
+            &connecting,
+            PeerEndpoint {
+                addr: a_addr,
+                net: a_net,
+                addrbind: NetAddr::from_socket(bind),
+            },
+            &ver("/a/"),
+            PeerConnType::OutboundFullRelay,
+            a_wire.clone(),
+        )
+        .expect("endpoint is not banned");
+    assert_eq!(
+        hub.byte_totals(),
+        net_bytes(300, 200),
+        "handshake bytes are counted once"
+    );
+    move_bytes(&rt, &a_wire, 1_000, 500);
+
+    let b = hold_session(
+        &hub,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2)), 8333),
+    );
+    let b_wire = b.new_wire();
+    move_bytes(&rt, &b_wire, 40, 30);
+    assert_eq!(hub.byte_totals(), net_bytes(1_340, 730));
+
+    hub.unregister(a.id);
+    assert_eq!(
+        hub.byte_totals(),
+        net_bytes(1_340, 730),
+        "totals keep a disconnected peer's bytes"
+    );
+
+    // `disconnect_id` removes a peer that is still handshaking, but its task
+    // can still use the socket. Those bytes must count.
+    move_bytes(&rt, &a_wire, 7, 3);
+    assert_eq!(hub.byte_totals(), net_bytes(1_347, 733));
+
+    hub.unregister(b.id);
+    assert_eq!(
+        hub.byte_totals(),
+        net_bytes(1_347, 733),
+        "totals keep all bytes after the last peer disconnects"
+    );
+
+    drop((connecting, a, a_wire, b, b_wire));
+    assert_eq!(
+        hub.byte_totals(),
+        net_bytes(1_347, 733),
+        "totals keep a socket's bytes after its counters are dropped"
+    );
+}
+
+/// `totals()` sweeps all closed sockets in one call. A second call changes
+/// nothing.
+#[test]
+fn net_totals_sweep_closed_sockets_once() {
+    let rt = current_thread_rt();
+    let net = rbitcoin_net::NetTotals::new(Arc::default());
+    let [w0, w1, w2, w3] = [(); 4].map(|_| net.open_socket());
+    for (i, wire) in [&w0, &w1, &w2, &w3].into_iter().enumerate() {
+        move_bytes(&rt, wire, 10 << i, 1 << i);
+    }
+    drop((w0, w1, w3));
+    assert_eq!(net.open_sockets(), 4, "not swept before a read");
+
+    assert_eq!(net.totals(), net_bytes(150, 15));
+    assert_eq!(net.open_sockets(), 1, "only the open socket stays");
+    assert_eq!(net.totals(), net_bytes(150, 15));
+    assert_eq!(net.open_sockets(), 1);
+
+    drop(w2);
+    assert_eq!(net.totals(), net_bytes(150, 15));
+    assert_eq!(net.open_sockets(), 0);
+}
+
+/// `open_socket()` also sweeps closed sockets.
+#[test]
+fn net_totals_open_socket_sweeps_closed_sockets() {
+    let rt = current_thread_rt();
+    let net = rbitcoin_net::NetTotals::new(Arc::default());
+    let wires = [(); 3].map(|_| net.open_socket());
+    for wire in &wires {
+        move_bytes(&rt, wire, 5, 2);
+    }
+    drop(wires);
+    assert_eq!(net.open_sockets(), 3);
+
+    let wire = net.open_socket();
+    assert_eq!(
+        net.open_sockets(),
+        1,
+        "`open_socket` swept the closed sockets"
+    );
+    move_bytes(&rt, &wire, 1, 1);
+    assert_eq!(net.totals(), net_bytes(16, 7));
+}
+
+/// Counters stay open while an adapter holds them. Bytes counted after the
+/// `WireBytes` is dropped still reach the totals.
+#[test]
+fn net_totals_count_bytes_of_a_kept_adapter() {
+    use tokio::io::AsyncReadExt;
+
+    let rt = current_thread_rt();
+    let net = rbitcoin_net::NetTotals::new(Arc::default());
+    let wire = net.open_socket();
+    let data = [0u8; 64];
+    let mut reader = wire.count_read(&data[..]);
+    drop(wire);
+
+    let mut buf = [0u8; 24];
+    rt.block_on(reader.read_exact(&mut buf)).unwrap();
+    assert_eq!(net.totals(), net_bytes(24, 0));
+    assert_eq!(net.open_sockets(), 1, "an adapter still holds the counters");
+
+    rt.block_on(reader.read_exact(&mut buf)).unwrap();
+    drop(reader);
+    assert_eq!(net.totals(), net_bytes(48, 0));
+    assert_eq!(net.open_sockets(), 0);
+}
+
 #[test]
 fn disconnect_id_shuts_down_tcp_so_far_side_sees_eof() {
     use std::io::{Read, Write};

@@ -1468,14 +1468,20 @@ pub async fn spawn_peer(
         .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], addr.port())));
     let ua = rbitcoin_primitives::rbitcoin_subversion(env!("CARGO_PKG_VERSION"), &[] as &[&str])
         .unwrap_or_else(|_| format!("/rbitcoin:{}/", env!("CARGO_PKG_VERSION")));
-    let policy = match reporting.as_ref() {
-        Some((guard, _, provisional)) => HandshakePolicy {
-            hub: None,
-            peers: Some(guard.peers.as_ref()),
-            session: Some(provisional.as_ref()),
-            conn_type,
-        },
-        None => HandshakePolicy::plain(),
+    let (policy, wire) = match reporting.as_ref() {
+        Some((guard, _, provisional)) => (
+            HandshakePolicy {
+                hub: None,
+                peers: Some(guard.peers.as_ref()),
+                session: Some(provisional.as_ref()),
+                conn_type,
+            },
+            provisional.new_wire(),
+        ),
+        None => (
+            HandshakePolicy::plain(),
+            rbitcoin_net::WireBytes::detached(),
+        ),
     };
     let (ver, reader, writer, wire, tcp_shutdown) = connect_and_handshake_timed(
         HANDSHAKE_TIMEOUT,
@@ -1487,6 +1493,7 @@ pub async fn spawn_peer(
         false,
         &ua,
         policy,
+        wire,
     )
     .await?;
     let (registration, session) = match reporting {

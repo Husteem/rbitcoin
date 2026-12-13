@@ -16,8 +16,7 @@ use crate::peers::{CappedSet, PeerOut};
 use crate::send_queue::{PeerOutRx, PeerOutTx, Queued};
 use crate::v1::{open_inbound_with_wire, FrameRead, FrameWrite, PeerReader, PeerWriter};
 use crate::v2::{
-    open_v2, open_v2_with_wire, read_v2_contents, write_v2_contents, write_v2_msg, V2Reader,
-    V2Writer,
+    open_v2, read_v2_contents, write_v2_contents, write_v2_msg, V2Reader, V2Writer, WireBytes,
 };
 use bitcoin::bip152::{BlockTransactions, BlockTransactionsRequest, HeaderAndShortIds};
 use bitcoin::hashes::Hash;
@@ -1300,7 +1299,8 @@ impl V2PlainSession {
     /// Dial-side BIP324 only (no VERSION). Caller sends the first application message.
     pub async fn outbound_bip324(stream: TcpStream) -> Result<Self, NetError> {
         let magic = Magic::REGTEST;
-        let (reader, writer, _wire, tcp_shutdown) = open_v2(stream, magic, false).await?;
+        let (reader, writer, _wire, tcp_shutdown) =
+            open_v2(stream, magic, false, WireBytes::detached()).await?;
         Ok(Self {
             reader,
             writer,
@@ -1327,6 +1327,7 @@ impl V2PlainSession {
             false,
             user_agent,
             HandshakePolicy::plain(),
+            WireBytes::detached(),
         )
         .await?;
         Ok(Self {
@@ -1368,19 +1369,19 @@ pub async fn connect_and_handshake(
     inbound: bool,
     user_agent: &str,
     policy: HandshakePolicy<'_>,
+    wire: WireBytes,
 ) -> Result<
     (
         VersionMessage,
         V2Reader,
         V2Writer,
-        crate::v2::WireBytes,
+        WireBytes,
         std::net::TcpStream,
     ),
     NetError,
 > {
-    let wire = policy.session.map(|s| s.new_wire()).unwrap_or_default();
     let (mut reader, mut writer, wire, tcp_shutdown) =
-        open_v2_with_wire(stream, magic, inbound, wire).await?;
+        open_v2(stream, magic, inbound, wire).await?;
     let their_version = application_handshake(
         &mut reader,
         &mut writer,
@@ -1526,12 +1527,13 @@ pub async fn connect_and_handshake_timed(
     inbound: bool,
     user_agent: &str,
     policy: HandshakePolicy<'_>,
+    wire: WireBytes,
 ) -> Result<
     (
         VersionMessage,
         V2Reader,
         V2Writer,
-        crate::v2::WireBytes,
+        WireBytes,
         std::net::TcpStream,
     ),
     NetError,
@@ -1547,6 +1549,7 @@ pub async fn connect_and_handshake_timed(
             inbound,
             user_agent,
             policy,
+            wire,
         ),
     )
     .await
@@ -1613,7 +1616,8 @@ pub async fn run_feeler_inner(
     user_agent: &str,
     peers: &crate::peers::PeerHub,
 ) -> Result<(), NetError> {
-    let (mut reader, mut writer, _wire, _tcp_shutdown) = open_v2(stream, magic, false).await?;
+    let (mut reader, mut writer, _wire, _tcp_shutdown) =
+        open_v2(stream, magic, false, WireBytes::detached()).await?;
     let services = local_service_flags(peers.is_pruned(), Some(peers));
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)

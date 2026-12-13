@@ -134,6 +134,7 @@ async fn serve(
         true,
         "/trusted-peer/",
         HandshakePolicy::plain(),
+        rbitcoin_net::WireBytes::detached(),
     )
     .await?;
     loop {

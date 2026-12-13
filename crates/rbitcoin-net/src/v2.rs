@@ -21,7 +21,7 @@ use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::Magic;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -92,14 +92,146 @@ pub(crate) fn node_secs(mock: &AtomicU64) -> u64 {
     }
 }
 
-/// Raw TCP bytes observed after connect, and the unix seconds they last
-/// moved (`0` = never, Core `m_last_recv` / `m_last_send`).
+/// Contains the read/write bytes in one direction for one socket. Contains
+/// the unix second since last read/write. Aligned to avoid contention by
+/// read and write tasks.
+#[derive(Default)]
+#[repr(align(128))]
+struct Flow {
+    bytes: AtomicU64,
+    last_secs: AtomicU64,
+}
+
+impl Flow {
+    fn add(&self, n: u64, clock: &AtomicU64) {
+        self.bytes.fetch_add(n, Ordering::Relaxed);
+        self.last_secs.store(node_secs(clock), Ordering::Relaxed);
+    }
+}
+
+/// Contains the byte counters for one socket.
+#[derive(Default)]
+struct SocketBytes {
+    recv: Flow,
+    sent: Flow,
+}
+
+impl SocketBytes {
+    fn load(&self) -> NetBytes {
+        NetBytes {
+            recv: self.recv.bytes.load(Ordering::Relaxed),
+            sent: self.sent.bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// A count of bytes received and sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetBytes {
+    pub recv: u64,
+    pub sent: u64,
+}
+
+impl std::ops::Add for NetBytes {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            recv: self.recv + other.recv,
+            sent: self.sent + other.sent,
+        }
+    }
+}
+
+impl std::ops::AddAssign for NetBytes {
+    fn add_assign(&mut self, other: Self) {
+        *self = *self + other;
+    }
+}
+
+/// Counts the bytes received and sent on all sockets since start, like
+/// Core's `nTotalBytesRecv` and `nTotalBytesSent`.
+pub struct NetTotals {
+    /// A clone of `PeerHub::mock_now`.
+    clock: Arc<AtomicU64>,
+    sockets: Mutex<Sockets>,
+}
+
+#[derive(Default)]
+struct Sockets {
+    /// The total bytes of closed sockets.
+    closed: NetBytes,
+    /// The counters of open sockets. A closed socket stays here until the
+    /// next sweep.
+    open: Vec<Arc<SocketBytes>>,
+}
+
+impl Sockets {
+    /// Sweep counters for closed sockets into `closed`.
+    fn sweep(&mut self) {
+        let closed = &mut self.closed;
+        self.open.retain_mut(|socket| {
+            // `get_mut` is a CAS; do a cheap `strong_count` load to check first.
+            if Arc::strong_count(socket) > 1 {
+                return true;
+            }
+            // `get_mut` synchronizes with the other holders' drops, so
+            // `load` sees every byte they counted.
+            match Arc::get_mut(socket) {
+                Some(last) => {
+                    *closed += last.load();
+                    false
+                }
+                None => true,
+            }
+        });
+    }
+}
+
+impl NetTotals {
+    pub fn new(clock: Arc<AtomicU64>) -> Self {
+        Self {
+            clock,
+            sockets: Mutex::default(),
+        }
+    }
+
+    /// Returns counters for a new socket.
+    pub fn open_socket(&self) -> WireBytes {
+        let bytes = Arc::<SocketBytes>::default();
+        let mut sockets = self.sockets();
+        sockets.sweep();
+        sockets.open.push(Arc::clone(&bytes));
+        WireBytes {
+            bytes,
+            clock: Arc::clone(&self.clock),
+        }
+    }
+
+    pub fn totals(&self) -> NetBytes {
+        let mut sockets = self.sockets();
+        sockets.sweep();
+        sockets
+            .open
+            .iter()
+            .fold(sockets.closed, |t, s| t + s.load())
+    }
+
+    /// Returns the length of `open` without sweeping.
+    #[doc(hidden)]
+    pub fn open_sockets(&self) -> usize {
+        self.sockets().open.len()
+    }
+
+    fn sockets(&self) -> std::sync::MutexGuard<'_, Sockets> {
+        self.sockets.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Counts bytes read and written on one socket.
 #[derive(Clone)]
 pub struct WireBytes {
-    pub recv: Arc<AtomicU64>,
-    pub sent: Arc<AtomicU64>,
-    pub last_recv: Arc<AtomicU64>,
-    pub last_sent: Arc<AtomicU64>,
+    bytes: Arc<SocketBytes>,
     /// A clone of `PeerHub::mock_now`.
     clock: Arc<AtomicU64>,
 }
@@ -107,59 +239,60 @@ pub struct WireBytes {
 impl std::fmt::Debug for WireBytes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WireBytes")
-            .field("recv", &self.recv)
-            .field("sent", &self.sent)
-            .field("last_recv", &self.last_recv)
-            .field("last_sent", &self.last_sent)
+            .field("recv", &self.recv())
+            .field("sent", &self.sent())
+            .field("last_recv", &self.last_recv())
+            .field("last_sent", &self.last_sent())
             .finish_non_exhaustive()
     }
 }
 
-impl Default for WireBytes {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl WireBytes {
-    pub fn new() -> Self {
-        Self::with_clock(Arc::new(AtomicU64::new(0)))
+    /// Returns counters that no [`NetTotals`] includes.
+    #[doc(hidden)]
+    pub fn detached() -> Self {
+        Self {
+            bytes: Arc::default(),
+            clock: Arc::default(),
+        }
     }
 
-    pub fn with_clock(clock: Arc<AtomicU64>) -> Self {
-        Self {
-            recv: Arc::new(AtomicU64::new(0)),
-            sent: Arc::new(AtomicU64::new(0)),
-            last_recv: Arc::new(AtomicU64::new(0)),
-            last_sent: Arc::new(AtomicU64::new(0)),
-            clock,
-        }
+    pub fn recv(&self) -> u64 {
+        self.bytes.recv.bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn sent(&self) -> u64 {
+        self.bytes.sent.bytes.load(Ordering::Relaxed)
+    }
+
+    /// Returns the unix second of the last read, or zero if there was none.
+    pub fn last_recv(&self) -> u64 {
+        self.bytes.recv.last_secs.load(Ordering::Relaxed)
+    }
+
+    /// Returns the unix second of the last write, or zero if there was none.
+    pub fn last_sent(&self) -> u64 {
+        self.bytes.sent.last_secs.load(Ordering::Relaxed)
     }
 
     pub fn count_read<R>(&self, inner: R) -> CountRead<R> {
         CountRead {
             inner,
-            n: Arc::clone(&self.recv),
-            at: Arc::clone(&self.last_recv),
-            clock: Arc::clone(&self.clock),
+            wire: self.clone(),
         }
     }
 
     pub fn count_write<W>(&self, inner: W) -> CountWrite<W> {
         CountWrite {
             inner,
-            n: Arc::clone(&self.sent),
-            at: Arc::clone(&self.last_sent),
-            clock: Arc::clone(&self.clock),
+            wire: self.clone(),
         }
     }
 }
 
 pub struct CountRead<R> {
     inner: R,
-    n: Arc<AtomicU64>,
-    at: Arc<AtomicU64>,
-    clock: Arc<AtomicU64>,
+    wire: WireBytes,
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for CountRead<R> {
@@ -173,8 +306,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for CountRead<R> {
             Poll::Ready(Ok(())) => {
                 let added = buf.filled().len().saturating_sub(before);
                 if added > 0 {
-                    self.n.fetch_add(added as u64, Ordering::Relaxed);
-                    self.at.store(node_secs(&self.clock), Ordering::Relaxed);
+                    let wire = &self.wire;
+                    wire.bytes.recv.add(added as u64, &wire.clock);
                 }
                 Poll::Ready(Ok(()))
             }
@@ -185,9 +318,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for CountRead<R> {
 
 pub struct CountWrite<W> {
     inner: W,
-    n: Arc<AtomicU64>,
-    at: Arc<AtomicU64>,
-    clock: Arc<AtomicU64>,
+    wire: WireBytes,
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for CountWrite<W> {
@@ -199,8 +330,8 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CountWrite<W> {
         match Pin::new(&mut self.inner).poll_write(cx, buf) {
             Poll::Ready(Ok(n)) => {
                 if n > 0 {
-                    self.n.fetch_add(n as u64, Ordering::Relaxed);
-                    self.at.store(node_secs(&self.clock), Ordering::Relaxed);
+                    let wire = &self.wire;
+                    wire.bytes.sent.add(n as u64, &wire.clock);
                 }
                 Poll::Ready(Ok(n))
             }
@@ -792,14 +923,6 @@ fn handshake_garbage() -> Vec<u8> {
 /// Not cancellation-safe (BIP324 handshake). Callers should not wrap this in
 /// `select!` without a dedicated task.
 pub async fn open_v2(
-    stream: TcpStream,
-    magic: Magic,
-    inbound: bool,
-) -> Result<(V2Reader, V2Writer, WireBytes, std::net::TcpStream), NetError> {
-    open_v2_with_wire(stream, magic, inbound, WireBytes::new()).await
-}
-
-pub async fn open_v2_with_wire(
     stream: TcpStream,
     magic: Magic,
     inbound: bool,

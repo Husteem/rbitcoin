@@ -381,7 +381,7 @@ fn publication_refuses_a_banned_endpoint() {
         },
         &ver(),
         PeerConnType::OutboundFullRelay,
-        rbitcoin_net::v2::WireBytes::default(),
+        rbitcoin_net::WireBytes::detached(),
     );
     assert!(published.is_none(), "a banned endpoint is not published");
     hub.unregister(provisional.id);
@@ -417,7 +417,7 @@ fn ban_and_publication_race_never_leaves_a_banned_session() {
             },
             &ver(),
             PeerConnType::OutboundFullRelay,
-            rbitcoin_net::v2::WireBytes::default(),
+            rbitcoin_net::WireBytes::detached(),
         );
         banner.join().unwrap();
         match published {
@@ -555,7 +555,7 @@ fn publication_refuses_a_hostname_endpoint_at_a_banned_address() {
         },
         &ver(),
         PeerConnType::OutboundFullRelay,
-        rbitcoin_net::v2::WireBytes::default(),
+        rbitcoin_net::WireBytes::detached(),
     );
     assert!(
         published.is_none(),
@@ -757,7 +757,7 @@ fn publication_reads_the_clock_under_the_ban_lock() {
             },
             &ver(),
             PeerConnType::OutboundFullRelay,
-            rbitcoin_net::v2::WireBytes::default(),
+            rbitcoin_net::WireBytes::detached(),
         )
     });
     rx.recv().unwrap();

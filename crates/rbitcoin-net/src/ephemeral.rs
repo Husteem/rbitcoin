@@ -93,6 +93,7 @@ pub async fn send_tx_isolated_timed(
         false,
         PRIVATE_BROADCAST_USER_AGENT,
         HandshakePolicy::private_broadcast(),
+        crate::v2::WireBytes::detached(),
     )
     .await?;
     let handed_over =

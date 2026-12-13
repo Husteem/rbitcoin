@@ -6899,25 +6899,28 @@ fn getpeerinfo_lists_registered_session() {
     );
     assert!(arr[0]["bytesrecv_per_msg"]["pong"].as_u64().unwrap() >= 29);
     let totals = dispatch(&ctx, "getnettotals", vec![]).unwrap();
-    assert!(totals["totalbytesrecv"].as_u64().unwrap() >= 29);
-    assert_eq!(totals["totalbytessent"].as_u64().unwrap(), 0);
+    assert_eq!(totals["totalbytesrecv"], json!(0), "the row has no socket");
+    assert_eq!(totals["totalbytessent"], json!(0));
 
     // p2p_invalid_messages.py:96 — a 12-byte header fragment must bump
     // totalbytesrecv before the frame is complete.
-    let wire = rbitcoin_net::WireBytes::new();
-    live.attach_wire(wire.clone());
-    let before = dispatch(&ctx, "getnettotals", vec![]).unwrap()["totalbytesrecv"]
-        .as_u64()
-        .unwrap();
-    wire.recv
-        .fetch_add(12, std::sync::atomic::Ordering::Relaxed);
-    let mid = dispatch(&ctx, "getnettotals", vec![]).unwrap()["totalbytesrecv"]
-        .as_u64()
-        .unwrap();
-    assert_eq!(mid, before + 12);
+    let wire = live.new_wire();
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            use tokio::io::AsyncReadExt;
+            let mut fragment = [0u8; 12];
+            wire.count_read(&[0u8; 12][..])
+                .read_exact(&mut fragment)
+                .await
+                .unwrap();
+        });
+    let totals = dispatch(&ctx, "getnettotals", vec![]).unwrap();
+    assert_eq!(totals["totalbytesrecv"], json!(12));
     let pi = dispatch(&ctx, "getpeerinfo", vec![]).unwrap();
-    assert_eq!(pi[0]["bytesrecv"].as_u64().unwrap(), mid);
-    assert_eq!(pi[0]["bytessent"].as_u64().unwrap(), 0);
+    assert_eq!(pi[0]["bytesrecv"], json!(12));
+    assert_eq!(pi[0]["bytessent"], json!(0));
     assert_eq!(pi[0]["last_inv_sequence"].as_u64().unwrap(), 1);
     assert_eq!(pi[0]["inv_to_send"].as_u64().unwrap(), 0);
 

@@ -954,6 +954,7 @@ pub async fn prepare_outbound_session(
             session: Some(provisional.as_ref()),
             conn_type: typ,
         },
+        provisional.new_wire(),
     )
     .await?;
     // A ban added while this dial was connecting or handshaking must
