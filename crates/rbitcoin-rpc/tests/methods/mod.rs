@@ -11549,13 +11549,8 @@ fn submitblock_during_catch_up_is_warmup_then_connects() {
     let (ctx, _dir, hub) = ctx_regtest_hub();
     let op_true = ScriptBuf::from_bytes(vec![0x51]);
     let tip = hub.tip_header().unwrap();
-    let b1 = rbitcoin_consensus::mine_regtest_paying(
-        tip.block_hash(),
-        tip.time + 1,
-        1,
-        op_true,
-        vec![],
-    );
+    let b1 =
+        rbitcoin_consensus::mine_regtest_paying(tip.block_hash(), tip.time + 1, 1, op_true, vec![]);
     let lease = hub.begin_catch_up();
     let e = dispatch(&ctx, "submitblock", vec![json!(block_hex(&b1))])
         .expect_err("catch-up owns the chain");
