@@ -7761,6 +7761,13 @@ pub async fn on_cmpctblock(
         follow.requested_blocks.remove(&hash);
         return Ok(());
     }
+    // The IBD engine fetches bodies while catch-up owns the chain. The
+    // header is kept; the body is not rebuilt, and no `getblocktxn` or
+    // `getdata` goes out for it.
+    if hub.catch_up_owns_chain() {
+        follow.requested_blocks.remove(&hash);
+        return Ok(());
+    }
     if !follow.requested_blocks.contains(&hash)
         && !compact_unsolicited_reconstruct(hub, session, &hsi.header)
     {
@@ -8155,7 +8162,8 @@ pub async fn on_blocktxn_got_block(
 }
 
 /// A filled compact block the hub refused for a reason other than a missing
-/// parent.
+/// parent. A missing store row is matched first, as in
+/// `finish_block_accept`: [`ChainHub::settle_rejected_ask`] keeps that ask.
 #[doc(hidden)]
 pub fn on_blocktxn_rejected(
     hub: &ChainHub,
@@ -8165,7 +8173,7 @@ pub fn on_blocktxn_rejected(
     hash: BlockHash,
     e: &NetError,
 ) -> Result<(), NetError> {
-    if e.is_local_fault() {
+    if e.is_local_fault() && !net_error_is_store_not_found(e) {
         follow.requested_blocks.remove(&hash);
         if let Some(s) = session {
             s.release_cmpct_taken(hash);
