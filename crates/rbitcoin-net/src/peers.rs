@@ -711,30 +711,6 @@ impl LivePeer {
         counters
     }
 
-    pub fn has_wire(&self) -> bool {
-        self.wire_counters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
-    }
-
-    fn wire_load(&self, field: fn(&crate::net_totals::SocketBytes) -> u64) -> u64 {
-        self.wire_counters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_deref()
-            .map(field)
-            .unwrap_or(0)
-    }
-
-    pub fn raw_recv(&self) -> u64 {
-        self.wire_load(crate::net_totals::SocketBytes::recv)
-    }
-
-    pub fn raw_sent(&self) -> u64 {
-        self.wire_load(crate::net_totals::SocketBytes::sent)
-    }
-
     #[cfg(debug_assertions)]
     pub fn decode_enqueued(&self) -> usize {
         self.decode_enqueued.load(Ordering::Acquire)
@@ -1888,13 +1864,19 @@ impl LivePeer {
         let (pingtime, minping, pingwait) = self.ping_rpc_fields(now_secs);
         let bytesrecv_per_msg = self.recv.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let bytessent_per_msg = self.sent.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let (bytesrecv, bytessent) = if self.has_wire() {
-            (self.raw_recv(), self.raw_sent())
-        } else {
-            (
+        let (bytesrecv, bytessent, last_recv, last_send) = match self
+            .wire_counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+        {
+            Some(s) => (s.recv(), s.sent(), s.last_recv(), s.last_sent()),
+            None => (
                 bytesrecv_per_msg.values().sum(),
                 bytessent_per_msg.values().sum(),
-            )
+                0,
+                0,
+            ),
         };
         let (last_inv_sequence, inv_to_send) = {
             let g = self.tx_inv();
@@ -1971,8 +1953,8 @@ impl LivePeer {
             best_known: self.best_known(),
             version: self.version,
             conntime: self.conntime.load(Ordering::Relaxed),
-            last_send: self.wire_load(crate::net_totals::SocketBytes::last_sent),
-            last_recv: self.wire_load(crate::net_totals::SocketBytes::last_recv),
+            last_send,
+            last_recv,
         }
     }
 }
