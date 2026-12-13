@@ -259,7 +259,7 @@ Matrix: [`docs/lightning.md`](../../docs/lightning.md).
 
 An unpaged Electrum history or full stats join with more than N creates is refused before Class A expand: Esplora **503** / Electrum JSON-RPC error `scripthash join exceeds --max-sh-creates (<creates> creates, cap <N>)`. **0** is unlimited.
 
-A create is a transaction that pays the script, not an output: the index keeps one transaction key per create, so two outputs to the script in one transaction count once.
+A create is a transaction that pays the script: the index keeps one transaction key per create, so that first check counts two outputs to the script in one transaction once. The same cap also counts the outputs that pay the script while the join expands them, one bounded wave at a time, and refuses once they pass N: Esplora **503** / Electrum JSON-RPC error `scripthash join exceeds --max-sh-creates (at least <outputs> outputs, cap <N>)`. A script paid fewer than N times by transactions but with more than N outputs paying it is refused, so what one join holds is bounded by N outputs and not by how many outputs each transaction carries. A single transaction paying the script with more than N outputs is refused before its outputs are decoded (its `n_out` is read from index metadata first), and each decode wave is bounded by N, so the outputs held while decoding stay under N whatever a block carries. The Esplora history walk and a newest-first page no longer than its limit are served whatever their outputs, and decode in the same output-bounded waves.
 
 A height-ascending page is served when it closes before reading every create. A newest-first page (Esplora's 25) of a script with no more creates than the page limit is served.
 
@@ -283,7 +283,7 @@ For as long as the response is open the node keeps that sorted create list (a he
 
 Each wave holds the `--heavy-sh-creates` turn and the store-read budget only while it reads, not while it waits on the reader. A reader that leaves a chunk unread for the listener idle timeout ends the response, and its body fails.
 
-`--heavy-sh-creates N` (conf `heavy_sh_creates=`, default **10000**, **0** off) lets one unpaged join with more than N creates run at a time across the node.
+`--heavy-sh-creates N` (conf `heavy_sh_creates=`, default **10000**, **0** off) lets one unpaged join with more than N creates, or more than N outputs paying the script, run at a time across the node. A join admitted on its create count takes the turn once its expanded outputs pass N.
 
 One join near a raised cap of 100000 was measured at 2.1 GiB peak RSS, so several at once can push a small box into swap.
 
