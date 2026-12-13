@@ -1617,7 +1617,7 @@ pub async fn run_feeler_inner(
     peers: &crate::peers::PeerHub,
 ) -> Result<(), NetError> {
     let (mut reader, mut writer, _wire, _tcp_shutdown) =
-        open_v2(stream, magic, false, WireBytes::detached()).await?;
+        open_v2(stream, magic, false, peers.net_totals().open_socket()).await?;
     let services = local_service_flags(peers.is_pruned(), Some(peers));
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)

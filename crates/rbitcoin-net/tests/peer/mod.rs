@@ -7472,6 +7472,70 @@ async fn run_feeler_inner_drops_non_version_by_command() {
     res.expect("feeler must ignore non-version frames by command");
 }
 
+/// A feeler has no peer row, but its bytes must still count in the totals.
+#[tokio::test(flavor = "current_thread")]
+async fn feeler_bytes_count_in_net_totals() {
+    use rbitcoin_net::v2::{open_v2, read_v2_frame, write_v2_msg};
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18444);
+    let version = VersionMessage {
+        version: 70016,
+        services: ServiceFlags::NETWORK,
+        timestamp: 0,
+        receiver: Address::new(&addr, ServiceFlags::NONE),
+        sender: Address::new(&addr, ServiceFlags::NONE),
+        nonce: 42,
+        user_agent: "/rbitcoin:test/".into(),
+        start_height: 0,
+        relay: true,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let bind_addr = listener.local_addr().expect("addr");
+    let client = TcpStream::connect(bind_addr).await.expect("connect");
+    let (server, _) = listener.accept().await.expect("accept");
+
+    let peer_wire = rbitcoin_net::WireBytes::detached();
+    let server_wire = peer_wire.clone();
+    let peer_task = tokio::spawn(async move {
+        let (mut r, mut w, _, _) = open_v2(server, Magic::REGTEST, true, server_wire)
+            .await
+            .expect("server open_v2");
+        let frame = read_v2_frame(&mut r, Magic::REGTEST)
+            .await
+            .expect("feeler version");
+        assert_eq!(framed_cmd(&frame), "version");
+        write_v2_msg(&mut w, NetworkMessage::Version(version))
+            .await
+            .expect("write version");
+        while read_v2_frame(&mut r, Magic::REGTEST).await.is_ok() {}
+    });
+
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    run_feeler_inner(
+        client,
+        Magic::REGTEST,
+        bind_addr,
+        bind_addr,
+        0,
+        "/rbitcoin:test/",
+        peers.as_ref(),
+    )
+    .await
+    .expect("feeler");
+    peer_task.await.expect("peer task");
+
+    assert!(peer_wire.recv() > 0 && peer_wire.sent() > 0);
+    assert_eq!(
+        peers.byte_totals(),
+        rbitcoin_net::NetBytes {
+            recv: peer_wire.sent(),
+            sent: peer_wire.recv(),
+        }
+    );
+}
+
 fn append_v2_packet(
     out: &mut Vec<u8>,
     cipher: &mut bip324::OutboundCipher,
