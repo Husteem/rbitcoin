@@ -8150,25 +8150,37 @@ pub async fn on_blocktxn_got_block(
             let compact = getdata_use_compact(hub, follow.cmpct_version);
             drain_pending(hub, out_tx, follow, compact, session).await
         }
-        Err(e) if e.is_local_fault() => {
-            follow.requested_blocks.remove(&hash);
-            if let Some(s) = session {
-                s.release_cmpct_taken(hash);
-            }
-            note_store_fault_keep_session(hash, &e);
-            Ok(())
-        }
-        Err(e) => {
-            // Core asks no peer again for a body it holds invalid.
-            if hub.settle_rejected_ask(follow.requested_blocks.remove(&hash), hash, &e) {
-                if let Some(s) = session {
-                    s.release_cmpct_taken(hash);
-                }
-                return Ok(());
-            }
-            on_blocktxn_unconnectable(hub, out_tx, follow, session, hash)
-        }
+        Err(e) => on_blocktxn_rejected(hub, out_tx, follow, session, hash, &e),
     }
+}
+
+/// A filled compact block the hub refused for a reason other than a missing
+/// parent.
+#[doc(hidden)]
+pub fn on_blocktxn_rejected(
+    hub: &ChainHub,
+    out_tx: &PeerOutTx,
+    follow: &mut PeerFollowState,
+    session: Option<&crate::peers::LivePeer>,
+    hash: BlockHash,
+    e: &NetError,
+) -> Result<(), NetError> {
+    if e.is_local_fault() {
+        follow.requested_blocks.remove(&hash);
+        if let Some(s) = session {
+            s.release_cmpct_taken(hash);
+        }
+        note_store_fault_keep_session(hash, e);
+        return Ok(());
+    }
+    // Core asks no peer again for a body it holds invalid.
+    if hub.settle_rejected_ask(follow.requested_blocks.remove(&hash), hash, e) {
+        if let Some(s) = session {
+            s.release_cmpct_taken(hash);
+        }
+        return Ok(());
+    }
+    on_blocktxn_unconnectable(hub, out_tx, follow, session, hash)
 }
 
 #[doc(hidden)]
