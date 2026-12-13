@@ -53,6 +53,20 @@ const ERRORS: &[(&str, &str)] = &[
     ("Witness program hash mismatch", "WITNESS_PROGRAM_MISMATCH"),
     ("Empty public key in tapscript", "tapscript empty pubkey"),
     (
+        "Witness program was passed an empty witness",
+        "WITNESS_PROGRAM_WITNESS_EMPTY",
+    ),
+    (
+        "Operation not valid with the current stack size",
+        "stack empty",
+    ),
+    (
+        "Script number overflowed or is non-minimally encoded",
+        "scriptnum overflow",
+    ),
+    // OP_CHECKSHRINCS (0xd2) is undefined outside tapscript.
+    ("Opcode missing or not understood", "unknown opcode 0xd2"),
+    (
         "Invalid SHRINCS signature hash type",
         "SHRINCS_SIG_HASHTYPE",
     ),
