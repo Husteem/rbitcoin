@@ -840,18 +840,30 @@ fn conf_keys_parse_and_error_paths() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// SHRINCSnet (PortlandHODL's post-quantum signet): its challenge and
-/// 150-second blocks give its message start, and `p2mr@1850` turns on P2MR
-/// and OP_CHECKSHRINCS* at the height where SHRINCSnet turns on HashCover.
+/// The SHRINCSnet settings of `docs/operator/operations.md`, as a node reads
+/// them: PortlandHODL's post-quantum signet. Its challenge and 150-second
+/// blocks give its message start, `p2mr@1850` turns on P2MR and
+/// OP_CHECKSHRINCS* at the height where SHRINCSnet turns on HashCover, and
+/// its seed is a `connect=` host, which catch-up dials. A `seed_node=` alone
+/// would leave a fresh node with no catch-up target.
 #[test]
-fn shrincsnet_params_from_signet_options() {
-    const CHALLENGE: &str =
-        "512103e315631984f5d5cbe7e95fe0cf05e9807e90a951c63fa4c01935e59286fb612551ae";
-    let mut cfg = NodeConfig::default();
-    cfg.network = Network::Signet;
-    cfg.apply_kv("signet_challenge", CHALLENGE).unwrap();
-    cfg.apply_kv("signet_block_time", "150").unwrap();
-    cfg.apply_kv("test_activation_height", "p2mr@1850").unwrap();
+fn shrincsnet_settings_from_the_operator_docs() {
+    let doc = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/operator/operations.md"),
+    )
+    .unwrap();
+    let section = &doc[doc.find("### SHRINCSnet").expect("SHRINCSnet section")..];
+    let block = section
+        .split("```")
+        .nth(1)
+        .expect("SHRINCSnet settings block");
+    let dir = std::env::temp_dir().join(format!("rbitcoin-shrincsnet-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let conf = dir.join("bitcoin.conf");
+    std::fs::write(&conf, block).unwrap();
+    let mut cfg = NodeConfig::default().with_datadir(dir.join("data"));
+    cfg.merge_conf_file(&conf).unwrap();
+    cfg.validate().unwrap();
     let p = cfg.chain_params().unwrap();
     assert_eq!(p.btc.pow_target_spacing, 150);
     let challenge = p.signet_challenge.as_ref().unwrap();
@@ -861,6 +873,9 @@ fn shrincsnet_params_from_signet_options() {
     );
     assert!(!p.p2mr_active_at(1849));
     assert!(p.p2mr_active_at(1850));
+    assert_eq!(cfg.listen.connect_dns, ["shrincsnet.com:38333"]);
+    assert!(cfg.listen.has_pinned_connect());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

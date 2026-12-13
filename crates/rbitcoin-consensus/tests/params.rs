@@ -233,11 +233,8 @@ fn testactivationheight_csv_overlay() {
 /// mainnet, so a custom signet such as SHRINCSnet can set its own heights.
 #[test]
 fn testactivationheight_off_regtest_refuses_mainnet_only() {
-    let custom = ChainParams::custom_signet(
-        rbitcoin_consensus::default_signet_challenge(),
-        150,
-    )
-    .unwrap();
+    let custom =
+        ChainParams::custom_signet(rbitcoin_consensus::default_signet_challenge(), 150).unwrap();
     for mut p in [
         ChainParams::signet(),
         custom,

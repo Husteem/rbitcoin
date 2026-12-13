@@ -186,8 +186,13 @@ network=signet
 signet_challenge=512103e315631984f5d5cbe7e95fe0cf05e9807e90a951c63fa4c01935e59286fb612551ae
 signet_block_time=150
 test_activation_height=p2mr@1850
-seed_node=shrincsnet.com:38333
+connect=shrincsnet.com:38333
 ```
+
+`connect=` makes SHRINCSnet's public node the catch-up and outbound peer, as
+Core's `-connect` does. A `seed_node=` alone would not do: a fresh datadir
+has no known peers, so catch-up has no target, and a seed node is only asked
+for addresses after that.
 
 Use `p2mr@1850`, not the `p2mr@1` of SHRINCSnet's own `bitcoin.conf`. Here one
 height turns on both P2MR and `OP_CHECKSHRINCS*`. SHRINCSnet's node turns on
