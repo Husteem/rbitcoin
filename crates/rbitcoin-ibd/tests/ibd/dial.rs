@@ -1347,6 +1347,76 @@ async fn ibd_dial_refuses_a_banned_net() {
     );
 }
 
+/// IBD over IP has no peer row, but its bytes must still count in the
+/// totals.
+#[tokio::test]
+async fn ibd_dial_over_ip_counts_bytes_in_net_totals() {
+    use rbitcoin_net::peer::{connect_and_handshake_timed, HandshakePolicy};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = listener.local_addr().unwrap();
+    let peer_wire = rbitcoin_net::WireBytes::detached();
+    let responder_wire = peer_wire.clone();
+    let responder = tokio::spawn(async move {
+        let (stream, from) = listener.accept().await.unwrap();
+        let (_ver, mut reader, _writer, _wire, _tcp) = connect_and_handshake_timed(
+            Duration::from_secs(5),
+            stream,
+            Magic::REGTEST,
+            peer_addr,
+            from,
+            0,
+            true,
+            "/rbitcoin:test/",
+            HandshakePolicy::plain(),
+            responder_wire,
+        )
+        .await
+        .unwrap();
+        while rbitcoin_net::v2::read_v2_frame(&mut reader, Magic::REGTEST)
+            .await
+            .is_ok()
+        {}
+    });
+
+    let peers = PeerHub::new();
+    let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+    let sinks = PeerEventSinks {
+        rpc_id: None,
+        body: body_tx,
+        ctrl: ctrl_tx,
+    };
+    let slot = rbitcoin_ibd::ibd::peer_io::spawn_peer(
+        1,
+        rbitcoin_net::NetAddr::Ip(peer_addr),
+        Magic::REGTEST,
+        addr(1),
+        Some(0),
+        sinks,
+        rbitcoin_net::socks::Dialer::Direct,
+        Some(Arc::clone(&peers)),
+        PeerConnType::OutboundFullRelay,
+    )
+    .await
+    .expect("IBD handshake");
+    slot.task.abort();
+    drop(slot);
+    tokio::time::timeout(Duration::from_secs(5), responder)
+        .await
+        .expect("IBD hangs up")
+        .unwrap();
+
+    assert!(peer_wire.recv() > 0 && peer_wire.sent() > 0);
+    assert_eq!(
+        peers.byte_totals(),
+        rbitcoin_net::NetBytes {
+            recv: peer_wire.sent(),
+            sent: peer_wire.recv(),
+        }
+    );
+}
+
 #[test]
 fn alive_dial_addrs_skips_dead() {
     let a = addr(1);

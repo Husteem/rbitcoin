@@ -1480,7 +1480,11 @@ pub async fn spawn_peer(
         ),
         None => (
             HandshakePolicy::plain(),
-            rbitcoin_net::WireBytes::detached(),
+            perms
+                .as_ref()
+                .map_or_else(rbitcoin_net::WireBytes::detached, |p| {
+                    p.net_totals().open_socket()
+                }),
         ),
     };
     let (ver, reader, writer, wire, tcp_shutdown) = connect_and_handshake_timed(
