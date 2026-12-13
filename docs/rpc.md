@@ -283,7 +283,7 @@ External onion rows appear regardless of discovery. An advertised onion does not
 
 ### `getnettotals`
 
-All networks. Raw TCP `totalbytesrecv` / `totalbytessent` on live sessions. `uploadtarget` is a Core-shaped stub (`target` 0).
+All networks. `totalbytesrecv` / `totalbytessent` count raw TCP bytes on every P2P socket since start, including closed ones. SOCKS5 and I2P SAM negotiation are not counted. `uploadtarget` is a Core-shaped stub (`target` 0).
 
 ### `getnodeaddresses`
 
