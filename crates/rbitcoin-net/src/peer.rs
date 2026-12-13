@@ -11,13 +11,12 @@ use crate::codec::{
 };
 use crate::error::NetError;
 use crate::msg_decode::decode_framed_offload;
+use crate::net_totals::{SocketBytes, WireCounters};
 use crate::peer_dos::{PeerRateLimiter, OVERSIZE_BAN_SCORE, RATE_LIMIT_BAN_SCORE};
 use crate::peers::{CappedSet, PeerOut};
 use crate::send_queue::{PeerOutRx, PeerOutTx, Queued};
 use crate::v1::{open_inbound_with_wire, FrameRead, FrameWrite, PeerReader, PeerWriter};
-use crate::v2::{
-    open_v2, read_v2_contents, write_v2_contents, write_v2_msg, V2Reader, V2Writer, WireCounters,
-};
+use crate::v2::{open_v2, read_v2_contents, write_v2_contents, write_v2_msg, V2Reader, V2Writer};
 use bitcoin::bip152::{BlockTransactions, BlockTransactionsRequest, HeaderAndShortIds};
 use bitcoin::hashes::Hash;
 use bitcoin::p2p::address::{AddrV2Message, Address};
@@ -1375,7 +1374,7 @@ pub async fn connect_and_handshake(
         VersionMessage,
         V2Reader,
         V2Writer,
-        WireCounters,
+        Arc<SocketBytes>,
         std::net::TcpStream,
     ),
     NetError,
@@ -1533,7 +1532,7 @@ pub async fn connect_and_handshake_timed(
         VersionMessage,
         V2Reader,
         V2Writer,
-        WireCounters,
+        Arc<SocketBytes>,
         std::net::TcpStream,
     ),
     NetError,

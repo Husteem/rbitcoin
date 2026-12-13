@@ -339,28 +339,21 @@ fn byte_metrics_equal_getnettotals_across_a_disconnect() {
         false,
         rbitcoin_net::PeerConnType::OutboundFullRelay,
     );
-    let counters = peer.new_wire();
+    let (mut read, mut write) = peer
+        .new_wire()
+        .wrap(tokio::io::repeat(0), tokio::io::sink());
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
         .block_on(async {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let mut buf = [0u8; 700];
-            counters
-                .count_read(&[0u8; 700][..])
-                .read_exact(&mut buf)
-                .await
-                .unwrap();
-            counters
-                .count_write(Vec::new())
-                .write_all(&[0u8; 300])
-                .await
-                .unwrap();
+            read.read_exact(&mut [0u8; 700]).await.unwrap();
+            write.write_all(&[0u8; 300]).await.unwrap();
         });
     assert_eq!(both(), (700, 300));
 
     peers.unregister(peer.id);
-    drop((peer, counters));
+    drop((peer, read, write));
     assert_eq!(
         both(),
         (700, 300),

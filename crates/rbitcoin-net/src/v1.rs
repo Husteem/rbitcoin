@@ -7,15 +7,16 @@
 use crate::codec::{command_bytes_ok, FramedMessage, MAX_PROTOCOL_MESSAGE_LENGTH};
 use crate::error::NetError;
 use crate::net_permissions::NetPermissionFlags;
+use crate::net_totals::{CountRead, CountWrite, SocketBytes, WireCounters};
 use crate::v2::{
     bip324_halves, counted_halves, encode_v2_contents, read_v2_frame_with_progress, v1_prefix,
-    wait_v1_prefix_mismatch, write_v2_contents, write_v2_msg, CountRead, CountWrite, PrefixedRead,
-    V2Reader, V2Writer, WireCounters,
+    wait_v1_prefix_mismatch, write_v2_contents, write_v2_msg, PrefixedRead, V2Reader, V2Writer,
 };
 use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::Magic;
 use rbitcoin_primitives::sha256::sha256d;
 use std::future::Future;
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
@@ -215,8 +216,17 @@ pub async fn open_inbound_with_wire(
     magic: Magic,
     counters: WireCounters,
     perms: NetPermissionFlags,
-) -> Result<(PeerReader, PeerWriter, WireCounters, std::net::TcpStream), NetError> {
-    let (mut reader, writer, tcp_shutdown) = counted_halves(stream, &counters)?;
+) -> Result<
+    (
+        PeerReader,
+        PeerWriter,
+        Arc<SocketBytes>,
+        std::net::TcpStream,
+    ),
+    NetError,
+> {
+    let bytes = counters.bytes();
+    let (mut reader, writer, tcp_shutdown) = counted_halves(stream, counters)?;
     let prefix = match wait_v1_prefix_mismatch(&mut reader, magic.to_bytes()).await {
         Err(NetError::V1Peer) if perms.has(NetPermissionFlags::V1) => {
             let reader = PrefixedRead {
@@ -227,14 +237,14 @@ pub async fn open_inbound_with_wire(
             return Ok((
                 PeerReader::V1(V1Reader::new(reader)),
                 PeerWriter::V1(V1Writer::new(writer, magic)),
-                counters,
+                bytes,
                 tcp_shutdown,
             ));
         }
         other => other?,
     };
     let (r, w) = bip324_halves(reader, writer, prefix, magic, true).await?;
-    Ok((PeerReader::V2(r), PeerWriter::V2(w), counters, tcp_shutdown))
+    Ok((PeerReader::V2(r), PeerWriter::V2(w), bytes, tcp_shutdown))
 }
 
 /// `getpeerinfo.transport_protocol_type`.

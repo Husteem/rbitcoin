@@ -7521,9 +7521,9 @@ async fn feeler_bytes_count_in_net_totals() {
     let (server, _) = listener.accept().await.expect("accept");
 
     let peer_counters = rbitcoin_net::WireCounters::detached();
-    let server_counters = peer_counters.clone();
+    let peer_bytes = peer_counters.bytes();
     let peer_task = tokio::spawn(async move {
-        let (mut r, mut w, _, _) = open_v2(server, Magic::REGTEST, true, server_counters)
+        let (mut r, mut w, _, _) = open_v2(server, Magic::REGTEST, true, peer_counters)
             .await
             .expect("server open_v2");
         let frame = read_v2_frame(&mut r, Magic::REGTEST)
@@ -7550,12 +7550,12 @@ async fn feeler_bytes_count_in_net_totals() {
     .expect("feeler");
     peer_task.await.expect("peer task");
 
-    assert!(peer_counters.recv() > 0 && peer_counters.sent() > 0);
+    assert!(peer_bytes.recv() > 0 && peer_bytes.sent() > 0);
     assert_eq!(
         peers.byte_totals(),
         rbitcoin_net::NetBytes {
-            recv: peer_counters.sent(),
-            sent: peer_counters.recv(),
+            recv: peer_bytes.sent(),
+            sent: peer_bytes.recv(),
         }
     );
 }
@@ -14118,11 +14118,8 @@ async fn messages_from_writer(
     let (server, _) = listener.accept().await.unwrap();
     let (_read, write) = server.into_split();
     let magic = Magic::from(Network::Regtest);
-    let counters = rbitcoin_net::WireCounters::detached();
-    let writer = rbitcoin_net::v1::PeerWriter::V1(rbitcoin_net::v1::V1Writer::new(
-        counters.count_write(write),
-        magic,
-    ));
+    let (_, write) = rbitcoin_net::WireCounters::detached().wrap(tokio::io::empty(), write);
+    let writer = rbitcoin_net::v1::PeerWriter::V1(rbitcoin_net::v1::V1Writer::new(write, magic));
     let (tx, rx) = peer.open_out();
     prepare(&tx);
     let task = tokio::spawn(run_writer_task(writer, rx, Some(Arc::clone(peer))));
@@ -14206,11 +14203,8 @@ async fn writer_does_not_count_a_failed_write() {
     let (server, _) = listener.accept().await.unwrap();
     let (mut read, write) = server.into_split();
     let magic = Magic::from(Network::Regtest);
-    let counters = rbitcoin_net::WireCounters::detached();
-    let writer = rbitcoin_net::v1::PeerWriter::V1(rbitcoin_net::v1::V1Writer::new(
-        counters.count_write(write),
-        magic,
-    ));
+    let (_, write) = rbitcoin_net::WireCounters::detached().wrap(tokio::io::empty(), write);
+    let writer = rbitcoin_net::v1::PeerWriter::V1(rbitcoin_net::v1::V1Writer::new(write, magic));
     let (tx, rx) = peer_out_channel();
     let task = tokio::spawn(run_writer_task(writer, rx, Some(Arc::clone(&peer))));
     tx.send(PeerOut::Msg(NetworkMessage::Ping(7))).unwrap();
@@ -14272,10 +14266,8 @@ async fn getheaders_written_ahead_keeps_a_queued_reply_charged() {
     let (server, _) = listener.accept().await.unwrap();
     let (_read, write) = server.into_split();
     let magic = Magic::from(Network::Regtest);
-    let writer = rbitcoin_net::v1::PeerWriter::V1(rbitcoin_net::v1::V1Writer::new(
-        rbitcoin_net::WireCounters::detached().count_write(write),
-        magic,
-    ));
+    let (_, write) = rbitcoin_net::WireCounters::detached().wrap(tokio::io::empty(), write);
+    let writer = rbitcoin_net::v1::PeerWriter::V1(rbitcoin_net::v1::V1Writer::new(write, magic));
     let (tx, rx) = peer.open_out();
 
     queue_getheaders(&tx, &hub, Some(peer.as_ref()), true, None).unwrap();

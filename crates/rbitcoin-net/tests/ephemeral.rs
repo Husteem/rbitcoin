@@ -957,11 +957,12 @@ async fn isolated_broadcast_bytes_count_in_net_totals() {
     let peer_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer_addr = peer_l.local_addr().unwrap();
     let peer_counters = rbitcoin_net::WireCounters::detached();
+    let peer_bytes = peer_counters.bytes();
     let recipient = tokio::spawn(recording_recipient(
         peer_l,
         true,
         Answer::Core,
-        peer_counters.clone(),
+        peer_counters,
     ));
     let (dialer, splice) = socks_to(peer_addr).await;
     let net_totals = rbitcoin_net::NetTotals::new(Arc::default());
@@ -978,12 +979,12 @@ async fn isolated_broadcast_bytes_count_in_net_totals() {
     recipient.await.unwrap();
     splice.abort();
 
-    assert!(peer_counters.recv() > 0 && peer_counters.sent() > 0);
+    assert!(peer_bytes.recv() > 0 && peer_bytes.sent() > 0);
     assert_eq!(
         net_totals.totals(),
         rbitcoin_net::NetBytes {
-            recv: peer_counters.sent(),
-            sent: peer_counters.recv(),
+            recv: peer_bytes.sent(),
+            sent: peer_bytes.recv(),
         }
     );
 }

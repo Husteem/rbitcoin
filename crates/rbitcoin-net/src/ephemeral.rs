@@ -2,6 +2,7 @@
 
 use crate::error::NetError;
 use crate::msg_decode::decode_framed_offload;
+use crate::net_totals::NetTotals;
 use crate::peer::{
     connect_and_handshake_timed, rand_nonce, HandshakePolicy, HANDSHAKE_TIMEOUT,
     PRIVATE_BROADCAST_USER_AGENT,
@@ -9,7 +10,7 @@ use crate::peer::{
 use crate::seeds::AddrMan;
 use crate::socks::Dialer;
 use crate::tx_relay::{IsolatedLap, IsolatedTake, MempoolHub};
-use crate::v2::{read_v2_frame, write_v2_msg, NetTotals, V2Reader, V2Writer};
+use crate::v2::{read_v2_frame, write_v2_msg, V2Reader, V2Writer};
 use crate::{NetAddr, OnlyNet};
 use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::message_blockdata::Inventory;

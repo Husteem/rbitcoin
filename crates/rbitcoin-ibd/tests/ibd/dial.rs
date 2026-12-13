@@ -1356,7 +1356,7 @@ async fn ibd_dial_over_ip_counts_bytes_in_net_totals() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer_addr = listener.local_addr().unwrap();
     let peer_counters = rbitcoin_net::WireCounters::detached();
-    let responder_counters = peer_counters.clone();
+    let peer_bytes = peer_counters.bytes();
     let responder = tokio::spawn(async move {
         let (stream, from) = listener.accept().await.unwrap();
         let (_ver, mut reader, _writer, _counters, _tcp) = connect_and_handshake_timed(
@@ -1369,7 +1369,7 @@ async fn ibd_dial_over_ip_counts_bytes_in_net_totals() {
             true,
             "/rbitcoin:test/",
             HandshakePolicy::plain(),
-            responder_counters,
+            peer_counters,
         )
         .await
         .unwrap();
@@ -1407,12 +1407,12 @@ async fn ibd_dial_over_ip_counts_bytes_in_net_totals() {
         .expect("IBD hangs up")
         .unwrap();
 
-    assert!(peer_counters.recv() > 0 && peer_counters.sent() > 0);
+    assert!(peer_bytes.recv() > 0 && peer_bytes.sent() > 0);
     assert_eq!(
         peers.byte_totals(),
         rbitcoin_net::NetBytes {
-            recv: peer_counters.sent(),
-            sent: peer_counters.recv(),
+            recv: peer_bytes.sent(),
+            sent: peer_bytes.recv(),
         }
     );
 }
