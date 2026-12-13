@@ -462,6 +462,30 @@ fn should_poll_peer_headers_skips_behind_and_weaker_fork() {
     );
 }
 
+/// Aborting a session task also stops its writer task, so the socket closes.
+/// `P2PNode`'s drop aborts session tasks this way.
+#[tokio::test]
+async fn aborted_session_closes_the_socket() {
+    use rbitcoin_net::v2::read_v2_frame;
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("aborted-session");
+    let hub = hub.into_arc();
+    hub.ensure_genesis().unwrap();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let mut sess = open_decode_session(Arc::clone(&hub), &peers, 18477, None).await;
+    // A pong means the writer task is running.
+    block_invs_before_pong(&mut sess, 1).await;
+    sess.session.abort();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let read = tokio::time::timeout_at(deadline, read_v2_frame(&mut sess.reader, sess.magic))
+            .await
+            .expect("the socket closes within 5 s of the abort");
+        if read.is_err() {
+            break;
+        }
+    }
+}
+
 /// A session that connects to a tip already in place does not inv that tip.
 #[tokio::test]
 async fn session_start_does_not_announce_a_quiet_tip() {

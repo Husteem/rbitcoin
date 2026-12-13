@@ -2592,7 +2592,16 @@ pub fn on_inv_flush(
 struct OpenedPeerWriter {
     peer_s: String,
     out_tx: PeerOutTx,
-    writer_task: tokio::task::JoinHandle<()>,
+    writer_task: AbortOnDrop,
+}
+
+/// Aborts the task when dropped. Dropping a `JoinHandle` only detaches the task.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Handshake bytes and the writer task. The read loop starts only after this
@@ -2649,9 +2658,13 @@ async fn open_peer_writer(
     }
 
     let writer_session = meta.session.clone();
-    let writer_task = tokio::spawn(run_writer_task(writer, out_rx, writer_session));
+    let writer_task = AbortOnDrop(tokio::spawn(run_writer_task(
+        writer,
+        out_rx,
+        writer_session,
+    )));
     if let Some(s) = meta.session.as_ref() {
-        s.set_writer_abort(writer_task.abort_handle());
+        s.set_writer_abort(writer_task.0.abort_handle());
     }
 
     if let Some(s) = meta.session.as_ref() {
@@ -2819,7 +2832,7 @@ pub async fn peer_session_with(
                     )
                     .await?;
                 }
-                writer_done = &mut writer_task => {
+                writer_done = &mut writer_task.0 => {
                     let _ = writer_done;
                     apply_queued_decodes(
                         &mut decode_q,
@@ -3271,11 +3284,9 @@ pub async fn peer_session_with(
 
     drop(out_tx);
     // If select! already joined the writer, do not await again (would pend).
-    if writer_task.is_finished() {
-        drop(writer_task);
-    } else {
-        writer_task.abort();
-        let _ = writer_task.await;
+    if !writer_task.0.is_finished() {
+        writer_task.0.abort();
+        let _ = (&mut writer_task.0).await;
     }
     match &result {
         Ok(()) => rbitcoin_log::debug!(P2p, "session {peer_s} closed"),
