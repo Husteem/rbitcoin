@@ -36,6 +36,13 @@ pub enum StoreError {
         creates: u32,
         cap: u32,
     },
+    /// Unpaged scripthash join that expanded more than `--max-sh-creates`
+    /// outputs paying the script (resource cap), not on-disk corruption.
+    /// `outputs` is the count when the join stopped, a lower bound.
+    ShOutputsCap {
+        outputs: u32,
+        cap: u32,
+    },
     /// Class A seqsigwit dropped at/below the prune watermark. Not corruption.
     Pruned {
         height: u32,
@@ -103,6 +110,10 @@ impl fmt::Display for StoreError {
             StoreError::ShCreatesCap { creates, cap } => write!(
                 f,
                 "scripthash join exceeds --max-sh-creates ({creates} creates, cap {cap})"
+            ),
+            StoreError::ShOutputsCap { outputs, cap } => write!(
+                f,
+                "scripthash join exceeds --max-sh-creates (at least {outputs} outputs, cap {cap})"
             ),
             StoreError::Pruned { height } => write!(f, "pruned data at height {height}"),
         }
