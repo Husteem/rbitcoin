@@ -7209,6 +7209,8 @@ fn apply_headers(
 /// Claim each body on the hub, then queue one `getdata` on this session.
 /// A body another session already claimed is skipped. A failed send
 /// releases every claim it took, so the next announcement can ask.
+/// While catch-up owns the chain the IBD engine fetches bodies, so this
+/// claims and asks nothing.
 fn queue_claimed_block_getdata(
     hub: &ChainHub,
     out_tx: &PeerOutTx,
@@ -7217,6 +7219,9 @@ fn queue_claimed_block_getdata(
     want: &[BlockHash],
     compact: bool,
 ) -> Result<(), NetError> {
+    if hub.catch_up_owns_chain() {
+        return Ok(());
+    }
     let claimed: Vec<BlockHash> = want
         .iter()
         .copied()

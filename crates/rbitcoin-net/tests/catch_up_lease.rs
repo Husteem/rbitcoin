@@ -47,3 +47,56 @@ fn catch_up_lease_keeps_the_engine_rewind() {
     assert!(hub.try_rewind_to_height_at(0, (1, b1_hash)).unwrap());
     assert_eq!(hub.tip_height(), Some(0));
 }
+
+fn block_getdata(rx: &mut rbitcoin_net::send_queue::PeerOutRx) -> Vec<bitcoin::BlockHash> {
+    use bitcoin::p2p::message::NetworkMessage;
+    use bitcoin::p2p::message_blockdata::Inventory;
+    let mut out = Vec::new();
+    while let Ok(item) = rx.try_recv() {
+        if let NetworkMessage::GetData(inv) = item.expect_msg() {
+            out.extend(inv.into_iter().filter_map(|i| match i {
+                Inventory::Block(h) | Inventory::WitnessBlock(h) | Inventory::CompactBlock(h) => {
+                    Some(h)
+                }
+                _ => None,
+            }));
+        }
+    }
+    out
+}
+
+/// Headers a follow session hears during catch-up ask no bodies: the IBD
+/// engine fetches them, and a tip connect would be refused anyway.
+#[tokio::test]
+async fn follow_session_asks_no_bodies_while_catch_up_owns_the_chain() {
+    use rbitcoin_net::peer::{on_headers, PeerFollowState};
+    let (_src_dir, src) = tiny_regtest_hub_labeled("lease-getdata-src");
+    src.ensure_genesis().unwrap();
+    let mut headers = Vec::new();
+    for h in 1..=3 {
+        let b = child(&src, h);
+        headers.push(b.header);
+        src.accept_block(b).unwrap();
+    }
+    let (_dir, hub) = tiny_regtest_hub_labeled("lease-getdata");
+    hub.ensure_genesis().unwrap();
+    let (out_tx, mut out_rx) = rbitcoin_net::send_queue::peer_out_channel();
+
+    let lease = hub.begin_catch_up();
+    let mut follow = PeerFollowState::new();
+    on_headers(&hub, &out_tx, &mut follow, None, &headers)
+        .await
+        .unwrap();
+    assert_eq!(block_getdata(&mut out_rx), Vec::new());
+    assert!(follow.requested_blocks.is_empty());
+    drop(lease);
+
+    let mut follow = PeerFollowState::new();
+    on_headers(&hub, &out_tx, &mut follow, None, &headers)
+        .await
+        .unwrap();
+    assert_eq!(
+        block_getdata(&mut out_rx),
+        headers.iter().map(|h| h.block_hash()).collect::<Vec<_>>()
+    );
+}
