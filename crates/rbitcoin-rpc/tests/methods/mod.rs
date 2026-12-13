@@ -11537,3 +11537,23 @@ fn allow_local_miner_signet_needs_op_true_challenge() {
     assert!(allow_local_miner(&ctx));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Core's `RPC_IN_WARMUP`: while catch-up owns the chain a submitted block is
+/// refused with the code a caller retries on, and it stays submittable.
+#[test]
+fn submitblock_during_catch_up_is_warmup_then_connects() {
+    let (ctx, _dir, hub) = ctx_regtest_hub();
+    let op_true = ScriptBuf::from_bytes(vec![0x51]);
+    let tip = hub.tip_header().unwrap();
+    let b1 =
+        rbitcoin_consensus::mine_regtest_paying(tip.block_hash(), tip.time + 1, 1, op_true, vec![]);
+    let lease = hub.begin_catch_up();
+    let e = dispatch(&ctx, "submitblock", vec![json!(block_hex(&b1))])
+        .expect_err("catch-up owns the chain");
+    assert_eq!(e["code"], ERR_IN_WARMUP, "{e}");
+    assert_eq!(hub.tip_height(), Some(0));
+    drop(lease);
+    let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(&b1))]).unwrap();
+    assert!(r.is_null(), "{r}");
+    assert_eq!(hub.tip_height(), Some(1));
+}

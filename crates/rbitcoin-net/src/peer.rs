@@ -306,7 +306,7 @@ fn keep_staged_body_after_accept_err(hub: &ChainHub, e: &NetError) -> bool {
         return false;
     }
     net_error_needs_parent(e)
-        || matches!(e, NetError::Store(_) | NetError::Cancelled)
+        || e.is_local_fault()
         || net_error_is_store_not_found(e)
         || crate::chain::accept_err_is_temporary_time(e)
         || matches!(e, NetError::Consensus(m) if m == "bad-prevblk")
@@ -3537,6 +3537,10 @@ pub fn maybe_expire_pending_cmpct(
     Ok(true)
 }
 
+/// Every tip-follow body `getdata` goes through here. While catch-up owns
+/// the chain the IBD engine fetches bodies, so this asks nothing and drops
+/// this session's asks for `want`: none is left in flight to time the peer
+/// out, and the bodies stay claimable.
 #[doc(hidden)]
 pub fn queue_block_getdata(
     hub: &ChainHub,
@@ -3546,6 +3550,12 @@ pub fn queue_block_getdata(
     want: &[BlockHash],
     compact: bool,
 ) -> Result<(), NetError> {
+    if hub.catch_up_owns_chain() {
+        for hash in want {
+            requested_blocks.remove(hash);
+        }
+        return Ok(());
+    }
     if want.is_empty() {
         return Ok(());
     }
@@ -7246,7 +7256,7 @@ fn queue_claimed_block_getdata(
     if compact {
         for hash in &claimed {
             if compact_getdata_near_tip(hub, hash) {
-                ask_other_hb_for_block(session, *hash);
+                ask_other_hb_for_block(hub, session, *hash);
             }
         }
     }
@@ -7255,8 +7265,16 @@ fn queue_claimed_block_getdata(
 
 /// While one peer owes a body, ask other high-bandwidth compact peers too.
 /// At most two more, and an outbound when the announcer is inbound and one
-/// exists. The hub claim stays with the first ask.
-fn ask_other_hb_for_block(session: Option<&crate::peers::LivePeer>, hash: BlockHash) {
+/// exists. The hub claim stays with the first ask. Nothing while catch-up
+/// owns the chain, as in [`queue_block_getdata`].
+fn ask_other_hb_for_block(
+    hub: &ChainHub,
+    session: Option<&crate::peers::LivePeer>,
+    hash: BlockHash,
+) {
+    if hub.catch_up_owns_chain() {
+        return;
+    }
     let Some(announcer) = session else {
         return;
     };
@@ -7601,7 +7619,7 @@ async fn finish_block_accept(
             let compact = getdata_use_compact(hub, follow.cmpct_version);
             drain_pending(hub, out_tx, follow, compact, session).await
         }
-        Err(e @ NetError::Store(_)) => {
+        Err(e) if e.is_local_fault() => {
             note_store_fault_keep_session(hash, &e);
             Ok(())
         }
@@ -7754,6 +7772,13 @@ pub async fn on_cmpctblock(
     // The header job awaits. A body another session stored meanwhile took its
     // transactions out of the mempool, so a reconstruct would ask for them.
     if hub.has_block(&hash) {
+        follow.requested_blocks.remove(&hash);
+        return Ok(());
+    }
+    // The IBD engine fetches bodies while catch-up owns the chain. The
+    // header is kept; the body is not rebuilt, and no `getblocktxn` or
+    // `getdata` goes out for it.
+    if hub.catch_up_owns_chain() {
         follow.requested_blocks.remove(&hash);
         return Ok(());
     }
@@ -7970,7 +7995,7 @@ fn apply_cmpct_accept(
             maybe_select_hb_if_relay(hub, session);
         }
         Ok(_) => {}
-        Err(e @ NetError::Store(_)) if !net_error_is_store_not_found(&e) => {
+        Err(e) if e.is_local_fault() && !net_error_is_store_not_found(&e) => {
             note_store_fault_keep_session(hash, &e);
         }
         // Core `FillBlock` returns `READ_STATUS_FAILED` and asks the same
@@ -7994,7 +8019,7 @@ fn apply_cmpct_accept(
                 &[hash],
                 false,
             );
-            ask_other_hb_for_block(session, hash);
+            ask_other_hb_for_block(hub, session, hash);
         }
         Err(e) => {
             hub.settle_rejected_ask(ask, hash, &e);
@@ -8068,7 +8093,7 @@ pub fn on_cmpct_need_txn(
     out_tx.send(NetworkMessage::GetBlockTxn(GetBlockTxn {
         txs_request: crate::compact::missing_request(hash, &missing),
     }))?;
-    ask_other_hb_for_block(session, hash);
+    ask_other_hb_for_block(hub, session, hash);
     rbitcoin_log::debug!(
         P2p,
         "cmpct reconstruct {hash} missing={missing_n} awaiting blocktxn"
@@ -8146,17 +8171,38 @@ pub async fn on_blocktxn_got_block(
             let compact = getdata_use_compact(hub, follow.cmpct_version);
             drain_pending(hub, out_tx, follow, compact, session).await
         }
-        Err(e) => {
-            // Core asks no peer again for a body it holds invalid.
-            if hub.settle_rejected_ask(follow.requested_blocks.remove(&hash), hash, &e) {
-                if let Some(s) = session {
-                    s.release_cmpct_taken(hash);
-                }
-                return Ok(());
-            }
-            on_blocktxn_unconnectable(hub, out_tx, follow, session, hash)
-        }
+        Err(e) => on_blocktxn_rejected(hub, out_tx, follow, session, hash, &e),
     }
+}
+
+/// A filled compact block the hub refused for a reason other than a missing
+/// parent. A missing store row is matched first, as in
+/// `finish_block_accept`: [`ChainHub::settle_rejected_ask`] keeps that ask.
+#[doc(hidden)]
+pub fn on_blocktxn_rejected(
+    hub: &ChainHub,
+    out_tx: &PeerOutTx,
+    follow: &mut PeerFollowState,
+    session: Option<&crate::peers::LivePeer>,
+    hash: BlockHash,
+    e: &NetError,
+) -> Result<(), NetError> {
+    if e.is_local_fault() && !net_error_is_store_not_found(e) {
+        follow.requested_blocks.remove(&hash);
+        if let Some(s) = session {
+            s.release_cmpct_taken(hash);
+        }
+        note_store_fault_keep_session(hash, e);
+        return Ok(());
+    }
+    // Core asks no peer again for a body it holds invalid.
+    if hub.settle_rejected_ask(follow.requested_blocks.remove(&hash), hash, e) {
+        if let Some(s) = session {
+            s.release_cmpct_taken(hash);
+        }
+        return Ok(());
+    }
+    on_blocktxn_unconnectable(hub, out_tx, follow, session, hash)
 }
 
 #[doc(hidden)]
@@ -8175,7 +8221,7 @@ pub fn on_blocktxn_apply_fail(
         s.release_cmpct_taken(hash);
     }
     follow.ban_score = follow.ban_score.saturating_add(10);
-    ask_other_hb_for_block(session, hash);
+    ask_other_hb_for_block(hub, session, hash);
     queue_block_getdata(
         hub,
         out_tx,
@@ -8200,7 +8246,7 @@ pub fn on_blocktxn_unconnectable(
         s.release_cmpct_taken(hash);
     }
     follow.ban_score = follow.ban_score.saturating_add(10);
-    ask_other_hb_for_block(session, hash);
+    ask_other_hb_for_block(hub, session, hash);
     queue_block_getdata(
         hub,
         out_tx,
@@ -10086,7 +10132,7 @@ pub async fn drain_pending_once(
                     );
                     hub.settle_rejected_ask(ask, h, &e);
                 }
-                Err(e @ NetError::Store(_)) => {
+                Err(e) if e.is_local_fault() => {
                     note_store_fault_keep_session(h, &e);
                 }
                 Err(e) => {

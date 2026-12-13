@@ -856,7 +856,8 @@ pub struct Query {
     seqsigwit_window_floor_cache: AtomicU32,
     /// This process created `seqsigwit.keep` and has not synced `store/` since.
     seqsigwit_window_dir_fresh: AtomicBool,
-    /// True while the net IBD engine is active.
+    /// True while catch-up owns the chain (`ChainHub::begin_catch_up` in
+    /// rbitcoin-net). Only the IBD engine connects blocks then.
     pub ibd_mode: AtomicBool,
     /// In prune+IBD mode, cap for recent witness kept in RAM.
     pub seqsigwit_ram_threshold_bytes: AtomicU64,
