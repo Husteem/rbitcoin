@@ -100,3 +100,46 @@ async fn follow_session_asks_no_bodies_while_catch_up_owns_the_chain() {
         headers.iter().map(|h| h.block_hash()).collect::<Vec<_>>()
     );
 }
+
+async fn start_node(label: &str) -> (rbitcoin_query::testutil::TempDir, rbitcoin_net::P2PNode) {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
+    let node = rbitcoin_net::P2PNode::start(
+        "127.0.0.1:0".parse().unwrap(),
+        q,
+        rbitcoin_consensus::ChainParams::regtest(),
+        rbitcoin_consensus::Milestone::NONE,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .expect("listen");
+    (dir, node)
+}
+
+/// The remembered `--connect` redial opens no session while catch-up owns
+/// the chain (#2490: a second session to the IBD peer, then a tip-follow
+/// sync beside the engine). It dials once the lease drops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_redial_waits_for_catch_up() {
+    use std::time::{Duration, Instant};
+    let (_seed_dir, seed) = start_node("lease-redial-seed").await;
+    let (_dir, node) = start_node("lease-redial").await;
+    let lease = node.hub.begin_catch_up();
+    let port = seed.local_addr.port();
+    node.peers
+        .set_connect_hosts(vec![format!("localhost:{port}")], port);
+
+    tokio::time::sleep(rbitcoin_net::REDIAL_INTERVAL_TEST * 6).await;
+    assert!(
+        node.peers.snapshot().is_empty(),
+        "no redial while catch-up owns the chain"
+    );
+
+    drop(lease);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while node.peers.snapshot().is_empty() {
+        assert!(Instant::now() < deadline, "redial after catch-up");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    node.shutdown().await;
+    seed.shutdown().await;
+}

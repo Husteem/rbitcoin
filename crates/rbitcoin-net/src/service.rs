@@ -262,8 +262,10 @@ impl P2PNode {
         tasks.push(dial_task);
 
         // DNS for remembered `--connect` / `addnode add` runs on the blocking
-        // pool (`PeerHub::redial_remembered_off_runtime`).
+        // pool (`PeerHub::redial_remembered_off_runtime`). Catch-up dials its
+        // own sessions, so the pass waits while it owns the chain.
         let retry_peers = peers.clone();
+        let retry_hub = Arc::clone(&hub);
         let retry_shutdown = shutdown.clone();
         let mut retry_stop = stop_tx.subscribe();
         let retry_task = tokio::spawn(async move {
@@ -278,6 +280,9 @@ impl P2PNode {
                 }
                 if retry_shutdown.load(Ordering::SeqCst) {
                     break;
+                }
+                if retry_hub.catch_up_owns_chain() {
+                    continue;
                 }
                 retry_peers.redial_remembered_off_runtime().await;
             }
