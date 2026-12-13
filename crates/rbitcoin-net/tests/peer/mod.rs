@@ -3355,6 +3355,84 @@ async fn body_fallback_asks_no_peer_while_catch_up_owns_the_chain() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A refused fill whose store row is missing keeps its ask, as a full
+/// `block` does, so the headers walk does not fetch the same body again.
+#[tokio::test]
+async fn blocktxn_missing_store_row_keeps_the_ask() {
+    let (dir, hub, [a, _]) = compact_spend_pair("blocktxn-not-found");
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let announcer = inbound_test_peer(&peers, 18481);
+    let (ann_tx, mut ann_rx) = announcer.open_out();
+    let mut follow = PeerFollowState::new();
+    let hash = a.block_hash();
+    follow.requested_blocks.ask(&hub, hash);
+
+    let e = NetError::Store("store: record not found".into());
+    on_blocktxn_rejected(
+        &hub,
+        &ann_tx,
+        &mut follow,
+        Some(announcer.as_ref()),
+        hash,
+        &e,
+    )
+    .unwrap();
+    assert!(
+        !asked_witness(&sent(&mut ann_rx), hash),
+        "the body is not asked again"
+    );
+    assert_eq!(follow.ban_score, 0, "a missing row scores no peer");
+    assert!(
+        hub.claim_block_ask(&hash).is_none(),
+        "the ask is kept, so no session fetches the body again"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// While catch-up owns the chain a compact block's header is kept, but its
+/// body is not rebuilt or asked for: no `getblocktxn`, no `getdata`.
+#[tokio::test]
+async fn compact_block_asks_nothing_while_catch_up_owns_the_chain() {
+    let (dir, hub, [a, _]) = compact_spend_pair("cmpct-catch-up");
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let announcer = inbound_test_peer(&peers, 18482);
+    let (ann_tx, mut ann_rx) = announcer.open_out();
+    let mut follow = PeerFollowState::new();
+    follow.cmpct_version = 2;
+    let hash = a.block_hash();
+    // A solicited compact block, so the reconstruct path runs.
+    follow.requested_blocks.ask(&hub, hash);
+
+    let _lease = hub.begin_catch_up();
+    on_cmpctblock(
+        &hub,
+        &ann_tx,
+        &mut follow,
+        Some(announcer.as_ref()),
+        &CmpctBlock {
+            compact_block: HeaderAndShortIds::from_block(&a, 0xbeef, 2, &[]).unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let msgs = sent(&mut ann_rx);
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| matches!(m, NetworkMessage::GetBlockTxn(_))),
+        "no getblocktxn"
+    );
+    assert!(!asked_witness(&msgs, hash), "no full-block getdata");
+    assert_eq!(follow.ban_score, 0);
+    assert!(follow.pending_cmpct.is_empty(), "nothing waits on blocktxn");
+    assert!(!follow.requested_blocks.contains(&hash));
+    assert!(
+        hub.claim_block_ask(&hash).is_some(),
+        "the body stays claimable"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Core `ProcessCompactBlockTxns` hands a filled body to `ProcessBlock` and
 /// does not ask for it again, so an invalid block is fetched from no peer.
 /// `FillBlock`'s `READ_STATUS_FAILED` asks the same peer for the full block
