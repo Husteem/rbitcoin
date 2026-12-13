@@ -125,7 +125,7 @@ async fn serve(
     mut announced: broadcast::Receiver<Header>,
 ) -> Result<(), rbitcoin_net::NetError> {
     let start_height = i32::try_from(chain.lock().unwrap().len() - 1).unwrap();
-    let (_ver, mut reader, mut writer, _wire, _tcp) = connect_and_handshake(
+    let (_ver, mut reader, mut writer, _counters, _tcp) = connect_and_handshake(
         stream,
         Magic::REGTEST,
         addr,
@@ -134,6 +134,7 @@ async fn serve(
         true,
         "/trusted-peer/",
         HandshakePolicy::plain(),
+        rbitcoin_net::CountersHandle::detached(),
     )
     .await?;
     loop {

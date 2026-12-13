@@ -939,7 +939,7 @@ pub async fn prepare_outbound_session(
         peer: Some(&provisional),
     };
     provisional.attach_tcp_shutdown(tcp_shutdown);
-    let (ver, reader, writer, wire, tcp_shutdown) = connect_and_handshake_timed(
+    let (ver, reader, writer, counters, tcp_shutdown) = connect_and_handshake_timed(
         HANDSHAKE_TIMEOUT,
         stream,
         magic,
@@ -954,6 +954,7 @@ pub async fn prepare_outbound_session(
             session: Some(provisional.as_ref()),
             conn_type: typ,
         },
+        provisional.open_socket(),
     )
     .await?;
     // A ban added while this dial was connecting or handshaking must
@@ -961,7 +962,8 @@ pub async fn prepare_outbound_session(
     // list under the ban lock and refuses a banned endpoint. The
     // registration guard unregisters the provisional row on the way
     // out.
-    let Some(sess) = peers.register_handshaken_net(&provisional, endpoint, &ver, typ, wire) else {
+    let Some(sess) = peers.register_handshaken_net(&provisional, endpoint, &ver, typ, counters)
+    else {
         return Err(NetError::Protocol("banned"));
     };
     sess.attach_tcp_shutdown(tcp_shutdown);

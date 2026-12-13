@@ -6899,25 +6899,26 @@ fn getpeerinfo_lists_registered_session() {
     );
     assert!(arr[0]["bytesrecv_per_msg"]["pong"].as_u64().unwrap() >= 29);
     let totals = dispatch(&ctx, "getnettotals", vec![]).unwrap();
-    assert!(totals["totalbytesrecv"].as_u64().unwrap() >= 29);
-    assert_eq!(totals["totalbytessent"].as_u64().unwrap(), 0);
+    assert_eq!(totals["totalbytesrecv"], json!(0), "the row has no socket");
+    assert_eq!(totals["totalbytessent"], json!(0));
 
     // p2p_invalid_messages.py:96 — a 12-byte header fragment must bump
     // totalbytesrecv before the frame is complete.
-    let wire = rbitcoin_net::WireBytes::new();
-    live.attach_wire(wire.clone());
-    let before = dispatch(&ctx, "getnettotals", vec![]).unwrap()["totalbytesrecv"]
-        .as_u64()
-        .unwrap();
-    wire.recv
-        .fetch_add(12, std::sync::atomic::Ordering::Relaxed);
-    let mid = dispatch(&ctx, "getnettotals", vec![]).unwrap()["totalbytesrecv"]
-        .as_u64()
-        .unwrap();
-    assert_eq!(mid, before + 12);
+    let (mut read, _write) = live
+        .open_socket()
+        .wrap(tokio::io::repeat(0), tokio::io::sink());
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            use tokio::io::AsyncReadExt;
+            read.read_exact(&mut [0u8; 12]).await.unwrap();
+        });
+    let totals = dispatch(&ctx, "getnettotals", vec![]).unwrap();
+    assert_eq!(totals["totalbytesrecv"], json!(12));
     let pi = dispatch(&ctx, "getpeerinfo", vec![]).unwrap();
-    assert_eq!(pi[0]["bytesrecv"].as_u64().unwrap(), mid);
-    assert_eq!(pi[0]["bytessent"].as_u64().unwrap(), 0);
+    assert_eq!(pi[0]["bytesrecv"], json!(12));
+    assert_eq!(pi[0]["bytessent"], json!(0));
     assert_eq!(pi[0]["last_inv_sequence"].as_u64().unwrap(), 1);
     assert_eq!(pi[0]["inv_to_send"].as_u64().unwrap(), 0);
 
@@ -7339,21 +7340,16 @@ fn getpeerinfo_sent_pingwait_and_limited_services() {
 
     assert!(live.on_pong(&nonce.to_le_bytes(), 1_700_000_029).is_none());
     hub.set_mock_now(1_700_000_029);
-    let wire = live.new_wire();
+    let (mut read, mut write) = live
+        .open_socket()
+        .wrap(tokio::io::repeat(0), tokio::io::sink());
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
         .block_on(async {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let mut buf = [0u8; 4];
-            wire.count_read(&b"pong"[..])
-                .read_exact(&mut buf)
-                .await
-                .unwrap();
-            wire.count_write(Vec::new())
-                .write_all(b"ping")
-                .await
-                .unwrap();
+            read.read_exact(&mut [0u8; 4]).await.unwrap();
+            write.write_all(b"ping").await.unwrap();
         });
     let info = dispatch(&ctx, "getpeerinfo", vec![]).unwrap();
     let row = &info.as_array().unwrap()[0];

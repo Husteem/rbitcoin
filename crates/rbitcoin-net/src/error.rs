@@ -57,7 +57,7 @@ pub enum NetError {
     Protocol(&'static str),
     /// Peer does not speak BIP324 v2 (or closed during v2 handshake).
     /// Disconnect and do not fall back to v1, except on a `v1@` listener
-    /// ([`crate::v1::open_inbound_with_wire`]).
+    /// ([`crate::v1::open_inbound`]).
     V1Peer,
     /// BIP324 crypto / session error detail.
     Bip324(String),

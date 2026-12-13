@@ -39,6 +39,8 @@ pub mod msg_decode;
 #[doc(hidden)]
 pub mod net_permissions;
 #[doc(hidden)]
+pub mod net_totals;
+#[doc(hidden)]
 pub mod netaddr;
 #[doc(hidden)]
 pub mod netgroup;
@@ -112,6 +114,7 @@ pub use net_permissions::{
     apply_implicit, parse_whitebind, parse_whitelist, NetPermTable, NetPermissionFlags,
     WhitebindGrant, WhitelistGrant, DEFAULT_WHITELISTFORCERELAY, DEFAULT_WHITELISTRELAY,
 };
+pub use net_totals::CountersHandle;
 pub use netaddr::{is_cjdns_ip, NetAddr, OnlyNet};
 pub use netgroup::{netgroup, netgroup_net};
 pub use peer::{
@@ -157,7 +160,7 @@ pub use tx_relay::{
     QueryUtxoProvider, SettleWaitMeter, TemplateBuildSample, TxOrigin, SETTLE_WAITS,
     SETTLE_WAIT_MAX,
 };
-pub use v2::{encode_v2_contents, parse_v2_regtest, parse_v2_regtest_named, WireBytes};
+pub use v2::{encode_v2_contents, parse_v2_regtest, parse_v2_regtest_named};
 pub use versionbits_warn::{trust_warning_line, versionbit_warning_strings};
 
 /// Default number of **live download peers** during IBD

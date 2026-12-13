@@ -11,14 +11,12 @@ use crate::codec::{
 };
 use crate::error::NetError;
 use crate::msg_decode::decode_framed_offload;
+use crate::net_totals::{CountersHandle, SocketCounters};
 use crate::peer_dos::{PeerRateLimiter, OVERSIZE_BAN_SCORE, RATE_LIMIT_BAN_SCORE};
 use crate::peers::{CappedSet, PeerOut};
 use crate::send_queue::{PeerOutRx, PeerOutTx, Queued};
-use crate::v1::{open_inbound_with_wire, FrameRead, FrameWrite, PeerReader, PeerWriter};
-use crate::v2::{
-    open_v2, open_v2_with_wire, read_v2_contents, write_v2_contents, write_v2_msg, V2Reader,
-    V2Writer,
-};
+use crate::v1::{open_inbound, FrameRead, FrameWrite, PeerReader, PeerWriter};
+use crate::v2::{open_v2, read_v2_contents, write_v2_contents, write_v2_msg, V2Reader, V2Writer};
 use bitcoin::bip152::{BlockTransactions, BlockTransactionsRequest, HeaderAndShortIds};
 use bitcoin::hashes::Hash;
 use bitcoin::p2p::address::{AddrV2Message, Address};
@@ -1300,7 +1298,8 @@ impl V2PlainSession {
     /// Dial-side BIP324 only (no VERSION). Caller sends the first application message.
     pub async fn outbound_bip324(stream: TcpStream) -> Result<Self, NetError> {
         let magic = Magic::REGTEST;
-        let (reader, writer, _wire, tcp_shutdown) = open_v2(stream, magic, false).await?;
+        let (reader, writer, _counters, tcp_shutdown) =
+            open_v2(stream, magic, false, CountersHandle::detached()).await?;
         Ok(Self {
             reader,
             writer,
@@ -1317,7 +1316,7 @@ impl V2PlainSession {
         let our_addr = stream.local_addr()?;
         let their_addr = stream.peer_addr()?;
         let magic = Magic::REGTEST;
-        let (_ver, reader, writer, _wire, tcp_shutdown) = connect_and_handshake_timed(
+        let (_ver, reader, writer, _counters, tcp_shutdown) = connect_and_handshake_timed(
             limit,
             stream,
             magic,
@@ -1327,6 +1326,7 @@ impl V2PlainSession {
             false,
             user_agent,
             HandshakePolicy::plain(),
+            CountersHandle::detached(),
         )
         .await?;
         Ok(Self {
@@ -1368,19 +1368,19 @@ pub async fn connect_and_handshake(
     inbound: bool,
     user_agent: &str,
     policy: HandshakePolicy<'_>,
+    counters_handle: CountersHandle,
 ) -> Result<
     (
         VersionMessage,
         V2Reader,
         V2Writer,
-        crate::v2::WireBytes,
+        Arc<SocketCounters>,
         std::net::TcpStream,
     ),
     NetError,
 > {
-    let wire = policy.session.map(|s| s.new_wire()).unwrap_or_default();
-    let (mut reader, mut writer, wire, tcp_shutdown) =
-        open_v2_with_wire(stream, magic, inbound, wire).await?;
+    let (mut reader, mut writer, counters, tcp_shutdown) =
+        open_v2(stream, magic, inbound, counters_handle).await?;
     let their_version = application_handshake(
         &mut reader,
         &mut writer,
@@ -1393,7 +1393,7 @@ pub async fn connect_and_handshake(
         policy,
     )
     .await?;
-    Ok((their_version, reader, writer, wire, tcp_shutdown))
+    Ok((their_version, reader, writer, counters, tcp_shutdown))
 }
 
 /// Core VERSION/VERACK bound: 60s from TCP connect/accept. Timeout drops the stream.
@@ -1438,15 +1438,15 @@ pub async fn inbound_connect_and_handshake(
         true,
         crate::peers::PeerConnType::Inbound,
     );
-    let wire = sess.new_wire();
+    let counters_handle = sess.open_socket();
     sess.attach_tcp_shutdown(tcp_pre);
     // One deadline from accept through key exchange and VERSION/VERACK.
     // A per-read deadline would reset on each drip byte.
     let limit = inbound_handshake_limit(peers.peer_timeout_secs());
     let opened = tokio::time::timeout(limit, async {
         let perms = sess.net_perm_flags();
-        let (mut reader, mut writer, wire, tcp_shutdown) =
-            match open_inbound_with_wire(stream, magic, wire, perms).await {
+        let (mut reader, mut writer, counters, tcp_shutdown) =
+            match open_inbound(stream, magic, counters_handle, perms).await {
                 Ok(x) => x,
                 Err(NetError::Protocol("magic-prefixed ellswift")) => {
                     while !sess.stop.load(Ordering::SeqCst) {
@@ -1481,10 +1481,10 @@ pub async fn inbound_connect_and_handshake(
             policy,
         )
         .await?;
-        Ok((their_version, reader, writer, wire, tcp_shutdown))
+        Ok((their_version, reader, writer, counters, tcp_shutdown))
     })
     .await;
-    let (their_version, reader, writer, wire, tcp_shutdown) = match opened {
+    let (their_version, reader, writer, counters, tcp_shutdown) = match opened {
         Ok(Ok(opened)) => opened,
         Ok(Err(e)) => {
             let _ = peers.disconnect_id(sess.id);
@@ -1507,7 +1507,7 @@ pub async fn inbound_connect_and_handshake(
         endpoint,
         &their_version,
         crate::peers::PeerConnType::Inbound,
-        wire,
+        counters,
     ) else {
         let _ = peers.disconnect_id(sess.id);
         return Err(NetError::Protocol("banned"));
@@ -1526,12 +1526,13 @@ pub async fn connect_and_handshake_timed(
     inbound: bool,
     user_agent: &str,
     policy: HandshakePolicy<'_>,
+    counters_handle: CountersHandle,
 ) -> Result<
     (
         VersionMessage,
         V2Reader,
         V2Writer,
-        crate::v2::WireBytes,
+        Arc<SocketCounters>,
         std::net::TcpStream,
     ),
     NetError,
@@ -1547,6 +1548,7 @@ pub async fn connect_and_handshake_timed(
             inbound,
             user_agent,
             policy,
+            counters_handle,
         ),
     )
     .await
@@ -1613,7 +1615,8 @@ pub async fn run_feeler_inner(
     user_agent: &str,
     peers: &crate::peers::PeerHub,
 ) -> Result<(), NetError> {
-    let (mut reader, mut writer, _wire, _tcp_shutdown) = open_v2(stream, magic, false).await?;
+    let (mut reader, mut writer, _counters, _tcp_shutdown) =
+        open_v2(stream, magic, false, peers.net_totals().open_socket()).await?;
     let services = local_service_flags(peers.is_pruned(), Some(peers));
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2588,7 +2591,16 @@ pub fn on_inv_flush(
 struct OpenedPeerWriter {
     peer_s: String,
     out_tx: PeerOutTx,
-    writer_task: tokio::task::JoinHandle<()>,
+    writer_task: AbortOnDrop,
+}
+
+/// Aborts the task when dropped. Dropping a `JoinHandle` only detaches the task.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Handshake bytes and the writer task. The read loop starts only after this
@@ -2645,9 +2657,13 @@ async fn open_peer_writer(
     }
 
     let writer_session = meta.session.clone();
-    let writer_task = tokio::spawn(run_writer_task(writer, out_rx, writer_session));
+    let writer_task = AbortOnDrop(tokio::spawn(run_writer_task(
+        writer,
+        out_rx,
+        writer_session,
+    )));
     if let Some(s) = meta.session.as_ref() {
-        s.set_writer_abort(writer_task.abort_handle());
+        s.set_writer_abort(writer_task.0.abort_handle());
     }
 
     if let Some(s) = meta.session.as_ref() {
@@ -2815,7 +2831,7 @@ pub async fn peer_session_with(
                     )
                     .await?;
                 }
-                writer_done = &mut writer_task => {
+                writer_done = &mut writer_task.0 => {
                     let _ = writer_done;
                     apply_queued_decodes(
                         &mut decode_q,
@@ -3267,11 +3283,9 @@ pub async fn peer_session_with(
 
     drop(out_tx);
     // If select! already joined the writer, do not await again (would pend).
-    if writer_task.is_finished() {
-        drop(writer_task);
-    } else {
-        writer_task.abort();
-        let _ = writer_task.await;
+    if !writer_task.0.is_finished() {
+        writer_task.0.abort();
+        let _ = (&mut writer_task.0).await;
     }
     match &result {
         Ok(()) => rbitcoin_log::debug!(P2p, "session {peer_s} closed"),

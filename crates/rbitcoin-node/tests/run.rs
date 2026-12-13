@@ -4019,7 +4019,7 @@ fn diversity_capacity_survives_concurrent_registration() {
                             },
                             &version_for(sock),
                             PeerConnType::OutboundFullRelay,
-                            rbitcoin_net::v2::WireBytes::new(),
+                            std::sync::Arc::default(),
                         );
                         drop(request);
                         None
