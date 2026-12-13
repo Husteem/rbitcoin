@@ -371,18 +371,20 @@ fn publication_refuses_a_banned_endpoint() {
     let net = rbitcoin_net::NetAddr::Ip(addr);
     let provisional =
         hub.register_connecting_net(addr, net, addr, false, PeerConnType::OutboundFullRelay);
-    let wire = provisional.new_wire();
+    let counters = provisional.new_wire();
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
         .block_on(async {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let mut buf = [0u8; 90];
-            wire.count_read(&[0u8; 90][..])
+            counters
+                .count_read(&[0u8; 90][..])
                 .read_exact(&mut buf)
                 .await
                 .unwrap();
-            wire.count_write(Vec::new())
+            counters
+                .count_write(Vec::new())
                 .write_all(&[0u8; 60])
                 .await
                 .unwrap();
@@ -398,12 +400,12 @@ fn publication_refuses_a_banned_endpoint() {
         },
         &ver(),
         PeerConnType::OutboundFullRelay,
-        wire.clone(),
+        counters.clone(),
     );
     assert!(published.is_none(), "a banned endpoint is not published");
     hub.unregister(provisional.id);
     assert!(hub.snapshot().is_empty());
-    drop((provisional, wire));
+    drop((provisional, counters));
     assert_eq!(
         hub.byte_totals(),
         rbitcoin_net::NetBytes { recv: 90, sent: 60 }
@@ -439,7 +441,7 @@ fn ban_and_publication_race_never_leaves_a_banned_session() {
             },
             &ver(),
             PeerConnType::OutboundFullRelay,
-            rbitcoin_net::WireBytes::detached(),
+            rbitcoin_net::WireCounters::detached(),
         );
         banner.join().unwrap();
         match published {
@@ -577,7 +579,7 @@ fn publication_refuses_a_hostname_endpoint_at_a_banned_address() {
         },
         &ver(),
         PeerConnType::OutboundFullRelay,
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     );
     assert!(
         published.is_none(),
@@ -779,7 +781,7 @@ fn publication_reads_the_clock_under_the_ban_lock() {
             },
             &ver(),
             PeerConnType::OutboundFullRelay,
-            rbitcoin_net::WireBytes::detached(),
+            rbitcoin_net::WireCounters::detached(),
         )
     });
     rx.recv().unwrap();

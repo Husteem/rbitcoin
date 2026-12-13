@@ -1468,7 +1468,7 @@ pub async fn spawn_peer(
         .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], addr.port())));
     let ua = rbitcoin_primitives::rbitcoin_subversion(env!("CARGO_PKG_VERSION"), &[] as &[&str])
         .unwrap_or_else(|_| format!("/rbitcoin:{}/", env!("CARGO_PKG_VERSION")));
-    let (policy, wire) = match reporting.as_ref() {
+    let (policy, counters) = match reporting.as_ref() {
         Some((guard, _, provisional)) => (
             HandshakePolicy {
                 hub: None,
@@ -1482,12 +1482,12 @@ pub async fn spawn_peer(
             HandshakePolicy::plain(),
             perms
                 .as_ref()
-                .map_or_else(rbitcoin_net::WireBytes::detached, |p| {
+                .map_or_else(rbitcoin_net::WireCounters::detached, |p| {
                     p.net_totals().open_socket()
                 }),
         ),
     };
-    let (ver, reader, writer, wire, tcp_shutdown) = connect_and_handshake_timed(
+    let (ver, reader, writer, counters, tcp_shutdown) = connect_and_handshake_timed(
         HANDSHAKE_TIMEOUT,
         stream,
         magic,
@@ -1497,7 +1497,7 @@ pub async fn spawn_peer(
         false,
         &ua,
         policy,
-        wire,
+        counters,
     )
     .await?;
     let (registration, session) = match reporting {
@@ -1508,11 +1508,13 @@ pub async fn spawn_peer(
             // Publication refuses a peer banned while it handshook:
             // the registration guard unregisters the provisional row
             // on the way out.
-            let Some(session) =
-                guard
-                    .peers
-                    .register_handshaken_net(&provisional, endpoint, &ver, conn_type, wire)
-            else {
+            let Some(session) = guard.peers.register_handshaken_net(
+                &provisional,
+                endpoint,
+                &ver,
+                conn_type,
+                counters,
+            ) else {
                 return Err(NetError::Protocol("banned"));
             };
             guard.peer = Arc::downgrade(&session);

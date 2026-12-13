@@ -609,7 +609,7 @@ pub struct LivePeer {
     /// Last BIP133 feefilter we sent (`-1` = none yet).
     pub sent_feefilter_sat_kvb: AtomicI64,
     /// Shared with the TCP reader so split-header bytes count (`p2p_invalid_messages`).
-    pub wire: Mutex<Option<crate::v2::WireBytes>>,
+    pub wire_counters: Mutex<Option<crate::v2::WireCounters>>,
     /// Compact hashes whose first `blocktxn` reconstruct already failed.
     pub failed_cmpct: Mutex<HashSet<BlockHash>>,
     /// Heights of blocks we have requested from this peer and not yet received
@@ -699,27 +699,27 @@ pub fn tcp_has_peer_fin(_tcp: &std::net::TcpStream) -> bool {
 }
 
 impl LivePeer {
-    pub fn attach_wire(&self, wire: crate::v2::WireBytes) {
-        *self.wire.lock().unwrap_or_else(|e| e.into_inner()) = Some(wire);
+    pub fn attach_wire(&self, counters: crate::v2::WireCounters) {
+        *self.wire_counters.lock().unwrap_or_else(|e| e.into_inner()) = Some(counters);
     }
 
     /// Returns counters for a new socket from the hub's totals and attaches
     /// them to this row.
-    pub fn new_wire(&self) -> crate::v2::WireBytes {
-        let wire = self.net_totals.open_socket();
-        self.attach_wire(wire.clone());
-        wire
+    pub fn new_wire(&self) -> crate::v2::WireCounters {
+        let counters = self.net_totals.open_socket();
+        self.attach_wire(counters.clone());
+        counters
     }
 
     pub fn has_wire(&self) -> bool {
-        self.wire
+        self.wire_counters
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
     }
 
-    fn wire_load(&self, field: fn(&crate::v2::WireBytes) -> u64) -> u64 {
-        self.wire
+    fn wire_load(&self, field: fn(&crate::v2::WireCounters) -> u64) -> u64 {
+        self.wire_counters
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
@@ -728,11 +728,11 @@ impl LivePeer {
     }
 
     pub fn raw_recv(&self) -> u64 {
-        self.wire_load(crate::v2::WireBytes::recv)
+        self.wire_load(crate::v2::WireCounters::recv)
     }
 
     pub fn raw_sent(&self) -> u64 {
-        self.wire_load(crate::v2::WireBytes::sent)
+        self.wire_load(crate::v2::WireCounters::sent)
     }
 
     #[cfg(debug_assertions)]
@@ -1971,8 +1971,8 @@ impl LivePeer {
             best_known: self.best_known(),
             version: self.version,
             conntime: self.conntime.load(Ordering::Relaxed),
-            last_send: self.wire_load(crate::v2::WireBytes::last_sent),
-            last_recv: self.wire_load(crate::v2::WireBytes::last_recv),
+            last_send: self.wire_load(crate::v2::WireCounters::last_sent),
+            last_recv: self.wire_load(crate::v2::WireCounters::last_recv),
         }
     }
 }
@@ -4276,7 +4276,7 @@ impl PeerHub {
         endpoint: PeerEndpoint,
         ver: &VersionMessage,
         conn_type: PeerConnType,
-        wire: crate::v2::WireBytes,
+        counters: crate::v2::WireCounters,
     ) -> Option<Arc<LivePeer>> {
         let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
         // The clock is read under the lock, as in the ban checks: a
@@ -4317,7 +4317,7 @@ impl PeerHub {
                 peer.note_recv_v2("verack", crate::v2::V2_LONG_TYPE_LEN);
             }
         }
-        peer.attach_wire(wire);
+        peer.attach_wire(counters);
         peer.mark_handshake_complete();
         self.unregister(from.id);
         Some(self.insert_live(peer))
@@ -4382,7 +4382,7 @@ impl PeerHub {
             last_block_announcement: AtomicU64::new(0),
             minfeefilter_sat_kvb: AtomicU64::new(0),
             sent_feefilter_sat_kvb: AtomicI64::new(-1),
-            wire: Mutex::new(None),
+            wire_counters: Mutex::new(None),
             failed_cmpct: Mutex::new(HashSet::new()),
             inflight: Mutex::new(Vec::new()),
             block_download: Mutex::new(BlockDownload::default()),

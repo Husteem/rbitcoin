@@ -106,18 +106,20 @@ fn net_bytes(recv: u64, sent: u64) -> rbitcoin_net::NetBytes {
 /// Reads `recv` bytes and writes `sent` bytes through counted adapters.
 fn move_bytes(
     rt: &tokio::runtime::Runtime,
-    wire: &rbitcoin_net::WireBytes,
+    counters: &rbitcoin_net::WireCounters,
     recv: usize,
     sent: usize,
 ) {
     rt.block_on(async {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut buf = vec![0u8; recv];
-        wire.count_read(&vec![0u8; recv][..])
+        counters
+            .count_read(&vec![0u8; recv][..])
             .read_exact(&mut buf)
             .await
             .unwrap();
-        wire.count_write(Vec::new())
+        counters
+            .count_write(Vec::new())
             .write_all(&vec![0u8; sent])
             .await
             .unwrap();
@@ -144,8 +146,8 @@ fn byte_totals_keep_bytes_of_disconnected_peers() {
     let a_net = NetAddr::Ip(a_addr);
     let connecting =
         hub.register_connecting_net(a_addr, a_net, bind, false, PeerConnType::OutboundFullRelay);
-    let a_wire = connecting.new_wire();
-    move_bytes(&rt, &a_wire, 300, 200);
+    let a_counters = connecting.new_wire();
+    move_bytes(&rt, &a_counters, 300, 200);
     let a = hub
         .register_handshaken_net(
             &connecting,
@@ -156,7 +158,7 @@ fn byte_totals_keep_bytes_of_disconnected_peers() {
             },
             &ver("/a/"),
             PeerConnType::OutboundFullRelay,
-            a_wire.clone(),
+            a_counters.clone(),
         )
         .expect("endpoint is not banned");
     assert_eq!(
@@ -164,14 +166,14 @@ fn byte_totals_keep_bytes_of_disconnected_peers() {
         net_bytes(300, 200),
         "handshake bytes are counted once"
     );
-    move_bytes(&rt, &a_wire, 1_000, 500);
+    move_bytes(&rt, &a_counters, 1_000, 500);
 
     let b = hold_session(
         &hub,
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2)), 8333),
     );
-    let b_wire = b.new_wire();
-    move_bytes(&rt, &b_wire, 40, 30);
+    let b_counters = b.new_wire();
+    move_bytes(&rt, &b_counters, 40, 30);
     assert_eq!(hub.byte_totals(), net_bytes(1_340, 730));
 
     hub.unregister(a.id);
@@ -183,7 +185,7 @@ fn byte_totals_keep_bytes_of_disconnected_peers() {
 
     // `disconnect_id` removes a peer that is still handshaking, but its task
     // can still use the socket. Those bytes must count.
-    move_bytes(&rt, &a_wire, 7, 3);
+    move_bytes(&rt, &a_counters, 7, 3);
     assert_eq!(hub.byte_totals(), net_bytes(1_347, 733));
 
     hub.unregister(b.id);
@@ -193,7 +195,7 @@ fn byte_totals_keep_bytes_of_disconnected_peers() {
         "totals keep all bytes after the last peer disconnects"
     );
 
-    drop((connecting, a, a_wire, b, b_wire));
+    drop((connecting, a, a_counters, b, b_counters));
     assert_eq!(
         hub.byte_totals(),
         net_bytes(1_347, 733),
@@ -206,68 +208,72 @@ fn byte_totals_keep_bytes_of_disconnected_peers() {
 #[test]
 fn net_totals_sweep_closed_sockets_once() {
     let rt = current_thread_rt();
-    let net = rbitcoin_net::NetTotals::new(Arc::default());
-    let [w0, w1, w2, w3] = [(); 4].map(|_| net.open_socket());
-    for (i, wire) in [&w0, &w1, &w2, &w3].into_iter().enumerate() {
-        move_bytes(&rt, wire, 10 << i, 1 << i);
+    let net_totals = rbitcoin_net::NetTotals::new(Arc::default());
+    let [c0, c1, c2, c3] = [(); 4].map(|_| net_totals.open_socket());
+    for (i, counters) in [&c0, &c1, &c2, &c3].into_iter().enumerate() {
+        move_bytes(&rt, counters, 10 << i, 1 << i);
     }
-    drop((w0, w1, w3));
-    assert_eq!(net.open_sockets(), 4, "not swept before a read");
+    drop((c0, c1, c3));
+    assert_eq!(net_totals.open_sockets(), 4, "not swept before a read");
 
-    assert_eq!(net.totals(), net_bytes(150, 15));
-    assert_eq!(net.open_sockets(), 1, "only the open socket stays");
-    assert_eq!(net.totals(), net_bytes(150, 15));
-    assert_eq!(net.open_sockets(), 1);
+    assert_eq!(net_totals.totals(), net_bytes(150, 15));
+    assert_eq!(net_totals.open_sockets(), 1, "only the open socket stays");
+    assert_eq!(net_totals.totals(), net_bytes(150, 15));
+    assert_eq!(net_totals.open_sockets(), 1);
 
-    drop(w2);
-    assert_eq!(net.totals(), net_bytes(150, 15));
-    assert_eq!(net.open_sockets(), 0);
+    drop(c2);
+    assert_eq!(net_totals.totals(), net_bytes(150, 15));
+    assert_eq!(net_totals.open_sockets(), 0);
 }
 
 /// `open_socket()` also sweeps closed sockets.
 #[test]
 fn net_totals_open_socket_sweeps_closed_sockets() {
     let rt = current_thread_rt();
-    let net = rbitcoin_net::NetTotals::new(Arc::default());
-    let wires = [(); 3].map(|_| net.open_socket());
-    for wire in &wires {
-        move_bytes(&rt, wire, 5, 2);
+    let net_totals = rbitcoin_net::NetTotals::new(Arc::default());
+    let sockets = [(); 3].map(|_| net_totals.open_socket());
+    for counters in &sockets {
+        move_bytes(&rt, counters, 5, 2);
     }
-    drop(wires);
-    assert_eq!(net.open_sockets(), 3);
+    drop(sockets);
+    assert_eq!(net_totals.open_sockets(), 3);
 
-    let wire = net.open_socket();
+    let counters = net_totals.open_socket();
     assert_eq!(
-        net.open_sockets(),
+        net_totals.open_sockets(),
         1,
         "`open_socket` swept the closed sockets"
     );
-    move_bytes(&rt, &wire, 1, 1);
-    assert_eq!(net.totals(), net_bytes(16, 7));
+    move_bytes(&rt, &counters, 1, 1);
+    assert_eq!(net_totals.totals(), net_bytes(16, 7));
 }
 
 /// Counters stay open while an adapter holds them. Bytes counted after the
-/// `WireBytes` is dropped still reach the totals.
+/// `WireCounters` is dropped still reach the totals.
 #[test]
 fn net_totals_count_bytes_of_a_kept_adapter() {
     use tokio::io::AsyncReadExt;
 
     let rt = current_thread_rt();
-    let net = rbitcoin_net::NetTotals::new(Arc::default());
-    let wire = net.open_socket();
+    let net_totals = rbitcoin_net::NetTotals::new(Arc::default());
+    let counters = net_totals.open_socket();
     let data = [0u8; 64];
-    let mut reader = wire.count_read(&data[..]);
-    drop(wire);
+    let mut reader = counters.count_read(&data[..]);
+    drop(counters);
 
     let mut buf = [0u8; 24];
     rt.block_on(reader.read_exact(&mut buf)).unwrap();
-    assert_eq!(net.totals(), net_bytes(24, 0));
-    assert_eq!(net.open_sockets(), 1, "an adapter still holds the counters");
+    assert_eq!(net_totals.totals(), net_bytes(24, 0));
+    assert_eq!(
+        net_totals.open_sockets(),
+        1,
+        "an adapter still holds the counters"
+    );
 
     rt.block_on(reader.read_exact(&mut buf)).unwrap();
     drop(reader);
-    assert_eq!(net.totals(), net_bytes(48, 0));
-    assert_eq!(net.open_sockets(), 0);
+    assert_eq!(net_totals.totals(), net_bytes(48, 0));
+    assert_eq!(net_totals.open_sockets(), 0);
 }
 
 #[test]

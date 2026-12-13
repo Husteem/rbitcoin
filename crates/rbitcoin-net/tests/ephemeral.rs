@@ -228,7 +228,7 @@ async fn ephemeral_broadcast_one_shot_tx_and_new_socks_creds() {
     let peer_addr = bitcoin_l.local_addr().unwrap();
     let inbound = tokio::spawn(async move {
         let (stream, from) = bitcoin_l.accept().await.unwrap();
-        let (_ver, mut reader, mut writer, _wire, _tcp) = connect_and_handshake_timed(
+        let (_ver, mut reader, mut writer, _counters, _tcp) = connect_and_handshake_timed(
             Duration::from_secs(5),
             stream,
             Magic::REGTEST,
@@ -238,7 +238,7 @@ async fn ephemeral_broadcast_one_shot_tx_and_new_socks_creds() {
             true,
             "/rbitcoin:test/",
             HandshakePolicy::plain(),
-            rbitcoin_net::WireBytes::detached(),
+            rbitcoin_net::WireCounters::detached(),
         )
         .await
         .unwrap();
@@ -312,7 +312,7 @@ async fn gated_recipient(
             gate.await.unwrap();
         }
         let here = s.local_addr().unwrap();
-        let (_ver, mut reader, mut writer, _wire, _tcp) = connect_and_handshake_timed(
+        let (_ver, mut reader, mut writer, _counters, _tcp) = connect_and_handshake_timed(
             Duration::from_secs(5),
             s,
             Magic::REGTEST,
@@ -322,7 +322,7 @@ async fn gated_recipient(
             true,
             "/rbitcoin:test/",
             HandshakePolicy::plain(),
-            rbitcoin_net::WireBytes::detached(),
+            rbitcoin_net::WireCounters::detached(),
         )
         .await
         .unwrap();
@@ -777,7 +777,7 @@ async fn ephemeral_broadcast_known_tx_one_shot() {
     let peer_addr = bitcoin_l.local_addr().unwrap();
     let inbound = tokio::spawn(async move {
         let (stream, from) = bitcoin_l.accept().await.unwrap();
-        let (_ver, mut reader, mut writer, _wire, _tcp) = connect_and_handshake_timed(
+        let (_ver, mut reader, mut writer, _counters, _tcp) = connect_and_handshake_timed(
             Duration::from_secs(5),
             stream,
             Magic::REGTEST,
@@ -787,7 +787,7 @@ async fn ephemeral_broadcast_known_tx_one_shot() {
             true,
             "/rbitcoin:test/",
             HandshakePolicy::plain(),
-            rbitcoin_net::WireBytes::detached(),
+            rbitcoin_net::WireCounters::detached(),
         )
         .await
         .unwrap();
@@ -863,7 +863,7 @@ async fn recording_recipient(
     l: TcpListener,
     relay: bool,
     answer: Answer,
-    wire: rbitcoin_net::WireBytes,
+    counters: rbitcoin_net::WireCounters,
 ) -> Vec<NetworkMessage> {
     use bitcoin::p2p::address::Address;
     use bitcoin::p2p::message_network::VersionMessage;
@@ -871,8 +871,9 @@ async fn recording_recipient(
     use rbitcoin_net::v2::{open_v2, write_v2_msg};
 
     let (stream, from) = l.accept().await.unwrap();
-    let (mut reader, mut writer, _wire, _tcp) =
-        open_v2(stream, Magic::REGTEST, true, wire).await.unwrap();
+    let (mut reader, mut writer, _counters, _tcp) = open_v2(stream, Magic::REGTEST, true, counters)
+        .await
+        .unwrap();
     let mut seen = Vec::new();
     while let Ok(Ok(frame)) = tokio::time::timeout(
         Duration::from_secs(5),
@@ -955,18 +956,18 @@ fn commands(seen: &[NetworkMessage]) -> Vec<&'static str> {
 async fn isolated_broadcast_bytes_count_in_net_totals() {
     let peer_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer_addr = peer_l.local_addr().unwrap();
-    let peer_wire = rbitcoin_net::WireBytes::detached();
+    let peer_counters = rbitcoin_net::WireCounters::detached();
     let recipient = tokio::spawn(recording_recipient(
         peer_l,
         true,
         Answer::Core,
-        peer_wire.clone(),
+        peer_counters.clone(),
     ));
     let (dialer, splice) = socks_to(peer_addr).await;
-    let net = rbitcoin_net::NetTotals::new(Arc::default());
+    let net_totals = rbitcoin_net::NetTotals::new(Arc::default());
     send_tx_isolated_timed(
         &dialer,
-        &net,
+        &net_totals,
         NetAddr::Ip(peer_addr),
         Magic::REGTEST,
         dummy_tx(),
@@ -977,12 +978,12 @@ async fn isolated_broadcast_bytes_count_in_net_totals() {
     recipient.await.unwrap();
     splice.abort();
 
-    assert!(peer_wire.recv() > 0 && peer_wire.sent() > 0);
+    assert!(peer_counters.recv() > 0 && peer_counters.sent() > 0);
     assert_eq!(
-        net.totals(),
+        net_totals.totals(),
         rbitcoin_net::NetBytes {
-            recv: peer_wire.sent(),
-            sent: peer_wire.recv(),
+            recv: peer_counters.sent(),
+            sent: peer_counters.recv(),
         }
     );
 }
@@ -1003,7 +1004,7 @@ async fn isolated_broadcast_sends_core_private_broadcast_version() {
         peer_l,
         true,
         Answer::Core,
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     ));
     let (dialer, splice) = socks_to(peer_addr).await;
     let tx = dummy_tx();
@@ -1049,11 +1050,11 @@ async fn isolated_broadcast_sends_core_private_broadcast_version() {
         normal_l,
         true,
         Answer::Core,
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     ));
     let stream = TcpStream::connect(normal_addr).await.unwrap();
     let our = stream.local_addr().unwrap();
-    let (_ver, reader, writer, _wire, tcp) = connect_and_handshake_timed(
+    let (_ver, reader, writer, _counters, tcp) = connect_and_handshake_timed(
         Duration::from_secs(5),
         stream,
         Magic::REGTEST,
@@ -1063,7 +1064,7 @@ async fn isolated_broadcast_sends_core_private_broadcast_version() {
         false,
         "/rbitcoin:test/",
         HandshakePolicy::plain(),
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     )
     .await
     .unwrap();
@@ -1094,7 +1095,7 @@ async fn isolated_broadcast_skips_a_peer_that_does_not_relay() {
         peer_l,
         false,
         Answer::Core,
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     ));
     let (dialer, splice) = socks_to(peer_addr).await;
     let sent = send_tx_isolated_timed(
@@ -1129,7 +1130,7 @@ async fn isolated_broadcast_needs_getdata_and_pong() {
             peer_l,
             true,
             answer,
-            rbitcoin_net::WireBytes::detached(),
+            rbitcoin_net::WireCounters::detached(),
         ));
         let (dialer, splice) = socks_to(peer_addr).await;
         let sent = send_tx_isolated_timed(

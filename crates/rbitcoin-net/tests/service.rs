@@ -701,7 +701,7 @@ async fn outbound_row_keeps_conntime_through_handshake() {
         true,
         "/rbitcoin:test/",
         HandshakePolicy::plain(),
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     )
     .await
     .unwrap();
@@ -770,7 +770,7 @@ async fn listen_onion_loopback_inbound_handshake() {
         false,
         "/rbitcoin:test/",
         HandshakePolicy::plain(),
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     )
     .await
     .unwrap();
@@ -838,7 +838,7 @@ async fn onion_bind_admission_skips_group_cooldown() {
         false,
         "/rbitcoin:test/",
         HandshakePolicy::plain(),
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     )
     .await
     .expect("the marked listener should admit the forwarder during the group cooldown");
@@ -1517,7 +1517,7 @@ async fn dual_stack_session(
         false,
         "/rbitcoin:test/",
         HandshakePolicy::plain(),
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     )
     .await
     .unwrap();
@@ -1691,7 +1691,7 @@ async fn handshakes_refresh_only_outbound_rows() {
         false,
         "/rbitcoin:inbound/",
         rbitcoin_net::peer::HandshakePolicy::plain(),
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     )
     .await
     .expect("inbound handshake");
@@ -1824,7 +1824,7 @@ async fn normal_i2p_outbound_keeps_logical_local_endpoint() {
         true,
         "/rbitcoin:i2p-peer/",
         HandshakePolicy::plain(),
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     )
     .await
     .unwrap();
@@ -1948,7 +1948,7 @@ async fn normal_i2p_outbound_owns_transient_control_through_session_exit() {
         true,
         "/rbitcoin:i2p-transient-peer/",
         HandshakePolicy::plain(),
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     )
     .await
     .unwrap();
@@ -2147,7 +2147,7 @@ async fn cancelled_outbound_preparation_releases_its_row_and_socket() {
         true,
         "/rbitcoin:retry/",
         HandshakePolicy::plain(),
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     ))
     .await
     .unwrap();
@@ -2261,7 +2261,7 @@ async fn ban_added_during_dial_blocks_session_publication() {
             true,
             "/rbitcoin:test/",
             HandshakePolicy::plain(),
-            rbitcoin_net::WireBytes::detached(),
+            rbitcoin_net::WireCounters::detached(),
         )
         .await;
     });

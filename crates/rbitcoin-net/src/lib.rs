@@ -158,7 +158,7 @@ pub use tx_relay::{
     SETTLE_WAIT_MAX,
 };
 pub use v2::{
-    encode_v2_contents, parse_v2_regtest, parse_v2_regtest_named, NetBytes, NetTotals, WireBytes,
+    encode_v2_contents, parse_v2_regtest, parse_v2_regtest_named, NetBytes, NetTotals, WireCounters,
 };
 pub use versionbits_warn::{trust_warning_line, versionbit_warning_strings};
 

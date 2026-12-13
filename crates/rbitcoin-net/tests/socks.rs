@@ -410,7 +410,7 @@ async fn outbound_dial_uses_proxy_when_set() {
             true,
             "/rbitcoin:test/",
             HandshakePolicy::plain(),
-            rbitcoin_net::WireBytes::detached(),
+            rbitcoin_net::WireCounters::detached(),
         )
         .await
     });
@@ -433,7 +433,7 @@ async fn outbound_dial_uses_proxy_when_set() {
         false,
         "/rbitcoin:test/",
         HandshakePolicy::plain(),
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     )
     .await
     .unwrap();
@@ -454,7 +454,7 @@ async fn outbound_dial_uses_proxy_when_set() {
             true,
             "/rbitcoin:test/",
             HandshakePolicy::plain(),
-            rbitcoin_net::WireBytes::detached(),
+            rbitcoin_net::WireCounters::detached(),
         )
         .await
     });
@@ -469,7 +469,7 @@ async fn outbound_dial_uses_proxy_when_set() {
         false,
         "/rbitcoin:test/",
         HandshakePolicy::plain(),
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     )
     .await
     .unwrap();
@@ -549,15 +549,15 @@ async fn connect_isolated_net_never_dials_direct() {
         dest: [0x22; 32],
         port: 0,
     };
-    let net = rbitcoin_net::NetTotals::new(Default::default());
-    let err = send_tx_isolated(&Dialer::Direct, &net, onion, magic, tx.clone())
+    let net_totals = rbitcoin_net::NetTotals::new(Default::default());
+    let err = send_tx_isolated(&Dialer::Direct, &net_totals, onion, magic, tx.clone())
         .await
         .unwrap_err();
     assert!(
         err.to_string().contains("onion dial requires SOCKS"),
         "{err}"
     );
-    let err = send_tx_isolated(&Dialer::Direct, &net, i2p, magic, tx)
+    let err = send_tx_isolated(&Dialer::Direct, &net_totals, i2p, magic, tx)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("i2p dial requires SAM"), "{err}");

@@ -197,12 +197,12 @@ impl NetTotals {
     }
 
     /// Returns counters for a new socket.
-    pub fn open_socket(&self) -> WireBytes {
+    pub fn open_socket(&self) -> WireCounters {
         let bytes = Arc::<SocketBytes>::default();
         let mut sockets = self.sockets();
         sockets.sweep();
         sockets.open.push(Arc::clone(&bytes));
-        WireBytes {
+        WireCounters {
             bytes,
             clock: Arc::clone(&self.clock),
         }
@@ -230,15 +230,15 @@ impl NetTotals {
 
 /// Counts bytes read and written on one socket.
 #[derive(Clone)]
-pub struct WireBytes {
+pub struct WireCounters {
     bytes: Arc<SocketBytes>,
     /// A clone of `PeerHub::mock_now`.
     clock: Arc<AtomicU64>,
 }
 
-impl std::fmt::Debug for WireBytes {
+impl std::fmt::Debug for WireCounters {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WireBytes")
+        f.debug_struct("WireCounters")
             .field("recv", &self.recv())
             .field("sent", &self.sent())
             .field("last_recv", &self.last_recv())
@@ -247,7 +247,7 @@ impl std::fmt::Debug for WireBytes {
     }
 }
 
-impl WireBytes {
+impl WireCounters {
     /// Returns counters that no [`NetTotals`] includes.
     #[doc(hidden)]
     pub fn detached() -> Self {
@@ -278,21 +278,21 @@ impl WireBytes {
     pub fn count_read<R>(&self, inner: R) -> CountRead<R> {
         CountRead {
             inner,
-            wire: self.clone(),
+            counters: self.clone(),
         }
     }
 
     pub fn count_write<W>(&self, inner: W) -> CountWrite<W> {
         CountWrite {
             inner,
-            wire: self.clone(),
+            counters: self.clone(),
         }
     }
 }
 
 pub struct CountRead<R> {
     inner: R,
-    wire: WireBytes,
+    counters: WireCounters,
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for CountRead<R> {
@@ -306,8 +306,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for CountRead<R> {
             Poll::Ready(Ok(())) => {
                 let added = buf.filled().len().saturating_sub(before);
                 if added > 0 {
-                    let wire = &self.wire;
-                    wire.bytes.recv.add(added as u64, &wire.clock);
+                    let counters = &self.counters;
+                    counters.bytes.recv.add(added as u64, &counters.clock);
                 }
                 Poll::Ready(Ok(()))
             }
@@ -318,7 +318,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for CountRead<R> {
 
 pub struct CountWrite<W> {
     inner: W,
-    wire: WireBytes,
+    counters: WireCounters,
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for CountWrite<W> {
@@ -330,8 +330,8 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CountWrite<W> {
         match Pin::new(&mut self.inner).poll_write(cx, buf) {
             Poll::Ready(Ok(n)) => {
                 if n > 0 {
-                    let wire = &self.wire;
-                    wire.bytes.sent.add(n as u64, &wire.clock);
+                    let counters = &self.counters;
+                    counters.bytes.sent.add(n as u64, &counters.clock);
                 }
                 Poll::Ready(Ok(n))
             }
@@ -926,16 +926,16 @@ pub async fn open_v2(
     stream: TcpStream,
     magic: Magic,
     inbound: bool,
-    wire: WireBytes,
-) -> Result<(V2Reader, V2Writer, WireBytes, std::net::TcpStream), NetError> {
-    let (mut reader, writer, tcp_shutdown) = counted_halves(stream, &wire)?;
+    counters: WireCounters,
+) -> Result<(V2Reader, V2Writer, WireCounters, std::net::TcpStream), NetError> {
+    let (mut reader, writer, tcp_shutdown) = counted_halves(stream, &counters)?;
     let prefix = if inbound {
         wait_v1_prefix_mismatch(&mut reader, magic.to_bytes()).await?
     } else {
         Vec::new()
     };
     let (r, w) = bip324_halves(reader, writer, prefix, magic, inbound).await?;
-    Ok((r, w, wire, tcp_shutdown))
+    Ok((r, w, counters, tcp_shutdown))
 }
 
 /// Buffered read half, write half, and a std handle for `shutdown`.
@@ -949,7 +949,7 @@ pub(crate) type CountedHalves = (
 /// reads; BufReader is required for performance.
 pub(crate) fn counted_halves(
     stream: TcpStream,
-    wire: &WireBytes,
+    counters: &WireCounters,
 ) -> Result<CountedHalves, NetError> {
     let _ = stream.set_nodelay(true);
     let std = stream.into_std().map_err(NetError::Io)?;
@@ -958,8 +958,8 @@ pub(crate) fn counted_halves(
     let stream = TcpStream::from_std(std).map_err(NetError::Io)?;
     let (rh, wh) = stream.into_split();
     Ok((
-        BufReader::new(wire.count_read(rh)),
-        wire.count_write(wh),
+        BufReader::new(counters.count_read(rh)),
+        counters.count_write(wh),
         tcp_shutdown,
     ))
 }

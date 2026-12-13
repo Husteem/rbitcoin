@@ -3969,7 +3969,7 @@ fn diversity_capacity_survives_concurrent_registration() {
                             },
                             &version_for(sock),
                             PeerConnType::OutboundFullRelay,
-                            rbitcoin_net::WireBytes::detached(),
+                            rbitcoin_net::WireCounters::detached(),
                         );
                         drop(request);
                         None

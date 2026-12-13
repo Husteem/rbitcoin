@@ -16,7 +16,7 @@ use crate::peers::{CappedSet, PeerOut};
 use crate::send_queue::{PeerOutRx, PeerOutTx, Queued};
 use crate::v1::{open_inbound_with_wire, FrameRead, FrameWrite, PeerReader, PeerWriter};
 use crate::v2::{
-    open_v2, read_v2_contents, write_v2_contents, write_v2_msg, V2Reader, V2Writer, WireBytes,
+    open_v2, read_v2_contents, write_v2_contents, write_v2_msg, V2Reader, V2Writer, WireCounters,
 };
 use bitcoin::bip152::{BlockTransactions, BlockTransactionsRequest, HeaderAndShortIds};
 use bitcoin::hashes::Hash;
@@ -1299,8 +1299,8 @@ impl V2PlainSession {
     /// Dial-side BIP324 only (no VERSION). Caller sends the first application message.
     pub async fn outbound_bip324(stream: TcpStream) -> Result<Self, NetError> {
         let magic = Magic::REGTEST;
-        let (reader, writer, _wire, tcp_shutdown) =
-            open_v2(stream, magic, false, WireBytes::detached()).await?;
+        let (reader, writer, _counters, tcp_shutdown) =
+            open_v2(stream, magic, false, WireCounters::detached()).await?;
         Ok(Self {
             reader,
             writer,
@@ -1317,7 +1317,7 @@ impl V2PlainSession {
         let our_addr = stream.local_addr()?;
         let their_addr = stream.peer_addr()?;
         let magic = Magic::REGTEST;
-        let (_ver, reader, writer, _wire, tcp_shutdown) = connect_and_handshake_timed(
+        let (_ver, reader, writer, _counters, tcp_shutdown) = connect_and_handshake_timed(
             limit,
             stream,
             magic,
@@ -1327,7 +1327,7 @@ impl V2PlainSession {
             false,
             user_agent,
             HandshakePolicy::plain(),
-            WireBytes::detached(),
+            WireCounters::detached(),
         )
         .await?;
         Ok(Self {
@@ -1369,19 +1369,19 @@ pub async fn connect_and_handshake(
     inbound: bool,
     user_agent: &str,
     policy: HandshakePolicy<'_>,
-    wire: WireBytes,
+    counters: WireCounters,
 ) -> Result<
     (
         VersionMessage,
         V2Reader,
         V2Writer,
-        WireBytes,
+        WireCounters,
         std::net::TcpStream,
     ),
     NetError,
 > {
-    let (mut reader, mut writer, wire, tcp_shutdown) =
-        open_v2(stream, magic, inbound, wire).await?;
+    let (mut reader, mut writer, counters, tcp_shutdown) =
+        open_v2(stream, magic, inbound, counters).await?;
     let their_version = application_handshake(
         &mut reader,
         &mut writer,
@@ -1394,7 +1394,7 @@ pub async fn connect_and_handshake(
         policy,
     )
     .await?;
-    Ok((their_version, reader, writer, wire, tcp_shutdown))
+    Ok((their_version, reader, writer, counters, tcp_shutdown))
 }
 
 /// Core VERSION/VERACK bound: 60s from TCP connect/accept. Timeout drops the stream.
@@ -1439,15 +1439,15 @@ pub async fn inbound_connect_and_handshake(
         true,
         crate::peers::PeerConnType::Inbound,
     );
-    let wire = sess.new_wire();
+    let counters = sess.new_wire();
     sess.attach_tcp_shutdown(tcp_pre);
     // One deadline from accept through key exchange and VERSION/VERACK.
     // A per-read deadline would reset on each drip byte.
     let limit = inbound_handshake_limit(peers.peer_timeout_secs());
     let opened = tokio::time::timeout(limit, async {
         let perms = sess.net_perm_flags();
-        let (mut reader, mut writer, wire, tcp_shutdown) =
-            match open_inbound_with_wire(stream, magic, wire, perms).await {
+        let (mut reader, mut writer, counters, tcp_shutdown) =
+            match open_inbound_with_wire(stream, magic, counters, perms).await {
                 Ok(x) => x,
                 Err(NetError::Protocol("magic-prefixed ellswift")) => {
                     while !sess.stop.load(Ordering::SeqCst) {
@@ -1482,10 +1482,10 @@ pub async fn inbound_connect_and_handshake(
             policy,
         )
         .await?;
-        Ok((their_version, reader, writer, wire, tcp_shutdown))
+        Ok((their_version, reader, writer, counters, tcp_shutdown))
     })
     .await;
-    let (their_version, reader, writer, wire, tcp_shutdown) = match opened {
+    let (their_version, reader, writer, counters, tcp_shutdown) = match opened {
         Ok(Ok(opened)) => opened,
         Ok(Err(e)) => {
             let _ = peers.disconnect_id(sess.id);
@@ -1508,7 +1508,7 @@ pub async fn inbound_connect_and_handshake(
         endpoint,
         &their_version,
         crate::peers::PeerConnType::Inbound,
-        wire,
+        counters,
     ) else {
         let _ = peers.disconnect_id(sess.id);
         return Err(NetError::Protocol("banned"));
@@ -1527,13 +1527,13 @@ pub async fn connect_and_handshake_timed(
     inbound: bool,
     user_agent: &str,
     policy: HandshakePolicy<'_>,
-    wire: WireBytes,
+    counters: WireCounters,
 ) -> Result<
     (
         VersionMessage,
         V2Reader,
         V2Writer,
-        WireBytes,
+        WireCounters,
         std::net::TcpStream,
     ),
     NetError,
@@ -1549,7 +1549,7 @@ pub async fn connect_and_handshake_timed(
             inbound,
             user_agent,
             policy,
-            wire,
+            counters,
         ),
     )
     .await
@@ -1616,7 +1616,7 @@ pub async fn run_feeler_inner(
     user_agent: &str,
     peers: &crate::peers::PeerHub,
 ) -> Result<(), NetError> {
-    let (mut reader, mut writer, _wire, _tcp_shutdown) =
+    let (mut reader, mut writer, _counters, _tcp_shutdown) =
         open_v2(stream, magic, false, peers.net_totals().open_socket()).await?;
     let services = local_service_flags(peers.is_pruned(), Some(peers));
     let now = SystemTime::now()

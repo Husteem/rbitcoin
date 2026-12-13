@@ -6904,14 +6904,15 @@ fn getpeerinfo_lists_registered_session() {
 
     // p2p_invalid_messages.py:96 — a 12-byte header fragment must bump
     // totalbytesrecv before the frame is complete.
-    let wire = live.new_wire();
+    let counters = live.new_wire();
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
         .block_on(async {
             use tokio::io::AsyncReadExt;
             let mut fragment = [0u8; 12];
-            wire.count_read(&[0u8; 12][..])
+            counters
+                .count_read(&[0u8; 12][..])
                 .read_exact(&mut fragment)
                 .await
                 .unwrap();
@@ -7342,18 +7343,20 @@ fn getpeerinfo_sent_pingwait_and_limited_services() {
 
     assert!(live.on_pong(&nonce.to_le_bytes(), 1_700_000_029).is_none());
     hub.set_mock_now(1_700_000_029);
-    let wire = live.new_wire();
+    let counters = live.new_wire();
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
         .block_on(async {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let mut buf = [0u8; 4];
-            wire.count_read(&b"pong"[..])
+            counters
+                .count_read(&b"pong"[..])
                 .read_exact(&mut buf)
                 .await
                 .unwrap();
-            wire.count_write(Vec::new())
+            counters
+                .count_write(Vec::new())
                 .write_all(b"ping")
                 .await
                 .unwrap();

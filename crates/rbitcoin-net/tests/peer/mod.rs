@@ -2644,21 +2644,21 @@ async fn open_decode_session_with(
             stream,
             client_magic,
             false,
-            rbitcoin_net::WireBytes::detached(),
+            rbitcoin_net::WireCounters::detached(),
         )
         .await
         .unwrap()
     });
     let (server_stream, _) = listener.accept().await.unwrap();
-    let (reader, writer, _wire, _shutdown) = open_v2(
+    let (reader, writer, _counters, _shutdown) = open_v2(
         server_stream,
         magic,
         true,
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     )
     .await
     .unwrap();
-    let (c_reader, c_writer, _wire, _shutdown) = client.await.unwrap();
+    let (c_reader, c_writer, _counters, _shutdown) = client.await.unwrap();
     let tip_rx = tip_rx.unwrap_or_else(|| hub.subscribe_tips());
     let session_peer = Arc::clone(&live);
     let session = tokio::spawn(async move {
@@ -7217,7 +7217,7 @@ async fn handshake_timeout_after_silence() {
             true,
             "/rbitcoin:test/",
             HandshakePolicy::plain(),
-            rbitcoin_net::WireBytes::detached(),
+            rbitcoin_net::WireCounters::detached(),
         ),
         limit,
         "must still wait during inbound handshake",
@@ -7238,7 +7238,7 @@ async fn handshake_timeout_after_silence() {
             false,
             "/rbitcoin:test/",
             HandshakePolicy::plain(),
-            rbitcoin_net::WireBytes::detached(),
+            rbitcoin_net::WireCounters::detached(),
         ),
         limit,
         "must still wait during outbound handshake",
@@ -7311,7 +7311,7 @@ async fn read_peer_version_v2_drops_non_handshake_by_command() {
         client_early,
         Magic::REGTEST,
         false,
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     )
     .await
     .expect("client open_v2");
@@ -7365,7 +7365,7 @@ async fn read_peer_version_v2_drops_non_handshake_by_command() {
         client,
         Magic::REGTEST,
         false,
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     )
     .await
     .expect("client open_v2");
@@ -7434,7 +7434,7 @@ async fn run_feeler_inner_drops_non_version_by_command() {
             server,
             Magic::REGTEST,
             true,
-            rbitcoin_net::WireBytes::detached(),
+            rbitcoin_net::WireCounters::detached(),
         )
         .await
         .expect("server open_v2");
@@ -7496,10 +7496,10 @@ async fn feeler_bytes_count_in_net_totals() {
     let client = TcpStream::connect(bind_addr).await.expect("connect");
     let (server, _) = listener.accept().await.expect("accept");
 
-    let peer_wire = rbitcoin_net::WireBytes::detached();
-    let server_wire = peer_wire.clone();
+    let peer_counters = rbitcoin_net::WireCounters::detached();
+    let server_counters = peer_counters.clone();
     let peer_task = tokio::spawn(async move {
-        let (mut r, mut w, _, _) = open_v2(server, Magic::REGTEST, true, server_wire)
+        let (mut r, mut w, _, _) = open_v2(server, Magic::REGTEST, true, server_counters)
             .await
             .expect("server open_v2");
         let frame = read_v2_frame(&mut r, Magic::REGTEST)
@@ -7526,12 +7526,12 @@ async fn feeler_bytes_count_in_net_totals() {
     .expect("feeler");
     peer_task.await.expect("peer task");
 
-    assert!(peer_wire.recv() > 0 && peer_wire.sent() > 0);
+    assert!(peer_counters.recv() > 0 && peer_counters.sent() > 0);
     assert_eq!(
         peers.byte_totals(),
         rbitcoin_net::NetBytes {
-            recv: peer_wire.sent(),
-            sent: peer_wire.recv(),
+            recv: peer_counters.sent(),
+            sent: peer_counters.recv(),
         }
     );
 }
@@ -7639,7 +7639,7 @@ async fn inbound_handshake_accepts_small_decoys_and_rejects_decoy_floods() {
         client,
         Magic::REGTEST,
         false,
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     )
     .await
     .expect("client open_v2");
@@ -7718,7 +7718,7 @@ async fn inbound_handshake_accepts_small_decoys_and_rejects_decoy_floods() {
         client,
         Magic::REGTEST,
         false,
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     )
     .await
     .expect("client open_v2");
@@ -7771,7 +7771,7 @@ async fn inbound_handshake_accepts_small_decoys_and_rejects_decoy_floods() {
         client,
         Magic::REGTEST,
         false,
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     )
     .await
     .expect("client open_v2");
@@ -7869,7 +7869,7 @@ async fn inbound_handshake_rejects_pre_verack_frame_floods_and_tracks_strikes() 
             client,
             Magic::REGTEST,
             false,
-            rbitcoin_net::WireBytes::detached(),
+            rbitcoin_net::WireCounters::detached(),
         )
         .await
         .expect("client open_v2");
@@ -7958,7 +7958,7 @@ async fn inbound_handshake_rejects_pre_verack_frame_floods_and_tracks_strikes() 
         client,
         Magic::REGTEST,
         false,
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     )
     .await
     .expect("client open_v2");
@@ -8006,7 +8006,7 @@ async fn inbound_handshake_rejects_pre_verack_frame_floods_and_tracks_strikes() 
         client,
         Magic::REGTEST,
         false,
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     )
     .await
     .expect("client open_v2");
@@ -8109,7 +8109,7 @@ async fn outbound_handshake_and_feeler_reject_decoy_and_frame_floods() {
             server,
             Magic::REGTEST,
             true,
-            rbitcoin_net::WireBytes::detached(),
+            rbitcoin_net::WireCounters::detached(),
         )
         .await
         .expect("responder open_v2");
@@ -8174,7 +8174,7 @@ async fn outbound_handshake_and_feeler_reject_decoy_and_frame_floods() {
                 server,
                 Magic::REGTEST,
                 true,
-                rbitcoin_net::WireBytes::detached(),
+                rbitcoin_net::WireCounters::detached(),
             )
             .await
             .expect("responder open_v2");
@@ -14094,9 +14094,9 @@ async fn messages_from_writer(
     let (server, _) = listener.accept().await.unwrap();
     let (_read, write) = server.into_split();
     let magic = Magic::from(Network::Regtest);
-    let wire = rbitcoin_net::WireBytes::detached();
+    let counters = rbitcoin_net::WireCounters::detached();
     let writer = rbitcoin_net::v1::PeerWriter::V1(rbitcoin_net::v1::V1Writer::new(
-        wire.count_write(write),
+        counters.count_write(write),
         magic,
     ));
     let (tx, rx) = peer.open_out();
@@ -14182,9 +14182,9 @@ async fn writer_does_not_count_a_failed_write() {
     let (server, _) = listener.accept().await.unwrap();
     let (mut read, write) = server.into_split();
     let magic = Magic::from(Network::Regtest);
-    let wire = rbitcoin_net::WireBytes::detached();
+    let counters = rbitcoin_net::WireCounters::detached();
     let writer = rbitcoin_net::v1::PeerWriter::V1(rbitcoin_net::v1::V1Writer::new(
-        wire.count_write(write),
+        counters.count_write(write),
         magic,
     ));
     let (tx, rx) = peer_out_channel();
@@ -14249,7 +14249,7 @@ async fn getheaders_written_ahead_keeps_a_queued_reply_charged() {
     let (_read, write) = server.into_split();
     let magic = Magic::from(Network::Regtest);
     let writer = rbitcoin_net::v1::PeerWriter::V1(rbitcoin_net::v1::V1Writer::new(
-        rbitcoin_net::WireBytes::detached().count_write(write),
+        rbitcoin_net::WireCounters::detached().count_write(write),
         magic,
     ));
     let (tx, rx) = peer.open_out();
@@ -15854,7 +15854,7 @@ mod peer_session_pins {
                     sock,
                     magic,
                     true,
-                    rbitcoin_net::WireBytes::detached(),
+                    rbitcoin_net::WireCounters::detached(),
                 )
                 .await
                 .unwrap();

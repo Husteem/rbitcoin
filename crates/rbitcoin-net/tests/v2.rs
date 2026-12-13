@@ -353,7 +353,7 @@ async fn inbound_holds_ellswift_until_v1_prefix_mismatch() {
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        open_v2(stream, magic, true, rbitcoin_net::WireBytes::detached()).await
+        open_v2(stream, magic, true, rbitcoin_net::WireCounters::detached()).await
     });
 
     let mut client = TcpStream::connect(addr).await.unwrap();
@@ -465,7 +465,7 @@ async fn v2_peer_reads_random_length_garbage_from_us() {
         let addr = listener.local_addr().unwrap();
         let dial_out = tokio::spawn(async move {
             let stream = TcpStream::connect(addr).await.unwrap();
-            open_v2(stream, magic, false, rbitcoin_net::WireBytes::detached())
+            open_v2(stream, magic, false, rbitcoin_net::WireCounters::detached())
                 .await
                 .map(|_| ())
         });
@@ -477,7 +477,7 @@ async fn v2_peer_reads_random_length_garbage_from_us() {
         let addr = listener.local_addr().unwrap();
         let dial_in = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            open_v2(stream, magic, true, rbitcoin_net::WireBytes::detached())
+            open_v2(stream, magic, true, rbitcoin_net::WireCounters::detached())
                 .await
                 .map(|_| ())
         });
@@ -1081,7 +1081,7 @@ async fn inbound_handshake_eof_is_not_parked_as_magic_prefixed() {
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        open_v2(stream, magic, true, rbitcoin_net::WireBytes::detached())
+        open_v2(stream, magic, true, rbitcoin_net::WireCounters::detached())
             .await
             .map(|_| ())
     });

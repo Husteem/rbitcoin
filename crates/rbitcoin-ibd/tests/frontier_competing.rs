@@ -64,7 +64,7 @@ async fn serve(
         true,
         "/competing-frontier/",
         HandshakePolicy::plain(),
-        rbitcoin_net::WireBytes::detached(),
+        rbitcoin_net::WireCounters::detached(),
     )
     .await?;
     observed.connected.store(true, Ordering::SeqCst);

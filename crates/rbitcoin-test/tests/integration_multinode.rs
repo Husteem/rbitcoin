@@ -1658,7 +1658,7 @@ impl RawInbound {
             stream,
             Magic::REGTEST,
             false,
-            rbitcoin_net::WireBytes::detached(),
+            rbitcoin_net::WireCounters::detached(),
         )
         .await
         .ok()?;
