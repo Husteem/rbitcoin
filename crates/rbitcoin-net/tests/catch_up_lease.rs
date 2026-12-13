@@ -143,3 +143,27 @@ async fn connect_redial_waits_for_catch_up() {
     node.shutdown().await;
     seed.shutdown().await;
 }
+
+/// A peer body refused while catch-up owns the chain is not a verdict: it
+/// stays held and servable, and connects from the hold once the lease drops.
+#[tokio::test]
+async fn peer_body_refused_during_catch_up_is_kept() {
+    let (_dir, hub) = tiny_regtest_hub_labeled("lease-peer-body");
+    hub.ensure_genesis().unwrap();
+    let b1 = child(&hub, 1);
+    let hash = b1.block_hash();
+
+    let lease = hub.begin_catch_up();
+    // High-bandwidth compact relay stages the body before the accept.
+    hub.cache.stage_servable(b1.clone());
+    let r = rbitcoin_net::peer::accept_received_from_peer(&hub, b1, None).await;
+    assert!(matches!(r, Err(NetError::CatchUpOwnsChain)), "{r:?}");
+    assert!(hub.cache.has_servable(&hash), "staged body kept");
+    assert!(hub.held_body(&hash).is_some(), "parked body kept");
+    drop(lease);
+
+    assert!(matches!(
+        rbitcoin_net::tip_accept::run_on_tip_accept(|| hub.try_apply_held(None)),
+        Ok(Some(AcceptOutcome::Accepted { height: 1 }))
+    ));
+}

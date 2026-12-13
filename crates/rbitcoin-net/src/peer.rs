@@ -308,7 +308,7 @@ fn keep_staged_body_after_accept_err(hub: &ChainHub, e: &NetError) -> bool {
         return false;
     }
     net_error_needs_parent(e)
-        || matches!(e, NetError::Store(_) | NetError::Cancelled)
+        || e.is_local_fault()
         || net_error_is_store_not_found(e)
         || crate::chain::accept_err_is_temporary_time(e)
         || matches!(e, NetError::Consensus(m) if m == "bad-prevblk")
