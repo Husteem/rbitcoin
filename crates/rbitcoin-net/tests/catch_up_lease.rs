@@ -89,6 +89,12 @@ async fn follow_session_asks_no_bodies_while_catch_up_owns_the_chain() {
         .unwrap();
     assert_eq!(block_getdata(&mut out_rx), Vec::new());
     assert!(follow.requested_blocks.is_empty());
+    assert!(
+        headers
+            .iter()
+            .all(|h| hub.claim_block_ask(&h.block_hash()).is_some()),
+        "no claim is left held"
+    );
     drop(lease);
 
     let mut follow = PeerFollowState::new();
