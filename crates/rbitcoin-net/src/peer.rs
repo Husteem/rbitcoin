@@ -15,7 +15,7 @@ use crate::net_totals::{SocketBytes, WireCounters};
 use crate::peer_dos::{PeerRateLimiter, OVERSIZE_BAN_SCORE, RATE_LIMIT_BAN_SCORE};
 use crate::peers::{CappedSet, PeerOut};
 use crate::send_queue::{PeerOutRx, PeerOutTx, Queued};
-use crate::v1::{open_inbound_with_wire, FrameRead, FrameWrite, PeerReader, PeerWriter};
+use crate::v1::{open_inbound, FrameRead, FrameWrite, PeerReader, PeerWriter};
 use crate::v2::{open_v2, read_v2_contents, write_v2_contents, write_v2_msg, V2Reader, V2Writer};
 use bitcoin::bip152::{BlockTransactions, BlockTransactionsRequest, HeaderAndShortIds};
 use bitcoin::hashes::Hash;
@@ -1446,7 +1446,7 @@ pub async fn inbound_connect_and_handshake(
     let opened = tokio::time::timeout(limit, async {
         let perms = sess.net_perm_flags();
         let (mut reader, mut writer, counters, tcp_shutdown) =
-            match open_inbound_with_wire(stream, magic, counters, perms).await {
+            match open_inbound(stream, magic, counters, perms).await {
                 Ok(x) => x,
                 Err(NetError::Protocol("magic-prefixed ellswift")) => {
                     while !sess.stop.load(Ordering::SeqCst) {

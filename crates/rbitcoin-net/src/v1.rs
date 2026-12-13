@@ -211,7 +211,7 @@ impl From<V2Writer> for PeerWriter {
 /// Inbound accept. Nothing is written before the 16-byte v1 prefix check.
 /// A peer that sends the whole prefix gets v1 when `perms` has
 /// [`NetPermissionFlags::V1`], and [`NetError::V1Peer`] otherwise.
-pub async fn open_inbound_with_wire(
+pub async fn open_inbound(
     stream: TcpStream,
     magic: Magic,
     counters: WireCounters,
