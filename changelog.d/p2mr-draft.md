@@ -8,3 +8,5 @@ Added
   mempool applies it on every network, which only tightens what it admits,
   since it already takes unknown witness versions. Shared vectors from the reference branch of
   Core (`tests/fixtures/pq_script_assets/`) pin the spends.
+  `getdeploymentinfo` lists `p2mr` as a buried deployment where it has a
+  height.
