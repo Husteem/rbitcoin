@@ -8424,3 +8424,52 @@ fn held_body_has_a_header_row_and_a_held_orphan_does_not() {
         "a header on a held orphan is unconnecting"
     );
 }
+
+#[test]
+fn trim_prealloc_for_tip_waits_for_connect_lock_and_tightens_store() {
+    let (dir, hub) = tmp_hub();
+    hub.ensure_genesis().unwrap();
+    let four = 4 * 1024 * 1024u64;
+    hub.query
+        .store()
+        .txs
+        .body
+        .body
+        .ensure_capacity_grow(four)
+        .unwrap();
+    hub.query
+        .store()
+        .headers
+        .body
+        .ensure_capacity_grow(four)
+        .unwrap();
+
+    let released = hub.trim_prealloc_for_tip(true).unwrap();
+    assert!(released > 7 * 1024 * 1024, "released={released}");
+    let store_dir = dir.path();
+    assert!(
+        std::fs::metadata(store_dir.join("txout.body"))
+            .unwrap()
+            .len()
+            < 64 * 1024
+    );
+    assert!(
+        std::fs::metadata(store_dir.join("header.body"))
+            .unwrap()
+            .len()
+            < 64 * 1024
+    );
+    hub.query
+        .store()
+        .txs
+        .body
+        .body
+        .ensure_capacity_grow(four)
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(store_dir.join("txout.body"))
+            .unwrap()
+            .len(),
+        four + (1 << 20)
+    );
+}

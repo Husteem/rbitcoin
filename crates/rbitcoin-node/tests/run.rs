@@ -4980,3 +4980,30 @@ async fn sigterm_ends_deferred_wallet_i2p_forward() {
         "SIGTERM during deferred wallet I2P forward must exit cleanly: {status}"
     );
 }
+
+#[test]
+fn trim_prealloc_at_tip_releases_slab_headroom() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("node-tip-trim").unwrap();
+    let q = Query::open_or_create_tiny(dir.path().join("store")).unwrap();
+    let hub = rbitcoin_net::ChainHub::new(
+        q,
+        rbitcoin_consensus::ChainParams::regtest(),
+        rbitcoin_consensus::Milestone::NONE,
+    );
+    hub.ensure_genesis().unwrap();
+    let four = 4 * 1024 * 1024u64;
+    hub.query
+        .store()
+        .txs
+        .body
+        .body
+        .ensure_capacity_grow(four)
+        .unwrap();
+    trim_prealloc_at_tip(&hub, true);
+    let len = std::fs::metadata(dir.path().join("store/txout.body"))
+        .unwrap()
+        .len();
+    assert!(len < 64 * 1024, "txout.body not trimmed: {len}");
+    // Second call with nothing to trim is a no-op.
+    trim_prealloc_at_tip(&hub, true);
+}

@@ -4636,6 +4636,17 @@ impl ChainHub {
         crate::tip_accept::wait_idle();
     }
 
+    /// Release excess preallocated tail on quiescent append tables at tip entry
+    /// and switch Slab tables to tight growth. Holds `connect_lock` so no
+    /// tip-accept connect or disconnect overlaps the trim.
+    pub fn trim_prealloc_for_tip(
+        &self,
+        trim_side_indexes: bool,
+    ) -> Result<u64, rbitcoin_query::QueryError> {
+        let _guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.query.trim_prealloc_for_tip(trim_side_indexes)
+    }
+
     /// Peer-session accept: same work as [`Self::accept_received_block`], awaited
     /// so the tokio worker is not parked across confirm. The job holds this
     /// `Arc`.

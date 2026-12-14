@@ -3424,7 +3424,54 @@ impl Query {
         let flushed = self.store.flush_for_shutdown(sealable.is_ok());
         sealable?;
         pins?;
-        flushed
+        flushed?;
+        match self.trim_side_indexes_prealloc(false) {
+            Ok(0) => {}
+            Ok(bytes) => rbitcoin_log::info!(
+                "store: shutdown flush — side-index prealloc trim released={bytes} B"
+            ),
+            Err(e) => {
+                rbitcoin_log::warn!(
+                    "store: shutdown flush — side-index prealloc trim skipped: {e}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn trim_side_indexes_prealloc(&self, tighten_slab: bool) -> Result<u64, QueryError> {
+        let mut released = 0u64;
+        let res = (|| -> Result<(), QueryError> {
+            {
+                let guard = self.sp_tweaks.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(t) = guard.as_ref() {
+                    released = released.saturating_add(t.trim_prealloc(tighten_slab)?);
+                }
+            }
+            if let Some(bf) = self.block_filters.get() {
+                released = released.saturating_add(bf.trim_prealloc(tighten_slab)?);
+            }
+            Ok(())
+        })();
+        if released > 0 {
+            *self
+                .store
+                .datadir_bytes_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        res.map(|()| released)
+    }
+
+    /// Release excess preallocated tail on quiescent store tables at tip entry
+    /// and switch Slab tables to tight growth.
+    pub fn trim_prealloc_for_tip(&self, trim_side_indexes: bool) -> Result<u64, QueryError> {
+        let _commit = self.lock_tip_commit()?;
+        let mut released = self.store.trim_prealloc(true)?;
+        if trim_side_indexes {
+            released = released.saturating_add(self.trim_side_indexes_prealloc(true)?);
+        }
+        Ok(released)
     }
 }
 

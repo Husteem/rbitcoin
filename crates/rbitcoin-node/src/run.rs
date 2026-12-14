@@ -1367,6 +1367,13 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         }
         if enter_filters {
             let index_entry = rbitcoin_query::index_tip_entry(&node.hub.query);
+            let trim_hub = Arc::clone(&node.hub);
+            let trim_side = !index_entry.spawn;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _region = BlockingRegion::enter();
+                trim_prealloc_at_tip(&trim_hub, trim_side);
+            })
+            .await;
             if index_entry.advertise_filters {
                 info!("blockfilter: already at tip; advertising NODE_COMPACT_FILTERS");
                 node.peers.set_compact_filters_service(true);
@@ -2180,6 +2187,16 @@ pub fn flush_store_for_exit(query: &Query, shutdown: &Shutdown) {
             warn!("node: flush warning: {e}");
             shutdown.fail(NodeError::Store(e));
         }
+    }
+}
+
+/// Release excess preallocated file headroom once catch-up reaches the tip.
+#[doc(hidden)]
+pub fn trim_prealloc_at_tip(hub: &rbitcoin_net::ChainHub, trim_side_indexes: bool) {
+    match hub.trim_prealloc_for_tip(trim_side_indexes) {
+        Ok(0) => {}
+        Ok(bytes) => info!("node: tip prealloc trim released={bytes} B"),
+        Err(e) => warn!("node: tip prealloc trim skipped: {e}"),
     }
 }
 
