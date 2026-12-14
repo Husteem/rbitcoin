@@ -1936,6 +1936,30 @@ fn mempool_graph_fields_follow_cluster_and_unbroadcast() {
 }
 
 #[test]
+fn verbose_descendants_keep_both_rows_when_the_branch_expires_during_render() {
+    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+    let (_, root) = mature_coinbase_spend_hex(&ctx, generated_coinbase_value(&ctx, 1) - 1_000);
+    let child = op_true_child(&root, 0, 1_000, 1);
+    let grandchild = op_true_child(&child, 0, 1_000, 2);
+    let root_id = send_tx(&ctx, &root);
+    let child_id = send_tx(&ctx, &child);
+    let grandchild_id = send_tx(&ctx, &grandchild);
+
+    let mp = ctx.mempool.clone().unwrap();
+    let expired = child.compute_txid();
+    after_next_relative(move || assert_eq!(mp.remove_expired_roots(&[expired]), 2));
+    let rows = dispatch(
+        &ctx,
+        "getmempooldescendants",
+        vec![json!(root_id), json!(true)],
+    )
+    .unwrap();
+    assert_eq!(ctx.mempool.as_ref().unwrap().live_count(), 1);
+    assert_eq!(rows[child_id]["weight"], child.weight().to_wu());
+    assert_eq!(rows[grandchild_id]["weight"], grandchild.weight().to_wu());
+}
+
+#[test]
 fn getmempoolentry_vsize_ceils_weight() {
     use bitcoin::absolute::LockTime;
     use bitcoin::script::ScriptBuf;
