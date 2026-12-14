@@ -4979,13 +4979,13 @@ impl PeerHub {
             .collect()
     }
 
-    /// Queue one `outbound-full-relay` dial.
+    /// Queue one `typ` dial of `addr`.
     ///
     /// False when that target is already live, already in flight, or the
     /// dialer is gone. [`Self::claim_dial`] is the only gate, so a second
     /// call does not stack a connect.
     #[doc(hidden)]
-    pub fn dial_outbound_full_relay(&self, addr: crate::NetAddr) -> bool {
+    pub fn dial_once(&self, addr: crate::NetAddr, typ: PeerConnType) -> bool {
         let target = DialTarget::from_net(addr);
         let Some(claim) = self.claim_dial(&target) else {
             return false;
@@ -4996,13 +4996,8 @@ impl PeerHub {
         let Ok(ready) = self.dial_ready() else {
             return false;
         };
-        self.enqueue_dial(
-            &ready.tx,
-            target,
-            PeerConnType::OutboundFullRelay,
-            Some(claim),
-        )
-        .is_ok()
+        self.enqueue_dial(&ready.tx, target, typ, Some(claim))
+            .is_ok()
     }
 
     #[doc(hidden)]

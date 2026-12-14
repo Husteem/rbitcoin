@@ -4034,7 +4034,7 @@ fn diversity_capacity_survives_concurrent_registration() {
         };
         let mut violation = None;
         for iteration in 0..10_000 {
-            assert!(peers.dial_outbound_full_relay(i2p));
+            assert!(peers.dial_once(i2p, PeerConnType::OutboundFullRelay));
             handoff_tx.send(rx.try_recv().unwrap()).unwrap();
             peers.set_mock_now(peers.now_secs() + 86_400);
             start.wait();

@@ -4281,7 +4281,7 @@ fn queue_outbound_full_relay(
 ) {
     let mut queued = Vec::new();
     for addr in picked {
-        if peers.dial_outbound_full_relay(*addr) {
+        if peers.dial_once(*addr, PeerConnType::OutboundFullRelay) {
             queued.push(*addr);
         }
     }
