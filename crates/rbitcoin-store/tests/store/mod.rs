@@ -3361,3 +3361,98 @@ fn store_fence_and_seqsigwit_cells() {
     let hits = s.connected_in_unsynced_head(1, &keys, || false).unwrap();
     assert_eq!(hits.len(), 2);
 }
+
+#[test]
+fn shutdown_flush_and_tip_trim_release_slab_prealloc() {
+    let dir = tmp();
+    let s = Store::open_or_create_tiny(&dir).unwrap();
+    let create = coinbase_item([0x33u8; 32], vec![OutputRecord::unspent(50, vec![0x51])]);
+    let fks = s.put_tx_full_batch_indexed(&[create], true).unwrap();
+    let hdr = HeaderRecord {
+        prev_fk: Fk::NULL,
+        version: 1,
+        timestamp: 1,
+        bits: 0x207fffff,
+        nonce: 0,
+        merkle_root: [0u8; 32],
+        hash: [0x44u8; 32],
+        size: 0,
+        weight: 0,
+    };
+    let hfk = s.put_header(&hdr).unwrap();
+    let w = rbitcoin_store::ClassCWrite::for_test();
+    s.header_txs.put_range(&w, hfk, fks[0], 1).unwrap();
+    s.confirmed.set(&w, Height(0), hfk).unwrap();
+    s.strong_tx.set_strong(&w, fks[0], hfk).unwrap();
+    s.flush_class_c_tip().unwrap();
+
+    // Pre-grow representative Slab files past their logical end.
+    let slab = 4 * 1024 * 1024u64;
+    for tf in [
+        &s.txs.body.body,
+        &s.txs.seqsigwit.body,
+        &s.txs.txids.file,
+        &s.txs.input.body,
+        &s.txs.txstat.body,
+        &s.headers.body,
+        &s.spenders.body,
+        &s.confirmed.arr.file,
+        &s.header_txs.first.file,
+        &s.header_txs.count.file,
+        &s.strong_tx.table.file,
+    ] {
+        tf.ensure_capacity_grow(slab).unwrap();
+    }
+    *s.datadir_bytes_cache.lock().unwrap() = Some((std::time::Instant::now(), 999));
+
+    // Unsealed shutdown does not trim preallocated tails.
+    s.flush_for_shutdown(false).unwrap();
+    assert_eq!(
+        std::fs::metadata(dir.path().join("txout.body"))
+            .unwrap()
+            .len(),
+        slab
+    );
+
+    // Sealed shutdown trims every Slab file and clears datadir_bytes_cache.
+    s.flush_for_shutdown(true).unwrap();
+    assert!(s.datadir_bytes_cache.lock().unwrap().is_none());
+    // A second shutdown flush with nothing left to trim is a clean no-op.
+    s.flush_for_shutdown(true).unwrap();
+    for name in [
+        "txout.body",
+        "seqsigwit.body",
+        "txid.body",
+        "input.body",
+        "txstat.body",
+        "header.body",
+        "spent.ovf",
+        "confirmed.body",
+        "header_txs_first.body",
+        "header_txs_count.body",
+        "strong_tx.body",
+    ] {
+        let len = std::fs::metadata(dir.path().join(name)).unwrap().len();
+        assert!(len < 64 * 1024, "{name} was not trimmed: {len}");
+        assert_eq!(len % 4096, 0, "{name} trim not 4 KiB aligned: {len}");
+    }
+
+    // Tip tightening keeps future growth on Slab files tight (+1 MiB, not doubling).
+    let four = 4 * 1024 * 1024u64;
+    s.txs.seqsigwit.body.ensure_capacity_grow(four).unwrap();
+    let released = s.trim_prealloc(true).unwrap();
+    assert!(released > 3 * 1024 * 1024, "released={released}");
+    s.txs.seqsigwit.body.ensure_capacity_grow(four).unwrap();
+    let tight_len = std::fs::metadata(dir.path().join("seqsigwit.body"))
+        .unwrap()
+        .len();
+    assert_eq!(tight_len, four + (1 << 20));
+    s.trim_prealloc(true).unwrap();
+    drop(s);
+
+    // Store reopens cleanly with every record intact.
+    let reopened = Store::open_tiny(&dir).unwrap();
+    assert_eq!(reopened.header_count(), 1);
+    assert_eq!(reopened.get_tx_full(fks[0]).unwrap().0.txid, [0x33u8; 32]);
+    assert!(reopened.is_confirmed_strong(fks[0]).unwrap());
+}

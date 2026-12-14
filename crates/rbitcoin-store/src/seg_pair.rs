@@ -8,6 +8,7 @@ use crate::file::{TableFile, FILE_HEADER_LEN};
 use rbitcoin_primitives::{le_u64, TableKind, STORE_MAGIC};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Longest record a reader sizes a buffer for: Core's `MAX_SIZE` (32 MiB).
 /// A damaged idx slot that stays inside the body would otherwise size a
@@ -84,6 +85,7 @@ pub struct SegDirs {
     pub idx: PathBuf,
     pub body: PathBuf,
     pub body_kind: TableKind,
+    tight_body: AtomicBool,
 }
 
 impl SegDirs {
@@ -92,6 +94,7 @@ impl SegDirs {
             idx,
             body,
             body_kind,
+            tight_body: AtomicBool::new(false),
         }
     }
 
@@ -117,6 +120,9 @@ impl SegDirs {
         let idx = TableFile::create(self.idx_path(file_id), TableKind::ArrayLink)?;
         idx.set_grow_tight(true);
         let body = TableFile::create(self.body_path(file_id), self.body_kind)?;
+        if self.tight_body.load(Ordering::Acquire) {
+            body.set_grow_tight(true);
+        }
         // A put appends with no mark, so the new names have to be durable
         // before a length in either file can be, and a name that survives
         // must find its header.
@@ -211,6 +217,22 @@ impl SegDirs {
         let first_slot = segs.iter().map(|s| s.n_slots).sum();
         segs.push(self.create(file_id, first_slot)?);
         Ok(())
+    }
+
+    pub(crate) fn trim_prealloc(
+        &self,
+        segs: &[SegPair],
+        tighten_slab: bool,
+    ) -> Result<u64, StoreError> {
+        let mut released = 0u64;
+        for seg in segs {
+            released = released.saturating_add(seg.body.trim_prealloc_with_policy(tighten_slab)?);
+            released = released.saturating_add(seg.idx.trim_prealloc()?);
+        }
+        if tighten_slab {
+            self.tight_body.store(true, Ordering::Release);
+        }
+        Ok(released)
     }
 
     /// Keep the first `keep` pairs and unlink the rest.

@@ -346,6 +346,13 @@ impl BlockFilterTable {
         Height(self.read().next() as u32)
     }
 
+    pub fn trim_prealloc(&self, tighten_slab: bool) -> Result<u64, StoreError> {
+        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        self.refuse_after_failed_put()?;
+        let inner = self.read();
+        self.dirs.trim_prealloc(&inner.segs, tighten_slab)
+    }
+
     /// Idx facts at `height` (one pread). `None` past the watermark.
     pub fn slot(&self, height: Height) -> Result<Option<BlockFilterSlot>, StoreError> {
         Ok(self.slots(height, height)?.and_then(|mut v| v.pop()))

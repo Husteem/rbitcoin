@@ -3018,7 +3018,68 @@ impl Store {
         let spenders = self.spenders.flush_async();
         step("Class A writeback", self.txs.flush_async().and(spenders));
         step("tx.head snapshot", self.txs.flush_head());
+        if seal_tip {
+            if first.is_none() {
+                match self.trim_prealloc(false) {
+                    Ok(0) => {}
+                    Ok(bytes) => rbitcoin_log::info!(
+                        "store: shutdown flush — prealloc trim released={} B elapsed={:?}",
+                        bytes,
+                        t0.elapsed()
+                    ),
+                    Err(e) => {
+                        rbitcoin_log::warn!("store: shutdown flush — prealloc trim skipped: {e}")
+                    }
+                }
+            }
+        }
         first.map_or(Ok(()), Err)
+    }
+
+    /// Release excess preallocated tail on quiescent append tables.
+    ///
+    /// When `tighten_slab` is set, [`crate::file::GrowPolicy::Slab`] tables
+    /// switch to [`crate::file::GrowPolicy::Tight1MiB`] so tip-follow appends
+    /// do not reserve another slab on the next block. Safe only when no
+    /// concurrent append is active on Class A, Class C, or `spent.ovf`
+    /// (`headers` takes `put_lock`).
+    pub fn trim_prealloc(&self, tighten_slab: bool) -> Result<u64, StoreError> {
+        let mut released = 0u64;
+        let res = self.trim_prealloc_inner(tighten_slab, &mut released);
+        if released > 0 {
+            *self
+                .datadir_bytes_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        res.map(|()| released)
+    }
+
+    fn trim_prealloc_inner(
+        &self,
+        tighten_slab: bool,
+        released: &mut u64,
+    ) -> Result<(), StoreError> {
+        {
+            let _g = self
+                .headers
+                .put_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *released =
+                released.saturating_add(self.headers.body.trim_prealloc_with_policy(tighten_slab)?);
+        }
+        *released = released.saturating_add(self.txs.trim_prealloc(tighten_slab)?);
+        for file in [
+            &self.spenders.body,
+            &self.confirmed.arr.file,
+            &self.header_txs.first.file,
+            &self.header_txs.count.file,
+            &self.strong_tx.table.file,
+        ] {
+            *released = released.saturating_add(file.trim_prealloc_with_policy(tighten_slab)?);
+        }
+        Ok(())
     }
 }
 

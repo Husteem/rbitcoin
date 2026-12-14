@@ -4554,4 +4554,12 @@ impl TxTable {
         self.head.flush_async()?;
         Ok(())
     }
+
+    pub(crate) fn trim_prealloc(&self, tighten_slab: bool) -> Result<u64, StoreError> {
+        let mut released = 0u64;
+        for file in self.class_a_files() {
+            released = released.saturating_add(file.trim_prealloc_with_policy(tighten_slab)?);
+        }
+        Ok(released)
+    }
 }
