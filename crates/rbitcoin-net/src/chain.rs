@@ -962,9 +962,8 @@ pub struct ChainHub {
     /// Set once shutdown begins draining tip accepts or flushes the store so no
     /// queued or late connect mutates the chain after the final checkpoint.
     shutdown_closed: AtomicBool,
-    /// Debug-only counter incremented when `trim_prealloc_for_tip` or
-    /// `flush_for_shutdown` observes `connect_lock` already held.
-    #[cfg(debug_assertions)]
+    /// Counter incremented when `trim_prealloc_for_tip` or `flush_for_shutdown`
+    /// observes `connect_lock` already held (used by contention tests).
     connect_lock_waiters: std::sync::atomic::AtomicU64,
     /// A tip-pair script race (and its single-block commit) is running.
     /// Readers see the old tip and do not join the lane job.
@@ -1220,7 +1219,6 @@ impl ChainHub {
             tip_tx,
             connect_lock: std::sync::Mutex::new(()),
             shutdown_closed: AtomicBool::new(false),
-            #[cfg(debug_assertions)]
             connect_lock_waiters: std::sync::atomic::AtomicU64::new(0),
             generate_lock: tokio::sync::Mutex::new(()),
             #[cfg(debug_assertions)]
@@ -1735,14 +1733,11 @@ impl ChainHub {
     }
 
     fn lock_connect_with_contention_note(&self) -> std::sync::MutexGuard<'_, ()> {
-        #[cfg(debug_assertions)]
-        {
-            match self.connect_lock.try_lock() {
-                Ok(guard) => return guard,
-                Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    self.connect_lock_waiters.fetch_add(1, Ordering::Release);
-                }
+        match self.connect_lock.try_lock() {
+            Ok(guard) => return guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.connect_lock_waiters.fetch_add(1, Ordering::Release);
             }
         }
         self.connect_lock.lock().unwrap_or_else(|e| e.into_inner())
@@ -1750,14 +1745,7 @@ impl ChainHub {
 
     #[doc(hidden)]
     pub fn connect_lock_waiters_for_tests(&self) -> u64 {
-        #[cfg(debug_assertions)]
-        {
-            self.connect_lock_waiters.load(Ordering::Acquire)
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            0
-        }
+        self.connect_lock_waiters.load(Ordering::Acquire)
     }
 
     /// Relay-inhibited: tip too old **or** work below the min-chain-work floor.
