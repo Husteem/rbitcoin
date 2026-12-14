@@ -147,7 +147,10 @@ pub fn scripthash_mempool_stats_slot(
     };
     // Pooled txs of `sh` the view does not cover. A coin one of them pays is
     // not in the confirmed listunspent above, so its pooled spend counts here.
-    let mut live = HashMap::with_capacity(items.len());
+    // Each body is dropped once its coins of `sh` and its input outpoints are
+    // taken: the spend pass needs nothing else.
+    let mut coins = HashMap::new();
+    let mut inputs = Vec::new();
     for item in items {
         if query.sh_visible_confirm(&item.txid, visible)?
             == rbitcoin_query::ShVisibleConfirm::Covered
@@ -155,28 +158,26 @@ pub fn scripthash_mempool_stats_slot(
             continue;
         }
         stats.tx_count = stats.tx_count.saturating_add(1);
-        let tid = bitcoin::Txid::from_byte_array(item.txid);
-        if let Some(tx) = mp.get_tx(&tid) {
-            live.insert(tid, tx);
-        }
-    }
-    for tx in live.values() {
-        for o in tx.output.iter().filter(|o| pays_coin_to(o, sh)) {
-            stats.funded_txo_count = stats.funded_txo_count.saturating_add(1);
-            stats.funded_txo_sum = stats.funded_txo_sum.saturating_add(o.value.to_sat() as i64);
-        }
-        for input in &tx.input {
-            let prev = input.previous_output;
-            let Some(o) = live
-                .get(&prev.txid)
-                .and_then(|parent| parent.output.get(prev.vout as usize))
-            else {
+        let txid = bitcoin::Txid::from_byte_array(item.txid);
+        let Some(tx) = mp.get_tx(&txid) else {
+            continue;
+        };
+        for (vout, o) in tx.output.iter().enumerate() {
+            if !pays_coin_to(o, sh) {
                 continue;
-            };
-            if pays_coin_to(o, sh) {
-                stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
-                stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(o.value.to_sat() as i64);
             }
+            let value = o.value.to_sat() as i64;
+            stats.funded_txo_count = stats.funded_txo_count.saturating_add(1);
+            stats.funded_txo_sum = stats.funded_txo_sum.saturating_add(value);
+            let vout = vout as u32;
+            coins.insert(OutPoint { txid, vout }, value);
+        }
+        inputs.extend(tx.input.iter().map(|input| input.previous_output));
+    }
+    for prev in &inputs {
+        if let Some(&value) = coins.get(prev) {
+            stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
+            stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(value);
         }
     }
     Ok(stats)
