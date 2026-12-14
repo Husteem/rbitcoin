@@ -1124,8 +1124,9 @@ impl Query {
         // A create's whole output body decodes in one `expand_create_fks_wave`
         // call, so a single create with a large `n_out` would hold that many
         // decoded outputs at once however few pay the script. Refuse before
-        // decoding a create whose `n_out` alone exceeds the cap, so the
-        // outputs held while decoding stay under `--max-sh-creates`.
+        // decoding a create whose `n_out` alone exceeds the cap
+        // ([`StoreError::ShTxOutputsCap`]), so no decode of a counted read
+        // holds more than `--max-sh-creates` outputs.
         let decode_cap = if MAX_SH_CREATES_LIFTED.with(std::cell::Cell::get) {
             0
         } else {
@@ -2876,9 +2877,10 @@ impl ShHistoryWalk {
         self.next = end;
         let frontier = creates.get(end).map(|(h, _)| *h);
         self.creates = Some(creates);
-        // One step's creates decode in output-bounded waves, so a step holds
-        // at most the wave budget of decoded outputs at once however many
-        // outputs each create carries.
+        // One step's creates decode in output-bounded waves: a wave holds at
+        // most the wave budget of decoded outputs, except a create with more
+        // outputs than the budget, which the walk does not refuse and decodes
+        // alone.
         let created =
             q.expand_create_fks_waved_uncounted(&self.scripthash, &fks, ShJoinNeed::HISTORY)?;
         for rec in q.join_spends_wave(&created, ShJoinNeed::HISTORY, &self.view)? {
