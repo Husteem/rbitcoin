@@ -7590,6 +7590,19 @@ impl MempoolHub {
         })
     }
 
+    /// Snapshot the requested live rows under one read lock so a removal
+    /// cannot split a branch while the caller renders it.
+    pub fn live_meta_for(&self, txids: &[Txid]) -> Vec<(Txid, u64, u64)> {
+        let mut rows = Vec::with_capacity(txids.len());
+        let g = self.lock_read();
+        for id in txids {
+            if let Some(e) = g.graph.get(id) {
+                rows.push((*id, e.fee_sat, e.weight));
+            }
+        }
+        rows
+    }
+
     /// Fee/weight for one live mempool txid (no live-set scan).
     pub fn get_live_meta(&self, txid: &Txid) -> Option<(u64, u64)> {
         self.lock_read()
