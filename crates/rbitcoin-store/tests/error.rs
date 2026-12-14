@@ -83,6 +83,16 @@ fn sh_outputs_cap_display_and_source() {
 }
 
 #[test]
+fn sh_tx_outputs_cap_display_and_source() {
+    let e = StoreError::ShTxOutputsCap { outputs: 5, cap: 4 };
+    assert_eq!(
+        e.to_string(),
+        "scripthash join exceeds --max-sh-creates (a transaction paying the script has 5 outputs, cap 4)"
+    );
+    assert!(e.source().is_none());
+}
+
+#[test]
 fn uring_session_fault_strings() {
     for m in [
         "invariant: io_uring undrained",

@@ -1039,9 +1039,42 @@ fn one_create_past_the_cap_is_refused_before_its_decode() {
     assert!(
         matches!(
             err,
-            rbitcoin_store::StoreError::ShOutputsCap { outputs: 5, cap: 4 }
+            rbitcoin_store::StoreError::ShTxOutputsCap { outputs: 5, cap: 4 }
         ),
         "{err}"
+    );
+    assert_eq!(q.sample_reset_sh_decode_wave_peak(), 0);
+}
+
+/// With `--max-sh-creates` at 4, a transaction paying the script once among
+/// five outputs is refused before its decode with the transaction-wide
+/// error, not the error that counts outputs paying the script: one output
+/// pays it, five are in the transaction.
+#[cfg(debug_assertions)]
+#[test]
+fn a_transaction_past_the_cap_is_refused_with_its_own_error() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-tx-outputs-cap");
+    q.set_max_sh_creates(4);
+    let (paid, other): (&[u8], &[u8]) = (&[0x61], &[0x62]);
+    let mut mixed = pay_outputs(2, 5, other);
+    mixed.outputs[0] = OutputRecord::unspent(1, paid.to_vec());
+    let tip = outputs_block(&q, None, &[pay_outputs(1, 1, &[0x53])]);
+    outputs_block(&q, tip, &[mixed]);
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let _ = q.sample_reset_sh_decode_wave_peak();
+    let err = q
+        .scripthash_chain_stats_in(&script_hash(paid), &view)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            rbitcoin_store::StoreError::ShTxOutputsCap { outputs: 5, cap: 4 }
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "scripthash join exceeds --max-sh-creates (a transaction paying the script has 5 outputs, cap 4)"
     );
     assert_eq!(q.sample_reset_sh_decode_wave_peak(), 0);
 }
