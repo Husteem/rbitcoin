@@ -3545,16 +3545,32 @@ fn trim_prealloc_serializes_with_concurrent_txstat_overflow_stamps() {
     let s_bg = std::sync::Arc::clone(&s);
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_bg = std::sync::Arc::clone(&stop);
+    let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let started_bg = std::sync::Arc::clone(&started);
+    let trims = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let trims_bg = std::sync::Arc::clone(&trims);
     let trimmer = std::thread::spawn(move || {
+        started_bg.wait();
         while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
             s_bg.trim_prealloc(false).unwrap();
+            trims_bg.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     });
+    started.wait();
     for _ in 0..80 {
+        s.write_txstat_block(hfk, fks[0].0, &rows).unwrap();
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while trims.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "trimmer thread never ran during concurrent stamps"
+        );
         s.write_txstat_block(hfk, fks[0].0, &rows).unwrap();
     }
     stop.store(true, std::sync::atomic::Ordering::Release);
     trimmer.join().unwrap();
+    assert!(trims.load(std::sync::atomic::Ordering::Acquire) > 0);
 
     s.flush_for_shutdown(true).unwrap();
     drop(s);
