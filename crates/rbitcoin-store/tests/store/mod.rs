@@ -3509,9 +3509,10 @@ fn trim_prealloc_serializes_with_concurrent_txstat_overflow_stamps() {
         .unwrap()
         .1
         .is_some());
-    // Enough transactions so one header overflow blob crosses multiple 4 KiB
-    // boundaries (`~6 KiB` per stamp).
-    let n_tx = 900usize;
+    // Keep the block stamp inside sector 0 (`32..432` = 400 B for 50 rows) so
+    // the write-probe sector rule stays `ONE_SECTOR`, while 80 repeated stamps
+    // append ~40 KiB of overflow blobs across ~10 4 KiB boundaries in `txstat.ovf`.
+    let n_tx = 50usize;
     let items: Vec<_> = (0..n_tx)
         .map(|i| {
             let mut txid = [0x44u8; 32];
@@ -3549,7 +3550,7 @@ fn trim_prealloc_serializes_with_concurrent_txstat_overflow_stamps() {
             s_bg.trim_prealloc(false).unwrap();
         }
     });
-    for _ in 0..40 {
+    for _ in 0..80 {
         s.write_txstat_block(hfk, fks[0].0, &rows).unwrap();
     }
     stop.store(true, std::sync::atomic::Ordering::Release);
