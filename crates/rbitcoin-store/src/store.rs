@@ -425,6 +425,22 @@ pub fn publish_dir_bytes(
     n
 }
 
+/// Like [`publish_dir_bytes`], discarding the sample if the cache generation
+/// moved while the directory walk was in flight.
+#[doc(hidden)]
+pub fn publish_dir_bytes_for_gen(
+    slot: &mut Option<(std::time::Instant, u64)>,
+    sampled_gen: u64,
+    current_gen: u64,
+    at: std::time::Instant,
+    n: u64,
+) -> u64 {
+    if sampled_gen != current_gen {
+        return n;
+    }
+    publish_dir_bytes(slot, at, n)
+}
+
 #[doc(hidden)]
 pub fn dir_file_bytes(root: &Path) -> u64 {
     fn walk(p: &Path, acc: &mut u64) {
@@ -503,6 +519,9 @@ pub struct Store {
     pub spindle: Spindle,
     /// Last `size_on_disk` walk. Reused for [`DATADIR_BYTES_TTL`].
     pub datadir_bytes_cache: std::sync::Mutex<Option<(std::time::Instant, u64)>>,
+    /// Incremented on cache invalidation so an overlapping walk started
+    /// before prealloc trim cannot republish a pre-trim size.
+    datadir_bytes_gen: std::sync::atomic::AtomicU64,
 }
 
 /// `--datadir-hdd` write burst. The holder sets the flag; a reader waits.
@@ -714,6 +733,7 @@ impl Store {
             spend_marker: std::sync::Mutex::new(()),
             spindle: Spindle::new(),
             datadir_bytes_cache: std::sync::Mutex::new(None),
+            datadir_bytes_gen: std::sync::atomic::AtomicU64::new(0),
             path: path.clone(),
             cold_path,
             head_scale: layout.head_scale,
@@ -790,6 +810,7 @@ impl Store {
             spend_marker: std::sync::Mutex::new(()),
             spindle: Spindle::new(),
             datadir_bytes_cache: std::sync::Mutex::new(None),
+            datadir_bytes_gen: std::sync::atomic::AtomicU64::new(0),
             path,
             cold_path,
             head_scale: layout.head_scale,
@@ -865,11 +886,15 @@ impl Store {
     /// cold store. Used by `getblockchaininfo.size_on_disk`. A second call
     /// within [`DATADIR_BYTES_TTL`] returns the previous sum.
     pub fn datadir_bytes(&self) -> u64 {
+        use std::sync::atomic::Ordering;
         let now = std::time::Instant::now();
-        let cached = *self
-            .datadir_bytes_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let (cached, gen) = {
+            let slot = self
+                .datadir_bytes_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (*slot, self.datadir_bytes_gen.load(Ordering::Acquire))
+        };
         let (at, n) = cached_dir_bytes(cached, now, DATADIR_BYTES_TTL, || {
             let mut n = dir_file_bytes(&self.path);
             if let Some(cold) = &self.cold_path {
@@ -881,7 +906,25 @@ impl Store {
             .datadir_bytes_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        publish_dir_bytes(&mut slot, at, n)
+        publish_dir_bytes_for_gen(
+            &mut slot,
+            gen,
+            self.datadir_bytes_gen.load(Ordering::Acquire),
+            at,
+            n,
+        )
+    }
+
+    /// Clear [`Self::datadir_bytes_cache`] and advance its generation so any
+    /// overlapping directory walk started earlier will not repopulate it.
+    pub fn invalidate_datadir_bytes_cache(&self) {
+        let mut slot = self
+            .datadir_bytes_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.datadir_bytes_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        *slot = None;
     }
 
     pub fn tip_height(&self) -> Option<Height> {
@@ -3046,11 +3089,10 @@ impl Store {
     pub fn trim_prealloc(&self, tighten_slab: bool) -> Result<u64, StoreError> {
         let mut released = 0u64;
         let res = self.trim_prealloc_inner(tighten_slab, &mut released);
-        if released > 0 {
-            *self
-                .datadir_bytes_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
+        if res.is_err() {
+            self.invalidate_datadir_bytes_cache();
+        } else if released > 0 {
+            self.invalidate_datadir_bytes_cache();
         }
         res.map(|()| released)
     }
@@ -3060,16 +3102,23 @@ impl Store {
         tighten_slab: bool,
         released: &mut u64,
     ) -> Result<(), StoreError> {
+        let mut first_err: Option<StoreError> = None;
         {
             let _g = self
                 .headers
                 .put_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            *released =
-                released.saturating_add(self.headers.body.trim_prealloc_with_policy(tighten_slab)?);
+            match self.headers.body.trim_prealloc_with_policy(tighten_slab) {
+                Ok(n) => *released = released.saturating_add(n),
+                Err(e) => first_err = Some(e),
+            }
         }
-        *released = released.saturating_add(self.txs.trim_prealloc(tighten_slab)?);
+        if let Err(e) = self.txs.trim_prealloc(tighten_slab, released) {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
         for file in [
             &self.spenders.body,
             &self.confirmed.arr.file,
@@ -3077,9 +3126,16 @@ impl Store {
             &self.header_txs.count.file,
             &self.strong_tx.table.file,
         ] {
-            *released = released.saturating_add(file.trim_prealloc_with_policy(tighten_slab)?);
+            match file.trim_prealloc_with_policy(tighten_slab) {
+                Ok(n) => *released = released.saturating_add(n),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
         }
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     }
 }
 

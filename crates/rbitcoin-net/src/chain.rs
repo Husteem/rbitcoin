@@ -4647,6 +4647,14 @@ impl ChainHub {
         self.query.trim_prealloc_for_tip(trim_side_indexes)
     }
 
+    /// Flush and seal the store for clean shutdown while holding `connect_lock`
+    /// so no queued or late tip-accept connect overlaps the flush or prealloc
+    /// trim.
+    pub fn flush_for_shutdown(&self) -> Result<(), rbitcoin_query::QueryError> {
+        let _guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.query.flush_for_shutdown()
+    }
+
     /// Peer-session accept: same work as [`Self::accept_received_block`], awaited
     /// so the tokio worker is not parked across confirm. The job holds this
     /// `Arc`.

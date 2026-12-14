@@ -835,14 +835,29 @@ fn trim_prealloc_releases_slab_tail_on_block_boundary() {
     reopened.read_at(FILE_HEADER_LEN as u64, &mut got).unwrap();
     assert_eq!(got, payload);
 
-    // Sparse and trailing-header tables are no-ops.
+    // Sparse and trailing-header tables are no-ops even with a physical tail
+    // well past the 4 KiB rounded logical end.
     let sparse_path = dir.path().join("sparse");
     let sparse = TableFile::create_sparse(&sparse_path, TableKind::Spent).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&sparse_path)
+        .unwrap()
+        .set_len(64 * 1024)
+        .unwrap();
     assert_eq!(sparse.trim_prealloc().unwrap(), 0);
+    assert_eq!(std::fs::metadata(&sparse_path).unwrap().len(), 64 * 1024);
 
     let trail_path = dir.path().join("trail");
     let trail = TableFile::create_trailing_header(&trail_path, TableKind::HashHead).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&trail_path)
+        .unwrap()
+        .set_len(64 * 1024)
+        .unwrap();
     assert_eq!(trail.trim_prealloc().unwrap(), 0);
+    assert_eq!(std::fs::metadata(&trail_path).unwrap().len(), 64 * 1024);
 
     // Poisoned file is refused.
     reopened.poison();

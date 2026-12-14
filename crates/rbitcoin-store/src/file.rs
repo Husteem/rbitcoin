@@ -1001,11 +1001,10 @@ impl TableFile {
     }
 
     pub(crate) fn trim_prealloc_with_policy(&self, tighten_slab: bool) -> Result<u64, StoreError> {
-        let released = self.trim_prealloc()?;
         if tighten_slab {
             self.tighten_slab();
         }
-        Ok(released)
+        self.trim_prealloc()
     }
 
     /// Store `logical` as the prefixed-header length.

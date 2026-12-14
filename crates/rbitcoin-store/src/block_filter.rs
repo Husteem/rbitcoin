@@ -350,7 +350,10 @@ impl BlockFilterTable {
         let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         self.refuse_after_failed_put()?;
         let inner = self.read();
-        self.dirs.trim_prealloc(&inner.segs, tighten_slab)
+        let mut released = 0u64;
+        self.dirs
+            .trim_prealloc(&inner.segs, tighten_slab, &mut released)?;
+        Ok(released)
     }
 
     /// Idx facts at `height` (one pread). `None` past the watermark.

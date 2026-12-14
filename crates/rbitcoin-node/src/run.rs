@@ -2100,14 +2100,19 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         let _ = h.join();
     }
     let writebehind = lap();
-    // In-flight tip accepts hold the hub. Drain them before the store flush.
+    // Stop P2P sessions before draining tip-accept and flushing the store so
+    // no live peer can enqueue a late block connect during the shutdown flush.
     let hub = std::sync::Arc::clone(&node.hub);
+    node.shutdown().await;
+    let p2p_stop = lap();
+    // In-flight tip accepts hold the hub. Drain them before the store flush.
+    let idle_hub = std::sync::Arc::clone(&hub);
     let idle = tokio::task::spawn_blocking(move || {
         let _g = BlockingRegion::enter();
-        hub.wait_tip_accept_idle();
+        idle_hub.wait_tip_accept_idle();
     })
     .await;
-    // The flush still takes the tip commit lock.
+    // The flush still holds `connect_lock` and `tip_commit`.
     shutdown.or_fail(idle.map_err(|e| NodeError::Config(format!("tip-accept idle: {e}"))));
     let tip_accept = lap();
     // One spend checkpoint at the snapshot, then Class C. Not `Store::flush`.
@@ -2115,7 +2120,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     let spend_checkpoint = lap();
     // Host-friendly: fsync tip tables; MS_ASYNC Class A.
     // Full multi‑GiB fdatasync froze the desktop for 1–2+ minutes on exit.
-    flush_store_for_exit(&node.hub.query, &shutdown);
+    flush_store_for_exit(&hub, &shutdown);
     let store_flush = lap();
     let flushed = mempool_blocking(&mempool, |mp| {
         mp.flush().map(|()| (mp.generation(), mp.live_count()))
@@ -2142,8 +2147,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             peers_path.display()
         );
     }
-    node.shutdown().await;
-    let peers = lap();
+    let peers = p2p_stop + lap();
     info!(
         "node: shutdown steps since_request={:?} tail={:?} listeners={listeners:?} \
          writebehind={writebehind:?} tip_accept={tip_accept:?} \
@@ -2180,8 +2184,8 @@ fn log_settle_waits() {
 /// The store flush of the shutdown tail. A store that did not reach the
 /// disk fails the stop, so the process exits non-zero.
 #[doc(hidden)]
-pub fn flush_store_for_exit(query: &Query, shutdown: &Shutdown) {
-    match query.flush_for_shutdown() {
+pub fn flush_store_for_exit(hub: &rbitcoin_net::ChainHub, shutdown: &Shutdown) {
+    match hub.flush_for_shutdown() {
         Ok(()) => info!("node: store flushed (shutdown-friendly)"),
         Err(e) => {
             warn!("node: flush warning: {e}");

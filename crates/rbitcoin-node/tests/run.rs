@@ -2321,7 +2321,12 @@ fn a_failed_store_flush_at_exit_is_the_exit_error() {
     std::fs::remove_file(q.store().path().join("seqsigwit.keep/0.ssw")).unwrap();
 
     let shutdown = Shutdown::new();
-    flush_store_for_exit(&q, &shutdown);
+    let hub = rbitcoin_net::ChainHub::new(
+        q,
+        rbitcoin_consensus::ChainParams::regtest(),
+        rbitcoin_consensus::Milestone::NONE,
+    );
+    flush_store_for_exit(&hub, &shutdown);
     assert!(shutdown.result().is_err(), "a failed store flush exited 0");
     let _ = std::fs::remove_dir_all(&dir);
 }

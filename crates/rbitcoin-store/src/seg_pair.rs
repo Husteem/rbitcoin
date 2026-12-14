@@ -223,16 +223,28 @@ impl SegDirs {
         &self,
         segs: &[SegPair],
         tighten_slab: bool,
-    ) -> Result<u64, StoreError> {
-        let mut released = 0u64;
-        for seg in segs {
-            released = released.saturating_add(seg.body.trim_prealloc_with_policy(tighten_slab)?);
-            released = released.saturating_add(seg.idx.trim_prealloc()?);
-        }
+        released: &mut u64,
+    ) -> Result<(), StoreError> {
         if tighten_slab {
             self.tight_body.store(true, Ordering::Release);
+            for seg in segs {
+                seg.body.tighten_slab();
+            }
         }
-        Ok(released)
+        let mut first_err: Option<StoreError> = None;
+        for seg in segs {
+            for file in [&seg.body, &seg.idx] {
+                match file.trim_prealloc() {
+                    Ok(n) => *released = released.saturating_add(n),
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+        first_err.map_or(Ok(()), Err)
     }
 
     /// Keep the first `keep` pairs and unlink the rest.

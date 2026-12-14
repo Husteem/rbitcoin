@@ -863,4 +863,27 @@ fn flush_for_shutdown_and_tip_trim_release_side_index_prealloc() {
     assert!(std::fs::metadata(&bf_body).unwrap().len() < 64 * 1024);
     assert_eq!(q_arc.filter_index_next(), Some(4));
     assert_eq!(q_arc.tweak_index_next(), Some(4));
+
+    // Poisoning sp_tweaks must not prevent trimming/tightening block_filters
+    // or invalidating datadir_bytes_cache.
+    q_arc.block_filters.get().unwrap().read().segs[0]
+        .body
+        .ensure_capacity_grow(four)
+        .unwrap();
+    *q_arc.store().datadir_bytes_cache.lock().unwrap() = Some((Instant::now(), 999));
+    q_arc
+        .sp_tweaks
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .inner
+        .lock()
+        .unwrap()
+        .segs[0]
+        .body
+        .poison();
+    assert!(q_arc.trim_prealloc_for_tip(true).is_err());
+    assert!(std::fs::metadata(&bf_body).unwrap().len() < 64 * 1024);
+    assert!(q_arc.store().datadir_bytes_cache.lock().unwrap().is_none());
 }

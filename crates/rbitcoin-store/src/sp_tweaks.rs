@@ -366,7 +366,10 @@ impl SpTweaksTable {
     pub fn trim_prealloc(&self, tighten_slab: bool) -> Result<u64, StoreError> {
         let inner = self.lock();
         Self::refuse_after_failed_put(&inner)?;
-        self.dirs.trim_prealloc(&inner.segs, tighten_slab)
+        let mut released = 0u64;
+        self.dirs
+            .trim_prealloc(&inner.segs, tighten_slab, &mut released)?;
+        Ok(released)
     }
 
     #[doc(hidden)]

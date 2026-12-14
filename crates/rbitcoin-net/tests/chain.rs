@@ -8428,6 +8428,7 @@ fn held_body_has_a_header_row_and_a_held_orphan_does_not() {
 #[test]
 fn trim_prealloc_for_tip_waits_for_connect_lock_and_tightens_store() {
     let (dir, hub) = tmp_hub();
+    let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     let four = 4 * 1024 * 1024u64;
     hub.query
@@ -8444,9 +8445,31 @@ fn trim_prealloc_for_tip_waits_for_connect_lock_and_tightens_store() {
         .ensure_capacity_grow(four)
         .unwrap();
 
-    let released = hub.trim_prealloc_for_tip(true).unwrap();
+    let store_dir = dir.path().to_path_buf();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_bg = std::sync::Arc::clone(&done);
+    let hub_bg = std::sync::Arc::clone(&hub);
+    let guard = hub.connect_lock.lock().unwrap();
+    let worker = std::thread::spawn(move || {
+        let released = hub_bg.trim_prealloc_for_tip(true).unwrap();
+        done_bg.store(true, std::sync::atomic::Ordering::Release);
+        released
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(
+        !done.load(std::sync::atomic::Ordering::Acquire),
+        "trim_prealloc_for_tip completed while connect_lock was held"
+    );
+    assert_eq!(
+        std::fs::metadata(store_dir.join("txout.body"))
+            .unwrap()
+            .len(),
+        four
+    );
+    drop(guard);
+
+    let released = worker.join().unwrap();
     assert!(released > 7 * 1024 * 1024, "released={released}");
-    let store_dir = dir.path();
     assert!(
         std::fs::metadata(store_dir.join("txout.body"))
             .unwrap()
@@ -8471,5 +8494,50 @@ fn trim_prealloc_for_tip_waits_for_connect_lock_and_tightens_store() {
             .unwrap()
             .len(),
         four + (1 << 20)
+    );
+}
+
+#[test]
+fn flush_for_shutdown_waits_for_connect_lock() {
+    let (dir, hub) = tmp_hub();
+    let hub = std::sync::Arc::new(hub);
+    hub.ensure_genesis().unwrap();
+    let four = 4 * 1024 * 1024u64;
+    hub.query
+        .store()
+        .txs
+        .body
+        .body
+        .ensure_capacity_grow(four)
+        .unwrap();
+
+    let store_dir = dir.path().to_path_buf();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_bg = std::sync::Arc::clone(&done);
+    let hub_bg = std::sync::Arc::clone(&hub);
+    let guard = hub.connect_lock.lock().unwrap();
+    let worker = std::thread::spawn(move || {
+        hub_bg.flush_for_shutdown().unwrap();
+        done_bg.store(true, std::sync::atomic::Ordering::Release);
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(
+        !done.load(std::sync::atomic::Ordering::Acquire),
+        "flush_for_shutdown completed while connect_lock was held"
+    );
+    assert_eq!(
+        std::fs::metadata(store_dir.join("txout.body"))
+            .unwrap()
+            .len(),
+        four
+    );
+    drop(guard);
+
+    worker.join().unwrap();
+    assert!(
+        std::fs::metadata(store_dir.join("txout.body"))
+            .unwrap()
+            .len()
+            < 64 * 1024
     );
 }

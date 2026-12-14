@@ -795,7 +795,9 @@ pub fn io_loop(
     let mut cursor: Option<u32> = None;
     let mut pass: Option<Pass> = None;
     let mut live = IndexStages::default();
+    const MAX_TRIM_RETRIES: u8 = 3;
     let mut trimmed = false;
+    let mut trim_failures = 0u8;
     while !stop.load(Ordering::Relaxed) {
         if resync.swap(false, Ordering::AcqRel) {
             cursor = None;
@@ -805,13 +807,19 @@ pub fn io_loop(
         if let Some(t) = target {
             if !trimmed {
                 if next_needed(query).is_some_and(|n| n > t) {
-                    trimmed = true;
                     match query.trim_side_indexes_prealloc(true) {
-                        Ok(0) => {}
+                        Ok(0) => trimmed = true,
                         Ok(bytes) => {
+                            trimmed = true;
                             rbitcoin_log::info!("index: prealloc trim released={bytes} B");
                         }
-                        Err(e) => rbitcoin_log::warn!("index: prealloc trim skipped: {e}"),
+                        Err(e) => {
+                            trim_failures = trim_failures.saturating_add(1);
+                            if trim_failures >= MAX_TRIM_RETRIES {
+                                trimmed = true;
+                            }
+                            rbitcoin_log::warn!("index: prealloc trim skipped: {e}");
+                        }
                     }
                 }
             }
