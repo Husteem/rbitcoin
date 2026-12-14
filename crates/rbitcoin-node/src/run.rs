@@ -2105,11 +2105,13 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     let hub = std::sync::Arc::clone(&node.hub);
     node.shutdown().await;
     let p2p_stop = lap();
-    // In-flight tip accepts hold the hub. Drain them before the store flush.
+    // Close the chain to new tip connects and drain every running or queued
+    // tip-accept job via a FIFO barrier before the final spend checkpoint and
+    // store flush.
     let idle_hub = std::sync::Arc::clone(&hub);
     let idle = tokio::task::spawn_blocking(move || {
         let _g = BlockingRegion::enter();
-        idle_hub.wait_tip_accept_idle();
+        idle_hub.drain_tip_accept_for_shutdown();
     })
     .await;
     // The flush still holds `connect_lock` and `tip_commit`.

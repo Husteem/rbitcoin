@@ -787,41 +787,80 @@ fn into_arc_shares_one_hub() {
 }
 
 #[test]
-fn wait_tip_accept_idle_blocks_until_the_job_finishes() {
+fn drain_tip_accept_for_shutdown_drains_running_and_queued_jobs_and_rejects_late_connects() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
 
     let (_dir, hub) = tmp_hub();
-    let (started_tx, started_rx) = mpsc::sync_channel(1);
-    let (release_tx, release_rx) = mpsc::sync_channel(1);
-    let worker = thread::spawn(move || {
+    let hub = Arc::new(hub);
+    let (j1_started_tx, j1_started_rx) = mpsc::sync_channel(1);
+    let (j1_release_tx, j1_release_rx) = mpsc::sync_channel(1);
+    let (j2_started_tx, j2_started_rx) = mpsc::sync_channel(1);
+    let (j2_release_tx, j2_release_rx) = mpsc::sync_channel(1);
+    let j2_done = Arc::new(AtomicBool::new(false));
+    let j2_done_bg = Arc::clone(&j2_done);
+
+    let w1 = thread::spawn(move || {
         rbitcoin_net::tip_accept::run_on_tip_accept(move || {
-            started_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
+            j1_started_tx.send(()).unwrap();
+            j1_release_rx.recv().unwrap();
         });
     });
-    started_rx.recv().unwrap();
+    j1_started_rx.recv().unwrap();
+
+    // Enqueue a second job synchronously into the FIFO queue behind job 1 before
+    // shutdown drains the lane. It does not call `begin_job`, so `wait_idle`
+    // alone would miss it; only the FIFO barrier waits for it to finish.
+    rbitcoin_net::tip_accept::try_enqueue(Box::new(move || {
+        j2_started_tx.send(()).unwrap();
+        j2_release_rx.recv().unwrap();
+        j2_done_bg.store(true, Ordering::Release);
+    }))
+    .expect("enqueue job 2 behind job 1");
     let seen = rbitcoin_net::tip_accept::subscribe_wait_seen();
     let (id_tx, id_rx) = mpsc::channel();
+    let hub_drain = Arc::clone(&hub);
     let waiter = thread::spawn(move || {
         id_tx.send(thread::current().id()).unwrap();
-        hub.wait_tip_accept_idle();
+        hub_drain.drain_tip_accept_for_shutdown();
     });
     let id = id_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("waiter started");
     assert!(
         rbitcoin_net::tip_accept::wait_seen_from(&seen, id, Duration::from_secs(2)),
-        "wait_tip_accept_idle did not observe the running job"
+        "drain_tip_accept_for_shutdown did not observe the running job"
     );
     assert!(
         !waiter.is_finished(),
-        "wait_tip_accept_idle returned while a tip-accept job was running"
+        "drain_tip_accept_for_shutdown returned while job 1 was running"
     );
-    release_tx.send(()).unwrap();
-    waiter.join().expect("wait");
-    worker.join().expect("job");
+
+    // Release job 1; job 2 starts and must still block the FIFO drain barrier.
+    j1_release_tx.send(()).unwrap();
+    j2_started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("queued job 2 started");
+    assert!(
+        !waiter.is_finished(),
+        "drain_tip_accept_for_shutdown returned before queued job 2 finished"
+    );
+
+    j2_release_tx.send(()).unwrap();
+    waiter.join().expect("drain");
+    assert!(
+        j2_done.load(Ordering::Acquire),
+        "drain_tip_accept_for_shutdown returned before job 2 completed"
+    );
+    w1.join().expect("job 1");
+
+    // Subsequent connects are rejected once shutdown has closed the chain.
+    assert!(matches!(
+        hub.ensure_genesis_inner(),
+        Err(NetError::Cancelled)
+    ));
 }
 
 fn attach_mp(dir: &std::path::Path, hub: &ChainHub) -> Arc<rbitcoin_net::tx_relay::MempoolHub> {
@@ -8455,7 +8494,14 @@ fn trim_prealloc_for_tip_waits_for_connect_lock_and_tightens_store() {
         done_bg.store(true, std::sync::atomic::Ordering::Release);
         released
     });
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while hub.connect_lock_waiters_for_tests() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "trim_prealloc_for_tip did not contend on connect_lock"
+        );
+        std::thread::yield_now();
+    }
     assert!(
         !done.load(std::sync::atomic::Ordering::Acquire),
         "trim_prealloc_for_tip completed while connect_lock was held"
@@ -8520,7 +8566,14 @@ fn flush_for_shutdown_waits_for_connect_lock() {
         hub_bg.flush_for_shutdown().unwrap();
         done_bg.store(true, std::sync::atomic::Ordering::Release);
     });
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while hub.connect_lock_waiters_for_tests() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "flush_for_shutdown did not contend on connect_lock"
+        );
+        std::thread::yield_now();
+    }
     assert!(
         !done.load(std::sync::atomic::Ordering::Acquire),
         "flush_for_shutdown completed while connect_lock was held"
@@ -8540,4 +8593,8 @@ fn flush_for_shutdown_waits_for_connect_lock() {
             .len()
             < 64 * 1024
     );
+    assert!(matches!(
+        hub.ensure_genesis_inner(),
+        Err(NetError::Cancelled)
+    ));
 }

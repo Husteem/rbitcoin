@@ -781,6 +781,42 @@ pub struct IoHooks<B, F> {
     pub on_filters_caught_up: F,
 }
 
+/// Bounded-retry state for the one-shot side-index prealloc trim on catch-up.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct CatchUpTrim {
+    done: bool,
+    failures: u8,
+}
+
+impl CatchUpTrim {
+    pub const MAX_RETRIES: u8 = 3;
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    pub fn step(&mut self, attempt: impl FnOnce() -> Result<u64, crate::QueryError>) {
+        if self.done {
+            return;
+        }
+        match attempt() {
+            Ok(0) => self.done = true,
+            Ok(bytes) => {
+                self.done = true;
+                rbitcoin_log::info!("index: prealloc trim released={bytes} B");
+            }
+            Err(e) => {
+                self.failures = self.failures.saturating_add(1);
+                if self.failures >= Self::MAX_RETRIES {
+                    self.done = true;
+                }
+                rbitcoin_log::warn!("index: prealloc trim skipped: {e}");
+            }
+        }
+    }
+}
+
 #[doc(hidden)]
 pub fn io_loop(
     query: &Query,
@@ -795,9 +831,7 @@ pub fn io_loop(
     let mut cursor: Option<u32> = None;
     let mut pass: Option<Pass> = None;
     let mut live = IndexStages::default();
-    const MAX_TRIM_RETRIES: u8 = 3;
-    let mut trimmed = false;
-    let mut trim_failures = 0u8;
+    let mut trim = CatchUpTrim::default();
     while !stop.load(Ordering::Relaxed) {
         if resync.swap(false, Ordering::AcqRel) {
             cursor = None;
@@ -805,22 +839,9 @@ pub fn io_loop(
         let target = query.index_target();
         live.observe(query, target, true, true);
         if let Some(t) = target {
-            if !trimmed {
+            if !trim.is_done() {
                 if next_needed(query).is_some_and(|n| n > t) {
-                    match query.trim_side_indexes_prealloc(true) {
-                        Ok(0) => trimmed = true,
-                        Ok(bytes) => {
-                            trimmed = true;
-                            rbitcoin_log::info!("index: prealloc trim released={bytes} B");
-                        }
-                        Err(e) => {
-                            trim_failures = trim_failures.saturating_add(1);
-                            if trim_failures >= MAX_TRIM_RETRIES {
-                                trimmed = true;
-                            }
-                            rbitcoin_log::warn!("index: prealloc trim skipped: {e}");
-                        }
-                    }
+                    trim.step(|| query.trim_side_indexes_prealloc(true));
                 }
             }
         }

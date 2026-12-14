@@ -887,3 +887,40 @@ fn flush_for_shutdown_and_tip_trim_release_side_index_prealloc() {
     assert!(std::fs::metadata(&bf_body).unwrap().len() < 64 * 1024);
     assert!(q_arc.store().datadir_bytes_cache.lock().unwrap().is_none());
 }
+
+#[test]
+fn catch_up_trim_retries_transient_failure_and_bounds_persistent_failure() {
+    use rbitcoin_query::index_writebehind::CatchUpTrim;
+    use rbitcoin_store::error::StoreError;
+
+    // Transient failure retries and marks done once a later attempt succeeds.
+    let mut transient = CatchUpTrim::default();
+    let mut calls = 0u8;
+    transient.step(|| {
+        calls += 1;
+        Err(StoreError::Rejected("transient"))
+    });
+    assert!(!transient.is_done());
+    transient.step(|| {
+        calls += 1;
+        Ok(4096)
+    });
+    assert!(transient.is_done());
+    transient.step(|| {
+        calls += 1;
+        Ok(0)
+    });
+    assert_eq!(calls, 2);
+
+    // Persistent failure stops retrying after CatchUpTrim::MAX_RETRIES attempts.
+    let mut persistent = CatchUpTrim::default();
+    let mut err_calls = 0u8;
+    for attempt in 1..=5u8 {
+        persistent.step(|| {
+            err_calls += 1;
+            Err(StoreError::Rejected("persistent"))
+        });
+        assert_eq!(persistent.is_done(), attempt >= CatchUpTrim::MAX_RETRIES);
+    }
+    assert_eq!(err_calls, CatchUpTrim::MAX_RETRIES);
+}
