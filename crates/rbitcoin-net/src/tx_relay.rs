@@ -2372,6 +2372,12 @@ impl MempoolHub {
     /// whose script no scripthash view lists
     /// ([`rbitcoin_query::scripthash::electrs_skips_script`]) gets none. Any
     /// other read error is returned.
+    ///
+    /// After a power loss `tx.head` can miss a connected create that
+    /// `txid.body` still holds. A txid the head lookup misses is read from
+    /// the unsynced head tail of `txid.body`, as [`Self::chain_create_fks`]
+    /// reads it, so the index keeps the spend of such a parent. That scan
+    /// runs once per call, and only when a lookup missed.
     #[doc(hidden)]
     pub fn batch_fill_script_hashes(
         &self,
@@ -2390,9 +2396,22 @@ impl MempoolHub {
                 .push(op.vout);
         }
         let txids: Vec<[u8; 32]> = by_txid.keys().copied().collect();
-        let hits = self.query.store().get_fk_by_txid_batch(&txids)?;
-        for (tid, row) in hits {
-            let Some((fk, _pair)) = row else { continue };
+        let store = self.query.store();
+        // Read before the head read, so it bounds what that read probed.
+        let unsynced_from = store.head_unsynced_first_fk();
+        let mut hits: Vec<([u8; 32], Fk)> = Vec::with_capacity(txids.len());
+        let mut lost: Vec<[u8; 32]> = Vec::new();
+        for (tid, row) in store.get_fk_by_txid_batch(&txids)? {
+            match row {
+                Some((fk, _pair)) => hits.push((tid, fk)),
+                None => lost.push(tid),
+            }
+        }
+        if !lost.is_empty() {
+            lost.sort_unstable();
+            hits.extend(store.connected_in_unsynced_head(unsynced_from, &lost, || false)?);
+        }
+        for (tid, fk) in hits {
             let Some(vouts) = by_txid.get(&tid) else {
                 continue;
             };
