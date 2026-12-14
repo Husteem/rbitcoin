@@ -770,8 +770,9 @@ pub struct Query {
     /// Scripthash posting-list loads. Debug builds only.
     #[cfg(debug_assertions)]
     pub sh_posting_loads: AtomicU64,
-    /// Most outputs one scripthash create decode held at once
-    /// ([`Self::expand_create_fks_wave`]). Debug builds only.
+    /// Most outputs one scripthash create decode held at once: the join
+    /// expansion ([`Self::expand_create_fks_wave`]) and the body decode of a
+    /// newest-first page. Debug builds only.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub sh_decode_wave_peak: AtomicU64,
