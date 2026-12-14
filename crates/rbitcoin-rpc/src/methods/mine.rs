@@ -1315,11 +1315,7 @@ pub fn getmininginfo(ctx: &RpcContext) -> Result<Value, Value> {
         // idle lane means nothing is reorging, and the next sample can start.
         wait_chain_tip(ctx);
     };
-    let pooledtx = ctx
-        .mempool
-        .as_ref()
-        .map(|m| m.list_live_meta().len())
-        .unwrap_or(0);
+    let pooledtx = ctx.mempool.as_ref().map_or(0, |m| m.live_count());
     let work = |bits: u32| {
         let target = bitcoin::Target::from_compact(bitcoin::CompactTarget::from_consensus(bits));
         (

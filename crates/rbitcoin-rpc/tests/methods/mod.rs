@@ -1843,6 +1843,7 @@ fn cluster_entries_beat(ctx: &RpcContext, mp: &MempoolHub, coinbase: Txid) -> (T
     let verbose = dispatch(ctx, "getrawmempool", vec![json!(true)]).unwrap();
     assert_eq!(verbose[&parent_hex], parent_entry);
     assert_eq!(verbose[&child_hex], child_entry);
+    let _ = mp.sample_reset_perf();
     let ancestors = dispatch(
         ctx,
         "getmempoolancestors",
@@ -1850,6 +1851,14 @@ fn cluster_entries_beat(ctx: &RpcContext, mp: &MempoolHub, coinbase: Txid) -> (T
     )
     .unwrap();
     assert_eq!(ancestors[&parent_hex], parent_entry);
+    let descendants = dispatch(
+        ctx,
+        "getmempooldescendants",
+        vec![json!(parent_hex), json!(true)],
+    )
+    .unwrap();
+    assert_eq!(descendants[&child_hex], child_entry);
+    assert_eq!(mp.sample_reset_perf().list_live_meta, 0);
     (parent.compute_txid(), child_hex)
 }
 
@@ -8799,7 +8808,11 @@ fn getmininginfo_reports_the_last_assembled_block() {
     let weight = 8_000 + spend.weight().to_wu();
 
     dispatch(&ctx, "getblocktemplate", vec![json!({"rules": ["segwit"]})]).unwrap();
+    let mp = ctx.mempool.as_ref().unwrap();
+    let _ = mp.sample_reset_perf();
     let info = dispatch(&ctx, "getmininginfo", vec![]).unwrap();
+    assert_eq!(info["pooledtx"], 1);
+    assert_eq!(mp.sample_reset_perf().list_live_meta, 0);
     assert_eq!(info["currentblockweight"], weight, "{info}");
     assert_eq!(info["currentblocktx"], 1, "{info}");
 

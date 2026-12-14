@@ -1562,13 +1562,12 @@ pub fn mempool_relatives(
             .collect();
         return Ok(json!(hexes));
     }
-    let live = mp.list_live_meta();
     let mut map = serde_json::Map::new();
     for id in ids {
-        if let Some((_, fee, weight)) = live.iter().find(|(t, _, _)| *t == id) {
+        if let Some((fee, weight)) = mp.get_live_meta(&id) {
             map.insert(
                 hash_hex_display(&id.to_byte_array()),
-                mempool_graph_json(mp, &id, *fee, *weight),
+                mempool_graph_json(mp, &id, fee, weight),
             );
         }
     }
