@@ -1009,35 +1009,39 @@ impl Query {
         Ok(())
     }
 
-    /// Expand `fks` for an unpaged read in waves of at most [`SH_JOIN_WAVE`]
-    /// creates and [`SH_JOIN_WAVE_OUTPUTS`] decoded outputs, counting the
-    /// outputs that pay the script after each wave
-    /// ([`Self::count_unpaged_outputs`]). The refusal comes before the next
-    /// wave is decoded, so a refused read holds at most one wave past the cap.
-    fn expand_creates_counted<'q>(
-        &'q self,
-        scripthash: &[u8; 32],
-        fks: &[Fk],
-        need: ShJoinNeed,
-        counted: &mut UnpagedOutputs<'q>,
-    ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
-        // `n_out` per create is in create.loc metadata, read without decoding
-        // the transaction. A create's whole output body decodes in one
-        // `expand_create_fks_wave`, so a single create with a large `n_out`
-        // would hold that many decoded outputs at once however few pay the
-        // script. Refuse before decoding a create whose `n_out` alone exceeds
-        // the cap, and bound each wave's decode to the cap, so the outputs
-        // held while decoding stay under `--max-sh-creates`, not relay policy.
-        let decode_cap = if MAX_SH_CREATES_LIFTED.with(std::cell::Cell::get) {
+    /// Outputs one unpaged decode wave may hold: [`SH_JOIN_WAVE_OUTPUTS`],
+    /// further bounded by `--max-sh-creates` when a cap applies. A lifted
+    /// ([`MaxShCreatesLifted`]) or unset cap leaves only the wave ceiling, so
+    /// an uncapped read still decodes in output-bounded waves.
+    fn sh_join_wave_budget(&self) -> u64 {
+        let cap = if MAX_SH_CREATES_LIFTED.with(std::cell::Cell::get) {
             0
         } else {
             self.max_sh_creates()
         };
-        let wave_budget = if decode_cap > 0 {
-            SH_JOIN_WAVE_OUTPUTS.min(u64::from(decode_cap))
+        if cap > 0 {
+            SH_JOIN_WAVE_OUTPUTS.min(u64::from(cap))
         } else {
             SH_JOIN_WAVE_OUTPUTS
-        };
+        }
+    }
+
+    /// Expand `fks`, decoding at most [`SH_JOIN_WAVE`] creates and
+    /// [`Self::sh_join_wave_budget`] outputs per
+    /// [`Self::expand_create_fks_wave`] call. A create's `n_out` is read from
+    /// `create.loc` metadata without decoding the body; a create whose
+    /// `n_out` alone exceeds the budget is a wave of its own (its whole
+    /// output body decodes at once). `inspect` runs per create before its
+    /// wave is decoded; `on_wave` runs after each decoded wave.
+    fn expand_create_fks_waved(
+        &self,
+        scripthash: &[u8; 32],
+        fks: &[Fk],
+        need: ShJoinNeed,
+        mut inspect: impl FnMut(u64) -> Result<(), QueryError>,
+        mut on_wave: impl FnMut(&[ScriptHashOutpoint]) -> Result<(), QueryError>,
+    ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
+        let wave_budget = self.sh_join_wave_budget();
         let mut creates = Vec::new();
         for chunk in fks.chunks(SH_JOIN_WAVE) {
             let locs = self.store.tx_create_loc_range_batch(chunk)?;
@@ -1048,15 +1052,10 @@ impl Query {
             let mut decoded = 0u64;
             for (i, loc) in locs.iter().enumerate() {
                 let n_out = loc.map_or(1, |l| u64::from(l.n_out));
-                if decode_cap > 0 && n_out > u64::from(decode_cap) {
-                    return Err(StoreError::ShOutputsCap {
-                        outputs: u32::try_from(n_out).unwrap_or(u32::MAX),
-                        cap: decode_cap,
-                    });
-                }
+                inspect(n_out)?;
                 if i > start && decoded.saturating_add(n_out) > wave_budget {
                     let wave = self.expand_create_fks_wave(scripthash, &chunk[start..i], need)?;
-                    self.count_unpaged_outputs(counted, wave.len())?;
+                    on_wave(&wave)?;
                     creates.extend(wave);
                     start = i;
                     decoded = 0;
@@ -1064,10 +1063,65 @@ impl Query {
                 decoded = decoded.saturating_add(n_out);
             }
             let wave = self.expand_create_fks_wave(scripthash, &chunk[start..], need)?;
-            self.count_unpaged_outputs(counted, wave.len())?;
+            on_wave(&wave)?;
             creates.extend(wave);
         }
         Ok(creates)
+    }
+
+    /// Decode `fks` in output-bounded waves ([`Self::expand_create_fks_waved`])
+    /// with no counting and no refusal, for a read that is served whatever
+    /// its outputs: a newest-first page no longer than its limit, and the
+    /// Esplora history walk ([`ShHistoryWalk`]). Only the refusal and the
+    /// heavy escalation are left out; the decode is bounded as the counted
+    /// read's is.
+    fn expand_create_fks_waved_uncounted(
+        &self,
+        scripthash: &[u8; 32],
+        fks: &[Fk],
+        need: ShJoinNeed,
+    ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
+        self.expand_create_fks_waved(scripthash, fks, need, |_| Ok(()), |_| Ok(()))
+    }
+
+    /// Expand `fks` for a counted unpaged read: decode in output-bounded
+    /// waves ([`Self::expand_create_fks_waved`]), refuse before decoding a
+    /// create whose `n_out` alone exceeds the cap, and after each wave count
+    /// the outputs paying the script ([`Self::count_unpaged_outputs`]). The
+    /// refusal comes before the next wave is decoded, so a refused read
+    /// holds at most one wave past the cap.
+    fn expand_creates_counted<'q>(
+        &'q self,
+        scripthash: &[u8; 32],
+        fks: &[Fk],
+        need: ShJoinNeed,
+        counted: &mut UnpagedOutputs<'q>,
+    ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
+        // A create's whole output body decodes in one `expand_create_fks_wave`
+        // call, so a single create with a large `n_out` would hold that many
+        // decoded outputs at once however few pay the script. Refuse before
+        // decoding a create whose `n_out` alone exceeds the cap, so the
+        // outputs held while decoding stay under `--max-sh-creates`.
+        let decode_cap = if MAX_SH_CREATES_LIFTED.with(std::cell::Cell::get) {
+            0
+        } else {
+            self.max_sh_creates()
+        };
+        self.expand_create_fks_waved(
+            scripthash,
+            fks,
+            need,
+            |n_out| {
+                if decode_cap > 0 && n_out > u64::from(decode_cap) {
+                    return Err(StoreError::ShOutputsCap {
+                        outputs: u32::try_from(n_out).unwrap_or(u32::MAX),
+                        cap: decode_cap,
+                    });
+                }
+                Ok(())
+            },
+            |wave| self.count_unpaged_outputs(counted, wave.len()),
+        )
     }
 
     /// The node's single heavy turn when `creates` is above
@@ -1869,11 +1923,7 @@ impl Query {
         let outs = if admitted.is_some() {
             self.expand_creates_counted(scripthash, &fks, need, &mut counted)?
         } else {
-            let mut outs = Vec::new();
-            for wave in fks.chunks(SH_JOIN_WAVE) {
-                outs.extend(self.expand_create_fks_wave(scripthash, wave, need)?);
-            }
-            outs
+            self.expand_create_fks_waved_uncounted(scripthash, &fks, need)?
         };
         let mut hits = Vec::new();
         for row in self.join_spends_wave(&outs, need, view)? {
@@ -2784,7 +2834,11 @@ impl ShHistoryWalk {
         self.next = end;
         let frontier = creates.get(end).map(|(h, _)| *h);
         self.creates = Some(creates);
-        let created = q.expand_create_fks_wave(&self.scripthash, &fks, ShJoinNeed::HISTORY)?;
+        // One step's creates decode in output-bounded waves, so a step holds
+        // at most the wave budget of decoded outputs at once however many
+        // outputs each create carries.
+        let created =
+            q.expand_create_fks_waved_uncounted(&self.scripthash, &fks, ShJoinNeed::HISTORY)?;
         for rec in q.join_spends_wave(&created, ShJoinNeed::HISTORY, &self.view)? {
             self.held
                 .insert((rec.out.create_height, rec.out.txid), rec.out.create_tx_fk);
