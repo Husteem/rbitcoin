@@ -8508,13 +8508,16 @@ fn trim_prealloc_for_tip_waits_for_connect_lock_and_tightens_store() {
         done_bg.store(true, std::sync::atomic::Ordering::Release);
         released
     });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while hub.connect_lock_waiters_for_tests() == 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "trim_prealloc_for_tip did not contend on connect_lock"
-        );
-        std::thread::yield_now();
+    #[cfg(debug_assertions)]
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while hub.connect_lock_waiters_for_tests() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "trim_prealloc_for_tip did not contend on connect_lock"
+            );
+            std::thread::yield_now();
+        }
     }
     assert!(
         !done.load(std::sync::atomic::Ordering::Acquire),
@@ -8580,13 +8583,16 @@ fn flush_for_shutdown_waits_for_connect_lock() {
         hub_bg.flush_for_shutdown().unwrap();
         done_bg.store(true, std::sync::atomic::Ordering::Release);
     });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while hub.connect_lock_waiters_for_tests() == 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "flush_for_shutdown did not contend on connect_lock"
-        );
-        std::thread::yield_now();
+    #[cfg(debug_assertions)]
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while hub.connect_lock_waiters_for_tests() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "flush_for_shutdown did not contend on connect_lock"
+            );
+            std::thread::yield_now();
+        }
     }
     assert!(
         !done.load(std::sync::atomic::Ordering::Acquire),
