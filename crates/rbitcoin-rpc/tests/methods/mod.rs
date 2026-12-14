@@ -8797,6 +8797,30 @@ fn getmininginfo_gives_up_on_a_chain_that_keeps_reorging() {
     assert_eq!(samples.load(Ordering::Relaxed), 8, "{err}");
 }
 
+#[test]
+fn getblocktemplate_depends_lists_one_based_positions_in_input_order() {
+    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+    let each = (generated_coinbase_value(&ctx, 1) - 1_000) / 2;
+    let root = parent_paying(&ctx, 1, each, true_spk(), true_spk());
+    let root_id = root.compute_txid();
+    let mut parent = spend_outpoints(&[(root_id, 0)], (each - 1_000) / 2);
+    parent.output.push(parent.output[0].clone());
+    let parent_id = parent.compute_txid();
+    let child = spend_outpoints(
+        &[(parent_id, 0), (root_id, 1), (parent_id, 1)],
+        2 * each - 2_000,
+    );
+    for tx in [&root, &parent, &child] {
+        send_tx(&ctx, tx);
+    }
+
+    let tmpl = dispatch(&ctx, "getblocktemplate", vec![json!({"rules": ["segwit"]})]).unwrap();
+    let txs = &tmpl["transactions"];
+    assert_eq!(txs[0]["depends"], json!([]));
+    assert_eq!(txs[1]["depends"], json!([1]));
+    assert_eq!(txs[2]["depends"], json!([2, 1, 2]));
+}
+
 /// Core `BlockAssembler::m_last_block_weight` / `m_last_block_num_txs`: the
 /// reserved 8000 plus the selected transactions of the last block a template
 /// or `generate` assembled.
