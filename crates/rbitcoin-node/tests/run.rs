@@ -2321,7 +2321,12 @@ fn a_failed_store_flush_at_exit_is_the_exit_error() {
     std::fs::remove_file(q.store().path().join("seqsigwit.keep/0.ssw")).unwrap();
 
     let shutdown = Shutdown::new();
-    flush_store_for_exit(&q, &shutdown);
+    let hub = rbitcoin_net::ChainHub::new(
+        q,
+        rbitcoin_consensus::ChainParams::regtest(),
+        rbitcoin_consensus::Milestone::NONE,
+    );
+    flush_store_for_exit(&hub, &shutdown);
     assert!(shutdown.result().is_err(), "a failed store flush exited 0");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -4979,4 +4984,31 @@ async fn sigterm_ends_deferred_wallet_i2p_forward() {
         status.success(),
         "SIGTERM during deferred wallet I2P forward must exit cleanly: {status}"
     );
+}
+
+#[test]
+fn trim_prealloc_at_tip_releases_slab_headroom() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("node-tip-trim").unwrap();
+    let q = Query::open_or_create_tiny(dir.path().join("store")).unwrap();
+    let hub = rbitcoin_net::ChainHub::new(
+        q,
+        rbitcoin_consensus::ChainParams::regtest(),
+        rbitcoin_consensus::Milestone::NONE,
+    );
+    hub.ensure_genesis().unwrap();
+    let four = 4 * 1024 * 1024u64;
+    hub.query
+        .store()
+        .txs
+        .body
+        .body
+        .ensure_capacity_grow(four)
+        .unwrap();
+    trim_prealloc_at_tip(&hub, true);
+    let len = std::fs::metadata(dir.path().join("store/txout.body"))
+        .unwrap()
+        .len();
+    assert!(len < 64 * 1024, "txout.body not trimmed: {len}");
+    // Second call with nothing to trim is a no-op.
+    trim_prealloc_at_tip(&hub, true);
 }

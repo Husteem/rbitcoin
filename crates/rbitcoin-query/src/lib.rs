@@ -3424,7 +3424,78 @@ impl Query {
         let flushed = self.store.flush_for_shutdown(sealable.is_ok());
         sealable?;
         pins?;
-        flushed
+        flushed?;
+        match self.trim_side_indexes_prealloc(false) {
+            Ok(0) => {}
+            Ok(bytes) => rbitcoin_log::info!(
+                "store: shutdown flush — side-index prealloc trim released={bytes} B"
+            ),
+            Err(e) => {
+                rbitcoin_log::warn!(
+                    "store: shutdown flush — side-index prealloc trim skipped: {e}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn trim_side_indexes_prealloc(&self, tighten_slab: bool) -> Result<u64, QueryError> {
+        let mut released = 0u64;
+        let mut first_err: Option<QueryError> = None;
+        {
+            let guard = self.sp_tweaks.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = guard.as_ref() {
+                match t.trim_prealloc(tighten_slab) {
+                    Ok(n) => released = released.saturating_add(n),
+                    Err(e) => first_err = Some(e),
+                }
+            }
+        }
+        if let Some(bf) = self.block_filters.get() {
+            match bf.trim_prealloc(tighten_slab) {
+                Ok(n) => released = released.saturating_add(n),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if first_err.is_some() {
+            self.store.invalidate_datadir_bytes_cache();
+        } else if released > 0 {
+            self.store.invalidate_datadir_bytes_cache();
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(released),
+        }
+    }
+
+    /// Release excess preallocated tail on quiescent store tables at tip entry
+    /// and switch Slab tables to tight growth.
+    pub fn trim_prealloc_for_tip(&self, trim_side_indexes: bool) -> Result<u64, QueryError> {
+        let _commit = self.lock_tip_commit()?;
+        let mut released = 0u64;
+        let mut first_err: Option<QueryError> = None;
+        match self.store.trim_prealloc(true) {
+            Ok(n) => released = released.saturating_add(n),
+            Err(e) => first_err = Some(e),
+        }
+        if trim_side_indexes {
+            match self.trim_side_indexes_prealloc(true) {
+                Ok(n) => released = released.saturating_add(n),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(released),
+        }
     }
 }
 
