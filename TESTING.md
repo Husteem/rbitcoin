@@ -901,11 +901,11 @@ With no hub, `estimatefee` is `-1.0`, the histogram is empty, and Cake `tweaks.s
 
 Relay-off leftover is confirmed, not a second mempool UTXO.
 With hub attached, `transaction.broadcast` of non-hex and consensus-invalid rejects (not hang / not admit).
-Same pad: confirmed `outpoint.get_status` (tip height, no `spending_txid`).
+Same pad: confirmed `outpoint.get_status` (`funder_height`, `spender_txhash`, and the spending block as `spender_height`); a vout past the outputs is `{}`.
 
 `broadcast_package` invalid hex / verbose reject / verbose success / non-verbose `{"success": true}`.
 A non-verbose refusal is `{"success": false, "errors": [...]}` naming the member that failed, and a refused package leaves no member in the pool.
-Mempool-spent outpoint is `height=0` with `spending_txid`.
+Mempool-spent outpoint is `spender_height` 0 with `spender_txhash`.
 Mempool verbose `transaction.get` is `confirmations=0` with no `time`/`blocktime`/`blockhash`.
 
 ### `electrum_and_esplora_asof_hides_later_spend`
