@@ -1180,7 +1180,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     if proxy_or_onion_without_trust(&config) {
         let _iso = rbitcoin_net::spawn_isolated_broadcast_loop(
             Arc::clone(&mempool),
-            config.listen.isolated_dialer(),
+            config.listen.isolated_proxies(),
             Arc::clone(node.peers.net_totals()),
             std::sync::Arc::clone(&shared_peers),
             node.magic(),

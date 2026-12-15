@@ -550,14 +550,20 @@ async fn connect_isolated_net_never_dials_direct() {
         port: 0,
     };
     let net_totals = rbitcoin_net::net_totals::NetTotals::new(Default::default());
-    let err = send_tx_isolated(&Dialer::Direct, &net_totals, onion, magic, tx.clone())
-        .await
-        .unwrap_err();
+    let err = send_tx_isolated(
+        &Dialer::Direct.into(),
+        &net_totals,
+        onion,
+        magic,
+        tx.clone(),
+    )
+    .await
+    .unwrap_err();
     assert!(
         err.to_string().contains("onion dial requires SOCKS"),
         "{err}"
     );
-    let err = send_tx_isolated(&Dialer::Direct, &net_totals, i2p, magic, tx)
+    let err = send_tx_isolated(&Dialer::Direct.into(), &net_totals, i2p, magic, tx)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("i2p dial requires SAM"), "{err}");
