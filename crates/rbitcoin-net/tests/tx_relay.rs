@@ -672,6 +672,57 @@ fn reorg_reaccept_unindex_drops_relay_and_records_adjusted_weight() {
     );
 }
 
+/// A disconnected block's cheap parent comes back before its paying child.
+/// Core `MaybeUpdateMempoolForReorg` bypasses the size limit and trims once,
+/// so the pair displaces cheaper residents and the parent is not lost first.
+#[test]
+fn reorg_reaccept_trims_after_the_whole_block() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let wu = spend_true(cbs[0], 0, spk.clone()).weight().to_wu();
+    let mp = tmp();
+    let hub = MempoolHub::open_with_weight(&mp, Arc::clone(&q), 2 * wu).unwrap();
+    hub.set_relay_enabled(true);
+    let unit = fee_at_least(wu, hub.lock_read().mempool_min_fee_sat_kvb());
+    let residents = [
+        spend_true(cbs[0], 10 * unit, spk.clone()),
+        spend_true(cbs[1], 20 * unit, spk.clone()),
+    ];
+    for tx in &residents {
+        assert!(hub.admit(tx).is_ok(), "resident fits");
+    }
+    let parent = spend_true(cbs[2], unit, spk);
+    let parent_out = OutPoint::new(parent.compute_txid(), 0);
+    let child = spend_vout(parent_out, parent.output[0].value.to_sat() - 100 * unit);
+    assert_eq!(hub.reorg_reaccept(&[parent.clone(), child.clone()]), 2);
+    assert!(hub.contains(&parent.compute_txid()));
+    assert!(hub.contains(&child.compute_txid()));
+    for tx in &residents {
+        assert!(!hub.contains(&tx.compute_txid()), "cheaper resident leaves");
+    }
+    assert!(hub.lock_read().graph.total_weight() <= 2 * wu);
+}
+
+/// The cheapest tx in a full pool is `mempool full`. It never entered the
+/// pool, so the resident stays and the block template does not change.
+#[test]
+fn full_pool_refuses_the_cheapest_tx_without_a_template_update() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let wu = spend_true(cbs[0], 0, spk.clone()).weight().to_wu();
+    let mp = tmp();
+    let hub = MempoolHub::open_with_weight(&mp, Arc::clone(&q), wu).unwrap();
+    hub.set_relay_enabled(true);
+    let unit = fee_at_least(wu, hub.lock_read().mempool_min_fee_sat_kvb());
+    let resident = spend_true(cbs[0], 10 * unit, spk.clone());
+    assert!(hub.admit(&resident).is_ok(), "resident fits");
+    let updates = hub.template_updates();
+    let err = hub.admit(&spend_true(cbs[1], unit, spk)).unwrap_err();
+    assert!(matches!(err, AcceptError::Policy("mempool full")), "{err}");
+    assert!(hub.contains(&resident.compute_txid()));
+    assert_eq!(hub.template_updates(), updates);
+}
+
 #[tokio::test]
 async fn unreturned_isolated_tx_is_sent_again_until_the_cap() {
     let (_store, _mp_dir, _q, cbs, hub) = pad_relay_hub(12);
