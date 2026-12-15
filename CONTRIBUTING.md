@@ -110,7 +110,10 @@ You can also run the script yourself before the first consensus test:
 
 Run it again after a pull that moves the pin. The tests only check that
 the tree exists, so an older checkout stays in use and can lack the rows
-a new test reads.
+a new test reads. The script force-checks-out the pin, which discards
+tracked edits in `third_party/bitcoin`: save them first. If
+`RBITCOIN_CORE_DATA` is set, the tests read that directory instead of
+`third_party/bitcoin`, so point it at a corpus from the new pin or unset it.
 
 ### Day-to-day commands
 
