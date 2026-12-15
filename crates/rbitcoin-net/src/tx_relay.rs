@@ -3695,7 +3695,7 @@ impl MempoolHub {
             &self.utxo_provider(),
             TxOrigin::Local,
             AcceptPath::PackageMember(admit),
-            &[],
+            0,
         )
     }
 
@@ -4017,7 +4017,7 @@ impl MempoolHub {
         utxo: &impl rbitcoin_mempool::UtxoProvider,
         origin: TxOrigin,
         path: AcceptPath,
-        announcers: &[u64],
+        taken_gen: u64,
     ) -> Result<AcceptResult, AcceptError> {
         let from = origin.peer();
         let t0 = Instant::now();
@@ -4070,10 +4070,10 @@ impl MempoolHub {
                     }
                     let parked = {
                         let mut g = self.lock_write();
-                        if announcers.is_empty() {
+                        if taken_gen == 0 {
                             g.park_orphan_from(tx, missing.clone(), from)
                         } else {
-                            g.park_announced(tx, missing.clone(), announcers)
+                            g.park_announced(tx, missing.clone(), taken_gen)
                         }
                     };
                     let us = t0.elapsed().as_micros() as u64;
@@ -4945,16 +4945,14 @@ impl MempoolHub {
                                         child.tx,
                                         TxOrigin::Relay(from),
                                         AcceptPath::Relay,
-                                        child.announcers,
+                                        gen,
                                         None,
                                     )
                                     .await;
                                 log_promote_failure(&txid, &wtxid, &result);
                                 let hub = Arc::clone(self);
-                                crate::reactor::off_pool(move || {
-                                    hub.forget_taken_orphan(wtxid, gen)
-                                })
-                                .await;
+                                crate::reactor::off_pool(move || hub.forget_taken_orphan(gen))
+                                    .await;
                             }
                         }
                     }
@@ -4989,12 +4987,10 @@ impl MempoolHub {
                 utxo,
                 TxOrigin::Relay(from),
                 AcceptPath::Relay,
-                &child.announcers,
+                child.taken_gen,
             );
             log_promote_failure(&child.tx.compute_txid(), &wtxid, &result);
-            // Admitted or rejected without a repark. A repark already consumed
-            // this generation. A newer take of the same wtxid keeps its own.
-            self.forget_taken_orphan(wtxid, child.taken_gen);
+            self.forget_taken_orphan(child.taken_gen);
             self.enqueue_noted_orphans(&mut queue);
         }
     }
@@ -5043,7 +5039,7 @@ impl MempoolHub {
         max_fee_sat_kvb: Option<u64>,
     ) -> Result<AcceptResult, AcceptError> {
         let result = self
-            .accept_with_utxo_async(tx, origin, AcceptPath::Relay, Vec::new(), max_fee_sat_kvb)
+            .accept_with_utxo_async(tx, origin, AcceptPath::Relay, 0, max_fee_sat_kvb)
             .await;
         if let (TxOrigin::Local, Ok(r)) = (origin, &result) {
             let txid = r.txid;
@@ -5178,7 +5174,7 @@ impl MempoolHub {
             tx,
             TxOrigin::Local,
             AcceptPath::PackageMember(admit),
-            Vec::new(),
+            0,
             None,
         )
         .await
@@ -5189,7 +5185,7 @@ impl MempoolHub {
         tx: Transaction,
         origin: TxOrigin,
         path: AcceptPath,
-        announcers: Vec<u64>,
+        taken_gen: u64,
         max_fee_sat_kvb: Option<u64>,
     ) -> Result<AcceptResult, AcceptError> {
         let from = origin.peer();
@@ -5222,7 +5218,7 @@ impl MempoolHub {
                         tx,
                         origin,
                         path,
-                        announcers,
+                        taken_gen,
                         e,
                         stages,
                         lock_us,
@@ -5337,7 +5333,7 @@ impl MempoolHub {
         tx: Transaction,
         origin: TxOrigin,
         path: AcceptPath,
-        announcers: Vec<u64>,
+        taken_gen: u64,
         e: AcceptError,
         stages: rbitcoin_mempool::AcceptStageUs,
         lock_us: u64,
@@ -5423,10 +5419,10 @@ impl MempoolHub {
             return crate::reactor::off_pool(move || {
                 let parked = {
                     let mut g = hub.lock_write();
-                    if announcers.is_empty() {
+                    if taken_gen == 0 {
                         g.park_orphan_from(&tx_p, missing_p, from)
                     } else {
-                        g.park_announced(&tx_p, missing_p, &announcers)
+                        g.park_announced(&tx_p, missing_p, taken_gen)
                     }
                 };
                 let us = t0.elapsed().as_micros() as u64;
@@ -6720,8 +6716,8 @@ impl MempoolHub {
         .await;
     }
 
-    fn forget_taken_orphan(&self, wtxid: Wtxid, gen: u64) {
-        let _ = self.orphan_write(|g| g.orphanage.forget_taken_gen(&wtxid, gen));
+    fn forget_taken_orphan(&self, gen: u64) {
+        let _ = self.orphan_write(|g| g.orphanage.forget_taken_gen(gen));
     }
 
     /// A busy pool on a Tokio worker hands the erase to `rbtc-off-pool`.

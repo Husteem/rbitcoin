@@ -2288,7 +2288,7 @@ fn commit_refuses_a_coin_spent_during_script_check() {
         hits: AtomicUsize::new(0),
     };
     let err = hub
-        .accept_with_utxo(&tx, &utxo, TxOrigin::Relay(None), AcceptPath::Relay, &[])
+        .accept_with_utxo(&tx, &utxo, TxOrigin::Relay(None), AcceptPath::Relay, 0)
         .unwrap_err();
     assert!(
         matches!(err, AcceptError::MissingPrevout(missing) if missing == op),
@@ -7540,6 +7540,67 @@ async fn package_admit_waits_on_the_store_budget() {
     let _ = std::fs::remove_dir_all(&store_dir);
 }
 
+/// `[parent, child]`. The child also spends a coin nobody has, so it is
+/// still an orphan after the parent is admitted.
+fn parent_and_two_parent_orphan(cb: Txid) -> (Transaction, Transaction) {
+    let parent = spend_true(cb, 10_000, ScriptBuf::from_bytes(vec![0x51]));
+    let mut child = spend_vout(
+        OutPoint::new(parent.compute_txid(), 0),
+        parent.output[0].value.to_sat() - 10_000,
+    );
+    let mut other = child.input[0].clone();
+    other.previous_output = OutPoint::new(Txid::from_byte_array([0x31; 32]), 0);
+    child.input.push(other);
+    (parent, child)
+}
+
+/// A parent arrives and its orphan still misses another parent. The promote
+/// that took the orphan parks it again under its announcer.
+#[test]
+fn promoted_orphan_missing_another_parent_is_parked_again() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let mp = tmp();
+    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let (parent, child) = parent_and_two_parent_orphan(cbs[0]);
+    let err = hub
+        .admit_from(&child, TxOrigin::Relay(Some(4)))
+        .unwrap_err();
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err}");
+    hub.admit(&parent).expect("parent");
+    assert_eq!(
+        hub.lock_read()
+            .orphanage
+            .announcers_of(&child.compute_wtxid()),
+        vec![4]
+    );
+    let _ = std::fs::remove_dir_all(&mp);
+}
+
+/// The async admit parks the orphan again the same way.
+#[tokio::test]
+async fn async_promoted_orphan_missing_another_parent_is_parked_again() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let mp = tmp();
+    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let (parent, child) = parent_and_two_parent_orphan(cbs[0]);
+    let err = hub
+        .accept_tx_from_async(child.clone(), TxOrigin::Relay(Some(4)))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err}");
+    hub.accept_tx_from_async(parent, TxOrigin::Relay(None))
+        .await
+        .expect("parent");
+    let announcers = hub
+        .lock_read()
+        .orphanage
+        .announcers_of(&child.compute_wtxid());
+    assert_eq!(announcers, vec![4]);
+    let _ = std::fs::remove_dir_all(&mp);
+}
+
 pub(crate) fn parked_orphan_tx() -> Transaction {
     Transaction {
         version: Version::TWO,
@@ -7748,7 +7809,7 @@ fn accept_rechecks_confirmed_input_under_write() {
         write_hits: Arc::clone(&hits),
     };
     let tx = spend_true(cbs[0], 1_000, ScriptBuf::from_bytes(vec![0x51]));
-    hub.accept_with_utxo(&tx, &probe, TxOrigin::Relay(None), AcceptPath::Relay, &[])
+    hub.accept_with_utxo(&tx, &probe, TxOrigin::Relay(None), AcceptPath::Relay, 0)
         .expect("accept");
     assert_eq!(
         hits.load(Ordering::Relaxed),
@@ -7758,7 +7819,7 @@ fn accept_rechecks_confirmed_input_under_write() {
     hits.store(0, Ordering::Relaxed);
     let held = spend_true(cbs[1], 1_000, ScriptBuf::from_bytes(vec![0x52]));
     let _view = q.store().hold_utxo_view();
-    hub.accept_with_utxo(&held, &probe, TxOrigin::Relay(None), AcceptPath::Relay, &[])
+    hub.accept_with_utxo(&held, &probe, TxOrigin::Relay(None), AcceptPath::Relay, 0)
         .expect("accept while the view is held");
     assert_eq!(
         hits.load(Ordering::Relaxed),
@@ -7822,7 +7883,7 @@ fn contains_wtxid_during_slow_utxo_prepare() {
     };
     let h = Arc::clone(&hub);
     let join = thread::spawn(move || {
-        h.accept_with_utxo(&tx, &stall, TxOrigin::Relay(None), AcceptPath::Relay, &[])
+        h.accept_with_utxo(&tx, &stall, TxOrigin::Relay(None), AcceptPath::Relay, 0)
     });
     let start = Instant::now();
     while !entered.load(Ordering::Acquire) {
@@ -8415,7 +8476,7 @@ fn trust_peer_admit_staged_script() {
     rbitcoin_log::capture_logs(false);
     rbitcoin_log::capture_logs(true);
     let off = hub
-        .accept_with_utxo(&tx, &utxos, TxOrigin::Relay(None), AcceptPath::Relay, &[])
+        .accept_with_utxo(&tx, &utxos, TxOrigin::Relay(None), AcceptPath::Relay, 0)
         .unwrap_err();
     assert!(matches!(off, AcceptError::Script(_)), "{off}");
     let off_log = rbitcoin_log::take_logs()
@@ -8436,7 +8497,7 @@ fn trust_peer_admit_staged_script() {
             &utxos,
             TxOrigin::Relay(Some(session)),
             AcceptPath::Relay,
-            &[],
+            0,
         )
         .expect("peer admit");
     assert_eq!(got.fee_sat, 1_000);
@@ -9389,7 +9450,7 @@ fn reorg_before_commit_rechecks_finality_maturity_and_bip68() {
             let out_spk = &tx.output[0].script_pubkey;
             let utxo = ReorgBeforeCommit::new(q.as_ref(), at, on_reorg);
             let err = hub
-                .accept_with_utxo(tx, &utxo, TxOrigin::Relay(None), AcceptPath::Relay, &[])
+                .accept_with_utxo(tx, &utxo, TxOrigin::Relay(None), AcceptPath::Relay, 0)
                 .unwrap_err();
             assert!(utxo.did_fire(), "reorg hook must fire before commit");
             assert_eq!(err, expected);
@@ -9422,7 +9483,7 @@ fn reorg_before_commit_rechecks_finality_maturity_and_bip68() {
         &utxo,
         TxOrigin::Relay(Some(session)),
         AcceptPath::Relay,
-        &[],
+        0,
     )
     .expect("trusted session keeps a tx that became non-final");
     assert!(utxo.did_fire(), "reorg hook must fire before commit");
@@ -9443,7 +9504,7 @@ fn reorg_before_commit_rechecks_finality_maturity_and_bip68() {
         &utxo,
         TxOrigin::Relay(Some(session)),
         AcceptPath::Relay,
-        &[],
+        0,
     )
     .expect("trusted tx that became final before commit");
     assert!(utxo.did_fire(), "reorg hook must fire before commit");
@@ -9564,7 +9625,7 @@ fn reorg_before_commit_rechecks_finality_maturity_and_bip68() {
         &utxo,
         TxOrigin::Relay(None),
         AcceptPath::Relay,
-        &[],
+        0,
     )
     .expect("still-final tx commits cleanly across rollback");
     assert!(utxo.did_fire(), "reorg hook must fire before commit");
@@ -9653,7 +9714,7 @@ fn reorg_parent_to_mempool_clears_stale_chain_coins_for_bip68() {
                 &utxo,
                 TxOrigin::Relay(None),
                 AcceptPath::Relay,
-                &[],
+                0,
             )
             .unwrap_err();
         assert!(utxo.did_fire(), "reorg hook must fire before commit");
@@ -9685,7 +9746,7 @@ fn reorg_parent_to_mempool_clears_stale_chain_coins_for_bip68() {
             &utxo,
             TxOrigin::Relay(None),
             AcceptPath::Relay,
-            &[],
+            0,
         )
         .unwrap_err();
     assert!(utxo.did_fire(), "reorg hook must fire before commit");
@@ -9710,7 +9771,7 @@ fn reorg_parent_to_mempool_clears_stale_chain_coins_for_bip68() {
         &utxo,
         TxOrigin::Relay(None),
         AcceptPath::Relay,
-        &[],
+        0,
     )
     .expect("unlocked child commits when confirmed parent returns to mempool");
     assert!(utxo.did_fire(), "reorg hook must fire before commit");
