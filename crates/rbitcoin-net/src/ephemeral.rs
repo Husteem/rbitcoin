@@ -81,7 +81,7 @@ pub async fn send_tx_isolated_timed(
     tx: Transaction,
     limit: Duration,
 ) -> Result<(), NetError> {
-    let (stream, _session) = dial_isolated(proxies, target).await?;
+    let (stream, _session) = dial_isolated(proxies, target, limit).await?;
     let our = stream
         .local_addr()
         .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)));
@@ -111,13 +111,16 @@ pub async fn send_tx_isolated_timed(
 async fn dial_isolated(
     proxies: &NetProxies,
     target: NetAddr,
+    limit: Duration,
 ) -> Result<(TcpStream, Option<I2pSam>), NetError> {
     match (target, proxies.i2p_sam) {
-        (NetAddr::I2p { .. }, Some(sam)) => {
+        (NetAddr::I2p { .. }, Some(sam)) => tokio::time::timeout(limit, async {
             let session = I2pSam::connect_transient(sam).await?;
             let stream = session.stream_connect(&target.host_str()).await?;
             Ok((stream, Some(session)))
-        }
+        })
+        .await
+        .map_err(|_| NetError::Timeout)?,
         _ => Ok((proxies.dialer.connect_isolated_net(target).await?, None)),
     }
 }

@@ -348,6 +348,58 @@ async fn isolated_i2p_send_opens_its_own_transient_session() {
     router.abort();
 }
 
+/// A SAM router that accepts and never answers ends the send at its limit,
+/// at either step: the session HELLO or the stream connect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn isolated_i2p_send_gives_up_on_a_silent_sam() {
+    for answered in [0usize, 1] {
+        let sam_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sam = sam_l.local_addr().unwrap();
+        let router = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (mut s, _) = sam_l.accept().await.unwrap();
+                if held.len() < answered {
+                    sam_line(&mut s).await.unwrap();
+                    s.write_all(b"HELLO REPLY RESULT=OK VERSION=3.1\n")
+                        .await
+                        .unwrap();
+                    sam_line(&mut s).await.unwrap();
+                    s.write_all(b"SESSION STATUS RESULT=OK DESTINATION=AAAA\n")
+                        .await
+                        .unwrap();
+                }
+                held.push(s);
+            }
+        });
+        let proxies = NetProxies {
+            dialer: Dialer::Direct,
+            i2p_sam: Some(sam),
+        };
+        let sent = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_tx_isolated_timed(
+                &proxies,
+                &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
+                NetAddr::I2p {
+                    dest: [6; 32],
+                    port: 0,
+                },
+                Magic::REGTEST,
+                dummy_tx(),
+                Duration::from_millis(300),
+            ),
+        )
+        .await
+        .expect("a silent SAM must not hold the send past its limit");
+        assert!(
+            matches!(sent, Err(rbitcoin_net::NetError::Timeout)),
+            "{answered} answered: {sent:?}"
+        );
+        router.abort();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ephemeral_broadcast_one_shot_tx_and_new_socks_creds() {
     let bitcoin_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
