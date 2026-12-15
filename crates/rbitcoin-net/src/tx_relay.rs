@@ -7246,8 +7246,11 @@ impl MempoolHub {
             self.insert_relay_maps(txid, w, 0, self.relay_now_secs());
             self.enqueue_inv(w, tx.total_size() as u32);
             self.index_txid(txid, tx, prevouts);
-            self.promote_orphans_blocking(&[txid]);
         }
+        // An orphan's ordinary admit can evict a survivor. Every survivor is
+        // indexed by now, so that eviction clears its rows.
+        let ids: Vec<Txid> = admitted.iter().map(|(tx, _)| tx.compute_txid()).collect();
+        self.promote_orphans_blocking(&ids);
         admitted.len()
     }
 
