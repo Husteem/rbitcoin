@@ -6739,9 +6739,11 @@ impl MempoolHub {
             .orphan_write(|g| g.orphanage.erase_for_peer(peer))
             .is_none()
         {
-            let hub = Arc::clone(self);
+            let hub = Arc::downgrade(self);
             crate::reactor::queue_off_pool(move || {
-                hub.lock_write().orphanage.erase_for_peer(peer);
+                if let Some(hub) = hub.upgrade() {
+                    hub.lock_write().orphanage.erase_for_peer(peer);
+                }
             });
         }
     }
