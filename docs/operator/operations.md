@@ -228,7 +228,8 @@ per peer so Tor isolates circuits.
 (and packages) are not INV'd on standing peers.
 
 After mempool accept the node opens a short-lived SOCKS circuit (fresh isolation
-credentials) and BIP324-handshakes one or two AddrMan peers. It offers the tx
+credentials), or for an I2P peer a new transient SAM session, and
+BIP324-handshakes one or two AddrMan peers. It offers the tx
 with `inv`, sends `tx` when the peer asks with `getdata`, then `ping`, and
 disconnects on the matching `pong`. Without that `pong` the send to that peer
 counts as failed.
@@ -237,7 +238,8 @@ Each transaction draws its own peers, as Core's private broadcast does: a
 network at random, then a peer in it at random, so two of your transactions do
 not share recipients by rule. An IPv4/IPv6 peer is only reached through
 `--proxy`, never directly: with `--onion` alone, only onion peers get the tx.
-I2P and CJDNS peers are never used.
+An I2P peer is used only with `--i2p-sam`, through its own transient session, so
+the node's I2P address is never the source. CJDNS peers are never used.
 
 That handshake sends Bitcoin Core's private-broadcast VERSION, the same from
 every sender: no service bits, time 0, no addresses, user agent

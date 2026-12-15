@@ -155,8 +155,8 @@ fn every_network_addrman(per_net: u8) -> AddrMan {
 }
 
 /// Each tx gets its own targets, drawn like Core's `PickNetwork`: a network
-/// the dialer reaches privately, then a row in it. Never I2P or CJDNS, and
-/// an IPv4/IPv6 row only through `--proxy`.
+/// the dialer reaches privately, then a row in it. Never CJDNS, never I2P
+/// without `--i2p-sam`, and an IPv4/IPv6 row only through `--proxy`.
 #[test]
 fn isolated_broadcast_targets_are_fresh_per_tx_and_private() {
     use rbitcoin_net::OnlyNet;
@@ -224,6 +224,44 @@ fn isolated_broadcast_targets_are_fresh_per_tx_and_private() {
         isolated_broadcast_targets(&one_onion, &onion_only, ISOLATED_BROADCAST_PEERS, &mut draw),
         vec![lone],
         "one eligible row is the whole pick"
+    );
+}
+
+/// Core `PickNetwork` draws I2P when SAM is set. SAM alone reaches only I2P.
+#[test]
+fn isolated_broadcast_targets_draw_i2p_with_sam() {
+    use rbitcoin_net::OnlyNet;
+
+    let am = every_network_addrman(12);
+    let socks = SocketAddr::from(([127, 0, 0, 1], 9050));
+    let sam = Some(SocketAddr::from(([127, 0, 0, 1], 7656)));
+    let both = NetProxies {
+        dialer: Dialer::with_proxies(Some(socks), None, true),
+        i2p_sam: sam,
+    };
+    let mut draw = seeded_draw(2351);
+    let mut nets = Vec::new();
+    for _ in 0..20 {
+        for a in isolated_broadcast_targets(&am, &both, ISOLATED_BROADCAST_PEERS, &mut draw) {
+            assert!(!matches!(a, NetAddr::Cjdns { .. }), "{a} is never private");
+            if !nets.contains(&OnlyNet::of(a)) {
+                nets.push(OnlyNet::of(a));
+            }
+        }
+    }
+    for net in [OnlyNet::Onion, OnlyNet::Ipv4, OnlyNet::Ipv6, OnlyNet::I2p] {
+        assert!(nets.contains(&net), "{net:?} never drawn: {nets:?}");
+    }
+
+    let sam_only = NetProxies {
+        dialer: Dialer::Direct,
+        i2p_sam: sam,
+    };
+    let got = isolated_broadcast_targets(&am, &sam_only, ISOLATED_BROADCAST_PEERS, &mut draw);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(
+        got.iter().all(|a| matches!(a, NetAddr::I2p { .. })),
+        "SAM alone picked {got:?}"
     );
 }
 
