@@ -50,6 +50,19 @@ fn decoded_heap_bytes_cover_the_block_and_its_rows() {
     let rows = (pres.len() * std::mem::size_of::<TxPrecompute>()) as u64;
     let bytes = decoded_heap_bytes(&block, &pres);
     assert!(bytes >= wire + rows, "{bytes} < {wire} + {rows}");
+    // Genesis: one transaction, one input, one output, an empty witness (its
+    // count byte), and no boxed script precompute. Each term is its own allocation.
+    use bitcoin::{Transaction, TxIn, TxOut};
+    use std::mem::size_of;
+    let tx = &block.txdata[0];
+    let want = block.txdata.capacity() * size_of::<Transaction>()
+        + tx.input.capacity() * size_of::<TxIn>()
+        + tx.output.capacity() * size_of::<TxOut>()
+        + tx.input[0].script_sig.len()
+        + tx.input[0].witness.size()
+        + tx.output[0].script_pubkey.len()
+        + pres.len() * size_of::<TxPrecompute>();
+    assert_eq!(bytes, want as u64);
 }
 
 /// A charge counts while the value carrying it lives, and dropping it gives
