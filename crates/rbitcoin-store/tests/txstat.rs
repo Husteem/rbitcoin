@@ -78,7 +78,8 @@ fn append_batch_keys_each_tail_by_its_fk() {
     );
 }
 
-/// Each of the three files counts as pending on its own.
+/// The header-blob file and the body each count as pending on their own.
+/// Those two are enough to tell either `||` from `&&`.
 #[cfg(debug_assertions)]
 #[test]
 fn pending_sync_sees_each_file() {
