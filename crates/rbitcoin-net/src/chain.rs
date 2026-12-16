@@ -2644,13 +2644,14 @@ impl ChainHub {
     /// `CheckBlock`, and `ContextualCheckBlock` against the block's parent,
     /// whether that parent is on the active chain, held, or a stored side
     /// header. Inputs and scripts wait for the branch to connect. A parent
-    /// with no header, or past the stored height walk, is left to connect.
-    pub fn check_block_on_parent(&self, block: &Block) -> Result<(), NetError> {
+    /// with no header, or past the stored height walk, is left to connect:
+    /// `Ok(false)` means no rule ran, not even the merkle root.
+    pub fn check_block_on_parent(&self, block: &Block) -> Result<bool, NetError> {
         let prev = block.header.prev_blockhash;
         let (Some(parent), Some(parent_h)) =
             (self.header_of(&prev), self.stored_header_height(&prev))
         else {
-            return Ok(());
+            return Ok(false);
         };
         let none = HashMap::new();
         self.header_sync_contextual(&block.header, &none)?;
@@ -2660,7 +2661,9 @@ impl ChainHub {
             Height(parent_h.saturating_add(1)),
             self.milestone,
         );
-        rbitcoin_consensus::block::check_block_on_parent(block, &ctx, mtp).map_err(NetError::Rules)
+        rbitcoin_consensus::block::check_block_on_parent(block, &ctx, mtp)
+            .map_err(NetError::Rules)?;
+        Ok(true)
     }
 
     #[doc(hidden)]

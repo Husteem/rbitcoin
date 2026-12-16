@@ -1494,11 +1494,20 @@ pub fn fill_witness_reserved_value(hub: &rbitcoin_net::ChainHub, block: &mut Blo
 #[doc(hidden)]
 pub enum SubmitPrep {
     Done(SubmitBlockOutcome),
-    Ready { block: Block, already_held: bool },
+    /// Core `AcceptBlock` checks passed. The input reads are next.
+    Ready {
+        block: Block,
+        already_held: bool,
+        /// False when the parent was not found, so no body rule ran (not
+        /// even the merkle root). Only the connect checks such a body: it is
+        /// not relayed and its inputs are not read early.
+        body_checked: bool,
+    },
 }
 
-/// Cheap `submitblock` checks. The connect itself is separate so HTTP can await
-/// it off the blocking pool.
+/// Cheap `submitblock` checks, up to Core `AcceptBlock`. The input reads
+/// ([`submit_input_reads`]) and the connect are separate so HTTP can relay
+/// the block first and await the connect off the blocking pool.
 #[doc(hidden)]
 pub fn prepare_submit(hub: &rbitcoin_net::ChainHub, mut block: Block) -> SubmitPrep {
     use bitcoin::Target;
@@ -1534,35 +1543,51 @@ pub fn prepare_submit(hub: &rbitcoin_net::ChainHub, mut block: Block) -> SubmitP
         return SubmitPrep::Done(SubmitBlockOutcome::Rejected("bad-prevblk".into()));
     }
     fill_witness_reserved_value(hub, &mut block);
-    // Core `AcceptBlock` rules first, then the cheap input reads.
-    let early = match hub.check_block_on_parent(&block) {
-        Err(e) if e.is_local_fault() => {
-            return SubmitPrep::Done(SubmitBlockOutcome::Error(e.to_string()));
-        }
-        Err(e) => Ok(Some(submit_reject_reason(&e))),
-        Ok(()) => {
-            cheap_submit_tx_reject(hub.query.as_ref(), &block, hub.params.coinbase_maturity())
-        }
-    };
-    match early {
-        Err(e) => SubmitPrep::Done(SubmitBlockOutcome::Error(format!("store: {e}"))),
-        Ok(Some(reason)) => {
-            // Merkle and witness bytes are not the block hash. A coinbase-less
-            // 64-byte body can be the header's inner nodes. Those reasons must
-            // not stick, so a second submit of the honest body is not
-            // `duplicate-invalid`. A warn-and-apply fault stays retryable for
-            // the trusted session. Every other cheap consensus reason sticks.
-            if submit_reason_sticks(hub, &block, &reason) {
-                hub.note_invalid_block(hash);
-                let _ = hub.ensure_header(&block.header);
+    match hub.check_block_on_parent(&block) {
+        Err(e) if e.is_local_fault() => SubmitPrep::Done(SubmitBlockOutcome::Error(e.to_string())),
+        Err(e) => SubmitPrep::Done(reject_submit(hub, &block, submit_reject_reason(&e))),
+        Ok(body_checked) => {
+            #[cfg(debug_assertions)]
+            run_submit_hook(SubmitInputsPoint::AfterBlockChecks);
+            SubmitPrep::Ready {
+                block,
+                already_held,
+                body_checked,
             }
-            SubmitPrep::Done(SubmitBlockOutcome::Rejected(reason))
         }
-        Ok(None) => SubmitPrep::Ready {
-            block,
-            already_held,
-        },
     }
+}
+
+/// Cheap input reads for a block [`prepare_submit`] passed. `None` goes on
+/// to connect. Core reads inputs only in `ConnectBlock`, after
+/// `NewPoWValidBlock`.
+#[doc(hidden)]
+pub fn submit_input_reads(
+    hub: &rbitcoin_net::ChainHub,
+    block: &Block,
+) -> Option<SubmitBlockOutcome> {
+    match cheap_submit_tx_reject(hub.query.as_ref(), block, hub.params.coinbase_maturity()) {
+        Err(e) => Some(SubmitBlockOutcome::Error(format!("store: {e}"))),
+        Ok(Some(reason)) => Some(reject_submit(hub, block, reason)),
+        Ok(None) => None,
+    }
+}
+
+fn reject_submit(
+    hub: &rbitcoin_net::ChainHub,
+    block: &Block,
+    reason: String,
+) -> SubmitBlockOutcome {
+    // Merkle and witness bytes are not the block hash. A coinbase-less
+    // 64-byte body can be the header's inner nodes. Those reasons must
+    // not stick, so a second submit of the honest body is not
+    // `duplicate-invalid`. A warn-and-apply fault stays retryable for
+    // the trusted session. Every other cheap consensus reason sticks.
+    if submit_reason_sticks(hub, block, &reason) {
+        hub.note_invalid_block(block.block_hash());
+        let _ = hub.ensure_header(&block.header);
+    }
+    SubmitBlockOutcome::Rejected(reason)
 }
 
 #[doc(hidden)]
@@ -1757,6 +1782,8 @@ pub fn submit_reason_is_mutated(block: &Block, reason: &str) -> bool {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmitInputsPoint {
+    /// After the block checks, before the relay pick.
+    AfterBlockChecks,
     /// After the tip read, before the input reads.
     BeforeInputs,
     /// After the input reads, before the tip is read again.
@@ -1764,7 +1791,7 @@ pub enum SubmitInputsPoint {
 }
 
 #[cfg(debug_assertions)]
-type SubmitInputsHook = Box<dyn FnMut(SubmitInputsPoint)>;
+type SubmitInputsHook = Box<dyn FnMut(SubmitInputsPoint) + Send>;
 
 #[cfg(debug_assertions)]
 thread_local! {
@@ -1772,16 +1799,52 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Run `f` at each [`SubmitInputsPoint`] of the next `submitblock` input
-/// pre-check on this thread.
+/// Run `f` at each [`SubmitInputsPoint`] of the next `submitblock` on this
+/// thread. `submitblock_async` takes it before its first await and carries
+/// it to each off-pool job that reaches a point, so a call that stops early
+/// drops it.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
-pub fn during_next_submit_inputs(f: impl FnMut(SubmitInputsPoint) + 'static) {
+pub fn during_next_submit_inputs(f: impl FnMut(SubmitInputsPoint) + Send + 'static) {
     SUBMIT_INPUTS_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(f)));
 }
 
-/// Input reads for a block that already passed
-/// `ChainHub::check_block_on_parent`, so its merkle root and structure hold.
+/// Run this thread's hook at `point` and keep it for the next point.
+#[cfg(debug_assertions)]
+fn run_submit_hook(point: SubmitInputsPoint) {
+    let mut hook = take_submit_hook();
+    if let Some(f) = hook.as_mut() {
+        f(point);
+    }
+    put_submit_hook(hook);
+}
+
+/// The hook a submit carries across its awaits. Release builds carry nothing.
+#[cfg(debug_assertions)]
+type SubmitHookCarry = Option<SubmitInputsHook>;
+#[cfg(not(debug_assertions))]
+struct SubmitHookCarry;
+
+#[cfg(debug_assertions)]
+fn take_submit_hook() -> SubmitHookCarry {
+    SUBMIT_INPUTS_HOOK.with(|h| h.borrow_mut().take())
+}
+
+#[cfg(not(debug_assertions))]
+fn take_submit_hook() -> SubmitHookCarry {
+    SubmitHookCarry
+}
+
+#[cfg(debug_assertions)]
+fn put_submit_hook(hook: SubmitHookCarry) {
+    SUBMIT_INPUTS_HOOK.with(|h| *h.borrow_mut() = hook);
+}
+
+#[cfg(not(debug_assertions))]
+fn put_submit_hook(_: SubmitHookCarry) {}
+
+/// Input reads for a block that `ChainHub::check_block_on_parent` checked
+/// (`Ok(true)`), so its merkle root and structure hold.
 #[doc(hidden)]
 pub fn cheap_submit_tx_reject(
     query: &rbitcoin_query::Query,
@@ -1968,10 +2031,27 @@ pub async fn submitblock_async(ctx: &RpcContext, params: &RpcParams) -> Result<V
     let Some(chain) = ctx.chain.clone() else {
         return Err(rpc_error(ERR_MISC, "submitblock requires a live chain hub"));
     };
+    // The task can resume on another thread after an await.
+    let hook = take_submit_hook();
     let chain_prep = std::sync::Arc::clone(&chain);
-    let prepared = rbitcoin_net::off_pool_budgeted(move || -> Result<SubmitPrep, Value> {
+    let peers = ctx.peers.clone();
+    let (prepared, relay, hook) = rbitcoin_net::off_pool_budgeted(move || -> Result<_, Value> {
         let block = decode_block_hex(&hex)?;
-        Ok(prepare_submit(&chain_prep, block))
+        put_submit_hook(hook);
+        let prep = prepare_submit(&chain_prep, block);
+        // The peer pick can walk headers in the store, so it runs here.
+        let relay = match (&prep, &peers) {
+            (
+                SubmitPrep::Ready {
+                    block,
+                    body_checked: true,
+                    ..
+                },
+                Some(peers),
+            ) => rbitcoin_net::peer::hb_relay_targets(&chain_prep, peers, block, None),
+            _ => None,
+        };
+        Ok((prep, relay, take_submit_hook()))
     })
     .await?;
     let outcome = match prepared {
@@ -1979,13 +2059,62 @@ pub async fn submitblock_async(ctx: &RpcContext, params: &RpcParams) -> Result<V
         SubmitPrep::Ready {
             block,
             already_held,
+            body_checked,
         } => {
-            let result = chain.accept_received_block_async(block.clone()).await;
-            let chain_fin = std::sync::Arc::clone(&chain);
-            rbitcoin_net::off_pool_budgeted(move || {
-                finish_submit(&chain_fin, already_held, &block, result)
+            // Core `AcceptBlock` fires `NewPoWValidBlock` here, before
+            // `ConnectBlock` reads the inputs.
+            let staged = match relay {
+                Some((targets, height)) => {
+                    rbitcoin_net::peer::hb_relay_send(&chain, &block, height, targets).await
+                }
+                None => None,
+            };
+            let chain_reads = std::sync::Arc::clone(&chain);
+            let (block, early, staged) = rbitcoin_net::off_pool_budgeted(move || {
+                // The reads trust the merkle root, so an unchecked body
+                // waits for the connect.
+                let early = if body_checked {
+                    put_submit_hook(hook);
+                    submit_input_reads(&chain_reads, &block)
+                } else {
+                    None
+                };
+                // No accept runs, so this submit's owner goes with the answer.
+                let staged = match (&early, staged) {
+                    (Some(_), Some(staged)) => {
+                        staged.release();
+                        None
+                    }
+                    (_, staged) => staged,
+                };
+                (block, early, staged)
             })
-            .await
+            .await;
+            match early {
+                Some(outcome) => outcome,
+                None => {
+                    let result = chain.accept_received_block_async(block.clone()).await;
+                    let chain_fin = std::sync::Arc::clone(&chain);
+                    rbitcoin_net::off_pool_budgeted(move || {
+                        if let Some(staged) = staged {
+                            // The P2P rule decides for every owner of this
+                            // staging. Nothing retries a submit, so its own
+                            // owner goes either way.
+                            if rbitcoin_net::peer::drop_servable_after_accept(
+                                &chain_fin,
+                                staged.hash(),
+                                &result,
+                            ) {
+                                staged.drop_staging();
+                            } else {
+                                staged.release();
+                            }
+                        }
+                        finish_submit(&chain_fin, already_held, &block, result)
+                    })
+                    .await
+                }
+            }
         }
     };
     submit_outcome_json(outcome)
