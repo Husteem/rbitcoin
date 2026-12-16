@@ -6014,6 +6014,27 @@ fn bulk_session_scratch_stream_and_slab_overflow() {
     assert_eq!(t.mphf_g_resident_bytes(), 0);
 }
 
+/// The second flush continues after the bytes the first flush wrote.
+#[test]
+fn flush_body_places_the_next_bytes_after_the_first() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let mut session = t.pack_shard_session(0).unwrap();
+    let start = session.body_write_off;
+    session.write_body_bytes(start, &[0x11; 8]).unwrap();
+    session.flush_body().unwrap();
+    let next = session.body_write_off;
+    session.write_body_bytes(next, &[0x22; 8]).unwrap();
+    session.flush_body().unwrap();
+    let body = t.shard_body(0);
+    let mut first = [0u8; 8];
+    let mut second = [0u8; 8];
+    body.read_at(start, &mut first).unwrap();
+    body.read_at(start + 8, &mut second).unwrap();
+    assert_eq!(first, [0x11; 8]);
+    assert_eq!(second, [0x22; 8]);
+}
+
 #[test]
 fn materialize_zero_workers_still_packs() {
     let dir = tmp();
