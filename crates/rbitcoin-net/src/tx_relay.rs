@@ -4814,13 +4814,14 @@ impl MempoolHub {
         // the parent in if the child then fails.
         let sample_p = self.sample_chain_coins(parent, utxo);
         let body_p = Arc::new(parent.clone());
-        let parent_commit = {
+        let (parent_commit, floor) = {
             let mut g = self.lock_write();
+            let floor = g.mempool_min_fee_sat_kvb();
             let committed =
                 self.commit_rechecked(&mut g, body_p, prep_p, utxo, Some(admit), &sample_p);
             self.note_committed(&mut g, parent, origin.pair_parent(), &committed.result);
             Self::hold_committed(&mut g, admit, &committed.result);
-            committed
+            (committed, floor)
         };
         let (parent_res, prevouts_p) = match parent_commit.result {
             Ok(r) => (r, parent_commit.prevouts),
@@ -4832,11 +4833,13 @@ impl MempoolHub {
                 return None;
             }
         };
+        // The floor the pool had before this pair's parent went in: the
+        // parent's own weight must not raise its child's fee requirement.
         let spec_c = AdmitSpec {
             report_orphans: false,
             fee_delta: fee_deltas.1,
             time_prepare_lock: false,
-            min_relay: None,
+            min_relay: Some(floor),
             waive: false,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
         };
@@ -6110,10 +6113,11 @@ impl MempoolHub {
         };
         let hub = Arc::clone(self);
         let parent_c = Arc::new(parent.clone());
-        let parent_commit = crate::reactor::off_pool_budgeted(move || {
+        let (parent_commit, floor) = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
             let sample = hub.sample_chain_coins(&parent_c, &utxo);
             let mut g = hub.lock_write();
+            let floor = g.mempool_min_fee_sat_kvb();
             let committed = hub.commit_rechecked(
                 &mut g,
                 Arc::clone(&parent_c),
@@ -6124,7 +6128,7 @@ impl MempoolHub {
             );
             hub.note_committed(&mut g, &parent_c, origin.pair_parent(), &committed.result);
             Self::hold_committed(&mut g, admit, &committed.result);
-            committed
+            (committed, floor)
         })
         .await;
         let (parent_res, prevouts_p) = match parent_commit.result {
@@ -6146,11 +6150,13 @@ impl MempoolHub {
             }
         };
         self.park_after_tentative_commit().await;
+        // The floor the pool had before this pair's parent went in: the
+        // parent's own weight must not raise its child's fee requirement.
         let spec_c = AdmitSpec {
             report_orphans: false,
             fee_delta: fee_deltas.1,
             time_prepare_lock: false,
-            min_relay: None,
+            min_relay: Some(floor),
             waive: false,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
         };

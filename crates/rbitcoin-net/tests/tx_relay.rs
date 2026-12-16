@@ -10861,6 +10861,56 @@ fn peer_cpfp_pair_under_the_rolling_floor_admits_in_either_order() {
     }
 }
 
+/// A 1p1c pair is judged against the pool before its own parent goes in.
+/// The pool here holds exactly one standard tx of headroom, so the parent's
+/// tentative insert alone makes it near full and lifts the floor by the
+/// incremental feerate. The child clears the floor the pair was judged at,
+/// not the lifted one, and the pair still enters, in either arrival order.
+#[test]
+fn pair_parent_does_not_raise_its_childs_floor() {
+    use rbitcoin_consensus::policy::{
+        meets_min_relay_fee_at, MAX_STANDARD_TX_WEIGHT, MIN_RELAY_FEE_RATE_SAT_PER_KVB,
+    };
+    let (_store, q, cbs) = pad_cbs(4);
+    let floor = MIN_RELAY_FEE_RATE_SAT_PER_KVB;
+    let lifted = floor + rbitcoin_mempool::accept::INCREMENTAL_RELAY_FEE_RATE_SAT_PER_KVB;
+    let weight = cpfp_pair(cbs[0], 0, 0, false).1.weight().to_wu();
+    let at_floor = (weight.div_ceil(4) * floor).div_ceil(1000);
+    let (fee_p, fee_c) = (at_floor - 1, at_floor + 1);
+    assert!(!meets_min_relay_fee_at(fee_p, weight, floor));
+    assert!(meets_min_relay_fee_at(fee_c, weight, floor));
+    assert!(!meets_min_relay_fee_at(fee_c, weight, lifted));
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let hub =
+            MempoolHub::open_with_weight(tmp(), Arc::clone(&q), MAX_STANDARD_TX_WEIGHT).unwrap();
+        hub.set_relay_enabled(true);
+        assert_eq!(hub.lock_read().mempool_min_fee_sat_kvb(), floor);
+        let base = round * 2;
+
+        let (parent, child) = cpfp_pair(cbs[base], fee_p, fee_c, false);
+        let err = from_peer(&hub, &parent, 7, on_async).expect_err("alone");
+        assert!(
+            matches!(err, AcceptError::Policy("min relay fee")),
+            "{err:?}"
+        );
+        from_peer(&hub, &child, 8, on_async).expect("parent first");
+        assert!(hub.contains(&parent.compute_txid()));
+        assert!(hub.contains(&child.compute_txid()));
+        assert_eq!(hub.lock_read().mempool_min_fee_sat_kvb(), lifted);
+
+        let hub =
+            MempoolHub::open_with_weight(tmp(), Arc::clone(&q), MAX_STANDARD_TX_WEIGHT).unwrap();
+        hub.set_relay_enabled(true);
+        let (parent, child) = cpfp_pair(cbs[base + 1], fee_p, fee_c, false);
+        let err = from_peer(&hub, &child, 8, on_async).expect_err("orphan");
+        assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+        let r = from_peer(&hub, &parent, 7, on_async).expect("child first");
+        assert_eq!(r.txid, parent.compute_txid());
+        assert!(hub.contains(&child.compute_txid()));
+        assert_eq!(hub.orphan_count(), 0);
+    }
+}
+
 /// Core v32.1 `PreChecks` skips `CheckFeeRate` for a package member
 /// (`validation.cpp:945`), and `CheckFeeRate` reports the rolling floor and
 /// the static min relay feerate alike as `TX_RECONSIDERABLE`
