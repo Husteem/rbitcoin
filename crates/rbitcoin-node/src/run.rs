@@ -4455,3 +4455,39 @@ pub fn resolve_seednode(raw: &str, network: Network, proxied: bool) -> Result<Ne
         }
     }
 }
+
+#[cfg(test)]
+mod marker_and_mempool_arm {
+    use super::*;
+
+    #[test]
+    fn read_network_marker_bounds() {
+        let dir = std::env::temp_dir().join(format!("rbtc-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing");
+        assert_eq!(read_network_marker(&missing).unwrap(), "");
+        let exact = dir.join("exact");
+        std::fs::write(&exact, vec![b'n'; NETWORK_MARKER_MAX as usize]).unwrap();
+        assert_eq!(
+            read_network_marker(&exact).unwrap().len(),
+            NETWORK_MARKER_MAX as usize
+        );
+        let over = dir.join("over");
+        std::fs::write(&over, vec![b'n'; NETWORK_MARKER_MAX as usize + 1]).unwrap();
+        assert!(read_network_marker(&over).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn armed_mempool_failure_is_one_shot() {
+        arm_fail_mempool_task(0);
+        assert!(take_armed_mempool_failure());
+        assert!(!take_armed_mempool_failure());
+        arm_fail_mempool_task(1);
+        assert!(!take_armed_mempool_failure());
+        assert!(take_armed_mempool_failure());
+        assert!(!take_armed_mempool_failure());
+    }
+}
