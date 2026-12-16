@@ -148,6 +148,31 @@ would be value nobody can move.
 The genesis coinbase is in no scripthash view: no history row, balance, or
 UTXO. It cannot be spent, and Electrum height `0` means mempool.
 
+**Replaced blocks.** `chain_stats` count only the active chain. A disconnect
+removes the block's rows from the scripthash join, so a transaction that the
+replacing block confirms again counts once, and an output only the replaced
+block paid counts never.
+
+electrs (`mempool/electrs@e55bd2a`, `src/new_index/schema.rs`) keeps a
+history row per indexed block, keyed by height and position in the block
+(`:1916-1922`). `stats_delta` keeps a row when the block that confirms its
+txid on the best chain has the row's height, not when it is the row's own
+block (`:1062-1078`). `reorg` deletes the rows of the blocks that the header
+list it holds rolls back (`:288-320`, called from `update` at `:351`).
+Until the first sync writes its tip (`:387`) that list starts empty on every
+start (`:67-78`), and once the rollback tip is written a failed deletion is
+not retried (`:336-351`). A row left from such a block, whose transaction the
+active chain confirms at the same height, counts a second time in
+`funded_txo_count` and `funded_txo_sum` (and, for an input spending the
+script, in `spent_txo_count` and `spent_txo_sum`). Funded less spent then
+differs from the script's unspent value by the duplicated outputs that pay
+the script less the duplicated inputs that spend it: a duplicated spend
+offsets only the input it spends, not change the same transaction pays back
+to the script. `tx_count` is unchanged, because rows of one block count each
+txid once (`:1080-1090`). Regtest:
+`a_replaced_block_leaves_no_output_in_the_chain_stats`
+(`crates/rbitcoin-esplora/tests/esplora_sh_journey.rs`).
+
 `GET …/txs/summary` is a **dialect** route (not Blockstream Esplora `API.md`).
 Shape and owner row: [Esplora REST surface](#esplora-rest-surface).
 
