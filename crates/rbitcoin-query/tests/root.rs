@@ -1633,6 +1633,43 @@ fn a_confirmed_tip_drops_milestone_hashes_it_passed() {
     let _ = dir;
 }
 
+/// Dropping the last live hash clears the path. The next read is the
+/// confirmed header, not a hole left in the dropped prefix.
+#[test]
+fn forgetting_the_last_live_milestone_hash_reads_the_confirmed_header() {
+    let (dir, q) = temp_query("ms-forget-last");
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 1, b"ms-forget", &mut hashes);
+    q.note_milestone_header(0, [0x11; 32]);
+    q.note_milestone_header(2, [0x22; 32]);
+    q.drop_milestone_path_through(0);
+    assert_eq!(q.milestone_header_at(2), Some([0x22; 32]));
+    q.clear_milestone_path_above(1);
+    assert_eq!(
+        q.milestone_header_at(0),
+        Some(hashes[0]),
+        "an empty path reads the confirmed header"
+    );
+    let _ = dir;
+}
+
+/// A hash placed under the current base keeps the higher hash after the
+/// new low height is dropped.
+#[test]
+fn a_milestone_noted_below_the_base_keeps_the_higher_hash() {
+    let (dir, q) = temp_query("ms-note-below");
+    let higher = [0x33; 32];
+    let lower = [0x44; 32];
+    q.note_milestone_header(10, higher);
+    q.note_milestone_header(8, lower);
+    assert_eq!(q.milestone_header_at(8), Some(lower));
+    assert_eq!(q.milestone_header_at(10), Some(higher));
+    q.drop_milestone_path_through(8);
+    assert_eq!(q.milestone_header_at(8), None);
+    assert_eq!(q.milestone_header_at(10), Some(higher));
+    let _ = dir;
+}
+
 #[test]
 fn a_note_into_a_dropped_prefix_leaves_the_rest_a_hole() {
     let (dir, q) = temp_query("ms-prefix-reuse");
