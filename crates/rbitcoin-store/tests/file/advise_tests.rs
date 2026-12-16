@@ -152,6 +152,36 @@ fn slab_doubles_below_64_mib() {
     );
 }
 
+/// At 64 MiB the next byte leaves the doubling loop. The added room is the
+/// 256 MiB headroom, rounded up to a 64 MiB step: six steps, 384 MiB.
+#[test]
+fn slab_past_64_mib_adds_the_256_mib_headroom() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("grow-past-64").unwrap();
+    let path = dir.path().join("table");
+    let f = TableFile::create(&path, TableKind::TxOut).unwrap();
+    let sixty_four = 64 * 1024 * 1024u64;
+    f.ensure_capacity_grow(sixty_four).unwrap();
+    assert_eq!(f.file_cap.load(Ordering::Acquire), sixty_four);
+    f.ensure_capacity_grow(sixty_four + 1).unwrap();
+    assert_eq!(f.file_cap.load(Ordering::Acquire), 384 * 1024 * 1024);
+}
+
+/// One byte past 1 GiB takes the 512 MiB headroom, rounded up to a 256 MiB
+/// step: 1.75 GiB. The file is eight bytes past 1 GiB so the 8 GiB gate's
+/// first factor is already above that gate when it is added instead of
+/// multiplied. The 8 GiB arm itself is not reached.
+#[test]
+fn slab_past_1_gib_adds_the_512_mib_headroom() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("grow-past-1g").unwrap();
+    let path = dir.path().join("table");
+    let f = TableFile::create(&path, TableKind::TxOut).unwrap();
+    let cur = 1024 * 1024 * 1024 + 8;
+    f.ensure_capacity_grow(cur).unwrap();
+    assert_eq!(f.file_cap.load(Ordering::Acquire), cur);
+    f.ensure_capacity_grow(cur + 1).unwrap();
+    assert_eq!(f.file_cap.load(Ordering::Acquire), 1792 * 1024 * 1024);
+}
+
 #[test]
 fn advise_dont_need_is_best_effort() {
     static N: AtomicU64 = AtomicU64::new(0);
