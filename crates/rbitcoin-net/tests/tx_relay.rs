@@ -7540,7 +7540,7 @@ async fn package_admit_waits_on_the_store_budget() {
     let _ = std::fs::remove_dir_all(&store_dir);
 }
 
-fn parked_orphan_tx() -> Transaction {
+pub(crate) fn parked_orphan_tx() -> Transaction {
     Transaction {
         version: Version::TWO,
         lock_time: LockTime::ZERO,
@@ -7584,6 +7584,42 @@ async fn erase_orphans_empty_does_not_panic_on_tokio_worker() {
         panicked.is_ok(),
         "empty erase_orphans_for_peer must not take inner write on reactor: {panicked:?}"
     );
+    let _ = std::fs::remove_dir_all(&mp_dir);
+    let _ = std::fs::remove_dir_all(&store_dir);
+}
+
+/// A session that ends while the pool is locked still erases its orphans,
+/// as Core `EraseForPeer` does. The erase leaves the Tokio worker.
+#[test]
+fn disconnect_erases_orphans_while_the_pool_is_locked() {
+    let store_dir = tmp();
+    let mp_dir = tmp();
+    let q = Query::open_or_create_tiny(&store_dir).unwrap();
+    let hub = MempoolHub::open(&mp_dir, Arc::new(q)).unwrap();
+    hub.set_relay_enabled(true);
+    let err = hub
+        .admit_from(&parked_orphan_tx(), TxOrigin::Relay(Some(4)))
+        .unwrap_err();
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err}");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+    let reading = hub.lock_read();
+    let session = Arc::clone(&hub);
+    let name = rt
+        .block_on(rt.spawn(async move {
+            session.erase_orphans_for_peer(4);
+            std::thread::current().name().unwrap_or("").to_string()
+        }))
+        .expect("session task");
+    assert!(
+        name.starts_with("tokio-rt-worker"),
+        "spawned task must run on a tokio worker, got {name:?}"
+    );
+    drop(reading);
+    rt.block_on(rbitcoin_net::reactor::off_pool(|| ()));
+    assert_eq!(hub.orphan_count(), 0);
     let _ = std::fs::remove_dir_all(&mp_dir);
     let _ = std::fs::remove_dir_all(&store_dir);
 }

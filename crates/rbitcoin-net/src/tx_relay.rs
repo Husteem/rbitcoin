@@ -6724,7 +6724,8 @@ impl MempoolHub {
         let _ = self.orphan_write(|g| g.orphanage.forget_taken_gen(&wtxid, gen));
     }
 
-    pub fn erase_orphans_for_peer(&self, peer: u64) {
+    /// A busy pool on a Tokio worker hands the erase to `rbtc-off-pool`.
+    pub fn erase_orphans_for_peer(self: &Arc<Self>, peer: u64) {
         self.forget_parent_anns_for_peer(peer);
         let skip = self
             .inner
@@ -6734,7 +6735,17 @@ impl MempoolHub {
         if skip {
             return;
         }
-        let _ = self.orphan_write(|g| g.orphanage.erase_for_peer(peer));
+        if self
+            .orphan_write(|g| g.orphanage.erase_for_peer(peer))
+            .is_none()
+        {
+            let hub = Arc::downgrade(self);
+            crate::reactor::queue_off_pool(move || {
+                if let Some(hub) = hub.upgrade() {
+                    hub.lock_write().orphanage.erase_for_peer(peer);
+                }
+            });
+        }
     }
 
     /// Handshake/INV/disconnect run on the reactor. Prefer `try_write`; wait only off-reactor.
