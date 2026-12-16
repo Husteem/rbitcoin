@@ -16,8 +16,8 @@ use rbitcoin_store::scripthash_layout::{
 };
 use rbitcoin_store::scripthash_mphf::{mix_key16, MphfHead};
 use rbitcoin_store::scripthash_pages::{
-    sh_page_as_array, sh_page_extent, sh_page_init_empty, sh_page_pack_extent_last_fks,
-    sh_page_set_next, SH_PAGE_SIZE, SH_PAGE_STREAM_MAX,
+    sh_page_as_array, sh_page_extent, sh_page_init_empty, sh_page_set_next, SH_PAGE_SIZE,
+    SH_PAGE_STREAM_MAX,
 };
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
