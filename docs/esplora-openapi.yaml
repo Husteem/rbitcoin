@@ -39,7 +39,7 @@ info:
     `POST /txs/package` are not stamped. `/internal/mempool/*` is stamped.
     If two sequential fetches disagree on the hash, drop the batch
     and restart. If the pin leaves the best chain mid-request, the response is
-    **503** `chain view moved`. A handler error on a route that already took a
+    **503** `chain view moved`, with `Retry-After: 1`. A handler error on a route that already took a
     pin still carries the chain-tip headers. A bad `?asof=` is rejected before
     that pin and does not.
 
@@ -1215,6 +1215,9 @@ components:
     ChainTipHeight:
       description: Height of the pinned chain view.
       schema: { type: integer }
+    RetryAfter:
+      description: Seconds to wait before asking again. Sent with `chain view moved` only.
+      schema: { type: integer, example: 1 }
     PoweredBy:
       description: |
         `rbitcoin-esplora/<version>-<hex>` on every response. `<hex>` is the crate version with each byte written as two hex digits.
@@ -1332,7 +1335,7 @@ components:
       description: |
         No tip, mempool unavailable, scripthash index disabled, `--max-sh-creates` exceeded, or `chain view moved`.
         Address and scripthash routes also answer `scripthash index rebuilding` while the index is rebuilt after a fault (every script, until the replacement is published) and `scripthash index updating` while a reorg's disconnect rewrites it (once per disconnected block, briefly, and for a request that was already running when it began). Both mean retry; neither is a reason to rescan.
-      headers: { X-Powered-By: { $ref: "#/components/headers/PoweredBy" } }
+      headers: { Retry-After: { $ref: "#/components/headers/RetryAfter" }, X-Powered-By: { $ref: "#/components/headers/PoweredBy" } }
       content: { text/plain: { schema: { type: string } } }
     StoreError:
       description: A store read failed. The request was not answered from partial data; retry, and check the node log if it persists.

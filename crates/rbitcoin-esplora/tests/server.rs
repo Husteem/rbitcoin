@@ -1361,6 +1361,11 @@ async fn sh_off_and_chain_view_middleware() {
         body.contains("chain view moved"),
         "503 body must name the move: {body}"
     );
+    assert_eq!(
+        header_value(&raw, "retry-after").as_deref(),
+        Some("1"),
+        "a moved view found after the handler says when to retry"
+    );
     assert!(
         header_value(&raw, HDR_CHAIN_TIP).is_none(),
         "503 must not stamp a fork tip"
