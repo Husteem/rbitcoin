@@ -126,7 +126,6 @@ fn stage_stays_open_when_next_equals_the_target_and_a_wider_gap_begins() {
 /// Ten into the window stays under it.
 #[test]
 fn track_index_gap_uses_target_minus_next() {
-    rbitcoin_log::progress::capture_finished(true);
     let mut slot = None;
     track_index(
         &mut slot,
@@ -136,7 +135,6 @@ fn track_index_gap_uses_target_minus_next() {
         Some(WINDOW_HEIGHTS),
     );
     assert!(slot.is_none(), "ten into one window does not begin");
-    rbitcoin_log::progress::capture_finished(false);
 }
 
 fn header_rec(h: u32, prev_fk: Fk, prev_hash: Option<[u8; 32]>) -> rbitcoin_store::HeaderRecord {
