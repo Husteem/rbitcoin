@@ -734,7 +734,7 @@ fn scan_occupied_remainder_stops_at_the_last_slot() {
 
 #[test]
 fn from_file_zero_and_short_body_are_head_size() {
-    assert_eq!(OCC_SCAN_BYTE_CAP, 16_777_216, "16 MiB");
+    assert_eq!(OCC_SCAN_BYTE_CAP, 16 * 1024 * 1024);
     let dir = rbitcoin_store::testutil::TempDir::labeled("shhead-size").unwrap();
     let path = dir.path.join("head");
     let h = ScriptHashHead::create_with_slots(&path, 8).unwrap();
