@@ -477,6 +477,32 @@ async fn a_failed_task_mid_run_still_runs_the_shutdown_tail() {
     }
 }
 
+/// An armed mempool failure fires on the next blocking call and then is gone.
+/// A skip of one lets the first call through.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn armed_mempool_failure_is_one_shot() {
+    let dir = scratch_dir("mempool-arm-once");
+    let query = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
+    let mp = rbitcoin_net::MempoolHub::open(dir.join("mempool"), query).unwrap();
+    arm_fail_mempool_task(0);
+    let err = mempool_blocking(&mp, |_| ()).await.unwrap_err();
+    assert!(err.to_string().contains("armed"), "{err}");
+    mempool_blocking(&mp, |_| ())
+        .await
+        .expect("the arm fires once");
+    arm_fail_mempool_task(1);
+    mempool_blocking(&mp, |_| ())
+        .await
+        .expect("one call is skipped");
+    let err = mempool_blocking(&mp, |_| ()).await.unwrap_err();
+    assert!(err.to_string().contains("armed"), "{err}");
+    mempool_blocking(&mp, |_| ())
+        .await
+        .expect("the arm fires once");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn follow_dial_targets_keeps_i2p_connect() {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
