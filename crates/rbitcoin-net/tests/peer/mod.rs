@@ -16413,3 +16413,169 @@ mod peer_session_pins {
         assert!(since.is_none());
     }
 }
+
+#[cfg(test)]
+mod peer_logic_pins {
+    use super::*;
+    use bitcoin::hashes::Hash;
+    use rbitcoin_net::peers::{PeerConnType, PeerHub};
+
+    fn version_msg() -> VersionMessage {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18444);
+        VersionMessage {
+            version: 70016,
+            services: ServiceFlags::NETWORK | ServiceFlags::WITNESS,
+            timestamp: 0,
+            receiver: bitcoin::p2p::address::Address::new(&addr, ServiceFlags::NONE),
+            sender: bitcoin::p2p::address::Address::new(&addr, ServiceFlags::NONE),
+            nonce: 1,
+            user_agent: "/rbitcoin:test/".into(),
+            start_height: 0,
+            relay: true,
+        }
+    }
+
+    fn register(kind: PeerConnType) -> std::sync::Arc<rbitcoin_net::peers::LivePeer> {
+        let peers = PeerHub::new();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18444);
+        peers.register(addr, addr, &version_msg(), false, kind)
+    }
+
+    /// An empty payload and a bare header are not a transaction count. The
+    /// byte after the header is.
+    #[test]
+    fn payload_tx_count_reads_the_varint_after_the_header() {
+        assert_eq!(payload_tx_count(&[]), 0);
+        assert_eq!(payload_tx_count(&[0u8; 80]), 0);
+        let mut payload = vec![0u8; 80];
+        payload.push(1);
+        assert_eq!(payload_tx_count(&payload), 1);
+    }
+
+    /// The tip, and a header whose parent is the tip, are near enough to
+    /// reconstruct. A session is not required for an in-tree caller.
+    #[test]
+    fn compact_reconstruct_takes_the_tip_and_its_child() {
+        let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cmpct-near");
+        hub.ensure_genesis().expect("genesis");
+        let tip = hub.tip_header().expect("tip");
+        assert!(compact_unsolicited_reconstruct(&hub, None, &tip));
+        let child = bitcoin::block::Header {
+            version: bitcoin::block::Version::ONE,
+            prev_blockhash: tip.block_hash(),
+            merkle_root: bitcoin::TxMerkleNode::from_byte_array([3; 32]),
+            time: tip.time.saturating_add(1),
+            bits: tip.bits,
+            nonce: 0,
+        };
+        assert!(compact_unsolicited_reconstruct(&hub, None, &child));
+    }
+
+    /// Block-relay sends nothing. Initial download still sends the IBD amount
+    /// on a full-relay session. Once the tip is fresh, relay off sends nothing
+    /// and relay on sends the published floor.
+    #[test]
+    fn outbound_feefilter_skips_block_relay_and_a_quiet_pool() {
+        let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("fee-pin");
+        hub.ensure_genesis().expect("genesis");
+        assert!(hub.in_ibd());
+        let full = register(PeerConnType::OutboundFullRelay);
+        let block_relay = register(PeerConnType::BlockRelay);
+        assert!(!block_relay.session_forcerelay());
+        let ibd = hub.feefilter_sat_kvb() as i64;
+        assert_eq!(outbound_feefilter_sats(&hub, Some(&full)), Some(ibd));
+        assert_eq!(outbound_feefilter_sats(&hub, Some(&block_relay)), None);
+
+        let now = 1_700_000_000u32;
+        hub.clock.set_mock(i64::from(now));
+        let tip = hub.tip_hash().expect("tip");
+        let spk = bitcoin::ScriptBuf::from_bytes(vec![0x51]);
+        let block = rbitcoin_consensus::mine_regtest_paying(tip, now, 1, spk, vec![]);
+        hub.accept_block(block).expect("fresh tip");
+        assert!(!hub.in_ibd());
+        let mp = rbitcoin_net::tx_relay::MempoolHub::open_with_weight(
+            dir.path().join("mp"),
+            std::sync::Arc::clone(&hub.query),
+            0,
+        )
+        .expect("mempool");
+        mp.set_relay_enabled(false);
+        assert!(hub.attach_mempool(std::sync::Arc::clone(&mp)).is_ok());
+        assert_eq!(outbound_feefilter_sats(&hub, Some(&full)), None);
+        mp.set_relay_enabled(true);
+        assert_eq!(
+            outbound_feefilter_sats(&hub, Some(&full)),
+            Some(hub.feefilter_sat_kvb() as i64)
+        );
+    }
+
+    fn header_missing_pow(prev: BlockHash, n: u32) -> bitcoin::block::Header {
+        let mut header = bitcoin::block::Header {
+            version: bitcoin::block::Version::ONE,
+            prev_blockhash: prev,
+            merkle_root: bitcoin::TxMerkleNode::from_byte_array([n as u8; 32]),
+            time: n,
+            bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
+            nonce: n,
+        };
+        let start = header.nonce;
+        loop {
+            if header.validate_pow(header.target()).is_err() {
+                return header;
+            }
+            header.nonce = header.nonce.wrapping_add(1);
+            assert_ne!(header.nonce, start, "regtest target rejected no nonce");
+        }
+    }
+
+    /// One header that misses its target fails the path. A header that meets
+    /// the target and names the zero hash does not: the walk stops there.
+    #[test]
+    fn path_fails_on_bad_proof_and_stops_at_the_zero_hash() {
+        let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("path-fail");
+        hub.ensure_genesis().expect("genesis");
+        let bad = header_missing_pow(hub.tip_hash().expect("tip"), 9);
+        let mut pending = HashMap::new();
+        pending.insert(bad.block_hash(), bad);
+        let mut memo = PathWorkMemo::default();
+        assert!(memo.path_fails_claimed_pow(&hub, &pending, bad.block_hash()));
+
+        let failing_at_zero = header_missing_pow(BlockHash::from_byte_array([2; 32]), 4);
+        let mut above = bitcoin::block::Header {
+            version: bitcoin::block::Version::from_consensus(4),
+            prev_blockhash: BlockHash::all_zeros(),
+            merkle_root: bitcoin::TxMerkleNode::from_byte_array([8; 32]),
+            time: 11,
+            bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
+            nonce: 0,
+        };
+        rbitcoin_consensus::grind_regtest_pow(&mut above);
+        pending.insert(BlockHash::all_zeros(), failing_at_zero);
+        pending.insert(above.block_hash(), above);
+        assert!(
+            !memo.path_fails_claimed_pow(&hub, &pending, above.block_hash()),
+            "the zero hash ends the walk before a header stored there is scored"
+        );
+    }
+
+    /// The coinbase of the stored genesis is that wtxid. A different wtxid is
+    /// not in the block.
+    #[test]
+    fn tx_from_stored_block_matches_the_wtxid() {
+        let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("wtxid-pin");
+        hub.ensure_genesis().expect("genesis");
+        let hash = hub.tip_hash().expect("genesis");
+        let block = block_for_peer(&hub.cache, &hub.query, &hash)
+            .expect("read")
+            .expect("genesis body");
+        let want = block.txdata[0].compute_wtxid();
+        let got = tx_from_stored_block(&hub.cache, &hub.query, &hash, &want)
+            .expect("read")
+            .expect("coinbase");
+        assert_eq!(got.compute_wtxid(), want);
+        let other = bitcoin::Wtxid::from_byte_array([1; 32]);
+        assert!(tx_from_stored_block(&hub.cache, &hub.query, &hash, &other)
+            .expect("read")
+            .is_none());
+    }
+}
