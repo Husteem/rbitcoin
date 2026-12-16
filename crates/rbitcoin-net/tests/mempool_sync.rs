@@ -639,6 +639,71 @@ async fn reply_backlog_is_capped() {
     );
 }
 
+/// A tx relay pause discards the reply backlog of a peer we sent `mempool`,
+/// and the peer's announcements during the pause are not classified. When
+/// relay is back the session asks once more, so the peer's whole mempool is
+/// announced again.
+#[tokio::test]
+async fn relay_pause_asks_for_the_mempool_again() {
+    let (_dir, hub) = sync_hub("mempool-sync-pause", true);
+    let mp = hub.mempool().unwrap();
+    let peers = PeerHub::new();
+    peers.set_mock_now(T0);
+    let p = connect_peer(&peers, 1);
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    assert_eq!(mempool_requests(&drain(&mut rx)), 1);
+    let hashes = reply(MAX_PARENT_ANN_PER_PEER as u32 + 9);
+    on_inv(&hub, &out_tx, &mut follow, Some(&p), &inv(&hashes))
+        .await
+        .unwrap();
+    assert_eq!(p.mempool_sync.backlog().len(), 9);
+    let _ = drain(&mut rx);
+
+    mp.set_relay_enabled(false);
+    let mut sent = 0;
+    for _ in 0..3 {
+        heartbeat(&hub, &out_tx, &mut follow, &p).await;
+        sent += mempool_requests(&drain(&mut rx));
+    }
+    assert_eq!(sent, 0, "no request while tx relay is off");
+    assert!(p.mempool_sync.backlog().is_empty());
+
+    mp.set_relay_enabled(true);
+    let mut sent = 0;
+    for _ in 0..3 {
+        heartbeat(&hub, &out_tx, &mut follow, &p).await;
+        sent += mempool_requests(&drain(&mut rx));
+    }
+    assert_eq!(sent, 1, "one more request after the pause");
+    assert!(p.mempool_sync.sent());
+    assert!(!p.disconnect_requested());
+}
+
+/// Without a pause the session never asks again.
+#[tokio::test]
+async fn relay_without_a_pause_asks_once() {
+    let (_dir, hub) = sync_hub("mempool-sync-no-pause", true);
+    let peers = PeerHub::new();
+    peers.set_mock_now(T0);
+    let p = connect_peer(&peers, 1);
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    let hashes = reply(MAX_PARENT_ANN_PER_PEER as u32 + 9);
+    let mut sent = 0;
+    for i in 0..5 {
+        heartbeat(&hub, &out_tx, &mut follow, &p).await;
+        sent += mempool_requests(&drain(&mut rx));
+        if i == 0 {
+            on_inv(&hub, &out_tx, &mut follow, Some(&p), &inv(&hashes))
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(sent, 1);
+}
+
 #[tokio::test]
 async fn txid_reply_over_the_cap_waits_and_is_asked() {
     let (_dir, hub) = sync_hub("mempool-sync-txid", true);

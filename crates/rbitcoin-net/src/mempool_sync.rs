@@ -1,7 +1,9 @@
 //! BIP35 `mempool` request to `--connect` peers (`--peer-mempool-sync`).
 //!
 //! Once tx relay is on, the node sends `mempool` once to each `--connect` or
-//! `--trust-peer` peer that relays transactions. Core answers with its
+//! `--trust-peer` peer that relays transactions, and once more after each tx
+//! relay pause the session sees, because the pause discards the reply backlog
+//! and the announcements that arrive meanwhile. Core answers with its
 //! whole mempool as `inv` messages of up to 50,000 entries each, parents
 //! before children. The tx request tracker holds at most
 //! [`MAX_PARENT_ANN_PER_PEER`] announcements per peer. For a peer that was
@@ -75,6 +77,8 @@ const _: () = assert!(std::mem::size_of::<WaitingAnn>() == 33);
 #[derive(Default)]
 pub struct PeerMempoolSync {
     sent: AtomicBool,
+    /// Tx relay paused for this session after `sent`: ask again once it is back.
+    resend: AtomicBool,
     backlog: Mutex<Backlog>,
 }
 
@@ -151,16 +155,33 @@ fn wants_peer_mempool(hub: &ChainHub, s: &LivePeer) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether this session's tx announcements are classified now: our tx relay
+/// is on or the peer has the `relay` permission, and we are not in IBD.
+fn session_relays(hub: &ChainHub, s: &LivePeer) -> bool {
+    hub.mempool()
+        .is_some_and(|mp| mp.relay_enabled() || s.session_relay_perm())
+        && !hub.in_ibd()
+}
+
 /// Send `mempool` to this session once: a `--connect` or `--trust-peer` peer
-/// that relays transactions, while our tx relay is on.
+/// that relays transactions, while our tx relay is on. A pause after that
+/// discards the reply backlog and the announcements sent meanwhile, so the
+/// session asks once more when relay is back.
 pub(crate) fn maybe_queue_mempool_request(hub: &ChainHub, out_tx: &PeerOutTx, s: &LivePeer) {
-    if s.mempool_sync.sent() {
-        return;
+    let sync = &s.mempool_sync;
+    if sync.sent() {
+        if !session_relays(hub, s) {
+            sync.resend.store(true, Ordering::Release);
+            return;
+        }
+        if !sync.resend.load(Ordering::Acquire) {
+            return;
+        }
     }
     if !wants_peer_mempool(hub, s) {
         return;
     }
-    if s.mempool_sync.sent.swap(true, Ordering::AcqRel) {
+    if sync.sent.swap(true, Ordering::AcqRel) && !sync.resend.swap(false, Ordering::AcqRel) {
         return;
     }
     if out_tx.send(NetworkMessage::MemPool).is_ok() {
@@ -201,8 +222,7 @@ pub(crate) async fn queue_backlog_getdata(
         if backlog.is_empty() {
             return Ok(());
         }
-        let relay = (mp.relay_enabled() || s.session_relay_perm()) && !hub.in_ibd();
-        if !relay {
+        if !session_relays(hub, s) {
             backlog.queue = VecDeque::new();
             return Ok(());
         }
