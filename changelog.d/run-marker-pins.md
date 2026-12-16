@@ -1,4 +1,4 @@
 Changed
 
-- **A network marker longer than 64 bytes is refused, and an armed mempool failure fires once.**
-  The exact-length marker is kept. A skip of one lets the next call through and fails the one after.
+- **An armed mempool failure fires on the next blocking call and then is gone.**
+  A skip of one lets that call through and fails the one after.
