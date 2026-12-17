@@ -17,3 +17,8 @@ Changed
   cluster on every insert into it. A configured `-bytespersigop` re-ranks
   each cluster once at start, not once per member, and a value equal to the
   current one re-ranks nothing.
+- **A slow compaction on the accept path logs at info.** An accept that
+  compacts the pool before it appends holds the pool write lock for the
+  whole compaction. One that takes at least 3 s logs
+  `mempool: slow compact on accept ms= live= rebuilt=`, also when the
+  compaction fails. Faster ones log nothing.
