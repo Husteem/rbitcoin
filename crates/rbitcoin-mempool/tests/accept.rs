@@ -4260,7 +4260,6 @@ mod accept_mutant_pins {
     use bitcoin::hashes::Hash;
     use bitcoin::transaction::Version;
     use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
-    use rbitcoin_mempool::orphanage::OrphanEntry;
     use std::collections::HashMap;
 
     fn tx_spending(parent: Txid, seed: u8) -> Transaction {
@@ -4482,8 +4481,9 @@ mod accept_mutant_pins {
 
     /// 1p1c looks only at an orphan that waits on this parent alone.
     ///
-    /// This child spends the parent's dust and has not been tried, but it
-    /// still names a second missing parent.
+    /// This child spends the parent's dust and has not been tried, but its
+    /// second input names a parent nobody has, so admission parks it
+    /// missing both.
     #[test]
     fn an_orphan_missing_two_parents_is_not_the_pair_child() {
         let dir = scratch("dust");
@@ -4491,27 +4491,24 @@ mod accept_mutant_pins {
         let mut parent = v3(8);
         parent.output[0].value = Amount::ZERO;
         parent.output[0].script_pubkey = ScriptBuf::from_bytes(vec![0x51]);
+        let unknown = Txid::from_byte_array([0xcd; 32]);
         let mut child = tx_spending(parent.compute_txid(), 9);
         child.version = Version::non_standard(3);
-        let txid = child.compute_txid();
-        let wtxid = child.compute_wtxid();
-        mp.orphanage.by_wtxid.insert(
-            wtxid,
-            OrphanEntry {
-                tx: child,
-                txid,
-                weight: 0,
-                missing: std::collections::BTreeSet::from([
-                    parent.compute_txid(),
-                    Txid::from_byte_array([0xcd; 32]),
-                ]),
-                announcers: std::collections::BTreeSet::new(),
-                arrived_ms: 0,
+        child.input.push(TxIn {
+            previous_output: OutPoint {
+                txid: unknown,
+                vout: 0,
             },
-        );
-        mp.orphanage.by_parent.insert(
-            parent.compute_txid(),
-            std::collections::HashSet::from([wtxid]),
+            ..child.input[0].clone()
+        });
+        let utxos = MapUtxoProvider {
+            map: HashMap::new(),
+        };
+        let err = mp.accept_tx(&child, &utxos, TIP_OK).unwrap_err();
+        let both = std::collections::BTreeSet::from([parent.compute_txid(), unknown]);
+        assert!(
+            matches!(&err, AcceptError::Orphaned { missing, fresh: true, .. } if *missing == both),
+            "{err}"
         );
         assert!(mp.pair_child(&parent, 1, |_| false).is_none());
     }
