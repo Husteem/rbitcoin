@@ -570,6 +570,27 @@ fn sticky_assemble_reuses_outs_arc() {
     assert_eq!(t1[0], 7);
     assert_eq!(t2[0], 7);
     assert_eq!(bp.sticky_outs.borrow().as_ref().map(|(id, _)| *id), Some(7));
+    // A published script stays hidden while the primed snap is held. A
+    // different id must not drop it. The named id assembles the new script.
+    let pin = Arc::clone(bp.pins.get(&7).unwrap());
+    pin.publish_outs(|_| {
+        Some(PinOuts::new(
+            vec![(0, OutputRecord::unspent(99, vec![0x52]))],
+            vec![0],
+        ))
+    });
+    bp.invalidate_sticky(99);
+    let (value, script) = bp
+        .get_parent_txout_parts(Fk(7), 0, |v, s, _| (v, s.to_vec()))
+        .unwrap();
+    assert_eq!(value, 10);
+    assert_eq!(script, vec![0x51]);
+    bp.invalidate_sticky(7);
+    let (value, script) = bp
+        .get_parent_txout_parts(Fk(7), 0, |v, s, _| (v, s.to_vec()))
+        .unwrap();
+    assert_eq!(value, 99);
+    assert_eq!(script, vec![0x52]);
     bp.insert_owned(
         Fk(8),
         tx(8),
@@ -806,6 +827,59 @@ fn extend_from_carries_the_spent_range() {
     assert_eq!(kept.get_spender_abs(Fk(1), 0), Some(2000));
 }
 
+/// A checked vout the full pin does not store still takes the source script.
+/// A guard of `true` widens checked and drops that script.
+#[test]
+fn extend_from_keeps_a_script_outside_the_full_pin() {
+    let pin = CreatePinInner::records(tx(1), vec![OutputRecord::unspent(1, vec![0x51])]);
+    let mut kept = BatchParents::new();
+    kept.insert_create_pin(Fk(1), pin, vec![0], None, None, Vec::new());
+    let mut later = BatchParents::new();
+    later.insert_owned(
+        Fk(1),
+        tx(1),
+        vec![(0, out(1)), (1, out(2))],
+        vec![0, 1],
+        None,
+        None,
+        Vec::new(),
+    );
+    kept.extend_from(later);
+    assert!(kept.has_parent_out(Fk(1), 1));
+    assert!(kept.pin_covered(Fk(1), &[0, 1]));
+}
+
+/// Checked vouts already in the full pin widen in place. A live vout that is
+/// not in that checked list stays out. A guard of `false` copies it in.
+#[test]
+fn extend_from_full_pin_ignores_a_live_vout_outside_checked() {
+    let pin = CreatePinInner::records(
+        TxRecord {
+            output_count: 2,
+            ..tx(1)
+        },
+        vec![
+            OutputRecord::unspent(1, vec![0x51]),
+            OutputRecord::unspent(2, vec![0x52]),
+        ],
+    );
+    let mut kept = BatchParents::new();
+    kept.insert_create_pin(Fk(1), pin, vec![0], None, None, Vec::new());
+    let mut later = BatchParents::new();
+    later.insert_owned(
+        Fk(1),
+        tx(1),
+        vec![(0, out(1)), (2, out(3))],
+        vec![0, 1],
+        None,
+        None,
+        Vec::new(),
+    );
+    kept.extend_from(later);
+    assert!(kept.pin_covered(Fk(1), &[0, 1]));
+    assert!(!kept.has_parent_out(Fk(1), 2));
+}
+
 /// Clone keeps the pins. `Default` would drop them.
 #[test]
 fn clone_keeps_the_pins() {
@@ -954,6 +1028,24 @@ fn get_parent_outs_needed_uses_checked_coverage() {
         .get_parent_outs_needed(Fk(2), &[0])
         .expect("live without checked");
     assert!(!covered, "empty checked is not coverage");
+    let mut partial = BatchParents::new();
+    partial.insert_owned(
+        Fk(3),
+        tx(3),
+        vec![(0, out(1)), (1, out(2))],
+        vec![0],
+        None,
+        None,
+        Vec::new(),
+    );
+    let (_, live, covered) = partial
+        .get_parent_outs_needed(Fk(3), &[1])
+        .expect("script present");
+    assert_eq!(live.len(), 1);
+    assert!(
+        !covered,
+        "nonempty checked that misses the vout is not coverage"
+    );
 }
 
 /// Same range and rels is a no-op. A new range still writes when rels already
