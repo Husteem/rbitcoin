@@ -11093,6 +11093,39 @@ fn lifted_parent_does_not_promote_a_broadcast_child_past_its_cap() {
     assert_eq!(hub.orphan_count(), 0);
 }
 
+/// Another admit puts the lifted parent in while a peer's child waits for
+/// its own solo attempt at it. That attempt then fails as a duplicate, and
+/// the child is judged against the parent in the pool instead of being
+/// parked behind it.
+#[test]
+fn child_is_judged_when_another_admit_put_its_lone_parent_in() {
+    for on_async in [false, true] {
+        let (_store, q, cbs) = pad_cbs(1);
+        let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+        hub.lock_write().note_evicted_feerate(5_000);
+
+        let (parent, child) = cpfp_pair(cbs[0], 100, 50_000, false);
+        let pid = parent.compute_txid();
+        let err = hub.admit(&parent).expect_err("parent alone");
+        assert!(
+            matches!(err, AcceptError::Policy("mempool min fee")),
+            "{err:?}"
+        );
+        hub.prioritise_tx(pid, 50_000);
+        let other = Arc::clone(&hub);
+        let first = parent.clone();
+        hub.set_before_lone_parent(move || {
+            from_peer(&other, &first, 9, false).expect("the other admit");
+        });
+
+        from_peer(&hub, &child, 8, on_async).expect("child judged with its parent");
+        assert!(hub.contains(&pid), "on_async={on_async}");
+        assert!(hub.contains(&child.compute_txid()), "on_async={on_async}");
+        assert_eq!(hub.orphan_count(), 0, "on_async={on_async}");
+    }
+}
+
 /// A peer parks the child while a capped broadcast of it admits the lifted
 /// parent. The parent's promotion leaves that copy for the broadcast, which
 /// reports the cap; the copy is promoted after the broadcast returns.

@@ -4422,8 +4422,9 @@ impl MempoolHub {
                         // whole call, so neither the parent's promotion nor a
                         // pairing takes a parked copy of it on another
                         // origin; a copy keeps its entry and is promoted once
-                        // this call has its verdict. A parent that does not
-                        // enter leaves the child to wait in the orphanage.
+                        // this call has its verdict. A parent that is not in
+                        // the pool after its attempt leaves the child to wait
+                        // in the orphanage.
                         PairAdmit::ParentAlone(parent) => {
                             let pid = parent.compute_txid();
                             let hold = self.lock_read().orphanage.hold(tx.compute_wtxid());
@@ -4439,7 +4440,9 @@ impl MempoolHub {
                                         AcceptPath::Alone,
                                         0,
                                     );
-                                    alone.is_ok().then(|| {
+                                    // Another admit may have put the parent
+                                    // in first: the child is judged then too.
+                                    (alone.is_ok() || self.contains(&pid)).then(|| {
                                         self.run_after_lone_parent();
                                         self.meter_accept_stages(lock_us, stages);
                                         self.accept_with_utxo(tx, utxo, origin, path, taken_gen)
@@ -5857,8 +5860,9 @@ impl MempoolHub {
                 // nor a pairing admits a parked copy of it uncapped; a copy
                 // keeps its entry and is promoted, without the cap, once this
                 // call has its verdict. The pair path caps only the child, so
-                // the parent goes without one. A parent that does not enter
-                // leaves the child to wait in the orphanage.
+                // the parent goes without one. A parent that is not in the
+                // pool after its attempt leaves the child to wait in the
+                // orphanage.
                 Ok(PairAdmit::ParentAlone(parent)) => {
                     let pid = parent.compute_txid();
                     let hold = self.hold_lone_parent_child(&tx, pid).await;
@@ -5872,7 +5876,13 @@ impl MempoolHub {
                         None,
                     ))
                     .await;
-                    if alone.is_ok() {
+                    // Another admit may have put the parent in first: the
+                    // child is judged then too.
+                    let pooled = alone.is_ok() || {
+                        let probe = Arc::clone(self);
+                        crate::reactor::off_pool(move || probe.contains(&pid)).await
+                    };
+                    if pooled {
                         self.run_after_lone_parent();
                         self.park_lone_parent(true).await;
                         let hub = Arc::clone(self);
