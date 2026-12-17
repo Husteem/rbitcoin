@@ -9809,6 +9809,336 @@ fn http_request_task_methods_mine_and_accept_a_package() {
     );
 }
 
+type HbOut = (
+    rbitcoin_net::send_queue::PeerOutTx,
+    rbitcoin_net::send_queue::PeerOutRx,
+);
+
+/// Two peers that sent `sendcmpct(1)`: the first has the tip, the second
+/// has no header at all.
+fn hb_submit_peers(ctx: &mut RpcContext, tip: BlockHash) -> (HbOut, HbOut) {
+    use bitcoin::p2p::message_network::VersionMessage;
+    use bitcoin::p2p::{Address, ServiceFlags};
+
+    let peers = rbitcoin_net::PeerHub::new();
+    let peer = |port: u16| {
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let ver = VersionMessage {
+            version: 70016,
+            services: ServiceFlags::NETWORK | ServiceFlags::WITNESS,
+            timestamp: 0,
+            receiver: Address::new(&addr, ServiceFlags::NONE),
+            sender: Address::new(&addr, ServiceFlags::NONE),
+            nonce: u64::from(port),
+            user_agent: "/rbitcoin:test/".into(),
+            start_height: 0,
+            relay: true,
+        };
+        let p = peers.register(
+            addr,
+            addr,
+            &ver,
+            false,
+            rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
+        );
+        p.set_hb_from(true);
+        p
+    };
+    let asked = peer(18461);
+    asked.note_best_known(tip);
+    let behind = peer(18462);
+    let out = (asked.open_out(), behind.open_out());
+    ctx.peers = Some(peers);
+    out
+}
+
+fn hb_cmpct_of(rx: &mut rbitcoin_net::send_queue::PeerOutRx) -> Vec<BlockHash> {
+    use bitcoin::p2p::message::NetworkMessage;
+    let mut out = Vec::new();
+    while let Ok(item) = rx.try_recv() {
+        if let NetworkMessage::CmpctBlock(cb) = item.expect_msg() {
+            out.push(cb.compact_block.header.block_hash());
+        }
+    }
+    out
+}
+
+/// Core `AcceptBlock` fires `NewPoWValidBlock` for a submitted block before
+/// `ConnectBlock` reads its inputs, so a peer that sent `sendcmpct(1)` and
+/// has the parent gets `cmpctblock` even when an input is then missing. A
+/// peer without the parent gets nothing, and a resubmit is not announced.
+/// No body stays staged once the submit is answered.
+#[test]
+fn submitblock_relays_compact_before_connect() {
+    let (mut ctx, _dir, hub) = ctx_from_mature_pad(300_000_000);
+    let parent = hub.tip_hash().unwrap();
+    let ((_asked_tx, mut asked_rx), (_behind_tx, mut behind_rx)) =
+        hb_submit_peers(&mut ctx, parent);
+    let op_true = ScriptBuf::from_bytes(vec![0x51]);
+    let t0 = hub.tip_header().unwrap().time;
+    let height = hub.tip_height().unwrap() + 1;
+
+    let mature = hub.query.reconstruct_block_at_height(Height(1)).unwrap();
+    let good = rbitcoin_consensus::mine_regtest_paying(
+        parent,
+        t0 + 1,
+        height,
+        op_true.clone(),
+        vec![op_true_spend(
+            mature.txdata[0].compute_txid(),
+            bitcoin::Sequence::MAX,
+            1,
+        )],
+    );
+    let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(&good))]).unwrap();
+    assert!(r.is_null(), "{r}");
+    assert_eq!(hub.tip_hash(), Some(good.block_hash()));
+    assert_eq!(hb_cmpct_of(&mut asked_rx), vec![good.block_hash()]);
+    assert!(!hub.cache.has_servable(&good.block_hash()));
+    let again = dispatch(&ctx, "submitblock", vec![json!(block_hex(&good))]).unwrap();
+    assert_eq!(again, "duplicate", "{again}");
+    assert!(
+        hb_cmpct_of(&mut asked_rx).is_empty(),
+        "a resubmit is not announced"
+    );
+
+    // A missing input passes the block checks and fails the input reads.
+    let bad = rbitcoin_consensus::mine_regtest_paying(
+        good.block_hash(),
+        t0 + 2,
+        height + 1,
+        op_true,
+        vec![op_true_spend(
+            Txid::from_byte_array([7; 32]),
+            bitcoin::Sequence::MAX,
+            1,
+        )],
+    );
+    let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(&bad))]).unwrap();
+    assert_eq!(r, "bad-txns-inputs-missingorspent", "{r}");
+    assert_eq!(
+        hub.tip_hash(),
+        Some(good.block_hash()),
+        "the bad block does not connect"
+    );
+    assert_eq!(
+        hb_cmpct_of(&mut asked_rx),
+        vec![bad.block_hash()],
+        "announced before the input reads, as Core does"
+    );
+    assert!(!hub.cache.has_servable(&bad.block_hash()));
+    assert!(
+        hb_cmpct_of(&mut behind_rx).is_empty(),
+        "no parent, no announce"
+    );
+}
+
+/// The `cmpctblock` is already queued when the input reads start, as Core
+/// sends it from `AcceptBlock` before `ConnectBlock`.
+#[cfg(debug_assertions)]
+#[test]
+fn submitblock_queues_compact_before_the_input_reads() {
+    let (mut ctx, _dir, hub) = ctx_from_mature_pad(300_000_000);
+    let tip = hub.tip_hash().unwrap();
+    let ((_asked_tx, asked_rx), _behind) = hb_submit_peers(&mut ctx, tip);
+    let asked = Arc::new(std::sync::Mutex::new(asked_rx));
+    let child = rbitcoin_consensus::mine_regtest_paying(
+        tip,
+        hub.tip_header().unwrap().time + 1,
+        hub.tip_height().unwrap() + 1,
+        ScriptBuf::from_bytes(vec![0x51]),
+        vec![op_true_spend(
+            Txid::from_byte_array([7; 32]),
+            bitcoin::Sequence::MAX,
+            1,
+        )],
+    );
+    let at_reads = Arc::new(std::sync::Mutex::new(None));
+    let (seen, rx) = (Arc::clone(&at_reads), Arc::clone(&asked));
+    during_next_submit_inputs(move |point| {
+        if point == SubmitInputsPoint::BeforeInputs {
+            *seen.lock().unwrap() = Some(hb_cmpct_of(&mut rx.lock().unwrap()));
+        }
+    });
+    let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(&child))]).unwrap();
+    assert_eq!(r, "bad-txns-inputs-missingorspent", "{r}");
+    assert_eq!(
+        at_reads.lock().unwrap().take(),
+        Some(vec![child.block_hash()]),
+        "queued before the input reads"
+    );
+}
+
+/// Core announces a block only once `CheckBlock` passed. When the block
+/// checks find no parent they run no body rule, not even the merkle root.
+/// If that parent connects before the relay pick, the unchecked body is not
+/// announced and its inputs are not read: the connect checks it. A body with
+/// a swapped tx then fails its merkle root, which leaves the hash unmarked,
+/// so the honest body still connects.
+#[cfg(debug_assertions)]
+#[test]
+fn submitblock_does_not_relay_a_body_no_rule_checked() {
+    let (mut ctx, _dir, hub) = ctx_from_mature_pad(300_000_000);
+    let op_true = ScriptBuf::from_bytes(vec![0x51]);
+    let (t0, h0) = (hub.tip_header().unwrap().time, hub.tip_height().unwrap());
+    let p1 = rbitcoin_consensus::mine_regtest_paying(
+        hub.tip_hash().unwrap(),
+        t0 + 1,
+        h0 + 1,
+        op_true.clone(),
+        vec![],
+    );
+    let p2 = rbitcoin_consensus::mine_regtest_paying(
+        p1.block_hash(),
+        t0 + 2,
+        h0 + 2,
+        op_true.clone(),
+        vec![],
+    );
+    let mature = hub.query.reconstruct_block_at_height(Height(1)).unwrap();
+    let honest = rbitcoin_consensus::mine_regtest_paying(
+        p2.block_hash(),
+        t0 + 3,
+        h0 + 3,
+        op_true,
+        vec![op_true_spend(
+            mature.txdata[0].compute_txid(),
+            bitcoin::Sequence::MAX,
+            1,
+        )],
+    );
+    // The same header over a tx that spends a coin nobody created.
+    let mut swapped = honest.clone();
+    swapped.txdata[1] = op_true_spend(Txid::from_byte_array([7; 32]), bitcoin::Sequence::MAX, 1);
+    let ((_asked_tx, mut asked_rx), _behind) = hb_submit_peers(&mut ctx, p2.block_hash());
+    // P2 is held with no header, as P1 is unknown.
+    hub.hold_body(Arc::new(p2.clone()), false);
+    let (chain, mut parents) = (Arc::clone(&hub), Some((p1, p2.clone())));
+    during_next_submit_inputs(move |point| {
+        if point == SubmitInputsPoint::AfterBlockChecks {
+            let (p1, p2) = parents.take().unwrap();
+            chain.accept_received_block(p1).unwrap();
+            if chain.tip_hash() != Some(p2.block_hash()) {
+                chain.accept_received_block(p2).unwrap();
+            }
+        }
+    });
+    let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(&swapped))]).unwrap();
+    assert_eq!(
+        hub.tip_hash(),
+        Some(p2.block_hash()),
+        "the parent connected mid-submit"
+    );
+    assert_eq!(r, "bad-txnmrklroot", "{r}");
+    assert!(
+        hb_cmpct_of(&mut asked_rx).is_empty(),
+        "an unchecked body is not announced"
+    );
+    assert!(!hub.cache.has_servable(&honest.block_hash()));
+    let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(&honest))]).unwrap();
+    assert!(r.is_null(), "{r}");
+    assert_eq!(hub.tip_hash(), Some(honest.block_hash()));
+}
+
+/// The server drops the request future when the client disconnects. A
+/// submit dropped while its input reads run gives up its owner of the staged
+/// body. Another owner of the same hash keeps it.
+#[cfg(debug_assertions)]
+#[test]
+fn submitblock_dropped_before_its_answer_releases_its_staged_owner() {
+    let (mut ctx, _dir, hub) = ctx_from_mature_pad(300_000_000);
+    let tip = hub.tip_hash().unwrap();
+    let ((_asked_tx, mut asked_rx), _behind) = hb_submit_peers(&mut ctx, tip);
+    let mature = hub.query.reconstruct_block_at_height(Height(1)).unwrap();
+    let block = rbitcoin_consensus::mine_regtest_paying(
+        tip,
+        hub.tip_header().unwrap().time + 1,
+        hub.tip_height().unwrap() + 1,
+        ScriptBuf::from_bytes(vec![0x51]),
+        vec![op_true_spend(
+            mature.txdata[0].compute_txid(),
+            bitcoin::Sequence::MAX,
+            1,
+        )],
+    );
+    let hash = block.block_hash();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    during_next_submit_inputs(move |point| {
+        if point == SubmitInputsPoint::BeforeInputs {
+            let _ = entered_tx.send(());
+            // Held until the test sends, or drops `go_tx` on a panic.
+            let _ = go_rx.recv();
+        }
+    });
+    let ctx = Arc::new(ctx_shared(&ctx));
+    request_task_runtime().block_on(async {
+        let mut call = Box::pin(dispatch_tip_connect(
+            &ctx,
+            "submitblock",
+            vec![json!(block_hex(&block))].into(),
+        ));
+        let entered = tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(std::time::Duration::from_secs(10))
+        });
+        tokio::select! {
+            r = &mut call => panic!("answered before the input reads: {r:?}"),
+            e = entered => e.unwrap().expect("input reads started"),
+        }
+        assert_eq!(hb_cmpct_of(&mut asked_rx), vec![hash]);
+        assert!(hub.cache.has_servable(&hash), "staged for getblocktxn");
+        // A second submit, or a P2P delivery, of the same block.
+        let other = hub.cache.stage_servable(block.clone());
+        drop(call);
+        go_tx.send(()).unwrap();
+        // The parked job queues the release before it ends. The second
+        // job runs after that release.
+        rbitcoin_net::off_pool(|| ()).await;
+        rbitcoin_net::off_pool(|| ()).await;
+        assert!(hub.cache.has_servable(&hash), "the other owner keeps it");
+        hub.cache.release_servable(&hash, other);
+        assert!(
+            !hub.cache.has_servable(&hash),
+            "the dropped submit gave up its owner"
+        );
+    });
+}
+
+/// With `--trust-peer`, an immature coinbase spend is a retryable reject, so
+/// the block is not marked invalid. The body the relay staged for
+/// `getblocktxn` still goes when the submit is answered.
+#[test]
+fn submitblock_retryable_reject_leaves_no_staged_body() {
+    let (mut ctx, _dir, hub) = ctx_from_mature_pad(300_000_000);
+    ctx.query.set_trust_peer(true);
+    let tip = hub.tip_hash().unwrap();
+    let ((_asked_tx, mut asked_rx), _behind) = hb_submit_peers(&mut ctx, tip);
+    let tip_block = hub
+        .query
+        .reconstruct_block_at_height(Height(hub.tip_height().unwrap()))
+        .unwrap();
+    let child = rbitcoin_consensus::mine_regtest_paying(
+        tip,
+        hub.tip_header().unwrap().time + 1,
+        hub.tip_height().unwrap() + 1,
+        ScriptBuf::from_bytes(vec![0x51]),
+        vec![op_true_spend(
+            tip_block.txdata[0].compute_txid(),
+            bitcoin::Sequence::MAX,
+            1,
+        )],
+    );
+    let hash = child.block_hash();
+    let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(&child))]).unwrap();
+    assert_eq!(r, "bad-txns-premature-spend-of-coinbase", "{r}");
+    assert!(!hub.is_block_invalid(&hash), "retryable");
+    assert_eq!(hb_cmpct_of(&mut asked_rx), vec![hash]);
+    assert!(
+        !hub.cache.has_servable(&hash),
+        "no staged body outlives the answer"
+    );
+}
+
 /// A sibling that spends the coin the current tip also spent is a competing
 /// block, not a permanent `duplicate-invalid`.
 #[test]

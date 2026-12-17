@@ -3195,6 +3195,148 @@ async fn compact_relay_waits_for_segwit_height() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Polls `send` once with every decode permit held. Its only await before
+/// the build is the reconstruct permit, so `Pending` means it waits there.
+async fn build_parked<F: std::future::Future>(mut send: std::pin::Pin<&mut F>) -> bool {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(send.as_mut().poll(cx).is_pending())).await
+}
+
+/// A connect that lands while the compact block is being built has already
+/// dropped the staged copy. The relay does not stage it again or send it.
+#[tokio::test]
+async fn hb_relay_does_not_restage_a_block_connected_during_the_build() {
+    let (dir, hub) = open_genesis_announce("relay-restage-connected", true);
+    let hub = hub.into_arc();
+    let block = hb_tip_child(&hub);
+    let hash = block.block_hash();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (_target, mut target_rx) = hb_relay_target(&peers, &hub, 18503);
+    let (targets, height) = hb_relay_targets(&hub, &peers, &block, None).expect("offered");
+    // The build waits on the reconstruct permit while the block connects.
+    let held = hold_decode_permits().await;
+    let mut send = std::pin::pin!(hb_relay_send(&hub, &block, height, targets));
+    assert!(
+        build_parked(send.as_mut()).await,
+        "the build waits for a decode permit"
+    );
+    assert!(!hub.has_block(&hash));
+    hub.accept_received_block(block.clone()).unwrap();
+    assert!(hub.has_block(&hash), "connected during the build");
+    drop(held);
+
+    assert!(tokio::time::timeout(Duration::from_secs(10), send)
+        .await
+        .expect("relay finishes")
+        .is_none());
+    assert!(
+        !hub.cache.has_servable(&hash),
+        "a connected body is not staged again"
+    );
+    assert!(!sent_cmpct(&sent(&mut target_rx), hash));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A sibling that becomes the tip while the compact block is being built
+/// leaves the block off the tip. The relay does not stage or send it.
+#[tokio::test]
+async fn hb_relay_drops_a_block_whose_parent_left_the_tip_during_the_build() {
+    let (dir, hub) = open_genesis_announce("relay-tip-moved", true);
+    let hub = hub.into_arc();
+    let block = hb_tip_child(&hub);
+    let hash = block.block_hash();
+    let sibling = rbitcoin_consensus::mine_regtest_paying(
+        block.header.prev_blockhash,
+        block.header.time,
+        hub.tip_height().unwrap().saturating_add(1),
+        ScriptBuf::from_bytes(vec![0x52]),
+        vec![],
+    );
+    assert_ne!(sibling.block_hash(), hash);
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (_target, mut target_rx) = hb_relay_target(&peers, &hub, 18504);
+    let (targets, height) = hb_relay_targets(&hub, &peers, &block, None).expect("offered");
+    let held = hold_decode_permits().await;
+    let mut send = std::pin::pin!(hb_relay_send(&hub, &block, height, targets));
+    assert!(
+        build_parked(send.as_mut()).await,
+        "the build waits for a decode permit"
+    );
+    hub.accept_received_block(sibling.clone()).unwrap();
+    assert_eq!(hub.tip_hash(), Some(sibling.block_hash()));
+    drop(held);
+
+    assert!(tokio::time::timeout(Duration::from_secs(10), send)
+        .await
+        .expect("relay finishes")
+        .is_none());
+    assert!(!hub.has_block(&hash));
+    assert!(
+        !hub.cache.has_servable(&hash),
+        "a block off the tip is not staged"
+    );
+    assert!(!sent_cmpct(&sent(&mut target_rx), hash));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `invalidateblock` on the block while the compact block is being built
+/// drops any staged copy with the mark. The relay does not stage the block
+/// again or send it, though its parent is still the tip.
+#[tokio::test]
+async fn hb_relay_drops_a_block_invalidated_during_the_build() {
+    let (dir, hub) = open_genesis_announce("relay-invalidated", true);
+    let hub = hub.into_arc();
+    let block = hb_tip_child(&hub);
+    let hash = block.block_hash();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (_target, mut target_rx) = hb_relay_target(&peers, &hub, 18505);
+    let (targets, height) = hb_relay_targets(&hub, &peers, &block, None).expect("offered");
+    let held = hold_decode_permits().await;
+    let mut send = std::pin::pin!(hb_relay_send(&hub, &block, height, targets));
+    assert!(
+        build_parked(send.as_mut()).await,
+        "the build waits for a decode permit"
+    );
+    hub.note_invalid_block(hash);
+    assert_eq!(hub.tip_hash(), Some(block.header.prev_blockhash));
+    drop(held);
+
+    assert!(tokio::time::timeout(Duration::from_secs(10), send)
+        .await
+        .expect("relay finishes")
+        .is_none());
+    assert!(
+        !hub.cache.has_servable(&hash),
+        "an invalid block is not staged"
+    );
+    assert!(!sent_cmpct(&sent(&mut target_rx), hash));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The relay hands back its owner of the staged body as a guard, built in
+/// the job that staged it. A caller that drops the guard, or is dropped
+/// before the job returns, releases that owner on `rbtc-off-pool`.
+#[tokio::test]
+async fn hb_relay_owner_dropped_unstages_the_body() {
+    let (dir, hub) = open_genesis_announce("relay-owner-dropped", true);
+    let hub = hub.into_arc();
+    let block = hb_tip_child(&hub);
+    let hash = block.block_hash();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (_target, mut target_rx) = hb_relay_target(&peers, &hub, 18506);
+    let (targets, height) = hb_relay_targets(&hub, &peers, &block, None).expect("offered");
+    let staged = hb_relay_send(&hub, &block, height, targets).await;
+    assert!(sent_cmpct(&sent(&mut target_rx), hash));
+    assert!(hub.cache.has_servable(&hash), "staged for getblocktxn");
+    drop(staged);
+    // The drop queued the release before this job.
+    rbitcoin_net::off_pool(|| ()).await;
+    assert!(
+        !hub.cache.has_servable(&hash),
+        "the last owner took the body with it"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// `cmpctblock` that waits on one transaction, then the `blocktxn` with it.
 async fn cmpct_then_blocktxn(
     hub: &ChainHub,

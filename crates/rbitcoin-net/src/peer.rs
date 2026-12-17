@@ -284,7 +284,8 @@ pub async fn accept_received_from_peer(
 /// `UnknownParent` and a lost tip race come back as
 /// [`AcceptOutcome::IgnoredWeaker`]. A not-yet-valid timestamp is not a
 /// permanent reject, and the store still has no body.
-fn drop_servable_after_accept(
+#[doc(hidden)]
+pub fn drop_servable_after_accept(
     hub: &ChainHub,
     announced: &bitcoin::BlockHash,
     r: &Result<AcceptOutcome, NetError>,
@@ -8886,22 +8887,27 @@ async fn cmpct_tip_announce(
 }
 
 /// Header persist and prefill for a block already in hand, then the body
-/// check and short ids.
+/// check and short ids, then [`stage_for_relay`].
 ///
-/// An `Arc` hub persists the header on the blocking pool and hashes the
-/// body on `rbtc-scripts-*`. A stack hub (tests) does both inline.
-/// `Ok(None)` is a header the store refused, a mutated body, or a body that
-/// did not become a compact message. A closed permit or a failed join is
-/// `Err`, the same class as [`cmpct_tip_announce`].
+/// An `Arc` hub persists the header and stages the body on the blocking
+/// pool, and hashes the body on `rbtc-scripts-*`. A stack hub (tests) does
+/// all of it inline. `Ok(None)` is a header the store refused, a mutated body, a body
+/// that did not become a compact message, or a block [`stage_for_relay`]
+/// refused. A closed permit or a failed join is `Err`, the same class as
+/// [`cmpct_tip_announce`].
 async fn cmpct_announce_off_session(
     hub: &ChainHub,
     block: Block,
     height: u32,
-) -> Result<Option<NetworkMessage>, NetError> {
+) -> Result<Option<(NetworkMessage, StagedServable)>, NetError> {
     let Some(owned) = hub.shared_arc() else {
-        return Ok(hb_relay_message(hub, &block, height));
+        let Some(msg) = hb_relay_message(hub, &block, height) else {
+            return Ok(None);
+        };
+        return Ok(stage_for_relay(hub, block).map(|staged| (msg, staged)));
     };
     let cpu_hub = Arc::clone(&owned);
+    let stage_hub = Arc::clone(&owned);
     let permit = block_reconstruct_permit().await?;
     let joined = tokio::task::spawn_blocking(move || {
         let _region = crate::reactor::BlockingRegion::enter();
@@ -8912,11 +8918,46 @@ async fn cmpct_announce_off_session(
     let Some((block, pref, nonce)) = map_cmpct_relay_join(joined)? else {
         return Ok(None);
     };
-    rbitcoin_consensus::script_pool::run_cpu(move || {
-        hb_relay_cmpct(cpu_hub.as_ref(), &block, height, nonce, &pref)
+    let built = rbitcoin_consensus::script_pool::run_cpu(move || {
+        hb_relay_cmpct(cpu_hub.as_ref(), &block, height, nonce, &pref).map(|msg| (msg, block))
     })
     .await
-    .ok_or(NetError::Protocol("cmpct relay join failed"))
+    .ok_or(NetError::Protocol("cmpct relay join failed"))?;
+    let Some((msg, block)) = built else {
+        return Ok(None);
+    };
+    // A caller dropped during this job drops the guard with the result.
+    let joined = tokio::task::spawn_blocking(move || {
+        let _region = crate::reactor::BlockingRegion::enter();
+        stage_for_relay(stage_hub.as_ref(), block)
+    })
+    .await;
+    Ok(map_cmpct_relay_join(joined)?.map(|staged| (msg, staged)))
+}
+
+/// Stage the body for `getblocktxn`: a peer can ask for the missing
+/// transactions as soon as the message leaves, before connect writes the
+/// body. Connect drops the staged copy once the body is in the tip cache,
+/// and `invalidateblock` drops it with the mark. A block that connected,
+/// was marked invalid, or whose parent left the tip during the build is
+/// unstaged here and not sent. `Some` owns one owner of the staging.
+fn stage_for_relay(hub: &ChainHub, block: Block) -> Option<StagedServable> {
+    // The ancestry walk in `is_block_invalid` can read headers from the store.
+    rbitcoin_primitives::assert_not_script_worker("relay recheck");
+    let hash = block.block_hash();
+    let prev = block.header.prev_blockhash;
+    let gen = hub.cache.stage_servable(block);
+    // Owned from here, so a panic in the checks still releases it.
+    let staged = StagedServable {
+        cache: Some(Arc::clone(&hub.cache)),
+        hash,
+        gen,
+    };
+    if hub.has_block(&hash) || hub.is_block_invalid(&hash) || hub.tip_hash() != Some(prev) {
+        staged.drop_staging();
+        return None;
+    }
+    Some(staged)
 }
 
 fn hb_relay_prepare(hub: &ChainHub, block: Block) -> Option<(Block, Vec<usize>, u64)> {
@@ -9019,26 +9060,36 @@ pub async fn relay_new_pow_valid_block(
     block: &Block,
     from: Option<&crate::peers::LivePeer>,
 ) {
-    if !hub.meets_minimum_chain_work() {
-        return;
-    }
-    if !compact_blocks_ok(hub) {
-        return;
-    }
-    let hash = block.block_hash();
-    if hub.has_block(&hash) {
-        return;
-    }
-    let Some(tip) = hub.tip_hash() else {
-        return;
-    };
-    if block.header.prev_blockhash != tip {
-        return;
-    }
     let Some(ph) = from.and_then(|s| s.peer_hub()) else {
         return;
     };
-    let from_id = from.map(|s| s.id);
+    let Some((targets, height)) = hb_relay_targets(hub, &ph, block, from.map(|s| s.id)) else {
+        return;
+    };
+    if let Some(staged) = hb_relay_send(hub, block, height, targets).await {
+        // The P2P accept path retires the staging by hash.
+        staged.keep();
+    }
+}
+
+/// Peers [`relay_new_pow_valid_block`] offers `block` to, and its height.
+/// `None` when no peer would be offered it. `from_id` is the sender, skipped.
+/// The ancestor walk can read headers from the store, so an RPC caller runs
+/// this under its read budget.
+#[doc(hidden)]
+pub fn hb_relay_targets(
+    hub: &ChainHub,
+    ph: &crate::peers::PeerHub,
+    block: &Block,
+    from_id: Option<u64>,
+) -> Option<(Vec<Arc<crate::peers::LivePeer>>, u32)> {
+    if !hub.meets_minimum_chain_work() || !compact_blocks_ok(hub) {
+        return None;
+    }
+    let hash = block.block_hash();
+    if hub.has_block(&hash) || block.header.prev_blockhash != hub.tip_hash()? {
+        return None;
+    }
     let prev = block.header.prev_blockhash;
     let targets: Vec<_> = ph
         .live_peers()
@@ -9046,25 +9097,33 @@ pub async fn relay_new_pow_valid_block(
         .filter(|s| hb_peer_offered_block(hub, s, from_id, hash, prev))
         .collect();
     if targets.is_empty() {
-        return;
+        return None;
     }
-    let Some(height) = hub.header_height(&prev).map(|h| h.saturating_add(1)) else {
-        return;
-    };
+    let height = hub.header_height(&prev)?.saturating_add(1);
     if !hub.params.segwit_active_at(height) {
-        return;
+        return None;
     }
-    let msg = match cmpct_announce_off_session(hub, block.clone(), height).await {
-        Ok(Some(msg)) => msg,
-        Ok(None) => return,
+    Some((targets, height))
+}
+
+/// Build the `cmpctblock`, stage the body for `getblocktxn`, and send it to
+/// `targets`. `Some` is the caller's owner of the body it left staged.
+#[doc(hidden)]
+pub async fn hb_relay_send(
+    hub: &ChainHub,
+    block: &Block,
+    height: u32,
+    targets: Vec<Arc<crate::peers::LivePeer>>,
+) -> Option<StagedServable> {
+    let (msg, staged) = match cmpct_announce_off_session(hub, block.clone(), height).await {
+        Ok(Some(built)) => built,
+        Ok(None) => return None,
         Err(e) => {
             rbitcoin_log::warn!("p2p: high-bandwidth compact relay skipped: {e}");
-            return;
+            return None;
         }
     };
-    // The peer can ask for the missing transactions as soon as this message
-    // leaves. Connect has not written the body yet.
-    hub.cache.stage_servable(block.clone());
+    let hash = block.block_hash();
     for s in targets {
         let Some(out) = s.writer() else {
             continue;
@@ -9072,6 +9131,54 @@ pub async fn relay_new_pow_valid_block(
         if out.send(msg.clone()).is_ok() {
             s.note_best_header_sent(hash);
             s.note_last_tip_offered(hash);
+        }
+    }
+    Some(staged)
+}
+
+/// One owner of the body [`hb_relay_send`] staged. [`Self::release`] or a
+/// drop gives that owner up, and the body goes with its last owner. A drop
+/// queues the release on `rbtc-off-pool`, off the Tokio worker.
+#[must_use]
+pub struct StagedServable {
+    cache: Option<Arc<crate::cache::BlockCache>>,
+    hash: BlockHash,
+    gen: u64,
+}
+
+impl StagedServable {
+    pub fn hash(&self) -> &BlockHash {
+        &self.hash
+    }
+
+    /// Leave the staging to the by-hash drops: connect, `invalidateblock`,
+    /// and the P2P accept rule.
+    fn keep(mut self) {
+        self.cache = None;
+    }
+
+    /// Drop this staging for every owner, on the calling thread. A later
+    /// staging of the hash stays.
+    pub fn drop_staging(mut self) {
+        if let Some(cache) = self.cache.take() {
+            cache.drop_staging(&self.hash, self.gen);
+        }
+    }
+
+    /// Give up this owner on the calling thread, for a caller already off
+    /// the reactor.
+    pub fn release(mut self) {
+        if let Some(cache) = self.cache.take() {
+            cache.release_servable(&self.hash, self.gen);
+        }
+    }
+}
+
+impl Drop for StagedServable {
+    fn drop(&mut self) {
+        if let Some(cache) = self.cache.take() {
+            let (hash, gen) = (self.hash, self.gen);
+            crate::reactor::queue_off_pool(move || cache.release_servable(&hash, gen));
         }
     }
 }
