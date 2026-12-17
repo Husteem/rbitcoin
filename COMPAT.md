@@ -23,14 +23,15 @@ Do not mix unrelated dialect work into the same step.
 
 ## Reference order for the Esplora dialect
 
-An Esplora REST route answers as the first of these that defines the answer:
+By default an Esplora REST route answers as the first of these that defines the answer:
 
-1. Bitcoin Core, for every value Core defines. Where an Esplora dialect and Core disagree on such a value, Core wins (example: `vsize` in `/mempool/recent` is `ceil(weight / 4)` per BIP141).
+1. Bitcoin Core, for a value Core defines.
 2. mempool/electrs, pinned at `e55bd2a`.
 3. Blockstream/electrs, pinned at `a5e1bd6`, for a route mempool/electrs does not have.
-4. Every deliberate deviation from that answer is listed in this file with its reason and pinned by a test.
 
-Entries cite these rules by number.
+A row in this file wins over that default, including where copying a reference would copy a bug. Such a row states its reason and is pinned by a test. Later entries cite these rules by number.
+
+`vsize` in `/mempool/recent` follows BIP141, `ceil(weight / 4)`; mempool/electrs `e55bd2a` floors it (`weight / 4`).
 
 ## Active product track
 
