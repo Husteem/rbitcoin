@@ -95,7 +95,7 @@ pub use ban::{
 };
 pub use broadcast_reject::BroadcastReject;
 pub use cache::BlockCache;
-pub use chain::{check_block_proposal_with, AcceptOutcome, ChainHub, ChainTipInfo, TipEvent};
+pub use chain::{AcceptOutcome, ChainHub, ChainTipInfo, TipEvent};
 pub use compact::{
     classify_v2_cmpct_peer, cmpct_init_data_ok, shortid_map_from_txs, try_reconstruct,
     v2_header_hashes, CmpctPeerFrame,

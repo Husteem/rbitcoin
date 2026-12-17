@@ -699,10 +699,7 @@ fn stats_for_stamped(
     want: &[String],
 ) -> Result<BlockStats, Value> {
     let mediantime = median_time_past_header(ctx, &stamped.rec)?;
-    let params = match ctx.chain.as_ref() {
-        Some(c) => c.params.clone(),
-        None => rbitcoin_consensus::ChainParams::for_network(ctx.network),
-    };
+    let params = &ctx.chain.params;
     let subsidy = rbitcoin_consensus::block_subsidy(height.0, &params);
     let outputs = StampedOutputs::read(
         ctx.query.as_ref(),
@@ -758,10 +755,7 @@ fn stats_for_connected(
     parents: &PrevoutMap,
 ) -> Result<BlockStats, Value> {
     let mediantime = median_time_past_header(ctx, rec)?;
-    let params = match ctx.chain.as_ref() {
-        Some(c) => c.params.clone(),
-        None => rbitcoin_consensus::ChainParams::for_network(ctx.network),
-    };
+    let params = &ctx.chain.params;
     let subsidy = rbitcoin_consensus::block_subsidy(height.0, &params);
     compute_block_stats(height.0, block, mediantime, subsidy, |op| {
         parents.get(op).cloned()
