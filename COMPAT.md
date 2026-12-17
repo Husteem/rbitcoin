@@ -838,6 +838,7 @@ A single reply larger than 64 MiB takes the whole budget so one still goes out a
 `/fee-estimates` is sat/vB at the estimator's 1 sat/kvB resolution, each at least `mempoolminfee`.
 A target without an estimate is left out.
 When none has one, mainnet is **503** `fee estimates unavailable` and every other network is **200** `{}`.
+A 200, `{}` included, carries `Cache-Control: public, max-age=10`, as mempool/electrs `e55bd2a` and Blockstream/electrs `a5e1bd6` send every `/fee-estimates` answer (`TTL_SHORT`, `src/rest.rs`); the mainnet 503 carries no `Cache-Control`, like electrs' error answers; whether an intermediary stores it is left to that intermediary's policy.
 mempool.space `/api/v1/fees/recommended` is its backend's surface, not served here (**404**).
 
 ### `/mempool/removed`
