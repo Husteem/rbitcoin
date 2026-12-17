@@ -1878,7 +1878,7 @@ async fn remaining_routes_fixture() {
     let (st, raw, body) = http_get_raw(main_handle.local_addr, "/fee-estimates").await;
     assert_eq!(st, 503, "{body}");
     assert!(body.contains("fee estimates unavailable"), "{body}");
-    // A 503 carries no freshness, so no cache keeps it.
+    // The mainnet 503 sends no `Cache-Control`.
     assert_eq!(header_value(&raw, "cache-control"), None, "{raw}");
 
     // mempool.space's tiers are its backend's /api/v1 surface, not Esplora's.

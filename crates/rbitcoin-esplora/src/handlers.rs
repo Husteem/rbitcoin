@@ -2594,7 +2594,7 @@ const FEE_ESTIMATES_CACHE_CONTROL: &str = "public, max-age=10";
 /// Esplora `/fee-estimates` answer for the estimator's `(target, BTC/kvB)`
 /// pairs. A 200, `{}` included, carries [`FEE_ESTIMATES_CACHE_CONTROL`] as
 /// electrs sends it; the mainnet 503 carries no `Cache-Control`, like
-/// electrs' error answers, so no cache keeps it.
+/// electrs' error answers.
 #[doc(hidden)]
 pub fn fee_estimates_response(pairs: &[(u32, f64)], network: Network) -> Response {
     let mut resp = match fee_estimates_from(pairs) {

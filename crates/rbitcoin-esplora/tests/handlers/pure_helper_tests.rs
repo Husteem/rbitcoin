@@ -109,7 +109,7 @@ fn fee_estimates_cache_control_follows_electrs() {
             "{network}"
         );
     }
-    // Mainnet without an estimate is a 503 without freshness, so no cache keeps it.
+    // Mainnet without an estimate is a 503 that sends no `Cache-Control`.
     for pairs in [&cold[..], &[]] {
         let resp = fee_estimates_response(pairs, Network::Bitcoin);
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
