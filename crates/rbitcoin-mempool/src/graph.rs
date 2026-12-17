@@ -244,6 +244,8 @@ pub struct TxGraph {
     pub bytes_per_sigop: u64,
     /// Sigop allowance held back for the block's coinbase/template overhead.
     pub block_reserved_sigops: u64,
+    /// Clusters linearized into the index ([`Self::cluster_index_runs`]).
+    index_runs: u64,
 }
 
 impl Default for TxGraph {
@@ -263,6 +265,7 @@ impl Default for TxGraph {
             cluster_weight_limit: MAX_CLUSTER_WEIGHT,
             bytes_per_sigop: DEFAULT_BYTES_PER_SIGOP,
             block_reserved_sigops: COINBASE_SIGOPS_RESERVE,
+            index_runs: 0,
         }
     }
 }
@@ -285,15 +288,60 @@ impl TxGraph {
 
     /// Overlay Core `-bytespersigop` and re-rank every live chunk on it.
     pub fn set_bytes_per_sigop(&mut self, bytes_per_sigop: u64) {
+        if self.bytes_per_sigop == bytes_per_sigop {
+            return;
+        }
         self.bytes_per_sigop = bytes_per_sigop;
+        self.index_all();
+    }
+
+    /// Drop the cluster index and linearize each cluster once.
+    fn index_all(&mut self) {
         self.invalidate_chunk_cache();
         self.worst_chunks.clear();
         self.worst_rep_rate.clear();
-        // Startup-only config: one cluster walk per live tx is acceptable.
+        let mut seen = HashSet::new();
         let ids: Vec<Txid> = self.entries.keys().copied().collect();
         for t in ids {
-            self.index_cluster_of(&t);
+            // A member of a cluster indexed earlier in this pass.
+            if seen.contains(&t) {
+                continue;
+            }
+            self.index_component(&t, &mut seen);
         }
+    }
+
+    /// Index the cluster `txid` belongs to and add its members to `seen`.
+    /// The membership walk that finds the members is the one the index
+    /// linearizes.
+    fn index_component(&mut self, txid: &Txid, seen: &mut HashSet<Txid>) {
+        let Some((members, total_weight)) = self.component_members(txid) else {
+            return;
+        };
+        seen.extend(members.iter().copied());
+        if let Some(c) = self.cluster_from_members(members, total_weight, |_| 0) {
+            self.index_cluster(c);
+        }
+    }
+
+    /// A fresh empty graph with this graph's cluster limits and sigop knobs.
+    pub(crate) fn empty_like(&self) -> TxGraph {
+        TxGraph {
+            cluster_count_limit: self.cluster_count_limit,
+            cluster_vsize_limit: self.cluster_vsize_limit,
+            cluster_weight_limit: self.cluster_weight_limit,
+            bytes_per_sigop: self.bytes_per_sigop,
+            block_reserved_sigops: self.block_reserved_sigops,
+            ..TxGraph::default()
+        }
+    }
+
+    /// How many times a cluster was linearized into the worst-chunk index
+    /// since this graph was created. Each linearization walks and sorts the
+    /// whole cluster, so this counts the index work a pass did.
+    #[doc(hidden)]
+    pub fn cluster_index_runs(&self) -> u64 {
+        self.index_runs
     }
 
     pub fn bytes_per_sigop(&self) -> u64 {
@@ -368,9 +416,14 @@ impl TxGraph {
 
     #[doc(hidden)]
     pub fn index_cluster_of(&mut self, txid: &Txid) {
-        let Some(c) = self.cluster_of(txid) else {
-            return;
-        };
+        if let Some(c) = self.cluster_of(txid) {
+            self.index_cluster(c);
+        }
+    }
+
+    /// Put `c`'s worst chunk into the index under its representative.
+    fn index_cluster(&mut self, c: Cluster) {
+        self.index_runs += 1;
         let Some(&rep) = c.members.iter().next() else {
             return;
         };
@@ -653,6 +706,13 @@ impl TxGraph {
         for r in old_reps {
             self.drop_cluster_index(r);
         }
+        self.link(entry, tx);
+        self.index_cluster_of(&txid);
+    }
+
+    /// Wire `entry`'s edges and maps. Leaves the cluster index alone.
+    fn link(&mut self, entry: TxEntry, tx: &Transaction) {
+        let txid = entry.txid;
         let weight = entry.weight;
         let parents: BTreeSet<Txid> = tx
             .input
@@ -710,7 +770,6 @@ impl TxGraph {
             }
             self.spends.insert(op, child_id);
         }
-        self.index_cluster_of(&txid);
     }
 
     /// Remove a tx and unlink edges. Returns the removed entry if present.
@@ -1262,7 +1321,8 @@ impl TxGraph {
             .map(|((_, rep), ch)| (*rep, ch.clone()))
     }
 
-    /// Rebuild helper: clear and re-insert from an ordered list (parents first best-effort).
+    /// Rebuild helper: clear and re-insert from an ordered list (parents first
+    /// best-effort), then index each cluster once.
     pub fn rebuild_from(&mut self, items: Vec<(TxEntry, std::sync::Arc<Transaction>)>) {
         self.invalidate_chunk_cache();
         self.entries.clear();
@@ -1295,9 +1355,10 @@ impl TxGraph {
             };
             for t in batch {
                 if let Some((e, tx)) = pending.remove(&t) {
-                    self.insert(e, &tx);
+                    self.link(e, &tx);
                 }
             }
         }
+        self.index_all();
     }
 }

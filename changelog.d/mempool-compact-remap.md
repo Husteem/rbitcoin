@@ -11,3 +11,9 @@ Changed
   compact rebuilds the pool graph from disk` warning with the reason. That
   rebuild retires a second live row for the same transaction, so a
   confirmed transaction does not come back at the next start.
+- **A pool rebuild linearizes each cluster once.** Opening the pool, and a
+  compaction that falls back to the full rebuild, link every transaction
+  first and then index each cluster once, instead of re-linearizing a
+  cluster on every insert into it. A configured `-bytespersigop` re-ranks
+  each cluster once at start, not once per member, and a value equal to the
+  current one re-ranks nothing.
