@@ -1384,7 +1384,7 @@ pub enum AcceptPath {
     /// A `submitpackage` member. The caller trims afterwards, and an orphan
     /// comes back instead of being paired or parked.
     PackageMember(Tentative),
-    /// A 1p1c parent that `prioritisetransaction` lifted over the floor,
+    /// A 1p1c parent that clears the floor on its own modified fee,
     /// admitted on its own: as [`Self::Relay`], except that a failure does
     /// not look for a waiting child again.
     Alone,
@@ -1690,7 +1690,7 @@ pub struct MempoolHub {
     /// leaves it empty.
     #[cfg(debug_assertions)]
     before_waiting_spender: Mutex<Option<crate::chain::TestHook>>,
-    /// Test hook. Runs once when a child whose lifted parent enters alone
+    /// Test hook. Runs once when a child whose parent enters alone
     /// has set its parked copy aside, before the parent is admitted
     /// ([`Self::set_before_lone_parent`]). Production leaves it empty.
     #[cfg(debug_assertions)]
@@ -3719,7 +3719,7 @@ impl MempoolHub {
     }
 
     /// Run `hook` once when a child next sets its parked copy aside for a
-    /// lifted parent that enters alone, before the parent is admitted.
+    /// parent that enters alone, before the parent is admitted.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn set_before_lone_parent(&self, hook: impl FnOnce() + Send + 'static) {
@@ -4724,8 +4724,9 @@ impl MempoolHub {
         let pid = parent.compute_txid();
         match self.admit_1p1c(&child, utxo, &BTreeSet::from([pid]), origin) {
             PairAdmit::Admitted(_) => self.live_accept_result(&pid),
-            // A delta that lifted the parent since its own fee check: it
-            // enters alone, and its promotion judges the waiting child.
+            // A parent that clears the floor on its own since its fee check
+            // (a delta, or a floor that fell): it enters alone, and its
+            // promotion judges the waiting child.
             PairAdmit::ParentAlone(parent) => self
                 .accept_with_utxo(&parent, utxo, origin, AcceptPath::Alone, 0)
                 .ok(),
@@ -5997,8 +5998,9 @@ impl MempoolHub {
                 .await;
                 return Err(e);
             }
-            // A delta that lifted the parent since its own fee check: it
-            // enters alone, and its promotion judges the waiting child.
+            // A parent that clears the floor on its own since its fee check
+            // (a delta, or a floor that fell): it enters alone, and its
+            // promotion judges the waiting child.
             Ok(PairAdmit::ParentAlone(parent)) => {
                 let alone = Box::pin(self.accept_with_utxo_async(
                     parent,

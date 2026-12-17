@@ -3142,15 +3142,20 @@ impl ActiveMempool {
         Some(parent)
     }
 
-    /// The extra-pool parent of a 1p1c child whose base fee is below the
-    /// mempool fee floor and whose modified fee, with `fee_delta` (sat),
-    /// meets it: a fee failure that `prioritisetransaction` lifted. Core's
+    /// The extra-pool parent of a 1p1c child whose modified fee, with
+    /// `fee_delta` (sat), meets the mempool fee floor on its own. Core's
     /// `AcceptPackage` admits such a parent on its own before any package
     /// evaluation (`validation.cpp:1686-1691`), and judges the child alone
-    /// after it (`validation.cpp:1597-1607`). A parent whose base fee clears
-    /// the floor did not fail on fee and stays on the pair path. Same
-    /// preconditions as [`Self::try_one_parent_package`]: one missing
-    /// parent, not recently invalid, its inputs confirmed.
+    /// after it (`validation.cpp:1597-1607`). The floor is the one at this
+    /// call, so this covers a fee failure that `prioritisetransaction`
+    /// lifted, a parent kept after a fee failure that clears the floor now
+    /// (the rolling floor decayed, the pool left near-full, or a negative
+    /// delta was taken back), and a compact block's extra transaction that
+    /// never failed. The pair path judges the child alone at the floor too,
+    /// so it gains nothing for such a parent and would roll it back with a
+    /// child that fails. Same preconditions as
+    /// [`Self::try_one_parent_package`]: one missing parent, not recently
+    /// invalid, its inputs confirmed.
     #[doc(hidden)]
     pub fn try_lone_parent(
         &self,
@@ -3173,13 +3178,9 @@ impl ActiveMempool {
             .collect();
         let (fee, weight) = fee_and_adjusted_weight(parent, &prev?, self.graph.bytes_per_sigop())?;
         let floor = self.mempool_min_fee_sat_kvb();
-        let lifted = !policy::meets_min_relay_fee_at(fee, weight, floor)
-            && policy::meets_min_relay_fee_at(
-                policy::modified_fee_sat(fee, fee_delta),
-                weight,
-                floor,
-            );
-        lifted.then(|| parent.clone())
+        let alone =
+            policy::meets_min_relay_fee_at(policy::modified_fee_sat(fee, fee_delta), weight, floor);
+        alone.then(|| parent.clone())
     }
 
     /// Combined parent+child modified fee must meet the mempool fee floor,

@@ -630,6 +630,13 @@ fn spend_vout(prev: OutPoint, value: u64) -> Transaction {
     tx
 }
 
+/// Sets the static min relay feerate to twice `parent`'s own feerate. The
+/// parent then does not clear the floor alone, so a 1p1c with it stays on
+/// the pair path, where a child that fails rolls the parent back.
+fn keep_on_pair_path(hub: &MempoolHub, parent: &Transaction, parent_fee: u64) {
+    hub.set_min_relay_sat_kvb(2 * parent_fee * 1_000 / parent.vsize() as u64);
+}
+
 pub(crate) fn spend_true(cb: Txid, fee: u64, spk: ScriptBuf) -> Transaction {
     Transaction {
         version: bitcoin::transaction::Version::TWO,
@@ -2370,6 +2377,7 @@ fn onep_rollback_unindexes_slot_eviction() {
     let parent = spend_true(cbs[1], 50_000, ScriptBuf::from_bytes(vec![0x00]));
     let parent_id = parent.compute_txid();
     assert!(hub.try_note_extra_compact(&parent));
+    keep_on_pair_path(&hub, &parent, 50_000);
     let child = Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: LockTime::ZERO,
@@ -2444,6 +2452,7 @@ fn child_failure_restores_the_replaced_conflict() {
     let parent = spend_true(cbs[0], 50_000, spk);
     let parent_id = parent.compute_txid();
     assert!(hub.try_note_extra_compact(&parent));
+    keep_on_pair_path(&hub, &parent, 50_000);
     let child = spend_vout(OutPoint::new(parent_id, 0), 1);
     let err = block_on(hub.broadcast_client_async(child)).expect_err("child over max fee");
     assert_eq!(err, BroadcastReject::max_fee());
@@ -2487,6 +2496,7 @@ fn child_failure_restores_a_trust_marked_conflict() {
     let parent = spend_true(cbs[0], 50_000, spk);
     let parent_id = parent.compute_txid();
     assert!(hub.try_note_extra_compact(&parent));
+    keep_on_pair_path(&hub, &parent, 50_000);
     let child = spend_vout(OutPoint::new(parent_id, 0), 1);
     let err = block_on(hub.broadcast_client_async(child)).expect_err("child over max fee");
     assert_eq!(err, BroadcastReject::max_fee());
@@ -2525,6 +2535,7 @@ fn child_failure_publishes_the_floor_with_the_conflict_back() {
     let parent = spend_true(cbs[0], 50_000, spk);
     let parent_id = parent.compute_txid();
     assert!(hub.try_note_extra_compact(&parent));
+    keep_on_pair_path(&hub, &parent, 50_000);
     let child = spend_vout(OutPoint::new(parent_id, 0), 1);
     let err = block_on(hub.broadcast_client_async(child)).expect_err("child over max fee");
     assert_eq!(err, BroadcastReject::max_fee());
@@ -2713,15 +2724,18 @@ fn failed_1p1c_trim_restores_the_conflict() {
             .unwrap();
         hub.set_relay_enabled(true);
         hub.admit(&victim).expect("victim");
-        let parent = spend_true(cbs[round], 20_000, spk.clone());
+        let parent = spend_true(cbs[round], 2_000, spk.clone());
         let parent_id = parent.compute_txid();
         assert!(hub.try_note_extra_compact(&parent));
+        keep_on_pair_path(&hub, &parent, 2_000);
+        // The child pays for both over the raised floor, so the pair
+        // commits and the trim decides.
         let mut child = spend_vout(
             OutPoint {
                 txid: parent_id,
                 vout: 0,
             },
-            parent.output[0].value.to_sat() - 5_000,
+            parent.output[0].value.to_sat() - 1_000_000,
         );
         child.output[0].script_pubkey = ScriptBuf::from_bytes(vec![0x51; 4_000]);
         let err = if on_async {
@@ -11029,6 +11043,91 @@ fn prioritised_parent_enters_alone_and_its_child_is_judged_alone() {
         from_peer(&hub, &child, 8, on_async).expect("child pays its own way");
         assert!(hub.contains(&parent.compute_txid()));
         assert!(hub.contains(&child.compute_txid()));
+    }
+}
+
+/// The extra pool keeps a parent that failed on fee even after its base
+/// fee clears the floor again, here once a negative
+/// `prioritisetransaction` delta is taken back. Such a parent clears the
+/// floor on its own, so it too enters alone when its child arrives, as
+/// Core's `AcceptPackage` tries it alone first (`validation.cpp:1686-1691`),
+/// and the child is judged alone. A child below the floor is refused
+/// instead of keeping both out.
+#[test]
+fn retained_parent_that_clears_the_floor_enters_alone() {
+    let (_store, q, cbs) = pad_cbs(4);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+        let base = round * 2;
+
+        let (parent, child) = cpfp_pair(cbs[base], 10_000, 0, false);
+        let pid = parent.compute_txid();
+        hub.prioritise_tx(pid, -10_000);
+        let err = from_peer(&hub, &parent, 7, on_async).expect_err("alone");
+        assert!(
+            matches!(err, AcceptError::Policy("min relay fee")),
+            "{err:?}"
+        );
+        hub.prioritise_tx(pid, 10_000);
+        let err = from_peer(&hub, &child, 8, on_async).expect_err("child alone");
+        assert!(
+            matches!(err, AcceptError::Policy("min relay fee")),
+            "{err:?}"
+        );
+        assert!(hub.contains(&pid));
+        assert!(!hub.contains(&child.compute_txid()));
+        assert_eq!(hub.orphan_count(), 0);
+
+        let (parent, child) = cpfp_pair(cbs[base + 1], 10_000, 10_000, false);
+        let pid = parent.compute_txid();
+        hub.prioritise_tx(pid, -10_000);
+        from_peer(&hub, &parent, 7, on_async).expect_err("alone");
+        hub.prioritise_tx(pid, 10_000);
+        from_peer(&hub, &child, 8, on_async).expect("child pays its own way");
+        assert!(hub.contains(&pid));
+        assert!(hub.contains(&child.compute_txid()));
+    }
+}
+
+/// A parent rejected below the rolling floor stays in the extra pool. Once
+/// the floor has decayed under its own feerate it clears the floor alone,
+/// so its child's arrival admits it on its own, as Core's `AcceptPackage`
+/// tries it alone first (`validation.cpp:1686-1691`), and a child that
+/// fails its own fee check is refused without taking the parent out.
+#[test]
+fn parent_kept_after_a_min_fee_reject_enters_alone_once_the_floor_decays() {
+    let (_store, q, cbs) = pad_cbs(2);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+        hub.lock_write().note_evicted_feerate(5_000);
+
+        let (parent, child) = cpfp_pair(cbs[round], 100, 0, false);
+        let pid = parent.compute_txid();
+        let err = from_peer(&hub, &parent, 7, on_async).expect_err("below the rolling floor");
+        assert!(
+            matches!(err, AcceptError::Policy("mempool min fee")),
+            "{err:?}"
+        );
+        {
+            let mut g = hub.lock_write();
+            g.rolling_updated_ms = g
+                .rolling_updated_ms
+                .saturating_sub(4 * rbitcoin_mempool::accept::ROLLING_FEE_HALFLIFE_MS);
+        }
+        let parent_rate = 100 * 1_000 / parent.vsize() as u64;
+        let floor = hub.lock_read().mempool_min_fee_sat_kvb();
+        assert!(floor < parent_rate, "floor {floor} parent {parent_rate}");
+
+        let err = from_peer(&hub, &child, 8, on_async).expect_err("child alone");
+        assert!(
+            matches!(err, AcceptError::Policy("mempool min fee")),
+            "{err:?}"
+        );
+        assert!(hub.contains(&pid), "on_async={on_async}");
+        assert!(!hub.contains(&child.compute_txid()));
+        assert_eq!(hub.orphan_count(), 0);
     }
 }
 
