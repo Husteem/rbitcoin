@@ -1278,12 +1278,15 @@ pub struct AdmitSpec {
 /// may be the one shutting down (a cancelled task drops its future during
 /// shutdown), where a spawned task never runs. A drop here is rare, so a
 /// short-lived thread costs little. A panic in the promotion is caught and
-/// logged at WARN.
+/// logged at WARN. The promotion runs under the call's store budget
+/// ([`crate::with_store_budget`]), as it would on the call's own task.
 struct LoneParentHold {
     hub: Arc<MempoolHub>,
     parent: Txid,
     /// The parent's outputs the held child spends.
     spends: Vec<OutPoint>,
+    /// The call's store budget, so the promotion's reads stay budgeted.
+    reads: Option<crate::reactor::ArmedReads>,
     hold: Option<rbitcoin_mempool::OrphanHold>,
 }
 
@@ -1303,6 +1306,7 @@ impl Drop for LoneParentHold {
         let hub = Arc::clone(&self.hub);
         let parent = self.parent;
         let spends = std::mem::take(&mut self.spends);
+        let reads = self.reads.take();
         let spawned = std::thread::Builder::new()
             .name("rbtc-orphan-promote".into())
             .spawn(move || {
@@ -1319,11 +1323,11 @@ impl Drop for LoneParentHold {
                     }
                 };
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    runtime.block_on(promote_if_parent_available(
-                        Arc::clone(&hub),
-                        parent,
-                        spends,
-                    ))
+                    let promote = promote_if_parent_available(Arc::clone(&hub), parent, spends);
+                    match reads {
+                        Some(reads) => runtime.block_on(reads.arm(promote)),
+                        None => runtime.block_on(promote),
+                    }
                 }));
                 if run.is_err() {
                     rbitcoin_log::warn!(
@@ -3738,6 +3742,7 @@ impl MempoolHub {
             hub: Arc::clone(self),
             parent,
             spends: spends_of(child, parent),
+            reads: Some(crate::reactor::ArmedReads::capture()),
             hold: Some(hold),
         }
     }

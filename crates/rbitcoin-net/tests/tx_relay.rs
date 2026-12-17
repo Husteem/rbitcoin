@@ -11283,6 +11283,68 @@ fn dropped_call_after_the_lone_parent_promotes_the_parked_copy() {
     assert_eq!(hub.orphan_count(), 0);
 }
 
+/// An API broadcast dropped after its lone parent entered leaves a
+/// promotion behind, and that promotion reads under the broadcast's store
+/// budget: while another caller holds the surface's one permit it waits
+/// in the budget queue, and the parked copy enters once the permit is back.
+#[test]
+fn promotion_after_a_dropped_call_keeps_its_store_budget() {
+    use rbitcoin_query::{ApiReadBudget, ApiSurface};
+    let (_store, q, cbs) = pad_cbs(1);
+    let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    hub.lock_write().note_evicted_feerate(5_000);
+
+    // Over the broadcast's cap, so only the peer's copy can enter.
+    let (parent, child) = cpfp_pair(cbs[0], 100, 1_000_000, false);
+    let pid = parent.compute_txid();
+    let err = from_peer(&hub, &child, 8, false).expect_err("orphan");
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+    let err = hub.admit(&parent).expect_err("parent alone");
+    assert!(
+        matches!(err, AcceptError::Policy("mempool min fee")),
+        "{err:?}"
+    );
+    hub.prioritise_tx(pid, 50_000);
+    hub.pause_after_lone_parent.store(true, Ordering::Release);
+
+    let budget = ApiReadBudget::new(1, &[ApiSurface::Electrum]);
+    let mut send: SendFuture = Box::pin(rbitcoin_net::with_store_budget(
+        Arc::clone(&budget),
+        ApiSurface::Electrum,
+        {
+            let hub = Arc::clone(&hub);
+            let child = child.clone();
+            async move { hub.broadcast_client_async(child).await }
+        },
+    ));
+    block_on(poll_until_lone_parent_parks(&hub, &mut send));
+    assert!(hub.contains(&pid));
+    let permit = budget
+        .try_acquire(ApiSurface::Electrum)
+        .expect("the parked call holds no permit");
+    drop(send);
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while budget.waiting(ApiSurface::Electrum) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the promotion did not wait for the store budget"
+        );
+        std::thread::yield_now();
+    }
+    assert!(!hub.contains(&child.compute_txid()));
+    drop(permit);
+    while !hub.contains(&child.compute_txid()) {
+        assert!(
+            Instant::now() < deadline,
+            "the parked copy was not promoted"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(hub.orphan_count(), 0);
+}
+
 /// A broadcast future, polled by hand.
 type SendFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<LocalBroadcast, BroadcastReject>>>>;
