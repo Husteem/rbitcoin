@@ -243,9 +243,11 @@ async fn sam_line(s: &mut TcpStream) -> Option<String> {
 
 /// A SAM router whose every stream is the one peer. It logs each SESSION
 /// CREATE and STREAM CONNECT, logs `closed <line>` when a session's control
-/// socket ends, and reports the tx each stream carries on `got`.
+/// socket ends, and reports the tx each stream carries on `got`. Each
+/// SESSION STATUS waits `create_delay`, as a tunnel build does.
 async fn sam_recipient(
     sam: TcpListener,
+    create_delay: Duration,
     log: tokio::sync::mpsc::UnboundedSender<String>,
     got: tokio::sync::mpsc::UnboundedSender<bitcoin::Txid>,
 ) {
@@ -261,6 +263,7 @@ async fn sam_recipient(
             let line = sam_line(&mut s).await.unwrap();
             log.send(line.clone()).unwrap();
             if line.starts_with("SESSION CREATE") {
+                tokio::time::sleep(create_delay).await;
                 s.write_all(b"SESSION STATUS RESULT=OK DESTINATION=AAAA\n")
                     .await
                     .unwrap();
@@ -306,7 +309,7 @@ async fn isolated_i2p_send_opens_its_own_transient_session() {
     let sam = sam_l.local_addr().unwrap();
     let (log_tx, mut log) = tokio::sync::mpsc::unbounded_channel();
     let (got_tx, mut got) = tokio::sync::mpsc::unbounded_channel();
-    let router = tokio::spawn(sam_recipient(sam_l, log_tx, got_tx));
+    let router = tokio::spawn(sam_recipient(sam_l, Duration::ZERO, log_tx, got_tx));
 
     let target = NetAddr::I2p {
         dest: [5; 32],
@@ -348,8 +351,45 @@ async fn isolated_i2p_send_opens_its_own_transient_session() {
     router.abort();
 }
 
-/// A SAM router that accepts and never answers ends the send at its limit,
-/// at either step: the session HELLO or the stream connect.
+/// Tunnel build can hold SESSION STATUS past the handshake limit. Each SAM
+/// reply has its own limit, so a slow but healthy router still gets the tx.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn isolated_i2p_send_waits_out_a_slow_session_create() {
+    let sam_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sam = sam_l.local_addr().unwrap();
+    let (log_tx, _log) = tokio::sync::mpsc::unbounded_channel();
+    let (got_tx, mut got) = tokio::sync::mpsc::unbounded_channel();
+    let router = tokio::spawn(sam_recipient(
+        sam_l,
+        Duration::from_millis(600),
+        log_tx,
+        got_tx,
+    ));
+    let proxies = NetProxies {
+        dialer: Dialer::Direct,
+        i2p_sam: Some(sam),
+    };
+    let tx = dummy_tx();
+    send_tx_isolated_bounded(
+        &proxies,
+        &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
+        NetAddr::I2p {
+            dest: [7; 32],
+            port: 0,
+        },
+        Magic::REGTEST,
+        tx.clone(),
+        Duration::from_millis(300),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("a session create under the SAM limit is not a timeout");
+    assert_eq!(got.recv().await, Some(tx.compute_txid()));
+    router.abort();
+}
+
+/// A SAM router that accepts and never answers ends the send at the SAM
+/// reply limit, at either step: the session HELLO or the stream connect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn isolated_i2p_send_gives_up_on_a_silent_sam() {
     for answered in [0usize, 1] {
@@ -378,7 +418,7 @@ async fn isolated_i2p_send_gives_up_on_a_silent_sam() {
         };
         let sent = tokio::time::timeout(
             Duration::from_secs(5),
-            send_tx_isolated_timed(
+            send_tx_isolated_bounded(
                 &proxies,
                 &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
                 NetAddr::I2p {
@@ -387,6 +427,7 @@ async fn isolated_i2p_send_gives_up_on_a_silent_sam() {
                 },
                 Magic::REGTEST,
                 dummy_tx(),
+                Duration::from_secs(5),
                 Duration::from_millis(300),
             ),
         )

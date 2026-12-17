@@ -1,7 +1,7 @@
 //! One-shot isolated SOCKS broadcast of locally submitted transactions.
 
 use crate::error::NetError;
-use crate::i2p_sam::I2pSam;
+use crate::i2p_sam::{I2pSam, SAM_REPLY_TIMEOUT};
 use crate::msg_decode::decode_framed_offload;
 use crate::net_totals::NetTotals;
 use crate::peer::{
@@ -81,7 +81,28 @@ pub async fn send_tx_isolated_timed(
     tx: Transaction,
     limit: Duration,
 ) -> Result<(), NetError> {
-    let (stream, _session) = dial_isolated(proxies, target, limit).await?;
+    send_tx_isolated_bounded(
+        proxies,
+        net_totals,
+        target,
+        magic,
+        tx,
+        limit,
+        SAM_REPLY_TIMEOUT,
+    )
+    .await
+}
+
+pub async fn send_tx_isolated_bounded(
+    proxies: &NetProxies,
+    net_totals: &NetTotals,
+    target: NetAddr,
+    magic: Magic,
+    tx: Transaction,
+    limit: Duration,
+    sam_reply: Duration,
+) -> Result<(), NetError> {
+    let (stream, _session) = dial_isolated(proxies, target, sam_reply).await?;
     let our = stream
         .local_addr()
         .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)));
@@ -111,16 +132,19 @@ pub async fn send_tx_isolated_timed(
 async fn dial_isolated(
     proxies: &NetProxies,
     target: NetAddr,
-    limit: Duration,
+    sam_reply: Duration,
 ) -> Result<(TcpStream, Option<I2pSam>), NetError> {
     match (target, proxies.i2p_sam) {
-        (NetAddr::I2p { .. }, Some(sam)) => tokio::time::timeout(limit, async {
-            let session = I2pSam::connect_transient(sam).await?;
-            let stream = session.stream_connect(&target.host_str()).await?;
+        (NetAddr::I2p { .. }, Some(sam)) => {
+            let session = tokio::time::timeout(sam_reply, I2pSam::connect_transient(sam))
+                .await
+                .map_err(|_| NetError::Timeout)??;
+            let stream =
+                tokio::time::timeout(sam_reply, session.stream_connect(&target.host_str()))
+                    .await
+                    .map_err(|_| NetError::Timeout)??;
             Ok((stream, Some(session)))
-        })
-        .await
-        .map_err(|_| NetError::Timeout)?,
+        }
         _ => Ok((proxies.dialer.connect_isolated_net(target).await?, None)),
     }
 }
