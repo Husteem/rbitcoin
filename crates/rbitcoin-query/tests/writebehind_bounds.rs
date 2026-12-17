@@ -313,3 +313,75 @@ fn spend_index_off_hides_a_range_that_is_already_stored() {
     drop(q);
     drop(dir);
 }
+
+/// Height equal to the next index slot is still that slot. `<` to `<=` returns
+/// before the extend, so the row never lands in the height index.
+#[test]
+fn connect_pin_publish_indexes_the_next_height() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("pub-next-height");
+    let write = rbitcoin_store::ClassCWrite::for_test();
+    q.store()
+        .confirmed
+        .set_raw_for_test(&write, Height(0), 1)
+        .unwrap();
+    let genesis = [0x11; 32];
+    q.publish_confirmed_tip(0, genesis);
+    assert_eq!(q.height_of_hash(&genesis).unwrap(), Some(Height(0)));
+    q.store()
+        .confirmed
+        .set_raw_for_test(&write, Height(1), 2)
+        .unwrap();
+    let next = [0x22; 32];
+    q.publish_confirmed_rows(&[(next, 1)]);
+    assert_eq!(
+        q.height_of_hash(&next).unwrap(),
+        Some(Height(1)),
+        "the next height is the index start, and it is still indexed"
+    );
+}
+
+/// An idle commit wait blocks until the deadline. `now + timeout` to `-` makes
+/// that deadline already past, so the wait returns at once.
+#[test]
+fn connect_pin_idle_commit_wait_uses_the_timeout() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("wait-commit-idle");
+    let started = std::time::Instant::now();
+    let blocked = q.wait_tip_commit_blocked(std::time::Duration::from_millis(200));
+    let elapsed = started.elapsed();
+    assert!(!blocked, "nothing is inside the tip commit");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(150),
+        "the wait must run until the deadline, elapsed {elapsed:?}"
+    );
+}
+
+/// A flush that has not finished still owns the commit. Deleting `!` in
+/// `still_running` treats that flush as done and takes the lock.
+#[test]
+fn connect_pin_try_lock_stays_out_while_flush_runs() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("try-lock-running");
+    q.enter_direct_index_mode_sh(false).unwrap();
+    let hold = q.hold_tip_flushes();
+    q.spawn_tip_flush().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let locked_out = q.try_lock_tip_commit().is_none();
+        let _ = tx.send(locked_out);
+    });
+    let first = rx.recv_timeout(std::time::Duration::from_millis(300));
+    hold.store(false, Ordering::SeqCst);
+    let locked_out = match first {
+        Ok(v) => v,
+        Err(_) => {
+            let v = rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("try_lock returned after the hold cleared");
+            worker.join().unwrap();
+            drop(dir);
+            panic!("try_lock waited on a flush that was still running, then returned {v}");
+        }
+    };
+    worker.join().unwrap();
+    assert!(locked_out, "a running flush keeps the commit lock out");
+    drop(dir);
+}
