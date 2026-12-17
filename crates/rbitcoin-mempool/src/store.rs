@@ -843,6 +843,23 @@ impl Mempool {
         Ok(())
     }
 
+    /// The extra wall time [`stretch_next_mempool_compact`] armed for this
+    /// pool on this thread, zero when nothing is armed.
+    #[cfg(debug_assertions)]
+    pub(crate) fn testing_compact_stretch(&self) -> std::time::Duration {
+        COMPACT_STRETCH.with(|armed| {
+            let mut armed = armed.borrow_mut();
+            match armed.take() {
+                Some((dir, by)) if dir == self.dir => Some(by),
+                other => {
+                    *armed = other;
+                    None
+                }
+            }
+            .unwrap_or_default()
+        })
+    }
+
     /// True if at least one FREE or DEAD slot can be reused.
     pub fn has_free_slot(&self) -> bool {
         self.find_free_slot().is_some()
@@ -1627,6 +1644,21 @@ fn sigop_sync_fails(dir: &Path) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .any(|p| p == dir)
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static COMPACT_STRETCH: std::cell::RefCell<Option<(PathBuf, std::time::Duration)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The next compact of the pool in `dir` on this thread counts `by` more wall
+/// time than it took, so a test sees a slow compaction without waiting for
+/// one.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn stretch_next_mempool_compact(dir: &Path, by: std::time::Duration) {
+    COMPACT_STRETCH.with(|armed| *armed.borrow_mut() = Some((dir.to_path_buf(), by)));
 }
 
 #[cfg(debug_assertions)]
