@@ -51,6 +51,10 @@ test = false
 name = "suite"
 path = "tests/suite.rs"
 
+[[test]]
+name = "overlay_pins"
+path = "tests/overlay_pins.rs"
+
 [features]
 mutants = []
 # Skip file flushes in `suite` (`cargo test --workspace --features
