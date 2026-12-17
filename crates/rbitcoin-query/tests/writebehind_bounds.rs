@@ -357,12 +357,25 @@ fn connect_pin_idle_commit_wait_uses_the_timeout() {
 
 /// A flush that has not finished still owns the commit. Deleting `!` in
 /// `still_running` treats that flush as done and takes the lock.
+///
+/// A clean table returns before the pause, so the barrier can set `done`
+/// before `try_lock` runs. The dirty confirmed row is what makes the flush
+/// wait inside the hold.
 #[test]
 fn connect_pin_try_lock_stays_out_while_flush_runs() {
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("try-lock-running");
     q.enter_direct_index_mode_sh(false).unwrap();
+    let write = rbitcoin_store::ClassCWrite::for_test();
+    q.store()
+        .confirmed
+        .set_raw_for_test(&write, Height(0), 1)
+        .unwrap();
     let hold = q.hold_tip_flushes();
     q.spawn_tip_flush().unwrap();
+    assert!(
+        hold.wait_until_entered(std::time::Duration::from_secs(2)),
+        "a dirty confirmed row pauses the flush after stores are excluded"
+    );
     let (tx, rx) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
         let locked_out = q.try_lock_tip_commit().is_none();
