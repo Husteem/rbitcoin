@@ -64,5 +64,9 @@ name = "overlay"
 path = "tests/overlay.rs"
 required-features = ["overlay"]
 
+[[test]]
+name = "chain_fixture_pins"
+path = "tests/chain_fixture_pins.rs"
+
 [lints]
 workspace = true
