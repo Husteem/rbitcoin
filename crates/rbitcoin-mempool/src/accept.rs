@@ -795,6 +795,10 @@ pub struct IngestedLive {
 pub struct CompactStats {
     /// Calls to [`ActiveMempool::compact`], including failed ones.
     pub runs: u64,
+    /// Runs that reloaded the graph from disk instead of renumbering its
+    /// slots: the store compaction failed, or its live rows were not the
+    /// graph's entries.
+    pub rebuilds: u64,
     /// Wall time of those calls, in nanoseconds.
     pub wall_ns: u64,
 }
@@ -1226,10 +1230,11 @@ impl ActiveMempool {
         self.compact_stats
     }
 
-    /// Compact durable storage (drop DEAD holes) and rebuild RAM graph.
+    /// Compact durable storage (drop DEAD holes) and point the graph at the
+    /// packed slots.
     pub fn compact(&mut self) -> Result<(u32, usize), MempoolError> {
         let started = Instant::now();
-        let compacted = self.compact_and_rebuild();
+        let compacted = self.compact_and_remap();
         self.compact_stats.runs += 1;
         let wall = started.elapsed();
         #[cfg(debug_assertions)]
@@ -1241,15 +1246,75 @@ impl ActiveMempool {
         compacted
     }
 
-    fn compact_and_rebuild(&mut self) -> Result<(u32, usize), MempoolError> {
+    fn compact_and_remap(&mut self) -> Result<(u32, usize), MempoolError> {
         let compacted = self.store.compact();
-        // The store adopts its packed images before the last fallible steps
-        // (reopen and meta). Rebuild from the slots it now reports on either
-        // outcome; an earlier failure reloads the unchanged image. Returning
-        // with the old graph and packed store would let a later removal mark
-        // the wrong slot.
-        let loaded = self.store.load_live_txs()?;
+        // Packing moves rows, it does not change them: the graph keeps every
+        // entry, edge and body, and only the slot numbers change.
+        let remapped = match &compacted {
+            Ok((packed, _)) => self.remap_slots(*packed),
+            Err(e) => Err(format!("store compaction failed: {e}")),
+        };
+        if let Err(reason) = remapped {
+            rbitcoin_log::warn!("mempool: compact rebuilds the pool graph from disk: {reason}");
+            self.compact_stats.rebuilds += 1;
+            let retired = self.rebuild_from_store()?;
+            // The installed slot table still holds a retired row LIVE: a
+            // compact that reports success has published its death.
+            if retired && compacted.is_ok() {
+                self.store.sync_deaths()?;
+            }
+        }
+        #[cfg(debug_assertions)]
+        self.assert_graph_names_its_slots();
+        // A retired duplicate leaves fewer live rows than the store packed.
+        compacted.map(|(_, body_len)| (self.store.live_count(), body_len))
+    }
+
+    /// Give each graph entry the slot its row packed into. The store packed
+    /// its `packed` live rows into slots `0..packed`. `Err` names how those
+    /// rows differ from the graph; nothing changed then.
+    fn remap_slots(&mut self, packed: u32) -> Result<(), String> {
+        let rows = self.store.live_rows(packed);
+        if rows.len() != self.graph.len() {
+            return Err(format!(
+                "{} live rows, {} graph entries",
+                rows.len(),
+                self.graph.len()
+            ));
+        }
+        let mut seen = HashSet::with_capacity(rows.len());
+        for row in &rows {
+            if !self.graph.contains(&row.txid) {
+                return Err(format!("live row {} is not in the graph", row.txid));
+            }
+            if !seen.insert(row.txid) {
+                return Err(format!("two live rows hold {}", row.txid));
+            }
+        }
+        for row in &rows {
+            #[cfg(debug_assertions)]
+            self.store.testing_remap_interrupt(row.slot, rows.len());
+            self.graph.set_slot(&row.txid, row.slot);
+            if row.trust_kept {
+                self.trust_kept.insert(row.txid);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reload the graph from the store's live rows. A store compaction that
+    /// failed after it adopted its packed images leaves those slots, an
+    /// earlier failure the unchanged ones; either way the old graph names
+    /// rows the store no longer has where it thinks. `true` when it retired
+    /// a row; the death is queued, not yet on disk.
+    fn rebuild_from_store(&mut self) -> Result<bool, MempoolError> {
+        let mut loaded = self.store.load_live_txs()?;
+        // Of two LIVE rows for one txid the later one loads. Put marked rows
+        // last (a stable sort) so a marked row survives the retirement below
+        // and the trust mark stays on disk.
+        loaded.sort_by_key(|l| l.trust_kept);
         let live = loaded.len() as u32;
+        let rows: Vec<(u32, Txid)> = loaded.iter().map(|l| (l.slot, l.packed.txid)).collect();
         // The same entries in new slots: each keeps the sequence its insert
         // took and its height.
         let kept = |txid: &Txid| self.graph.get(txid).map_or((0, 0), |e| (e.seq, e.height));
@@ -1272,7 +1337,33 @@ impl ActiveMempool {
         self.vin_aux = ingested.vin_aux;
         self.trust_kept = ingested.trust_kept;
         self.store.set_live_count(live);
-        compacted
+        // Two LIVE rows for one txid load as one entry. A removal marks only
+        // the entry's slot DEAD, so the other row would reload the tx at the
+        // next open: retire it now.
+        let mut retired = false;
+        for (slot, txid) in rows {
+            if self.graph.get(&txid).is_some_and(|e| e.slot != slot) {
+                self.store.mark_slot_dead(slot)?;
+                retired = true;
+            }
+        }
+        Ok(retired)
+    }
+
+    /// Every graph entry's slot is a LIVE row naming that entry, and the
+    /// store counts as many live rows as the graph holds. A removal marks
+    /// `entry.slot` DEAD, so a wrong slot kills another transaction on disk.
+    #[cfg(debug_assertions)]
+    fn assert_graph_names_its_slots(&self) {
+        for (txid, e) in self.graph.iter() {
+            assert_eq!(
+                self.store.live_txid_at(e.slot),
+                Some(*txid),
+                "graph entry names slot {}",
+                e.slot
+            );
+        }
+        assert_eq!(self.store.live_count() as usize, self.graph.len());
     }
 
     #[doc(hidden)]
