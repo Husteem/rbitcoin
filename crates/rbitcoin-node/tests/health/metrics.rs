@@ -10,7 +10,7 @@ fn rpc_ctx(
 ) {
     let mp_dir = rbitcoin_store::testutil::TempDir::labeled("metrics-mp").unwrap();
     let mp = rbitcoin_net::MempoolHub::open_with_weight(
-        mp_dir.path().to_path_buf(),
+        mp_dir.path(),
         std::sync::Arc::clone(&hub.query),
         300_000_000,
     )

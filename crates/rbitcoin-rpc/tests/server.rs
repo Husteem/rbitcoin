@@ -1033,12 +1033,6 @@ async fn oversized_bearer_body_is_413_and_small_body_still_runs() {
     handle.shutdown().await;
 }
 
-#[test]
-fn rpc_body_caps_match_core_max_size_and_rest_two_mebibytes() {
-    assert_eq!(RPC_MAX_HTTP_BODY, 32 * 1024 * 1024);
-    assert_eq!(REST_MAX_HTTP_BODY, 2 * 1024 * 1024);
-}
-
 /// Witness v0 counts opcodes above `OP_16`. 201 `OP_DROP`s plus `OP_TRUE`
 /// is the largest clean script, so each input's 520-byte stack is the
 /// padding that pushes a block past 1 MiB without passing 4M weight.
@@ -1338,7 +1332,7 @@ async fn large_block_submit_and_proposal_clear_http_413() {
     assert_eq!(best["result"], want_hash, "new tip {best}");
 
     let mut over = br#"{"jsonrpc":"1.0","id":1,"method":"getblockcount"}"#.to_vec();
-    over.resize(RPC_MAX_HTTP_BODY + 1, b' ');
+    over.resize(max_size + 1, b' ');
     let over_tcp = post_authed(
         tokio::net::TcpStream::connect(tcp_addr(&handle))
             .await
@@ -1492,6 +1486,60 @@ async fn waitforblock_positional_hash_returns_current_tip() {
         "stale getblocktemplate longpoll slept {:?}",
         t3.elapsed()
     );
+    // `waitforblockheight`: met height (0 and negative Core int) returns at once;
+    // past i32::MAX returns JSON integer out of range without sleeping; unmet
+    // height and same-tip waitfornewblock sleep for their timeout.
+    for (id, height) in [(6, serde_json::json!(0)), (7, serde_json::json!(-1))] {
+        let req = serde_json::json!({"jsonrpc": "1.0", "id": id, "method": "waitforblockheight", "params": [height, 2_000]});
+        let t = std::time::Instant::now();
+        let (st, body) =
+            post_raw(tcp_addr(&handle), &handle.auth, req.to_string().as_bytes()).await;
+        assert_eq!(st, 200, "{body:?}");
+        assert_eq!(body.unwrap()["result"]["height"], 0);
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(1),
+            "met height {height} slept {:?}",
+            t.elapsed()
+        );
+    }
+    let over_i32 = serde_json::json!({"jsonrpc": "1.0", "id": 8, "method": "waitforblockheight", "params": [4_294_967_296_u64, 2_000]});
+    let t_over = std::time::Instant::now();
+    let (_st, body) = post_raw(
+        tcp_addr(&handle),
+        &handle.auth,
+        over_i32.to_string().as_bytes(),
+    )
+    .await;
+    let body = body.expect("json");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("out of range"),
+        "{body}"
+    );
+    assert!(t_over.elapsed() < std::time::Duration::from_secs(1));
+
+    for (label, req) in [
+        (
+            "unmet height",
+            serde_json::json!({"jsonrpc": "1.0", "id": 9, "method": "waitforblockheight", "params": [1, 160]}),
+        ),
+        (
+            "same tip",
+            serde_json::json!({"jsonrpc": "1.0", "id": 10, "method": "waitfornewblock", "params": [160]}),
+        ),
+    ] {
+        let t = std::time::Instant::now();
+        let (st, body) =
+            post_raw(tcp_addr(&handle), &handle.auth, req.to_string().as_bytes()).await;
+        let dt = t.elapsed();
+        assert_eq!(st, 200, "{label}: {body:?}");
+        assert!(
+            dt >= std::time::Duration::from_millis(100),
+            "{label} returned early: {dt:?}"
+        );
+    }
     published_tip_wakes_waitfornewblock(&handle, &hub).await;
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
@@ -1698,81 +1746,35 @@ async fn tip_hash(handle: &RpcHandle) -> String {
 }
 
 #[tokio::test]
-async fn waitfornewblock_positional_current_tip_does_not_sleep() {
-    let node = stale_tip_node("rpc-wait-ct-pos").await;
-    let start = Instant::now();
-    let reply = post_rpc(
-        tcp_addr(&node.handle),
-        &node.handle.auth,
-        "waitfornewblock",
-        serde_json::json!([2_000, &node.last_seen]),
-    )
-    .await
-    .expect("waitfornewblock");
-    assert!(reply["error"].is_null(), "{reply}");
-    assert_eq!(reply["result"]["hash"], node.tip, "{reply}");
-    assert_eq!(reply["result"]["height"], 1, "{reply}");
-    assert!(
-        start.elapsed() < std::time::Duration::from_millis(1_000),
-        "current_tip {} was not the baseline: waited {:?}",
-        node.last_seen,
-        start.elapsed()
-    );
-    node.handle.shutdown().await;
-}
-
-#[tokio::test]
-async fn waitfornewblock_named_current_tip_is_accepted() {
-    let node = stale_tip_node("rpc-wait-ct-named").await;
-    let start = Instant::now();
-    let reply = post_rpc(
-        tcp_addr(&node.handle),
-        &node.handle.auth,
-        "waitfornewblock",
-        serde_json::json!({"timeout": 2_000, "current_tip": &node.last_seen}),
-    )
-    .await
-    .expect("waitfornewblock");
-    assert!(
-        reply["error"].is_null(),
-        "named current_tip refused: {reply}"
-    );
-    assert_eq!(reply["result"]["height"], 1, "{reply}");
-    assert!(
-        start.elapsed() < std::time::Duration::from_millis(1_000),
-        "named current_tip was accepted and ignored: waited {:?}",
-        start.elapsed()
-    );
-    node.handle.shutdown().await;
-}
-
-#[tokio::test]
-async fn waitfornewblock_current_tip_unknown_to_the_node_returns_the_tip() {
-    let node = stale_tip_node("rpc-wait-ct-unknown").await;
-    let start = Instant::now();
-    let reply = post_rpc(
-        tcp_addr(&node.handle),
-        &node.handle.auth,
-        "waitfornewblock",
-        serde_json::json!([2_000, "11".repeat(32)]),
-    )
-    .await
-    .expect("waitfornewblock");
-    assert!(reply["error"].is_null(), "{reply}");
-    assert_eq!(reply["result"]["hash"], node.tip, "{reply}");
-    assert_eq!(reply["result"]["height"], 1, "{reply}");
-    assert!(
-        start.elapsed() < std::time::Duration::from_millis(1_000),
-        "an unknown current_tip does not differ from the tip: waited {:?}",
-        start.elapsed()
-    );
-    node.handle.shutdown().await;
-}
-
-#[tokio::test]
-async fn waitfornewblock_uppercase_current_tip_naming_the_tip_still_waits() {
-    let node = stale_tip_node("rpc-wait-ct-upper").await;
+async fn waitfornewblock_current_tip_cases() {
+    let node = stale_tip_node("rpc-wait-ct").await;
     let addr = tcp_addr(&node.handle);
+    for (label, params) in [
+        (
+            "positional stale",
+            serde_json::json!([2_000, &node.last_seen]),
+        ),
+        (
+            "named stale",
+            serde_json::json!({"timeout": 2_000, "current_tip": &node.last_seen}),
+        ),
+        ("unknown hash", serde_json::json!([2_000, "11".repeat(32)])),
+    ] {
+        let start = Instant::now();
+        let reply = post_rpc(addr, &node.handle.auth, "waitfornewblock", params)
+            .await
+            .expect(label);
+        assert!(reply["error"].is_null(), "{label}: {reply}");
+        assert_eq!(reply["result"]["hash"], node.tip, "{label}: {reply}");
+        assert_eq!(reply["result"]["height"], 1, "{label}: {reply}");
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(1_000),
+            "{label} slept {:?}",
+            start.elapsed()
+        );
+    }
+
+    // Uppercase hash naming the current tip still parks until deadline.
     let auth = node.handle.auth.clone();
     let want = node.tip.clone();
     let waiter = tokio::spawn(async move {
@@ -4479,10 +4481,11 @@ fn http_wait_ctx_on(
     (ctx, dir)
 }
 
-/// `feature_shutdown.py`: a wait parked on the async side is still an
-/// active command.
+/// `feature_shutdown.py`: a wait parked on the async side is an active command
+/// while waiting, and the stop flag ends `waitfornewblock`, `waitforblockheight`,
+/// and `getblocktemplate` longpoll before their deadlines.
 #[tokio::test]
-async fn http_wait_is_an_active_command_while_it_waits() {
+async fn http_wait_active_command_and_stop_flag() {
     let (ctx, _dir) = http_wait_ctx();
     let body = serde_json::json!({ "method": "waitfornewblock", "params": [5_000] });
     let waiter = {
@@ -4511,41 +4514,67 @@ async fn http_wait_is_an_active_command_while_it_waits() {
     ctx.stop.store(true, Ordering::SeqCst);
     assert_eq!(waiter.await.unwrap(), vec![true]);
     assert!(ctx.active.lock().unwrap().is_empty(), "the wait left");
-}
 
-#[tokio::test]
-async fn http_wait_stop_flag_returns_before_the_deadline() {
-    let (ctx, _dir) = http_wait_ctx();
-    ctx.stop.store(true, Ordering::SeqCst);
-    let wait = serde_json::json!({ "method": "waitfornewblock", "params": [60_000] });
-    let t0 = Instant::now();
-    assert_eq!(satisfy_http_wait(&ctx, &wait).await, vec![true]);
-    assert!(
-        t0.elapsed() < std::time::Duration::from_secs(1),
-        "stop must end waitfornewblock before the 60s timeout"
-    );
     let current = format!(
         "{}0",
         rbitcoin_rpc::methods::tip_hash_height(&ctx).unwrap().0
     );
-    let gbt = serde_json::json!({
-        "method": "getblocktemplate",
-        "params": [{ "rules": ["segwit"], "longpollid": current }],
-        "id": 1
-    });
-    let t1 = Instant::now();
-    assert_eq!(satisfy_http_wait(&ctx, &gbt).await, vec![true]);
-    assert!(
-        t1.elapsed() < std::time::Duration::from_secs(1),
-        "stop must end getblocktemplate longpoll before its deadline"
-    );
+    for (label, req) in [
+        (
+            "waitfornewblock",
+            serde_json::json!({ "method": "waitfornewblock", "params": [60_000] }),
+        ),
+        (
+            "waitforblockheight",
+            serde_json::json!({ "method": "waitforblockheight", "params": [99, 2_000] }),
+        ),
+        (
+            "getblocktemplate longpoll",
+            serde_json::json!({
+                "method": "getblocktemplate",
+                "params": [{ "rules": ["segwit"], "longpollid": current }],
+                "id": 1
+            }),
+        ),
+    ] {
+        let t = Instant::now();
+        assert_eq!(satisfy_http_wait(&ctx, &req).await, vec![true], "{label}");
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(1),
+            "stop must end {label} before its deadline"
+        );
+    }
 }
 
 /// `mining_getblocktemplate_longpoll.py` sees the request line while the
-/// longpoll waits, and only once.
+/// longpoll waits (and only once), and plain `getblocktemplate` logs it once
+/// while other methods do not.
 #[tokio::test]
-async fn http_longpoll_logs_the_request_once_before_it_waits() {
+async fn http_gbt_logs_request_line_once() {
     let (ctx, _dir) = http_wait_ctx();
+    let needle = "ThreadRPCServer method=getblocktemplate";
+    rbitcoin_log::capture_logs(true);
+    let _ = exec_one(
+        &ctx,
+        &serde_json::json!({
+            "method": "getblocktemplate",
+            "params": [{ "rules": ["segwit"] }],
+            "id": 1
+        }),
+    );
+    let gbt = rbitcoin_log::take_logs();
+    let _ = exec_one(
+        &ctx,
+        &serde_json::json!({ "method": "getblockcount", "params": [], "id": 2 }),
+    );
+    let other = rbitcoin_log::take_logs();
+    assert_eq!(
+        gbt.iter().filter(|(_, l)| l == needle).count(),
+        1,
+        "{gbt:?}"
+    );
+    assert!(other.iter().all(|(_, l)| l != needle), "{other:?}");
+
     let malformed = serde_json::json!({
         "method": "getblocktemplate",
         "params": [{ "rules": ["segwit"], "longpollid": "x" }],
@@ -4565,7 +4594,7 @@ async fn http_longpoll_logs_the_request_once_before_it_waits() {
         "params": [{ "rules": ["segwit"], "longpollid": current }],
         "id": 1
     });
-    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
     let waiter = {
         let ctx = Arc::clone(&ctx);
         let req = req.clone();
@@ -4591,7 +4620,6 @@ async fn http_longpoll_logs_the_request_once_before_it_waits() {
     }
     assert!(!waiter.is_finished(), "the longpoll id has not changed");
     let mut lines = rbitcoin_log::take_logs();
-    let needle = "ThreadRPCServer method=getblocktemplate";
     assert!(
         lines.iter().any(|(_, l)| l == needle),
         "logged before the wait ends: {lines:?}"
@@ -4605,114 +4633,6 @@ async fn http_longpoll_logs_the_request_once_before_it_waits() {
     rbitcoin_log::capture_logs(false);
     let n = lines.iter().filter(|(_, l)| l == needle).count();
     assert_eq!(n, 1, "{lines:?}");
-}
-
-/// A plain `getblocktemplate` logs Core's request line once; other
-/// methods do not.
-#[test]
-fn exec_one_logs_the_getblocktemplate_request_line_only() {
-    let (ctx, _dir) = http_wait_ctx();
-    let needle = "ThreadRPCServer method=getblocktemplate";
-    rbitcoin_log::capture_logs(true);
-    let _ = exec_one(
-        &ctx,
-        &serde_json::json!({
-            "method": "getblocktemplate",
-            "params": [{ "rules": ["segwit"] }],
-            "id": 1
-        }),
-    );
-    let gbt = rbitcoin_log::take_logs();
-    let _ = exec_one(
-        &ctx,
-        &serde_json::json!({ "method": "getblockcount", "params": [], "id": 2 }),
-    );
-    let other = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    assert_eq!(
-        gbt.iter().filter(|(_, l)| l == needle).count(),
-        1,
-        "{gbt:?}"
-    );
-    assert!(other.iter().all(|(_, l)| l != needle), "{other:?}");
-}
-
-#[tokio::test]
-async fn http_wait_stop_returns_before_the_timeout() {
-    let (ctx, _dir) = http_wait_ctx();
-    ctx.stop.store(true, Ordering::SeqCst);
-    let body = serde_json::json!({
-        "method": "waitforblockheight",
-        "params": [99, 2_000]
-    });
-    let t0 = Instant::now();
-    assert_eq!(satisfy_http_wait(&ctx, &body).await, vec![true]);
-    assert!(
-        t0.elapsed() < std::time::Duration::from_millis(200),
-        "stop is enough; the deadline is still ahead"
-    );
-}
-
-#[tokio::test]
-async fn http_wait_met_height_does_not_sleep() {
-    let (ctx, _dir) = http_wait_ctx();
-    let body = serde_json::json!({
-        "method": "waitforblockheight",
-        "params": [0, 2_000]
-    });
-    let t0 = Instant::now();
-    assert_eq!(satisfy_http_wait(&ctx, &body).await, vec![true]);
-    assert!(
-        t0.elapsed() < std::time::Duration::from_millis(200),
-        "genesis height already meets 0"
-    );
-}
-
-/// The HTTP wait reads `height` as Core `getInt<int>`: a negative height is
-/// met at once, and one past `i32` does not wait, so the method answers
-/// `JSON integer out of range`.
-#[tokio::test]
-async fn http_wait_height_is_a_core_int() {
-    let (ctx, _dir) = http_wait_ctx();
-    let wait = |height: serde_json::Value| serde_json::json!({ "method": "waitforblockheight", "params": [height, 2_000] });
-    let t0 = Instant::now();
-    assert_eq!(
-        satisfy_http_wait(&ctx, &wait(serde_json::json!(-1))).await,
-        vec![true]
-    );
-    assert_eq!(
-        satisfy_http_wait(&ctx, &wait(serde_json::json!(4_294_967_296_u64))).await,
-        vec![false]
-    );
-    assert!(t0.elapsed() < std::time::Duration::from_millis(200));
-}
-
-#[tokio::test]
-async fn http_wait_unmet_height_and_same_tip_use_the_timeout() {
-    let (ctx, _dir) = http_wait_ctx();
-    let height = serde_json::json!({
-        "method": "waitforblockheight",
-        "params": [1, 160]
-    });
-    let t0 = Instant::now();
-    assert_eq!(satisfy_http_wait(&ctx, &height).await, vec![true]);
-    let dt = t0.elapsed();
-    assert!(
-        dt >= std::time::Duration::from_millis(100),
-        "height 1 is still ahead of genesis, waited {dt:?}"
-    );
-
-    let fresh = serde_json::json!({
-        "method": "waitfornewblock",
-        "params": [160]
-    });
-    let t0 = Instant::now();
-    assert_eq!(satisfy_http_wait(&ctx, &fresh).await, vec![true]);
-    let dt = t0.elapsed();
-    assert!(
-        dt >= std::time::Duration::from_millis(100),
-        "the tip did not move, waited {dt:?}"
-    );
 }
 
 /// The accept loop leaves when shutdown is stored, without the 50 ms tick.

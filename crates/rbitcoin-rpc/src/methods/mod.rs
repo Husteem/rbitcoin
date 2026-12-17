@@ -119,7 +119,7 @@ pub fn set_http_wait_satisfied(v: bool) {
     HTTP_WAIT_SATISFIED.with(|c| c.set(v));
 }
 
-pub fn http_wait_satisfied() -> bool {
+pub(crate) fn http_wait_satisfied() -> bool {
     HTTP_WAIT_SATISFIED.with(|c| c.get())
 }
 

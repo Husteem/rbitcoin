@@ -841,7 +841,7 @@ const PACKAGE_TOPOLOGY_DISALLOWED: &str =
     "package topology disallowed. not child-with-parents or parents depend on each other.";
 
 #[doc(hidden)]
-pub fn submitpackage_topology_disallowed(txs: &[Transaction], dialect: bool) -> bool {
+fn submitpackage_topology_disallowed(txs: &[Transaction], dialect: bool) -> bool {
     dialect && txs.len() > 1 && !MempoolHub::package_is_child_with_parents_tree(txs)
 }
 
@@ -860,7 +860,7 @@ pub fn opt_maxburn_sat(params: &RpcParams, index: usize) -> Result<u64, Value> {
 fn reject_burn_over_max(tx: &Transaction, max_burn_sat: u64) -> Result<(), Value> {
     let over = tx.output.iter().any(|o| {
         let spk = o.script_pubkey.as_script();
-        (crate::blockstats::is_unspendable(spk.as_bytes())
+        (rbitcoin_consensus::policy::is_unspendable(spk.as_bytes())
             || !rbitcoin_consensus::wire::has_valid_ops(spk))
             && o.value.to_sat() > max_burn_sat
     });

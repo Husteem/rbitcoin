@@ -342,7 +342,7 @@ fn generate_count(params: &RpcParams, name: &str) -> Result<u32, Value> {
 /// transaction. Core's `CheckTxInputs` clause is the functional proxy's,
 /// not this message.
 #[doc(hidden)]
-pub fn generateblock_missing_input_error(e: &str, extra: &[Transaction]) -> Value {
+fn generateblock_missing_input_error(e: &str, extra: &[Transaction]) -> Value {
     let s = e.strip_prefix("consensus: ").unwrap_or(e);
     if extra.len() == 1 && s.contains("bad-txns-inputs-missingorspent") {
         let txid = extra[0].compute_txid();
