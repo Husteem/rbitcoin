@@ -11318,11 +11318,15 @@ fn promotion_after_a_dropped_call_keeps_its_store_budget() {
             async move { hub.broadcast_client_async(child).await }
         },
     ));
-    block_on(poll_until_lone_parent_parks(&hub, &mut send));
+    // The permit is taken while the call is parked: leaving `block_on`
+    // shuts the runtime down, which drops the call and starts the promotion.
+    let permit = block_on(async {
+        poll_until_lone_parent_parks(&hub, &mut send).await;
+        budget
+            .try_acquire(ApiSurface::Electrum)
+            .expect("the parked call holds no permit")
+    });
     assert!(hub.contains(&pid));
-    let permit = budget
-        .try_acquire(ApiSurface::Electrum)
-        .expect("the parked call holds no permit");
     drop(send);
 
     let deadline = Instant::now() + Duration::from_secs(20);
