@@ -1269,7 +1269,7 @@ pub struct AdmitSpec {
 /// unfinished (the call's future was dropped, its runtime shut down, or it
 /// unwound), it releases the hold and runs that promotion on a thread of
 /// its own, because a drop cannot await: a parked copy of the child then
-/// still enters once its parent is in the pool.
+/// still enters once its parent is in the pool or confirmed.
 ///
 /// The thread runs [`MempoolHub::promote_orphans_async`] on a one-task
 /// runtime, so scripts verify on the script pool as on the normal path,
@@ -1282,6 +1282,8 @@ pub struct AdmitSpec {
 struct LoneParentHold {
     hub: Arc<MempoolHub>,
     parent: Txid,
+    /// The parent's outputs the held child spends.
+    spends: Vec<OutPoint>,
     hold: Option<rbitcoin_mempool::OrphanHold>,
 }
 
@@ -1300,6 +1302,7 @@ impl Drop for LoneParentHold {
         drop(hold);
         let hub = Arc::clone(&self.hub);
         let parent = self.parent;
+        let spends = std::mem::take(&mut self.spends);
         let spawned = std::thread::Builder::new()
             .name("rbtc-orphan-promote".into())
             .spawn(move || {
@@ -1316,7 +1319,11 @@ impl Drop for LoneParentHold {
                     }
                 };
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    runtime.block_on(promote_if_pooled(Arc::clone(&hub), parent))
+                    runtime.block_on(promote_if_parent_available(
+                        Arc::clone(&hub),
+                        parent,
+                        spends,
+                    ))
                 }));
                 if run.is_err() {
                     rbitcoin_log::warn!(
@@ -1332,14 +1339,34 @@ impl Drop for LoneParentHold {
     }
 }
 
-/// Promote `parent`'s orphans if `parent` is in the pool.
+/// The outputs of `parent` that `child` spends.
+fn spends_of(child: &Transaction, parent: Txid) -> Vec<OutPoint> {
+    child
+        .input
+        .iter()
+        .map(|i| i.previous_output)
+        .filter(|op| op.txid == parent)
+        .collect()
+}
+
+/// Promote `parent`'s orphans if `parent` is in the pool, or if one of
+/// `spends`, its outputs the held child spends, is a confirmed coin.
 ///
-/// The pool check is a job on `rbtc-off-pool`, queued after any commit the
+/// The check is a job on `rbtc-off-pool`, queued after any commit the
 /// dropped call had queued there, so a parent committed before the drop is
-/// seen. Scripts verify on the script pool.
-async fn promote_if_pooled(hub: Arc<MempoolHub>, parent: Txid) {
+/// seen. A block that confirmed the parent while the child was held left
+/// the child parked, so a confirmed parent promotes too. Scripts verify on
+/// the script pool.
+async fn promote_if_parent_available(hub: Arc<MempoolHub>, parent: Txid, spends: Vec<OutPoint>) {
     let probe = Arc::clone(&hub);
-    if crate::reactor::off_pool(move || probe.contains(&parent)).await {
+    let available = crate::reactor::off_pool_budgeted(move || {
+        probe.contains(&parent) || {
+            let utxo = probe.utxo_provider();
+            spends.iter().any(|op| utxo.get_coin(op).is_some())
+        }
+    })
+    .await;
+    if available {
         hub.promote_orphans_async(parent).await;
     }
 }
@@ -3698,17 +3725,19 @@ impl MempoolHub {
             .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
     }
 
-    /// Hold the child `wtxid` of the lone parent `parent`, off the reactor.
+    /// Hold `child`, the child of the lone parent `parent`, off the reactor.
     async fn hold_lone_parent_child(
         self: &Arc<Self>,
-        wtxid: Wtxid,
+        child: &Transaction,
         parent: Txid,
     ) -> LoneParentHold {
+        let wtxid = child.compute_wtxid();
         let hub = Arc::clone(self);
         let hold = crate::reactor::off_pool(move || hub.lock_read().orphanage.hold(wtxid)).await;
         LoneParentHold {
             hub: Arc::clone(self),
             parent,
+            spends: spends_of(child, parent),
             hold: Some(hold),
         }
     }
@@ -4412,7 +4441,14 @@ impl MempoolHub {
                                     })
                                 }));
                             drop(hold);
-                            if self.contains(&pid) {
+                            // A block that confirmed the parent meanwhile
+                            // left the held child parked: promote then too.
+                            let confirmed = || {
+                                spends_of(tx, pid)
+                                    .iter()
+                                    .any(|op| utxo.get_coin(op).is_some())
+                            };
+                            if self.contains(&pid) || confirmed() {
                                 self.promote_orphans_staged(pid, utxo);
                             }
                             match run {
@@ -5820,7 +5856,7 @@ impl MempoolHub {
                 // leaves the child to wait in the orphanage.
                 Ok(PairAdmit::ParentAlone(parent)) => {
                     let pid = parent.compute_txid();
-                    let hold = self.hold_lone_parent_child(tx.compute_wtxid(), pid).await;
+                    let hold = self.hold_lone_parent_child(&tx, pid).await;
                     self.run_before_lone_parent();
                     self.park_lone_parent(false).await;
                     let alone = Box::pin(self.accept_with_utxo_async(

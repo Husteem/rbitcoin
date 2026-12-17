@@ -11479,6 +11479,109 @@ fn unwinding_call_after_the_lone_parent_promotes_the_parked_copy() {
     assert_eq!(hub.orphan_count(), 0);
 }
 
+/// Connects the next regtest block over `q`'s tip with `txs`.
+fn connect_block_with(q: &Query, txs: Vec<Transaction>) {
+    use rbitcoin_consensus::{ChainParams, Milestone};
+    let tip_h = q.tip_height().expect("tip").0;
+    let fk = q.tip_header_fk().unwrap().expect("tip header");
+    let rec = q.get_header(fk).unwrap();
+    let tip = bitcoin::BlockHash::from_byte_array(rec.hash);
+    let block = rbitcoin_consensus::mine_regtest_paying(
+        tip,
+        rec.timestamp + 600,
+        tip_h + 1,
+        ScriptBuf::from_bytes(vec![0x51]),
+        txs,
+    );
+    rbitcoin_query::accept_and_connect_block(
+        q,
+        &ChainParams::regtest(),
+        Height(tip_h + 1),
+        &block,
+        Milestone::NONE,
+    )
+    .unwrap();
+    q.apply_sh_pending().unwrap();
+}
+
+/// A block confirms the lone parent while its child is held, so the
+/// block's promotion leaves the peer's parked copy alone. A sync call that
+/// then unwinds still promotes that copy: its input is a confirmed coin.
+#[test]
+fn unwinding_call_promotes_the_parked_copy_of_a_confirmed_lone_parent() {
+    let (_store, q, cbs) = pad_cbs(1);
+    let hub = MempoolHub::open(tmp(), Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    hub.lock_write().note_evicted_feerate(5_000);
+
+    let (parent, child) = cpfp_pair(cbs[0], 100, 50_000, false);
+    let pid = parent.compute_txid();
+    let err = from_peer(&hub, &child, 8, false).expect_err("orphan");
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+    let err = hub.admit(&parent).expect_err("parent alone");
+    assert!(
+        matches!(err, AcceptError::Policy("mempool min fee")),
+        "{err:?}"
+    );
+    hub.prioritise_tx(pid, 50_000);
+    let (block_hub, block_q, mined) = (Arc::clone(&hub), Arc::clone(&q), parent.clone());
+    hub.set_after_lone_parent(move || {
+        connect_block_with(&block_q, vec![mined]);
+        assert!(block_hub.remove_for_block(&[pid]) >= 1);
+        assert_eq!(block_hub.orphan_count(), 1, "the held copy stays parked");
+        panic!("unwind after the parent confirmed");
+    });
+
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hub.admit(&child)));
+    assert!(unwound.is_err(), "the admit unwinds");
+    assert!(!hub.contains(&pid));
+    assert!(
+        hub.contains(&child.compute_txid()),
+        "the parked copy is promoted"
+    );
+    assert_eq!(hub.orphan_count(), 0);
+}
+
+/// The same for an async call dropped after a block confirmed its lone
+/// parent: the promotion it leaves behind admits the peer's parked copy.
+#[test]
+fn dropped_call_promotes_the_parked_copy_of_a_confirmed_lone_parent() {
+    let ParkedBroadcast {
+        hub,
+        parent,
+        child,
+        mut send,
+        _store,
+        ..
+    } = parked_lone_parent_broadcast();
+    let pid = parent.compute_txid();
+    let q = Arc::clone(&_store.1);
+    block_on(async {
+        poll_until_lone_parent_parks(&hub, &mut send).await;
+        assert!(hub.contains(&pid));
+        // Off the runtime: the block's own promotion runs sync.
+        let (hub, mined) = (Arc::clone(&hub), parent.clone());
+        std::thread::spawn(move || {
+            connect_block_with(&q, vec![mined]);
+            assert!(hub.remove_for_block(&[pid]) >= 1);
+            assert_eq!(hub.orphan_count(), 1, "the held copy stays parked");
+        })
+        .join()
+        .unwrap();
+    });
+    drop(send);
+    assert!(!hub.contains(&pid));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !hub.contains(&child.compute_txid()) {
+        assert!(
+            Instant::now() < deadline,
+            "the parked copy was not promoted"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(hub.orphan_count(), 0);
+}
+
 /// A lifted parent that fails its lone admit leaves the child's parked copy
 /// as it was: the original announcer still owns it, so that peer's
 /// disconnect drops it.
