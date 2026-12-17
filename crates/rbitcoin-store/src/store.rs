@@ -1043,6 +1043,11 @@ impl Store {
         self.fence().max_connected_fk()
     }
 
+    /// Lowest connected height with any create_fk strictly greater than `floor`.
+    pub fn fence_min_height_above_fk(&self, floor: u64) -> Option<u32> {
+        self.fence().min_height_above_fk(floor)
+    }
+
     /// Clone of the RAM fence (leftover TipOnly / in-flight prune with drain).
     pub fn height_fence_snapshot(&self) -> crate::height_fence::HeightFence {
         self.fence().clone()
