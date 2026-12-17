@@ -21,6 +21,18 @@ Read this file before changing shipped behavior.
 Name the row you are changing.
 Do not mix unrelated dialect work into the same step.
 
+## Reference order for the Esplora dialect
+
+By default an Esplora REST route answers as the first of these that defines the answer:
+
+1. Bitcoin Core, for a value Core defines.
+2. mempool/electrs, pinned at `e55bd2a`.
+3. Blockstream/electrs, pinned at `a5e1bd6`, for a route mempool/electrs does not have.
+
+A row in this file wins over that default, including where copying a reference would copy a bug. Such a row states its reason and is pinned by a test. Later entries cite these rules by number.
+
+`vsize` in `/mempool/recent` follows BIP141, `ceil(weight / 4)`; mempool/electrs `e55bd2a` floors it (`weight / 4`).
+
 ## Active product track
 
 Full **P2P participant** (blocks + tip-mode tx relay) and **wallet-client
@@ -77,7 +89,8 @@ clients that already know their addresses/scripthashes or exact txids/block
 ids).
 
 **0.8:** drop-in **mempool/electrs or Blockstream electrs HTTP** so nginx
-`/api/` can retire electrs.
+`/api/` can retire electrs. Where the two differ, the
+[reference order](#reference-order-for-the-esplora-dialect) decides.
 
 Core JSON-RPC for that stack is TCP plus an
 opt-in Core cookie (`--rpc-cookie-file`), which stock mempool `CORE_RPC`
