@@ -718,6 +718,28 @@ fn scan_occupied_walks_the_second_1024_slot_chunk() {
     assert_eq!(seen, 2);
 }
 
+/// One occupied key in the second 1024-slot read. Dividing that cursor by the
+/// slot size rereads the first window and misses the key.
+#[test]
+fn for_each_occupied_sees_only_the_second_scan_window() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("shhead-each-second").unwrap();
+    let path = dir.path.join("head");
+    let slots = 2048u64;
+    let h = ScriptHashHead::create_with_slots(&path, slots).unwrap();
+    let key = key_in_chunk(8, slots, &[]);
+    let val = ShHeadValue::inline_one(Fk(9));
+    h.insert(&key, &val).unwrap();
+    let mut seen = Vec::new();
+    h.for_each_occupied(|full, got| {
+        seen.push((full, got));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen.len(), 1, "the second window holds one key");
+    assert_eq!(&seen[0].0[..8], &key[..8]);
+    assert_eq!(seen[0].1, val);
+}
+
 /// One slot past a 1024-slot scan chunk. Adding the cursor to the length
 /// asks for another full chunk and reads past the logical end.
 #[test]
