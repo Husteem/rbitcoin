@@ -22,3 +22,9 @@ Changed
   whole compaction. One that takes at least 3 s logs
   `mempool: slow compact on accept ms= live= rebuilt=`, also when the
   compaction fails. Faster ones log nothing.
+- **A block strip re-indexes each touched cluster once.** Removing a
+  block's transactions and their conflicts re-linearized what was left of a
+  cluster after every single removal, so confirming a chain from the parent
+  down re-linearized the rest of the chain once per member. The strip now
+  unlinks every confirmed and every conflicting transaction first and then
+  indexes each surviving cluster it touched once.

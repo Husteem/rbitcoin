@@ -214,6 +214,27 @@ fn assert_in_step(mp: &ActiveMempool) {
     assert_eq!(mp.store.live_count() as usize, mp.graph.len());
 }
 
+/// The pool's cluster index equals the one a graph that inserted only the
+/// live entries, one at a time, has. Chunks of equal feerate keep the entry
+/// map's order, so the chunk list compares as a set.
+fn assert_index_fresh(mp: &ActiveMempool) {
+    let mut fresh = rbitcoin_mempool::graph::TxGraph::new();
+    for (txid, e) in mp.graph.iter() {
+        let mut e = e.clone();
+        e.parents.clear();
+        e.children.clear();
+        fresh.insert(e, &mp.bodies[txid]);
+    }
+    assert_eq!(mp.graph.worst_chunks, fresh.worst_chunks);
+    assert_eq!(mp.graph.worst_rep_rate, fresh.worst_rep_rate);
+    let chunks = |g: &rbitcoin_mempool::graph::TxGraph| {
+        let mut c = g.mining_chunks_best_first().to_vec();
+        c.sort_by(|a, b| a.txids.cmp(&b.txids));
+        c
+    };
+    assert_eq!(chunks(&mp.graph), chunks(&fresh));
+}
+
 fn live_set(mp: &ActiveMempool) -> Vec<Txid> {
     let mut v: Vec<Txid> = mp.graph.iter().map(|(t, _)| *t).collect();
     v.sort();
@@ -269,6 +290,7 @@ fn compaction_keeps_ram_and_disk_in_step() {
     let double = [OutPoint::new(g[0][1].compute_txid(), 0), chain_op(9)];
     connect(&mut mp, &[&g[1][0], &g[3][0], &g[6][0]], &double);
     assert_in_step(&mp);
+    assert_index_fresh(&mp);
 
     let gone: Vec<Txid> = ids(&first)
         .into_iter()
@@ -785,4 +807,33 @@ fn a_slow_failed_compaction_on_accept_logs_its_line() {
         line.ends_with(&format!(" live={live} rebuilt=true")),
         "{line}"
     );
+}
+
+/// A strip removes the block's txs and then their conflicts as one batch,
+/// so a cluster both phases touch is linearized once. C spends P and Q; the
+/// block confirms P and spends P's output elsewhere, which evicts C and
+/// leaves Q.
+#[test]
+fn a_strip_indexes_a_cluster_both_phases_touch_once() {
+    let dir = tmp_dir();
+    let utxos = chain_coins(2);
+    let mut mp = ActiveMempool::open_or_create(dir.path()).unwrap();
+    let p = spend(chain_op(0), COIN_SAT, 1, FEE_SAT);
+    let q = spend(chain_op(1), COIN_SAT, 1, FEE_SAT);
+    let mut c = spend(OutPoint::new(p.compute_txid(), 0), COIN_SAT, 1, FEE_SAT);
+    c.input.push(TxIn {
+        previous_output: OutPoint::new(q.compute_txid(), 0),
+        ..c.input[0].clone()
+    });
+    c.output[0].value = Amount::from_sat(2 * (COIN_SAT - FEE_SAT) - FEE_SAT);
+    for tx in [&p, &q, &c] {
+        mp.accept_tx(tx, &utxos, TIP_OK).expect("admit");
+    }
+
+    let runs = mp.graph.cluster_index_runs();
+    connect(&mut mp, &[&p], &[OutPoint::new(p.compute_txid(), 0)]);
+    assert_eq!(live_set(&mp), ids(&[&q]));
+    assert_eq!(mp.graph.cluster_index_runs() - runs, 1);
+    assert_index_fresh(&mp);
+    assert_in_step(&mp);
 }

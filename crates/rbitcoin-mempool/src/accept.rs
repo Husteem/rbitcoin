@@ -2,7 +2,8 @@
 
 use crate::error::MempoolError;
 use crate::graph::{
-    sigops_adjusted_weight, SelectBudget, Selected, TxEntry, TxGraph, MAX_BLOCK_SIGOPS_COST,
+    sigops_adjusted_weight, RemovalBatch, SelectBudget, Selected, TxEntry, TxGraph,
+    MAX_BLOCK_SIGOPS_COST,
 };
 use crate::orphanage::{OrphanSnapshot, Orphanage};
 use crate::packed::VinAux;
@@ -2976,6 +2977,19 @@ impl ActiveMempool {
     /// Drop one live tx from the graph and `pwrite` its slot DEAD. No `fdatasync`.
     #[doc(hidden)]
     pub fn unlink_txid(&mut self, txid: &Txid, removal: Removal) -> Result<(), AcceptError> {
+        let mut batch = RemovalBatch::default();
+        let unlinked = self.unlink_deferred(txid, removal, &mut batch);
+        self.graph.finish_removals(batch);
+        unlinked
+    }
+
+    /// [`Self::unlink_txid`] that leaves the cluster re-index to `batch`.
+    fn unlink_deferred(
+        &mut self,
+        txid: &Txid,
+        removal: Removal,
+        batch: &mut RemovalBatch,
+    ) -> Result<(), AcceptError> {
         let entry = self
             .graph
             .get(txid)
@@ -2988,7 +3002,7 @@ impl ActiveMempool {
             .ok_or(AcceptError::Durable("body missing".into()))?;
         self.remember_extra_compact(&tx);
         self.store.mark_slot_dead(entry.slot)?;
-        self.graph.remove(txid, &tx);
+        self.graph.remove_deferred(txid, &tx, batch);
         self.sequence.note_removed(*txid, entry.seq, removal);
         self.bodies.remove(txid);
         self.vin_aux.remove(txid);
@@ -3076,10 +3090,24 @@ impl ActiveMempool {
         txids: &[Txid],
         removal: Removal,
     ) -> Result<usize, AcceptError> {
+        let mut batch = RemovalBatch::default();
+        let unlinked = self.unlink_listed_in(txids, removal, &mut batch);
+        self.graph.finish_removals(batch);
+        unlinked
+    }
+
+    /// [`Self::unlink_listed`] that leaves the cluster re-index to `batch`.
+    /// Stops at the first failed unlink.
+    fn unlink_listed_in(
+        &mut self,
+        txids: &[Txid],
+        removal: Removal,
+        batch: &mut RemovalBatch,
+    ) -> Result<usize, AcceptError> {
         let mut n = 0usize;
         for txid in txids {
             if self.graph.contains(txid) {
-                self.unlink_txid(txid, removal)?;
+                self.unlink_deferred(txid, removal, batch)?;
                 n += 1;
             }
         }
@@ -3092,8 +3120,18 @@ impl ActiveMempool {
         txids: &[Txid],
         spent: &[OutPoint],
     ) -> Result<(usize, Vec<Txid>), AcceptError> {
-        let stripped = self.unlink_listed(txids, Removal::Committed(RemovalReason::Block));
-        let gone = self.unlink_conflicts(spent, Removal::Committed(RemovalReason::Conflict));
+        // One batch for both phases: a cluster that lost a confirmed tx and
+        // a conflict is indexed once. A failed confirmed phase still evicts
+        // the conflicts before the error returns.
+        let mut batch = RemovalBatch::default();
+        let stripped =
+            self.unlink_listed_in(txids, Removal::Committed(RemovalReason::Block), &mut batch);
+        let gone = self.unlink_conflicts_in(
+            spent,
+            Removal::Committed(RemovalReason::Conflict),
+            &mut batch,
+        );
+        self.graph.finish_removals(batch);
         let _ = self.store.sync_deaths();
         let n = stripped?;
         if n > 0 || !gone.is_empty() {
@@ -3136,6 +3174,19 @@ impl ActiveMempool {
     /// Drop live txs (and their descendants) that spend `spent`. No sync.
     #[doc(hidden)]
     pub fn unlink_conflicts(&mut self, spent: &[OutPoint], removal: Removal) -> Vec<Txid> {
+        let mut batch = RemovalBatch::default();
+        let out = self.unlink_conflicts_in(spent, removal, &mut batch);
+        self.graph.finish_removals(batch);
+        out
+    }
+
+    /// [`Self::unlink_conflicts`] that leaves the cluster re-index to `batch`.
+    fn unlink_conflicts_in(
+        &mut self,
+        spent: &[OutPoint],
+        removal: Removal,
+        batch: &mut RemovalBatch,
+    ) -> Vec<Txid> {
         let mut direct = Vec::new();
         for op in spent {
             if let Some(c) = self.graph.conflict_txid(op) {
@@ -3148,7 +3199,7 @@ impl ActiveMempool {
         let set = self.graph.conflict_set(&direct);
         let mut out = Vec::new();
         for id in set {
-            if self.unlink_txid(&id, removal).is_ok() {
+            if self.unlink_deferred(&id, removal, batch).is_ok() {
                 out.push(id);
             }
         }
