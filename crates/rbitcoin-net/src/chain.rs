@@ -5787,7 +5787,7 @@ pub fn header_work_bits(bits: u32) -> Work {
 
 /// [`ChainHub::check_block_proposal`] on explicit inputs, for a caller that
 /// holds a [`Query`] but no live hub.
-pub fn check_block_proposal_with(
+fn check_block_proposal_with(
     query: &Query,
     params: &ChainParams,
     milestone: Milestone,

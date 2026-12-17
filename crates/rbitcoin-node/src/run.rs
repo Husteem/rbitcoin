@@ -21,16 +21,14 @@ use rbitcoin_net::{
 use rbitcoin_primitives::Network;
 use rbitcoin_query::connect::ShWritebehind;
 use rbitcoin_query::{spawn_sh_writebehind, Query, SpendSync};
-use rbitcoin_rpc::{
-    gbt_template, run_rpc, HubRegtest, RpcActive, RpcConfig, RpcContext, RpcHandle, RpcRegtest,
-};
+use rbitcoin_rpc::{gbt_template_from_hub, run_rpc, HubRegtest, RpcConfig, RpcHandle, RpcRegtest};
 use rbitcoin_store::durability::Durable as _;
 use rbitcoin_store::StoreError;
 use rbitcoin_sv2::{run_sv2_tp, Sv2TpConfig, Sv2TpHandle};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Notify};
@@ -288,18 +286,14 @@ pub async fn start_rpc_listener(
     };
     let h = run_rpc(
         rcfg,
-        Arc::clone(&node.hub.query),
-        Some(Arc::clone(mempool)),
+        Arc::clone(mempool),
         miner,
-        Some(Arc::clone(&node.peers)),
-        Some(Arc::clone(&node.hub)),
-        Some(Arc::clone(shared_peers)),
+        Arc::clone(&node.peers),
+        Arc::clone(&node.hub),
+        Arc::clone(shared_peers),
     )
     .await
     .map_err(|e| NodeError::Config(format!("rpc start: {e}")))?;
-    h.initial_block_download
-        .store(node.hub.in_ibd(), Ordering::SeqCst);
-    h.connections.store(0, Ordering::Relaxed);
     info!(
         "rpc: listening tcp={:?} sock={:?} token={}",
         h.local_addr,
@@ -3462,12 +3456,6 @@ pub async fn finish_tip_follow_wake(
             shutdown.request();
             return Ok(true);
         }
-        h.connections
-            .store(node.follow_live_count() as u64, Ordering::Relaxed);
-        let minwork = tip_meets_min_work(config, &node.hub);
-        let ibd = node.hub.in_ibd();
-        h.initial_block_download
-            .store(!minwork || ibd, Ordering::SeqCst);
     }
     sync_tx_relay(node, config, mempool).await?;
     Ok(matches!(wake, TipFollowWake::Stop))
@@ -3644,32 +3632,10 @@ pub async fn start_esplora_if_ready(
     ecfg.limits.trusted_proxies = trusted_proxies;
     ecfg.min_drain_rate = min_drain_rate;
     if let Some(blocksonly) = block_template {
-        let q = Arc::clone(&hub.query);
         let mp = Arc::clone(mempool);
         let chain = Arc::clone(&hub);
         ecfg.block_template = Some(BlockTemplateFn(Arc::new(move || {
-            let ctx = RpcContext {
-                query: Arc::clone(&q),
-                mempool: Some(Arc::clone(&mp)),
-                network,
-                start: Instant::now(),
-                stop: rbitcoin_rpc::methods::StopFlag::new(false),
-                connections: Arc::new(AtomicU64::new(0)),
-                initial_block_download: Arc::new(AtomicBool::new(false)),
-                subversion: String::new(),
-                regtest: None,
-                peers: None,
-                chain: Some(Arc::clone(&chain)),
-                addrman: None,
-                logpath: String::new(),
-                active: Arc::new(std::sync::Mutex::new(RpcActive::default())),
-                alert_notify: None,
-                alert_fired: Arc::new(AtomicBool::new(false)),
-                blocksonly,
-                package_dialect: false,
-                client_version: rbitcoin_rpc::methods::RPC_COMPAT_VERSION,
-            };
-            gbt_template(&ctx).map_err(|v| {
+            gbt_template_from_hub(&chain, &mp, network, blocksonly).map_err(|v| {
                 v.get("message")
                     .and_then(|m| m.as_str())
                     .unwrap_or("block-template")
