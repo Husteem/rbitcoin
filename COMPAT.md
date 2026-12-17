@@ -820,7 +820,7 @@ The path cursor is `/:last_seen_txid`, and mempool.space `?after_txid=` works (u
 `time` is the confirming header timestamp (`0` if the header is missing).
 `tx_position` is that tx's index in the block.
 Mempool rows stay on `/txs` and `/txs/mempool`.
-A newest page of a script with no more creates than the page limit is served above `--max-sh-creates`.
+A newest page of a script with no more creates than the page limit is served above the `--max-sh-creates` create count. It still takes that cap's output bounds: a transaction paying the script with more outputs than the cap is refused before it is decoded, and the page is refused once its transactions pay the script more than the cap of times beyond once each (**503**).
 A longer list, at any cursor, takes the cap from its create count before the list is read.
 Unpaged stats and `/utxo` still **503**.
 
