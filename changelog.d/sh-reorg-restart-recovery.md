@@ -2,12 +2,15 @@ Fixed
 
 - **Scripthash restart recovery no longer drops reconnected archived blocks after an A → B → A reorg.**
   `disconnect_tip_body` now clamps `SEAL`, `scripthash.include_hwm`, and the
-  in-memory `applied_max_fk` down to the surviving confirmed chain's max
-  `create_fk` once the tip shrink is durable (with fallible watermark reads
+  in-memory `applied_max_fk` down to `min(fence_max_connected_fk, min_unlinked_fk - 1)`
+  once the tip shrink is durable (with fallible watermark reads
   holding `scripthash.dirty` and degrading the index on I/O failure), and
   `recover_sh_writebehind` applies the same clamp at open for stale watermarks
   within Class A while `discard_unproven_scripthash_head` checks both
-  `include_hwm` and `SEAL` against `txs.count()`. Disconnecting while
+  `include_hwm` and `SEAL` against `txs.count()`. `recover_sh_indexed_through`
+  finds the lowest confirmed height above the floor via `HeightFence` and
+  `advance_sh_include_hwm` caps published watermarks below queued lower-FK
+  blocks so out-of-order archived blocks are never skipped. Disconnecting while
   `--sh-index` is off with a durable head on disk persists
   `scripthash.degraded` before the tip shrink so chain-only restarts leave SH
   files untouched while re-enabling `--sh-index` rebuilds from Class A; Class A

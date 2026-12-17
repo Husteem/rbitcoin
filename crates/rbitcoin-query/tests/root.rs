@@ -3219,3 +3219,128 @@ fn sh_backfill_does_not_undo_disconnect_clamp_or_skip_new_confirm() {
     assert_sh_single_tx(&q, &sh_2, txid_2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Out-of-order Class A archiving (as in parallel IBD, where a child block
+/// receives a lower `create_fk` than its parent) must still recover across SH
+/// disconnect, open-time requeue, and write-behind watermark publication.
+#[test]
+fn sh_disconnect_and_recovery_handle_out_of_order_archived_blocks() {
+    let (dir, q) = temp_query("sh-ooo-archive");
+    let spk_0 = [0x51u8, 0x00];
+    let spk_p = [0x51u8, 0x10];
+    let spk_a = [0x51u8, 0x20];
+    let sh_0 = script_hash(&spk_0);
+    let sh_p = script_hash(&spk_p);
+    let sh_a = script_hash(&spk_a);
+
+    let (h0, t0) = valid_coinbase_paying(0, Fk::NULL, None, 0, &[&spk_0]);
+    let hfk0 = q.connect_block(Height(0), &h0, &[t0]).unwrap();
+
+    // Archive height 2 (A) before height 1 (P) so fk_a < fk_p (as in parallel IBD,
+    // where headers sync in order and block bodies commit out of order).
+    let (h_p, t_p) = valid_coinbase_paying(1, hfk0, Some(h0.hash), 1, &[&spk_p, &spk_0]);
+    let txid_p = t_p.tx.txid;
+    let hfk_p = q.ensure_header(&h_p).unwrap();
+    let (h_a, t_a) = valid_coinbase_paying(2, hfk_p, Some(h_p.hash), 2, &[&spk_a, &spk_0]);
+    let txid_a = t_a.tx.txid;
+    q.commit_class_a_only(&h_a, &[t_a]).unwrap();
+    q.commit_class_a_only(&h_p, &[t_p]).unwrap();
+    q.confirm_block(Height(1), &h_p.hash).unwrap();
+    q.confirm_block(Height(2), &h_a.hash).unwrap();
+    let fk_p = q.block_tx_fks(Height(1)).unwrap()[0];
+    let fk_a = q.block_tx_fks(Height(2)).unwrap()[0];
+    assert!(
+        fk_a.0 < fk_p.0,
+        "child A must hold a lower create_fk than parent P: fk_a={} fk_p={}",
+        fk_a.0,
+        fk_p.0
+    );
+
+    q.finalize_sh_runs().unwrap();
+    q.enter_tip_index_mode();
+    assert_eq!(q.store().scripthash.include_hwm(), fk_p.0);
+
+    // Part A: disconnecting A (fk_a < fk_p) unlinks fk_a while P (fk_p) stays
+    // connected, so the watermark must clamp below fk_a — not stop at fk_p.
+    q.disconnect_tip().unwrap();
+    assert!(
+        q.store().scripthash.include_hwm() < fk_a.0,
+        "disconnect must clamp include_hwm below unlinked fk_a={} (got {})",
+        fk_a.0,
+        q.store().scripthash.include_hwm()
+    );
+    assert!(
+        q.sh_run.sealed_max_create_fk() < fk_a.0,
+        "disconnect must clamp SEAL below unlinked fk_a={} (got {})",
+        fk_a.0,
+        q.sh_run.sealed_max_create_fk()
+    );
+
+    // Reconnect A and shut down before write-behind applies it.
+    q.confirm_block(Height(2), &h_a.hash).unwrap();
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+
+    // Part B + C: reopen must requeue P (h=1, fk_p) and A (h=2, fk_a). Applying
+    // P alone while A is still queued must not advance include_hwm past fk_a-1
+    // even when last_durable is aged past the 1 s sync throttle.
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert_eq!(
+        q.sh_indexed_through_height(),
+        Some(0),
+        "open must recover before height 1 when both P and A exceed the floor"
+    );
+    q.release_index_writebehind(Height(2));
+    if let Some(aged) = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(10)) {
+        *q.sh.last_durable.lock().unwrap() = aged;
+    }
+    let job_p = q
+        .take_sh_job_for_apply()
+        .expect("height 1 (P) must be queued");
+    assert_eq!(job_p.height, Height(1));
+    q.apply_sh_job(job_p).unwrap();
+    q.finish_sh_job(Height(1));
+    assert!(
+        q.store().scripthash.include_hwm() < fk_a.0,
+        "include_hwm must not jump past queued lower-fk A (fk_a={}) while A is still pending (got {})",
+        fk_a.0,
+        q.store().scripthash.include_hwm()
+    );
+
+    // Simulate a crash after P applied and before A applied: reopen must still
+    // requeue A and restore A's outputs.
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert_eq!(q.sh_indexed_through_height(), Some(0));
+    assert_sh_single_tx(&q, &sh_a, txid_a);
+    assert_sh_single_tx(&q, &sh_p, txid_p);
+    q.apply_sh_pending().unwrap();
+    assert_eq!(q.sh_indexed_through_height(), Some(2));
+    assert!(q.sh_is_tip_ready());
+    assert_sh_single_tx(&q, &sh_a, txid_a);
+    assert_sh_single_tx(&q, &sh_p, txid_p);
+    assert_eq!(q.scripthash_history(&sh_0).unwrap().len(), 3);
+
+    // Part B standalone: when floor sits in [fk_a, fk_p), recover must not stop
+    // at height 2 (max_fk == fk_a <= floor) and skip height 1 (fk_p > floor).
+    rbitcoin_query::sh_builder::store_seal(&q.sh_run.runs_dir, fk_a.0).unwrap();
+    q.store().scripthash.clamp_include_hwm(fk_a.0).unwrap();
+    assert_eq!(
+        q.recover_sh_indexed_through().unwrap(),
+        Some(0),
+        "recover must look past height 2 (fk_a <= floor) to find uncovered height 1 (fk_p > floor)"
+    );
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert_eq!(q.sh_indexed_through_height(), Some(0));
+    q.apply_sh_pending().unwrap();
+    assert!(q.sh_is_tip_ready());
+    assert_eq!(q.store().scripthash.include_hwm(), fk_p.0);
+    assert_sh_single_tx(&q, &sh_a, txid_a);
+    assert_sh_single_tx(&q, &sh_p, txid_p);
+    let _ = std::fs::remove_dir_all(&dir);
+}

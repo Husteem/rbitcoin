@@ -16,6 +16,7 @@ fn job(height: u32) -> connect::ShPendingJob {
     connect::ShPendingJob {
         height: Height(height),
         header_fk: Fk::NULL,
+        min_create_fk: 0,
         records: Vec::new(),
     }
 }

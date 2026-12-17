@@ -411,8 +411,10 @@ Open revalidation runs in `Query::open_or_create` **before** P2P can extend tip.
   A full-list unlink does not sync the empty head until the tip shrink is durable.
   Once the tip shrink is durable, disconnect clamps `SEAL` (synced with its
   parent directory), `scripthash.include_hwm`, and the in-memory
-  `applied_max_fk` down to the surviving confirmed chain's max `create_fk`
-  (`SEAL` first, so a crash at zero cannot fall back to a higher `SEAL`).
+  `applied_max_fk` down to `min(fence_max_connected_fk, min_unlinked_fk - 1)`
+  (`SEAL` first, so a crash at zero cannot fall back to a higher `SEAL`),
+  handling both ordinary reorgs and out-of-order archived blocks whose creates
+  sit below a surviving ancestor's `create_fk`.
   Watermark reads on the clamp path are fallible: a read or write error holds
   `scripthash.dirty` and marks the index degraded rather than failing the
   disconnect. `recover_sh_writebehind` applies the same clamp at open whenever
@@ -420,6 +422,10 @@ Open revalidation runs in `Query::open_or_create` **before** P2P can extend tip.
   closing any crash window before or between the clamp writes while still
   leaving watermarks past `txs.count()` for `discard_unproven_scripthash_head`
   to wipe (which checks `max(include_hwm, SEAL, collected) > txs.count()`).
+  `recover_sh_indexed_through` queries `HeightFence` for the lowest confirmed
+  height with any create above the durable floor so an out-of-order archived
+  lower height is never skipped, and `advance_sh_include_hwm` caps published
+  watermarks below the lowest `create_fk` still waiting in `sh.pending`.
   Disconnecting with `--sh-index` off while a durable head exists on disk
   persists `scripthash.degraded` before the tip shrink so chain-only restarts
   keep SH files untouched while re-enabling `--sh-index` wipes and rebuilds

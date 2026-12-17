@@ -244,6 +244,17 @@ impl HeightFence {
             })
             .unwrap_or(0)
     }
+
+    /// Lowest connected height with any create_fk strictly greater than `floor`.
+    pub fn min_height_above_fk(&self, floor: u64) -> Option<u32> {
+        let i = self.runs.partition_point(|r| {
+            r.first_fk
+                .saturating_add(u64::from(r.count))
+                .saturating_sub(1)
+                <= floor
+        });
+        self.runs[i..].iter().map(|r| r.height).min()
+    }
 }
 
 /// Last 11 confirmed header timestamps ending at the fence tip (BIP113 window).

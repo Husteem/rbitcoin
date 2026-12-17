@@ -2465,36 +2465,39 @@ impl ScriptHashTable {
     ) -> Result<Option<KeyCreateWork>, StoreError> {
         let max = self.last_create_fk_on(body, cur)?;
         let max_u = max.map(|f| f.0).unwrap_or(0);
-        if max.is_some() && fk_vals[0] < max_u {
-            let existing = self.collect_entries_from(body, cur)?;
-            let mut missing_below = Vec::new();
-            let mut above = Vec::new();
-            for fk in fk_vals {
-                if fk > max_u {
-                    above.push(Fk(fk));
-                } else if fk < max_u && existing.binary_search_by_key(&fk, |e| e.0).is_err() {
-                    missing_below.push(Fk(fk));
+        if let Some(max_fk) = max {
+            if fk_vals[0] < max_fk.0 {
+                let existing = self.collect_entries_from(body, cur)?;
+                let mut missing_below = Vec::new();
+                let mut above = Vec::new();
+                for fk in fk_vals {
+                    if fk > max_fk.0 {
+                        above.push(Fk(fk));
+                    } else if fk < max_fk.0 && existing.binary_search_by_key(&fk, |e| e.0).is_err()
+                    {
+                        missing_below.push(Fk(fk));
+                    }
                 }
+                if missing_below.is_empty() {
+                    return Ok((!above.is_empty()).then_some(KeyCreateWork::Append(above)));
+                }
+                let added = missing_below.len() + above.len();
+                let mut merged = Vec::with_capacity(existing.len() + added);
+                merged.extend_from_slice(&existing);
+                merged.extend_from_slice(&missing_below);
+                merged.extend_from_slice(&above);
+                merged.sort_unstable_by_key(|fk| fk.0);
+                let old_frees = Self::collect_old_slabs(body, cur)?;
+                return Ok(Some(KeyCreateWork::Rewrite {
+                    merged,
+                    added,
+                    old_frees,
+                }));
             }
-            if missing_below.is_empty() {
-                return Ok((!above.is_empty()).then_some(KeyCreateWork::Append(above)));
-            }
-            let added = missing_below.len() + above.len();
-            let mut merged = Vec::with_capacity(existing.len() + added);
-            merged.extend_from_slice(&existing);
-            merged.extend_from_slice(&missing_below);
-            merged.extend_from_slice(&above);
-            merged.sort_unstable_by_key(|fk| fk.0);
-            let old_frees = Self::collect_old_slabs(body, cur)?;
-            return Ok(Some(KeyCreateWork::Rewrite {
-                merged,
-                added,
-                old_frees,
-            }));
         }
         let add: Vec<Fk> = fk_vals
             .into_iter()
-            .filter(|&fk| max.is_none() || fk > max_u)
+            .filter(|&fk| fk > max_u)
             .map(Fk)
             .collect();
         Ok((!add.is_empty()).then_some(KeyCreateWork::Append(add)))
