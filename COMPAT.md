@@ -89,7 +89,8 @@ clients that already know their addresses/scripthashes or exact txids/block
 ids).
 
 **0.8:** drop-in **mempool/electrs or Blockstream electrs HTTP** so nginx
-`/api/` can retire electrs.
+`/api/` can retire electrs. Where the two differ, the
+[reference order](#reference-order-for-the-esplora-dialect) decides.
 
 Core JSON-RPC for that stack is TCP plus an
 opt-in Core cookie (`--rpc-cookie-file`), which stock mempool `CORE_RPC`
