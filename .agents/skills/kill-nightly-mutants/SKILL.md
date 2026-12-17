@@ -79,8 +79,8 @@ Read the lines against current `origin/master`.
 ## Cursor health
 
 Print this before editing. Put the same report on the first
-neighborhood-test pull of the invocation. When the batch has no
-neighborhood-test pull, put the report on the through pull. The
+pin pull of the invocation. When the batch has no
+pin pull, put the report on the through pull. The
 command owns the catch rate, the net, the backlog pace, and the days
 left. Field names live in `TESTING.md`.
 
@@ -119,11 +119,11 @@ Every other line is one class:
   that journey already enters, fails while the operator is hand-edited
   and passes once it is restored. When that test is already on master,
   record its name and do not add another.
-- **Shape.** Step 4 of the kill order. The missed operator is still
+- **Shape.** Step 1 of the kill order. The missed operator is still
   the same word.
 - **Still open.** The suite cannot tell the mutant from the original.
-  A counter, a log sentence, a private field, or a compile error is
-  this class.
+  A counter, a log sentence, a private field, a `#[cfg(debug_assertions)]`
+  test-only hook (when not deleted), or a compile error is this class.
 
 Group operators one test kills into the same class. Prove a new pin
 or a shape with the hand-edit before it is recorded.
@@ -141,7 +141,7 @@ own pull. Base is `master`. Do not edit `CHANGELOG.md`. Do not label
 then start the next piece in the session worktree. Do not wait for
 that review. Do not wait for checks.
 
-Ship deletions, then pins, then shapes. Within a class, the next piece
+Ship deletions, then shapes, then pins. Within a class, the next piece
 is the file with the most lines of that class not yet on a pull. A
 later pull that edits a file an open pull already edits still starts
 from master. Rebase it when the earlier pull merges.
@@ -155,15 +155,29 @@ splits at the next neighborhood, and both pulls name the function.
 When the file runs out first, the piece ships at that size.
 
 1. **Deletions.** No new tests. One file.
-2. **Neighborhood tests.** Production stays as it is on master. No
-   skip attributes. Operators a journey already reaches in one
-   function, or in the helpers that function calls, stay together. Do
-   not open a pull for a single operator while that function still has
-   lines this piece can hold under 500.
-3. **One type or shape change** from step 4 of the kill order, applied
-   at every site of that same shape in the file. A private helper that
-   only moves the same operator is not this piece. Do not open those
+2. **One type or shape change** from step 1 of the kill order in
+   `TESTING.md` (tautological `&&`/`||` split, disjoint-bit join, etc.),
+   applied at every site of that same shape in the file. A private helper
+   that only moves the same operator is not this piece. Do not open those
    extracts.
+3. **Compact journey beats and table-driven neighborhood tests.**
+   Production stays as it is on master. No skip attributes. Before adding
+   a new `#[test]`, check whether 1–5 assert lines on an existing catalog
+   journey or a row in an existing table-driven unit kill the mutant.
+   When a new unit is needed, group neighboring mutants in one
+   table-driven test with shared setup instead of copying fixture or
+   binary-builder boilerplate per mutant. Operators a journey already
+   reaches in one function, or in the helpers that function calls, stay
+   together. Do not open a pull for a single operator while that function
+   still has lines this piece can hold under 500. Justify in the PR body
+   any test piece that adds more than ~20 lines per killed operator.
+
+Test-only files (`rbitcoin-test`, `**/testutil.rs`, `**/write_probe.rs`,
+`**/src/main.rs`) are excluded from mutation by `.cargo/mutants.toml` and
+`scripts/mutants-nightly.sh`. For a `MISSED` line inside a
+`#[cfg(debug_assertions)]` test-only hook, either delete/simplify the hook
+or classify it as **Still open** on the through pull; never write tests to
+kill mutants inside test harnesses or debug test hooks.
 
 Do not mix deletions, new tests, and a type change in one pull.
 

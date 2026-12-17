@@ -72,13 +72,6 @@ pub fn hold_spindle(query: &Query) -> SpindleScope<'_> {
     scope
 }
 
-/// `Some` returns that batch. `None` is empty.
-pub fn take_queued_batch(
-    queued: &mut Option<Vec<([u8; 32], rbitcoin_primitives::Fk)>>,
-) -> Vec<([u8; 32], rbitcoin_primitives::Fk)> {
-    queued.take().unwrap_or_default()
-}
-
 #[doc(hidden)]
 pub fn submit_queued<'a>(
     query: &'a Query,
@@ -399,7 +392,7 @@ fn write_phase_inner(
     let early_drain = if query.store().datadir_hdd() {
         None
     } else {
-        Some(submit_queued(query, take_queued_batch(&mut queued)))
+        Some(submit_queued(query, queued.take().unwrap_or_default()))
     };
 
     let overlap = (|| -> Result<_, ConfirmError> {
@@ -484,7 +477,7 @@ fn write_phase_inner(
     let drain = if let Some(drain) = early_drain {
         drain
     } else {
-        submit_queued(query, take_queued_batch(&mut queued))
+        submit_queued(query, queued.take().unwrap_or_default())
     };
     let (drain_res, restore) = join_head_drain(query, drain);
     // The insert ran whether or not the checks below reject: a reject after
@@ -573,7 +566,7 @@ fn finish_post_commit_hashes_checked(
     let early_drain = if query.store().datadir_hdd() || queued_empty {
         None
     } else {
-        Some(submit_queued(query, take_queued_batch(&mut queued)))
+        Some(submit_queued(query, queued.take().unwrap_or_default()))
     };
 
     let annotate_res = {
@@ -599,7 +592,7 @@ fn finish_post_commit_hashes_checked(
     let drain = if let Some(drain) = early_drain {
         Some(drain)
     } else {
-        let batch = take_queued_batch(&mut queued);
+        let batch = queued.take().unwrap_or_default();
         if batch.is_empty() {
             None
         } else {

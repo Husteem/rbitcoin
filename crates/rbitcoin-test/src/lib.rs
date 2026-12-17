@@ -7,8 +7,7 @@ pub mod i2p_dest;
 pub mod journey_node;
 pub mod jsonrpc;
 pub mod mine;
-// Live meshes stay in `tests/overlay.rs` (`required-features = ["overlay"]`).
-// These helpers stay linked so a default-suite pin can call them.
+#[cfg(feature = "overlay")]
 pub mod overlay;
 
 pub use i2p_dest::i2p_b32_from_dest;
