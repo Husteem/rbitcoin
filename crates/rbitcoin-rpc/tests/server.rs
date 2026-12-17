@@ -175,6 +175,22 @@ async fn long_socket_path_keeps_the_tcp_stop_flag() {
     handle.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn long_socket_path_without_tcp_is_the_bind_error() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-long-notcp").expect("temp dir");
+    let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
+    let sock = dir.path().join(format!("{}.sock", "s".repeat(200)));
+    let mut cfg = regtest_rpc(dir.path());
+    cfg.listen = None;
+    cfg.socket_path = Some(sock);
+    let err = match run_rpc(cfg, q, None, None, None, None, None).await {
+        Ok(_) => panic!("no TCP listener means the unix bind error is the result"),
+        Err(e) => e,
+    };
+    assert!(err.contains("rpc unix bind"), "{err}");
+}
+
 #[tokio::test]
 async fn rpc_smoke_getblockcount_and_help() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-srv").expect("temp dir");
