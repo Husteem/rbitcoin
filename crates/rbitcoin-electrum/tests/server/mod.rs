@@ -275,20 +275,6 @@ async fn config_helpers_and_param_parsers() {
 }
 
 #[test]
-fn drop_unsubscribed_status_clears_idle_hashes() {
-    let mut last = HashMap::new();
-    let gone = [1u8; 32];
-    let keep = [2u8; 32];
-    last.insert(gone, "x".into());
-    last.insert(keep, "y".into());
-    let mut subs = HashSet::new();
-    subs.insert(keep);
-    drop_unsubscribed_status(&mut last, &subs);
-    assert_eq!(last.get(&keep), Some(&"y".to_string()));
-    assert!(!last.contains_key(&gone));
-}
-
-#[test]
 fn restatus_notes_scans_intermediate_tick_heights() {
     use rbitcoin_primitives::{Fk, Height};
     use rbitcoin_query::TxApply;
@@ -403,21 +389,6 @@ fn restatus_notes_scans_intermediate_tick_heights() {
     );
 }
 
-/// A degraded or rebuilding scripthash index reads as empty history. The
-/// subscription push must hold (None: the caller reads every sub again once the
-/// index serves) instead of telling a wallet its address emptied.
-#[test]
-fn settled_restatus_holds_while_sh_index_degraded() {
-    let (_dir, q) = tmp_store();
-    let sh = rbitcoin_store::script_hash(&[0x51]);
-    assert!(settled_restatus_notes(&q, None, &[sh], None).is_some());
-    q.mark_sh_degraded("test fault");
-    assert!(
-        settled_restatus_notes(&q, None, &[sh], None).is_none(),
-        "degraded index must not produce statuses"
-    );
-}
-
 /// A history read that finds a torn extent key answers `scripthash index
 /// rebuilding` itself (not a corrupt-record error), latches the degraded state
 /// so every other script is refused too, and holds the subscription push. The
@@ -461,16 +432,28 @@ async fn torn_key_read_answers_rebuilding_and_latches_for_every_script() {
     handle.shutdown().await;
 }
 
-/// `scripthash.unsubscribe` only edits the connection's own set. A rebuild must
-/// not keep a wallet from dropping a subscription, while the reads stay refused.
+/// `scripthash.unsubscribe` still works while the index rebuilds (while reads
+/// stay refused), and answers disabled once `--sh-index` is off.
 #[tokio::test]
-async fn unsubscribe_works_while_the_index_rebuilds() {
+async fn unsubscribe_under_rebuilding_and_disabled_sh_index() {
     let (_dir, q) = tmp_store();
     let q = Arc::new(q);
     let params = ChainParams::regtest();
     let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
     let (handle, mut stream) = electrum_tcp_client(&q, cfg, None).await;
     let arg = json!([electrum_scripthash_hex(&[0x51])]);
+    q.set_sh_index_enabled(false);
+    assert_eq!(
+        electrum_tcp_call(
+            &mut stream,
+            "blockchain.scripthash.unsubscribe",
+            arg.clone()
+        )
+        .await
+        .unwrap_err(),
+        "scripthash index disabled"
+    );
+    q.set_sh_index_enabled(true);
     electrum_tcp_call(&mut stream, "blockchain.scripthash.subscribe", arg.clone())
         .await
         .unwrap();
@@ -495,7 +478,6 @@ async fn unsubscribe_works_while_the_index_rebuilds() {
         .unwrap(),
         json!(true)
     );
-    // The subscription is gone: a second unsubscribe finds nothing to drop.
     assert_eq!(
         electrum_tcp_call(&mut stream, "blockchain.scripthash.unsubscribe", arg)
             .await
@@ -505,62 +487,45 @@ async fn unsubscribe_works_while_the_index_rebuilds() {
     handle.shutdown().await;
 }
 
-/// With `--sh-index` off the unsubscribe still answers the disabled error.
-#[tokio::test]
-async fn unsubscribe_is_refused_when_the_sh_index_is_off() {
-    let (_dir, q) = tmp_store();
-    q.set_sh_index_enabled(false);
-    let q = Arc::new(q);
-    let params = ChainParams::regtest();
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
-    let (handle, mut stream) = electrum_tcp_client(&q, cfg, None).await;
-    let err = electrum_tcp_call(
-        &mut stream,
-        "blockchain.scripthash.unsubscribe",
-        json!([electrum_scripthash_hex(&[0x51])]),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err, "scripthash index disabled");
-    handle.shutdown().await;
-}
-
-/// A read whose guard went stale answers 503 and its join cache goes with it.
-/// The join may be short (creates were still queued when a fault cleared
-/// them), and a cache hit at the same tip would serve it after the rebuild.
+/// Pure scripthash-subscription state helpers: pruning unsubscribed hashes,
+/// holding restatus/tick while the index is degraded, and discarding a join
+/// filled by a read whose guard went stale.
 #[test]
-fn stale_read_discards_the_join_it_filled() {
+fn sh_degraded_restatus_tick_and_stale_join_neighborhood() {
+    let mut last = HashMap::from([([1u8; 32], "x".into()), ([2u8; 32], "y".into())]);
+    let subs = HashSet::from([[2u8; 32]]);
+    drop_unsubscribed_status(&mut last, &subs);
+    assert_eq!(last.get(&[2u8; 32]), Some(&"y".to_string()));
+    assert!(!last.contains_key(&[1u8; 32]));
+
     let (_dir, q) = tmp_store();
+    let sh = rbitcoin_store::script_hash(&[0x51]);
+    let mut rescan = false;
+    assert!(settled_restatus_notes(&q, None, &[sh], None).is_some());
+    assert!(!sh_tick_blocked(&q, &mut rescan), "healthy: read");
+    assert!(!rescan);
+
     let mut conn = ElectrumConn::new();
     conn.sh_join = Some(rbitcoin_query::testutil::sh_join_slot_small());
     let guard = q.sh_read_enter();
     assert!(guard.is_some());
-    // A fault (or any unlink batch) begins while the read runs.
     q.mark_sh_degraded("test fault");
-    let out = settle_sh_dispatch(guard, &q, &mut conn, Ok(json!("short")));
-    assert_eq!(out.unwrap_err(), "scripthash index rebuilding");
+    assert!(
+        settled_restatus_notes(&q, None, &[sh], None).is_none(),
+        "degraded index must not produce statuses"
+    );
+    assert!(sh_tick_blocked(&q, &mut rescan), "degraded: skip");
+    assert!(rescan, "every sub is read again once it serves");
+    let stale = settle_sh_dispatch(guard, &q, &mut conn, Ok(json!("short")));
+    assert_eq!(stale.unwrap_err(), "scripthash index rebuilding");
     assert!(conn.sh_join.is_none(), "the short join is not cached");
 
-    // A read that stayed valid keeps both its answer and its join.
     let (_dir2, healthy) = tmp_store();
     conn.sh_join = Some(rbitcoin_query::testutil::sh_join_slot_small());
     let guard = healthy.sh_read_enter();
-    let out = settle_sh_dispatch(guard, &healthy, &mut conn, Ok(json!("whole")));
-    assert_eq!(out.unwrap(), json!("whole"));
+    let ok = settle_sh_dispatch(guard, &healthy, &mut conn, Ok(json!("whole")));
+    assert_eq!(ok.unwrap(), json!("whole"));
     assert!(conn.sh_join.is_some());
-}
-
-/// A subscriber tick while the index cannot serve schedules a full re-read for
-/// when it can, and does not read.
-#[test]
-fn sh_tick_waits_out_a_degraded_index_then_rereads_every_sub() {
-    let (_dir, q) = tmp_store();
-    let mut rescan = false;
-    assert!(!sh_tick_blocked(&q, &mut rescan), "healthy: read");
-    assert!(!rescan);
-    q.mark_sh_degraded("test fault");
-    assert!(sh_tick_blocked(&q, &mut rescan), "degraded: skip");
-    assert!(rescan, "every sub is read again once it serves");
 }
 
 #[test]
@@ -2298,45 +2263,39 @@ fn coin_read_calls(sh: &Value) -> [(&'static str, Value); 3] {
     ]
 }
 
-/// Every block connect holds the pool for a moment. A coin read that arrives
-/// then waits for the hold to end and answers, instead of failing about once
-/// per block (#2139).
+/// Coin reads wait out a short connect hold, bypass the pool wait when pinned
+/// with a trailing `asof:`, and refuse with `chain view moved` if a hold
+/// outlasts the wait bound (answering again once released) (#2139).
 #[tokio::test]
-async fn coin_reads_wait_out_a_short_connect_hold() {
+async fn coin_reads_connect_hold_wait_asof_bypass_and_refusal() {
     let mut pad = pool_pad().await;
-    let calls = coin_read_calls(&json!(pad.sh.clone()));
+    let sh = pad.sh.clone();
+    let calls = coin_read_calls(&json!(sh));
+
+    // 1. Short connect hold: each coin read waits for the hold to release.
     for (i, (method, params)) in calls.iter().enumerate() {
         let mp = Arc::clone(&pad.mp);
         let (held_tx, held_rx) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
             let hold = mp.template_hold();
             held_tx.send(()).unwrap();
-            // Until the read parks in its wait. A read that does not wait
-            // answers while the pool is held.
-            let t0 = std::time::Instant::now();
-            while mp.settle_waiters() == 0 && t0.elapsed() < std::time::Duration::from_secs(5) {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+            let t0 = Instant::now();
+            while mp.settle_waiters() == 0 && t0.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(1));
             }
             drop(hold);
         });
         held_rx.recv().unwrap();
-        let r = pad.call(i as u32, method, params.clone()).await;
+        let r = pad.call(i as u32 + 1, method, params.clone()).await;
         holder.join().unwrap();
         assert!(r["error"].is_null(), "{method} across a hold: {r}");
     }
-    let _ = std::fs::remove_dir_all(&pad.dir);
-}
 
-/// A coin read with a trailing `asof:` answers from the block it names and
-/// never meets the pool, so a connect hold does not make it wait.
-#[tokio::test]
-async fn coin_reads_at_a_named_block_do_not_wait_out_a_hold() {
-    let mut pad = pool_pad().await;
+    // 2. Named-block `asof:` reads never meet the pool, so a hold does not stall them.
     pad.mp.set_settle_wait_max(Duration::from_secs(3));
     let mut tip = [0u8; 32];
     tip[0] = 0x44;
     let asof = format!("asof:{}", rbitcoin_primitives::display_hash_hex(tip));
-    let sh = pad.sh.clone();
     let mp = Arc::clone(&pad.mp);
     for (i, method) in [
         "blockchain.scripthash.listunspent",
@@ -2346,8 +2305,8 @@ async fn coin_reads_at_a_named_block_do_not_wait_out_a_hold() {
     .enumerate()
     {
         let hold = mp.template_hold();
-        let t0 = std::time::Instant::now();
-        let r = pad.call(i as u32, method, json!([sh, asof])).await;
+        let t0 = Instant::now();
+        let r = pad.call(i as u32 + 10, method, json!([sh, asof])).await;
         let took = t0.elapsed();
         drop(hold);
         assert!(r["error"].is_null(), "{method} asof across a hold: {r}");
@@ -2356,58 +2315,61 @@ async fn coin_reads_at_a_named_block_do_not_wait_out_a_hold() {
             "{method} asof waited out the hold: {took:?}"
         );
     }
-    let _ = std::fs::remove_dir_all(&pad.dir);
-}
 
-/// While a connect, disconnect or reorg holds the pool, a coin whose spend
-/// is re-entering it would read unspent. A hold that outlasts the wait bound
-/// (zero here) refuses listunspent, balance and outpoint status until the
-/// pool settles, then they answer.
-#[tokio::test]
-async fn coin_reads_refuse_while_the_pool_is_held() {
-    let mut pad = pool_pad().await;
-    let calls = coin_read_calls(&json!(pad.sh.clone()));
-    let mp = Arc::clone(&pad.mp);
-    mp.set_settle_wait_max(std::time::Duration::ZERO);
+    // 3. A hold that outlasts a zero wait bound refuses every coin read, then
+    // releasing it lets all three answer.
+    mp.set_settle_wait_max(Duration::ZERO);
     let hold = mp.template_hold();
     for (i, (method, params)) in calls.iter().enumerate() {
-        let r = pad.call(i as u32, method, params.clone()).await;
+        let r = pad.call(i as u32 + 20, method, params.clone()).await;
         assert_eq!(
             r["error"]["message"], "chain view moved",
             "{method} while held: {r}"
         );
     }
     drop(hold);
-    let unspent = pad.call(10, calls[0].0, calls[0].1.clone()).await;
+    let unspent = pad.call(30, calls[0].0, calls[0].1.clone()).await;
     assert_eq!(unspent["result"][0]["value"], 1, "{unspent}");
-    let bal = pad.call(11, calls[1].0, calls[1].1.clone()).await;
+    let bal = pad.call(31, calls[1].0, calls[1].1.clone()).await;
     assert_eq!(bal["result"]["confirmed"], 1, "{bal}");
-    let status = pad.call(12, calls[2].0, calls[2].1.clone()).await;
+    let status = pad.call(32, calls[2].0, calls[2].1.clone()).await;
     assert_eq!(status["result"], json!({"funder_height": 0}), "{status}");
     let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
-/// A block that connects while a balance read runs moves the settle
-/// generation, so that read is refused. The read samples again, pins the
-/// tip the connect left, and answers (#2160).
+/// A block connect during a balance read retries once and answers at the new
+/// tip, whereas a non-settle error during a connect is returned directly
+/// without retrying (#2160).
 #[cfg(debug_assertions)]
 #[tokio::test]
-async fn balance_read_across_a_connect_answers_at_the_new_tip() {
-    let mut pad = pool_pad().await;
-    let mp = Arc::clone(&pad.mp);
-    set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::BalanceConfirmed, move |q| {
-        let hold = mp.template_hold();
-        pad_block(q, 1, 0, &[pad_coinbase(1, 0)]);
-        drop(hold);
-        Ok(())
-    });
-    let sh = pad.sh.clone();
-    let bal = pad
-        .call(1, "blockchain.scripthash.get_balance", json!([sh]))
-        .await;
-    assert_eq!(bal["result"]["confirmed"], 2, "{bal}");
-    assert_eq!(bal["chain_tip_height"], 1, "{bal}");
-    let _ = std::fs::remove_dir_all(&pad.dir);
+async fn balance_read_across_connect_retries_only_settle_refusal() {
+    async fn run(inject_err: bool) -> Value {
+        let mut pad = pool_pad().await;
+        let mp = Arc::clone(&pad.mp);
+        set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::BalanceConfirmed, move |q| {
+            let hold = mp.template_hold();
+            pad_block(q, 1, 0, &[pad_coinbase(1, 0)]);
+            drop(hold);
+            if inject_err {
+                Err("balance read failed".into())
+            } else {
+                Ok(())
+            }
+        });
+        let sh = pad.sh.clone();
+        let bal = pad
+            .call(1, "blockchain.scripthash.get_balance", json!([sh]))
+            .await;
+        let _ = std::fs::remove_dir_all(&pad.dir);
+        bal
+    }
+
+    let ok = run(false).await;
+    assert_eq!(ok["result"]["confirmed"], 2, "{ok}");
+    assert_eq!(ok["chain_tip_height"], 1, "{ok}");
+
+    let err = run(true).await;
+    assert_eq!(err["error"]["message"], "balance read failed", "{err}");
 }
 
 /// A reorg during a balance read kills its view and moves the settle
@@ -2457,28 +2419,6 @@ async fn balance_read_across_a_reorg_pins_again_on_a_new_sample() {
     let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
-/// A balance read that fails for another reason is not read again, even
-/// when a block connected during it moved the settle generation. Only a
-/// settle refusal earns the one retry (#2160).
-#[cfg(debug_assertions)]
-#[tokio::test]
-async fn balance_read_error_across_a_connect_is_not_retried() {
-    let mut pad = pool_pad().await;
-    let mp = Arc::clone(&pad.mp);
-    set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::BalanceConfirmed, move |q| {
-        let hold = mp.template_hold();
-        pad_block(q, 1, 0, &[pad_coinbase(1, 0)]);
-        drop(hold);
-        Err("balance read failed".into())
-    });
-    let sh = pad.sh.clone();
-    let bal = pad
-        .call(1, "blockchain.scripthash.get_balance", json!([sh]))
-        .await;
-    assert_eq!(bal["error"]["message"], "balance read failed", "{bal}");
-    let _ = std::fs::remove_dir_all(&pad.dir);
-}
-
 /// Electrum reads count against Electrum's ceiling of the store-read
 /// budget. With a budget of two and the other surfaces on, Electrum may hold
 /// one permit: with it held, a read waits although the budget has room, so
@@ -2514,37 +2454,85 @@ async fn electrum_reads_wait_at_their_ceiling_of_the_store_budget() {
     let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
-/// A reorg holds the template mark until its disconnected txs are back in
-/// the pool. A tick that sees the watermark walk back in that hold pushes
-/// nothing.
-#[tokio::test(start_paused = true)]
-async fn tick_waits_for_the_pool_after_a_reorg() {
-    let mut pad = held_pool_pad().await;
-    let mp = Arc::clone(&pad.mp);
-    let hold = mp.template_hold();
-    pad.q.disconnect_tip().unwrap();
-    tokio::time::advance(Duration::from_millis(60)).await;
-    ping_then_null_push(&mut pad, hold).await;
-    let _ = std::fs::remove_dir_all(&pad.dir);
+fn empty_mempool_announce(i: u32) -> rbitcoin_net::tx_relay::MempoolAnnounce {
+    use bitcoin::hashes::Hash;
+    let mut txid = [0u8; 32];
+    txid[..4].copy_from_slice(&i.to_le_bytes());
+    rbitcoin_net::tx_relay::MempoolAnnounce {
+        txid: bitcoin::Txid::from_byte_array(txid),
+        replaced: vec![],
+        replaced_scripthashes: vec![],
+        scripthashes: vec![],
+        outpoints: Default::default(),
+    }
 }
 
-/// A tip event of an earlier reorg can be read while a later one holds the
-/// pool. That restatus waits too, and the next tick reads it again.
+/// While a reorg holds the pool, every restatus trigger — periodic tick,
+/// tip notify, direct mempool announce, and lagged announce channel — defers
+/// its scripthash push until the hold releases.
 #[tokio::test(start_paused = true)]
-async fn tip_restatus_waits_for_a_held_pool() {
-    let mut pad = held_pool_pad().await;
-    let mp = Arc::clone(&pad.mp);
-    let hold = mp.template_hold();
-    replace_block(&pad.q);
-    pad.tip_tx
-        .send(TipNotify {
-            height: 0,
-            header_hex: "aa".repeat(80),
-            reorg_from_height: Some(0),
-        })
-        .unwrap();
-    ping_then_null_push(&mut pad, hold).await;
-    let _ = std::fs::remove_dir_all(&pad.dir);
+async fn restatus_waits_for_held_pool_across_reorg_tip_and_announces() {
+    use bitcoin::hashes::Hash;
+
+    // 1. Periodic tick after disconnect.
+    {
+        let mut pad = held_pool_pad().await;
+        let mp = Arc::clone(&pad.mp);
+        let hold = mp.template_hold();
+        pad.q.disconnect_tip().unwrap();
+        tokio::time::advance(Duration::from_millis(60)).await;
+        ping_then_null_push(&mut pad, hold).await;
+        let _ = std::fs::remove_dir_all(&pad.dir);
+    }
+    // 2. Tip event during a later hold.
+    {
+        let mut pad = held_pool_pad().await;
+        let mp = Arc::clone(&pad.mp);
+        let hold = mp.template_hold();
+        replace_block(&pad.q);
+        pad.tip_tx
+            .send(TipNotify {
+                height: 0,
+                header_hex: "aa".repeat(80),
+                reorg_from_height: Some(0),
+            })
+            .unwrap();
+        ping_then_null_push(&mut pad, hold).await;
+        let _ = std::fs::remove_dir_all(&pad.dir);
+    }
+    // 3. Direct mempool announce during a hold.
+    {
+        let mut pad = held_pool_pad().await;
+        let mp = Arc::clone(&pad.mp);
+        let hold = mp.template_hold();
+        replace_block(&pad.q);
+        let mut sh = rbitcoin_primitives::hex_decode(&pad.sh).unwrap();
+        sh.reverse();
+        pad.mp
+            .announce
+            .send(rbitcoin_net::tx_relay::MempoolAnnounce {
+                txid: bitcoin::Txid::from_byte_array([0x45; 32]),
+                replaced: vec![],
+                replaced_scripthashes: vec![],
+                scripthashes: vec![sh.try_into().unwrap()],
+                outpoints: Default::default(),
+            })
+            .unwrap();
+        ping_then_null_push(&mut pad, hold).await;
+        let _ = std::fs::remove_dir_all(&pad.dir);
+    }
+    // 4. Lagged announce channel during a hold.
+    {
+        let mut pad = held_pool_pad().await;
+        let mp = Arc::clone(&pad.mp);
+        let hold = mp.template_hold();
+        replace_block(&pad.q);
+        for i in 0u32..260 {
+            pad.mp.announce.send(empty_mempool_announce(i)).unwrap();
+        }
+        ping_then_null_push(&mut pad, hold).await;
+        let _ = std::fs::remove_dir_all(&pad.dir);
+    }
 }
 
 /// A request split across two reads survives scripthash ticks that win the
@@ -2574,85 +2562,19 @@ async fn request_split_across_ticks_is_answered() {
     let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
-/// A pool admit announced while a reorg holds the pool restatuses on the
-/// next tick.
-#[tokio::test(start_paused = true)]
-async fn announce_restatus_waits_for_a_held_pool() {
-    use bitcoin::hashes::Hash;
-
-    let mut pad = held_pool_pad().await;
-    let mp = Arc::clone(&pad.mp);
-    let hold = mp.template_hold();
-    replace_block(&pad.q);
-    let mut sh = rbitcoin_primitives::hex_decode(&pad.sh).unwrap();
-    sh.reverse();
-    pad.mp
-        .announce
-        .send(rbitcoin_net::tx_relay::MempoolAnnounce {
-            txid: bitcoin::Txid::from_byte_array([0x45; 32]),
-            replaced: vec![],
-            replaced_scripthashes: vec![],
-            scripthashes: vec![sh.try_into().unwrap()],
-            outpoints: Default::default(),
-        })
-        .unwrap();
-    ping_then_null_push(&mut pad, hold).await;
-    let _ = std::fs::remove_dir_all(&pad.dir);
-}
-
-/// A lagged mempool announce channel while a reorg holds the pool defers the
-/// scripthash rescan to the next tick once the hold releases.
-#[tokio::test(start_paused = true)]
-async fn lagged_announce_restatus_waits_for_a_held_pool() {
-    use bitcoin::hashes::Hash;
-
-    let mut pad = held_pool_pad().await;
-    let mp = Arc::clone(&pad.mp);
-    let hold = mp.template_hold();
-    replace_block(&pad.q);
-    for i in 0u32..260 {
-        let mut txid = [0u8; 32];
-        txid[..4].copy_from_slice(&i.to_le_bytes());
-        pad.mp
-            .announce
-            .send(rbitcoin_net::tx_relay::MempoolAnnounce {
-                txid: bitcoin::Txid::from_byte_array(txid),
-                replaced: vec![],
-                replaced_scripthashes: vec![],
-                scripthashes: vec![],
-                outpoints: Default::default(),
-            })
-            .unwrap();
-    }
-    ping_then_null_push(&mut pad, hold).await;
-    let _ = std::fs::remove_dir_all(&pad.dir);
-}
-
 /// Resubscribing before reconciling on lag keeps a single concurrent announce
 /// from overwriting the oldest retained slot and trapping the session in
 /// repeated full rescans ahead of client requests.
 #[tokio::test]
 async fn lagged_announce_resubscribes_before_reconciling() {
-    use bitcoin::hashes::Hash;
     use rbitcoin_query::ApiSurface;
 
     let mut pad = held_pool_pad().await;
     pad.q.set_api_read_budget(1);
     let budget = pad.q.api_read_budget();
     let held = budget.acquire(ApiSurface::Rpc).await;
-    let empty_ann = |i: u32| {
-        let mut txid = [0u8; 32];
-        txid[..4].copy_from_slice(&i.to_le_bytes());
-        rbitcoin_net::tx_relay::MempoolAnnounce {
-            txid: bitcoin::Txid::from_byte_array(txid),
-            replaced: vec![],
-            replaced_scripthashes: vec![],
-            scripthashes: vec![],
-            outpoints: Default::default(),
-        }
-    };
     for i in 0u32..260 {
-        pad.mp.announce.send(empty_ann(i)).unwrap();
+        pad.mp.announce.send(empty_mempool_announce(i)).unwrap();
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while budget.waiting(ApiSurface::Electrum) == 0 {
@@ -2665,7 +2587,7 @@ async fn lagged_announce_resubscribes_before_reconciling() {
     // One more accept while the reconcile is parked would overwrite slot 0 of
     // the full buffer and trigger `Lagged(1)` again if the receiver stayed at
     // the stale tail.
-    pad.mp.announce.send(empty_ann(999)).unwrap();
+    pad.mp.announce.send(empty_mempool_announce(999)).unwrap();
     drop(held);
     let held_after = budget.acquire(ApiSurface::Rpc).await;
     let ping = pad.call(99, "server.ping", json!([])).await;
@@ -3608,35 +3530,21 @@ async fn chain_view_reorg_notifies_dropped_scripthash() {
     handle.shutdown().await;
 }
 
-#[tokio::test]
-async fn line_reader_accepts_under_limit() {
+/// `LineReader` reads newline-delimited lines under its cap, preserves a
+/// trailing partial line up to and including the cap, and counts bytes taken
+/// before a dropped `read_line` toward the cap (`InvalidData` one byte over).
+#[tokio::test(start_paused = true)]
+async fn line_reader_limits_partials_and_dropped_reads() {
     use std::io::Cursor;
     let mut r = LineReader::new(Cursor::new(b"{\"id\":1}\nnext\n".as_slice()), 1024);
-    let line = r.read_line().await.unwrap().unwrap();
-    assert_eq!(line, "{\"id\":1}");
-    let line2 = r.read_line().await.unwrap().unwrap();
-    assert_eq!(line2, "next");
-}
+    assert_eq!(r.read_line().await.unwrap().as_deref(), Some("{\"id\":1}"));
+    assert_eq!(r.read_line().await.unwrap().as_deref(), Some("next"));
 
-/// A partial line with no newline is the bytes read, including a buffer that
-/// fills the cap exactly. A shorter tail is still that tail.
-#[tokio::test]
-async fn line_reader_keeps_a_partial_line_through_the_cap() {
-    use std::io::Cursor;
-    let mut exact = LineReader::new(Cursor::new(b"AAAA".as_slice()), 4);
-    let line = exact.read_line().await.unwrap().unwrap();
-    assert_eq!(line, "AAAA");
-    let mut short = LineReader::new(Cursor::new(b"AA".as_slice()), 4);
-    let line = short.read_line().await.unwrap().unwrap();
-    assert_eq!(line, "AA");
-}
+    for (raw, want) in [(b"AAAA".as_slice(), "AAAA"), (b"AA".as_slice(), "AA")] {
+        let mut partial = LineReader::new(Cursor::new(raw), 4);
+        assert_eq!(partial.read_line().await.unwrap().as_deref(), Some(want));
+    }
 
-/// The cap counts the bytes a dropped `read_line` already took. A line that
-/// ends exactly at the cap after a drop is that whole line; one byte more is
-/// `InvalidData`, which the session answers with `-32600 request line too
-/// long` (owned by `electrum_protocol.rs` in rbitcoin-test).
-#[tokio::test(start_paused = true)]
-async fn line_reader_caps_a_line_across_a_dropped_read() {
     async fn after_dropped_head(tail: &[u8]) -> std::io::Result<Option<String>> {
         let (mut client, server) = tokio::io::duplex(64);
         let mut r = LineReader::new(server, 8);
@@ -3646,9 +3554,10 @@ async fn line_reader_caps_a_line_across_a_dropped_read() {
         client.write_all(tail).await.unwrap();
         r.read_line().await
     }
-
-    let at_cap = after_dropped_head(b"efg\n").await.unwrap();
-    assert_eq!(at_cap.as_deref(), Some("abcdefg"));
+    assert_eq!(
+        after_dropped_head(b"efg\n").await.unwrap().as_deref(),
+        Some("abcdefg")
+    );
     let over = after_dropped_head(b"efgh\n").await.unwrap_err();
     assert_eq!(over.kind(), std::io::ErrorKind::InvalidData, "{over}");
 }
@@ -6035,29 +5944,33 @@ async fn shutdown_marks_the_listener_off() {
     assert_eq!(state.load(Ordering::SeqCst), LISTEN_OFF);
 }
 
-/// Mempool verbose fields match the encoded transaction.
+/// Mempool verbose fields match the encoded transaction, print version
+/// unsigned (`-1` -> `u32::MAX`), and include `txinwitness` iff non-empty.
 #[test]
-fn mempool_verbose_tx_fields_match_the_encoded_tx() {
+fn verbose_tx_fields_witness_and_unsigned_version() {
     use bitcoin::hashes::Hash;
     let (_dir, query) = tmp_store();
-    let tx = bitcoin::Transaction {
-        version: bitcoin::transaction::Version::TWO,
+    let sample_tx = |version, witness| bitcoin::Transaction {
+        version,
         lock_time: bitcoin::absolute::LockTime::ZERO,
         input: vec![bitcoin::TxIn {
             previous_output: bitcoin::OutPoint::null(),
             script_sig: bitcoin::ScriptBuf::from_bytes(vec![0x01, 0x02]),
             sequence: bitcoin::Sequence::MAX,
-            witness: bitcoin::Witness::from_slice(&[b"abcd" as &[u8]]),
+            witness,
         }],
         output: vec![bitcoin::TxOut {
             value: bitcoin::Amount::from_sat(50),
             script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
         }],
     };
+    let tx = sample_tx(
+        bitcoin::transaction::Version::TWO,
+        bitcoin::Witness::from_slice(&[b"abcd" as &[u8]]),
+    );
     let raw = bitcoin::consensus::serialize(&tx);
     let txid = tx.compute_txid().to_byte_array();
-    let network = bitcoin::Network::Regtest;
-    let from_tx = verbose_tx_from_tx(&query, &tx, &txid, None, network);
+    let from_tx = verbose_tx_from_tx(&query, &tx, &txid, None, bitcoin::Network::Regtest);
     assert_eq!(from_tx["hex"], rbitcoin_primitives::hex_encode(&raw));
     assert_eq!(from_tx["confirmations"], 0);
     assert_eq!(from_tx["vin"][0]["sequence"], 0xffff_ffffu32);
@@ -6067,59 +5980,39 @@ fn mempool_verbose_tx_fields_match_the_encoded_tx() {
     );
     assert_ne!(from_tx["hash"], from_tx["txid"]);
 
-    let prev = bitcoin::Txid::from_byte_array([0x11; 32]);
-    let witnessed = bitcoin::TxIn {
-        previous_output: bitcoin::OutPoint {
-            txid: prev,
-            vout: 1,
-        },
-        script_sig: bitcoin::ScriptBuf::new(),
-        sequence: bitcoin::Sequence::MAX,
-        witness: bitcoin::Witness::from_slice(&[b"abcd" as &[u8]]),
-    };
-    let vin = verbose_vin(&witnessed);
-    assert_eq!(vin["txinwitness"][0], "61626364");
-    let bare = bitcoin::TxIn {
-        previous_output: bitcoin::OutPoint {
-            txid: prev,
-            vout: 1,
-        },
-        script_sig: bitcoin::ScriptBuf::new(),
-        sequence: bitcoin::Sequence::MAX,
-        witness: bitcoin::Witness::new(),
-    };
-    assert!(verbose_vin(&bare).get("txinwitness").is_none());
-}
+    let neg = sample_tx(
+        bitcoin::transaction::Version::non_standard(-1),
+        bitcoin::Witness::new(),
+    );
+    let neg_id = neg.compute_txid().to_byte_array();
+    let got_neg = verbose_tx_from_tx(&query, &neg, &neg_id, None, bitcoin::Network::Regtest);
+    assert_eq!(got_neg["version"], 4294967295u32, "{got_neg}");
 
-#[test]
-fn verbose_tx_prints_tx_version_unsigned() {
-    use bitcoin::hashes::Hash;
-    let (_dir, query) = tmp_store();
-    let tx = bitcoin::Transaction {
-        version: bitcoin::transaction::Version::non_standard(-1),
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![bitcoin::TxIn {
-            previous_output: bitcoin::OutPoint::null(),
-            script_sig: bitcoin::ScriptBuf::from_bytes(vec![0x01, 0x02]),
-            sequence: bitcoin::Sequence::MAX,
-            witness: bitcoin::Witness::new(),
-        }],
-        output: vec![bitcoin::TxOut {
-            value: bitcoin::Amount::from_sat(50),
-            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
-        }],
+    let prev = bitcoin::Txid::from_byte_array([0x11; 32]);
+    let vin_with = |witness| bitcoin::TxIn {
+        previous_output: bitcoin::OutPoint {
+            txid: prev,
+            vout: 1,
+        },
+        script_sig: bitcoin::ScriptBuf::new(),
+        sequence: bitcoin::Sequence::MAX,
+        witness,
     };
-    let txid = tx.compute_txid().to_byte_array();
-    let got = verbose_tx_from_tx(&query, &tx, &txid, None, bitcoin::Network::Regtest);
-    assert_eq!(got["version"], 4294967295u32, "{got}");
+    assert_eq!(
+        verbose_vin(&vin_with(bitcoin::Witness::from_slice(&[b"abcd" as &[u8]])))["txinwitness"][0],
+        "61626364"
+    );
+    assert!(verbose_vin(&vin_with(bitcoin::Witness::new()))
+        .get("txinwitness")
+        .is_none());
 }
 
 mod surface_tests;
 
-/// Any client can open connections, so connect and disconnect log at DEBUG.
-/// At INFO they let an unauthenticated client fill the operator's log.
+/// Connect/disconnect log at DEBUG while panicked dispatches stay at WARN,
+/// and `blockchain.transaction.get` on an unknown txid reports Core's error.
 #[tokio::test]
-async fn connect_and_disconnect_log_below_info() {
+async fn electrum_disconnect_log_levels_and_unknown_txid_error() {
     use rbitcoin_log::Level;
     let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
@@ -6132,6 +6025,21 @@ async fn connect_and_disconnect_log_below_info() {
     let mut stream = TcpStream::connect(handle.local_addr).await.unwrap();
     let pong = electrum_tcp_rpc(&mut stream, 1, "server.ping", json!([])).await;
     assert!(pong.get("error").is_none(), "{pong}");
+    let missing = "2222222222222222222222222222222222222222222222222222222222222222";
+    let reply = electrum_tcp_rpc(
+        &mut stream,
+        2,
+        "blockchain.transaction.get",
+        json!([missing, true]),
+    )
+    .await;
+    assert_eq!(reply["jsonrpc"], "2.0");
+    assert_eq!(reply["id"], 2);
+    assert_eq!(reply["error"]["code"], 2);
+    assert_eq!(
+        reply["error"]["message"],
+        "No such mempool or blockchain transaction. Use gettransaction for wallet transactions."
+    );
     drop(stream);
     let mut logs = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -6153,13 +6061,7 @@ async fn connect_and_disconnect_log_below_info() {
         .collect();
     assert_eq!(lines.len(), 2, "{logs:?}");
     assert!(lines.iter().all(|(l, _)| *l == Level::Debug), "{lines:?}");
-}
 
-/// A client causes any socket error by closing or resetting, so that end logs
-/// at DEBUG. A dispatch that panicked is this side's fault and stays at WARN.
-#[tokio::test]
-async fn panicked_electrum_disconnect_logs_at_warn() {
-    use rbitcoin_log::Level;
     let peer: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
     let joined = tokio::spawn(async { panic!("handler bug") })
         .await
@@ -6174,29 +6076,4 @@ async fn panicked_electrum_disconnect_logs_at_warn() {
         .collect();
     rbitcoin_log::capture_logs(false);
     assert_eq!(levels, [Level::Debug, Level::Debug, Level::Warn]);
-}
-
-#[tokio::test]
-async fn transaction_get_unknown_txid_reports_core_not_found() {
-    let (_dir, q) = tmp_store();
-    let q = Arc::new(q);
-    let params = ChainParams::regtest();
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
-    let (handle, mut stream) = electrum_tcp_client(&q, cfg, None).await;
-    let missing = "2222222222222222222222222222222222222222222222222222222222222222";
-    let reply = electrum_tcp_rpc(
-        &mut stream,
-        1,
-        "blockchain.transaction.get",
-        json!([missing, true]),
-    )
-    .await;
-    assert_eq!(reply["jsonrpc"], "2.0");
-    assert_eq!(reply["id"], 1);
-    assert_eq!(reply["error"]["code"], 2);
-    assert_eq!(
-        reply["error"]["message"],
-        "No such mempool or blockchain transaction. Use gettransaction for wallet transactions."
-    );
-    handle.shutdown().await;
 }
