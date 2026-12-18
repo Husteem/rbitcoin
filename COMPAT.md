@@ -31,7 +31,7 @@ By default an Esplora REST route answers as the first of these that defines the 
 
 A row in this file wins over that default, including where copying a reference would copy a bug. Such a row states its reason and is pinned by a test. Later entries cite these rules by number.
 
-`vsize` in `/mempool/recent` follows BIP141, `ceil(weight / 4)`; mempool/electrs `e55bd2a` floors it (`weight / 4`).
+`vsize` in `/mempool` and `/mempool/recent` follows BIP141, `ceil(weight / 4)`, as Bitcoin Core rounds it (rule 1); `/mempool` sums it per tx. mempool/electrs `e55bd2a` floors it (`src/util/fees.rs:16`, `tx.weight().to_wu() / 4`, summed for `/mempool` at `src/new_index/mempool.rs:728-731`). Blockstream/electrs `a5e1bd6` rounds up (`src/util/fees.rs:26`).
 
 ## Active product track
 
