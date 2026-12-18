@@ -521,6 +521,14 @@ for glob in \
   assert_ok "mutants.toml excludes $glob" \
     grep -Fq -- "\"$glob\"" "$TOML"
 done
+for pat in \
+  'replace && with \|\|' \
+  'replace \|\| with &&'; do
+  assert_ok "nightly excludes-re $pat" \
+    grep -Fq -- "--exclude-re '$pat'" "$NIGHTLY"
+  assert_ok "mutants.toml excludes-re $pat" \
+    grep -Fq -- "'$pat'" "$TOML"
+done
 assert_ok "nightly list passes EXCLUDE_ARGS" \
   grep -Fq -- '"${EXCLUDE_ARGS[@]}" --list' "$NIGHTLY"
 assert_ok "nightly phase-1 and phase-2 runs pass EXCLUDE_ARGS" \

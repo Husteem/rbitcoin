@@ -2047,13 +2047,11 @@ fn insert_rolling<K: std::hash::Hash + Eq + Copy>(
     now: u64,
     cap: usize,
 ) {
-    if !map.contains_key(&key) {
+    if !map.contains_key(&key) && map.len() >= cap {
+        map.retain(|_, t| *t > now);
         if map.len() >= cap {
-            map.retain(|_, t| *t > now);
-            if map.len() >= cap {
-                if let Some(oldest) = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| *k) {
-                    map.remove(&oldest);
-                }
+            if let Some(oldest) = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| *k) {
+                map.remove(&oldest);
             }
         }
     }
@@ -3581,10 +3579,8 @@ impl PeerHub {
         } else {
             *has_out = false;
         }
-        if *n_in == 0 {
-            if !*has_out {
-                g.remove(&hash);
-            }
+        if *n_in == 0 && !*has_out {
+            g.remove(&hash);
         }
     }
 
@@ -3630,13 +3626,10 @@ impl PeerHub {
     /// A peer already leaving must not take the slot: releasing it lets the
     /// drain take it again, and the session's unregister then finds no row.
     pub fn try_start_headers_sync(&self, peer: &LivePeer, now: u64, best_header_time: u64) -> bool {
-        if peer.stop.load(Ordering::Relaxed) {
-            return false;
-        }
-        if peer.sync_started.load(Ordering::Relaxed) {
-            return false;
-        }
-        if !peer.can_serve_blocks() {
+        if peer.stop.load(Ordering::Relaxed)
+            || peer.sync_started.load(Ordering::Relaxed)
+            || !peer.can_serve_blocks()
+        {
             return false;
         }
         let caught_up = now.saturating_sub(best_header_time) < 24 * 3600;
@@ -4524,10 +4517,7 @@ impl PeerHub {
     /// Re-advertise BIP133 feefilter after IBD/minrelay change (skip block-relay / forcerelay).
     pub fn queue_feefilter_all(&self, sat_kvb: i64) {
         for s in self.live_peers() {
-            if s.conn_type == PeerConnType::BlockRelay {
-                continue;
-            }
-            if s.session_forcerelay() {
+            if s.conn_type == PeerConnType::BlockRelay || s.session_forcerelay() {
                 continue;
             }
             if let Some(tx) = s.writer() {

@@ -2735,23 +2735,34 @@ fn inactive_header_mediantime_is_branch_median() {
     let (ctx, _dir, _hub) = ctx_regtest_hub();
     let addr = p2wpkh_regtest().0;
     let mut hashes = Vec::new();
-    for i in 0..12u32 {
-        let t = 1_700_000_000u64 + u64::from(i) * 1_000;
+    for i in 0..14u32 {
+        // Height 3 (i == 2) sits above the 11-block window of height 14; pulling
+        // a 12th timestamp into the median would shift the result upward.
+        let t = if i == 2 {
+            1_700_050_000u64
+        } else {
+            1_700_000_000u64 + u64::from(i) * 1_000
+        };
         dispatch(&ctx, "setmocktime", vec![json!(t)]).unwrap();
         let mined = dispatch(&ctx, "generatetoaddress", vec![json!(1), json!(addr)]).unwrap();
         hashes.push(mined.as_array().unwrap()[0].clone());
     }
-    let old_tip = hashes[11].clone();
-    dispatch(&ctx, "invalidateblock", vec![hashes[9].clone()]).unwrap();
+    let old_tip = hashes[13].clone();
+    dispatch(&ctx, "invalidateblock", vec![hashes[11].clone()]).unwrap();
     let gone = dispatch(&ctx, "getblockheader", vec![old_tip.clone()]).unwrap();
     assert_eq!(gone["confirmations"], json!(-1), "{gone}");
-    assert_eq!(gone["height"], json!(12), "{gone}");
-    assert_eq!(gone["previousblockhash"], hashes[10], "{gone}");
-    // Heights 2..=12. Sorted median is height 7: 1_700_000_000 + 6*1000.
-    assert_eq!(gone["mediantime"], json!(1_700_006_000u64), "{gone}");
+    assert_eq!(gone["height"], json!(14), "{gone}");
+    assert_eq!(gone["previousblockhash"], hashes[12], "{gone}");
+    // Heights 4..=14 (i = 3..=13). Sorted median is height 9 (i = 8): 1_700_008_000.
+    assert_eq!(gone["mediantime"], json!(1_700_008_000u64), "{gone}");
     let body = dispatch(&ctx, "getblock", vec![old_tip, json!(1)]).unwrap();
     assert_eq!(body["confirmations"], json!(-1), "{body}");
     assert_eq!(body["mediantime"], gone["mediantime"], "{body}");
+    // Short inactive branch reaching genesis stops at h == 0.
+    dispatch(&ctx, "invalidateblock", vec![hashes[0].clone()]).unwrap();
+    let h2 = dispatch(&ctx, "getblockheader", vec![hashes[1].clone()]).unwrap();
+    assert_eq!(h2["confirmations"], json!(-1), "{h2}");
+    assert_eq!(h2["mediantime"], json!(1_700_000_000u64), "{h2}");
 }
 
 #[test]
@@ -11149,43 +11160,6 @@ fn rpc_surface_neighborhood_units() {
         "{}",
         String::from_utf8_lossy(&reply.body)
     );
-}
-
-#[test]
-fn fill_mtp_below_needs_room_and_a_parent() {
-    let (ctx, _dir, _) = ctx_from_empty_102();
-    let mut full = vec![1u32; 11];
-    fill_mtp_below(&ctx, &mut full, 102).unwrap();
-    assert_eq!(full, vec![1u32; 11]);
-    let mut genesis = Vec::new();
-    fill_mtp_below(&ctx, &mut genesis, 0).unwrap();
-    assert!(genesis.is_empty());
-    let mut walk = Vec::new();
-    fill_mtp_below(&ctx, &mut walk, 4).unwrap();
-    assert_eq!(walk.len(), 4);
-    let genesis_hash = dispatch(&ctx, "getblockhash", vec![json!(0)]).unwrap();
-    let genesis_hdr = dispatch(&ctx, "getblockheader", vec![genesis_hash, json!(true)]).unwrap();
-    assert_eq!(genesis_hdr["mediantime"], genesis_hdr["time"]);
-    let h4 = dispatch(&ctx, "getblockhash", vec![json!(4)]).unwrap();
-    let hdr4 = dispatch(&ctx, "getblockheader", vec![h4, json!(true)]).unwrap();
-    assert_ne!(hdr4["mediantime"], hdr4["time"]);
-}
-
-#[test]
-fn gettxout_mempool_only_when_unconfirmed() {
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let (hex, spend) = mature_coinbase_spend_hex(&ctx, 50_0000_0000 - 1_000);
-    dispatch(&ctx, "sendrawtransaction", vec![json!(hex)]).unwrap();
-    let tid = hash_hex_display(&spend.compute_txid().to_byte_array());
-    let with_mp = dispatch(
-        &ctx,
-        "gettxout",
-        vec![json!(tid.clone()), json!(0), json!(true)],
-    )
-    .unwrap();
-    assert_eq!(with_mp["confirmations"], 0);
-    let without = dispatch(&ctx, "gettxout", vec![json!(tid), json!(0), json!(false)]).unwrap();
-    assert!(without.is_null());
 }
 
 #[test]

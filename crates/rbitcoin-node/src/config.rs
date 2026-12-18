@@ -2066,14 +2066,9 @@ impl NodeConfig {
             "net_permission_bind" => {
                 if !val.is_empty() {
                     let g = rbitcoin_net::parse_whitebind(val).map_err(NodeError::Init)?;
-                    let mut listening = false;
-                    if self.listen.p2p == P2pListen::Socket(g.addr) {
-                        listening = true;
-                    } else if self.listen.p2p_extra.contains(&g.addr) {
-                        listening = true;
-                    } else if self.listen.onion_bind == Some(g.addr) {
-                        listening = true;
-                    }
+                    let listening = self.listen.p2p == P2pListen::Socket(g.addr)
+                        || self.listen.p2p_extra.contains(&g.addr)
+                        || self.listen.onion_bind == Some(g.addr);
                     if !listening {
                         if g.flags.has(rbitcoin_net::NetPermissionFlags::V1) {
                             self.listen.p2p_extra.push(g.addr);
