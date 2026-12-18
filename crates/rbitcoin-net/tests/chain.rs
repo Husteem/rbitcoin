@@ -675,30 +675,10 @@ fn conflicting_mempool_spend_leaves_with_the_block() {
     );
 }
 
-/// Production cap is 10_000. One past it is refused before genesis is
-/// touched.
+/// Production generate cap (`GENERATE_MAX_BLOCKS`), regtest PoW grind
+/// exhaustion, `into_arc` weak upgrade, and debug fail-latch stop.
 #[test]
-fn generate_refuses_one_past_its_cap() {
-    let (_dir, fresh) = tmp_hub();
-    let fresh = Arc::new(fresh);
-    let err = fresh
-        .mine(
-            ChainHub::GENERATE_MAX_BLOCKS + 1,
-            ScriptBuf::from_bytes(vec![0x51]),
-            vec![],
-        )
-        .expect_err("one past the production cap");
-    assert!(
-        err.to_string().contains("nblocks too large (max 10000)"),
-        "{err}"
-    );
-    assert_eq!(fresh.tip_height(), None, "refusal must not mine");
-}
-
-/// A count equal to the production cap is not refused; one more is. This
-/// runs from `tests/`, where the net suite actually compiles.
-#[test]
-fn generate_cap_is_inclusive() {
+fn generate_cap_pow_exhaustion_and_arc_neighborhood() {
     assert!(ChainHub::refuse_over_cap(
         ChainHub::GENERATE_MAX_BLOCKS,
         ChainHub::GENERATE_MAX_BLOCKS
@@ -713,16 +693,26 @@ fn generate_cap_is_inclusive() {
         err.to_string().contains("nblocks too large (max 10000)"),
         "{err}"
     );
-}
 
-/// Block 1 on a real clock is still the pow limit (the min-difficulty gap).
-/// Block 2 takes the overlay. `0x1b7fffff` does not fit one nonce span, so
-/// generate returns instead of panicking inside the grind.
-#[test]
-fn generate_returns_when_regtest_pow_does_not_fit_one_nonce_span() {
     let (_dir, mut hub) = tmp_hub();
+    assert!(hub.shared_arc().is_none());
     hub.params.apply_regtest_pow_bits(0x1b7f_ffff).unwrap();
-    let hub = Arc::new(hub);
+    let hub = ChainHub::into_arc(hub);
+    assert!(Arc::ptr_eq(&hub, &hub.shared_arc().expect("weak upgrades")));
+
+    let err = hub
+        .mine(
+            ChainHub::GENERATE_MAX_BLOCKS + 1,
+            ScriptBuf::from_bytes(vec![0x51]),
+            vec![],
+        )
+        .expect_err("one past the production cap");
+    assert!(
+        err.to_string().contains("nblocks too large (max 10000)"),
+        "{err}"
+    );
+    assert_eq!(hub.tip_height(), None, "refusal must not mine");
+
     let err = hub
         .mine(2, ScriptBuf::from_bytes(vec![0x51]), vec![])
         .expect_err("block 2 cannot be ground");
@@ -735,15 +725,33 @@ fn generate_returns_when_regtest_pow_does_not_fit_one_nonce_span() {
         hub.tip_header().unwrap().bits,
         CompactTarget::from_consensus(0x207f_ffff)
     );
+
+    #[cfg(debug_assertions)]
+    {
+        let (_dir, hub) = tmp_hub();
+        let hub = Arc::new(hub);
+        hub.generate_fail_before.store(1, Ordering::Relaxed);
+        let err = hub
+            .mine(2, ScriptBuf::from_bytes(vec![0x51]), vec![])
+            .expect_err("the latch stops the second block");
+        assert!(
+            err.to_string()
+                .contains("generate lost the tip during proof-of-work"),
+            "{err}"
+        );
+        assert_eq!(hub.tip_height(), Some(1));
+    }
 }
 
+/// Rewind defers while a tip commit lock is held, and treats a tip already
+/// below the requested LCA as a stale-selection retry rather than an error.
 #[test]
-fn rewind_defers_while_a_tip_commit_is_open() {
+fn rewind_deferral_and_stale_lca_neighborhood() {
     let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let b1 = mine(gen, 1_300_041_000, 1);
-    hub.accept_block(b1).unwrap();
+    hub.accept_block(b1.clone()).unwrap();
     assert_eq!(hub.tip_height(), Some(1));
     let hold = hub.query.lock_tip_commit().unwrap();
     assert!(
@@ -754,15 +762,7 @@ fn rewind_defers_while_a_tip_commit_is_open() {
     drop(hold);
     assert!(hub.try_rewind_to_height(0).unwrap());
     assert_eq!(hub.tip_height(), Some(0));
-}
 
-/// The selection named tip 2 and LCA 1. Another rewind lowers the tip to
-/// genesis before the call. That is a moved tip, not `rewind above tip`.
-#[test]
-fn rewind_at_a_tip_below_the_lca_is_a_retry_not_an_error() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
     let b1 = mine(gen, 1_300_041_100, 1);
     hub.accept_block(b1.clone()).unwrap();
     let b2 = mine(b1.block_hash(), 1_300_041_200, 2);
@@ -775,15 +775,6 @@ fn rewind_at_a_tip_below_the_lca_is_a_retry_not_an_error() {
         "a tip below the LCA is a stale selection, not an error"
     );
     assert_eq!(hub.tip_height(), Some(0));
-}
-
-#[test]
-fn into_arc_shares_one_hub() {
-    let (_dir, hub) = tmp_hub();
-    assert!(hub.shared_arc().is_none());
-    let hub = ChainHub::into_arc(hub);
-    let again = hub.shared_arc().expect("weak upgrades");
-    assert!(std::sync::Arc::ptr_eq(&hub, &again));
 }
 
 #[test]
@@ -6132,133 +6123,154 @@ fn invalidate_skips_a_fork_that_fails() {
     assert_ne!(status(bad5_hash), Some("invalid"));
 }
 
-/// A block that extends the tip, claims difficulty 1, and has no matching
-/// proof of work must not connect and must not add that claimed work.
-#[test]
-fn review_trust_no_pow_block_credits_claimed_work() {
-    fn forged_block(hub: &Arc<ChainHub>) -> bitcoin::Block {
-        let op_true = ScriptBuf::from_bytes(vec![0x51]);
-        hub.mine(1, op_true.clone(), vec![]).unwrap();
-        let mut forged = hub.assemble_block_to_script(op_true, vec![]).unwrap();
-        forged.header.bits = bitcoin::CompactTarget::from_consensus(0x1d00_ffff);
-        forged.header.merkle_root = forged.compute_merkle_root().unwrap();
-        while forged.header.validate_pow(forged.header.target()).is_ok() {
-            forged.header.nonce = forged.header.nonce.wrapping_add(1);
-        }
-        forged
+fn forged_no_pow_block(hub: &Arc<ChainHub>) -> Block {
+    let mut forged = hub
+        .assemble_block_to_script(ScriptBuf::from_bytes(vec![0x51]), vec![])
+        .unwrap();
+    forged.header.bits = CompactTarget::from_consensus(0x1d00_ffff);
+    forged.header.merkle_root = forged.compute_merkle_root().unwrap();
+    while forged.header.validate_pow(forged.header.target()).is_ok() {
+        forged.header.nonce = forged.header.nonce.wrapping_add(1);
     }
-    let (_d_off, off_hub) = tiny_regtest_hub_labeled("review-pow-off");
-    let off_hub = Arc::new(off_hub);
-    let r_off = off_hub.accept_received_block(forged_block(&off_hub));
-    assert!(r_off.is_err(), "flag off rejects: {r_off:?}");
-
-    let (_d_on, hub) = tiny_regtest_hub_labeled("review-pow-on");
-    let hub = Arc::new(hub);
-    let forged = forged_block(&hub);
-    let hash = forged.block_hash();
-    let before = hub.chain_work().unwrap();
-    hub.query.set_trust_peer(true);
-    let r = hub.accept_received_block(forged);
-    let after = hub.chain_work().unwrap();
-    assert!(r.is_err(), "no-PoW block applied: {r:?}");
-    assert_eq!(
-        after, before,
-        "claimed work moved\nbefore {before:?}\nafter {after:?}"
-    );
-    assert!(
-        hub.header_of(&hash).is_none(),
-        "high-hash header was stored"
-    );
-    // `capture_logs` is thread-local. Tip-accept emits the not-applied line
-    // on its own thread; the same-thread header and confirm tests pin that text.
-    assert!(r.as_ref().err().is_some_and(|e| !e.is_mutated()));
+    forged
 }
 
-/// Local `submitblock` of a heavier side chain stays strict while the mode is
-/// on. An equal-work sibling is parked, then a child makes that branch win.
-/// The parked body's own bit is what connect reads. The process bit does not.
+fn excess_on(prev: BlockHash, time: u32, height: u32) -> Block {
+    let mut block = mine(prev, time, height);
+    let bumped = block.txdata[0].output[0].value.to_sat() + 1;
+    block.txdata[0].output[0].value = Amount::from_sat(bumped);
+    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::grind_regtest_pow(&mut block.header);
+    block
+}
+
+/// Trust-peer mode never waives proof of work, local excess subsidy, strict
+/// `submitheader`, or merkle-mismatch refetchability; high-hash rejects stick.
 #[test]
-fn review_trust_local_side_subsidy_is_not_applied() {
-    let (_dir, hub) = tiny_regtest_hub_labeled("review-local-side");
-    let hub = std::sync::Arc::new(hub);
+fn review_trust_strict_local_and_pow_boundaries() {
     let op_true = ScriptBuf::from_bytes(vec![0x51]);
-    hub.mine(1, op_true, vec![]).unwrap();
+    let (_dir, hub) = tiny_regtest_hub_labeled("review-strict");
+    let hub = Arc::new(hub);
+    hub.mine(1, op_true.clone(), vec![]).unwrap();
+
+    // 1. Forged no-PoW block rejected with trust-peer off and on; high-hash sticks.
+    let forged_off = forged_no_pow_block(&hub);
+    assert!(
+        hub.accept_received_block(forged_off).is_err(),
+        "flag off rejects"
+    );
+
+    hub.query.set_trust_peer(true);
+    let mut forged = forged_no_pow_block(&hub);
+    forged.header.time = forged.header.time.saturating_add(1);
+    while forged.header.validate_pow(forged.header.target()).is_ok() {
+        forged.header.nonce = forged.header.nonce.wrapping_add(1);
+    }
+    let forged_hash = forged.block_hash();
+    let before = hub.chain_work().unwrap();
+    let r = hub.accept_received_block(forged);
+    assert!(r.is_err(), "no-PoW block applied: {r:?}");
+    assert_eq!(hub.chain_work().unwrap(), before, "claimed work moved");
+    assert!(
+        hub.header_of(&forged_hash).is_none(),
+        "high-hash header stored"
+    );
+    assert!(r.as_ref().err().is_some_and(|e| !e.is_mutated()));
+    assert!(
+        hub.is_block_invalid(&forged_hash),
+        "high-hash reject did not stick"
+    );
+
+    // 2. Local accept_received_block refuses excess coinbase even with trust-peer on.
     let tip = hub.tip_hash().unwrap();
     let tip_h = hub.tip_height().unwrap();
-    let tip_block = hub.block_at_height(tip_h).unwrap().unwrap();
-    let sibling = mine_distinct(
-        tip_block.header.prev_blockhash,
-        tip_block.header.time,
-        tip_h,
-        &[tip],
-    );
-    let sibling_hash = sibling.block_hash();
-    hub.query.set_trust_peer(true);
-    let parked = hub.accept_received_block(sibling).unwrap();
-    assert_eq!(parked, AcceptOutcome::IgnoredWeaker);
-    assert_eq!(hub.tip_hash(), Some(tip));
-    assert!(hub.held_body(&sibling_hash).is_some());
-    let mut child = mine(
-        sibling_hash,
-        tip_block.header.time.saturating_add(1),
-        tip_h + 1,
-    );
-    let bumped = child.txdata[0].output[0].value.to_sat() + 1;
-    child.txdata[0].output[0].value = Amount::from_sat(bumped);
-    child.header.merkle_root = child.compute_merkle_root().unwrap();
-    rbitcoin_consensus::grind_regtest_pow(&mut child.header);
-    assert!(child.header.validate_pow(child.header.target()).is_ok());
-    let r = hub.accept_received_block(child);
-    assert!(r.is_err(), "local side-chain subsidy applied: {r:?}");
-    assert_eq!(
-        hub.tip_hash(),
-        Some(tip),
-        "tip moved onto the local side chain"
+    let tip_t = hub.tip_header().unwrap().time;
+    let excess = excess_on(tip, tip_t.saturating_add(1), tip_h + 1);
+    assert!(excess.header.validate_pow(excess.header.target()).is_ok());
+    assert!(
+        hub.accept_received_block(excess).is_err(),
+        "local excess applied"
     );
     assert_eq!(hub.tip_height(), Some(tip_h));
+
+    // 3. submitheader stays strict on future timestamp and does not log applied.
+    let mut future = hub
+        .assemble_block_to_script(op_true.clone(), vec![])
+        .unwrap();
+    future.header.time = future.header.time.saturating_add(3 * 60 * 60);
+    rbitcoin_consensus::grind_regtest_pow(&mut future.header);
+    let future_hash = future.header.block_hash();
+    rbitcoin_log::capture_logs(false);
+    rbitcoin_log::capture_logs(true);
+    assert!(hub.process_submitted_header(&future.header).is_err());
+    let logs = trust_log_text();
+    assert!(hub.header_of(&future_hash).is_none());
+    assert!(!logs.contains("trust-peer: applied"), "{logs}");
+
+    // 4. Merkle-mismatched body is rejected as mutated and stays refetchable (not invalid).
+    let mut bad_merkle = hub.assemble_block_to_script(op_true, vec![]).unwrap();
+    bad_merkle.header.merkle_root = bitcoin::TxMerkleNode::from_byte_array([0x11; 32]);
+    rbitcoin_consensus::grind_regtest_pow(&mut bad_merkle.header);
+    let bad_hash = bad_merkle.block_hash();
+    let r = hub.accept_received_block(bad_merkle);
+    assert!(r.is_err(), "merkle mismatch applied: {r:?}");
+    assert_eq!(hub.chain_work().unwrap(), before);
+    assert!(r.as_ref().err().is_some_and(|e| e.is_mutated()));
+    assert!(
+        !hub.is_block_invalid(&bad_hash),
+        "merkle miss marked invalid"
+    );
 }
 
-/// The mode is on. A side chain the trusted session held still applies an
-/// excess coinbase. The process flag alone does not.
+/// Local `submitblock` of a heavier side chain stays strict while trust-peer is
+/// on, whereas a trusted session's side chain applies an excess coinbase.
 #[test]
-fn review_trust_session_side_subsidy_is_applied() {
-    let (_dir, hub) = tiny_regtest_hub_labeled("review-session-side");
-    let hub = std::sync::Arc::new(hub);
-    let op_true = ScriptBuf::from_bytes(vec![0x51]);
-    hub.mine(1, op_true, vec![]).unwrap();
-    let tip = hub.tip_hash().unwrap();
-    let tip_h = hub.tip_height().unwrap();
-    let tip_block = hub.block_at_height(tip_h).unwrap().unwrap();
-    let sibling = mine_distinct(
-        tip_block.header.prev_blockhash,
-        tip_block.header.time,
-        tip_h,
-        &[tip],
-    );
-    let sibling_hash = sibling.block_hash();
-    hub.query.set_trust_peer(true);
-    let parked =
-        rbitcoin_net::tip_accept::run_on_tip_accept(|| hub.accept_received_on_lane(sibling, true))
+fn review_trust_side_subsidy_respects_session_waive() {
+    for (label, waive) in [("review-local-side", false), ("review-session-side", true)] {
+        let (_dir, hub) = tiny_regtest_hub_labeled(label);
+        let hub = Arc::new(hub);
+        hub.mine(1, ScriptBuf::from_bytes(vec![0x51]), vec![])
             .unwrap();
-    assert_eq!(parked, AcceptOutcome::IgnoredWeaker);
-    assert_eq!(hub.tip_hash(), Some(tip));
-    let mut child = mine(
-        sibling_hash,
-        tip_block.header.time.saturating_add(1),
-        tip_h + 1,
-    );
-    let bumped = child.txdata[0].output[0].value.to_sat() + 1;
-    child.txdata[0].output[0].value = Amount::from_sat(bumped);
-    child.header.merkle_root = child.compute_merkle_root().unwrap();
-    rbitcoin_consensus::grind_regtest_pow(&mut child.header);
-    let r =
-        rbitcoin_net::tip_accept::run_on_tip_accept(|| hub.accept_received_on_lane(child, true));
-    assert!(
-        matches!(r, Ok(AcceptOutcome::Accepted { .. })),
-        "session side-chain subsidy was not applied: {r:?}"
-    );
-    assert_eq!(hub.tip_height(), Some(tip_h + 1));
-    assert_ne!(hub.tip_hash(), Some(tip));
+        let tip = hub.tip_hash().unwrap();
+        let tip_h = hub.tip_height().unwrap();
+        let tip_block = hub.block_at_height(tip_h).unwrap().unwrap();
+        let sibling = mine_distinct(
+            tip_block.header.prev_blockhash,
+            tip_block.header.time,
+            tip_h,
+            &[tip],
+        );
+        let sibling_hash = sibling.block_hash();
+        hub.query.set_trust_peer(true);
+        let submit = |block: Block| {
+            if waive {
+                rbitcoin_net::tip_accept::run_on_tip_accept(|| {
+                    hub.accept_received_on_lane(block, true)
+                })
+            } else {
+                hub.accept_received_block(block)
+            }
+        };
+        assert_eq!(submit(sibling).unwrap(), AcceptOutcome::IgnoredWeaker);
+        assert_eq!(hub.tip_hash(), Some(tip));
+        assert!(hub.held_body(&sibling_hash).is_some());
+
+        let child = excess_on(
+            sibling_hash,
+            tip_block.header.time.saturating_add(1),
+            tip_h + 1,
+        );
+        let r = submit(child);
+        if waive {
+            assert!(matches!(r, Ok(AcceptOutcome::Accepted { .. })), "{r:?}");
+            assert_eq!(hub.tip_height(), Some(tip_h + 1));
+            assert_ne!(hub.tip_hash(), Some(tip));
+        } else {
+            assert!(r.is_err(), "local side-chain subsidy applied: {r:?}");
+            assert_eq!(hub.tip_hash(), Some(tip));
+            assert_eq!(hub.tip_height(), Some(tip_h));
+        }
+    }
 }
 
 /// A tip that connected under the session bit must come back if a later local
@@ -6266,16 +6278,13 @@ fn review_trust_session_side_subsidy_is_applied() {
 #[test]
 fn review_trust_restore_keeps_a_waived_tip() {
     let (_dir, hub) = tiny_regtest_hub_labeled("review-restore-waive");
-    let hub = std::sync::Arc::new(hub);
-    let op_true = ScriptBuf::from_bytes(vec![0x51]);
-    hub.mine(1, op_true.clone(), vec![]).unwrap();
+    let hub = Arc::new(hub);
+    hub.mine(1, ScriptBuf::from_bytes(vec![0x51]), vec![])
+        .unwrap();
     let parent_h = hub.tip_height().unwrap();
     let parent = hub.tip_hash().unwrap();
-    let mut bad = hub.assemble_block_to_script(op_true, vec![]).unwrap();
-    let bumped = bad.txdata[0].output[0].value.to_sat() + 1;
-    bad.txdata[0].output[0].value = Amount::from_sat(bumped);
-    bad.header.merkle_root = bad.compute_merkle_root().unwrap();
-    rbitcoin_consensus::grind_regtest_pow(&mut bad.header);
+    let parent_t = hub.tip_header().unwrap().time;
+    let bad = excess_on(parent, parent_t.saturating_add(1), parent_h + 1);
     let bad_hash = bad.block_hash();
     hub.query.set_trust_peer(true);
     let applied =
@@ -6294,81 +6303,17 @@ fn review_trust_restore_keeps_a_waived_tip() {
         hub.accept_received_block(sibling).unwrap(),
         AcceptOutcome::IgnoredWeaker
     );
-    let mut child = mine(sibling_hash, bad_time.saturating_add(1), parent_h + 2);
-    let bumped = child.txdata[0].output[0].value.to_sat() + 1;
-    child.txdata[0].output[0].value = Amount::from_sat(bumped);
-    child.header.merkle_root = child.compute_merkle_root().unwrap();
-    rbitcoin_consensus::grind_regtest_pow(&mut child.header);
-    let r = hub.accept_received_block(child);
-    assert!(r.is_err(), "local child of a waived tip applied: {r:?}");
-    let msg = r.unwrap_err().to_string();
+    let child = excess_on(sibling_hash, bad_time.saturating_add(1), parent_h + 2);
+    let msg = hub
+        .accept_received_block(child)
+        .expect_err("local child of a waived tip applied")
+        .to_string();
     assert!(
         !msg.contains("tip restore failed"),
         "waived tip tore on restore: {msg}"
     );
     assert_eq!(hub.tip_hash(), Some(bad_hash));
     assert_eq!(hub.tip_height(), Some(parent_h + 1));
-}
-
-/// `accept_received_block` is local submit and generate. The process bit does
-/// not waive an excess coinbase.
-#[test]
-fn review_trust_local_excess_subsidy_is_not_applied() {
-    let (_dir, hub) = tiny_regtest_hub_labeled("review-local-subsidy");
-    let hub = std::sync::Arc::new(hub);
-    let op_true = ScriptBuf::from_bytes(vec![0x51]);
-    hub.mine(1, op_true.clone(), vec![]).unwrap();
-    let mut block = hub.assemble_block_to_script(op_true, vec![]).unwrap();
-    let bumped = block.txdata[0].output[0].value.to_sat() + 1;
-    block.txdata[0].output[0].value = Amount::from_sat(bumped);
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
-    for _ in 0..10_000 {
-        if block.header.validate_pow(block.header.target()).is_ok() {
-            break;
-        }
-        block.header.nonce = block.header.nonce.wrapping_add(1);
-    }
-    assert!(block.header.validate_pow(block.header.target()).is_ok());
-    let before = hub.tip_height();
-    hub.query.set_trust_peer(true);
-    let r = hub.accept_received_block(block);
-    assert!(r.is_err(), "local excess subsidy applied: {r:?}");
-    assert_eq!(hub.tip_height(), before);
-}
-
-fn excess_on(prev: BlockHash, time: u32, height: u32) -> Block {
-    let mut block = mine(prev, time, height);
-    let bumped = block.txdata[0].output[0].value.to_sat() + 1;
-    block.txdata[0].output[0].value = Amount::from_sat(bumped);
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
-    rbitcoin_consensus::grind_regtest_pow(&mut block.header);
-    block
-}
-
-/// Proof of work is never warn-and-apply. A local high-hash reject sticks
-/// while the mode is on.
-#[test]
-fn review_trust_high_hash_reject_sticks() {
-    let (_dir, hub) = tiny_regtest_hub_labeled("review-reject-stick");
-    let hub = std::sync::Arc::new(hub);
-    let op_true = ScriptBuf::from_bytes(vec![0x51]);
-    hub.mine(1, op_true.clone(), vec![]).unwrap();
-    hub.query.set_trust_peer(true);
-    let mut forged = hub.assemble_block_to_script(op_true, vec![]).unwrap();
-    forged.header.bits = CompactTarget::from_consensus(0x1d00_ffff);
-    forged.header.merkle_root = forged.compute_merkle_root().unwrap();
-    while forged.header.validate_pow(forged.header.target()).is_ok() {
-        forged.header.nonce = forged.header.nonce.wrapping_add(1);
-    }
-    let forged_hash = forged.block_hash();
-    let work = hub.chain_work().unwrap();
-    let pow = hub.accept_received_block(forged);
-    assert!(pow.is_err(), "no-PoW block applied: {pow:?}");
-    assert_eq!(hub.chain_work().unwrap(), work);
-    assert!(
-        hub.is_block_invalid(&forged_hash),
-        "high-hash reject did not stick"
-    );
 }
 
 /// A strict hold is upgraded when the trusted session delivers the same body.
@@ -6680,71 +6625,6 @@ fn assert_proposal_silent() {
     assert!(!logs.contains("trust-peer:"), "{logs}");
 }
 
-/// `submitheader` stays strict while the mode is on. A future timestamp is
-/// not stored and is not logged as applied.
-#[test]
-fn review_trust_submitheader_stays_strict() {
-    let (_dir, hub) = tiny_regtest_hub_labeled("review-submitheader");
-    let hub = std::sync::Arc::new(hub);
-    let op_true = ScriptBuf::from_bytes(vec![0x51]);
-    hub.mine(1, op_true.clone(), vec![]).unwrap();
-    let mut block = hub.assemble_block_to_script(op_true, vec![]).unwrap();
-    block.header.time = block.header.time.saturating_add(3 * 60 * 60);
-    rbitcoin_consensus::grind_regtest_pow(&mut block.header);
-    let hash = block.header.block_hash();
-    hub.query.set_trust_peer(true);
-    rbitcoin_log::capture_logs(false);
-    rbitcoin_log::capture_logs(true);
-    let r = hub.process_submitted_header(&block.header);
-    let logs = trust_log_text();
-    assert!(r.is_err(), "future submitheader stored: {r:?}");
-    assert!(
-        hub.header_of(&hash).is_none(),
-        "future header row was stored"
-    );
-    assert!(
-        !logs.contains("trust-peer: applied"),
-        "submitheader logged applied:\n{logs}"
-    );
-}
-
-/// A body that does not match its header is not this block. The hash stays
-/// refetchable: it is not marked permanently failed.
-#[test]
-fn review_trust_merkle_mismatch_stays_refetchable() {
-    fn mismatched(hub: &Arc<ChainHub>) -> bitcoin::Block {
-        let op_true = ScriptBuf::from_bytes(vec![0x51]);
-        hub.mine(1, op_true.clone(), vec![]).unwrap();
-        let mut block = hub.assemble_block_to_script(op_true, vec![]).unwrap();
-        block.header.merkle_root = bitcoin::TxMerkleNode::from_byte_array([0x11; 32]);
-        for _ in 0..10_000 {
-            block.header.nonce = block.header.nonce.wrapping_add(1);
-            if block.header.validate_pow(block.header.target()).is_ok() {
-                return block;
-            }
-        }
-        panic!("regtest target accepted no nonce");
-    }
-    let (_d_on, hub) = tiny_regtest_hub_labeled("review-merkle-on");
-    let hub = Arc::new(hub);
-    let block = mismatched(&hub);
-    let hash = block.block_hash();
-    let before = hub.chain_work().unwrap();
-    hub.query.set_trust_peer(true);
-    let r = hub.accept_received_block(block);
-    let after = hub.chain_work().unwrap();
-    assert!(r.is_err(), "merkle mismatch applied: {r:?}");
-    assert_eq!(after, before, "claimed work moved");
-    assert!(
-        r.as_ref().err().is_some_and(|e| e.is_mutated()),
-        "merkle miss must stay refetchable: {r:?}"
-    );
-    assert!(
-        !hub.is_block_invalid(&hash),
-        "hash was marked permanently failed"
-    );
-}
-
 #[test]
 fn connect_finishes_while_the_blocking_pool_is_parked() {
     let (_dir, hub) = tmp_hub();
@@ -6984,60 +6864,53 @@ fn is_timewarp(err: &NetError) -> bool {
     err.to_string().contains("time-timewarp-attack")
 }
 
-/// BIP94 on header sync: a period's first header more than 600 s before its
-/// in-batch parent fails, and 600 s passes.
+/// BIP 94 rejects a 601 s timewarp and accepts 600 s across off-tip header
+/// sync, branch header checks, and block proposals on one shared chain.
 #[test]
-fn bip94_off_tip_period_start_rejects_a_timewarp() {
-    let (_dir, hub) = bip94_pad("bip94-off-tip");
+fn bip94_timewarp_rejected_across_sync_branch_and_proposal() {
+    let (_dir, hub) = bip94_pad("bip94-timewarp");
     let h2 = bip94_header_at(&hub, 2);
     let fork3 = bip94_child(&h2, h2.time + 2000, 0x31);
     let warped = bip94_child(&fork3, fork3.time - 601, 0x41);
-    let err = hub.ensure_headers_batch(&[fork3, warped]).unwrap_err();
-    assert!(is_timewarp(&err), "{err}");
     let floor = bip94_child(&fork3, fork3.time - 600, 0x42);
-    hub.ensure_headers_batch(&[fork3, floor])
-        .expect("600 s before the parent");
-}
 
-/// BIP94 on a branch: the period start after the fork block is judged on
-/// the branch parent's time.
-#[test]
-fn bip94_branch_period_start_rejects_a_timewarp() {
-    let (_dir, hub) = bip94_pad("bip94-branch");
-    let h2 = bip94_header_at(&hub, 2);
-    let fork3 = bip94_child(&h2, h2.time + 2000, 0x31);
+    // 1. Off-tip header sync.
+    assert!(is_timewarp(
+        &hub.ensure_headers_batch(&[fork3, warped]).unwrap_err()
+    ));
+    hub.ensure_headers_batch(&[fork3, floor])
+        .expect("600 s before parent");
+
+    // 2. Branch header check (fresh fork3 so branch headers aren't pre-stored).
+    let bfork3 = bip94_child(&h2, h2.time + 2100, 0x32);
+    let bwarped = bip94_child(&bfork3, bfork3.time - 601, 0x43);
+    let bfloor = bip94_child(&bfork3, bfork3.time - 600, 0x44);
     let block = |header| Block {
         header,
         txdata: vec![],
     };
-    let warped = bip94_child(&fork3, fork3.time - 601, 0x41);
     let err = hub
-        .accept_branch_check_headers(&arcs(&[block(fork3), block(warped)]), Some(2))
+        .accept_branch_check_headers(&arcs(&[block(bfork3), block(bwarped)]), Some(2))
         .unwrap_err();
     assert!(is_timewarp(&err), "{err}");
-    let floor = bip94_child(&fork3, fork3.time - 600, 0x42);
-    hub.accept_branch_check_headers(&arcs(&[block(fork3), block(floor)]), Some(2))
-        .expect("600 s before the parent");
-}
+    hub.accept_branch_check_headers(&arcs(&[block(bfork3), block(bfloor)]), Some(2))
+        .expect("600 s before parent");
 
-/// BIP94 on a block proposal (Core `TestBlockValidity`).
-#[test]
-fn bip94_proposal_rejects_a_timewarp() {
-    let (_dir, hub) = bip94_pad("bip94-proposal");
+    // 3. Block proposal (Core TestBlockValidity).
     let tip = hub.header_of(&hub.tip_hash().unwrap()).unwrap();
     let template = hub
         .assemble_block_to_script(ScriptBuf::from_bytes(vec![0x51]), vec![])
         .unwrap();
-    let mut warped = template.clone();
-    warped.header.time = tip.time - 601;
+    let mut warped_prop = template.clone();
+    warped_prop.header.time = tip.time - 601;
     assert_eq!(
-        hub.check_block_proposal(&warped).unwrap_err(),
+        hub.check_block_proposal(&warped_prop).unwrap_err(),
         "time-timewarp-attack"
     );
-    let mut floor = template;
-    floor.header.time = tip.time - 600;
-    hub.check_block_proposal(&floor)
-        .expect("600 s before the parent");
+    let mut floor_prop = template;
+    floor_prop.header.time = tip.time - 600;
+    hub.check_block_proposal(&floor_prop)
+        .expect("600 s before parent");
 }
 
 /// Regtest with BIP 54 on and a 4-block difficulty period, with one block
@@ -7102,112 +6975,99 @@ fn is_negative_interval(err: &NetError) -> bool {
     err.to_string().contains("time-negative-interval")
 }
 
-/// BIP 54 on header sync: a period's first header more than two hours
-/// before its in-batch parent fails, and two hours passes.
+/// BIP 54 enforces both the two-hour timewarp floor and the non-negative
+/// difficulty interval across off-tip sync, branch checks, proposals, and tip blocks.
 #[test]
-fn bip54_off_tip_period_start_rejects_a_timewarp() {
-    let (_dir, hub) = bip54_pad("bip54-off-tip", &BIP54_BEFORE_PERIOD);
-    let h2 = bip94_header_at(&hub, 2);
-    let fork3 = bip94_child(&h2, h2.time + 10_000, 0x31);
-    let warped = bip94_child(&fork3, fork3.time - 7201, 0x41);
-    let err = hub.ensure_headers_batch(&[fork3, warped]).unwrap_err();
-    assert!(is_timewarp(&err), "{err}");
-    let floor = bip94_child(&fork3, fork3.time - 7200, 0x42);
-    hub.ensure_headers_batch(&[fork3, floor])
-        .expect("two hours before the parent");
-}
-
-/// BIP 54 on header sync: a period's last header before the period's first
-/// header fails. The first header is confirmed and the parent is in the
-/// batch, then the parent is the confirmed tip.
-#[test]
-fn bip54_header_sync_rejects_a_negative_interval() {
-    let (_dir, hub) = bip54_pad("bip54-neg-sync", &BIP54_INSIDE_PERIOD);
-    hub.clock.set_mock(i64::from(BIP54_PERIOD_FIRST));
-    let h5 = bip94_header_at(&hub, 5);
-    let fork6 = bip94_child(&h5, h5.time + 10_000, 0x61);
-    let early = bip94_child(&fork6, BIP54_PERIOD_FIRST - 1, 0x71);
-    let err = hub.ensure_headers_batch(&[fork6, early]).unwrap_err();
-    assert!(is_negative_interval(&err), "{err}");
-    let level = bip94_child(&fork6, BIP54_PERIOD_FIRST, 0x72);
-    hub.ensure_headers_batch(&[fork6, level])
-        .expect("the first header's own time");
-
-    let tip = bip94_header_at(&hub, 6);
-    let early = bip94_child(&tip, BIP54_PERIOD_FIRST - 1, 0x73);
-    let err = hub.ensure_headers_batch(&[early]).unwrap_err();
-    assert!(is_negative_interval(&err), "{err}");
-    let level = bip94_child(&tip, BIP54_PERIOD_FIRST, 0x74);
-    hub.ensure_headers_batch(&[level])
-        .expect("the first header's own time");
-}
-
-/// BIP 54 on a branch: the period's last block is judged against the
-/// branch's own first header, here the fork block itself.
-#[test]
-fn bip54_branch_rejects_a_negative_interval() {
-    let (_dir, hub) = bip54_pad("bip54-neg-branch", &BIP54_BEFORE_PERIOD);
-    let fork_first = BIP54_T0 + 90_000;
-    hub.clock.set_mock(i64::from(fork_first));
+fn bip54_time_faults_rejected_across_sync_branch_proposal_and_tip() {
     let block = |header| Block {
         header,
         txdata: vec![],
     };
-    let h3 = bip94_header_at(&hub, 3);
-    let fork4 = bip94_child(&h3, fork_first, 0x41);
-    let fork5 = bip94_child(&fork4, BIP54_T0 + 40_000, 0x51);
-    let fork6 = bip94_child(&fork5, BIP54_T0 + 50_000, 0x61);
-    let branch = |last: Header| arcs(&[block(fork4), block(fork5), block(fork6), block(last)]);
-    let early = bip94_child(&fork6, fork_first - 1, 0x71);
-    let err = hub
-        .accept_branch_check_headers(&branch(early), Some(3))
-        .unwrap_err();
-    assert!(is_negative_interval(&err), "{err}");
-    let level = bip94_child(&fork6, fork_first, 0x72);
-    hub.accept_branch_check_headers(&branch(level), Some(3))
-        .expect("the first header's own time");
-}
 
-/// BIP 54 on a block proposal (Core `TestBlockValidity`) and on the block a
-/// peer sends for the tip: both timestamp rules.
-#[test]
-fn bip54_proposal_and_tip_block_reject_both_time_faults() {
-    let (dir, hub) = bip54_pad("bip54-proposal-warp", &BIP54_BEFORE_PERIOD);
-    let tip = hub.header_of(&hub.tip_hash().unwrap()).unwrap();
-    let template = bip54_block(&hub, ScriptBuf::from_bytes(vec![0x51]), vec![]);
-    let mut warped = template.clone();
-    warped.header.time = tip.time - 7201;
-    assert_eq!(
-        hub.check_block_proposal(&warped).unwrap_err(),
-        "time-timewarp-attack"
-    );
-    let mut floor = template;
-    floor.header.time = tip.time - 7200;
-    hub.check_block_proposal(&floor)
-        .expect("two hours before the parent");
-    let _ = std::fs::remove_dir_all(dir);
+    // 1. Before-period chain: off-tip timewarp, proposal timewarp, and branch negative interval.
+    {
+        let (_dir, hub) = bip54_pad("bip54-before", &BIP54_BEFORE_PERIOD);
+        let h2 = bip94_header_at(&hub, 2);
+        let fork3 = bip94_child(&h2, h2.time + 10_000, 0x31);
+        let warped = bip94_child(&fork3, fork3.time - 7201, 0x41);
+        let floor = bip94_child(&fork3, fork3.time - 7200, 0x42);
+        assert!(is_timewarp(
+            &hub.ensure_headers_batch(&[fork3, warped]).unwrap_err()
+        ));
+        hub.ensure_headers_batch(&[fork3, floor])
+            .expect("two hours before parent");
 
-    let (_dir, hub) = bip54_pad("bip54-proposal-neg", &BIP54_INSIDE_PERIOD);
-    hub.clock.set_mock(i64::from(BIP54_PERIOD_FIRST));
-    let template = bip54_block(&hub, ScriptBuf::from_bytes(vec![0x51]), vec![]);
-    assert_eq!(
-        template.header.time, BIP54_PERIOD_FIRST,
-        "the template keeps to the period's first header"
-    );
-    let mut early = template.clone();
-    early.header.time = BIP54_PERIOD_FIRST - 1;
-    rbitcoin_consensus::grind_regtest_pow(&mut early.header);
-    assert_eq!(
-        hub.check_block_proposal(&early).unwrap_err(),
-        "time-negative-interval"
-    );
-    let err = hub.accept_block(early).unwrap_err();
-    assert!(is_negative_interval(&err), "{err}");
-    assert_eq!(hub.tip_height(), Some(6));
-    hub.check_block_proposal(&template)
-        .expect("the first header's own time");
-    hub.accept_block(template).expect("a valid period end");
-    assert_eq!(hub.tip_height(), Some(7));
+        let tip = hub.header_of(&hub.tip_hash().unwrap()).unwrap();
+        let template = bip54_block(&hub, ScriptBuf::from_bytes(vec![0x51]), vec![]);
+        let mut warped_prop = template.clone();
+        warped_prop.header.time = tip.time - 7201;
+        assert_eq!(
+            hub.check_block_proposal(&warped_prop).unwrap_err(),
+            "time-timewarp-attack"
+        );
+        let mut floor_prop = template;
+        floor_prop.header.time = tip.time - 7200;
+        hub.check_block_proposal(&floor_prop)
+            .expect("two hours before parent");
+
+        let fork_first = BIP54_T0 + 90_000;
+        hub.clock.set_mock(i64::from(fork_first));
+        let h3 = bip94_header_at(&hub, 3);
+        let fork4 = bip94_child(&h3, fork_first, 0x41);
+        let fork5 = bip94_child(&fork4, BIP54_T0 + 40_000, 0x51);
+        let fork6 = bip94_child(&fork5, BIP54_T0 + 50_000, 0x61);
+        let branch = |last: Header| arcs(&[block(fork4), block(fork5), block(fork6), block(last)]);
+        let early = bip94_child(&fork6, fork_first - 1, 0x71);
+        assert!(is_negative_interval(
+            &hub.accept_branch_check_headers(&branch(early), Some(3))
+                .unwrap_err()
+        ));
+        let level = bip94_child(&fork6, fork_first, 0x72);
+        hub.accept_branch_check_headers(&branch(level), Some(3))
+            .expect("the first header's own time");
+    }
+
+    // 2. Inside-period chain: header sync (in-batch and tip), proposal, and tip block.
+    {
+        let (_dir, hub) = bip54_pad("bip54-inside", &BIP54_INSIDE_PERIOD);
+        hub.clock.set_mock(i64::from(BIP54_PERIOD_FIRST));
+        let h5 = bip94_header_at(&hub, 5);
+        let fork6 = bip94_child(&h5, h5.time + 10_000, 0x61);
+        let early = bip94_child(&fork6, BIP54_PERIOD_FIRST - 1, 0x71);
+        let level = bip94_child(&fork6, BIP54_PERIOD_FIRST, 0x72);
+        assert!(is_negative_interval(
+            &hub.ensure_headers_batch(&[fork6, early]).unwrap_err()
+        ));
+        hub.ensure_headers_batch(&[fork6, level])
+            .expect("first header's own time");
+
+        let tip = bip94_header_at(&hub, 6);
+        let early = bip94_child(&tip, BIP54_PERIOD_FIRST - 1, 0x73);
+        let level = bip94_child(&tip, BIP54_PERIOD_FIRST, 0x74);
+        assert!(is_negative_interval(
+            &hub.ensure_headers_batch(&[early]).unwrap_err()
+        ));
+        hub.ensure_headers_batch(&[level])
+            .expect("first header's own time");
+
+        let template = bip54_block(&hub, ScriptBuf::from_bytes(vec![0x51]), vec![]);
+        assert_eq!(template.header.time, BIP54_PERIOD_FIRST);
+        let mut early_blk = template.clone();
+        early_blk.header.time = BIP54_PERIOD_FIRST - 1;
+        rbitcoin_consensus::grind_regtest_pow(&mut early_blk.header);
+        assert_eq!(
+            hub.check_block_proposal(&early_blk).unwrap_err(),
+            "time-negative-interval"
+        );
+        assert!(is_negative_interval(
+            &hub.accept_block(early_blk).unwrap_err()
+        ));
+        assert_eq!(hub.tip_height(), Some(6));
+        hub.check_block_proposal(&template)
+            .expect("first header's own time");
+        hub.accept_block(template).expect("valid period end");
+        assert_eq!(hub.tip_height(), Some(7));
+    }
 }
 
 /// BIP 54 on a block proposal and on the tip block: the coinbase is
@@ -7645,154 +7505,114 @@ fn chain_pin_a_stuck_disconnect_keeps_the_confirmed_mark() {
     );
 }
 
-#[cfg(debug_assertions)]
+/// Failed-accept persistence, `held_branch_beats` tie-breaking, `chaintips`
+/// status precedence, connected-parent ancestry cutoff, precious equal-work
+/// selection, and proposal MTP boundary.
 #[test]
-fn generate_stops_before_the_fail_latch() {
-    let (_dir, hub) = tmp_hub();
-    let hub = Arc::new(hub);
-    hub.generate_fail_before.store(1, Ordering::Relaxed);
-    let err = hub
-        .mine(2, ScriptBuf::from_bytes(vec![0x51]), vec![])
-        .expect_err("the latch stops the second block");
-    assert!(
-        err.to_string()
-            .contains("generate lost the tip during proof-of-work"),
-        "{err}"
-    );
-    assert_eq!(hub.tip_height(), Some(1));
-}
-
-#[test]
-fn remember_failed_accept_skips_not_found() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let missing = BlockHash::from_byte_array([0x11; 32]);
-    hub.remember_failed_accept(missing, &NetError::Consensus("Block not found".into()));
-    assert!(!hub.is_block_invalid(&missing));
-    let marked = BlockHash::from_byte_array([0x22; 32]);
-    hub.remember_failed_accept(marked, &NetError::Consensus("high-hash".into()));
-    assert!(hub.is_block_invalid(&marked));
-}
-
-#[test]
-fn prune_failed_stays_pending_when_the_file_cannot_write() {
-    let (dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let h1 = BlockHash::from_byte_array([0x31; 32]);
-    let h2 = BlockHash::from_byte_array([0x32; 32]);
-    assert!(hub.note_failed_connect(h1));
-    assert!(hub.note_failed_connect(h2));
-    let marks = dir.path().join("block.invalid");
-    std::fs::remove_file(&marks).unwrap();
-    std::fs::create_dir(&marks).unwrap();
-    run_on_tip_accept(|| hub.reconsider_block_inner(h1)).unwrap();
-    assert!(!hub.is_block_invalid(&h1));
-    assert!(hub.is_block_invalid(&h2));
-    assert!(
-        !hub.invalid_marks_on_disk(),
-        "a failed prune write stays pending"
-    );
-    assert!(
-        !hub.note_failed_connect(h2),
-        "retry still cannot write while the path is a directory"
-    );
-}
-
-/// Equal work and equal sequence is a tie. The candidate does not beat the
-/// incumbent; `<=` would prefer it.
-#[test]
-fn held_branch_beats_equal_seq_does_not_prefer_the_candidate() {
+fn chain_invalid_marks_chaintips_and_proposal_mtp_neighborhood() {
+    // 1. Pure tie-break: equal work + equal seq does not prefer candidate.
     let w = Work::from_be_bytes([0u8; 32]);
     assert!(!held_branch_beats(w, false, 5, w, false, 5));
     assert!(held_branch_beats(w, false, 4, w, false, 5));
-}
 
-#[test]
-fn chaintips_invalid_outranks_a_held_valid_headers_row() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let side = mine(gen, hub.tip_header().unwrap().time.saturating_add(1), 1);
-    let hash = side.block_hash();
-    hub.ensure_header(&side.header).unwrap();
-    hub.fork_tips.write().unwrap().insert(hash);
-    hub.note_invalid_block(hash);
-    hub.hold_body(Arc::new(side), false);
-    let status = hub
-        .chaintips()
-        .into_iter()
-        .find(|t| t.hash == hash)
-        .map(|t| t.status);
-    assert_eq!(status, Some("invalid"));
-}
+    // 2. remember_failed_accept skips NotFound; prune_failed stays pending on write error.
+    {
+        let (dir, hub) = tmp_hub();
+        hub.ensure_genesis().unwrap();
+        let missing = BlockHash::from_byte_array([0x11; 32]);
+        hub.remember_failed_accept(missing, &NetError::Consensus("Block not found".into()));
+        assert!(!hub.is_block_invalid(&missing));
+        let marked = BlockHash::from_byte_array([0x22; 32]);
+        hub.remember_failed_accept(marked, &NetError::Consensus("high-hash".into()));
+        assert!(hub.is_block_invalid(&marked));
 
-#[test]
-fn header_ancestry_stops_at_a_connected_parent() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let b1 = mine(gen, hub.tip_header().unwrap().time.saturating_add(1), 1);
-    hub.accept_block(b1.clone()).unwrap();
-    let child = mine(b1.block_hash(), b1.header.time.saturating_add(1), 2);
-    hub.ensure_header(&child.header).unwrap();
-    hub.note_invalid_block(b1.block_hash());
-    let status = hub
-        .chaintips()
-        .into_iter()
-        .find(|t| t.hash == child.block_hash())
-        .map(|t| t.status);
-    assert_eq!(status, Some("headers-only"));
-    assert!(!hub.is_block_invalid(&child.block_hash()));
-}
+        let h1 = BlockHash::from_byte_array([0x31; 32]);
+        let h2 = BlockHash::from_byte_array([0x32; 32]);
+        assert!(hub.note_failed_connect(h1));
+        assert!(hub.note_failed_connect(h2));
+        let marks = dir.path().join("block.invalid");
+        std::fs::remove_file(&marks).unwrap();
+        std::fs::create_dir(&marks).unwrap();
+        run_on_tip_accept(|| hub.reconsider_block_inner(h1)).unwrap();
+        assert!(!hub.is_block_invalid(&h1));
+        assert!(hub.is_block_invalid(&h2));
+        assert!(
+            !hub.invalid_marks_on_disk(),
+            "failed prune write stays pending"
+        );
+        assert!(
+            !hub.note_failed_connect(h2),
+            "retry still fails while path is dir"
+        );
+    }
 
-#[test]
-fn precious_later_equal_work_held_tip_wins() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let t0 = hub.tip_header().unwrap().time;
-    let a1 = mine(gen, t0.saturating_add(1), 1);
-    let a1_hash = a1.block_hash();
-    hub.accept_block(a1).unwrap();
-    let b1 = mine_distinct(gen, t0.saturating_add(2), 1, &[a1_hash]);
-    let b1_hash = b1.block_hash();
-    let c1 = mine_distinct(gen, t0.saturating_add(3), 1, &[a1_hash, b1_hash]);
-    let c1_hash = c1.block_hash();
-    assert!(matches!(
-        hub.accept_received_block(b1).unwrap(),
-        AcceptOutcome::IgnoredWeaker
-    ));
-    assert!(matches!(
-        hub.accept_received_block(c1).unwrap(),
-        AcceptOutcome::IgnoredWeaker
-    ));
-    *hub.precious.write().unwrap() = Some(c1_hash);
-    let ranked = hub.best_held_branch().expect("held sides");
-    assert_eq!(
-        ranked.last().unwrap().block_hash(),
-        c1_hash,
-        "equal work prefers the precious held tip"
-    );
-    run_on_tip_accept(|| hub.invalidate_block_inner(a1_hash)).unwrap();
-    assert_eq!(hub.tip_hash(), Some(c1_hash));
-}
+    // 3. chaintips invalid precedence, connected-parent ancestry cutoff, precious tie, and proposal MTP.
+    {
+        let (_dir, hub) = tmp_hub();
+        hub.ensure_genesis().unwrap();
+        let gen = hub.tip_hash().unwrap();
+        let t0 = hub.tip_header().unwrap().time;
 
-#[test]
-fn check_block_proposal_allows_time_at_mtp() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let op_true = ScriptBuf::from_bytes(vec![0x51]);
-    let mut block = hub.assemble_block_to_script(op_true, vec![]).unwrap();
-    let mtp = hub.tip_header().unwrap().time;
-    block.header.time = mtp;
-    rbitcoin_consensus::grind_regtest_pow(&mut block.header);
-    assert_eq!(hub.check_block_proposal(&block), Ok(0));
-    block.header.time = 0;
-    rbitcoin_consensus::grind_regtest_pow(&mut block.header);
-    assert_eq!(
-        hub.check_block_proposal(&block).unwrap_err(),
-        "time-too-old"
-    );
+        // Proposal accepts exact MTP and rejects time 0.
+        let mut prop = hub
+            .assemble_block_to_script(ScriptBuf::from_bytes(vec![0x51]), vec![])
+            .unwrap();
+        prop.header.time = t0;
+        rbitcoin_consensus::grind_regtest_pow(&mut prop.header);
+        assert_eq!(hub.check_block_proposal(&prop), Ok(0));
+        prop.header.time = 0;
+        rbitcoin_consensus::grind_regtest_pow(&mut prop.header);
+        assert_eq!(hub.check_block_proposal(&prop).unwrap_err(), "time-too-old");
+
+        // Invalid mark outranks held valid-headers row in chaintips.
+        let inv_side = mine(gen, t0.saturating_add(10), 1);
+        let inv_hash = inv_side.block_hash();
+        hub.ensure_header(&inv_side.header).unwrap();
+        hub.fork_tips.write().unwrap().insert(inv_hash);
+        hub.note_invalid_block(inv_hash);
+        hub.hold_body(Arc::new(inv_side), false);
+        let status = hub
+            .chaintips()
+            .into_iter()
+            .find(|t| t.hash == inv_hash)
+            .map(|t| t.status);
+        assert_eq!(status, Some("invalid"));
+
+        // Precious later equal-work held tip beats earlier sibling and wins on invalidate.
+        let a1 = mine_distinct(gen, t0.saturating_add(1), 1, &[inv_hash]);
+        let a1_hash = a1.block_hash();
+        hub.accept_block(a1.clone()).unwrap();
+        // Header ancestry stops at a connected parent even if marked invalid directly.
+        let child = mine(a1_hash, a1.header.time.saturating_add(1), 2);
+        hub.ensure_header(&child.header).unwrap();
+        hub.note_invalid_block(a1_hash);
+        let cstatus = hub
+            .chaintips()
+            .into_iter()
+            .find(|t| t.hash == child.block_hash())
+            .map(|t| t.status);
+        assert_eq!(cstatus, Some("headers-only"));
+        assert!(!hub.is_block_invalid(&child.block_hash()));
+        run_on_tip_accept(|| hub.reconsider_block_inner(a1_hash)).unwrap();
+
+        let b1 = mine_distinct(gen, t0.saturating_add(2), 1, &[inv_hash, a1_hash]);
+        let b1_hash = b1.block_hash();
+        let c1 = mine_distinct(gen, t0.saturating_add(3), 1, &[inv_hash, a1_hash, b1_hash]);
+        let c1_hash = c1.block_hash();
+        assert!(matches!(
+            hub.accept_received_block(b1).unwrap(),
+            AcceptOutcome::IgnoredWeaker
+        ));
+        assert!(matches!(
+            hub.accept_received_block(c1).unwrap(),
+            AcceptOutcome::IgnoredWeaker
+        ));
+        *hub.precious.write().unwrap() = Some(c1_hash);
+        let ranked = hub.best_held_branch().expect("held sides");
+        assert_eq!(ranked.last().unwrap().block_hash(), c1_hash);
+        run_on_tip_accept(|| hub.invalidate_block_inner(a1_hash)).unwrap();
+        assert_eq!(hub.tip_hash(), Some(c1_hash));
+    }
 }
 
 /// IBD look-ahead height is the last increasing anchor on the fast path.
