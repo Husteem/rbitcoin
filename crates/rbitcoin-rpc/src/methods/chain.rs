@@ -760,27 +760,18 @@ pub fn off_chain_done(
 }
 
 /// Ancestors strictly below an active parent, until the 11-timestamp window is full.
-#[doc(hidden)]
-pub fn fill_mtp_below(
-    ctx: &RpcContext,
-    times: &mut Vec<u32>,
-    parent_height: u32,
-) -> Result<(), Value> {
+fn fill_mtp_below(ctx: &RpcContext, times: &mut Vec<u32>, parent_height: u32) -> Result<(), Value> {
     let mut h = parent_height;
-    while times.len() < 11 {
-        if h > 0 {
-            h -= 1;
-            let Some((_, rec)) = ctx
-                .query
-                .header_at_height(Height(h))
-                .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-            else {
-                break;
-            };
-            times.push(rec.timestamp);
-        } else {
+    while times.len() < 11 && h > 0 {
+        h -= 1;
+        let Some((_, rec)) = ctx
+            .query
+            .header_at_height(Height(h))
+            .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
+        else {
             break;
-        }
+        };
+        times.push(rec.timestamp);
     }
     Ok(())
 }

@@ -2147,8 +2147,7 @@ pub fn should_add_fixed_seeds_behind_proxy(config: &NodeConfig) -> bool {
     seeds_allowed(config) && config.listen.proxy.is_some() && !config.listen.clearnet_reachable()
 }
 
-#[doc(hidden)]
-pub fn seeds_allowed(config: &NodeConfig) -> bool {
+fn seeds_allowed(config: &NodeConfig) -> bool {
     config.listen.use_seeds
         && !config.trust_peer_set()
         && !config.listen.has_pinned_connect()
@@ -3343,15 +3342,7 @@ pub fn wallet_listeners_ready(
     shindex: bool,
     sh_tip_ready: impl FnOnce() -> bool,
 ) -> bool {
-    if meets_work {
-        if !shindex {
-            return true;
-        }
-        if sh_tip_ready() {
-            return true;
-        }
-    }
-    false
+    meets_work && (!shindex || sh_tip_ready())
 }
 
 #[allow(clippy::too_many_arguments)] // call-site args stay unbundled
@@ -3381,10 +3372,9 @@ pub async fn start_electrum_if_ready(
     let Some(addr) = addr else {
         return Ok((Vec::new(), None, onion_tcp));
     };
-    if !wallet_listeners_ready(hub.meets_minimum_chain_work(), true, || sh_tip_ready) {
-        return Ok((Vec::new(), None, onion_tcp));
-    }
-    if shutdown.requested() {
+    if !wallet_listeners_ready(hub.meets_minimum_chain_work(), true, || sh_tip_ready)
+        || shutdown.requested()
+    {
         return Ok((Vec::new(), None, onion_tcp));
     }
     let q = hub.query.clone();
@@ -3454,10 +3444,9 @@ pub async fn start_esplora_if_ready(
     let Some(listen) = listen else {
         return Ok(Vec::new());
     };
-    if !wallet_listeners_ready(hub.meets_minimum_chain_work(), true, || sh_tip_ready) {
-        return Ok(Vec::new());
-    }
-    if shutdown.requested() {
+    if !wallet_listeners_ready(hub.meets_minimum_chain_work(), true, || sh_tip_ready)
+        || shutdown.requested()
+    {
         return Ok(Vec::new());
     }
     let q = hub.query.clone();

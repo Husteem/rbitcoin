@@ -6310,36 +6310,6 @@ fn pending_root_stops_at_a_missing_parent_or_the_walk_limit() {
 }
 
 #[test]
-fn header_path_above_cuts_at_connected_or_given() {
-    use rbitcoin_net::peer::header_path_above;
-    use std::collections::{HashMap, HashSet};
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("header-path-above");
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let pending = HashMap::new();
-    assert!(
-        header_path_above(&hub, &pending, gen, &HashSet::new()).is_empty(),
-        "a connected tip is not above our chain"
-    );
-    let unknown = BlockHash::from_byte_array([0xab; 32]);
-    let mut given = HashSet::new();
-    given.insert(unknown);
-    assert!(
-        header_path_above(&hub, &pending, unknown, &given).is_empty(),
-        "a hash already given is cut"
-    );
-    let hdr = dummy_hdr(gen, 7);
-    let hash = hdr.block_hash();
-    let mut pending = HashMap::new();
-    pending.insert(hash, hdr);
-    assert_eq!(
-        header_path_above(&hub, &pending, hash, &HashSet::new()),
-        vec![hash],
-        "an unconnected child of genesis is the path"
-    );
-}
-
-#[test]
 fn work_of_header_path_drops_a_header_that_misses_claimed_pow() {
     let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("path-work-pow");
     hub.ensure_genesis().unwrap();

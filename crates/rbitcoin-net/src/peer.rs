@@ -6734,10 +6734,7 @@ pub fn pending_root(
         }
         path.push(h);
         let parent = pending[&h].prev_blockhash;
-        if !pending.contains_key(&parent) {
-            break h;
-        }
-        if path.len() >= PENDING_WALK_LIMIT {
+        if !pending.contains_key(&parent) || path.len() >= PENDING_WALK_LIMIT {
             break h;
         }
         h = parent;
@@ -9896,8 +9893,7 @@ pub fn connecting_header_path(
 /// Hashes from `tip` down to our chain, oldest first, cut above the first
 /// hash in `given`. Callers put whole connecting paths in `given`, so every
 /// hash under a given one is given too and the cut drops only those.
-#[doc(hidden)]
-pub fn header_path_above(
+fn header_path_above(
     hub: &ChainHub,
     pending: &HashMap<BlockHash, bitcoin::block::Header>,
     tip: BlockHash,
@@ -9906,10 +9902,7 @@ pub fn header_path_above(
     let mut path = Vec::new();
     let mut h = tip;
     for _ in 0..PENDING_WALK_LIMIT {
-        if hub.is_connected(&h) {
-            break;
-        }
-        if given.contains(&h) {
+        if hub.is_connected(&h) || given.contains(&h) {
             break;
         }
         path.push(h);

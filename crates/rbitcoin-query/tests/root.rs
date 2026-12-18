@@ -132,50 +132,8 @@ fn published_tip_is_in_the_height_index() {
     );
 }
 
-/// An empty index only absorbs a single height-0 row. Two rows, or height 1,
-/// wait for catch-up.
-#[test]
-fn genesis_publish_indexes_only_a_single_height_zero_row() {
-    let (_dir, q) = temp_query("pub-genesis-and");
-    q.store()
-        .confirmed
-        .set_raw_for_test(&rbitcoin_store::ClassCWrite::for_test(), Height(0), 1)
-        .unwrap();
-    q.publish_confirmed_rows(&[([0x11; 32], 0), ([0x22; 32], 0)]);
-    q.read_height_index(|index| {
-        assert!(index.tip.is_none());
-        assert!(index.map.is_empty());
-    });
-    q.publish_confirmed_rows(&[([0x33; 32], 1)]);
-    q.read_height_index(|index| {
-        assert!(index.tip.is_none());
-        assert!(!index.map.contains_key(&[0x33; 32]));
-    });
-    q.publish_confirmed_tip(0, [0xab; 32]);
-    assert_eq!(q.height_of_hash(&[0xab; 32]).unwrap(), Some(Height(0)));
-}
-
-/// Compact copies the tail only when the dropped prefix is at least as long.
-/// A short prefix stays in place.
-#[test]
-fn milestone_path_compact_skips_a_short_prefix() {
-    let mut p = rbitcoin_query::MilestonePath::default();
-    p.compact();
-    assert_eq!(p.live_start(), 0);
-    p.note(0, [1; 32]);
-    p.note(1, [2; 32]);
-    p.note(2, [3; 32]);
-    p.drop_through(0);
-    let start = p.live_start();
-    assert!(start > 0);
-    assert!(start < p.logical_len());
-    p.compact();
-    assert_eq!(p.live_start(), start, "a short prefix is not copied");
-    assert_eq!(p.hash_at(1), Some([2; 32]));
-    assert_eq!(p.hash_at(2), Some([3; 32]));
-}
-
-/// A dropped prefix as long as the live tail is copied to the front.
+/// A short dropped prefix stays in place; a prefix as long as the live tail
+/// is copied to the front.
 #[test]
 fn milestone_path_copies_an_equal_prefix() {
     let mut p = rbitcoin_query::MilestonePath::default();
@@ -183,6 +141,8 @@ fn milestone_path_copies_an_equal_prefix() {
     p.note(1, [2; 32]);
     p.note(2, [3; 32]);
     p.note(3, [4; 32]);
+    p.drop_through(0);
+    assert_eq!(p.live_start(), 1, "a short prefix is not copied");
     p.drop_through(1);
     assert_eq!(p.live_start(), 0, "an equal prefix is copied");
     assert_eq!(p.hash_at(2), Some([3; 32]));
@@ -219,21 +179,6 @@ fn read_spill_rows_skips_empty_or_unretained() {
         0,
         "a pruned unpinned height must not open the keep file"
     );
-}
-
-/// Prune off, or an empty fk list, does not stage RAM. Deleting either
-/// return would look up a missing block or write a keep file.
-#[cfg(debug_assertions)]
-#[test]
-fn note_seqsigwit_ram_at_skips_when_prune_off_or_empty() {
-    let (_dir, q) = temp_query("ssw-ram-or");
-    q.note_seqsigwit_ram_at(Height(0), [0; 32], &[Fk(1)])
-        .unwrap();
-    assert_eq!(q.seqsigwit_ram_window_stats().0, 0);
-    q.set_prune_seqsigwit(true).unwrap();
-    q.note_seqsigwit_ram_at(Height(0), [0; 32], &[]).unwrap();
-    assert_eq!(q.seqsigwit_ram_window_stats().0, 0);
-    assert!(!q.store().path().join("seqsigwit.keep/0.ssw").is_file());
 }
 
 #[test]

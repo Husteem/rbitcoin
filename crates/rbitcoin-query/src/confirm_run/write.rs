@@ -1002,13 +1002,8 @@ pub fn fill_planned_create_layout_after_commit(
     let mut need: U64Map<Vec<u32>> = U64Map::default();
     for p in prepared {
         for &(_txid, vout, sfk, cfk, _vin) in &p.spends {
-            if sfk.is_null() {
-                continue;
-            }
-            if cfk.is_null() {
-                continue;
-            }
-            if batch_parents.get_spender_abs(cfk, vout).is_some() {
+            if sfk.is_null() || cfk.is_null() || batch_parents.get_spender_abs(cfk, vout).is_some()
+            {
                 continue;
             }
             if let Some(id) = cfk.get() {
@@ -1020,12 +1015,7 @@ pub fn fill_planned_create_layout_after_commit(
         return Ok(());
     }
     if !planned_fks.is_empty() {
-        if loc.len() != planned_fks.len() {
-            return Err(ConfirmError::Store(StoreError::Corrupt(
-                "invariant: append loc length",
-            )));
-        }
-        if packed.len() != planned_fks.len() {
+        if loc.len() != planned_fks.len() || packed.len() != planned_fks.len() {
             return Err(ConfirmError::Store(StoreError::Corrupt(
                 "invariant: append loc length",
             )));

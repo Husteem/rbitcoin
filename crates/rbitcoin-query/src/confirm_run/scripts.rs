@@ -87,8 +87,7 @@ pub fn outcome_from(
     }
 }
 
-#[doc(hidden)]
-pub fn apply_script(job: &ScriptCheckJob) -> Result<(), ConsensusError> {
+fn apply_script(job: &ScriptCheckJob) -> Result<(), ConsensusError> {
     verify_one_script_job(job)
 }
 
@@ -261,15 +260,11 @@ impl Inflight {
         let _ = self.idx_asm.set(asm);
     }
 
-    #[doc(hidden)]
-    pub fn is_complete(&self) -> bool {
+    fn is_complete(&self) -> bool {
         self.note_clocks();
         let scripts_done = self.script_wave.as_ref().is_none_or(|w| w.is_complete());
         let index_done = self.index_wave.as_ref().is_none_or(|w| w.is_complete());
-        if scripts_done && index_done {
-            return true;
-        }
-        false
+        scripts_done && index_done
     }
 
     /// True when the script wave has no work left. The index wave is not
@@ -568,10 +563,7 @@ pub fn drive_try_start(
     on_take: &mut impl FnMut(&LoadedBatch, Duration),
     on_err: &mut impl FnMut(ConfirmError, ScriptsBatchMeta, &[ScriptsBatchMeta]) -> bool,
 ) -> DriveStart {
-    if fg_has_unclaimed() {
-        return DriveStart::Idle;
-    }
-    if inflight.len() >= SCRIPT_WAVES_MAX {
+    if fg_has_unclaimed() || inflight.len() >= SCRIPT_WAVES_MAX {
         return DriveStart::Idle;
     }
     let t_recv = Instant::now();

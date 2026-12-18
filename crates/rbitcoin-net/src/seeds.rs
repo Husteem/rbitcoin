@@ -1294,10 +1294,7 @@ impl AddrMan {
         exclude: &HashSet<SocketAddr>,
         occupied: &[SocketAddr],
     ) -> (Vec<SocketAddr>, bool) {
-        if max == 0 {
-            return (Vec::new(), false);
-        }
-        if self.order.is_empty() {
+        if max == 0 || self.order.is_empty() {
             return (Vec::new(), false);
         }
         let mut ranked: Vec<(u8, bool, bool, SocketAddr)> = self

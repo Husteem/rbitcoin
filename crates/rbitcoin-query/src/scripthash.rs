@@ -1332,10 +1332,7 @@ impl Query {
         // A catch-up from a later height scans that window. It must not
         // fill the join. `height_window_history` takes the same cap and
         // heavy turn as an unpaged join because it reads every create.
-        if filter.from_height > 0 {
-            return Ok(true);
-        }
-        if filter.to_height.is_some() {
+        if filter.from_height > 0 || filter.to_height.is_some() {
             return Ok(true);
         }
         if filter.limit.is_none() {
@@ -1408,10 +1405,7 @@ impl Query {
         let mut fks = Vec::new();
         let mut seen = HashSet::new();
         for rec in recs.iter() {
-            if rec.spender_fks.is_empty() {
-                continue;
-            }
-            if !rec.spenders.is_empty() {
+            if rec.spender_fks.is_empty() || !rec.spenders.is_empty() {
                 continue;
             }
             for fk in &rec.spender_fks {
@@ -1445,10 +1439,7 @@ impl Query {
             id_by_fk.insert(*fk, (txid, heights[i].unwrap_or(0)));
         }
         for rec in recs.iter_mut() {
-            if rec.spender_fks.is_empty() {
-                continue;
-            }
-            if !rec.spenders.is_empty() {
+            if rec.spender_fks.is_empty() || !rec.spenders.is_empty() {
                 continue;
             }
             let mut spenders = Vec::with_capacity(rec.spender_fks.len());
