@@ -933,6 +933,7 @@ dependencies = [
  "bitcoin_hashes 0.14.101",
  "loom",
  "mutants",
+ "rbitcoin-p521",
  "rbitcoin-primitives",
  "ruzstd",
  "serde_json",
