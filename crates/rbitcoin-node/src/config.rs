@@ -189,8 +189,11 @@ impl ListenOpts {
         rbitcoin_net::Dialer::with_proxies(self.proxy, self.onion, self.proxy_randomize)
     }
 
-    pub fn isolated_dialer(&self) -> rbitcoin_net::Dialer {
-        rbitcoin_net::Dialer::with_proxies(self.proxy, self.onion, true)
+    pub fn isolated_proxies(&self) -> rbitcoin_net::NetProxies {
+        rbitcoin_net::NetProxies {
+            dialer: rbitcoin_net::Dialer::with_proxies(self.proxy, self.onion, true),
+            i2p_sam: None,
+        }
     }
 
     pub fn p2p_bind_addr(&self, network: Network) -> Option<SocketAddr> {
