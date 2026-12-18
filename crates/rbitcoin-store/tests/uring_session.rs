@@ -500,10 +500,11 @@ fn session_kind_gate_grow_and_tls_reuse() {
     pool.poison();
     assert!(!pool.grow_entries_in_place(256));
 
-    if let Ok(mut asked) = UringSession::try_open_kind(SessionKind::Uring, 128) {
+    if let Ok(asked) = UringSession::try_open_kind(SessionKind::Uring, 128) {
         let built = asked.kind();
         #[cfg(target_os = "linux")]
         {
+            let mut asked = asked;
             assert_eq!((built, built.name()), (SessionKind::Uring, "io_uring"));
             assert!(asked.grow_entries_in_place(128));
             assert!(!asked.grow_entries_in_place(256));
