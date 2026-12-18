@@ -1162,9 +1162,6 @@ fn addrman_merge_offset_and_ipv4_sort() {
 
     let ranked = a.take_dial_candidates(2, &HashSet::new(), &[]);
     assert_eq!(ranked.len(), 2);
-    let offset = a.take_outbound_offset_occupied(3, 1, &[]);
-    assert_eq!(offset.len(), 3.min(a.len()));
-    assert!(a.take_outbound_offset_occupied(0, 0, &[]).is_empty());
     assert!(a.take_dial_candidates(0, &HashSet::new(), &[]).is_empty());
 }
 
@@ -1887,15 +1884,11 @@ fn addrman_flags_times_hosts_and_dial_neighborhood() {
     assert!(am.is_dialable(NetAddr::from_socket(public)));
     assert!(!am.is_dialable(NetAddr::from_socket(addr(41))));
     assert!(am.take_dial_candidates(0, &HashSet::new(), &[]).is_empty());
-    assert!(am.take_outbound_offset_occupied(0, 0, &[]).is_empty());
 
     let mut am = AddrMan::new();
     am.add(addr(50));
     am.add(addr(51));
     am.add(addr(52));
-    let wrap = am.take_outbound_offset_occupied(1, 3, &[]);
-    let first = am.take_outbound_offset_occupied(1, 0, &[]);
-    assert_eq!(wrap, first, "offset 3 of 3 wraps");
     let two = am.take_dial_candidates(2, &HashSet::new(), &[]);
     assert_eq!(two.len(), 2);
 
@@ -1957,19 +1950,6 @@ fn addrman_flags_times_hosts_and_dial_neighborhood() {
         1_600_000_000,
         "exactly one day uses the offline interval"
     );
-}
-
-/// Offset 1 of a three-address book is the second address, then the third.
-#[test]
-fn outbound_offset_walks_forward_from_the_offset() {
-    let mut am = AddrMan::new();
-    am.add(addr(1));
-    am.add(addr(2));
-    am.add(addr(3));
-    let ranked = am.take_dial_candidates(3, &HashSet::new(), &[]);
-    assert_eq!(ranked.len(), 3);
-    let got = am.take_outbound_offset_occupied(2, 1, &[]);
-    assert_eq!(got, vec![ranked[1], ranked[2]]);
 }
 
 /// One preferred address and three slow ones: a max of two stops after the

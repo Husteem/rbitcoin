@@ -862,29 +862,6 @@ impl LivePeer {
         self.wtxid_relay.load(Ordering::Relaxed)
     }
 
-    /// Whether the local-address broadcast timer has elapsed (~24h).
-    pub fn take_local_addr_due(&self, now: u64) -> Option<SocketAddr> {
-        const DAY: u64 = 24 * 60 * 60;
-        let hub = self.owner.upgrade()?;
-        // A socket, as v1 ADDR carries it: clearnet only, since a CJDNS
-        // address would re-encode as plain IPv6.
-        let link = self.self_announce_link(&hub);
-        if !link.is_clearnet() {
-            return None;
-        }
-        let sock = link.local_socket(&hub, self.reported_local_ip)?;
-        let prev = self.next_local_addr_send.load(Ordering::Relaxed);
-        if prev != 0 && now < prev {
-            return None;
-        }
-        let next = now.saturating_add(DAY).max(1);
-        self.next_local_addr_send
-            .compare_exchange(prev, next, Ordering::Relaxed, Ordering::Relaxed)
-            .ok()?;
-        self.note_if_reported(&hub, sock);
-        Some(sock)
-    }
-
     /// An announce of `sock` is going out. If it is this peer's report, it
     /// is now one of this node's own addresses.
     fn note_if_reported(&self, hub: &PeerHub, sock: SocketAddr) {
@@ -2564,10 +2541,6 @@ enum SelfAnnounceLink {
 }
 
 impl SelfAnnounceLink {
-    fn is_clearnet(self) -> bool {
-        matches!(self, Self::Ipv4 | Self::Ipv6)
-    }
-
     /// The listen address this link may announce: a public IP on clearnet
     /// (preferring the link's own IP family before falling back to the other),
     /// an `fc00::/8` address on CJDNS, none on an overlay. On clearnet with
@@ -3149,11 +3122,7 @@ impl PeerHub {
         rows
     }
 
-    pub fn advertise_local_socket(&self) -> Option<SocketAddr> {
-        self.select_local_socket(|_| Some(SocketMatch::Exact))
-    }
-
-    /// [`Self::advertise_local_socket`] for one link network: `fc00::/8` on
+    /// Advertisable local socket for one link network: `fc00::/8` on
     /// CJDNS, or clearnet preferring the peer's IP family before falling back
     /// to the other.
     fn advertise_local_socket_on(&self, net: LocalSocketNet) -> Option<SocketAddr> {
