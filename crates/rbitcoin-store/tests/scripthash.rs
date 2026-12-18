@@ -32,8 +32,8 @@ use rbitcoin_store::scripthash_materialize::{
 };
 
 use rbitcoin_store::scripthash_pages::{
-    sh_page_as_array_mut, sh_page_pack_extent_last_fks, sh_page_set_extent,
-    sh_page_set_extent_creates, SH_PAGE_EXTENT_STREAM_MAX, SH_PAGE_OFF_N_FKS,
+    sh_page_pack_extent_last_fks, sh_page_set_extent, sh_page_set_extent_creates,
+    SH_PAGE_EXTENT_STREAM_MAX, SH_PAGE_OFF_N_FKS,
 };
 
 fn tmp() -> rbitcoin_store::testutil::TempDir {
@@ -625,7 +625,7 @@ fn ingest_never_leaves_a_free_head_on_a_written_slab() {
 }
 
 #[test]
-fn last_create_fk_on_rejects_a_slab_whose_used_lies() {
+fn slab_corrupt_used_and_ingest_mode10_refused() {
     let dir = tmp();
     let t = ScriptHashTable::create_tiny(&dir).unwrap();
     let sh = script_hash(&[0xc3]);
@@ -637,23 +637,18 @@ fn last_create_fk_on_rejects_a_slab_whose_used_lies() {
     assert_eq!(used, 2);
     let body = t.body_for(&sh, t.key_home(&sh).unwrap());
     body.write_at(off, &1u16.to_le_bytes()).unwrap();
-    let err = t.last_create_fk_on(body, &val).unwrap_err();
-    match err {
+    match t.last_create_fk_on(body, &val).unwrap_err() {
         StoreError::Corrupt(msg) => assert!(msg.contains("used"), "{msg}"),
         other => panic!("{other:?}"),
     }
-}
 
-#[test]
-fn open_refuses_pack8_paged_mode_10_on_ingest() {
-    let dir = tmp();
+    let dir2 = tmp();
     {
-        let t = ScriptHashTable::create_tiny(&dir).unwrap();
-        put_create(&t, rec([0x11u8; 32], 1, 0));
+        let t2 = ScriptHashTable::create_tiny(&dir2).unwrap();
+        put_create(&t2, rec([0x11u8; 32], 1, 0));
     }
-    let ingest = dir.join("scripthash.ovf").join("ingest");
-    plant_pack8_mode10(&ingest);
-    match ScriptHashTable::open_tiny(&dir) {
+    plant_pack8_mode10(&dir2.join("scripthash.ovf").join("ingest"));
+    match ScriptHashTable::open_tiny(&dir2) {
         Err(StoreError::Corrupt(m)) => {
             assert_eq!(m, rbitcoin_store::scripthash_layout::INDEX_REFUSE_PAGED_SH);
         }
@@ -960,46 +955,35 @@ fn page_append_preserves_prefix_and_order() {
 }
 
 #[test]
-fn extent_span_over_cap_still_unlinks() {
+fn extent_over_cap_and_slab_unlink_counts() {
     let dir = tmp();
     let t = ScriptHashTable::create_tiny(&dir).unwrap();
     let sh = script_hash(&[0x7c]);
     let many: Vec<_> = (1..=600u32).map(|v| rec(sh, u64::from(v), v)).collect();
-    let (nm, _) = t.put_create_batch_append(&many).unwrap();
-    assert_eq!(nm, 600);
-    let last_page = match t.head_value(&sh).unwrap().unwrap() {
-        ShHeadValue::Extent { last_page } => last_page,
-        other => panic!("expected extent megakey, got {other:?}"),
+    assert_eq!(t.put_create_batch_append(&many).unwrap().0, 600);
+    let ShHeadValue::Extent { last_page } = t.head_value(&sh).unwrap().unwrap() else {
+        panic!("expected extent megakey");
     };
-
-    let mut page = [0u8; SH_PAGE_SIZE];
-    t.ovf_file().read_at(last_page, &mut page).unwrap();
-    let arr = sh_page_as_array_mut(&mut page).unwrap();
-    let (base, n) = sh_page_extent(arr).unwrap().expect("ver=2 last page");
-    let over = (64 * 1024 * 1024 / SH_PAGE_SIZE as u64) as u32 + 1;
-    assert!(over > n, "stamp must exceed the real page count {n}");
-    sh_page_set_extent(arr, base, over).unwrap();
-    t.ovf_file().write_at(last_page, &page).unwrap();
-
+    edit_page(t.ovf_file(), last_page, |arr| {
+        let (base, n) = sh_page_extent(arr).unwrap().expect("ver=2 last page");
+        let over = (64 * 1024 * 1024 / SH_PAGE_SIZE as u64) as u32 + 1;
+        assert!(over > n, "stamp must exceed the real page count {n}");
+        sh_page_set_extent(arr, base, over).unwrap();
+    });
     assert_eq!(t.entries(&sh).unwrap().len(), 600);
     assert!(t.unlink_create(&sh, Fk(600), 600).unwrap());
     assert_eq!(t.entries(&sh).unwrap().len(), 599);
-}
 
-#[test]
-fn unlink_demotes_paged_to_inline() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let sh = script_hash(&[0x54]);
+    let sh_slab = script_hash(&[0x54]);
     for i in 1..=3u64 {
-        put_create(&t, rec(sh, i, i as u32));
+        put_create(&t, rec(sh_slab, i, i as u32));
     }
     assert!(matches!(
-        t.head_value(&sh).unwrap().unwrap(),
+        t.head_value(&sh_slab).unwrap().unwrap(),
         ShHeadValue::Slab { .. }
     ));
-    t.unlink_create(&sh, Fk(2), 2).unwrap();
-    match t.head_value(&sh).unwrap().unwrap() {
+    t.unlink_create(&sh_slab, Fk(2), 2).unwrap();
+    match t.head_value(&sh_slab).unwrap().unwrap() {
         ShHeadValue::Slab { used, .. } => assert_eq!(used, 2),
         other => panic!("expected 2-fk slab, got {other:?}"),
     }
@@ -1076,16 +1060,37 @@ fn leftover_oa_unreadable_shsr_segment_stays() {
     assert_eq!(std::fs::read(&seg).unwrap(), b"SHSR");
 }
 
+fn downgrade_body_alloc_v1(body_path: &std::path::Path, copy_free_heads: bool) {
+    let body = TableFile::open(body_path, TableKind::ScriptHash).unwrap();
+    let (state, ver) = read_alloc_header(&body).unwrap();
+    assert_eq!(ver, SH_ALLOC_VERSION);
+    let mut buf = vec![0u8; SH_ALLOC_HEADER_LEN];
+    buf[0..4].copy_from_slice(&SH_ALLOC_MAGIC);
+    buf[4..6].copy_from_slice(&1u16.to_le_bytes());
+    buf[8..16].copy_from_slice(&state.live_count.to_le_bytes());
+    buf[16..24].copy_from_slice(&state.bump.to_le_bytes());
+    if copy_free_heads {
+        for (i, h) in state.free_head.iter().enumerate() {
+            buf[24 + i * 8..32 + i * 8].copy_from_slice(&h.to_le_bytes());
+        }
+    }
+    body.write_at(FILE_HEADER_LEN as u64, &buf).unwrap();
+    body.flush().unwrap();
+}
+
 #[test]
-fn ingest_batch_update_and_new_keys() {
+fn ingest_batch_update_unique_keys_and_reopen() {
     let dir = tmp();
     let t = ScriptHashTable::create_tiny(&dir).unwrap();
     let sh0 = script_hash(&[0xc0, 0, 0, 0x11]);
     put_create(&t, rec(sh0, 1, 0));
     let mut batch = vec![rec(sh0, 99_999, 1)];
     for i in 0..20u32 {
-        let sh = script_hash(&[0xc1, (i & 0xff) as u8, 0x22, 0x33]);
-        batch.push(rec(sh, 10_000 + u64::from(i), 0));
+        batch.push(rec(
+            script_hash(&[0xc1, (i & 0xff) as u8, 0x22, 0x33]),
+            10_000 + u64::from(i),
+            0,
+        ));
     }
     assert_eq!(put_create_batch(&t, batch), 21);
     assert_eq!(t.entries(&sh0).unwrap().len(), 2);
@@ -1101,94 +1106,76 @@ fn ingest_batch_update_and_new_keys() {
     let mut n = 0u64;
     t.for_each_live_create(|_| n += 1).unwrap();
     assert_eq!(n, 22);
-}
 
-#[test]
-fn ingest_many_unique_keys_reopen() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
     put_unique(&t, 0xa0, 80);
-    let sh0 = script_hash(&[0xa0, 0, 0, 0x7e]);
-    put_create(&t, rec(sh0, 10_000, 1));
-    assert_eq!(t.entries(&sh0).unwrap().len(), 2);
+    let sh_u = script_hash(&[0xa0, 0, 0, 0x7e]);
+    put_create(&t, rec(sh_u, 10_000, 1));
+    assert_eq!(t.entries(&sh_u).unwrap().len(), 2);
     t.flush().unwrap();
     drop(t);
     let t = ScriptHashTable::open_tiny(&dir).unwrap();
-    assert_eq!(t.entries(&sh0).unwrap().len(), 2);
+    assert_eq!(t.entries(&sh_u).unwrap().len(), 2);
     assert!(!dir.join("scripthash.head").exists());
 }
 
-/// Empty SHAL v1 (schema-13 body) opens and is rewritten to the current alloc version.
+/// Alloc v1 upgrade on empty body, refusal on occupied body, and legacy full-size
+/// overflow head wipe on open.
 #[test]
-fn open_empty_alloc_v1_upgrades_to_v2() {
-    let dir = tmp();
+fn alloc_v1_upgrade_refuse_and_legacy_ovf_wipe() {
+    let dir_empty = tmp();
     {
-        let t = ScriptHashTable::create_tiny(&dir).unwrap();
+        let t = ScriptHashTable::create_tiny(&dir_empty).unwrap();
         assert!(!t.has_durable_index());
         t.flush().unwrap();
     }
-    // Downgrade only the version field (layout is identical).
-    let body_path = dir.join("scripthash.body").join("00");
-    let body = TableFile::open(&body_path, TableKind::ScriptHash).unwrap();
-    let (state, ver) = read_alloc_header(&body).unwrap();
-    assert_eq!(ver, SH_ALLOC_VERSION);
-    let mut buf = vec![0u8; SH_ALLOC_HEADER_LEN];
-    buf[0..4].copy_from_slice(&SH_ALLOC_MAGIC);
-    buf[4..6].copy_from_slice(&1u16.to_le_bytes());
-    buf[8..16].copy_from_slice(&state.live_count.to_le_bytes());
-    buf[16..24].copy_from_slice(&state.bump.to_le_bytes());
-    body.write_at(FILE_HEADER_LEN as u64, &buf).unwrap();
-    body.flush().unwrap();
-    drop(body);
+    let body_empty = dir_empty.join("scripthash.body").join("00");
+    downgrade_body_alloc_v1(&body_empty, false);
     assert_eq!(
-        read_alloc_version_on_disk(&TableFile::open(&body_path, TableKind::ScriptHash).unwrap())
+        read_alloc_version_on_disk(&TableFile::open(&body_empty, TableKind::ScriptHash).unwrap())
             .unwrap(),
         1
     );
-
-    let t = ScriptHashTable::open_tiny(&dir).unwrap();
+    let t = ScriptHashTable::open_tiny(&dir_empty).unwrap();
     assert!(!t.has_durable_index());
     drop(t);
     assert_eq!(
-        read_alloc_version_on_disk(&TableFile::open(&body_path, TableKind::ScriptHash).unwrap())
+        read_alloc_version_on_disk(&TableFile::open(&body_empty, TableKind::ScriptHash).unwrap())
             .unwrap(),
-        SH_ALLOC_VERSION,
-        "empty v1 must be rewritten to current alloc version"
+        SH_ALLOC_VERSION
     );
-    let t = ScriptHashTable::open_tiny(&dir).unwrap();
-    put_create(&t, rec(script_hash(&[0x42]), 1, 0));
-    assert_eq!(t.entries(&script_hash(&[0x42])).unwrap().len(), 1);
-}
+    let t = ScriptHashTable::open_tiny(&dir_empty).unwrap();
+    let k42 = script_hash(&[0x42]);
+    put_create(&t, rec(k42, 1, 0));
+    assert_eq!(t.entries(&k42).unwrap().len(), 1);
+    t.flush().unwrap();
+    drop(t);
 
-/// Durable SH with alloc v1 is refused (slab body incompatible with page chains).
-#[test]
-fn open_durable_alloc_v1_refused() {
-    let dir = tmp();
+    std::fs::write(
+        dir_empty.join(rbitcoin_store::scripthash_overflow::LEGACY_OVERFLOW_HEAD),
+        b"x",
+    )
+    .unwrap();
+    std::fs::write(
+        dir_empty.join(rbitcoin_store::scripthash_overflow::LEGACY_OVERFLOW_FUSE),
+        b"SHFUSE01",
+    )
+    .unwrap();
+    let t = ScriptHashTable::open_tiny(&dir_empty).unwrap();
+    assert!(!dir_empty
+        .join(rbitcoin_store::scripthash_overflow::LEGACY_OVERFLOW_HEAD)
+        .exists());
+    assert_eq!(t.entries(&k42).unwrap().len(), 1);
+    drop(t);
+
+    let dir_occ = tmp();
     {
-        let t = ScriptHashTable::create_tiny(&dir).unwrap();
+        let t = ScriptHashTable::create_tiny(&dir_occ).unwrap();
         put_create(&t, rec(script_hash(&[0x99]), 7, 0));
-        assert!(t.has_index_occupancy());
-        assert!(!t.has_durable_index());
+        assert!(t.has_index_occupancy() && !t.has_durable_index());
         t.flush().unwrap();
     }
-    let body_path = dir.join("scripthash.body").join("00");
-    let body = TableFile::open(&body_path, TableKind::ScriptHash).unwrap();
-    let (state, _) = read_alloc_header(&body).unwrap();
-    let mut buf = vec![0u8; SH_ALLOC_HEADER_LEN];
-    buf[0..4].copy_from_slice(&SH_ALLOC_MAGIC);
-    buf[4..6].copy_from_slice(&1u16.to_le_bytes());
-    buf[8..16].copy_from_slice(&state.live_count.to_le_bytes());
-    buf[16..24].copy_from_slice(&state.bump.to_le_bytes());
-    let mut off = 24usize;
-    for h in &state.free_head {
-        buf[off..off + 8].copy_from_slice(&h.to_le_bytes());
-        off += 8;
-    }
-    body.write_at(FILE_HEADER_LEN as u64, &buf).unwrap();
-    body.flush().unwrap();
-    drop(body);
-
-    match ScriptHashTable::open_tiny(&dir) {
+    downgrade_body_alloc_v1(&dir_occ.join("scripthash.body").join("00"), true);
+    match ScriptHashTable::open_tiny(&dir_occ) {
         Ok(_) => panic!("expected refuse for durable alloc v1"),
         Err(StoreError::Corrupt(m)) => {
             assert!(
@@ -1196,34 +1183,8 @@ fn open_durable_alloc_v1_refused() {
                 "{m}"
             );
         }
-        Err(e) => panic!("expected Corrupt, got {e}"),
+        Err(other) => panic!("expected Corrupt, got {other}"),
     }
-}
-
-/// Legacy full-size ovf.head is wiped on open; table remains usable.
-#[test]
-fn open_wipes_legacy_fullsize_ovf_head() {
-    let dir = tmp();
-    {
-        let t = ScriptHashTable::create_tiny(&dir).unwrap();
-        put_create(&t, rec(script_hash(&[0x01]), 1, 0));
-        t.flush().unwrap();
-    }
-    std::fs::write(
-        dir.join(rbitcoin_store::scripthash_overflow::LEGACY_OVERFLOW_HEAD),
-        b"x",
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join(rbitcoin_store::scripthash_overflow::LEGACY_OVERFLOW_FUSE),
-        b"SHFUSE01",
-    )
-    .unwrap();
-    let t = ScriptHashTable::open_tiny(&dir).unwrap();
-    assert!(!dir
-        .join(rbitcoin_store::scripthash_overflow::LEGACY_OVERFLOW_HEAD)
-        .exists());
-    assert_eq!(t.entries(&script_hash(&[0x01])).unwrap().len(), 1);
 }
 
 #[test]
@@ -1970,53 +1931,45 @@ fn undo_record_refuses_each_page_bound_on_its_own() {
 }
 
 #[test]
-fn bulk_dense_five_fks_use_class0_slab() {
-    {
-        let dir = tmp();
-        let t = four_shard_table(&dir);
-        let k = shard0_key(1);
-        let mut session = t.pack_shard_session(0).unwrap();
-        for fk in 1..=5u64 {
-            session.push_sorted_fk(k, Fk(fk)).unwrap();
-        }
-        let pack = session.finish_pack().unwrap();
-        t.publish_packed_shard(0, pack).unwrap();
-        match t.head_value(&k).unwrap().unwrap() {
-            ShHeadValue::Slab { class, used, .. } => {
-                assert_eq!(used, 5);
-                assert_eq!(class, 0, "5 tight deltas must fit a 32 B class-0 slab");
-            }
-            other => panic!("expected class-0 slab, got {other:?}"),
-        }
-        assert_eq!(t.entries(&k).unwrap().len(), 5);
+fn bulk_session_dense_and_stream_slab_classes() {
+    let dir = tmp();
+    let t = four_shard_table(&dir);
+    let (k5, k300, k8) = (shard0_key(1), shard0_key(2), shard0_key(7));
+    let mut session = t.pack_shard_session(0).unwrap();
+    for fk in 1..=5u64 {
+        session.push_sorted_fk(k5, Fk(fk)).unwrap();
     }
-}
-
-#[test]
-fn bulk_dense_over_cap_stays_slab_until_deltas_fill() {
-    {
-        let dir = tmp();
-        let t = four_shard_table(&dir);
-        let k = shard0_key(2);
-        let n = 300u64;
-        let mut session = t.pack_shard_session(0).unwrap();
-        for fk in 1..=n {
-            session.push_sorted_fk(k, Fk(fk)).unwrap();
-        }
-        let pack = session.finish_pack().unwrap();
-        t.publish_packed_shard(0, pack).unwrap();
-        match t.head_value(&k).unwrap().unwrap() {
-            ShHeadValue::Slab { class, used, .. } => {
-                assert_eq!(used, n as u16);
-                assert!(
-                    class <= 5,
-                    "300 1-byte deltas (~302 B payload) must not jump to pages; class={class}"
-                );
-            }
-            other => panic!("expected slab, got {other:?}"),
-        }
-        assert_eq!(t.entries(&k).unwrap().len(), n as usize);
+    for fk in 1..=300u64 {
+        session.push_sorted_fk(k300, Fk(fk)).unwrap();
     }
+    for fk in 1..=8u64 {
+        session.push_sorted_fk(k8, Fk(fk)).unwrap();
+        assert_eq!(session.buffered_fks(), fk as usize);
+    }
+    session.finish_key().unwrap();
+    let pack = session.finish_pack().unwrap();
+    t.publish_packed_shard(0, pack).unwrap();
+    match t.head_value(&k5).unwrap().unwrap() {
+        ShHeadValue::Slab { class, used, .. } => assert_eq!((used, class), (5, 0)),
+        other => panic!("expected class-0 slab, got {other:?}"),
+    }
+    match t.head_value(&k300).unwrap().unwrap() {
+        ShHeadValue::Slab { class, used, .. } => {
+            assert_eq!(used, 300);
+            assert!(
+                class <= 5,
+                "300 1-byte deltas must stay slab; class={class}"
+            );
+        }
+        other => panic!("expected slab, got {other:?}"),
+    }
+    assert!(matches!(
+        t.head_value(&k8).unwrap().unwrap(),
+        ShHeadValue::Slab { .. }
+    ));
+    assert_eq!(t.entries(&k5).unwrap().len(), 5);
+    assert_eq!(t.entries(&k300).unwrap().len(), 300);
+    assert_eq!(t.entries(&k8).unwrap().len(), 8);
 }
 
 #[test]
@@ -2086,85 +2039,31 @@ fn shared_body_table(dir: &std::path::Path) -> Result<ScriptHashTable, StoreErro
     ScriptHashTable::open_tiny(dir)
 }
 
+/// Delta streams in 4073..=4088 B fit `ver=1` but not `ver=2` last-page header,
+/// both standalone and as the remainder of a streamed megakey.
 #[test]
-fn bulk_session_stream_small_key_still_slab() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let mut sh = [0u8; 32];
-    sh[0] = 0x07;
-    let mut session = t.pack_shard_session(0).unwrap();
-    for i in 1..=8u64 {
-        session.push_sorted_fk(sh, Fk(i)).unwrap();
-        assert_eq!(session.buffered_fks(), i as usize);
-    }
-    session.finish_key().unwrap();
-    seal_session(&t, 0, session);
-    match t.head_value(&sh).unwrap().unwrap() {
-        ShHeadValue::Slab { .. } => {}
-        other => panic!("expected slab, got {other:?}"),
-    }
-    assert_eq!(t.entries(&sh).unwrap().len(), 8);
-}
-
-/// Delta stream in 4073..=4088 B fits `ver=1` but not `ver=2` last-page header.
-#[test]
-fn bulk_session_extent_last_page_splits_when_ver2_header_eats_stream() {
-    use rbitcoin_store::scripthash_pages::SH_PAGE_EXTENT_STREAM_MAX;
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let n = SH_PAGE_EXTENT_STREAM_MAX + 8;
-    let mut sh = [0u8; 32];
-    sh[0] = 0x11;
-    let ents: Vec<_> = (1..=n as u64).map(Fk).collect();
-    let mut session = t.pack_shard_session(0).unwrap();
-    push_chain(&mut session, sh, &ents);
-    let (creates, keys) = seal_session(&t, 0, session);
-    assert_eq!(keys, 1);
-    assert_eq!(creates, n as u64);
-    assert_eq!(t.entries(&sh).unwrap().len(), n);
-    match t.head_value(&sh).unwrap().unwrap() {
-        ShHeadValue::Extent { last_page } => {
-            let mut page = [0u8; SH_PAGE_SIZE];
-            t.body().read_at(last_page, &mut page).unwrap();
-            let (base, n_ext) = sh_page_extent(sh_page_as_array(&page).unwrap())
-                .unwrap()
-                .expect("ver=2 last page");
-            assert!(
-                n_ext >= 2,
-                "must not pack 4080-byte stream as one ver=2 page"
-            );
-            assert_ne!(base, last_page);
-        }
-        other => panic!("expected extent, got {other:?}"),
-    }
-}
-
-/// Streamed megakey: last remainder can sit in 4073..=4088 B after `ver=1` flushes.
-#[test]
-fn bulk_session_streamed_last_remainder_fits_ver2() {
+fn bulk_session_extent_ver2_header_split_and_stream_remainder() {
     use rbitcoin_store::scripthash_pages::{SH_PAGE_EXTENT_STREAM_MAX, SH_PAGE_STREAM_MAX};
     let dir = tmp();
     let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let n = SH_PAGE_STREAM_MAX + SH_PAGE_EXTENT_STREAM_MAX + 8;
-    let mut sh = [0u8; 32];
-    sh[0] = 0x12;
-    let ents: Vec<_> = (1..=n as u64).map(Fk).collect();
+    let n1 = SH_PAGE_EXTENT_STREAM_MAX + 8;
+    let n2 = SH_PAGE_STREAM_MAX + SH_PAGE_EXTENT_STREAM_MAX + 8;
+    let (mut sh1, mut sh2) = ([0u8; 32], [0u8; 32]);
+    sh1[0] = 0x11;
+    sh2[0] = 0x12;
+    let ents1: Vec<_> = (1..=n1 as u64).map(Fk).collect();
+    let ents2: Vec<_> = (1..=n2 as u64).map(Fk).collect();
     let mut session = t.pack_shard_session(0).unwrap();
-    push_chain(&mut session, sh, &ents);
+    push_chain(&mut session, sh1, &ents1);
+    push_chain(&mut session, sh2, &ents2);
     let (creates, keys) = seal_session(&t, 0, session);
-    assert_eq!(keys, 1);
-    assert_eq!(creates, n as u64);
-    assert_eq!(t.entries(&sh).unwrap().len(), n);
-    match t.head_value(&sh).unwrap().unwrap() {
-        ShHeadValue::Extent { last_page } => {
-            let mut page = [0u8; SH_PAGE_SIZE];
-            t.body().read_at(last_page, &mut page).unwrap();
-            assert!(sh_page_extent(sh_page_as_array(&page).unwrap())
-                .unwrap()
-                .is_some());
-        }
-        other => panic!("expected extent, got {other:?}"),
-    }
+    assert_eq!((keys, creates), (2, (n1 + n2) as u64));
+    assert_eq!(t.entries(&sh1).unwrap().len(), n1);
+    assert_eq!(t.entries(&sh2).unwrap().len(), n2);
+    let (base1, last1, n_ext1) = extent_meta(&t, &sh1);
+    assert!(n_ext1 >= 2 && base1 != last1);
+    let (_, _, n_ext2) = extent_meta(&t, &sh2);
+    assert!(n_ext2 >= 2);
 }
 
 /// Cold bulk megakey: multi-page chain is contiguous at bump (single-pass pack
@@ -2261,15 +2160,16 @@ fn extent_meta(t: &ScriptHashTable, sh: &[u8; 32]) -> (u64, u64, u32) {
 }
 
 #[test]
-fn extent_append_links_tail_when_bump_moved() {
+fn extent_append_glued_linked_tail_and_tail_unlink() {
+    let n = SH_PAGE_STREAM_MAX + SH_PAGE_EXTENT_STREAM_MAX - 1;
+    let ents: Vec<_> = (1..=n as u64).map(Fk).collect();
+
+    // 1. Linked tail when bump moved past the extent; unlinking tail walks back.
     let dir = tmp();
     let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let n = SH_PAGE_STREAM_MAX + SH_PAGE_EXTENT_STREAM_MAX - 1;
-    let mut sh = [0u8; 32];
+    let (mut sh, mut sh_gap) = ([0u8; 32], [0u8; 32]);
     sh[0] = 0x21;
     sh[1] = 0xaa;
-    let ents: Vec<_> = (1..=n as u64).map(Fk).collect();
-    let mut sh_gap = [0u8; 32];
     sh_gap[0] = 0x21;
     sh_gap[1] = 0xab;
     let mut session = t.pack_shard_session(0).unwrap();
@@ -2280,43 +2180,40 @@ fn extent_append_links_tail_when_bump_moved() {
     assert_eq!(n0, 2);
     put_create(&t, rec(sh, n as u64 + 1, 0));
     let (base2, last1, n1) = extent_meta(&t, &sh);
-    assert_eq!(base2, base);
-    assert_eq!(n1, 2, "tail must not bump extent_n");
-    assert_ne!(
-        last1,
-        base + (u64::from(n1) - 1) * SH_PAGE_SIZE as u64,
-        "overflow last_page is a linked tail"
-    );
+    assert_eq!((base2, n1), (base, 2));
+    assert_ne!(last1, base + (u64::from(n1) - 1) * SH_PAGE_SIZE as u64);
     assert_ne!(last1, last0);
     assert_eq!(t.entries(&sh).unwrap().len(), n + 1);
+    assert!(t.unlink_create(&sh, Fk(n as u64 + 1), 0).unwrap());
+    let after_unlink = t.entries(&sh).unwrap();
+    assert_eq!(after_unlink.len(), n);
+    assert_eq!(after_unlink.last().map(|e| e.0), Some(Fk(n as u64)));
+
+    put_create(&t, rec(sh, n as u64 + 1, 0));
+    let (_, last1b, _) = extent_meta(&t, &sh);
     let extra2: Vec<_> = ((n as u64 + 2)..=(n as u64 + 1 + SH_PAGE_EXTENT_STREAM_MAX as u64))
         .map(|i| rec(sh, i, 0))
         .collect();
     assert_eq!(put_create_batch(&t, &extra2), extra2.len());
     let (_, last2, n2) = extent_meta(&t, &sh);
     assert_eq!(n2, 2);
-    assert_ne!(last2, last1, "second overflow adds another linked page");
+    assert_ne!(last2, last1b, "second overflow adds another linked page");
     assert_eq!(t.entries(&sh).unwrap().len(), n + 1 + extra2.len());
-}
 
-#[test]
-fn extent_append_glued_bumps_extent_n() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let n = SH_PAGE_STREAM_MAX + SH_PAGE_EXTENT_STREAM_MAX - 1;
-    let mut sh = [0u8; 32];
-    sh[0] = 0x22;
-    let ents: Vec<_> = (1..=n as u64).map(Fk).collect();
-    let mut session = t.pack_shard_session(0).unwrap();
-    push_chain(&mut session, sh, &ents);
-    seal_session(&t, 0, session);
-    let (base, _, n0) = extent_meta(&t, &sh);
-    assert_eq!(n0, 2);
-    put_create(&t, rec(sh, n as u64 + 1, 0));
-    let (_, last, n1) = extent_meta(&t, &sh);
-    assert_eq!(n1, 3, "glued HWM grows extent_n in place");
-    assert_eq!(last, base + 2 * SH_PAGE_SIZE as u64);
-    assert_eq!(t.entries(&sh).unwrap().len(), n + 1);
+    // 2. Glued HWM grows extent_n in place.
+    let dir2 = tmp();
+    let t2 = ScriptHashTable::create_tiny(&dir2).unwrap();
+    let mut sh2 = [0u8; 32];
+    sh2[0] = 0x22;
+    let mut s2 = t2.pack_shard_session(0).unwrap();
+    push_chain(&mut s2, sh2, &ents);
+    seal_session(&t2, 0, s2);
+    let (b2, _, g0) = extent_meta(&t2, &sh2);
+    assert_eq!(g0, 2);
+    put_create(&t2, rec(sh2, n as u64 + 1, 0));
+    let (_, last_g, g1) = extent_meta(&t2, &sh2);
+    assert_eq!((g1, last_g), (3, b2 + 2 * SH_PAGE_SIZE as u64));
+    assert_eq!(t2.entries(&sh2).unwrap().len(), n + 1);
 }
 
 /// A two-page extent `sh`, a one-page neighbour right after it, and one
@@ -2419,10 +2316,10 @@ fn write_inflated_after_tail(
     (base, glue_spot, n)
 }
 
-/// A list already written with the inflated extent_n reads whole by its
-/// `next` links, and an append onto it keeps it readable.
+/// Inflated `extent_n` after a linked tail reads by `next` links and accepts
+/// appends, while an unlinked prefix that does not reach `last_page` is corrupt.
 #[test]
-fn extent_with_inflated_n_after_tail_reads_by_links() {
+fn extent_inflated_n_reads_by_links_and_broken_prefix_corrupt() {
     let dir = tmp();
     let t = ScriptHashTable::create_tiny(&dir).unwrap();
     let mut sh = [0u8; 32];
@@ -2433,106 +2330,94 @@ fn extent_with_inflated_n_after_tail_reads_by_links() {
     assert_eq!(t.create_fks(&sh).unwrap(), want);
     assert_eq!(t.entries(&sh).unwrap().len(), want.len());
     put_create(&t, rec(sh, n as u64 + 3, 0));
-    let want: Vec<Fk> = (1..=(n + 3) as u64).map(Fk).collect();
-    assert_eq!(t.create_fks(&sh).unwrap(), want);
-}
+    let want2: Vec<Fk> = (1..=(n + 3) as u64).map(Fk).collect();
+    assert_eq!(t.create_fks(&sh).unwrap(), want2);
 
-/// Extent pages that do not link in a row, and `next` links from the first
-/// page that end somewhere other than the last page, are still corrupt.
-#[test]
-fn extent_broken_prefix_not_ending_at_last_page_is_corrupt() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let mut sh = [0u8; 32];
-    sh[0] = 0x21;
-    sh[1] = 0xd0;
-    write_inflated_after_tail(&t, sh, false);
-    match t.create_fks(&sh) {
-        Err(StoreError::Corrupt(m)) => {
-            assert_eq!(m, "scripthash extent prefix next links broken");
-        }
+    let dir2 = tmp();
+    let t2 = ScriptHashTable::create_tiny(&dir2).unwrap();
+    let mut sh2 = [0u8; 32];
+    sh2[0] = 0x21;
+    sh2[1] = 0xd0;
+    write_inflated_after_tail(&t2, sh2, false);
+    match t2.create_fks(&sh2) {
+        Err(StoreError::Corrupt(m)) => assert_eq!(m, "scripthash extent prefix next links broken"),
         other => panic!("expected Corrupt, got {other:?}"),
     }
 }
 
-/// A tip disconnect removes the highest creates. That must rewrite the tail
-/// page, not allocate another copy of the whole extent.
+/// Suffix unlinks (single and multi-page batch) rewrite only the tail budget
+/// instead of copying the whole extent prefix.
 #[test]
-fn extent_suffix_unlink_does_not_copy_the_chain() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    // Last page must keep the remaining creates. A one-fk tail would promote
-    // the previous full page and allocate a split, which is a different budget.
-    let n = (SH_PAGE_STREAM_MAX as u64).saturating_add(400);
-    let mut sh = [0u8; 32];
-    sh[0] = 0x31;
-    let ents: Vec<_> = (1..=n).map(Fk).collect();
-    let mut session = t.pack_shard_session(0).unwrap();
-    push_chain(&mut session, sh, &ents);
-    seal_session(&t, 0, session);
-    let before = t.body().logical_len();
-    assert!(t.unlink_create(&sh, Fk(n), 0).unwrap());
-    let growth = t.body().logical_len().saturating_sub(before);
-    assert!(
-        growth <= SH_PAGE_SIZE as u64,
-        "suffix unlink grew the body by {growth} bytes (chain copy)"
+fn extent_suffix_single_and_batch_unlink_budget() {
+    let n1 = (SH_PAGE_STREAM_MAX as u64).saturating_add(400);
+    let (_d1, t1, sh1, _) = pack_single_extent(0x31, n1);
+    let before1 = t1.body().logical_len();
+    assert!(t1.unlink_create(&sh1, Fk(n1), 0).unwrap());
+    assert!(t1.body().logical_len().saturating_sub(before1) <= SH_PAGE_SIZE as u64);
+    let got1 = t1.entries(&sh1).unwrap();
+    assert_eq!(got1.len(), (n1 - 1) as usize);
+    assert_eq!(
+        (got1.first().map(|e| e.0), got1.last().map(|e| e.0)),
+        (Some(Fk(1)), Some(Fk(n1 - 1)))
     );
-    let got = t.entries(&sh).unwrap();
-    assert_eq!(got.len(), (n - 1) as usize);
-    assert_eq!(got.last().map(|e| e.0), Some(Fk(n - 1)));
-    assert_eq!(got.first().map(|e| e.0), Some(Fk(1)));
-    let after = t.body().logical_len();
-    assert!(!t.unlink_create(&sh, Fk(n), 0).unwrap());
-    assert_eq!(t.body().logical_len(), after, "absent unlink must not grow");
-}
+    let after1 = t1.body().logical_len();
+    assert!(!t1.unlink_create(&sh1, Fk(n1), 0).unwrap());
+    assert_eq!(
+        t1.body().logical_len(),
+        after1,
+        "absent unlink must not grow"
+    );
 
-/// Dropping more than one tail page still must not copy the prefix.
-#[test]
-fn extent_suffix_batch_unlink_stays_within_two_pages() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let n = (SH_PAGE_STREAM_MAX as u64).saturating_mul(2);
-    let mut sh = [0u8; 32];
-    sh[0] = 0x32;
-    let ents: Vec<_> = (1..=n).map(Fk).collect();
-    let mut session = t.pack_shard_session(0).unwrap();
-    push_chain(&mut session, sh, &ents);
-    seal_session(&t, 0, session);
+    let n2 = (SH_PAGE_STREAM_MAX as u64).saturating_mul(2);
+    let (_d2, t2, sh2, _) = pack_single_extent(0x32, n2);
     let drop_n = (SH_PAGE_STREAM_MAX as u64).saturating_add(50);
-    let fks: Vec<_> = ((n - drop_n + 1)..=n).map(Fk).collect();
-    let before = t.body().logical_len();
-    assert!(t.unlink_creates(&sh, &fks).unwrap());
-    let growth = t.body().logical_len().saturating_sub(before);
-    assert!(
-        growth <= (SH_PAGE_SIZE as u64).saturating_mul(2),
-        "batch suffix unlink grew the body by {growth} bytes"
-    );
-    let got = t.entries(&sh).unwrap();
-    assert_eq!(got.len(), (n - drop_n) as usize);
-    assert_eq!(got.last().map(|e| e.0), Some(Fk(n - drop_n)));
-    assert!(!t.unlink_creates(&sh, &fks).unwrap());
-    let again = t.entries(&sh).unwrap();
-    assert_eq!(again.len(), got.len());
+    let fks: Vec<_> = ((n2 - drop_n + 1)..=n2).map(Fk).collect();
+    let before2 = t2.body().logical_len();
+    assert!(t2.unlink_creates(&sh2, &fks).unwrap());
+    assert!(t2.body().logical_len().saturating_sub(before2) <= (SH_PAGE_SIZE as u64) * 2);
+    let got2 = t2.entries(&sh2).unwrap();
+    assert_eq!(got2.len(), (n2 - drop_n) as usize);
+    assert_eq!(got2.last().map(|e| e.0), Some(Fk(n2 - drop_n)));
+    assert!(!t2.unlink_creates(&sh2, &fks).unwrap());
+    assert_eq!(t2.entries(&sh2).unwrap().len(), got2.len());
 }
 
-/// A torn tail on the ingest home restores the page and the ingest head word.
+/// Torn tails on both ingest and main homes restore the page and head word on open.
 #[test]
-fn extent_ingest_torn_tail_restores_on_open() {
-    let dir = tmp();
-    let sh = script_hash(&[0x36]);
-    let n = 300u64;
+fn extent_main_and_ingest_torn_tail_restore_on_open() {
+    let dir_i = tmp();
+    let sh_i = script_hash(&[0x36]);
+    let ni = 300u64;
     {
-        let t = ScriptHashTable::create_tiny(&dir).unwrap();
-        let many: Vec<_> = (1..=n).map(|i| rec(sh, i, 0)).collect();
+        let t = ScriptHashTable::create_tiny(&dir_i).unwrap();
+        let many: Vec<_> = (1..=ni).map(|i| rec(sh_i, i, 0)).collect();
         t.put_create_batch_append(&many).unwrap();
-        assert!(matches!(t.key_home(&sh).unwrap(), KeyHome::Ingest));
-        t.test_tear_extent_tail(&sh).unwrap();
+        assert!(matches!(t.key_home(&sh_i).unwrap(), KeyHome::Ingest));
+        t.test_tear_extent_tail(&sh_i).unwrap();
     }
-    let t = ScriptHashTable::open_tiny(&dir).unwrap();
-    let got = t.entries(&sh).unwrap();
-    assert_eq!(got.len(), n as usize);
-    assert_eq!(got.first().map(|e| e.0), Some(Fk(1)));
-    assert_eq!(got.last().map(|e| e.0), Some(Fk(n)));
+    let ti = ScriptHashTable::open_tiny(&dir_i).unwrap();
+    let got_i = ti.entries(&sh_i).unwrap();
+    assert_eq!(got_i.len(), ni as usize);
+    assert_eq!(
+        (got_i.first().map(|e| e.0), got_i.last().map(|e| e.0)),
+        (Some(Fk(1)), Some(Fk(ni)))
+    );
+
+    let nm = (SH_PAGE_STREAM_MAX as u64).saturating_add(10);
+    let (dir_m, tm, sh_m, _) = pack_single_extent(0x33, nm);
+    tm.test_tear_extent_tail(&sh_m).unwrap();
+    drop(tm);
+    let tm = ScriptHashTable::open_tiny(&dir_m).unwrap();
+    let got_m = tm.entries(&sh_m).unwrap();
+    assert_eq!(got_m.len(), nm as usize);
+    assert_eq!(
+        (got_m.first().map(|e| e.0), got_m.last().map(|e| e.0)),
+        (Some(Fk(1)), Some(Fk(nm)))
+    );
+    assert!(matches!(
+        tm.head_value(&sh_m).unwrap().unwrap(),
+        ShHeadValue::Extent { .. }
+    ));
 }
 
 fn page_freelist_is_acyclic(t: &ScriptHashTable, sh: &[u8; 32]) -> bool {
@@ -2556,170 +2441,113 @@ fn page_freelist_is_acyclic(t: &ScriptHashTable, sh: &[u8; 32]) -> bool {
     true
 }
 
-/// One page chain covers a repeated defer and a free that fails midway.
-/// The creates stay until the commit, and the pages are freed once.
+/// Deferred full-extent drop covers repeated defer + mid-commit free error,
+/// rebuilding and dropping a new chain after a free error, and partial batch commit.
 #[test]
-fn extent_drop_all_retry_and_failed_free_release_once() {
-    let dir = tmp();
-    let sh = script_hash(&[0x72]);
+fn extent_drop_all_deferred_retry_rebuild_and_partial_error() {
     let n = 300u64;
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let many: Vec<_> = (1..=n).map(|i| rec(sh, i, 0)).collect();
-    t.put_create_batch_append(&many).unwrap();
     let fks: Vec<_> = (1..=n).map(Fk).collect();
-    t.unlink_creates_batch(&[(sh, fks.clone())]).unwrap();
-    assert!(t.deferred_empty(&sh));
-    assert_eq!(
-        t.entries(&sh).unwrap().len(),
-        n as usize,
-        "the empty head is not durable before the tip flush"
-    );
-    t.unlink_creates_batch(&[(sh, fks)]).unwrap();
-    ScriptHashTable::fail_next_deferred_free();
-    assert!(t.commit_deferred_empty_heads().is_err());
-    assert!(t.deferred_empty(&sh));
-    t.commit_deferred_empty_heads().unwrap();
-    assert!(!t.deferred_empty(&sh));
-    assert!(t.entries(&sh).unwrap().is_empty());
-    assert!(
-        page_freelist_is_acyclic(&t, &sh),
-        "a retried full-list unlink freed a page twice"
-    );
-    put_create(&t, rec(sh, n + 1, 0));
-    assert_eq!(t.entries(&sh).unwrap().len(), 1);
-}
 
-/// A free error leaves the old chain queued. A later full drop of a new
-/// chain on that key must still be published.
-#[test]
-fn extent_drop_all_after_a_synced_job_frees_the_new_chain() {
-    let dir = tmp();
-    let sh = script_hash(&[0x74]);
-    let n = 300u64;
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let many: Vec<_> = (1..=n).map(|i| rec(sh, i, 0)).collect();
-    t.put_create_batch_append(&many).unwrap();
-    let fks: Vec<_> = (1..=n).map(Fk).collect();
-    t.unlink_creates_batch(&[(sh, fks)]).unwrap();
+    // 1. Repeated defer + mid-commit free error releases pages once.
+    let dir1 = tmp();
+    let sh1 = script_hash(&[0x72]);
+    let t1 = ScriptHashTable::create_tiny(&dir1).unwrap();
+    let many1: Vec<_> = (1..=n).map(|i| rec(sh1, i, 0)).collect();
+    t1.put_create_batch_append(&many1).unwrap();
+    t1.unlink_creates_batch(&[(sh1, fks.clone())]).unwrap();
+    assert!(t1.deferred_empty(&sh1) && t1.entries(&sh1).unwrap().len() == n as usize);
+    t1.unlink_creates_batch(&[(sh1, fks.clone())]).unwrap();
     ScriptHashTable::fail_next_deferred_free();
-    assert!(t.commit_deferred_empty_heads().is_err());
-    assert!(t.deferred_empty(&sh));
-    let more: Vec<_> = (n + 1..=n + n).map(|i| rec(sh, i, 0)).collect();
-    t.put_create_batch_append(&more).unwrap();
+    assert!(t1.commit_deferred_empty_heads().is_err());
+    assert!(t1.deferred_empty(&sh1));
+    t1.commit_deferred_empty_heads().unwrap();
+    assert!(!t1.deferred_empty(&sh1) && t1.entries(&sh1).unwrap().is_empty());
+    assert!(page_freelist_is_acyclic(&t1, &sh1));
+    put_create(&t1, rec(sh1, n + 1, 0));
+    assert_eq!(t1.entries(&sh1).unwrap().len(), 1);
+
+    // 2. Rebuilt chain after a free error still publishes its empty head.
+    let dir2 = tmp();
+    let sh2 = script_hash(&[0x74]);
+    let t2 = ScriptHashTable::create_tiny(&dir2).unwrap();
+    let many2: Vec<_> = (1..=n).map(|i| rec(sh2, i, 0)).collect();
+    t2.put_create_batch_append(&many2).unwrap();
+    t2.unlink_creates_batch(&[(sh2, fks.clone())]).unwrap();
+    ScriptHashTable::fail_next_deferred_free();
+    assert!(t2.commit_deferred_empty_heads().is_err());
+    assert!(t2.deferred_empty(&sh2));
+    let more: Vec<_> = (n + 1..=n + n).map(|i| rec(sh2, i, 0)).collect();
+    t2.put_create_batch_append(&more).unwrap();
     let new_fks: Vec<_> = (n + 1..=n + n).map(Fk).collect();
-    t.unlink_creates_batch(&[(sh, new_fks)]).unwrap();
-    t.commit_deferred_empty_heads().unwrap();
-    assert!(!t.deferred_empty(&sh));
-    assert!(
-        t.entries(&sh).unwrap().is_empty(),
-        "the rebuilt chain stayed on disk after its full unlink"
-    );
-    assert!(page_freelist_is_acyclic(&t, &sh));
-}
+    t2.unlink_creates_batch(&[(sh2, new_fks)]).unwrap();
+    t2.commit_deferred_empty_heads().unwrap();
+    assert!(!t2.deferred_empty(&sh2) && t2.entries(&sh2).unwrap().is_empty());
+    assert!(page_freelist_is_acyclic(&t2, &sh2));
 
-/// One key's free error must not keep the other keys in the batch from
-/// publishing their empty heads.
-#[test]
-fn extent_drop_all_one_free_error_still_commits_the_other_key() {
-    let dir = tmp();
-    let sh_a = script_hash(&[0x75]);
-    let sh_b = script_hash(&[0x76]);
-    let n = 300u64;
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    // 3. One key's free error still commits the other key in the batch.
+    let dir3 = tmp();
+    let (sh_a, sh_b) = (script_hash(&[0x75]), script_hash(&[0x76]));
+    let t3 = ScriptHashTable::create_tiny(&dir3).unwrap();
     let many_a: Vec<_> = (1..=n).map(|i| rec(sh_a, i, 0)).collect();
-    t.put_create_batch_append(&many_a).unwrap();
-    put_create(&t, rec(sh_b, 1, 0));
-    let fks_a: Vec<_> = (1..=n).map(Fk).collect();
-    t.unlink_creates_batch(&[(sh_a, fks_a), (sh_b, vec![Fk(1)])])
+    t3.put_create_batch_append(&many_a).unwrap();
+    put_create(&t3, rec(sh_b, 1, 0));
+    t3.unlink_creates_batch(&[(sh_a, fks), (sh_b, vec![Fk(1)])])
         .unwrap();
     ScriptHashTable::fail_next_deferred_free();
-    assert!(t.commit_deferred_empty_heads().is_err());
-    let a_waiting = t.deferred_empty(&sh_a);
-    let b_waiting = t.deferred_empty(&sh_b);
-    assert!(
-        a_waiting != b_waiting,
-        "one free error left both keys unpublished"
-    );
-    let (done, stuck) = if a_waiting {
-        (sh_b, sh_a)
-    } else {
-        (sh_a, sh_b)
-    };
-    assert!(t.entries(&done).unwrap().is_empty());
-    t.commit_deferred_empty_heads().unwrap();
-    assert!(!t.deferred_empty(&stuck));
-    assert!(t.entries(&stuck).unwrap().is_empty());
-    assert!(page_freelist_is_acyclic(&t, &sh_a));
+    assert!(t3.commit_deferred_empty_heads().is_err());
+    let (a_wait, b_wait) = (t3.deferred_empty(&sh_a), t3.deferred_empty(&sh_b));
+    assert_ne!(a_wait, b_wait, "one free error left both keys unpublished");
+    let (done, stuck) = if a_wait { (sh_b, sh_a) } else { (sh_a, sh_b) };
+    assert!(t3.entries(&done).unwrap().is_empty());
+    t3.commit_deferred_empty_heads().unwrap();
+    assert!(!t3.deferred_empty(&stuck) && t3.entries(&stuck).unwrap().is_empty());
+    assert!(page_freelist_is_acyclic(&t3, &sh_a));
 }
 
-/// A one-key unlink is refused while any empty head is still queued.
-/// Neither key is edited. The tip flush still publishes the waiting key.
+/// While an empty head is queued: a one-key unlink is refused without touching
+/// either key, and reopening before the tip flush preserves the creates.
 #[test]
-fn single_key_unlink_refuses_while_an_empty_head_is_queued() {
-    let dir = tmp();
-    let a = script_hash(&[0x81]);
-    let b = script_hash(&[0x82]);
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    put_create(&t, rec(a, 1, 0));
-    put_create(&t, rec(b, 2, 0));
-    t.unlink_creates_batch(&[(a, vec![Fk(1)])]).unwrap();
-    assert!(t.deferred_empty(&a));
-    assert_eq!(t.entries(&a).unwrap().len(), 1);
-    let err = t.unlink_creates(&b, &[Fk(2)]).unwrap_err();
-    assert!(
-        matches!(err, StoreError::Rejected(_)),
-        "a one-key unlink ran while an empty head was queued, got {err}"
-    );
-    assert!(
-        t.deferred_empty(&a),
-        "the refused call published the waiting empty head"
-    );
+fn extent_drop_all_unflushed_keep_and_single_key_reject() {
+    let dir1 = tmp();
+    let (a, b) = (script_hash(&[0x81]), script_hash(&[0x82]));
+    let t1 = ScriptHashTable::create_tiny(&dir1).unwrap();
+    put_create(&t1, rec(a, 1, 0));
+    put_create(&t1, rec(b, 2, 0));
+    t1.unlink_creates_batch(&[(a, vec![Fk(1)])]).unwrap();
+    assert!(t1.deferred_empty(&a) && t1.entries(&a).unwrap().len() == 1);
+    let err = t1.unlink_creates(&b, &[Fk(2)]).unwrap_err();
+    assert!(matches!(err, StoreError::Rejected(_)), "{err}");
+    assert!(t1.deferred_empty(&a));
     assert_eq!(
-        t.entries(&a).unwrap().len(),
-        1,
-        "the waiting key lost its creates before the tip flush"
+        (t1.entries(&a).unwrap().len(), t1.entries(&b).unwrap().len()),
+        (1, 1)
     );
-    assert_eq!(
-        t.entries(&b).unwrap().len(),
-        1,
-        "the refused call unlinked the key it was given"
-    );
-    t.commit_deferred_empty_heads().unwrap();
-    assert!(!t.deferred_empty(&a));
-    assert!(t.entries(&a).unwrap().is_empty());
-    assert_eq!(t.entries(&b).unwrap().len(), 1);
-}
+    t1.commit_deferred_empty_heads().unwrap();
+    assert!(!t1.deferred_empty(&a) && t1.entries(&a).unwrap().is_empty());
+    assert_eq!(t1.entries(&b).unwrap().len(), 1);
 
-/// A whole-extent unlink that has not reached the tip flush leaves the
-/// creates on disk. Open has no undo record to apply, and it must not
-/// invent an empty head.
-#[test]
-fn extent_drop_all_before_tip_flush_keeps_creates() {
-    let dir = tmp();
+    let dir2 = tmp();
     let sh = script_hash(&[0x71]);
     let n = 300u64;
     {
-        let t = ScriptHashTable::create_tiny(&dir).unwrap();
+        let t2 = ScriptHashTable::create_tiny(&dir2).unwrap();
         let many: Vec<_> = (1..=n).map(|i| rec(sh, i, 0)).collect();
-        t.put_create_batch_append(&many).unwrap();
+        t2.put_create_batch_append(&many).unwrap();
         assert!(matches!(
-            t.head_value(&sh).unwrap().unwrap(),
+            t2.head_value(&sh).unwrap().unwrap(),
             ShHeadValue::Extent { .. }
         ));
-        let fks: Vec<_> = (1..=n).map(Fk).collect();
-        t.unlink_creates_batch(&[(sh, fks)]).unwrap();
-        assert!(t.deferred_empty(&sh));
-        assert_eq!(
-            t.entries(&sh).unwrap().len(),
-            n as usize,
-            "the empty head is not durable before the tip flush"
-        );
+        t2.unlink_creates_batch(&[(sh, (1..=n).map(Fk).collect())])
+            .unwrap();
+        assert!(t2.deferred_empty(&sh) && t2.entries(&sh).unwrap().len() == n as usize);
     }
-    let t = ScriptHashTable::open_tiny(&dir).unwrap();
-    let got = t.entries(&sh).unwrap();
+    let t2 = ScriptHashTable::open_tiny(&dir2).unwrap();
+    let got = t2.entries(&sh).unwrap();
     assert_eq!(got.len(), n as usize);
-    assert_eq!(got.first().map(|e| e.0), Some(Fk(1)));
-    assert_eq!(got.last().map(|e| e.0), Some(Fk(n)));
+    assert_eq!(
+        (got.first().map(|e| e.0), got.last().map(|e| e.0)),
+        (Some(Fk(1)), Some(Fk(n)))
+    );
 }
 
 /// A torn tail on a sealed overflow file, and again after L1 promote.
@@ -2764,86 +2592,31 @@ fn extent_sealed_ovf_torn_tail_restores_on_open() {
     assert_eq!(got.last().map(|e| e.0), Some(Fk(n)));
 }
 
-/// Dropping a linked tail page finds the previous page by walking `next`.
+/// Removing a middle create roundtrips across reopen, and dropping a whole
+/// tail page stays readable for concurrent readers of the published head.
 #[test]
-fn extent_linked_tail_unlink_walks_to_the_extent() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let n = SH_PAGE_STREAM_MAX + SH_PAGE_EXTENT_STREAM_MAX - 1;
-    let mut sh = [0u8; 32];
-    sh[0] = 0x38;
-    let ents: Vec<_> = (1..=n as u64).map(Fk).collect();
-    let mut sh_gap = [0u8; 32];
-    sh_gap[0] = 0x38;
-    sh_gap[1] = 0x01;
-    let mut session = t.pack_shard_session(0).unwrap();
-    push_chain(&mut session, sh, &ents);
-    push_chain(&mut session, sh_gap, &[Fk(1), Fk(2)]);
-    seal_session(&t, 0, session);
-    let (base, last0, n0) = extent_meta(&t, &sh);
-    assert_eq!(n0, 2);
-    put_create(&t, rec(sh, n as u64 + 1, 0));
-    let (_, last1, _) = extent_meta(&t, &sh);
-    assert_ne!(last1, base + u64::from(n0 - 1) * SH_PAGE_SIZE as u64);
-    assert_ne!(last1, last0);
-    assert!(t.unlink_create(&sh, Fk(n as u64 + 1), 0).unwrap());
-    let got = t.entries(&sh).unwrap();
-    assert_eq!(got.len(), n);
-    assert_eq!(got.last().map(|e| e.0), Some(Fk(n as u64)));
-}
-
-/// A torn tail write rolls back to the pre-unlink page on open.
-#[test]
-fn extent_torn_tail_restores_on_open() {
-    let dir = tmp();
-    let n = (SH_PAGE_STREAM_MAX as u64).saturating_add(10);
-    let mut sh = [0u8; 32];
-    sh[0] = 0x33;
-    {
-        let t = ScriptHashTable::create_tiny(&dir).unwrap();
-        let ents: Vec<_> = (1..=n).map(Fk).collect();
-        let mut session = t.pack_shard_session(0).unwrap();
-        push_chain(&mut session, sh, &ents);
-        seal_session(&t, 0, session);
-        t.test_tear_extent_tail(&sh).unwrap();
-    }
-    let t = ScriptHashTable::open_tiny(&dir).unwrap();
-    let got = t.entries(&sh).unwrap();
-    assert_eq!(got.len(), n as usize);
-    assert_eq!(got.first().map(|e| e.0), Some(Fk(1)));
-    assert_eq!(got.last().map(|e| e.0), Some(Fk(n)));
-    assert!(
-        matches!(
-            t.head_value(&sh).unwrap().unwrap(),
-            ShHeadValue::Extent { .. }
-        ),
-        "open restores the head word, not the empty word written after the tear"
-    );
-}
-
-/// Removing a create that is not the tail still leaves a readable key.
-#[test]
-fn extent_middle_unlink_roundtrips() {
-    let dir = tmp();
+fn extent_middle_unlink_and_whole_page_drop_readable() {
     let n = (SH_PAGE_STREAM_MAX as u64).saturating_mul(2);
-    let mut sh = [0u8; 32];
-    sh[0] = 0x34;
-    {
-        let t = ScriptHashTable::create_tiny(&dir).unwrap();
-        let ents: Vec<_> = (1..=n).map(Fk).collect();
-        let mut session = t.pack_shard_session(0).unwrap();
-        push_chain(&mut session, sh, &ents);
-        seal_session(&t, 0, session);
-        assert!(t.unlink_create(&sh, Fk(10), 0).unwrap());
-        let got = t.entries(&sh).unwrap();
-        assert_eq!(got.len(), (n - 1) as usize);
-        assert!(got.iter().all(|e| e.0 != Fk(10)));
-        t.flush().unwrap();
-    }
+    let (dir, t, sh, _) = pack_single_extent(0x34, n);
+    assert!(t.unlink_create(&sh, Fk(10), 0).unwrap());
+    let got = t.entries(&sh).unwrap();
+    assert_eq!(got.len(), (n - 1) as usize);
+    assert!(got.iter().all(|e| e.0 != Fk(10)));
+    t.flush().unwrap();
+    drop(t);
     let t = ScriptHashTable::open_tiny(&dir).unwrap();
     let got = t.entries(&sh).unwrap();
     assert_eq!(got.len(), (n - 1) as usize);
     assert!(got.iter().all(|e| e.0 != Fk(10)));
+
+    let (_dir2, t2, sh2, _) = pack_single_extent(0x39, n);
+    t2.watch_readable_during_unlink(true);
+    assert!(t2.unlink_create(&sh2, Fk(n), 0).unwrap());
+    assert!(!t2.readable_broke());
+    t2.watch_readable_during_unlink(false);
+    let got2 = t2.entries(&sh2).unwrap();
+    assert_eq!(got2.len(), (n - 1) as usize);
+    assert_eq!(got2.last().map(|e| e.0), Some(Fk(n - 1)));
 }
 
 fn pack_single_extent(
@@ -2957,24 +2730,6 @@ fn extent_tail_append_validation_and_recount_neighborhood() {
     }
 }
 
-/// Dropping a whole tail page must not break a history read that still
-/// names the old head.
-#[test]
-fn extent_whole_page_drop_stays_readable() {
-    let n = (SH_PAGE_STREAM_MAX as u64).saturating_mul(2);
-    let (_dir, t, sh, _last) = pack_single_extent(0x39, n);
-    t.watch_readable_during_unlink(true);
-    assert!(t.unlink_create(&sh, Fk(n), 0).unwrap());
-    assert!(
-        !t.readable_broke(),
-        "a reader of the published head saw a broken extent"
-    );
-    t.watch_readable_during_unlink(false);
-    let got = t.entries(&sh).unwrap();
-    assert_eq!(got.len(), (n - 1) as usize);
-    assert_eq!(got.last().map(|e| e.0), Some(Fk(n - 1)));
-}
-
 /// A linked tail popped from the page freelist may sit below the extent.
 #[test]
 fn append_accepts_linked_tail_below_the_extent() {
@@ -3068,111 +2823,102 @@ fn extent_empty_page_unlink_neighborhood() {
     }
 }
 
-/// Two slab unlinks publish both heads, then free. Reopen sees both.
-#[test]
-fn unlink_batch_publishes_both_heads() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let a = script_hash(&[0x61]);
-    let b = script_hash(&[0x62]);
-    for i in 1..=3u64 {
-        put_create(&t, rec(a, i, i as u32));
-        put_create(&t, rec(b, i + 10, i as u32));
+struct DisarmPwrite(rbitcoin_store::io_handle::IoHandle);
+impl Drop for DisarmPwrite {
+    fn drop(&mut self) {
+        rbitcoin_store::io_handle::disarm_pwrite(self.0);
     }
-    t.unlink_creates_batch(&[(a, vec![Fk(2)]), (b, vec![Fk(12)])])
-        .unwrap();
-    assert_eq!(t.entries(&a).unwrap().len(), 2);
-    assert!(t.entries(&a).unwrap().iter().all(|e| e.0 != Fk(2)));
-    assert_eq!(t.entries(&b).unwrap().len(), 2);
-    assert!(t.entries(&b).unwrap().iter().all(|e| e.0 != Fk(12)));
-    t.flush().unwrap();
-    drop(t);
-    let t = ScriptHashTable::open_tiny(&dir).unwrap();
-    assert_eq!(t.entries(&a).unwrap().len(), 2);
-    assert_eq!(t.entries(&b).unwrap().len(), 2);
 }
 
-/// A batch that names one scripthash twice removes every fk it names.
-#[test]
-fn unlink_batch_merges_a_repeated_scripthash() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let a = script_hash(&[0x65]);
-    for i in 1..=3u64 {
-        put_create(&t, rec(a, i, i as u32));
-    }
-    t.unlink_creates_batch(&[(a, vec![Fk(1)]), (a, vec![Fk(2)])])
-        .unwrap();
-    let fks =
-        |t: &ScriptHashTable| -> Vec<Fk> { t.entries(&a).unwrap().iter().map(|e| e.0).collect() };
-    assert_eq!(fks(&t), vec![Fk(3)]);
-    t.flush().unwrap();
-    drop(t);
-    let t = ScriptHashTable::open_tiny(&dir).unwrap();
-    assert_eq!(fks(&t), vec![Fk(3)]);
+fn ingest_handle_and_ahead(
+    t: &ScriptHashTable,
+) -> (rbitcoin_store::io_handle::IoHandle, std::path::PathBuf) {
+    let g = t.ingest.lock().unwrap();
+    let head = g.as_ref().unwrap();
+    let path = head.file.path.clone();
+    let mut name = path.file_name().unwrap().to_os_string();
+    name.push(".ahead");
+    (head.file.io_handle(), path.parent().unwrap().join(name))
 }
 
-/// Two frees on one body take one device barrier, then one alloc header.
+/// Batch unlink publishes multiple heads across reopen, merges repeated keys,
+/// and shares one body barrier and one ingest-head barrier.
 #[test]
-fn unlink_batch_syncs_one_body_once() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let a = script_hash(&[0x63]);
-    let b = script_hash(&[0x64]);
+fn unlink_batch_publish_merge_and_single_sync_barriers() {
+    let dir1 = tmp();
+    let t1 = ScriptHashTable::create_tiny(&dir1).unwrap();
+    let (a, b, c) = (
+        script_hash(&[0x61]),
+        script_hash(&[0x62]),
+        script_hash(&[0x65]),
+    );
     for i in 1..=3u64 {
-        put_create(&t, rec(a, i, i as u32));
-        put_create(&t, rec(b, i + 10, i as u32));
+        put_create(&t1, rec(a, i, i as u32));
+        put_create(&t1, rec(b, i + 10, i as u32));
+        put_create(&t1, rec(c, i, i as u32));
     }
-    let handle = t.ovf_file().io_handle();
-    struct Disarm(rbitcoin_store::io_handle::IoHandle);
-    impl Drop for Disarm {
-        fn drop(&mut self) {
-            rbitcoin_store::io_handle::disarm_pwrite(self.0);
-        }
-    }
-    let _disarm = Disarm(handle);
-    // Header-drop, payload, then one free-list barrier for both keys. A
-    // fourth sync is the per-key loop.
-    rbitcoin_store::io_handle::arm_fail_sync_after(handle, 3, 1);
-    t.unlink_creates_batch(&[(a, vec![Fk(2)]), (b, vec![Fk(12)])])
-        .unwrap();
-    assert_eq!(t.entries(&a).unwrap().len(), 2);
-    assert_eq!(t.entries(&b).unwrap().len(), 2);
-}
+    t1.unlink_creates_batch(&[
+        (a, vec![Fk(2)]),
+        (b, vec![Fk(12)]),
+        (c, vec![Fk(1)]),
+        (c, vec![Fk(2)]),
+    ])
+    .unwrap();
+    assert_eq!(t1.entries(&a).unwrap().len(), 2);
+    assert!(t1.entries(&a).unwrap().iter().all(|e| e.0 != Fk(2)));
+    assert_eq!(t1.entries(&b).unwrap().len(), 2);
+    assert!(t1.entries(&b).unwrap().iter().all(|e| e.0 != Fk(12)));
+    assert_eq!(create_fks(&t1, &c), vec![3]);
+    t1.flush().unwrap();
+    drop(t1);
+    let t1 = ScriptHashTable::open_tiny(&dir1).unwrap();
+    assert_eq!(
+        (t1.entries(&a).unwrap().len(), t1.entries(&b).unwrap().len()),
+        (2, 2)
+    );
+    assert_eq!(create_fks(&t1, &c), vec![3]);
 
-/// Two ingest-head rewrites share one page image. The batch syncs the head
-/// once, as the body barrier, and leaves no sidecar. A second sync fails.
-#[test]
-fn unlink_batch_syncs_the_ingest_head_once() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let a = script_hash(&[0x65]);
-    let b = script_hash(&[0x66]);
+    // Two frees on one body take one device barrier, then one alloc header.
+    let dir2 = tmp();
+    let t2 = ScriptHashTable::create_tiny(&dir2).unwrap();
+    let (a2, b2) = (script_hash(&[0x63]), script_hash(&[0x64]));
     for i in 1..=3u64 {
-        put_create(&t, rec(a, i, i as u32));
-        put_create(&t, rec(b, i + 10, i as u32));
+        put_create(&t2, rec(a2, i, i as u32));
+        put_create(&t2, rec(b2, i + 10, i as u32));
     }
-    let (handle, ahead) = {
-        let g = t.ingest.lock().unwrap();
-        let head = g.as_ref().unwrap();
-        let path = head.file.path.clone();
-        let mut name = path.file_name().unwrap().to_os_string();
-        name.push(".ahead");
-        let ahead = path.parent().unwrap().join(name);
-        (head.file.io_handle(), ahead)
-    };
-    struct Disarm(rbitcoin_store::io_handle::IoHandle);
-    impl Drop for Disarm {
-        fn drop(&mut self) {
-            rbitcoin_store::io_handle::disarm_pwrite(self.0);
-        }
-    }
-    let _disarm = Disarm(handle);
-    rbitcoin_store::io_handle::arm_fail_sync_after(handle, 1, 1);
-    t.unlink_creates_batch(&[(a, vec![Fk(2)]), (b, vec![Fk(12)])])
+    let body_h = t2.ovf_file().io_handle();
+    let _disarm_body = DisarmPwrite(body_h);
+    rbitcoin_store::io_handle::arm_fail_sync_after(body_h, 3, 1);
+    t2.unlink_creates_batch(&[(a2, vec![Fk(2)]), (b2, vec![Fk(12)])])
         .unwrap();
-    assert_eq!(t.entries(&a).unwrap().len(), 2);
-    assert_eq!(t.entries(&b).unwrap().len(), 2);
+    assert_eq!(
+        (
+            t2.entries(&a2).unwrap().len(),
+            t2.entries(&b2).unwrap().len()
+        ),
+        (2, 2)
+    );
+
+    // Two ingest-head rewrites share one head barrier and leave no `.ahead`.
+    let dir3 = tmp();
+    let t3 = ScriptHashTable::create_tiny(&dir3).unwrap();
+    let (a3, b3) = (script_hash(&[0x65]), script_hash(&[0x66]));
+    for i in 1..=3u64 {
+        put_create(&t3, rec(a3, i, i as u32));
+        put_create(&t3, rec(b3, i + 10, i as u32));
+    }
+    let (head_h, ahead) = ingest_handle_and_ahead(&t3);
+    let _disarm_head = DisarmPwrite(head_h);
+    rbitcoin_store::io_handle::arm_fail_sync_after(head_h, 1, 1);
+    t3.unlink_creates_batch(&[(a3, vec![Fk(2)]), (b3, vec![Fk(12)])])
+        .unwrap();
+    assert_eq!(
+        (
+            t3.entries(&a3).unwrap().len(),
+            t3.entries(&b3).unwrap().len()
+        ),
+        (2, 2)
+    );
     assert!(!ahead.exists(), "ingest ahead sidecar still present");
 }
 
@@ -3181,8 +2927,7 @@ fn unlink_batch_syncs_the_ingest_head_once() {
 fn drop_ingest_covered_by_packed_main_syncs_the_head_once() {
     let dir = tmp();
     let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let a = script_hash(&[0x21]);
-    let b = script_hash(&[0x22]);
+    let (a, b) = (script_hash(&[0x21]), script_hash(&[0x22]));
     let mut session = t.pack_shard_session(0).unwrap();
     push_chain(&mut session, a, &[Fk(1)]);
     push_chain(&mut session, b, &[Fk(2)]);
@@ -3194,41 +2939,13 @@ fn drop_ingest_covered_by_packed_main_syncs_the_head_once() {
         head.insert(&a, &ShHeadValue::inline_one(Fk(11))).unwrap();
         head.insert(&b, &ShHeadValue::inline_one(Fk(12))).unwrap();
     }
-    let (handle, ahead) = {
-        let g = t.ingest.lock().unwrap();
-        let head = g.as_ref().unwrap();
-        let path = head.file.path.clone();
-        let mut name = path.file_name().unwrap().to_os_string();
-        name.push(".ahead");
-        (head.file.io_handle(), path.parent().unwrap().join(name))
-    };
-    struct Disarm(rbitcoin_store::io_handle::IoHandle);
-    impl Drop for Disarm {
-        fn drop(&mut self) {
-            rbitcoin_store::io_handle::disarm_pwrite(self.0);
-        }
-    }
-    let _disarm = Disarm(handle);
+    let (handle, ahead) = ingest_handle_and_ahead(&t);
+    let _disarm = DisarmPwrite(handle);
     rbitcoin_store::io_handle::arm_fail_sync_after(handle, 1, 1);
     t.drop_ingest_covered_by_packed_main(0).unwrap();
-    assert!(t
-        .ingest
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .get(&a)
-        .unwrap()
-        .is_none());
-    assert!(t
-        .ingest
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .get(&b)
-        .unwrap()
-        .is_none());
+    let g = t.ingest.lock().unwrap();
+    let head = g.as_ref().unwrap();
+    assert!(head.get(&a).unwrap().is_none() && head.get(&b).unwrap().is_none());
     assert!(!ahead.exists(), "ingest ahead sidecar still present");
 }
 
@@ -3904,156 +3621,140 @@ fn unsorted_pack_skips_one_fk_fuse_fp_and_rewrites_multi() {
 }
 
 #[test]
-fn unsorted_combined_skips_collect_when_done_and_resumes_unsealed() {
-    {
-        let dir = tmp();
-        let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
-        let n_shards = 4usize;
-        let mut keys = Vec::new();
-        for shard in 0..n_shards {
-            let script = script_for_prefix_shard(shard, n_shards);
-            keys.push(script_hash(&script));
-            let mut txid = [0u8; 32];
-            txid[0] = shard as u8;
-            s.put_tx_full_batch_indexed(&[class_a_coinbase(txid, script)], true)
-                .unwrap();
-        }
-        let sh_dir = dir.join("sh4");
-        std::fs::create_dir_all(&sh_dir).unwrap();
-        let table = four_shard_dir_table(&sh_dir);
-        let udir = sh_dir.join(UNSORTED_SHARD_DIR);
-        rbitcoin_store::scripthash_materialize::collect_unsorted_covering_txs(
-            &s.txs, &table, &udir, n_shards, 1, false, None,
-        )
+fn unsorted_collect_done_cancel_append_and_combined_resume() {
+    // 1. Cancel before collect writes no DONE.keys.
+    let dir_c = tmp();
+    let sc = rbitcoin_store::Store::create_tiny(&dir_c).unwrap();
+    sc.put_tx_full_batch_indexed(&[class_a_coinbase([1u8; 32], vec![0x51])], true)
         .unwrap();
-        materialize_sh_from_unsorted_from_txs(&table, &s.txs, &udir, 1, 1, None).unwrap();
-        assert!(table.unsealed_main_shards().is_empty());
-        let again = materialize_sh_from_unsorted(&table, &udir, 2, None).unwrap();
-        assert_eq!(again.creates, 4);
-        for k in &keys {
-            assert_eq!(table.entries(k).unwrap().len(), 1);
-        }
-    }
-}
+    let cancel = AtomicBool::new(true);
+    let err =
+        rbitcoin_store::materialize_sh_unsorted_from_class_a(&sc, 1, 1, Some(&cancel)).unwrap_err();
+    assert!(matches!(err, StoreError::Cancelled(_)), "{err}");
+    let udir_c = rbitcoin_store::unsorted_shard_dir(sc.path());
+    assert!(unsorted_done_last_fk(&udir_c, sc.scripthash.head_shard_count()).is_none());
+    assert!(!udir_c.join("DONE.keys").is_file());
 
-#[test]
-fn unsorted_cancel_before_collect_is_cancelled() {
-    {
-        let dir = tmp();
-        let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
-        s.put_tx_full_batch_indexed(&[class_a_coinbase([1u8; 32], vec![0x51])], true)
+    // 2. DONE.keys records Class A last_fk; growing Class A recollects before pack.
+    let dir_d = tmp();
+    let sd = rbitcoin_store::Store::create_tiny(&dir_d).unwrap();
+    sd.put_tx_full_batch_indexed(&[class_a_coinbase([1u8; 32], vec![0x51])], true)
+        .unwrap();
+    let n_shards = sd.scripthash.head_shard_count();
+    let udir_d = rbitcoin_store::unsorted_shard_dir(sd.path());
+    let out =
+        rbitcoin_store::collect_unsorted_shard_files(&sd, &udir_d, n_shards, 1, None).unwrap();
+    assert!(udir_d.join("DONE.keys").is_file());
+    assert_eq!(out.last_fk, sd.txs.count());
+    assert_eq!(
+        unsorted_done_last_fk(&udir_d, n_shards),
+        Some(sd.txs.count())
+    );
+    sd.put_tx_full_batch_indexed(&[class_a_coinbase([2u8; 32], vec![0x52])], true)
+        .unwrap();
+    assert!(sd.txs.count() > out.last_fk);
+    let mat = rbitcoin_store::materialize_sh_unsorted_from_class_a(&sd, 1, 1, None).unwrap();
+    assert!(mat.creates >= 2);
+    assert_eq!(
+        sd.scripthash.entries(&script_hash(&[0x51])).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        sd.scripthash.entries(&script_hash(&[0x52])).unwrap().len(),
+        1
+    );
+
+    // 3. Combined resume finishes 4 shards and a repeated pack returns the 4 creates.
+    let dir4 = tmp();
+    let s4 = rbitcoin_store::Store::create_tiny(&dir4).unwrap();
+    let mut keys = Vec::new();
+    for shard in 0..4usize {
+        let script = script_for_prefix_shard(shard, 4);
+        keys.push(script_hash(&script));
+        let mut txid = [0u8; 32];
+        txid[0] = shard as u8;
+        s4.put_tx_full_batch_indexed(&[class_a_coinbase(txid, script)], true)
             .unwrap();
-        let cancel = AtomicBool::new(true);
-        let err = rbitcoin_store::materialize_sh_unsorted_from_class_a(&s, 1, 1, Some(&cancel))
-            .unwrap_err();
-        assert!(
-            matches!(err, StoreError::Cancelled(_)),
-            "expected Cancelled, got {err}"
-        );
-        let udir = rbitcoin_store::unsorted_shard_dir(s.path());
-        assert!(
-            unsorted_done_last_fk(&udir, s.scripthash.head_shard_count()).is_none(),
-            "cancel must not write DONE.keys"
-        );
-        assert!(!udir.join("DONE.keys").is_file());
+    }
+    let sh_dir = dir4.join("sh4");
+    std::fs::create_dir_all(&sh_dir).unwrap();
+    let table = four_shard_dir_table(&sh_dir);
+    let udir = sh_dir.join(UNSORTED_SHARD_DIR);
+    collect_unsorted_covering_txs(&s4.txs, &table, &udir, 4, 1, false, None).unwrap();
+    materialize_sh_from_unsorted_from_txs(&table, &s4.txs, &udir, 1, 1, None).unwrap();
+    assert!(table.unsealed_main_shards().is_empty());
+    let again = materialize_sh_from_unsorted(&table, &udir, 2, None).unwrap();
+    assert_eq!(again.creates, 4);
+    for k in &keys {
+        assert_eq!(table.entries(k).unwrap().len(), 1);
     }
 }
 
 #[test]
-fn pass1_mphf_is_not_a_durable_head_on_reopen() {
-    let dir = tmp();
-    let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
+fn pass1_mphf_reopen_lying_hwm_and_ingest_append() {
     let script = vec![0x51];
-    s.put_tx_full_batch_indexed(&[class_a_coinbase([1u8; 32], script.clone())], true)
-        .unwrap();
-    s.put_tx_full_batch_indexed(&[class_a_coinbase([2u8; 32], script.clone())], true)
-        .unwrap();
-    let n_shards = s.scripthash.head_shard_count();
-    let udir = rbitcoin_store::unsorted_shard_dir(s.path());
-    rbitcoin_store::collect_unsorted_shard_files(&s, &udir, n_shards, 1, None).unwrap();
-    assert!(udir.join("DONE.keys").is_file());
-    assert!(!udir.join("DONE.post").is_file());
-    drop(s);
-    let s = rbitcoin_store::Store::open_tiny(&dir).unwrap();
-    assert!(
-        !s.scripthash.has_durable_index(),
-        "pass-1 mphf is not a durable head"
-    );
-    assert!(
-        !s.scripthash.unsealed_main_shards().is_empty(),
-        "pass-1 mphf must stay unsealed until pack"
-    );
-    rbitcoin_store::materialize_sh_unsorted_from_class_a(&s, 1, 1, None).unwrap();
     let sh = script_hash(&script);
-    let mut fks: Vec<u64> = s
-        .scripthash
-        .entries(&sh)
-        .unwrap()
-        .into_iter()
-        .map(|e| e.0 .0)
-        .collect();
-    fks.sort_unstable();
-    assert_eq!(fks, vec![1, 2]);
-    assert!(s.scripthash.has_durable_index());
-    let base = sorted_main_shard_path(s.path(), 0, s.scripthash.head_shard_count());
+    let sorted_fks = |s: &rbitcoin_store::Store| {
+        let mut fks: Vec<u64> = s
+            .scripthash
+            .entries(&sh)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.0 .0)
+            .collect();
+        fks.sort_unstable();
+        fks
+    };
+    let seed_pass1 = |dir: &std::path::Path| {
+        let s = rbitcoin_store::Store::create_tiny(dir).unwrap();
+        s.put_tx_full_batch_indexed(&[class_a_coinbase([1u8; 32], script.clone())], true)
+            .unwrap();
+        s.put_tx_full_batch_indexed(&[class_a_coinbase([2u8; 32], script.clone())], true)
+            .unwrap();
+        let n_shards = s.scripthash.head_shard_count();
+        let udir = rbitcoin_store::unsorted_shard_dir(s.path());
+        rbitcoin_store::collect_unsorted_shard_files(&s, &udir, n_shards, 1, None).unwrap();
+        (s, udir)
+    };
+
+    // 1. Pass-1 MPHF stays unsealed across reopen; pass 2 completes and second run is no-op.
+    let dir1 = tmp();
+    let (s1, udir1) = seed_pass1(dir1.path());
+    assert!(udir1.join("DONE.keys").is_file() && !udir1.join("DONE.post").is_file());
+    drop(s1);
+    let s1 = rbitcoin_store::Store::open_tiny(&dir1).unwrap();
+    assert!(!s1.scripthash.has_durable_index());
+    assert!(!s1.scripthash.unsealed_main_shards().is_empty());
+    rbitcoin_store::materialize_sh_unsorted_from_class_a(&s1, 1, 1, None).unwrap();
+    assert_eq!(sorted_fks(&s1), vec![1, 2]);
+    assert!(s1.scripthash.has_durable_index());
+    let base = sorted_main_shard_path(s1.path(), 0, s1.scripthash.head_shard_count());
     assert!(shard_pack_mark_path(&base).is_file());
-    let again = rbitcoin_store::materialize_sh_unsorted_from_class_a(&s, 1, 1, None).unwrap();
-    assert_eq!(again.keys, 0, "packed head must not collect again");
-}
+    assert_eq!(
+        rbitcoin_store::materialize_sh_unsorted_from_class_a(&s1, 1, 1, None)
+            .unwrap()
+            .keys,
+        0
+    );
 
-#[test]
-fn pass1_lying_include_hwm_still_resumes_pass2() {
-    let dir = tmp();
-    let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
-    let script = vec![0x51];
-    s.put_tx_full_batch_indexed(&[class_a_coinbase([1u8; 32], script.clone())], true)
-        .unwrap();
-    s.put_tx_full_batch_indexed(&[class_a_coinbase([2u8; 32], script.clone())], true)
-        .unwrap();
-    let n_shards = s.scripthash.head_shard_count();
-    let udir = rbitcoin_store::unsorted_shard_dir(s.path());
-    rbitcoin_store::collect_unsorted_shard_files(&s, &udir, n_shards, 1, None).unwrap();
-    store_include_hwm(s.path(), 99).unwrap();
-    drop(s);
-    let s = rbitcoin_store::Store::open_tiny(&dir).unwrap();
-    assert!(!s.scripthash.has_durable_index());
-    assert_eq!(s.scripthash.include_hwm(), 99);
-    rbitcoin_store::materialize_sh_unsorted_from_class_a(&s, 1, 1, None).unwrap();
-    let mut fks: Vec<u64> = s
-        .scripthash
-        .entries(&script_hash(&script))
-        .unwrap()
-        .into_iter()
-        .map(|e| e.0 .0)
-        .collect();
-    fks.sort_unstable();
-    assert_eq!(fks, vec![1, 2]);
-}
+    // 2. Lying include_hwm still resumes pass 2 on reopen.
+    let dir2 = tmp();
+    let (s2, _) = seed_pass1(dir2.path());
+    store_include_hwm(s2.path(), 99).unwrap();
+    drop(s2);
+    let s2 = rbitcoin_store::Store::open_tiny(&dir2).unwrap();
+    assert!(!s2.scripthash.has_durable_index() && s2.scripthash.include_hwm() == 99);
+    rbitcoin_store::materialize_sh_unsorted_from_class_a(&s2, 1, 1, None).unwrap();
+    assert_eq!(sorted_fks(&s2), vec![1, 2]);
 
-#[test]
-fn pass1_ingest_append_does_not_hide_packed_history() {
-    let dir = tmp();
-    let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
-    let script = vec![0x51];
-    s.put_tx_full_batch_indexed(&[class_a_coinbase([1u8; 32], script.clone())], true)
+    // 3. Ingest append after pass 1 does not hide packed history.
+    let dir3 = tmp();
+    let (s3, _) = seed_pass1(dir3.path());
+    s3.scripthash
+        .put_create_batch_append(&[ScriptHashRecord::from_fk(sh, Fk(2))])
         .unwrap();
-    s.put_tx_full_batch_indexed(&[class_a_coinbase([2u8; 32], script.clone())], true)
-        .unwrap();
-    let n_shards = s.scripthash.head_shard_count();
-    let udir = rbitcoin_store::unsorted_shard_dir(s.path());
-    rbitcoin_store::collect_unsorted_shard_files(&s, &udir, n_shards, 1, None).unwrap();
-    let rec = ScriptHashRecord::from_fk(script_hash(&script), Fk(2));
-    s.scripthash.put_create_batch_append(&[rec]).unwrap();
-    rbitcoin_store::materialize_sh_unsorted_from_class_a(&s, 1, 1, None).unwrap();
-    let mut fks: Vec<u64> = s
-        .scripthash
-        .entries(&script_hash(&script))
-        .unwrap()
-        .into_iter()
-        .map(|e| e.0 .0)
-        .collect();
-    fks.sort_unstable();
-    assert_eq!(fks, vec![1, 2]);
+    rbitcoin_store::materialize_sh_unsorted_from_class_a(&s3, 1, 1, None).unwrap();
+    assert_eq!(sorted_fks(&s3), vec![1, 2]);
 }
 
 #[test]
@@ -4173,54 +3874,6 @@ fn packed_subset_reopen_packs_the_rest_once() {
     }
 }
 
-#[test]
-fn unsorted_done_records_class_a_last_fk() {
-    {
-        let dir = tmp();
-        let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
-        s.put_tx_full_batch_indexed(&[class_a_coinbase([1u8; 32], vec![0x51])], true)
-            .unwrap();
-        let n_shards = s.scripthash.head_shard_count();
-        let udir = rbitcoin_store::unsorted_shard_dir(s.path());
-        let out =
-            rbitcoin_store::collect_unsorted_shard_files(&s, &udir, n_shards, 1, None).unwrap();
-        assert!(udir.join("DONE.keys").is_file());
-        assert_eq!(out.last_fk, s.txs.count());
-        assert_eq!(
-            rbitcoin_store::unsorted_done_last_fk(&udir, n_shards),
-            Some(s.txs.count())
-        );
-    }
-}
-
-#[test]
-fn unsorted_materialize_appends_when_done_lags_and_no_shards() {
-    {
-        let dir = tmp();
-        let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
-        s.put_tx_full_batch_indexed(&[class_a_coinbase([1u8; 32], vec![0x51])], true)
-            .unwrap();
-        let n_shards = s.scripthash.head_shard_count();
-        let udir = rbitcoin_store::unsorted_shard_dir(s.path());
-        rbitcoin_store::collect_unsorted_shard_files(&s, &udir, n_shards, 1, None).unwrap();
-        let done_last = rbitcoin_store::unsorted_done_last_fk(&udir, n_shards).unwrap();
-        s.put_tx_full_batch_indexed(&[class_a_coinbase([2u8; 32], vec![0x52])], true)
-            .unwrap();
-        assert!(s.txs.count() > done_last);
-        let mat = rbitcoin_store::materialize_sh_unsorted_from_class_a(&s, 1, 1, None).unwrap();
-        assert!(mat.creates >= 2);
-        assert_eq!(
-            s.scripthash.entries(&script_hash(&[0x51])).unwrap().len(),
-            1
-        );
-        assert_eq!(
-            s.scripthash.entries(&script_hash(&[0x52])).unwrap().len(),
-            1,
-            "Class A grown after DONE.keys must be recollected before pack"
-        );
-    }
-}
-
 /// `(stage, done, total)` of the stages that ended on this thread since
 /// `capture_finished(true)`; turns capture off. Other tests in the binary
 /// build concurrently under the same stage names.
@@ -4233,124 +3886,86 @@ fn finished_here() -> Vec<(&'static str, u64, u64)> {
     fin
 }
 
-/// Each pass of the unsorted build reports through the live progress
-/// registry and ends at its total.
+/// Unsorted build reports every pass, parallel merge/pack count every shard,
+/// and resumed pack/merge seed progress from already-done shards.
 #[test]
-fn unsorted_build_reports_each_pass_to_progress() {
-    let dir = tmp();
-    let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
+fn unsorted_progress_passes_parallel_and_resume_frames() {
+    let dir1 = tmp();
+    let s1 = rbitcoin_store::Store::create_tiny(&dir1).unwrap();
     for i in 0..8u8 {
-        s.put_tx_full_batch_indexed(&[class_a_coinbase([i + 1; 32], vec![0x51 + i])], true)
+        s1.put_tx_full_batch_indexed(&[class_a_coinbase([i + 1; 32], vec![0x51 + i])], true)
             .unwrap();
     }
     rbitcoin_log::progress::capture_finished(true);
-    rbitcoin_store::materialize_sh_unsorted_from_class_a(&s, 2, 2, None).unwrap();
-    let mine = finished_here();
-    let stages: Vec<_> = mine.iter().map(|p| p.0).collect();
+    rbitcoin_store::materialize_sh_unsorted_from_class_a(&s1, 2, 2, None).unwrap();
+    let mine1 = finished_here();
+    let stages: Vec<_> = mine1.iter().map(|p| p.0).collect();
     for stage in [
         "scripthash keys collect",
         "scripthash keys merge",
         "scripthash postings collect",
         "scripthash pack",
     ] {
-        assert!(stages.contains(&stage), "{stage}: {mine:?}");
+        assert!(stages.contains(&stage), "{stage}: {mine1:?}");
     }
-    assert!(
-        mine.iter()
-            .all(|&(_, done, total)| total > 0 && done == total),
-        "{mine:?}"
-    );
-}
+    assert!(mine1.iter().all(|&(_, d, t)| t > 0 && d == t), "{mine1:?}");
 
-/// Parallel merge and pack workers report each shard: four head shards, two
-/// workers, every shard counted.
-#[test]
-fn unsorted_parallel_passes_count_every_shard() {
-    let dir = tmp();
-    let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
-    let n_shards = 4usize;
-    for shard in 0..n_shards {
-        let script = script_for_prefix_shard(shard, n_shards);
-        let mut txid = [0u8; 32];
-        txid[0] = shard as u8;
-        s.put_tx_full_batch_indexed(&[class_a_coinbase(txid, script)], true)
-            .unwrap();
-    }
-    let sh_dir = dir.join("sh4");
-    std::fs::create_dir_all(&sh_dir).unwrap();
-    let table = four_shard_dir_table(&sh_dir);
-    let udir = sh_dir.join(UNSORTED_SHARD_DIR);
+    let seed_four = |dir: &std::path::Path| {
+        let s = rbitcoin_store::Store::create_tiny(dir).unwrap();
+        for shard in 0..4usize {
+            let script = script_for_prefix_shard(shard, 4);
+            let mut txid = [0u8; 32];
+            txid[0] = shard as u8;
+            s.put_tx_full_batch_indexed(&[class_a_coinbase(txid, script)], true)
+                .unwrap();
+        }
+        let sh_dir = dir.join("sh4");
+        std::fs::create_dir_all(&sh_dir).unwrap();
+        let table = four_shard_dir_table(&sh_dir);
+        let udir = sh_dir.join(UNSORTED_SHARD_DIR);
+        (s, table, udir)
+    };
+
+    // Parallel merge + pack count every shard.
+    let dir2 = tmp();
+    let (s2, table2, udir2) = seed_four(dir2.path());
     rbitcoin_log::progress::capture_finished(true);
-    rbitcoin_store::scripthash_materialize::collect_unsorted_covering_txs(
-        &s.txs, &table, &udir, n_shards, 2, false, None,
-    )
-    .unwrap();
-    materialize_sh_from_unsorted_from_txs(&table, &s.txs, &udir, 2, 2, None).unwrap();
-    assert!(table.unsealed_main_shards().is_empty());
-    let mine = finished_here();
+    collect_unsorted_covering_txs(&s2.txs, &table2, &udir2, 4, 2, false, None).unwrap();
+    materialize_sh_from_unsorted_from_txs(&table2, &s2.txs, &udir2, 2, 2, None).unwrap();
+    assert!(table2.unsealed_main_shards().is_empty());
+    let mine2 = finished_here();
     for stage in ["scripthash keys merge", "scripthash pack"] {
-        assert!(mine.iter().any(|p| p.0 == stage), "{stage}: {mine:?}");
+        assert!(mine2.iter().any(|p| p.0 == stage), "{stage}: {mine2:?}");
     }
-    assert!(
-        mine.iter()
-            .all(|&(_, done, total)| total > 0 && done == total),
-        "{mine:?}"
-    );
-}
+    assert!(mine2.iter().all(|&(_, d, t)| t > 0 && d == t), "{mine2:?}");
 
-/// A resumed pack starts at the shards already published, so `/progress`
-/// does not drop to 0% after a restart. Cancel before the first new shard
-/// leaves only that seed.
-#[test]
-fn unsorted_pack_resume_starts_at_published_shards() {
-    let dir = tmp();
-    let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
-    let n_shards = 4usize;
-    for shard in 0..n_shards {
-        let script = script_for_prefix_shard(shard, n_shards);
-        let mut txid = [0u8; 32];
-        txid[0] = shard as u8;
-        s.put_tx_full_batch_indexed(&[class_a_coinbase(txid, script)], true)
-            .unwrap();
-    }
-    let sh_dir = dir.join("sh4");
-    std::fs::create_dir_all(&sh_dir).unwrap();
-    let table = four_shard_dir_table(&sh_dir);
-    let udir = sh_dir.join(UNSORTED_SHARD_DIR);
-    rbitcoin_store::scripthash_materialize::collect_unsorted_covering_txs(
-        &s.txs, &table, &udir, n_shards, 1, false, None,
-    )
-    .unwrap();
-    seal_mphf_from_keys(&table, &udir, n_shards, None).unwrap();
-    pack_one_extract_shard(&table, &udir, 0).unwrap();
-    assert_eq!(table.unsealed_main_shards().len(), 3);
+    // Resumed pack starts at already-published shards.
+    let dir3 = tmp();
+    let (s3, table3, udir3) = seed_four(dir3.path());
+    collect_unsorted_covering_txs(&s3.txs, &table3, &udir3, 4, 1, false, None).unwrap();
+    seal_mphf_from_keys(&table3, &udir3, 4, None).unwrap();
+    pack_one_extract_shard(&table3, &udir3, 0).unwrap();
+    assert_eq!(table3.unsealed_main_shards().len(), 3);
     let cancel = AtomicBool::new(true);
     rbitcoin_log::progress::capture_finished(true);
-    let err = materialize_sh_from_unsorted(&table, &udir, 1, Some(&cancel)).unwrap_err();
-    let mine = finished_here();
+    let err = materialize_sh_from_unsorted(&table3, &udir3, 1, Some(&cancel)).unwrap_err();
+    let mine3 = finished_here();
     assert!(matches!(err, StoreError::Cancelled(_)), "{err}");
-    assert_eq!(mine, [("scripthash pack", 1, 4)]);
-}
+    assert_eq!(mine3, [("scripthash pack", 1, 4)]);
 
-/// The keys merge from surviving key files counts in the fresh merge's frame:
-/// shards with nothing to merge are done from the start, the rest as each
-/// seals. Shard 0 has no key file here.
-#[test]
-fn keys_merge_resume_starts_at_shards_needing_no_merge() {
-    let dir = tmp();
-    let sh_dir = dir.join("sh4");
-    std::fs::create_dir_all(&sh_dir).unwrap();
-    let table = four_shard_dir_table(&sh_dir);
-    let n_shards = 4usize;
-    let udir = sh_dir.join(UNSORTED_SHARD_DIR);
-    std::fs::create_dir_all(udir.join("keys")).unwrap();
+    // Keys merge resume counts shards with no key file from the start.
+    let dir4 = tmp();
+    let sh4 = dir4.join("sh4");
+    std::fs::create_dir_all(&sh4).unwrap();
+    let table4 = four_shard_dir_table(&sh4);
+    let udir4 = sh4.join(UNSORTED_SHARD_DIR);
+    std::fs::create_dir_all(udir4.join("keys")).unwrap();
     for shard in [1usize, 2, 3] {
-        write_keys_spill_entries(&udir, shard, 0, &[]).unwrap();
+        write_keys_spill_entries(&udir4, shard, 0, &[]).unwrap();
     }
     rbitcoin_log::progress::capture_finished(true);
-    seal_mphf_from_keys(&table, &udir, n_shards, None).unwrap();
-    let mine = finished_here();
-    assert_eq!(mine, [("scripthash keys merge", 4, 4)]);
+    seal_mphf_from_keys(&table4, &udir4, 4, None).unwrap();
+    assert_eq!(finished_here(), [("scripthash keys merge", 4, 4)]);
 }
 
 #[test]
@@ -4704,98 +4319,72 @@ fn dirty_mark_append_and_unlink_lifecycle() {
     assert!(!marker.exists());
 }
 
-/// First bulk fill into an empty ingest syncs the head before dropping the mark;
-/// when that sync fails, the mark stays both immediately and after a later flush.
+/// Dirty-mark fault contracts: failed first-ingest sync holds the mark across
+/// flush; a failed seed read leaves no mark; a failed stage after allocator move
+/// holds the mark across subsequent append and flush.
 #[cfg(debug_assertions)]
 #[test]
-fn dirty_mark_failed_first_ingest_sync_persists_across_flush() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+fn dirty_mark_ingest_sync_seed_and_stage_failure_contracts() {
+    use rbitcoin_store::scripthash_head::SLOTS_PER_CHUNK;
+    use rbitcoin_store::scripthash_layout::SH_HEAD_SLOT_SIZE;
+
+    // 1. Failed first ingest sync keeps the dirty mark across flush.
+    let dir1 = tmp();
+    let t1 = ScriptHashTable::create_tiny(&dir1).unwrap();
     let head = rbitcoin_store::scripthash_head::ScriptHashHead::create_with_slots(
-        ingest_path(&dir),
+        ingest_path(&dir1),
         ingest_oa_slots(HeadScale::Tiny),
     )
     .unwrap();
     let handle = head.file.io_handle();
-    *t.ingest.lock().unwrap() = Some(head);
+    *t1.ingest.lock().unwrap() = Some(head);
     rbitcoin_store::io_handle::arm_fail_sync(handle, 1);
-    let err = t
+    let err = t1
         .put_create_batch_append(&[rec(script_hash(&[0x62]), 1, 0)])
         .expect_err("the new ingest head was not synced");
     rbitcoin_store::io_handle::disarm_sync(handle);
     assert!(matches!(err, StoreError::Io { .. }), "{err}");
-    assert!(
-        dir.join(SH_DIRTY_NAME).exists(),
-        "a failed ingest sync dropped the mark"
-    );
-    t.flush().unwrap();
-    assert!(
-        dir.join(SH_DIRTY_NAME).exists(),
-        "a flush after a failed publish unlinked the mark"
-    );
-}
+    assert!(dir1.join(SH_DIRTY_NAME).exists());
+    t1.flush().unwrap();
+    assert!(dir1.join(SH_DIRTY_NAME).exists());
 
-/// Sorting and seeding read the old index. A failed read writes nothing, so
-/// it must not leave a mark that would rebuild a commit that never started.
-#[cfg(debug_assertions)]
-#[test]
-fn a_failed_seed_does_not_mark_the_index() {
-    use rbitcoin_store::scripthash_head::SLOTS_PER_CHUNK;
-    use rbitcoin_store::scripthash_layout::SH_HEAD_SLOT_SIZE;
-    let dir = tmp();
-    let sh = script_hash(&[0x5f]);
-    let marker = dir.join(SH_DIRTY_NAME);
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    t.put_create_batch_append(&[rec(sh, 1, 0)]).unwrap();
-    t.flush().unwrap();
-    assert!(!marker.exists());
+    // 2. Failed seed read writes nothing and leaves no mark.
+    let dir2 = tmp();
+    let sh2 = script_hash(&[0x5f]);
+    let marker2 = dir2.join(SH_DIRTY_NAME);
+    let t2 = ScriptHashTable::create_tiny(&dir2).unwrap();
+    t2.put_create_batch_append(&[rec(sh2, 1, 0)]).unwrap();
+    t2.flush().unwrap();
+    assert!(!marker2.exists());
     let chunk = SLOTS_PER_CHUNK as usize * SH_HEAD_SLOT_SIZE;
     rbitcoin_store::io_handle::arm_fail_pread_len(chunk, 1);
-    let err = t
-        .put_create_batch_append(&[rec(sh, 2, 0)])
+    let err2 = t2
+        .put_create_batch_append(&[rec(sh2, 2, 0)])
         .expect_err("the seed read was not failed");
     rbitcoin_store::io_handle::disarm_fail_pread_len();
-    assert!(matches!(err, StoreError::Io { .. }), "{err}");
-    assert!(
-        !marker.exists(),
-        "a failed seed marked an index it did not write"
-    );
-    assert_eq!(create_fks(&t, &sh), vec![1]);
-}
+    assert!(matches!(err2, StoreError::Io { .. }), "{err2}");
+    assert!(!marker2.exists());
+    assert_eq!(create_fks(&t2, &sh2), vec![1]);
 
-/// Packing one more foreign key adds it to `live_count` before the slab
-/// is read again. A failed read leaves that count ahead of the body. The
-/// mark is held until a wipe: a later flush would publish the count and
-/// then look clean.
-#[cfg(debug_assertions)]
-#[test]
-fn a_failed_stage_that_moved_the_allocator_holds_the_mark() {
-    let dir = tmp();
-    let sh = script_hash(&[0x63]);
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let marker = dir.join(SH_DIRTY_NAME);
-    t.put_create_batch_append(&[rec(sh, 1, 0), rec(sh, 2, 0)])
+    // 3. Failed stage after allocator move holds the mark across append + flush.
+    let dir3 = tmp();
+    let sh3 = script_hash(&[0x63]);
+    let marker3 = dir3.join(SH_DIRTY_NAME);
+    let t3 = ScriptHashTable::create_tiny(&dir3).unwrap();
+    t3.put_create_batch_append(&[rec(sh3, 1, 0), rec(sh3, 2, 0)])
         .unwrap();
-    t.flush().unwrap();
-    assert!(!marker.exists());
-    let handle = t.ovf_file().io_handle();
-    // The durable max reads the slab once. The pack reads it again, after
-    // `live_count` has moved.
-    rbitcoin_store::io_handle::arm_fail_pread_after(handle, 1, 1);
-    let err = t.put_create_batch_append(&[rec(sh, 3, 0)]);
-    rbitcoin_store::io_handle::disarm_pwrite(handle);
-    assert!(matches!(err, Err(StoreError::Io { .. })), "{err:?}");
-    assert!(
-        marker.exists(),
-        "a stage that moved the allocator left no mark"
-    );
-    t.put_create_batch_append(&[rec(script_hash(&[0x64]), 1, 0)])
+    t3.flush().unwrap();
+    assert!(!marker3.exists());
+    let h3 = t3.ovf_file().io_handle();
+    rbitcoin_store::io_handle::arm_fail_pread_after(h3, 1, 1);
+    let err3 = t3.put_create_batch_append(&[rec(sh3, 3, 0)]);
+    rbitcoin_store::io_handle::disarm_pwrite(h3);
+    assert!(matches!(err3, Err(StoreError::Io { .. })), "{err3:?}");
+    assert!(marker3.exists());
+    t3.put_create_batch_append(&[rec(script_hash(&[0x64]), 1, 0)])
         .unwrap();
-    t.flush().unwrap();
-    assert!(
-        marker.exists(),
-        "a later append and flush cleared a mark a failed stage left"
-    );
+    t3.flush().unwrap();
+    assert!(marker3.exists());
 }
 
 /// Both a published append and `clear_dirty_after_wipe` sync the index
@@ -4875,68 +4464,73 @@ fn a_read_after_a_published_batch_does_not_hold_the_mark() {
     assert_eq!(create_fks(&t, &victim), vec![1, 2]);
 }
 
-/// The marker rename can land and its directory sync still fail. The
-/// allocator has already moved. The next append must not drop that file.
+/// Marker dir-sync failures: failed marker-rename sync holds the mark across
+/// append/flush; failed marker create restores the pre-move allocator; failed
+/// marker unlink after publish keeps the published allocator.
 #[cfg(debug_assertions)]
 #[test]
-fn a_failed_marker_sync_holds_the_mark_for_the_next_append() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let marker = dir.join(SH_DIRTY_NAME);
-    t.put_create_batch_append(&[rec(script_hash(&[0x71]), 1, 0)])
+fn dirty_mark_marker_sync_create_and_unlink_failures() {
+    // 1. Marker rename landed but its dir sync failed: mark stays across append + flush.
+    let dir1 = tmp();
+    let t1 = ScriptHashTable::create_tiny(&dir1).unwrap();
+    let marker1 = dir1.join(SH_DIRTY_NAME);
+    t1.put_create_batch_append(&[rec(script_hash(&[0x71]), 1, 0)])
         .unwrap();
-    t.flush().unwrap();
-    assert!(!marker.exists());
+    t1.flush().unwrap();
+    assert!(!marker1.exists());
     rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(1);
-    let err = t.put_create_batch_append(&[rec(script_hash(&[0x72]), 1, 0)]);
+    let err1 = t1.put_create_batch_append(&[rec(script_hash(&[0x72]), 1, 0)]);
     rbitcoin_store::io_handle::disarm_thread_writes();
-    assert!(matches!(err, Err(StoreError::Io { .. })), "{err:?}");
-    assert!(marker.exists(), "the marker rename did not land");
-    t.put_create_batch_append(&[rec(script_hash(&[0x73]), 1, 0)])
+    assert!(matches!(err1, Err(StoreError::Io { .. })), "{err1:?}");
+    assert!(marker1.exists());
+    t1.put_create_batch_append(&[rec(script_hash(&[0x73]), 1, 0)])
         .unwrap();
-    assert!(
-        marker.exists(),
-        "the next append cleared a mark whose commit never started"
-    );
-    t.flush().unwrap();
-    assert!(
-        marker.exists(),
-        "a flush cleared a mark a failed commit left"
-    );
-}
+    assert!(marker1.exists());
+    t1.flush().unwrap();
+    assert!(marker1.exists());
 
-/// Both tries to create the marker fail. The allocator moved in memory and
-/// nothing was published. A flush must persist the header from before that
-/// move.
-#[cfg(debug_assertions)]
-#[test]
-fn a_marker_that_cannot_be_written_restores_the_allocator() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    t.put_create_batch_append(&[rec(script_hash(&[0x81]), 1, 0)])
+    // 2. Both tries to create the marker fail: flush persists the pre-move allocator.
+    let dir2 = tmp();
+    let t2 = ScriptHashTable::create_tiny(&dir2).unwrap();
+    t2.put_create_batch_append(&[rec(script_hash(&[0x81]), 1, 0)])
         .unwrap();
-    t.flush().unwrap();
-    let before = rbitcoin_store::scripthash::read_alloc_header(t.ovf_file())
-        .unwrap()
-        .0;
+    t2.flush().unwrap();
+    let before2 = read_alloc_header(t2.ovf_file()).unwrap().0;
     rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(2);
-    let err = t.put_create_batch_append(&[
+    let err2 = t2.put_create_batch_append(&[
         rec(script_hash(&[0x82]), 1, 0),
         rec(script_hash(&[0x82]), 2, 0),
     ]);
     rbitcoin_store::io_handle::disarm_thread_writes();
-    assert!(matches!(err, Err(StoreError::Io { .. })), "{err:?}");
-    t.flush().unwrap();
-    let after = rbitcoin_store::scripthash::read_alloc_header(t.ovf_file())
-        .unwrap_or_else(|e| {
-            panic!("a flush published an allocator whose commit never started: {e}")
-        })
-        .0;
+    assert!(matches!(err2, Err(StoreError::Io { .. })), "{err2:?}");
+    t2.flush().unwrap();
+    let after2 = read_alloc_header(t2.ovf_file()).unwrap().0;
     assert_eq!(
-        after.live_count, before.live_count,
-        "a flush published an allocator whose commit never started"
+        (after2.live_count, after2.bump),
+        (before2.live_count, before2.bump)
     );
-    assert_eq!(after.bump, before.bump);
+
+    // 3. Commit published, then marker unlink dir sync and recreate fail: keep published allocator.
+    let dir3 = tmp();
+    let t3 = ScriptHashTable::create_tiny(&dir3).unwrap();
+    let key3 = script_hash(&[0x91]);
+    t3.put_create_batch_append(&[rec(script_hash(&[0x90]), 1, 0)])
+        .unwrap();
+    t3.flush().unwrap();
+    let before3 = read_alloc_header(t3.ovf_file()).unwrap().0;
+    rbitcoin_store::io_handle::arm_fail_dir_sync_after(6, 2);
+    let err3 = t3.put_create_batch_append(&[rec(key3, 1, 0), rec(key3, 2, 0)]);
+    rbitcoin_store::io_handle::disarm_thread_writes();
+    assert!(matches!(err3, Err(StoreError::Io { .. })), "{err3:?}");
+    assert_eq!(create_fks(&t3, &key3), vec![1, 2]);
+    let published3 = read_alloc_header(t3.ovf_file()).unwrap().0;
+    assert_eq!(published3.live_count, before3.live_count + 2);
+    t3.flush().unwrap();
+    let after3 = read_alloc_header(t3.ovf_file()).unwrap().0;
+    assert_eq!(
+        (after3.live_count, after3.bump),
+        (published3.live_count, published3.bump)
+    );
 }
 
 /// A flush that runs after the allocator moves and before the commit must
@@ -5011,49 +4605,6 @@ fn flush_finished(
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     handle.is_finished().then_some(())
-}
-
-/// The commit published, then the marker unlink's directory sync failed and
-/// the marker could not be put back. The allocator must stay on the
-/// published words. Putting the old bump back lets a later append reuse a
-/// slab a head still names.
-#[cfg(debug_assertions)]
-#[test]
-fn a_failed_marker_unlink_keeps_the_published_allocator() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let key = script_hash(&[0x91]);
-    t.put_create_batch_append(&[rec(script_hash(&[0x90]), 1, 0)])
-        .unwrap();
-    t.flush().unwrap();
-    let before = rbitcoin_store::scripthash::read_alloc_header(t.ovf_file())
-        .unwrap()
-        .0;
-    // Marker create, two overflow directory syncs, the body directory, the
-    // overflow directory again, then the marker unlink. Fail that unlink
-    // and the recreate which follows it.
-    rbitcoin_store::io_handle::arm_fail_dir_sync_after(6, 2);
-    let err = t.put_create_batch_append(&[rec(key, 1, 0), rec(key, 2, 0)]);
-    rbitcoin_store::io_handle::disarm_thread_writes();
-    assert!(matches!(err, Err(StoreError::Io { .. })), "{err:?}");
-    assert_eq!(
-        create_fks(&t, &key),
-        vec![1, 2],
-        "the commit did not publish the new key"
-    );
-    let published = rbitcoin_store::scripthash::read_alloc_header(t.ovf_file())
-        .unwrap()
-        .0;
-    assert_eq!(published.live_count, before.live_count + 2);
-    t.flush().unwrap();
-    let after = rbitcoin_store::scripthash::read_alloc_header(t.ovf_file())
-        .unwrap_or_else(|e| panic!("a flush rewrote a published allocator: {e}"))
-        .0;
-    assert_eq!(
-        after.live_count, published.live_count,
-        "a failed marker unlink rolled the allocator back over a published commit"
-    );
-    assert_eq!(after.bump, published.bump);
 }
 
 /// A same-class update of one sealed file syncs that file. An older sealed
