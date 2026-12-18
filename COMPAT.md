@@ -725,8 +725,9 @@ JSON `bits` is the compact-target **u32** (Esplora schema, not Core hex).
 This row covers `/tx/:txid` full JSON, `/hex`, `/raw`, `/status`, Electrum `/merkle-proof`, BIP37 `/merkleblock-proof`, and `/outspend(s)`.
 `/outspend(s)` takes `vin` from the spent slot; unspent omits it.
 Below seqsigwit prune, JSON is 200 partial (`pruned: true`, vout+status).
-`vin` is one object per stored input edge, with `txid`, `vout`, `is_coinbase`, and `prevout` when that output is stored.
-The key is absent when no edges are stored.
+`vin` is one object per stored input edge, with `txid`, `vout`, `is_coinbase`, and `prevout`.
+`prevout` is always present on every route that returns tx JSON (full, mempool wire body, pruned partial): `null` for a coinbase input and for an input whose spent output is not stored, as electrs serializes `TxInValue.prevout` (an `Option` without `skip_serializing_if`, mempool/electrs `e55bd2a` `src/rest.rs:272`, Blockstream/electrs `a5e1bd6` `src/rest.rs:227`).
+`vin` is absent when no edges are stored.
 Stamped `txstat` fills `fee`/`size`/`weight`.
 Mempool-only txs (not in Class A) use the wire body from the mempool hub (`vin`/`vout`/`size`/`weight`/`fee`/`sigops`, `status.confirmed` false), including `GET /tx/:txid/status`.
 Live `/outspend(s)` overlay mempool spends of confirmed coins.
