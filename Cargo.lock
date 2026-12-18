@@ -1067,6 +1067,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rbitcoin-p521"
+version = "0.10.99"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "rbitcoin-primitives"
 version = "0.10.99"
 dependencies = [
