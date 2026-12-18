@@ -52,103 +52,107 @@ fn query_open_clears_strong_above_tip() {
 }
 
 #[test]
-fn uring_recover_credit_gap() {
-    assert!(uring_recover_credit(None, 0));
-    assert!(!uring_recover_credit(Some(0), 0));
-    assert!(!uring_recover_credit(Some(0), 144));
-    assert!(!uring_recover_credit(Some(0), 999));
-    assert!(uring_recover_credit(Some(0), 1000));
-    assert!(uring_recover_credit(Some(100), 1100));
-}
+fn uring_recover_credit_window_cas_and_fault_neighborhood() {
+    for (last, tip, want) in [
+        (None, 0, true),
+        (Some(0), 0, false),
+        (Some(0), 144, false),
+        (Some(0), 999, false),
+        (Some(0), 1000, true),
+        (Some(100), 1100, true),
+    ] {
+        assert_eq!(
+            uring_recover_credit(last, tip),
+            want,
+            "last={last:?} tip={tip}"
+        );
+    }
 
-#[test]
-fn uring_recover_credit_once_per_window_does_not_repair() {
-    let (_d, q) = temp_query("uring-recover");
-    let leftover = Fk(99);
-    q.store()
-        .strong_tx
-        .set_strong(&rbitcoin_store::ClassCWrite::for_test(), leftover, Fk(1))
-        .unwrap();
-    q.store().flush_class_c_tip().unwrap();
-    assert!(q.store().strong_tx.is_strong(leftover).unwrap());
-    assert_eq!(q.uring_recover("test"), UringRecover::Recovered);
-    assert!(
-        q.store().strong_tx.is_strong(leftover).unwrap(),
-        "in-process recover must not mutate Class C; leftover strong waits for open repair"
-    );
-    q.store()
-        .strong_tx
-        .set_strong(&rbitcoin_store::ClassCWrite::for_test(), leftover, Fk(1))
-        .unwrap();
-    q.store().flush_class_c_tip().unwrap();
-    assert_eq!(q.uring_recover("again"), UringRecover::Exhausted);
-}
-
-#[test]
-fn uring_recover_cas_second_claim_at_same_tip_is_exhausted() {
-    let (_d, q) = temp_query("uring-recover-cas");
-    assert_eq!(q.uring_recover("a"), UringRecover::Recovered);
-    assert_eq!(q.uring_recover("b"), UringRecover::Exhausted);
-}
-
-#[test]
-fn uring_recover_or_abort_takes_credit() {
-    let (_d, q) = temp_query("uring-recover-or-abort");
-    q.uring_recover_or_abort("test");
-    assert_eq!(q.uring_recover("again"), UringRecover::Exhausted);
-}
-
-#[test]
-fn held_pread_fault_string_exhausts_lookup_recover_at_same_tip() {
     assert!(
         StoreError::Corrupt("invariant: io_uring held pread failed").is_uring_session_fault(),
         "if loc still emitted this, lookup would recover then abort"
     );
-    let (_d, q) = temp_query("held-pread-lookup-abort");
+
+    // Recover takes the one credit in the window without mutating Class C.
+    let (_d1, q1) = temp_query("uring-recover");
+    let leftover = Fk(99);
+    q1.store()
+        .strong_tx
+        .set_strong(&rbitcoin_store::ClassCWrite::for_test(), leftover, Fk(1))
+        .unwrap();
+    q1.store().flush_class_c_tip().unwrap();
+    assert!(q1.store().strong_tx.is_strong(leftover).unwrap());
+    assert_eq!(q1.uring_recover("test"), UringRecover::Recovered);
+    assert!(
+        q1.store().strong_tx.is_strong(leftover).unwrap(),
+        "in-process recover must not mutate Class C; leftover strong waits for open repair"
+    );
+    q1.store()
+        .strong_tx
+        .set_strong(&rbitcoin_store::ClassCWrite::for_test(), leftover, Fk(1))
+        .unwrap();
+    q1.store().flush_class_c_tip().unwrap();
+    assert_eq!(q1.uring_recover("again"), UringRecover::Exhausted);
+
+    // Second claim at the same tip exhausts CAS (both `uring_recover` and `uring_recover_or_abort`).
+    let (_d2, q2) = temp_query("uring-recover-cas");
     assert_eq!(
-        q.uring_recover("ibd-confirm-lookup"),
+        q2.uring_recover("ibd-confirm-lookup"),
         UringRecover::Recovered
     );
     assert_eq!(
-        q.uring_recover("ibd-confirm-lookup"),
+        q2.uring_recover("ibd-confirm-lookup"),
         UringRecover::Exhausted,
         "second fault in the same 1000-height window aborts IBD"
     );
+
+    let (_d3, q3) = temp_query("uring-recover-or-abort");
+    q3.uring_recover_or_abort("test");
+    assert_eq!(q3.uring_recover("again"), UringRecover::Exhausted);
 }
 
 #[test]
-fn published_tip_is_in_the_height_index() {
-    let (_dir, q) = temp_query("pub-tip-index");
-    q.store()
+fn published_tip_height_index_and_seed_neighborhood() {
+    // A published tip with no stored header is served from the height index,
+    // while `extend_height_index` refuses heights the store already left.
+    let (_dir1, q1) = temp_query("pub-tip-index");
+    q1.store()
         .confirmed
         .set_raw_for_test(&rbitcoin_store::ClassCWrite::for_test(), Height(0), 1)
         .unwrap();
     let hash = [0xab; 32];
-    q.publish_confirmed_tip(0, hash);
+    q1.publish_confirmed_tip(0, hash);
     assert_eq!(
-        q.height_of_hash(&hash).unwrap(),
+        q1.height_of_hash(&hash).unwrap(),
         Some(Height(0)),
         "a published tip with no stored header is served from the height index"
     );
-}
+    let stale = [0x22; 32];
+    assert!(
+        !q1.extend_height_index(&[(stale, 1)], 1, Some(0), false),
+        "a reader must not index a height the store has already left"
+    );
+    assert_eq!(q1.height_of_hash(&stale).unwrap(), None);
+    q1.store()
+        .confirmed
+        .set_raw_for_test(&rbitcoin_store::ClassCWrite::for_test(), Height(1), 2)
+        .unwrap();
+    assert!(q1.extend_height_index(&[(stale, 1)], 1, Some(0), false));
+    assert_eq!(q1.height_of_hash(&stale).unwrap(), Some(Height(1)));
 
-/// A short dropped prefix stays in place; a prefix as long as the live tail
-/// is copied to the front.
-#[test]
-fn milestone_path_copies_an_equal_prefix() {
-    let mut p = rbitcoin_query::MilestonePath::default();
-    p.note(0, [1; 32]);
-    p.note(1, [2; 32]);
-    p.note(2, [3; 32]);
-    p.note(3, [4; 32]);
-    p.drop_through(0);
-    assert_eq!(p.live_start(), 1, "a short prefix is not copied");
-    p.drop_through(1);
-    assert_eq!(p.live_start(), 0, "an equal prefix is copied");
-    assert_eq!(p.hash_at(2), Some([3; 32]));
-    assert_eq!(p.hash_at(3), Some([4; 32]));
-    assert_eq!(p.hash_at(0), None);
-    assert_eq!(p.hash_at(1), None);
+    // `seed_published_tip` refuses a confirmed tip whose header row is missing.
+    let (_dir2, q2) = temp_query("seed-no-header");
+    q2.store()
+        .confirmed
+        .set_raw_for_test(&rbitcoin_store::ClassCWrite::for_test(), Height(0), 0)
+        .unwrap();
+    assert_eq!(q2.tip_height(), Some(Height(0)));
+    let err = q2.seed_published_tip().unwrap_err();
+    assert!(
+        err.to_string().contains("confirmed tip has no header"),
+        "{err}"
+    );
+    assert!(q2.published_tip().is_none());
 }
 
 /// Empty wants do not read a missing height. An unretained height does not
@@ -182,33 +186,35 @@ fn read_spill_rows_skips_empty_or_unretained() {
 }
 
 #[test]
-fn extend_refuses_a_height_the_store_already_left() {
-    let (_dir, q) = temp_query("idx-left-height");
-    q.store()
-        .confirmed
-        .set_raw_for_test(&rbitcoin_store::ClassCWrite::for_test(), Height(0), 1)
-        .unwrap();
-    q.publish_confirmed_tip(0, [0x11; 32]);
-    let stale = [0x22; 32];
-    assert!(
-        !q.extend_height_index(&[(stale, 1)], 1, Some(0), false),
-        "a reader must not index a height the store has already left"
-    );
-    assert_eq!(q.height_of_hash(&stale).unwrap(), None);
-    q.store()
-        .confirmed
-        .set_raw_for_test(&rbitcoin_store::ClassCWrite::for_test(), Height(1), 2)
-        .unwrap();
-    assert!(q.extend_height_index(&[(stale, 1)], 1, Some(0), false));
-    assert_eq!(q.height_of_hash(&stale).unwrap(), Some(Height(1)));
-}
-
-#[test]
-fn published_height_answers_below_the_store_tip_before_the_index_shrinks() {
-    let (_dir, q) = temp_query("pub-h-shrink");
+fn published_height_index_shrink_lag_and_lock_free_catchup() {
+    let (_dir, q) = temp_query("pub-h-index");
     let hashes = h2h_pad_0_4(&q);
     assert_eq!(q.published_height_of_hash(&hashes[4]), Some(Height(4)));
-    // A disconnect lowers the store tip before it shrinks the index.
+
+    // A lagging index does not fill on lookup, and explicit catch-up reads
+    // headers before taking `height_by_hash`.
+    q.leave_height_index_gap_for_test(1);
+    assert_eq!(
+        q.published_height_of_hash(&hashes[1]),
+        Some(Height(1)),
+        "a hash at or below the indexed tip is still that height"
+    );
+    assert_eq!(
+        q.published_height_of_hash(&hashes[4]),
+        None,
+        "a lagging index is not filled from this lookup"
+    );
+    rbitcoin_query::chain_view::reset_index_io_under_lock();
+    q.ensure_height_by_hash_index(q.tip_height().unwrap())
+        .unwrap();
+    assert_eq!(
+        rbitcoin_query::chain_view::index_io_under_lock(),
+        0,
+        "catch-up reads headers before taking height_by_hash"
+    );
+    assert_height(&q, &hashes[4], 4);
+
+    // A disconnect lowers the store tip before shrinking the index.
     q.store()
         .confirmed
         .disconnect_tip(&rbitcoin_store::ClassCWrite::for_test(), Height(4))
@@ -227,96 +233,42 @@ fn published_height_answers_below_the_store_tip_before_the_index_shrinks() {
 }
 
 #[test]
-fn published_height_does_not_fill_a_lagging_index() {
-    let (dir, q) = temp_query("pub-h-lag");
-    let hashes = h2h_pad_0_4(&q);
-    q.leave_height_index_gap_for_test(1);
-    assert_eq!(
-        q.published_height_of_hash(&hashes[1]),
-        Some(Height(1)),
-        "a hash at or below the indexed tip is still that height"
-    );
-    assert_eq!(
-        q.published_height_of_hash(&hashes[4]),
-        None,
-        "a lagging index is not filled from this lookup"
-    );
-    let _ = dir;
-}
-
-#[test]
-fn height_index_catchup_does_not_hold_the_lock_across_header_reads() {
-    let (_dir, q) = temp_query("h2h-lock");
-    let hashes = h2h_pad_0_4(&q);
-    q.leave_height_index_gap_for_test(1);
-    rbitcoin_query::chain_view::reset_index_io_under_lock();
-    q.ensure_height_by_hash_index(q.tip_height().unwrap())
-        .unwrap();
-    assert_eq!(
-        rbitcoin_query::chain_view::index_io_under_lock(),
-        0,
-        "catch-up reads headers before taking height_by_hash"
-    );
-    assert_height(&q, &hashes[4], 4);
-}
-
-#[test]
-fn disconnect_clears_published_tip_when_the_replacement_header_is_missing() {
-    let (_dir, q) = temp_query("disconnect-missing-header");
-    let hashes = h2h_pad_0_4(&q);
-    assert_eq!(q.published_tip().unwrap().hash, hashes[4]);
-    q.store()
+fn disconnect_clears_published_tip_on_missing_or_unreadable_header() {
+    // Replacement header missing in `confirmed`.
+    let (_dir1, q1) = temp_query("disconnect-missing-header");
+    let hashes1 = h2h_pad_0_4(&q1);
+    assert_eq!(q1.published_tip().unwrap().hash, hashes1[4]);
+    q1.store()
         .confirmed
         .set_raw_for_test(&rbitcoin_store::ClassCWrite::for_test(), Height(3), 0)
         .unwrap();
-
-    let err = q.disconnect_tip().unwrap_err();
     assert!(matches!(
-        err,
+        q1.disconnect_tip().unwrap_err(),
         StoreError::Corrupt("disconnect left a tip with no header")
     ));
-    assert_eq!(q.tip_height(), Some(Height(3)));
-    assert!(q.published_tip().is_none(), "removed tip still published");
-}
+    assert_eq!(q1.tip_height(), Some(Height(3)));
+    assert!(q1.published_tip().is_none(), "removed tip still published");
 
-#[test]
-fn disconnect_clears_published_tip_when_the_replacement_header_read_fails() {
-    let (_dir, q) = temp_query("disconnect-header-io");
-    let hashes = h2h_pad_0_4(&q);
-    q.disconnect_tip().unwrap();
-    let tip = q.published_tip().unwrap();
-    assert_eq!((tip.height, tip.hash), (3, hashes[3]));
-
+    // Replacement header read fails with an I/O error.
+    let (_dir2, q2) = temp_query("disconnect-header-io");
+    let hashes2 = h2h_pad_0_4(&q2);
+    q2.disconnect_tip().unwrap();
+    let tip = q2.published_tip().unwrap();
+    assert_eq!((tip.height, tip.hash), (3, hashes2[3]));
     Query::fail_header_reads_at_height(Some(2));
-    let result = q.disconnect_tip();
+    let result = q2.disconnect_tip();
     Query::fail_header_reads_at_height(None);
     let err = result.unwrap_err();
     assert!(
         matches!(
             &err,
             StoreError::Io { path, source }
-                if path == &q.store().path().join("header.body") && source.to_string() == "header read"
+                if path == &q2.store().path().join("header.body") && source.to_string() == "header read"
         ),
         "{err}"
     );
-    assert_eq!(q.tip_height(), Some(Height(2)));
-    assert!(q.published_tip().is_none(), "removed tip still published");
-}
-
-#[test]
-fn seed_published_tip_refuses_a_tip_with_no_header() {
-    let (_dir, q) = temp_query("seed-no-header");
-    q.store()
-        .confirmed
-        .set_raw_for_test(&rbitcoin_store::ClassCWrite::for_test(), Height(0), 0)
-        .unwrap();
-    assert_eq!(q.tip_height(), Some(Height(0)));
-    let err = q.seed_published_tip().unwrap_err();
-    assert!(
-        err.to_string().contains("confirmed tip has no header"),
-        "{err}"
-    );
-    assert!(q.published_tip().is_none());
+    assert_eq!(q2.tip_height(), Some(Height(2)));
+    assert!(q2.published_tip().is_none(), "removed tip still published");
 }
 
 fn temp_query(label: &str) -> (rbitcoin_query::testutil::TempDir, Query) {
@@ -324,8 +276,11 @@ fn temp_query(label: &str) -> (rbitcoin_query::testutil::TempDir, Query) {
 }
 
 #[test]
-fn lookup_started_hi_none_until_set() {
-    let (_dir, q) = temp_query("started-hi");
+fn lookup_taken_and_started_hi_generation_neighborhood() {
+    assert_eq!(lookup_taken_word(1, 7), (1u64 << 32) + 7);
+    assert_eq!(lookup_taken_word(0, u32::MAX), u64::from(u32::MAX));
+
+    let (_dir, q) = temp_query("lookup-hi-gen");
     assert!(q.lookup_started_hi().is_none());
     assert!(q.class_a_hi().is_none());
     q.set_lookup_started_hi(q.lookup_taken_gen(), Some(4));
@@ -344,34 +299,23 @@ fn lookup_started_hi_none_until_set() {
     );
     q.note_lookup_tiponly_start(q.lookup_taken_gen(), 40);
     assert_eq!(q.lookup_started_hi(), Some(40));
-}
 
-#[test]
-fn an_older_rearm_does_not_replace_a_newer_started_rewind() {
-    let (_dir, q) = temp_query("started-rearm-order");
-    let older = q.set_lookup_taken_hi(Some(8));
+    // Generation-guarded taken advance and stale rearm rejection.
+    let older = q.set_lookup_taken_hi(Some(7));
+    assert_ne!(older, 0);
+    assert_eq!(q.lookup_taken_hi(), Some(7));
+    assert!(q.advance_lookup_taken_hi(older, 9));
+    assert_eq!(q.lookup_taken_hi(), Some(9));
+    assert_eq!(q.lookup_taken_gen(), older);
+    assert!(!q.advance_lookup_taken_hi(older.wrapping_sub(1), 3));
+    assert_eq!(q.lookup_taken_hi(), Some(9));
+
     let newer = q.set_lookup_taken_hi(Some(3));
     q.set_lookup_started_hi(newer, Some(3));
     q.set_lookup_started_hi(older, Some(8));
     assert_eq!(q.lookup_started_hi(), Some(3));
     q.note_lookup_tiponly_start(older, 9);
     assert_eq!(q.lookup_started_hi(), Some(3));
-}
-
-#[test]
-fn lookup_taken_word_keeps_generation_above_height() {
-    assert_eq!(lookup_taken_word(1, 7), (1u64 << 32) + 7);
-    assert_eq!(lookup_taken_word(0, u32::MAX), u64::from(u32::MAX));
-    let (_dir, q) = temp_query("lookup-taken-word");
-    q.set_lookup_taken_hi(Some(7));
-    let gen = q.lookup_taken_gen();
-    assert_ne!(gen, 0);
-    assert_eq!(q.lookup_taken_hi(), Some(7));
-    assert!(q.advance_lookup_taken_hi(gen, 9));
-    assert_eq!(q.lookup_taken_hi(), Some(9));
-    assert_eq!(q.lookup_taken_gen(), gen);
-    assert!(!q.advance_lookup_taken_hi(gen.wrapping_sub(1), 3));
-    assert_eq!(q.lookup_taken_hi(), Some(9));
 }
 
 /// Write-gate-safe: non-null `prev` requires `parent_hash` committed in header hash.
@@ -403,23 +347,13 @@ fn coinbase_block(h: u32, prev: Fk, parent_hash: Option<[u8; 32]>) -> (HeaderRec
     let mut txid = [0u8; 32];
     txid[0..4].copy_from_slice(&h.to_le_bytes());
     txid[31] = 0xcb;
-    let ta = TxApply {
-        tx: TxRecord {
-            txid,
-            version: 1,
-            locktime: 0,
-            input_count: 1,
-            output_count: 1,
-        },
-        inputs: vec![InputRecord {
-            prev_txid: [0u8; 32],
-            parent: rbitcoin_store::InputParent::Coinbase,
-            sequence: u32::MAX,
-            script_sig: vec![h as u8],
-            witness: vec![],
-        }],
-        outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
-    };
+    let ta = rbitcoin_query::testutil::fixture_coinbase_tx(
+        txid,
+        1,
+        vec![h as u8],
+        50_0000_0000,
+        vec![0x51],
+    );
     (header, ta)
 }
 
@@ -1499,169 +1433,121 @@ fn block_tx_summary_from_wire_reads_the_requested_header() {
 }
 
 #[test]
-fn a_rewind_drops_milestone_hashes_above_it() {
-    let (dir, q) = temp_query("ms-rewind");
-    let h9 = [0x66u8; 32];
-    let h10 = [0x33u8; 32];
+fn milestone_path_prefix_rewind_holes_and_below_base_neighborhood() {
+    let (_dir, q) = temp_query("ms-path-ops");
+    // Rewind above high/equal/low heights.
+    let (h9, h10) = ([0x66u8; 32], [0x33u8; 32]);
     q.note_milestone_header(9, h9);
     q.note_milestone_header(10, h10);
-
     q.clear_milestone_path_above(10);
     assert_eq!(q.milestone_header_at(10), Some(h10));
     q.clear_milestone_path_above(12);
     assert_eq!(q.milestone_header_at(10), Some(h10));
     q.clear_milestone_path_above(9);
-    assert_eq!(q.milestone_header_at(9), Some(h9));
-    assert_eq!(q.milestone_header_at(10), None);
-    let _ = dir;
-}
+    assert_eq!(
+        (q.milestone_header_at(9), q.milestone_header_at(10)),
+        (Some(h9), None)
+    );
+    q.drop_milestone_path_through(9);
 
-#[test]
-fn a_queued_body_off_the_header_path_is_not_the_milestone_chain() {
-    let (dir, q) = temp_query("ms-queue-mix");
-    let anchor = [0x11u8; 32];
-    let block = [0x22u8; 32];
+    // Queued body off the header path is not an ancestor until noted.
+    let (anchor, block) = ([0x11u8; 32], [0x22u8; 32]);
     q.note_milestone_header(100, anchor);
     q.block_queue_enqueue(50, block, 0, &[0u8; 80]).unwrap();
-    assert_eq!(
-        q.milestone_header_at(100),
-        Some(anchor),
-        "the walk still has the milestone hash"
-    );
-    assert_eq!(
-        q.milestone_header_at(50),
-        None,
-        "a queued body that was never on this header path is not an ancestor of the milestone"
-    );
+    assert_eq!(q.milestone_header_at(100), Some(anchor));
+    assert_eq!(q.milestone_header_at(50), None);
     q.note_milestone_header(50, block);
     assert_eq!(q.milestone_header_at(50), Some(block));
-    let _ = dir;
-}
+    q.drop_milestone_path_through(100);
 
-#[test]
-fn a_confirmed_tip_drops_milestone_hashes_it_passed() {
-    let (dir, q) = temp_query("ms-drop-tip");
-    let at_five = [0x11u8; 32];
-    let at_nine = [0x22u8; 32];
+    // Dropping through confirmed heights, holes, and noting below base.
     let at_ten = [0x33u8; 32];
-    q.note_milestone_header(5, at_five);
-    q.note_milestone_header(9, at_nine);
+    q.note_milestone_header(5, [0x11; 32]);
+    q.note_milestone_header(9, [0x22; 32]);
     q.note_milestone_header(10, at_ten);
-
     q.drop_milestone_path_through(9);
     assert_eq!(
-        q.milestone_header_at(5),
-        None,
-        "a height the tip passed is not kept on the path"
-    );
-    assert_eq!(q.milestone_header_at(9), None);
-    assert_eq!(
-        q.milestone_header_at(8),
-        None,
-        "a hole in the range still held is not an ancestor"
+        (
+            q.milestone_header_at(5),
+            q.milestone_header_at(8),
+            q.milestone_header_at(9)
+        ),
+        (None, None, None)
     );
     assert_eq!(q.milestone_header_at(10), Some(at_ten));
     assert!(q.has_milestone_path());
-
     q.note_milestone_header(4, [0x44; 32]);
     assert_eq!(q.milestone_header_at(4), Some([0x44; 32]));
-    assert_eq!(
-        q.milestone_header_at(5),
-        None,
-        "a height between the new low and the retained tip stays a hole"
-    );
+    assert_eq!(q.milestone_header_at(5), None);
     assert_eq!(q.milestone_header_at(10), Some(at_ten));
-
+    q.drop_milestone_path_through(4);
+    assert_eq!(q.milestone_header_at(4), None);
+    assert_eq!(q.milestone_header_at(10), Some(at_ten));
     q.drop_milestone_path_through(10);
     assert!(!q.has_milestone_path());
     assert_eq!(q.milestone_header_at(10), None);
-    let _ = dir;
 }
 
-/// Dropping the last live hash clears the path. The next read is the
-/// confirmed header, not a hole left in the dropped prefix.
 #[test]
-fn forgetting_the_last_live_milestone_hash_reads_the_confirmed_header() {
-    let (dir, q) = temp_query("ms-forget-last");
+fn milestone_path_confirmed_fallback_and_load_pack_drop() {
+    // Direct prefix compaction: short prefix stays in place, equal prefix compacts.
+    let mut p = rbitcoin_query::MilestonePath::default();
+    for (h, b) in [(0, 1u8), (1, 2), (2, 3), (3, 4)] {
+        p.note(h, [b; 32]);
+    }
+    p.drop_through(0);
+    assert_eq!(p.live_start(), 1, "a short prefix is not copied");
+    p.drop_through(1);
+    assert_eq!(p.live_start(), 0, "an equal prefix is copied");
+    assert_eq!((p.hash_at(0), p.hash_at(1)), (None, None));
+    assert_eq!((p.hash_at(2), p.hash_at(3)), (Some([3; 32]), Some([4; 32])));
+
+    // Dropping the last live hash clears the path and falls back to the confirmed
+    // header; reopening a dropped prefix leaves skipped heights above it as holes.
+    let (_dir1, q1) = temp_query("ms-forget-last");
     let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 1, b"ms-forget", &mut hashes);
-    q.note_milestone_header(0, [0x11; 32]);
-    q.note_milestone_header(2, [0x22; 32]);
-    q.drop_milestone_path_through(0);
-    assert_eq!(q.milestone_header_at(2), Some([0x22; 32]));
-    q.clear_milestone_path_above(1);
+    connect_range(&q1, Fk::NULL, None, 1, b"ms-forget", &mut hashes);
+    q1.note_milestone_header(0, [0x11; 32]);
+    q1.note_milestone_header(2, [0x22; 32]);
+    q1.drop_milestone_path_through(0);
+    assert_eq!(q1.milestone_header_at(2), Some([0x22; 32]));
+    q1.clear_milestone_path_above(1);
     assert_eq!(
-        q.milestone_header_at(0),
+        q1.milestone_header_at(0),
         Some(hashes[0]),
         "an empty path reads the confirmed header"
     );
-    let _ = dir;
-}
-
-/// A hash placed under the current base keeps the higher hash after the
-/// new low height is dropped.
-#[test]
-fn a_milestone_noted_below_the_base_keeps_the_higher_hash() {
-    let (dir, q) = temp_query("ms-note-below");
-    let higher = [0x33; 32];
-    let lower = [0x44; 32];
-    q.note_milestone_header(10, higher);
-    q.note_milestone_header(8, lower);
-    assert_eq!(q.milestone_header_at(8), Some(lower));
-    assert_eq!(q.milestone_header_at(10), Some(higher));
-    q.drop_milestone_path_through(8);
-    assert_eq!(q.milestone_header_at(8), None);
-    assert_eq!(q.milestone_header_at(10), Some(higher));
-    let _ = dir;
-}
-
-#[test]
-fn a_note_into_a_dropped_prefix_leaves_the_rest_a_hole() {
-    let (dir, q) = temp_query("ms-prefix-reuse");
     for height in 5..=12 {
-        q.note_milestone_header(height, [height as u8; 32]);
+        q1.note_milestone_header(height, [height as u8; 32]);
     }
-    q.drop_milestone_path_through(7);
-    assert_eq!(q.milestone_header_at(6), None);
-    assert_eq!(q.milestone_header_at(8), Some([8; 32]));
-    q.note_milestone_header(5, [0x15; 32]);
+    q1.drop_milestone_path_through(7);
+    assert_eq!(q1.milestone_header_at(6), None);
+    assert_eq!(q1.milestone_header_at(8), Some([8; 32]));
+    q1.note_milestone_header(5, [0x15; 32]);
+    assert_eq!(q1.milestone_header_at(5), Some([0x15; 32]));
     assert_eq!(
-        q.milestone_header_at(6),
-        None,
-        "reopening the dropped prefix leaves the heights above it a hole"
+        (q1.milestone_header_at(6), q1.milestone_header_at(7)),
+        (None, None)
     );
-    assert_eq!(q.milestone_header_at(7), None);
-    assert_eq!(q.milestone_header_at(5), Some([0x15; 32]));
-    assert_eq!(q.milestone_header_at(8), Some([8; 32]));
-    let _ = dir;
-}
+    assert_eq!(q1.milestone_header_at(8), Some([8; 32]));
 
-#[test]
-fn a_load_pack_drops_milestone_hashes_the_store_tip_passed() {
-    let (dir, q) = temp_query("ms-load-pack");
+    // `on_load_pack` drops milestone hashes already passed by the store tip.
+    let (_dir2, q2) = temp_query("ms-load-pack");
     let (mut h0, _) = coinbase_block(0, Fk::NULL, None);
-    h0.hash = rbitcoin_store::block_header_hash(
-        h0.version,
-        &[0u8; 32],
-        &h0.merkle_root,
-        h0.timestamp,
-        h0.bits,
-        h0.nonce,
-    );
-    let hfk = q.put_header(&h0).unwrap();
-    q.store()
+    rehash_header(&mut h0, &[0u8; 32]);
+    let hfk = q2.put_header(&h0).unwrap();
+    q2.store()
         .confirmed
         .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), hfk)
         .unwrap();
-    q.store().rebuild_height_fence().unwrap();
-    assert_eq!(q.tip_height(), Some(Height(0)));
-    q.note_milestone_header(0, [0x11; 32]);
-    q.note_milestone_header(1, [0x22; 32]);
-    q.on_load_pack().unwrap();
-    assert_eq!(q.milestone_header_at(0), None);
-    assert_eq!(q.milestone_header_at(1), Some([0x22; 32]));
-    assert!(q.has_milestone_path());
-    let _ = dir;
+    q2.store().rebuild_height_fence().unwrap();
+    assert_eq!(q2.tip_height(), Some(Height(0)));
+    q2.note_milestone_header(0, [0x11; 32]);
+    q2.note_milestone_header(1, [0x22; 32]);
+    q2.on_load_pack().unwrap();
+    assert_eq!(q2.milestone_header_at(0), None);
+    assert_eq!(q2.milestone_header_at(1), Some([0x22; 32]));
+    assert!(q2.has_milestone_path());
 }
 
 #[allow(clippy::cognitive_complexity)] // one fixture, many helper arms

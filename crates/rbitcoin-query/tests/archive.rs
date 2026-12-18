@@ -31,61 +31,9 @@ fn commit_stamped_defer(
     q.archive_commit_plan_defer_head(plan)
 }
 
-#[test]
-fn txstat_stamp_uses_plan_base_total() {
-    let (path, _q) = temp_query("txstat-plan-sizes");
-    let tx = TxRecord {
-        txid: [0x61; 32],
-        version: 1,
-        locktime: 0,
-        input_count: 0,
-        output_count: 0,
-    };
-    let mut plan = rbitcoin_query::archive::ArchiveWritePlan::empty();
-    plan.packed = vec![(
-        rbitcoin_query::CreatePinInner::records(tx, Vec::new()),
-        Vec::new(),
-    )];
-    plan.tx_fees = vec![1];
-    plan.tx_sizes = vec![(80, 100)];
-    let rows = rbitcoin_query::archive::stamp_txstat_rows(&plan).expect("sizes without wire");
-    assert_eq!(rows[0].fee_sat, 1);
-    assert_eq!(rows[0].base, 80);
-    assert_eq!(rows[0].wit_extra, 20);
-    let _ = path;
-}
-
-/// A wire plan from the planner has empty fee rows. Commit must not
-/// fill them from prevouts.
-#[test]
-fn commit_refuses_unstamped_wire_plan() {
-    let (_dir, q) = temp_query("txstat-unstamped");
-    let need = vec![(Fk(1), vec![coinbase_apply(1)])];
-    let plan = plan_applies(&q, &need, 1, &rbitcoin_query::InFlight::new(), None).unwrap();
-    assert!(plan.tx_fees.is_empty() && plan.tx_sizes.is_empty());
-    let err = q.archive_commit_plan(plan).unwrap_err();
-    assert!(
-        err.to_string().contains("invariant: txstat fee length"),
-        "{err}"
-    );
-    assert_eq!(q.tx_body_count(), 0);
-}
-
 fn size_plan(tag: u8, with_size: bool) -> rbitcoin_query::archive::ArchiveWritePlan {
     let mut plan = rbitcoin_query::archive::ArchiveWritePlan::empty();
-    plan.packed = vec![(
-        rbitcoin_query::CreatePinInner::records(
-            TxRecord {
-                txid: [tag; 32],
-                version: 1,
-                locktime: 0,
-                input_count: 0,
-                output_count: 0,
-            },
-            Vec::new(),
-        ),
-        Vec::new(),
-    )];
+    plan.packed = vec![(rbitcoin_query::testutil::fixture_bare_pin(tag), Vec::new())];
     if with_size {
         plan.tx_sizes = vec![(u32::from(tag), u32::from(tag) + 10)];
     }
@@ -93,7 +41,27 @@ fn size_plan(tag: u8, with_size: bool) -> rbitcoin_query::archive::ArchiveWriteP
 }
 
 #[test]
-fn append_tx_sizes_only_when_both_sides_match_packed() {
+fn archive_plan_append_and_txstat_stamp_neighborhood() {
+    // Stamping txstat uses base/total sizes without wire and rejects one-sided mismatches.
+    let mut stamped = size_plan(0x61, false);
+    stamped.tx_fees = vec![1];
+    stamped.tx_sizes = vec![(80, 100)];
+    let rows = rbitcoin_query::archive::stamp_txstat_rows(&stamped).expect("sizes without wire");
+    assert_eq!(
+        (rows[0].fee_sat, rows[0].base, rows[0].wit_extra),
+        (1, 80, 20)
+    );
+    assert!(stamped.packed[0].0.retained_outs_addr().is_none());
+
+    let mut fees_only = size_plan(1, true);
+    fees_only.tx_fees = vec![1];
+    fees_only.tx_sizes.clear();
+    assert!(rbitcoin_query::archive::stamp_txstat_rows(&fees_only).is_err());
+    let mut sizes_only = size_plan(2, true);
+    sizes_only.tx_fees.clear();
+    assert!(rbitcoin_query::archive::stamp_txstat_rows(&sizes_only).is_err());
+
+    // Appending tx_sizes / tx_fees requires both sides to match packed; index_tx ORs.
     let mut both = size_plan(1, true);
     both.append(size_plan(2, true));
     assert_eq!(both.tx_sizes, vec![(1, 11), (2, 12)]);
@@ -108,29 +76,52 @@ fn append_tx_sizes_only_when_both_sides_match_packed() {
         right_only.tx_sizes.is_empty(),
         "a size vector on only the right plan stays off the append"
     );
+
+    let mut left_fee = size_plan(1, true);
+    left_fee.tx_fees = vec![1];
+    let mut right_fee = size_plan(2, true);
+    right_fee.tx_fees = vec![2, 9];
+    right_fee.packed.truncate(1);
+    left_fee.append(right_fee);
+    assert_eq!(
+        left_fee.tx_fees,
+        vec![1],
+        "mismatched right must not concat"
+    );
+
+    for (a_idx, b_idx) in [(false, true), (true, false)] {
+        let mut a = size_plan(1, true);
+        a.index_tx = a_idx;
+        let mut b = size_plan(2, true);
+        b.index_tx = b_idx;
+        a.append(b);
+        assert!(a.index_tx, "a={a_idx} b={b_idx}");
+    }
+
+    // Committing an unstamped wire plan fails closed with zero tx bodies written.
+    let (_dir, q) = temp_query("txstat-unstamped");
+    let need = vec![(Fk(1), vec![coinbase_apply(1)])];
+    let plan = plan_applies(&q, &need, 1, &rbitcoin_query::InFlight::new(), None).unwrap();
+    assert!(plan.tx_fees.is_empty() && plan.tx_sizes.is_empty());
+    let err = q.archive_commit_plan(plan).unwrap_err();
+    assert!(
+        err.to_string().contains("invariant: txstat fee length"),
+        "{err}"
+    );
+    assert_eq!(q.tx_body_count(), 0);
 }
 
 fn coinbase_apply(i: u64) -> TxApply {
     let mut txid = [0u8; 32];
     txid[0..8].copy_from_slice(&i.to_le_bytes());
     txid[8] = 0xcb;
-    TxApply {
-        tx: TxRecord {
-            txid,
-            version: 1,
-            locktime: 0,
-            input_count: 1,
-            output_count: 1,
-        },
-        inputs: vec![InputRecord {
-            prev_txid: [0u8; 32],
-            parent: rbitcoin_store::InputParent::Coinbase,
-            sequence: u32::MAX,
-            script_sig: vec![i as u8],
-            witness: vec![],
-        }],
-        outputs: vec![OutputRecord::unspent(50 * 100_000_000, vec![0x51])],
-    }
+    rbitcoin_query::testutil::fixture_coinbase_tx(
+        txid,
+        1,
+        vec![i as u8],
+        50 * 100_000_000,
+        vec![0x51],
+    )
 }
 
 fn plan_applies(
@@ -1783,186 +1774,146 @@ fn freeze_after_pin_then_append_preserves_fk_order() {
     assert_eq!(q.tx_body_count(), 3);
 }
 
+/// `retain_headers_needing_body` matrix: partial strip, empty/full/all-archived,
+/// null fks, missing first fk corruption, external parent helpers, and short
+/// packed/pin tails.
 #[test]
-fn retain_headers_needing_body_strips_archived() {
-    let mut plan = rbitcoin_query::archive::ArchiveWritePlan::empty();
-    plan.planned_fks = vec![Fk(1), Fk(2), Fk(3)];
-    plan.per_header_ranges = vec![(Fk(10), Fk(1), 2), (Fk(20), Fk(3), 1)];
-    // Minimal packed rows so retain can compact.
-    let dummy_pin = |i: u8| {
-        rbitcoin_query::CreatePinInner::records(
-            TxRecord {
-                txid: [i; 32],
-                version: 1,
-                locktime: 0,
-                input_count: 0,
-                output_count: 0,
-            },
-            Vec::new(),
-        )
-    };
-    plan.packed = vec![
-        (dummy_pin(1), Vec::new()),
-        (dummy_pin(2), Vec::new()),
-        (dummy_pin(3), Vec::new()),
-    ];
-    plan.batch_pin = vec![dummy_pin(1), dummy_pin(2), dummy_pin(3)];
-    // Header 10 already has body; 20 needs body.
-    let keep = plan
-        .retain_headers_needing_body(|hfk| Ok(hfk == Fk(10)))
-        .unwrap();
-    assert!(keep);
-    assert_eq!(plan.per_header_ranges, vec![(Fk(20), Fk(3), 1)]);
-    assert_eq!(plan.planned_fks, vec![Fk(3)]);
-    assert_eq!(plan.packed.len(), 1);
-}
+fn retain_headers_needing_body_matrix_and_bounds() {
+    use rbitcoin_query::archive::ArchiveWritePlan;
+    use rbitcoin_query::testutil::fixture_bare_pin as bare_pin;
 
-/// retain_headers edges: empty ranges, all have body, no-op full keep, null fks.
-#[test]
-fn retain_headers_needing_body_edge_matrix() {
-    let dummy_pin = |i: u8| {
-        rbitcoin_query::CreatePinInner::records(
-            TxRecord {
-                txid: [i; 32],
-                version: 1,
-                locktime: 0,
-                input_count: 0,
-                output_count: 0,
-            },
-            Vec::new(),
-        )
+    let plan_with = |fks: &[Fk], ranges: &[(Fk, Fk, u32)], n_packed: usize, n_pins: usize| {
+        let mut p = ArchiveWritePlan::empty();
+        p.planned_fks = fks.to_vec();
+        p.per_header_ranges = ranges.to_vec();
+        p.packed = (1..=n_packed as u8)
+            .map(|t| (bare_pin(t), Vec::new()))
+            .collect();
+        p.batch_pin = (1..=n_pins as u8).map(bare_pin).collect();
+        p
     };
+
+    // Strip archived header 10, keep header 20.
+    let mut partial = plan_with(
+        &[Fk(1), Fk(2), Fk(3)],
+        &[(Fk(10), Fk(1), 2), (Fk(20), Fk(3), 1)],
+        3,
+        3,
+    );
+    assert!(partial
+        .retain_headers_needing_body(|hfk| Ok(hfk == Fk(10)))
+        .unwrap());
+    assert_eq!(partial.per_header_ranges, vec![(Fk(20), Fk(3), 1)]);
+    assert_eq!(partial.planned_fks, vec![Fk(3)]);
+    assert_eq!(partial.packed.len(), 1);
 
     // No per_header_ranges: keep iff packed non-empty.
-    let mut empty_ranges = rbitcoin_query::archive::ArchiveWritePlan::empty();
-    empty_ranges.packed = vec![(dummy_pin(1), Vec::new())];
+    let mut empty_ranges = plan_with(&[], &[], 1, 0);
     assert!(empty_ranges
         .retain_headers_needing_body(|_| Ok(false))
         .unwrap());
-    let mut empty_all = rbitcoin_query::archive::ArchiveWritePlan::empty();
-    assert!(!empty_all
+    assert!(!ArchiveWritePlan::empty()
         .retain_headers_needing_body(|_| Ok(false))
         .unwrap());
 
-    let mut all_have = rbitcoin_query::archive::ArchiveWritePlan::empty();
-    all_have.planned_fks = vec![Fk(1), Fk(2)];
-    all_have.per_header_ranges = vec![(Fk(10), Fk(1), 1), (Fk(20), Fk(2), 1)];
-    all_have.packed = vec![(dummy_pin(1), Vec::new()), (dummy_pin(2), Vec::new())];
-    all_have.batch_pin = vec![dummy_pin(1), dummy_pin(2)];
+    // All headers archived -> empty plan.
+    let mut all_have = plan_with(
+        &[Fk(1), Fk(2)],
+        &[(Fk(10), Fk(1), 1), (Fk(20), Fk(2), 1)],
+        2,
+        2,
+    );
     all_have.batch_creates = vec![([1u8; 32], Fk(1)), ([2u8; 32], Fk(2))];
     assert!(!all_have.retain_headers_needing_body(|_| Ok(true)).unwrap());
-    assert!(all_have.is_empty());
-    assert!(all_have.per_header_ranges.is_empty());
+    assert!(all_have.is_empty() && all_have.per_header_ranges.is_empty());
 
-    let mut full = rbitcoin_query::archive::ArchiveWritePlan::empty();
-    full.planned_fks = vec![Fk(1)];
-    full.per_header_ranges = vec![(Fk(10), Fk(1), 1)];
-    full.packed = vec![(dummy_pin(1), Vec::new())];
-    full.batch_pin = vec![dummy_pin(1)];
+    // No-op full keep and null-fk prefix strip.
+    let mut full = plan_with(&[Fk(1)], &[(Fk(10), Fk(1), 1)], 1, 1);
     assert!(full.retain_headers_needing_body(|_| Ok(false)).unwrap());
     assert_eq!(full.planned_fks, vec![Fk(1)]);
 
-    let mut with_null = rbitcoin_query::archive::ArchiveWritePlan::empty();
-    with_null.planned_fks = vec![Fk::NULL, Fk(5)];
-    with_null.per_header_ranges = vec![(Fk(1), Fk::NULL, 1), (Fk(2), Fk(5), 1)];
-    with_null.packed = vec![(dummy_pin(0), Vec::new()), (dummy_pin(5), Vec::new())];
-    with_null.batch_pin = vec![dummy_pin(0), dummy_pin(5)];
-    // Header 1 already has body; header 2 needs body (first=Fk(5)).
+    let mut with_null = plan_with(
+        &[Fk::NULL, Fk(5)],
+        &[(Fk(1), Fk::NULL, 1), (Fk(2), Fk(5), 1)],
+        2,
+        2,
+    );
     assert!(with_null
         .retain_headers_needing_body(|hfk| Ok(hfk == Fk(1)))
         .unwrap());
     assert_eq!(with_null.planned_fks, vec![Fk(5)]);
 
-    let mut plan = rbitcoin_query::archive::ArchiveWritePlan::empty();
-    plan.external_parents
+    // External parent lookup/clear and empty append.
+    let mut ext = ArchiveWritePlan::empty();
+    ext.external_parents
         .insert(7, rbitcoin_query::ParentIdent::new([0xab; 32]));
-    assert_eq!(plan.external_parent_txid(7), Some([0xab; 32]));
-    assert!(plan.external_parent_txid(8).is_none());
-    plan.clear_external_parent_outs();
-    assert!(plan.external_parents.is_empty());
-    plan.append(rbitcoin_query::archive::ArchiveWritePlan::empty());
-    assert!(plan.is_empty());
+    assert_eq!(ext.external_parent_txid(7), Some([0xab; 32]));
+    assert!(ext.external_parent_txid(8).is_none());
+    ext.clear_external_parent_outs();
+    assert!(ext.external_parents.is_empty());
+    ext.append(ArchiveWritePlan::empty());
+    assert!(ext.is_empty());
 }
 
 #[test]
-fn retain_headers_missing_first_fk_is_corrupt() {
-    let dummy_pin = rbitcoin_query::CreatePinInner::records(
-        TxRecord {
-            txid: [5u8; 32],
-            version: 1,
-            locktime: 0,
-            input_count: 0,
-            output_count: 0,
-        },
-        Vec::new(),
-    );
-    let mut plan = rbitcoin_query::archive::ArchiveWritePlan::empty();
-    plan.planned_fks = vec![Fk(5)];
-    plan.per_header_ranges = vec![(Fk(10), Fk(99), 1)];
-    plan.packed = vec![(dummy_pin, Vec::new())];
-    let err = plan
+fn retain_headers_missing_fk_and_tail_bounds() {
+    use rbitcoin_query::archive::ArchiveWritePlan;
+    use rbitcoin_query::testutil::fixture_bare_pin as bare_pin;
+
+    let plan_with = |fks: &[Fk], ranges: &[(Fk, Fk, u32)], n_packed: usize, n_pins: usize| {
+        let mut p = ArchiveWritePlan::empty();
+        p.planned_fks = fks.to_vec();
+        p.per_header_ranges = ranges.to_vec();
+        p.packed = (1..=n_packed as u8)
+            .map(|t| (bare_pin(t), Vec::new()))
+            .collect();
+        p.batch_pin = (1..=n_pins as u8).map(bare_pin).collect();
+        p
+    };
+
+    // Missing first fk is corrupt.
+    let mut missing = plan_with(&[Fk(5)], &[(Fk(10), Fk(99), 1)], 1, 0);
+    let msg = missing
         .retain_headers_needing_body(|_| Ok(false))
-        .expect_err("missing first fk must not keep the wrong span");
-    let msg = err.to_string();
+        .expect_err("missing first fk must not keep the wrong span")
+        .to_string();
     assert!(
         msg.contains("invariant") && msg.contains("retain first fk"),
-        "unexpected err: {msg}"
+        "{msg}"
     );
-}
 
-fn retain_pin(tag: u8) -> rbitcoin_query::CreatePin {
-    rbitcoin_query::CreatePinInner::records(
-        TxRecord {
-            txid: [tag; 32],
-            version: 1,
-            locktime: 0,
-            input_count: 0,
-            output_count: 0,
-        },
-        Vec::new(),
-    )
-}
-
-/// The kept fk sits one past the packed rows. `i <= packed.len()` reads off
-/// the end. The pin row at that index is still copied.
-#[test]
-fn retain_pin_index_past_packed_keeps_the_pin() {
-    let mut plan = rbitcoin_query::archive::ArchiveWritePlan::empty();
-    plan.planned_fks = vec![Fk(1), Fk(2)];
-    plan.per_header_ranges = vec![(Fk(10), Fk(1), 1), (Fk(20), Fk(2), 1)];
-    plan.packed = vec![(retain_pin(1), Vec::new())];
-    plan.batch_pin = vec![retain_pin(1), retain_pin(2)];
-    let keep = plan
+    // Kept fk past packed keeps the pin; kept fk past pins keeps the packed row.
+    let mut past_packed = plan_with(
+        &[Fk(1), Fk(2)],
+        &[(Fk(10), Fk(1), 1), (Fk(20), Fk(2), 1)],
+        1,
+        2,
+    );
+    assert!(!past_packed
         .retain_headers_needing_body(|hfk| Ok(hfk == Fk(10)))
-        .unwrap();
-    assert!(!keep);
-    assert!(plan.packed.is_empty());
-    assert_eq!(plan.planned_fks, vec![Fk(2)]);
-    assert_eq!(plan.batch_pin.len(), 1);
-}
+        .unwrap());
+    assert!(past_packed.packed.is_empty());
+    assert_eq!(past_packed.planned_fks, vec![Fk(2)]);
+    assert_eq!(past_packed.batch_pin.len(), 1);
 
-/// The kept fk sits one past the pin rows. `i <= pin.len()` reads off the
-/// end. The packed row at that index is still copied.
-#[test]
-fn retain_pin_index_past_pins_keeps_the_packed_row() {
-    let mut plan = rbitcoin_query::archive::ArchiveWritePlan::empty();
-    plan.planned_fks = vec![Fk(1), Fk(2)];
-    plan.per_header_ranges = vec![(Fk(10), Fk(1), 1), (Fk(20), Fk(2), 1)];
-    plan.packed = vec![(retain_pin(1), Vec::new()), (retain_pin(2), Vec::new())];
-    plan.batch_pin = vec![retain_pin(1)];
-    let keep = plan
+    let mut past_pins = plan_with(
+        &[Fk(1), Fk(2)],
+        &[(Fk(10), Fk(1), 1), (Fk(20), Fk(2), 1)],
+        2,
+        1,
+    );
+    assert!(past_pins
         .retain_headers_needing_body(|hfk| Ok(hfk == Fk(10)))
-        .unwrap();
-    assert!(keep);
-    assert_eq!(plan.packed.len(), 1);
-    assert_eq!(plan.planned_fks, vec![Fk(2)]);
-    assert!(plan.batch_pin.is_empty());
+        .unwrap());
+    assert_eq!(past_pins.packed.len(), 1);
+    assert_eq!(past_pins.planned_fks, vec![Fk(2)]);
+    assert!(past_pins.batch_pin.is_empty());
 }
 
-/// `wire_edges_match` is the release tripwire for a prevout the edge
-/// builder did not copy from the wire tx. A coinbase input is skipped.
+/// `wire_edges_match` skips coinbase inputs, fails closed on prevout/vout/len/
+/// spend_fk mismatches, and keeps `u32::MAX` non-coinbase prevouts non-coinbase.
 #[test]
-fn wire_edges_match_rejects_a_disagreeing_prevout() {
+fn wire_edges_match_rejects_mismatch_and_handles_coinbase_and_max_vout() {
     use bitcoin::absolute::LockTime;
     use bitcoin::hashes::Hash;
     use bitcoin::transaction::Version as TxVersion;
@@ -1998,7 +1949,7 @@ fn wire_edges_match_rejects_a_disagreeing_prevout() {
         }],
     };
     let spend = Fk(7);
-    let edges = [
+    let mut edges = [
         SpendEdge {
             prev_txid: [0x22; 32],
             vout: 9,
@@ -2022,22 +1973,23 @@ fn wire_edges_match_rejects_a_disagreeing_prevout() {
         ),
         "coinbase must be skipped; the disagreeing spend is the prevout tripwire: {err:?}"
     );
-
-    let short = wire_edges_match(&tx, spend, &edges[..1]).unwrap_err();
     assert!(matches!(
-        short,
+        wire_edges_match(&tx, spend, &edges[..1]).unwrap_err(),
         StoreError::Corrupt("invariant: write encode spends/tx input mismatch")
     ));
-    let mut bad_fk = edges;
-    bad_fk[1].spend_fk = Fk(8);
-    let fk_err = wire_edges_match(&tx, spend, &bad_fk).unwrap_err();
+    edges[1].spend_fk = Fk(8);
     assert!(matches!(
-        fk_err,
+        wire_edges_match(&tx, spend, &edges).unwrap_err(),
         StoreError::Corrupt("invariant: write encode spend_fk mismatch")
     ));
+    // Matching txid with wrong vout is rejected; fixing vout passes.
+    edges[1].spend_fk = spend;
+    edges[1].prev_txid = [0x11; 32];
+    edges[1].vout = 0;
+    assert!(wire_edges_match(&tx, spend, &edges).is_err());
+    edges[1].vout = 1;
+    assert!(wire_edges_match(&tx, spend, &edges).is_ok());
 
-    // A non-coinbase vout of u32::MAX still takes the null-edge arm.
-    // Deleting that arm would stop failing closed on this input.
     let max_vout = TxIn {
         previous_output: OutPoint {
             txid: prev,
@@ -2152,11 +2104,10 @@ fn wide_parent_wire_plan(q: &Query, vouts: &[u32]) -> rbitcoin_query::ArchiveWri
     plan
 }
 
-/// The fee stamp of a wire plan reads each store-backed parent once and
-/// decodes only the spent outputs: five spends of one 1,000-output parent
-/// cost one body read and five output decodes.
+/// Wire-plan fee stamping reads each store-backed parent once, decodes only
+/// its spent outputs, and returns `NotFound` for a past-end vout.
 #[test]
-fn wire_plan_fee_stamp_reads_each_parent_once_and_only_its_spent_outputs() {
+fn wire_plan_fee_stamp_reads_spent_outputs_once_and_rejects_past_end_vout() {
     let (_dir, q) = temp_query("txstat-wide-parent");
     let vouts = [3u32, 7, 11, 500, 999];
     let mut plan = wide_parent_wire_plan(&q, &vouts);
@@ -2165,38 +2116,24 @@ fn wire_plan_fee_stamp_reads_each_parent_once_and_only_its_spent_outputs() {
     rbitcoin_query::archive::stamp_wire_plan_txstat(&q, &mut plan).expect("stamp");
     let in_sum: u64 = vouts.iter().map(|&v| 100 + u64::from(v)).sum();
     assert_eq!(plan.tx_fees, vec![in_sum - 1]);
-    assert_eq!(
-        q.store().txs.sample_reset_body_decodes(),
-        1,
-        "one body read for the parent"
-    );
-    assert_eq!(
-        q.store().txs.sample_reset_outputs_decoded(),
-        5,
-        "only the five spent outputs decoded"
-    );
-}
+    assert_eq!(q.store().txs.sample_reset_body_decodes(), 1);
+    assert_eq!(q.store().txs.sample_reset_outputs_decoded(), 5);
 
-/// A spend of a vout past the parent's output count is a missing output on
-/// a parent that read fine: `NotFound`, as the one-output read reports it,
-/// not a corruption claim about the store.
-#[test]
-fn wire_plan_fee_stamp_of_a_past_end_vout_is_not_found() {
-    let (_dir, q) = temp_query("txstat-past-end-vout");
-    let mut plan = wide_parent_wire_plan(&q, &[3, 1_000]);
-    let err = rbitcoin_query::archive::stamp_wire_plan_txstat(&q, &mut plan).unwrap_err();
+    let (_dir2, q2) = temp_query("txstat-past-end-vout");
+    let mut bad = wide_parent_wire_plan(&q2, &[3, 1_000]);
+    let err = rbitcoin_query::archive::stamp_wire_plan_txstat(&q2, &mut bad).unwrap_err();
     assert!(
         matches!(err, rbitcoin_store::error::StoreError::NotFound),
         "a past-end vout is not found, not corrupt: {err}"
     );
 }
 
-/// Same-header membership over a batch's header ranges (ascending, one per
-/// block): a spend and its create are in the same block exactly when both
-/// fall in the range that holds the spend.
 #[test]
-fn create_in_header_ranges_matches_the_block_of_the_spend() {
+fn archive_plan_range_copy_and_need_helpers() {
+    use rbitcoin_query::archive::{batch_copy_before, collect_plan_need_external, PlanIn, PlanRow};
     use rbitcoin_query::ArchiveWritePlan;
+
+    // Same-header membership over ascending block ranges.
     let mut ranges = Vec::new();
     let mut first = 10u64;
     for (h, n) in [3u32, 1, 7, 2, 5].into_iter().enumerate() {
@@ -2219,13 +2156,8 @@ fn create_in_header_ranges_matches_the_block_of_the_spend() {
         }
     }
     assert!(!ArchiveWritePlan::create_in_header_ranges(&[], Fk(12), 12));
-}
 
-/// Newest in-batch create strictly before the spender. `<=` would pick a
-/// same-fk copy that is not yet a coin.
-#[test]
-fn batch_copy_before_is_strictly_earlier() {
-    use rbitcoin_query::archive::batch_copy_before;
+    // Newest in-batch create strictly earlier than the spender.
     assert_eq!(batch_copy_before(Some(Fk(5)), None, Fk(5)), None);
     assert_eq!(batch_copy_before(Some(Fk(4)), None, Fk(5)), Some(Fk(4)));
     let repeats = [Fk(2), Fk(4), Fk(7)];
@@ -2234,60 +2166,8 @@ fn batch_copy_before_is_strictly_earlier() {
         Some(Fk(4))
     );
     assert_eq!(batch_copy_before(Some(Fk(7)), Some(&repeats), Fk(2)), None);
-}
 
-/// Append keeps index_tx if either side asked. `&=` would drop a true on
-/// an earlier false.
-#[test]
-fn append_or_index_tx_from_either_side() {
-    let mut a = size_plan(1, true);
-    a.index_tx = false;
-    let mut b = size_plan(2, true);
-    b.index_tx = true;
-    a.append(b);
-    assert!(a.index_tx);
-    let mut c = size_plan(3, true);
-    c.index_tx = true;
-    let mut d = size_plan(4, true);
-    d.index_tx = false;
-    c.append(d);
-    assert!(c.index_tx);
-}
-
-/// Fee rows append only when both sides match packed. `||` would concat a
-/// mismatched right onto a matching left.
-#[test]
-fn append_fees_only_when_both_sides_match_packed() {
-    let mut left = size_plan(1, true);
-    left.tx_fees = vec![1];
-    let mut right = size_plan(2, true);
-    right.tx_fees = vec![2, 9];
-    right.packed.truncate(1);
-    left.append(right);
-    assert_eq!(left.tx_fees, vec![1], "mismatched right must not concat");
-}
-
-/// Records pins have no retained wire blob. `Some(0)` / `Some(1)` would
-/// pretend they share one.
-#[test]
-fn records_pin_has_no_retained_outs_addr() {
-    let pin = rbitcoin_query::CreatePinInner::records(
-        TxRecord {
-            txid: [0x11; 32],
-            version: 1,
-            locktime: 0,
-            input_count: 0,
-            output_count: 0,
-        },
-        Vec::new(),
-    );
-    assert!(pin.retained_outs_addr().is_none());
-}
-
-/// Coinbase or a null prev txid is not an external parent.
-#[test]
-fn collect_plan_need_skips_coinbase_and_null_prev() {
-    use rbitcoin_query::archive::{collect_plan_need_external, PlanIn, PlanRow};
+    // Coinbase and null prev_txid inputs are never external parent needs.
     let work = [PlanRow {
         tx_fk: Fk(1),
         tx: TxRecord {
@@ -2321,72 +2201,7 @@ fn collect_plan_need_skips_coinbase_and_null_prev() {
         None,
         |_| false,
     );
-    assert!(
-        need.is_empty(),
-        "a coinbase with a real prev, and a null prev, are not external parents: {need:?}"
-    );
-}
-
-/// Either fee or size length off packed is corrupt. `&&` would accept a
-/// one-sided mismatch.
-#[test]
-fn stamp_txstat_refuses_when_either_side_mismatches() {
-    let mut fees_only = size_plan(1, true);
-    fees_only.tx_fees = vec![1];
-    fees_only.tx_sizes.clear();
-    assert!(rbitcoin_query::archive::stamp_txstat_rows(&fees_only).is_err());
-    let mut sizes_only = size_plan(2, true);
-    sizes_only.tx_fees.clear();
-    assert!(rbitcoin_query::archive::stamp_txstat_rows(&sizes_only).is_err());
-}
-
-/// Wire vout must match the edge. `&&` would accept a txid hit with a
-/// wrong vout.
-#[test]
-fn wire_edges_match_rejects_vout_mismatch() {
-    use bitcoin::absolute::LockTime;
-    use bitcoin::hashes::Hash;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, Txid, Witness};
-    use rbitcoin_query::SpendEdge;
-    let prev = [7u8; 32];
-    let tx = Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: Txid::from_byte_array(prev),
-                vout: 1,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![],
-    };
-    let mut edge = SpendEdge {
-        prev_txid: prev,
-        vout: 0,
-        spend_fk: Fk(9),
-        create_fk: Fk(8),
-        vin: 0,
-    };
-    assert!(rbitcoin_query::archive::wire_edges_match(&tx, Fk(9), &[edge]).is_err());
-    edge.vout = 1;
-    assert!(rbitcoin_query::archive::wire_edges_match(&tx, Fk(9), &[edge]).is_ok());
-}
-
-fn bare_pin(tag: u8) -> rbitcoin_query::CreatePin {
-    rbitcoin_query::CreatePinInner::records(
-        rbitcoin_store::TxRecord {
-            txid: [tag; 32],
-            version: 1,
-            locktime: 0,
-            input_count: 0,
-            output_count: 0,
-        },
-        Vec::new(),
-    )
+    assert!(need.is_empty(), "{need:?}");
 }
 
 /// `stamp_inflight_hit_carries_create_pin` notes pins and does not drop a
@@ -2394,6 +2209,7 @@ fn bare_pin(tag: u8) -> rbitcoin_query::CreatePin {
 /// a gap wider than the prefix, the lower id of a pack, and two overwrites.
 #[test]
 fn out_window_fills_a_dead_prefix_and_keeps_the_lower_id() {
+    use rbitcoin_query::testutil::fixture_bare_pin as bare_pin;
     let low: Vec<_> = (10..15).map(|id| bare_pin(id as u8)).collect();
     let high: Vec<_> = (15..21).map(|id| bare_pin(id as u8)).collect();
     let mut log = rbitcoin_query::InFlight::new();
