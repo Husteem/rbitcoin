@@ -333,39 +333,30 @@ fn tmp_dir() -> rbitcoin_store::testutil::TempDir {
     rbitcoin_store::testutil::TempDir::labeled("mempool").unwrap()
 }
 
-/// A new `meta` is published whole: a synced rename, not a create and a write.
+/// A new `meta` is published through a synced rename; on Unix debug builds,
+/// new `slots` and `tx.body` directory entries are also synced before open.
 #[test]
-fn new_meta_is_published_through_a_synced_rename() {
+fn new_meta_slots_and_body_names_are_synced() {
     let dir = tmp_dir();
-    rbitcoin_store::file::arm_fsync_dir_trace();
-    let _ = open_or_init_meta(&dir.join("meta")).unwrap();
-    let synced = rbitcoin_store::file::take_fsynced_dirs();
-    assert!(
-        synced.iter().any(|d| d == dir.path()),
-        "mempool meta name not synced: {synced:?}"
-    );
-}
-
-/// A new `slots` or `tx.body` is the durable base later marks patch, so its
-/// bytes and its directory entry are synced before open returns it.
-#[cfg(all(unix, debug_assertions))]
-#[test]
-fn new_slots_and_body_names_are_synced() {
-    let dir = tmp_dir();
-    rbitcoin_store::file::arm_fsync_dir_trace();
-    let _ = open_or_init_slots(&dir.join("slots"), 4).unwrap();
-    let synced = rbitcoin_store::file::take_fsynced_dirs();
-    assert!(
-        synced.iter().any(|d| d == dir.path()),
-        "mempool slots name not synced: {synced:?}"
-    );
-    rbitcoin_store::file::arm_fsync_dir_trace();
-    let _ = open_or_init_body(&dir.join("tx.body")).unwrap();
-    let synced = rbitcoin_store::file::take_fsynced_dirs();
-    assert!(
-        synced.iter().any(|d| d == dir.path()),
-        "mempool tx.body name not synced: {synced:?}"
-    );
+    let assert_dir_synced = |what: &str, f: fn(&Path) -> Result<(), MempoolError>| {
+        rbitcoin_store::file::arm_fsync_dir_trace();
+        f(dir.path()).unwrap();
+        let synced = rbitcoin_store::file::take_fsynced_dirs();
+        assert!(
+            synced.iter().any(|d| d == dir.path()),
+            "mempool {what} name not synced: {synced:?}"
+        );
+    };
+    assert_dir_synced("meta", |d| open_or_init_meta(&d.join("meta")).map(|_| ()));
+    #[cfg(all(unix, debug_assertions))]
+    {
+        assert_dir_synced("slots", |d| {
+            open_or_init_slots(&d.join("slots"), 4).map(|_| ())
+        });
+        assert_dir_synced("tx.body", |d| {
+            open_or_init_body(&d.join("tx.body")).map(|_| ())
+        });
+    }
 }
 
 fn tiny_tx() -> bitcoin::Transaction {
@@ -486,64 +477,42 @@ fn persist_due_waits_five_seconds() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Single-slot and batched `DEAD` syncs persist immediately (even at t=0)
+/// without rewriting `tx.body` and stay dead across reopen.
 #[test]
-fn death_batch_survives_reopen_without_rewriting_body() {
-    let dir = tmp_dir();
-    let n = 8u32;
-    let mut slots = Vec::with_capacity(n as usize);
-    let mut mp = Mempool::open_or_create(&dir).unwrap();
-    for i in 0..n {
-        let mut id = [0u8; 32];
-        id[0] = i as u8;
-        id[1] = 0xD0;
-        slots.push(put_live(&mut mp, &Txid::from_byte_array(id), 1, 400));
+fn dead_pwrite_single_and_batch_survive_reopen_without_rewriting_body() {
+    for (count, tag) in [(1u32, 0x11u8), (8, 0xD0)] {
+        let dir = tmp_dir();
+        let mut mp = Mempool::open_or_create(&dir).unwrap();
+        mp.set_now_ms(0);
+        let mut slots = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let mut id = [tag; 32];
+            if count > 1 {
+                id = [0u8; 32];
+                id[0] = i as u8;
+                id[1] = tag;
+            }
+            slots.push(put_live(&mut mp, &Txid::from_byte_array(id), 1, 400));
+        }
+        mp.flush().unwrap();
+        let body_before = fs::read(dir.join("tx.body")).unwrap();
+        for slot in slots {
+            mp.mark_slot_dead(slot).unwrap();
+        }
+        mp.sync_deaths().unwrap();
+        assert_eq!(mp.live_count(), 0);
+        assert_eq!(
+            fs::read(dir.join("tx.body")).unwrap(),
+            body_before,
+            "DEAD sync (count={count}) must not rewrite tx.body"
+        );
+        drop(mp);
+        let mp = Mempool::open_or_create(&dir).unwrap();
+        assert!(mp.load_live_txs().unwrap().is_empty());
+        assert_eq!(mp.live_count(), 0);
+        let _ = fs::remove_dir_all(&dir);
     }
-    mp.flush().unwrap();
-    let body_before = fs::read(dir.join("tx.body")).unwrap();
-    for slot in &slots {
-        mp.mark_slot_dead(*slot).unwrap();
-    }
-    mp.sync_deaths().unwrap();
-    assert_eq!(
-        fs::read(dir.join("tx.body")).unwrap(),
-        body_before,
-        "a death batch must not rewrite tx.body"
-    );
-    drop(mp);
-    let mp = Mempool::open_or_create(&dir).unwrap();
-    assert!(
-        mp.load_live_txs().unwrap().is_empty(),
-        "batched DEAD marks must not resurrect"
-    );
-    assert_eq!(mp.live_count(), 0);
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn dead_pwrite_of_flushed_slot_is_immediate() {
-    let dir = tmp_dir();
-    let mut mp = Mempool::open_or_create(&dir).unwrap();
-    mp.set_now_ms(0);
-    let tid = Txid::from_byte_array([0x11; 32]);
-    let slot = put_live(&mut mp, &tid, 1, 400);
-    mp.flush().unwrap();
-    let body_before = fs::read(dir.join("tx.body")).unwrap();
-    mp.mark_slot_dead(slot).unwrap();
-    mp.sync_deaths().unwrap();
-    assert_eq!(mp.live_count(), 0);
-    let body_after = fs::read(dir.join("tx.body")).unwrap();
-    assert_eq!(
-        body_before, body_after,
-        "DEAD pwrite must not rewrite tx.body"
-    );
-    drop(mp);
-    let mp = Mempool::open_or_create(&dir).unwrap();
-    assert_eq!(
-        mp.live_count(),
-        0,
-        "DEAD of a flushed slot is durable without 5s"
-    );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1484,46 +1453,56 @@ fn persist_due_pwrites_only_new_live_slots() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Monotone flush generations and `abandon_live` across reopen (both single
+/// slot and pinned full multi-slot table).
 #[test]
-fn flush_bumps_generation_monotone() {
-    let dir = tmp_dir();
-    let mut mp = Mempool::open_or_create(&dir).unwrap();
+fn flush_generation_and_abandon_live_reopen_neighborhood() {
+    let dir1 = tmp_dir();
+    let mut mp = Mempool::open_or_create(&dir1).unwrap();
     for i in 1..=5 {
         mp.flush().unwrap();
         assert_eq!(mp.generation(), i);
     }
     drop(mp);
-    let mp = Mempool::open_or_create(&dir).unwrap();
+    let mut mp = Mempool::open_or_create(&dir1).unwrap();
     assert_eq!(mp.generation(), 5);
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn abandon_live_clears_reopen() {
-    let dir = tmp_dir();
-    let mut mp = Mempool::open_or_create(&dir).unwrap();
-    let tid = Txid::from_byte_array([0x22; 32]);
-    put_live(&mut mp, &tid, 1, 400);
+    put_live(&mut mp, &Txid::from_byte_array([0x22; 32]), 1, 400);
     mp.flush().unwrap();
     assert_eq!(mp.live_count(), 1);
     assert_eq!(mp.abandon_live().unwrap(), 1);
     drop(mp);
-    let mp = Mempool::open_or_create(&dir).unwrap();
+    let mp = Mempool::open_or_create(&dir1).unwrap();
     assert_eq!(mp.live_count(), 0);
     assert!(mp.load_live_txs().unwrap().is_empty());
-    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir1);
+
+    // Two live rows with a pinned cap of 2 exercises `slot * SLOT_REC` for slot 1.
+    let dir2 = tmp_dir();
+    let mut mp2 = Mempool::open_or_create(&dir2).unwrap();
+    put_live(&mut mp2, &Txid::from_byte_array([0x81; 32]), 1, 400);
+    put_live(&mut mp2, &Txid::from_byte_array([0x82; 32]), 1, 400);
+    mp2.flush().unwrap();
+    mp2.testing_pin_full_slot_table();
+    assert_eq!(mp2.abandon_live().unwrap(), 2);
+    drop(mp2);
+    let mp2 = Mempool::open_or_create(&dir2).unwrap();
+    assert_eq!(mp2.live_count(), 0);
+    assert!(mp2.load_live_txs().unwrap().is_empty());
+    let _ = fs::remove_dir_all(&dir2);
 }
 
 #[test]
-fn append_mark_dead_stats_and_bad_magic() {
+fn append_mark_dead_slot_stats_and_bad_magic() {
     let dir = tmp_dir();
     let mut mp = Mempool::open_or_create(&dir).unwrap();
+    let cap = mp.meta().slot_cap;
+    let tx = tiny_tx();
     let txid = Txid::from_byte_array([0x11; 32]);
     let slot = mp
         .append_live_tx(
-            &tiny_tx(),
+            &tx,
             &txid,
-            &tiny_tx().compute_wtxid(),
+            &tx.compute_wtxid(),
             10,
             400,
             0,
@@ -1532,37 +1511,30 @@ fn append_mark_dead_stats_and_bad_magic() {
         )
         .unwrap();
     assert_eq!(mp.live_count(), 1);
-    let (free, live, dead) = mp.slot_stats();
-    assert_eq!(live, 1);
-    assert!(free + live + dead >= 1);
+    assert_eq!(mp.slot_stats(), (cap - 1, 1, 0));
     mp.flush().unwrap();
     drop(mp);
     let mut mp = Mempool::open_or_create(&dir).unwrap();
     assert_eq!(mp.live_count(), 1);
-    let (free2, live2, _dead2) = mp.slot_stats();
-    assert_eq!(live2, 1);
-    assert!(free2 + live2 >= 1);
+    assert_eq!(mp.slot_stats(), (cap - 1, 1, 0));
     mp.mark_slot_dead(slot).unwrap();
     assert_eq!(mp.live_count(), 0);
+    assert_eq!(mp.slot_stats(), (cap - 1, 0, 1));
     assert!(mp.mark_slot_dead(u32::MAX).is_err());
     drop(mp);
 
     let dir2 = tmp_dir();
-    {
-        let _ = Mempool::open_or_create(&dir2).unwrap();
-    }
-    {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .open(dir2.join("meta"))
-            .unwrap();
-        f.write_all(b"BAD!").unwrap();
-    }
-    match Mempool::open_or_create(&dir2) {
-        Err(MempoolError::BadMagic) => {}
-        Ok(_) => panic!("expected BadMagic, got Ok"),
-        Err(e) => panic!("expected BadMagic, got {e}"),
-    }
+    drop(Mempool::open_or_create(&dir2).unwrap());
+    fs::OpenOptions::new()
+        .write(true)
+        .open(dir2.join("meta"))
+        .unwrap()
+        .write_all(b"BAD!")
+        .unwrap();
+    assert!(matches!(
+        Mempool::open_or_create(&dir2),
+        Err(MempoolError::BadMagic)
+    ));
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&dir2);
 }
@@ -1911,48 +1883,6 @@ fn open_or_init_meta_reads_written_fields_and_rejects_bad_files() {
     );
 }
 
-/// Two new slot rows share one `pwrite` when they are adjacent. Separate
-/// writes leave the same bytes a reopen reads. The merge is the persist
-/// path for a burst of admits.
-#[test]
-fn adjacent_slot_records_touch_when_the_next_starts_at_the_end() {
-    assert!(Mempool::adjacent_slot_records(64, 64));
-    assert!(!Mempool::adjacent_slot_records(64, 112));
-}
-
-#[test]
-fn abandon_live_clears_every_slot_on_reopen() {
-    let dir = tmp_dir();
-    let mut mp = Mempool::open_or_create(&dir).unwrap();
-    put_live(&mut mp, &Txid::from_byte_array([0x81; 32]), 1, 400);
-    put_live(&mut mp, &Txid::from_byte_array([0x82; 32]), 1, 400);
-    mp.flush().unwrap();
-    // Two live rows and a cap of 2: slot 1 is only reached by `slot * SLOT_REC`.
-    mp.testing_pin_full_slot_table();
-    assert_eq!(mp.abandon_live().unwrap(), 2);
-    drop(mp);
-    let mp = Mempool::open_or_create(&dir).unwrap();
-    assert_eq!(mp.live_count(), 0);
-    assert!(mp.load_live_txs().unwrap().is_empty());
-    let _ = fs::remove_dir_all(&dir);
-}
-
-/// Free, live, and dead slot counts. No RPC returns the split. Eviction
-/// and compact both read it to decide whether a slot is reusable.
-#[test]
-fn slot_stats_counts_free_live_and_dead() {
-    let dir = tmp_dir();
-    let mut mp = Mempool::open_or_create(&dir).unwrap();
-    let cap = mp.meta().slot_cap;
-    let slot = put_live(&mut mp, &Txid::from_byte_array([0x91; 32]), 1, 400);
-    let (free, live, dead) = mp.slot_stats();
-    assert_eq!((free, live, dead), (cap - 1, 1, 0));
-    mp.mark_slot_dead(slot).unwrap();
-    let (free, live, dead) = mp.slot_stats();
-    assert_eq!((free, live, dead), (cap - 1, 0, 1));
-    let _ = fs::remove_dir_all(&dir);
-}
-
 /// A live slot whose body length runs past the file. Compact refuses it.
 /// A normal reopen never builds this row. Startup compact of a torn
 /// slots file is the path that returns the error.
@@ -1979,51 +1909,54 @@ fn compact_rejects_a_live_slot_whose_body_range_is_not_in_the_file() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Pure slot-record / body-header helpers and per-slot field roundtrips
+/// (`adjacent_slot_records`, `body_logical_len`, `live_accept_secs`,
+/// `set_slot_trust_kept`, `testing_set_slot_cap`, and `load_live_txs`).
 #[test]
-fn body_logical_len_reads_the_word_and_rejects_short() {
+fn mempool_slot_record_accessors_cap_and_body_len_neighborhood() {
+    assert!(Mempool::adjacent_slot_records(64, 64));
+    assert!(!Mempool::adjacent_slot_records(64, 112));
+
     let mut body = vec![0u8; BODY_HEADER];
     body[8..16].copy_from_slice(&24u64.to_le_bytes());
     body.extend_from_slice(&[0u8; 8]);
     assert_eq!(body_logical_len(&body).unwrap(), 24);
-    match body_logical_len(&body[..8]) {
-        Err(MempoolError::Corrupt("body too short")) => {}
-        Err(err) => panic!("{err}"),
-        Ok(_) => panic!("a short body reported a length"),
-    }
+    assert!(matches!(
+        body_logical_len(&body[..8]),
+        Err(MempoolError::Corrupt("body too short"))
+    ));
     body[8..16].copy_from_slice(&4u64.to_le_bytes());
-    match body_logical_len(&body) {
-        Err(MempoolError::Corrupt("body logical len")) => {}
-        Err(err) => panic!("{err}"),
-        Ok(_) => panic!("a logical length under the header was accepted"),
-    }
-}
+    assert!(matches!(
+        body_logical_len(&body),
+        Err(MempoolError::Corrupt("body logical len"))
+    ));
 
-/// Accept time is the named slot's record. Slot 0 and slot 1 share an
-/// offset when the stride is divided away.
-#[test]
-fn live_accept_secs_reads_the_named_slot() {
     let dir = tmp_dir();
     let mut mp = Mempool::open_or_create(&dir).unwrap();
     let tx = tiny_tx();
-    let a = Txid::from_byte_array([0xa1; 32]);
-    let b = Txid::from_byte_array([0xb2; 32]);
+    let tid0 = tx.compute_txid();
+    let tid1 = Txid::from_byte_array([0xb2; 32]);
     let s0 = mp
-        .append_live_tx(&tx, &a, &tx.compute_wtxid(), 1, 80, 0, 11, &[])
+        .append_live_tx(&tx, &tid0, &tx.compute_wtxid(), 15, 80, 0, 11, &[])
         .unwrap();
     let s1 = mp
-        .append_live_tx(&tx, &b, &tx.compute_wtxid(), 1, 80, 0, 22, &[])
+        .append_live_tx(&tx, &tid1, &tx.compute_wtxid(), 1, 80, 0, 22, &[])
         .unwrap();
-    assert_eq!(mp.live_accept_secs(s0), Some(11));
-    assert_eq!(mp.live_accept_secs(s1), Some(22));
-    let _ = fs::remove_dir_all(&dir);
-}
+    assert_eq!(
+        (mp.live_accept_secs(s0), mp.live_accept_secs(s1)),
+        (Some(11), Some(22))
+    );
+    mp.set_slot_trust_kept(s1, true);
+    let live = mp.load_live_txs().unwrap();
+    assert_eq!(live.len(), 2);
+    let r0 = live.iter().find(|t| t.slot == s0).unwrap();
+    let r1 = live.iter().find(|t| t.slot == s1).unwrap();
+    assert_eq!(
+        (r0.packed.txid, r0.packed.fee_sat, r0.trust_kept),
+        (tid0, 15, false)
+    );
+    assert_eq!((r1.packed.txid, r1.trust_kept), (tid1, true));
 
-/// The logical cap is the image's record count. Compaction reads that cap
-/// (`testing_set_slot_cap` in the admit path). One past the image is refused.
-#[test]
-fn slot_cap_matches_the_image_stride() {
-    let dir = tmp_dir();
-    let mut mp = Mempool::open_or_create(&dir).unwrap();
     let fit = ((mp.slots.len() - SLOTS_HEADER) / SLOT_REC) as u32;
     mp.testing_set_slot_cap(fit);
     assert_eq!(mp.meta().slot_cap, fit);
@@ -2037,39 +1970,6 @@ fn slot_cap_refuses_one_past_the_image() {
     let mut mp = Mempool::open_or_create(&dir).unwrap();
     let fit = ((mp.slots.len() - SLOTS_HEADER) / SLOT_REC) as u32;
     mp.testing_set_slot_cap(fit + 1);
-}
-
-/// The trust byte is slot 1's own record. Reopen of a warned tx reads it
-/// (`trust_kept` survives restart).
-#[test]
-fn trust_flag_lands_on_its_own_slot() {
-    let dir = tmp_dir();
-    let mut mp = Mempool::open_or_create(&dir).unwrap();
-    let a = Txid::from_byte_array([0xa3; 32]);
-    let b = Txid::from_byte_array([0xb4; 32]);
-    let s0 = put_live(&mut mp, &a, 1, 80);
-    let s1 = put_live(&mut mp, &b, 1, 80);
-    mp.set_slot_trust_kept(s1, true);
-    let live = mp.load_live_txs().unwrap();
-    let row = |slot: u32| live.iter().find(|t| t.slot == slot).unwrap();
-    assert!(!row(s0).trust_kept);
-    assert!(row(s1).trust_kept);
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn live_slot_accept_secs_and_txid_roundtrip() {
-    let dir = tmp_dir();
-    let mut mp = Mempool::open_or_create(&dir).unwrap();
-    let tx = tiny_tx();
-    let tid = tx.compute_txid();
-    let slot = put_live(&mut mp, &tid, 15, 80);
-    assert_eq!(mp.live_accept_secs(slot), Some(1_700_000_000));
-    let live = mp.load_live_txs().unwrap();
-    assert_eq!(live.len(), 1);
-    assert_eq!(live[0].packed.txid, tid);
-    assert_eq!(live[0].packed.fee_sat, 15);
-    assert_eq!(live[0].slot, slot);
 }
 
 /// A persist that failed after its arm already appended and synced the

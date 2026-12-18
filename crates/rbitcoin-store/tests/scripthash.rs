@@ -686,64 +686,22 @@ fn put_unique(t: &ScriptHashTable, tag: u8, n: u32) {
     }
 }
 
+/// `ScriptHashRecord` helpers, thin create/dedup/unlink roundtrips, ingest-only
+/// placement (no live OA `scripthash.head`), flush/reopen, and `for_each_live_create`.
 #[test]
-fn script_hash_record_helpers_and_table_flush_open() {
-    let e = Fk(9);
-    let r = ScriptHashRecord::from_fk([1u8; 32], e);
-    assert_eq!(r.create_tx_fk, e);
+fn scripthash_record_thin_crud_ingest_and_live_walk_neighborhood() {
+    let r = ScriptHashRecord::from_fk([1u8; 32], Fk(9));
+    assert_eq!(r.create_tx_fk, Fk(9));
     assert!(!r.is_tombstone());
-    let tomb = ScriptHashRecord::from_fk([2u8; 32], Fk::NULL);
-    assert!(tomb.is_tombstone());
+    assert!(ScriptHashRecord::from_fk([2u8; 32], Fk::NULL).is_tombstone());
     let _ = script_hash(&[0x00, 0x14]);
 
     let dir = tmp();
     let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let sh = script_hash(&[0x99]);
-    put_create(&t, rec(sh, 1, 0));
-    let _ = put_create_batch(&t, &[] as &[ScriptHashRecord]);
+    let sh = script_hash(&[0x51]);
+    put_create(&t, rec(sh, 3, 0));
+    assert_eq!(put_create_batch(&t, &[] as &[ScriptHashRecord]), 0);
     assert_eq!(t.entry_count(), 1);
-    t.flush().unwrap();
-    t.flush_async().unwrap();
-    drop(t);
-    let t = ScriptHashTable::open_tiny(&dir).unwrap();
-    assert_eq!(t.entries(&sh).unwrap().len(), 1);
-    let mut n = 0u32;
-    t.for_each_live_create(|_fk| {
-        n += 1;
-    })
-    .unwrap();
-    assert_eq!(n, 1);
-    assert!(t.entries(&[0u8; 32]).unwrap().is_empty());
-    assert!(t.head_value(&[0u8; 32]).unwrap().is_none());
-}
-
-#[test]
-fn scripthash_thin_roundtrip() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let sh = script_hash(&[0x51]);
-    put_create(&t, rec(sh, 3, 0));
-    let entries = t.entries(&sh).unwrap();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].1.create_tx_fk, Fk(3));
-    put_create(&t, rec(sh, 3, 0));
-    assert_eq!(t.entries(&sh).unwrap().len(), 1);
-    put_create(&t, rec(sh, 4, 1));
-    assert_eq!(t.entries(&sh).unwrap().len(), 2);
-    assert!(t.unlink_create(&sh, Fk(4), 1).unwrap());
-    assert_eq!(t.entries(&sh).unwrap().len(), 1);
-    assert!(!t.unlink_create(&[0u8; 32], Fk(1), 0).unwrap());
-    assert!(!t.unlink_create(&sh, Fk(99), 0).unwrap());
-    assert!(t.unlink_create(&sh, Fk(3), 0).unwrap());
-    assert!(t.entries(&sh).unwrap().is_empty());
-}
-
-#[test]
-fn incremental_absent_lands_on_ingest() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let sh = script_hash(&[0x51]);
-    put_create(&t, rec(sh, 3, 0));
     assert_eq!(t.entries(&sh).unwrap().len(), 1);
     assert!(
         t.ingest
@@ -756,101 +714,86 @@ fn incremental_absent_lands_on_ingest() {
             .is_some(),
         "new key must live on ingest, not live OA main"
     );
-    assert!(
-        !dir.join("scripthash.head").exists(),
-        "create must not plant a live OA at scripthash.head"
-    );
-    t.flush().unwrap();
-    drop(t);
-    let t = ScriptHashTable::open_tiny(&dir).unwrap();
-    assert_eq!(t.entries(&sh).unwrap().len(), 1);
     assert!(!dir.join("scripthash.head").exists());
+    t.flush().unwrap();
+    t.flush_async().unwrap();
+    drop(t);
+
+    let t = ScriptHashTable::open_tiny(&dir).unwrap();
+    assert!(!dir.join("scripthash.head").exists());
+    let entries = t.entries(&sh).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].1.create_tx_fk, Fk(3));
+    assert!(t.entries(&[0u8; 32]).unwrap().is_empty());
+    assert!(t.head_value(&[0u8; 32]).unwrap().is_none());
+
+    // Dedup, second create, unlink missing/present, and live-create walk.
+    put_create(&t, rec(sh, 3, 0));
+    assert_eq!(t.entries(&sh).unwrap().len(), 1);
+    put_create(&t, rec(sh, 4, 1));
+    put_create(&t, rec(sh, 5, 0));
+    assert_eq!(t.entries(&sh).unwrap().len(), 3);
+    assert!(t.unlink_create(&sh, Fk(4), 1).unwrap());
+    assert!(!t.unlink_create(&[0u8; 32], Fk(1), 0).unwrap());
+    assert!(!t.unlink_create(&sh, Fk(99), 0).unwrap());
+    let mut seen = Vec::new();
+    t.for_each_live_create(|c| seen.push(c.0)).unwrap();
+    seen.sort_unstable();
+    assert_eq!(seen, vec![3, 5]);
+    assert!(t.unlink_create(&sh, Fk(3), 0).unwrap());
+    assert!(t.unlink_create(&sh, Fk(5), 0).unwrap());
+    assert!(t.entries(&sh).unwrap().is_empty());
 }
 
+/// Slab class promotion ladder (1 -> 2 -> 5 -> extent chain at 257), `entry_count`,
+/// and `fk <= max` skip behavior.
 #[test]
-fn put_create_uses_slabs_then_pages() {
+fn put_create_slab_promotion_ladder_and_extent_transition() {
     let dir = tmp();
     let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let sh = script_hash(&[0x15]);
-    for i in 1..=5u64 {
-        put_create(&t, rec(sh, i, 0));
-    }
-    match t.head_value(&sh).unwrap().unwrap() {
-        ShHeadValue::Slab { class, used, off } => {
-            assert_eq!(class, 1, "5 fks with slack → class 1 (64 B, cap 8)");
-            assert_eq!(used, 5);
-            assert!(off >= 4096);
-        }
-        other => panic!("expected class-1 slab, got {other:?}"),
-    }
-    assert_eq!(t.entries(&sh).unwrap().len(), 5);
-    for i in 6..=9u64 {
-        put_create(&t, rec(sh, i, 0));
-    }
-    match t.head_value(&sh).unwrap().unwrap() {
-        ShHeadValue::Slab { class, used, .. } => {
-            assert_eq!(class, 2, "9th fk grows class 1 → 2");
-            assert_eq!(used, 9);
-        }
-        other => panic!("expected class-2 slab, got {other:?}"),
-    }
-    assert_eq!(
-        put_create_batch(&t, [rec(sh, 9, 0), rec(sh, 5, 0)]),
-        0,
-        "fk ≤ max is a skip"
-    );
-    let rest: Vec<_> = (10..=257u64).map(|i| rec(sh, i, 0)).collect();
-    assert_eq!(put_create_batch(&t, rest), 248);
-    match t.head_value(&sh).unwrap().unwrap() {
-        ShHeadValue::Extent { last_page } => {
-            assert!(last_page > 0);
-        }
-        other => panic!("expected page chain at 257, got {other:?}"),
-    }
-    assert_eq!(t.entries(&sh).unwrap().len(), 257);
-    assert!(t.create_fks(&sh).unwrap().contains(&Fk(257)));
-    assert!(!t.create_fks(&sh).unwrap().contains(&Fk(258)));
-}
 
-#[test]
-fn promote_ladder_inline_to_paged() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let sh = script_hash(&[0x52]);
+    // Incremental 5 -> class 1, 9 -> class 2, 257 -> extent.
+    let sh1 = script_hash(&[0x15]);
     for i in 1..=5u64 {
-        put_create(&t, rec(sh, i, i as u32));
-    }
-    assert_eq!(t.entries(&sh).unwrap().len(), 5);
-    let v = t.head_value(&sh).unwrap().unwrap();
-    match v {
-        ShHeadValue::Slab { class, used, off } => {
-            assert_eq!(class, 1);
-            assert_eq!(used, 5);
-            assert!(off > 0);
-        }
-        other => panic!("expected slab, got {other:?}"),
+        put_create(&t, rec(sh1, i, i as u32));
     }
     assert_eq!(t.entry_count(), 5);
-}
-
-#[test]
-fn put_create_batch_many_uses_pages() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let sh = script_hash(&[0x53]);
-    let recs: Vec<_> = (0..100u32).map(|v| rec(sh, u64::from(v) + 1, v)).collect();
-    let n = put_create_batch(&t, recs);
-    assert_eq!(n, 100);
-    let v = t.head_value(&sh).unwrap().unwrap();
-    match v {
-        ShHeadValue::Slab { class, used, off } => {
-            assert_eq!(class, 5, "100 fks → class 5 (cap 128)");
-            assert_eq!(used, 100);
-            assert!(off > 0);
-        }
-        other => panic!("expected slab, got {other:?}"),
+    assert!(matches!(
+        t.head_value(&sh1).unwrap().unwrap(),
+        ShHeadValue::Slab { class: 1, used: 5, off } if off >= 4096
+    ));
+    assert_eq!(t.entries(&sh1).unwrap().len(), 5);
+    for i in 6..=9u64 {
+        put_create(&t, rec(sh1, i, 0));
     }
-    assert_eq!(t.entries(&sh).unwrap().len(), 100);
+    assert!(matches!(
+        t.head_value(&sh1).unwrap().unwrap(),
+        ShHeadValue::Slab {
+            class: 2,
+            used: 9,
+            ..
+        }
+    ));
+    assert_eq!(put_create_batch(&t, [rec(sh1, 9, 0), rec(sh1, 5, 0)]), 0);
+    let rest: Vec<_> = (10..=257u64).map(|i| rec(sh1, i, 0)).collect();
+    assert_eq!(put_create_batch(&t, rest), 248);
+    assert!(matches!(
+        t.head_value(&sh1).unwrap().unwrap(),
+        ShHeadValue::Extent { last_page } if last_page > 0
+    ));
+    assert_eq!(t.entries(&sh1).unwrap().len(), 257);
+    assert!(t.create_fks(&sh1).unwrap().contains(&Fk(257)));
+    assert!(!t.create_fks(&sh1).unwrap().contains(&Fk(258)));
+
+    // Single batch of 100 promotes straight to class 5 (cap 128).
+    let sh2 = script_hash(&[0x53]);
+    let recs: Vec<_> = (0..100u32).map(|v| rec(sh2, u64::from(v) + 1, v)).collect();
+    assert_eq!(put_create_batch(&t, recs), 100);
+    assert!(matches!(
+        t.head_value(&sh2).unwrap().unwrap(),
+        ShHeadValue::Slab { class: 5, used: 100, off } if off > 0
+    ));
+    assert_eq!(t.entries(&sh2).unwrap().len(), 100);
 }
 
 #[test]
@@ -899,18 +842,37 @@ fn create_count_inline_slab_and_extent_stamp() {
     );
 }
 
+/// Duplicate batch idempotence, disk-head append across batches, and keeping
+/// sealed main home when `live_count == 0` with occupied heads.
 #[test]
-fn put_create_batch_chains() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let sh = script_hash(&[0x51]);
-    let recs: Vec<_> = (0..3u32).map(|v| rec(sh, u64::from(v) + 1, v)).collect();
-    let n = put_create_batch(&t, &recs);
-    assert_eq!(n, 3);
-    assert_eq!(t.entries(&sh).unwrap().len(), 3);
-    let n2 = put_create_batch(&t, &recs);
-    assert_eq!(n2, 0);
-    assert_eq!(t.entries(&sh).unwrap().len(), 3);
+fn put_create_batch_idempotence_disk_append_and_zero_live_home() {
+    let dir1 = tmp();
+    let t1 = ScriptHashTable::create_tiny(&dir1).unwrap();
+    let sh_a = script_hash(&[0x51]);
+    let recs: Vec<_> = (0..3u32).map(|v| rec(sh_a, u64::from(v) + 1, v)).collect();
+    assert_eq!(put_create_batch(&t1, &recs), 3);
+    assert_eq!(t1.entries(&sh_a).unwrap().len(), 3);
+    assert_eq!(put_create_batch(&t1, &recs), 0);
+    assert_eq!(t1.entries(&sh_a).unwrap().len(), 3);
+
+    let sh_b = script_hash(&[0x52]);
+    assert_eq!(t1.put_create_batch_append(&[rec(sh_b, 1, 0)]).unwrap().0, 1);
+    assert_eq!(t1.put_create_batch_append(&[rec(sh_b, 2, 0)]).unwrap().0, 1);
+    assert_eq!(create_fks(&t1, &sh_b), vec![1, 2]);
+
+    let dir2 = tmp();
+    let t2 = ScriptHashTable::create_tiny(&dir2).unwrap();
+    let sh_c = script_hash(&[0x7e]);
+    let mut session = t2.pack_shard_session(0).unwrap();
+    push_chain(&mut session, sh_c, &[Fk(1)]);
+    seal_session(&t2, 0, session);
+    assert!(matches!(t2.key_home(&sh_c).unwrap(), KeyHome::Main));
+    t2.test_zero_live_count_keep_head().unwrap();
+    assert_eq!(t2.entry_count(), 0);
+    assert!(!t2.head_is_empty());
+    put_create(&t2, rec(sh_c, 2, 0));
+    assert!(matches!(t2.key_home(&sh_c).unwrap(), KeyHome::Main));
+    assert_eq!(create_fks(&t2, &sh_c), vec![1, 2]);
 }
 
 /// Re-queued lower/equal FKs are skipped; only higher append. Multi-page max
@@ -951,53 +913,6 @@ fn put_create_batch_skips_leq_max_appends_higher() {
         assert_eq!(e.create_tx_fk.0, (i as u64) + 1);
     }
     assert_eq!(put_create_batch(&t, [rec(sh, 1, 0), rec(sh, 2, 0)]), 0);
-}
-
-#[test]
-fn append_second_batch_locates_head_from_disk() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let sh = script_hash(&[0x51]);
-    let (n, _) = t.put_create_batch_append(&[rec(sh, 1, 0)]).unwrap();
-    assert_eq!(n, 1);
-    let (n2, _) = t.put_create_batch_append(&[rec(sh, 2, 0)]).unwrap();
-    assert_eq!(n2, 1);
-    let fks: Vec<_> = t
-        .entries(&sh)
-        .unwrap()
-        .into_iter()
-        .map(|(_, r)| r.create_tx_fk)
-        .collect();
-    assert_eq!(fks, vec![Fk(1), Fk(2)]);
-}
-
-#[test]
-fn append_after_zero_live_count_keeps_sealed_home() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let sh = script_hash(&[0x7e]);
-    let mut session = t.pack_shard_session(0).unwrap();
-    push_chain(&mut session, sh, &[Fk(1)]);
-    seal_session(&t, 0, session);
-    assert!(matches!(t.key_home(&sh).unwrap(), KeyHome::Main));
-    t.test_zero_live_count_keep_head().unwrap();
-    assert_eq!(t.entry_count(), 0);
-    assert!(!t.head_is_empty());
-    put_create(&t, rec(sh, 2, 0));
-    assert!(
-        matches!(t.key_home(&sh).unwrap(), KeyHome::Main),
-        "crash mid-finish (live_count=0, heads occupied) must still probe sealed main"
-    );
-    let fks: Vec<_> = t
-        .entries(&sh)
-        .unwrap()
-        .into_iter()
-        .map(|(_, r)| r.create_tx_fk)
-        .collect();
-    assert!(
-        fks.contains(&Fk(1)) && fks.contains(&Fk(2)),
-        "append must not dual-home ingest over sealed rows: {fks:?}"
-    );
 }
 
 #[test]
@@ -1691,62 +1606,30 @@ fn pack_one_shard() {
     }
 }
 
-/// Store create must not plant `scripthash.ovf/ingest`. That file stays empty
-/// through IBD and materialize, and a zero sidecar makes every later open scan it.
+/// Store create leaves no empty ingest file, `seal_ingest` removes it without
+/// planting an empty replacement, and `publish_packed_shard` succeeds on an
+/// absent mainnet-scale ingest without walking slots.
 #[test]
-fn create_leaves_no_empty_ingest() {
-    let dir = tmp();
-    let _t = ScriptHashTable::create_tiny(&dir).unwrap();
-    assert!(
-        !ingest_path(dir.path()).exists(),
-        "store create planted an empty scripthash ingest"
-    );
-}
-
-/// Seal drains the ingest. The replacement file is created by the next insert,
-/// not by the seal itself.
-#[test]
-fn seal_does_not_leave_an_empty_ingest() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    t.ingest_insert_many(&[([0x22u8; 32], ShHeadValue::inline_one(Fk(9)))])
+fn ingest_absent_at_create_seal_and_empty_shard_publish() {
+    let dir1 = tmp();
+    let t1 = ScriptHashTable::create_tiny(&dir1).unwrap();
+    assert!(!ingest_path(dir1.path()).exists());
+    t1.ingest_insert_many(&[([0x22u8; 32], ShHeadValue::inline_one(Fk(9)))])
         .unwrap();
-    assert!(ingest_path(dir.path()).exists());
-    t.seal_ingest().unwrap();
-    assert!(
-        !ingest_path(dir.path()).exists(),
-        "seal recreated an empty scripthash ingest"
-    );
-    assert_eq!(
-        t.entries(&[0x22u8; 32]).unwrap().len(),
-        1,
-        "seal dropped the key it had just written"
-    );
-    t.ingest_insert_many(&[([0x33u8; 32], ShHeadValue::inline_one(Fk(10)))])
+    assert!(ingest_path(dir1.path()).exists());
+    t1.seal_ingest().unwrap();
+    assert!(!ingest_path(dir1.path()).exists());
+    assert_eq!(t1.entries(&[0x22u8; 32]).unwrap().len(), 1);
+    t1.ingest_insert_many(&[([0x33u8; 32], ShHeadValue::inline_one(Fk(10)))])
         .unwrap();
-    assert_eq!(
-        t.entries(&[0x33u8; 32]).unwrap().len(),
-        1,
-        "the insert after seal missed the new key"
-    );
-    assert!(ingest_path(dir.path()).exists());
-}
+    assert_eq!(t1.entries(&[0x33u8; 32]).unwrap().len(), 1);
+    assert!(ingest_path(dir1.path()).exists());
 
-/// Mainnet ingest is 2^25 slots. Sealing a shard must not walk that table when
-/// no ingest file exists: one pass per shard holds tip entry past the RPC
-/// cookie window. Store create leaves the file absent, which is known empty.
-#[test]
-fn empty_ingest_shard_seal_does_not_walk_slots() {
-    let dir = tmp();
-    let t = ScriptHashTable::create(dir.path()).unwrap();
-    assert!(t.head_is_empty());
-    assert!(
-        !ingest_path(dir.path()).exists(),
-        "an absent ingest is the known-empty head"
-    );
-    let session = t.pack_shard_session(0).unwrap();
-    let pack = session.finish_pack().unwrap();
-    t.publish_packed_shard(0, pack)
+    let dir2 = tmp();
+    let t2 = ScriptHashTable::create(dir2.path()).unwrap();
+    assert!(t2.head_is_empty() && !ingest_path(dir2.path()).exists());
+    let pack = t2.pack_shard_session(0).unwrap().finish_pack().unwrap();
+    t2.publish_packed_shard(0, pack)
         .expect("absent ingest is not scanned");
 }
 
@@ -1783,60 +1666,43 @@ fn shard0_key(i: u8) -> [u8; 32] {
 }
 
 #[test]
-fn pack_shard_session_inline_one_fk_does_not_grow_body() {
-    {
-        let dir = tmp();
-        let t = four_shard_table(&dir);
-        let payload0 = payload_start(FILE_HEADER_LEN);
-        let mut session = t.pack_shard_session(0).unwrap();
-        session.push_sorted_fk(shard0_key(1), Fk(7)).unwrap();
-        let pack = session.finish_pack().unwrap();
-        assert_eq!(pack.keys, 1);
-        assert_eq!(pack.creates, 1);
-        assert_eq!(
-            pack.bump, payload0,
-            "1-FK inline must not allocate body: bump={} payload0={}",
-            pack.bump, payload0
-        );
-        t.publish_packed_shard(0, pack).unwrap();
-        assert!(matches!(
-            t.head_value(&shard0_key(1)).unwrap().unwrap(),
-            ShHeadValue::Inline { used: 1, .. }
-        ));
-        assert_eq!(t.entries(&shard0_key(1)).unwrap()[0].0, Fk(7));
-    }
-}
+fn pack_shard_session_inline_and_slab_flush_roundtrip() {
+    // 1. 1-FK inline stays in head without allocating body.
+    let dir1 = tmp();
+    let t1 = four_shard_table(&dir1);
+    let payload0 = payload_start(FILE_HEADER_LEN);
+    let mut s1 = t1.pack_shard_session(0).unwrap();
+    s1.push_sorted_fk(shard0_key(1), Fk(7)).unwrap();
+    let pack1 = s1.finish_pack().unwrap();
+    assert_eq!((pack1.keys, pack1.creates, pack1.bump), (1, 1, payload0));
+    t1.publish_packed_shard(0, pack1).unwrap();
+    assert!(matches!(
+        t1.head_value(&shard0_key(1)).unwrap().unwrap(),
+        ShHeadValue::Inline { used: 1, .. }
+    ));
+    assert_eq!(t1.entries(&shard0_key(1)).unwrap()[0].0, Fk(7));
 
-#[test]
-fn pack_shard_session_slab_flush_times_body_and_roundtrips() {
-    {
-        let dir = tmp();
-        let t = four_shard_table(&dir);
-        let mut session = t.pack_shard_session(0).unwrap();
-        const N: u8 = 32;
-        for i in 0..N {
-            let k = shard0_key(i);
-            let base = u64::from(i) * 10 + 1;
-            session.push_sorted_fk(k, Fk(base)).unwrap();
-            session.push_sorted_fk(k, Fk(base + 1)).unwrap();
-        }
-        let pack = session.finish_pack().unwrap();
-        assert!(
-            pack.body_flush_ns > 0,
-            "slab writes must flush through body_buf: body_flush_ns={}",
-            pack.body_flush_ns
-        );
-        assert_eq!(pack.keys, u64::from(N));
-        assert_eq!(pack.creates, u64::from(N) * 2);
-        t.publish_packed_shard(0, pack).unwrap();
-        for i in 0..N {
-            let k = shard0_key(i);
-            let ents = t.entries(&k).unwrap();
-            assert_eq!(ents.len(), 2, "key {i}");
-            let base = u64::from(i) * 10 + 1;
-            assert_eq!(ents[0].0, Fk(base));
-            assert_eq!(ents[1].0, Fk(base + 1));
-        }
+    // 2. 2-FK slabs flush through body_buf and roundtrip all keys.
+    let dir2 = tmp();
+    let t2 = four_shard_table(&dir2);
+    let mut s2 = t2.pack_shard_session(0).unwrap();
+    const N: u8 = 32;
+    for i in 0..N {
+        let base = u64::from(i) * 10 + 1;
+        push_chain(&mut s2, shard0_key(i), &[Fk(base), Fk(base + 1)]);
+    }
+    let pack2 = s2.finish_pack().unwrap();
+    assert!(pack2.body_flush_ns > 0);
+    assert_eq!(
+        (pack2.keys, pack2.creates),
+        (u64::from(N), u64::from(N) * 2)
+    );
+    t2.publish_packed_shard(0, pack2).unwrap();
+    for i in 0..N {
+        let ents = t2.entries(&shard0_key(i)).unwrap();
+        let base = u64::from(i) * 10 + 1;
+        assert_eq!(ents.len(), 2, "key {i}");
+        assert_eq!((ents[0].0, ents[1].0), (Fk(base), Fk(base + 1)));
     }
 }
 
@@ -3409,93 +3275,60 @@ fn sealed_unlink_keeps_an_outstanding_ingest_ahead() {
     );
 }
 
+/// Cold re-init clears heads even when `live_count` is already 0 and drops
+/// post-pack ingest keys alongside main keys.
 #[test]
-fn reinit_clears_head_when_live_count_already_zero() {
-    // Crash mid-finish: heads durable, alloc live_count still 0.
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+fn reinit_for_cold_materialize_clears_zero_live_and_late_ingest() {
+    let dir1 = tmp();
+    let t1 = ScriptHashTable::create_tiny(&dir1).unwrap();
     let mut sh = [0u8; 32];
     sh[0] = 0x7e;
-    let mut session = t.pack_shard_session(0).unwrap();
-    push_chain(&mut session, sh, &[Fk(42)]);
-    seal_session(&t, 0, session);
-    assert!(!t.head_is_empty());
-    t.test_zero_live_count_keep_head().unwrap();
-    assert_eq!(t.entry_count(), 0);
-    assert!(!t.head_is_empty());
-    t.reinit_empty_for_cold_materialize().unwrap();
-    assert!(t.head_is_empty());
-    assert_eq!(t.entry_count(), 0);
-}
+    let mut s1 = t1.pack_shard_session(0).unwrap();
+    push_chain(&mut s1, sh, &[Fk(42)]);
+    seal_session(&t1, 0, s1);
+    assert!(!t1.head_is_empty());
+    t1.test_zero_live_count_keep_head().unwrap();
+    assert_eq!(t1.entry_count(), 0);
+    assert!(!t1.head_is_empty());
+    t1.reinit_empty_for_cold_materialize().unwrap();
+    assert!(t1.head_is_empty() && t1.entry_count() == 0);
 
-/// A key first seen after the pack lives in the ingest head, which is looked
-/// up before main. A cold re-init that kept it would serve the old chain and
-/// add the repacked one on top.
-#[test]
-fn reinit_drops_a_key_first_seen_after_the_pack() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let packed = script_hash(&[0x71]);
-    let late = script_hash(&[0x72]);
-    let mut session = t.pack_shard_session(0).unwrap();
-    push_chain(&mut session, packed, &[Fk(42)]);
-    seal_session(&t, 0, session);
-    put_create(&t, rec(late, 7, 1));
-    put_create(&t, rec(late, 8, 2));
-    assert_eq!(t.entries(&late).unwrap().len(), 2, "late key is indexed");
-    t.reinit_empty_for_cold_materialize().unwrap();
-    assert!(t.head_is_empty());
-    assert!(t.entries(&late).unwrap().is_empty(), "late key is gone");
-    assert!(t.entries(&packed).unwrap().is_empty());
+    let dir2 = tmp();
+    let t2 = ScriptHashTable::create_tiny(&dir2).unwrap();
+    let (packed, late) = (script_hash(&[0x71]), script_hash(&[0x72]));
+    let mut s2 = t2.pack_shard_session(0).unwrap();
+    push_chain(&mut s2, packed, &[Fk(42)]);
+    seal_session(&t2, 0, s2);
+    put_create(&t2, rec(late, 7, 1));
+    put_create(&t2, rec(late, 8, 2));
+    assert_eq!(t2.entries(&late).unwrap().len(), 2);
+    t2.reinit_empty_for_cold_materialize().unwrap();
+    assert!(t2.head_is_empty());
+    assert!(t2.entries(&late).unwrap().is_empty());
+    assert!(t2.entries(&packed).unwrap().is_empty());
 }
 
 #[test]
-fn open_discards_legacy_head_and_keeps_runs() {
-    {
+fn open_discards_legacy_head_with_and_without_runs() {
+    for with_runs in [true, false] {
         let dir = tmp();
-        let _t = ScriptHashTable::create_tiny(&dir).unwrap();
-        drop(_t);
+        drop(ScriptHashTable::create_tiny(&dir).unwrap());
         std::fs::create_dir_all(dir.join("scripthash.head")).unwrap();
         std::fs::write(dir.join("scripthash.head").join("00"), b"leftover-oa").unwrap();
-
         let runs_dir = dir.join("scripthash.runs");
-        std::fs::create_dir_all(&runs_dir).unwrap();
-        std::fs::write(runs_dir.join("000001.run"), b"leftover").unwrap();
-
+        if with_runs {
+            std::fs::create_dir_all(&runs_dir).unwrap();
+            std::fs::write(runs_dir.join("000001.run"), b"leftover").unwrap();
+        }
         ScriptHashTable::open_tiny(&dir).unwrap();
         assert!(!dir.join("scripthash.head").exists());
-        assert_eq!(
-            std::fs::read(runs_dir.join("000001.run")).unwrap(),
-            b"leftover"
-        );
+        if with_runs {
+            assert_eq!(
+                std::fs::read(runs_dir.join("000001.run")).unwrap(),
+                b"leftover"
+            );
+        }
     }
-}
-
-#[test]
-fn open_discards_legacy_head_without_runs() {
-    {
-        let dir = tmp();
-        let _t = ScriptHashTable::create_tiny(&dir).unwrap();
-        drop(_t);
-        std::fs::create_dir_all(dir.join("scripthash.head")).unwrap();
-        std::fs::write(dir.join("scripthash.head").join("00"), b"leftover-oa").unwrap();
-        ScriptHashTable::open_tiny(&dir).unwrap();
-        assert!(!dir.join("scripthash.head").exists());
-    }
-}
-
-#[test]
-fn for_each_live_create_skips_unlinked() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let sh = script_hash(&[0x51]);
-    t.put_create_batch_append(&[rec(sh, 1, 0), rec(sh, 2, 0), rec(sh, 3, 0)])
-        .unwrap();
-    t.unlink_create(&sh, Fk(2), 0).unwrap();
-    let mut seen = Vec::new();
-    t.for_each_live_create(|c| seen.push(c.0)).unwrap();
-    seen.sort_unstable();
-    assert_eq!(seen, vec![1, 3]);
 }
 
 fn script_for_prefix_shard(shard: usize, n_shards: usize) -> Vec<u8> {
@@ -4965,33 +4798,38 @@ fn a_failed_stage_that_moved_the_allocator_holds_the_mark() {
     );
 }
 
-/// The mark goes only after the index directories are synced, so a seal's
-/// new name is durable before a crash can miss the mark.
+/// Both a published append and `clear_dirty_after_wipe` sync the index
+/// directories (`scripthash.body`, `scripthash.ovf`, and `scripthash.head`
+/// when present) before dropping `scripthash.dirty`.
 #[cfg(all(debug_assertions, unix))]
 #[test]
-fn a_published_append_syncs_the_index_directories() {
+fn published_append_and_wipe_clear_sync_index_directories() {
+    let assert_index_dirs_synced = |dir: &std::path::Path, synced: &[std::path::PathBuf]| {
+        for sub in ["scripthash.body", "scripthash.ovf"] {
+            let d = dir.join(sub);
+            assert!(d.is_dir(), "{sub}");
+            assert!(synced.contains(&d), "{sub} not synced: {synced:?}");
+        }
+        let head = dir.join("scripthash.head");
+        if head.is_dir() {
+            assert!(
+                synced.contains(&head),
+                "scripthash.head not synced: {synced:?}"
+            );
+        }
+        assert!(!dir.join(SH_DIRTY_NAME).exists());
+    };
+
     let dir = tmp();
     let t = ScriptHashTable::create_tiny(&dir).unwrap();
     rbitcoin_store::file::arm_fsync_dir_trace();
     t.put_create_batch_append(&[rec(script_hash(&[0x60]), 1, 0)])
         .unwrap();
-    let synced = rbitcoin_store::file::take_fsynced_dirs();
-    assert!(!dir.join(SH_DIRTY_NAME).exists());
-    for sub in ["scripthash.body", "scripthash.ovf"] {
-        let d = dir.join(sub);
-        assert!(d.is_dir(), "{sub}");
-        assert!(
-            synced.contains(&d),
-            "{sub} not synced before the mark dropped: {synced:?}"
-        );
-    }
-    let head = dir.join("scripthash.head");
-    if head.is_dir() {
-        assert!(
-            synced.contains(&head),
-            "scripthash.head not synced before the mark dropped: {synced:?}"
-        );
-    }
+    assert_index_dirs_synced(dir.path(), &rbitcoin_store::file::take_fsynced_dirs());
+
+    rbitcoin_store::file::arm_fsync_dir_trace();
+    t.clear_dirty_after_wipe().unwrap();
+    assert_index_dirs_synced(dir.path(), &rbitcoin_store::file::take_fsynced_dirs());
 }
 
 /// A published batch drops the mark. A later key in the same append that
@@ -5285,29 +5123,6 @@ fn a_failed_write_holds_the_dirty_mark() {
     t.commit_deferred_empty_heads().unwrap();
     t.flush().unwrap();
     assert!(marker.exists(), "held after a failed write");
-}
-
-/// A wipe drops `scripthash.dirty` only once the wipe itself is durable: the
-/// reset bodies are synced and so are the directories whose files the wipe
-/// removed (`.packed` marks, ovf heads).
-// Windows has no directory fsync, so nothing is recorded there.
-#[cfg(all(debug_assertions, unix))]
-#[test]
-fn the_wipe_clear_syncs_the_index_directories_first() {
-    let dir = tmp();
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    t.put_create_batch_append(&[rec(script_hash(&[0x5c]), 1, 0)])
-        .unwrap();
-    rbitcoin_store::file::arm_fsync_dir_trace();
-    t.clear_dirty_after_wipe().unwrap();
-    let synced = rbitcoin_store::file::take_fsynced_dirs();
-    for sub in ["scripthash.body", "scripthash.head", "scripthash.ovf"] {
-        let d = dir.join(sub);
-        if d.is_dir() {
-            assert!(synced.contains(&d), "{sub} not synced: {synced:?}");
-        }
-    }
-    assert!(!dir.join(rbitcoin_store::scripthash::SH_DIRTY_NAME).exists());
 }
 
 /// If removing `scripthash.dirty` succeeds but syncing the directory fails,
