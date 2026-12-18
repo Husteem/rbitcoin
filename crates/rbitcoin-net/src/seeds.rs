@@ -1364,33 +1364,6 @@ impl AddrMan {
         (out, paced)
     }
 
-    /// Round-robin-ish: take up to `max` peers starting at `offset`.
-    /// Still prefers better dial tiers by walking a ranked list.
-    pub fn take_outbound_offset_occupied(
-        &self,
-        max: usize,
-        offset: usize,
-        occupied: &[SocketAddr],
-    ) -> Vec<SocketAddr> {
-        if self.order.is_empty() {
-            return Vec::new();
-        }
-        if max == 0 {
-            return Vec::new();
-        }
-        let exclude: HashSet<SocketAddr> = occupied.iter().copied().collect();
-        let ranked = self.take_dial_candidates(self.order.len(), &exclude, occupied);
-        if ranked.is_empty() {
-            return Vec::new();
-        }
-        let n = ranked.len();
-        let mut out = Vec::with_capacity(max.min(n));
-        for i in 0..max.min(n) {
-            out.push(ranked[(offset + i) % n]);
-        }
-        out
-    }
-
     /// Snapshot of all entries (for tests / diagnostics).
     pub fn entries(&self) -> Vec<PeerEntry> {
         self.order.iter().filter_map(|a| self.entry_of(a)).collect()
