@@ -184,13 +184,16 @@ async fn post_rpc(
     serde_json::from_str(json_body).map_err(|e| format!("json: {e} body={json_body}"))
 }
 
+/// A unix socket path exceeding `SUN_LEN` keeps the TCP listener (and its stop
+/// flag) up when TCP is configured, and surfaces the unix bind error when TCP
+/// is disabled.
 #[tokio::test]
-async fn long_socket_path_keeps_the_tcp_stop_flag() {
+async fn long_socket_path_fallback_and_bind_error() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-long-sock").expect("temp dir");
     let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
     let sock = dir.path().join(format!("{}.sock", "s".repeat(200)));
     let mut cfg = regtest_rpc(dir.path());
-    cfg.socket_path = Some(sock);
+    cfg.socket_path = Some(sock.clone());
     let handle = start_rpc(cfg, q, None, None, None, None, None)
         .await
         .expect("tcp listener stays up when the unix path exceeds SUN_LEN");
@@ -207,22 +210,19 @@ async fn long_socket_path_keeps_the_tcp_stop_flag() {
     assert!(stopped["error"].is_null(), "{stopped}");
     assert!(handle.stop.load(Ordering::SeqCst));
     handle.shutdown().await;
-}
 
-#[cfg(unix)]
-#[tokio::test]
-async fn long_socket_path_without_tcp_is_the_bind_error() {
-    let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-long-notcp").expect("temp dir");
-    let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
-    let sock = dir.path().join(format!("{}.sock", "s".repeat(200)));
-    let mut cfg = regtest_rpc(dir.path());
-    cfg.listen = None;
-    cfg.socket_path = Some(sock);
-    let err = match start_rpc(cfg, q, None, None, None, None, None).await {
-        Ok(_) => panic!("no TCP listener means the unix bind error is the result"),
-        Err(e) => e,
-    };
-    assert!(err.contains("rpc unix bind"), "{err}");
+    #[cfg(unix)]
+    {
+        let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
+        let mut cfg = regtest_rpc(dir.path());
+        cfg.listen = None;
+        cfg.socket_path = Some(sock);
+        let err = match start_rpc(cfg, q, None, None, None, None, None).await {
+            Ok(_) => panic!("no TCP listener means the unix bind error is the result"),
+            Err(e) => e,
+        };
+        assert!(err.contains("rpc unix bind"), "{err}");
+    }
 }
 
 #[tokio::test]
@@ -310,48 +310,128 @@ async fn rpc_smoke_getblockcount_and_help() {
     handle.shutdown().await;
 }
 
-/// The scan is an ordinary RPC method: the TCP listener's auth middleware
-/// runs before dispatch, so an unauthenticated body cannot start one.
+async fn post_rpc_bytes(state: &AppState, body: &[u8]) -> (StatusCode, Vec<u8>) {
+    let resp = rpc_post(
+        State(state.clone()),
+        axum::extract::Request::new(Body::from(body.to_vec())),
+    )
+    .await;
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+    (status, bytes.to_vec())
+}
+
+async fn post_rpc_json_body(
+    state: &AppState,
+    req: &serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let (status, bytes) = post_rpc_bytes(state, req.to_string().as_bytes()).await;
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+/// On a TCP listener with `--rest` off: unauthenticated `gettxoutsetinfo` gets
+/// 401 before dispatch, and `/rest/chaininfo.json` gets 404.
 #[tokio::test]
-async fn gettxoutsetinfo_requires_tcp_auth() {
-    let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-txoutset-auth").expect("temp dir");
+async fn tcp_auth_and_rest_off_gates() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-auth-rest-off").expect("temp dir");
     let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
-    let cfg = regtest_rpc(dir.path());
-    let handle = start_rpc(cfg, q, None, None, None, None, None)
+    let handle = start_rpc(regtest_rpc(dir.path()), q, None, None, None, None, None)
         .await
         .unwrap();
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let addr = tcp_addr(&handle);
+    let send_raw = |raw: Vec<u8>| async move {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(&raw).await.unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        String::from_utf8_lossy(&answer).into_owned()
+    };
+
     let body = br#"{"jsonrpc":"1.0","id":1,"method":"gettxoutsetinfo","params":[]}"#;
-    let head = format!(
+    let mut req = format!(
         "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
-    );
-    let mut stream = tokio::net::TcpStream::connect(tcp_addr(&handle))
-        .await
-        .unwrap();
-    stream.write_all(head.as_bytes()).await.unwrap();
-    stream.write_all(body).await.unwrap();
-    let mut answer = Vec::new();
-    stream.read_to_end(&mut answer).await.unwrap();
-    let text = String::from_utf8_lossy(&answer);
+    )
+    .into_bytes();
+    req.extend_from_slice(body);
+    let auth_text = send_raw(req).await;
     assert!(
-        text.contains("401") || text.contains("Unauthorized"),
-        "{text}"
+        auth_text.contains("401") || auth_text.contains("Unauthorized"),
+        "{auth_text}"
+    );
+
+    let rest_text = send_raw(
+        b"GET /rest/chaininfo.json HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".to_vec(),
+    )
+    .await;
+    assert!(
+        rest_text.contains("404"),
+        "REST is off unless --rest: {rest_text}"
     );
     handle.shutdown().await;
 }
 
-/// A second scan is refused before it can take another blocking worker.
+/// While a `gettxoutsetinfo` scan holds `scan_gate`, malformed params still
+/// fail envelope validation first (HTTP 200 in v2, HTTP 400 in v1) and a valid
+/// second scan is refused with `-32603` before touching the store read budget.
 #[tokio::test]
-async fn a_second_txoutsetinfo_is_rejected_while_one_runs() {
+async fn busy_txoutsetinfo_rejects_before_store_budget_and_after_param_check() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (ctx, _dir) = http_wait_ctx();
-    let state = gbt_app(ctx);
-    let _held = state
+    ctx.query.set_api_read_budget(1);
+    let budget = ctx.query.api_read_budget();
+    let _store = budget.acquire(rbitcoin_query::ApiSurface::Rpc).await;
+    let state = gbt_app(Arc::clone(&ctx));
+    let _scan = state
         .scan_gate
         .clone()
         .try_acquire_owned()
         .expect("a fresh scan gate");
+
+    // 1. Direct handler checks with store budget exhausted.
+    let (st, bytes) = post_rpc_bytes(
+        &state,
+        br#"{"jsonrpc":"2.0","method":"gettxoutsetinfo","params":1}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "error": {"code": -32600, "message": "Params must be an array or object"},
+            "id": null,
+        })
+    );
+    let (st, bytes) = post_rpc_bytes(
+        &state,
+        br#"{"jsonrpc":"1.0","id":1,"method":"gettxoutsetinfo","params":1}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        serde_json::json!({
+            "result": null,
+            "error": {"code": -32600, "message": "Params must be an array or object"},
+            "id": 1,
+        })
+    );
+    let (_, bytes) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        post_rpc_bytes(
+            &state,
+            br#"{"jsonrpc":"1.0","id":1,"method":"gettxoutsetinfo","params":[]}"#,
+        ),
+    )
+    .await
+    .expect("a busy scan waited for the store budget");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("already running"), "{text}");
+
+    // 2. Full HTTP/1.1 framing over duplex connection.
     let app = rpc_app(state);
     let (_stop_tx, stop_rx) = tokio::sync::watch::channel(());
     for (body, status, error) in [
@@ -386,93 +466,6 @@ async fn a_second_txoutsetinfo_is_rejected_while_one_runs() {
         assert!(text.starts_with(&format!("HTTP/1.1 {status}")), "{text}");
         assert!(text.contains(error), "{text}");
     }
-}
-
-/// A busy scan must be refused before it parks on the only store permit.
-#[tokio::test]
-async fn a_busy_scan_is_rejected_before_the_store_budget() {
-    let (ctx, _dir) = http_wait_ctx();
-    ctx.query.set_api_read_budget(1);
-    let budget = ctx.query.api_read_budget();
-    let _store = budget.acquire(rbitcoin_query::ApiSurface::Rpc).await;
-    let state = gbt_app(Arc::clone(&ctx));
-    let _scan = state
-        .scan_gate
-        .clone()
-        .try_acquire_owned()
-        .expect("a fresh scan gate");
-    let malformed = br#"{"jsonrpc":"2.0","method":"gettxoutsetinfo","params":1}"#;
-    let response = rpc_post(
-        State(state.clone()),
-        axum::extract::Request::new(Body::from(malformed.as_slice())),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), 4096)
-        .await
-        .expect("malformed body");
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&bytes).expect("json"),
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "error": {"code": -32600, "message": "Params must be an array or object"},
-            "id": null,
-        })
-    );
-    let legacy = br#"{"jsonrpc":"1.0","id":1,"method":"gettxoutsetinfo","params":1}"#;
-    let response = rpc_post(
-        State(state.clone()),
-        axum::extract::Request::new(Body::from(legacy.as_slice())),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let bytes = axum::body::to_bytes(response.into_body(), 4096)
-        .await
-        .expect("legacy body");
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&bytes).expect("json"),
-        serde_json::json!({
-            "result": null,
-            "error": {"code": -32600, "message": "Params must be an array or object"},
-            "id": 1,
-        })
-    );
-    let body = br#"{"jsonrpc":"1.0","id":1,"method":"gettxoutsetinfo","params":[]}"#;
-    let response = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        rpc_post(
-            State(state),
-            axum::extract::Request::new(Body::from(body.as_slice())),
-        ),
-    )
-    .await
-    .expect("a busy scan waited for the store budget");
-    let bytes = axum::body::to_bytes(response.into_body(), 4096)
-        .await
-        .expect("busy body");
-    let text = String::from_utf8_lossy(&bytes);
-    assert!(text.contains("already running"), "{text}");
-}
-
-#[tokio::test]
-async fn rest_is_404_without_the_flag() {
-    let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-rest-off").expect("temp dir");
-    let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
-    let cfg = regtest_rpc(dir.path());
-    let handle = start_rpc(cfg, q, None, None, None, None, None)
-        .await
-        .unwrap();
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut rest = tokio::net::TcpStream::connect(tcp_addr(&handle))
-        .await
-        .unwrap();
-    let get = b"GET /rest/chaininfo.json HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
-    rest.write_all(get).await.unwrap();
-    let mut buf = Vec::new();
-    rest.read_to_end(&mut buf).await.unwrap();
-    let text = String::from_utf8_lossy(&buf);
-    assert!(text.contains("404"), "REST is off unless --rest: {text}");
-    handle.shutdown().await;
 }
 
 async fn post_raw(
@@ -2772,186 +2765,126 @@ async fn rpc_work_queue_exceeded() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `work_queue: Some(0)` is the default depth, so a live listener cannot
-/// start with an empty queue. Call the handler with zero tickets.
+/// Empty work queue returns HTTP 503 (`Work queue depth exceeded\n`) for
+/// ordinary reads, store reads, and long-polls without waiting on a zero store budget.
 #[tokio::test]
-async fn empty_work_queue_is_http_503() {
-    let (ctx, dir) = http_wait_ctx();
-    let state = AppState {
-        ctx,
-        auth: RpcAuth::new("test-token"),
-        cookie: None,
-        work_queue: Arc::new(Semaphore::new(0)),
-        scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-        received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
-        rest_queue: Arc::new(Semaphore::new(1)),
-        rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
-        rest: false,
-        require_auth: true,
-    };
-    let response = rpc_post(
-        State(state),
-        axum::extract::Request::new(Body::from(
-            br#"{"jsonrpc":"1.0","id":1,"method":"getblockcount"}"#.as_slice(),
-        )),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body = axum::body::to_bytes(response.into_body(), 64)
-        .await
-        .expect("503 body");
-    assert_eq!(&body[..], b"Work queue depth exceeded\n");
-    let _ = std::fs::remove_dir_all(dir.path());
-}
-
-/// A built REST reply holds its bytes of the budget until its body is gone.
-/// While the budget is spent a new REST request is 503 and nothing is built.
-/// A reply larger than the whole budget still goes out alone.
-#[tokio::test]
-async fn unwritten_rest_replies_hold_the_byte_budget() {
-    const BUDGET: usize = 16;
-    let (state, dir) = rest_budget_state(BUDGET);
-    let rest_reply_bytes = state.rest_reply_bytes.clone();
-    let get = || {
-        rest_entry(
-            State(state.clone()),
-            axum::http::Request::get("/rest/chaininfo.json")
-                .body(Body::empty())
-                .expect("request"),
+async fn empty_work_queue_is_503_before_store_budget_for_reads_and_long_polls() {
+    let (ctx, _dir) = http_wait_ctx();
+    ctx.query.set_api_read_budget(0);
+    let mut state = gbt_app(ctx);
+    state.work_queue = Arc::new(Semaphore::new(0));
+    state.require_auth = true;
+    for body in [
+        &br#"{"jsonrpc":"1.0","id":1,"method":"getblockcount"}"#[..],
+        &br#"{"jsonrpc":"1.0","id":1,"method":"getbestblockhash"}"#[..],
+        &br#"{"jsonrpc":"1.0","id":1,"method":"waitfornewblock","params":[5000]}"#[..],
+    ] {
+        let (st, bytes) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            post_rpc_bytes(&state, body),
         )
-    };
-    let held = get().await;
-    assert_eq!(held.status(), StatusCode::OK);
-    assert_eq!(
-        rest_reply_bytes.available(),
-        0,
-        "a reply over the budget takes all of it"
-    );
-
-    let refused = get().await;
-    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body = axum::body::to_bytes(refused.into_body(), 64)
         .await
-        .expect("503 body");
-    assert_eq!(&body[..], b"Work queue depth exceeded\n");
-
-    let body = axum::body::to_bytes(held.into_body(), 1 << 20)
-        .await
-        .expect("held body");
-    let v: serde_json::Value = serde_json::from_slice(&body).expect("chaininfo json");
-    assert_eq!(v["chain"], "regtest");
-    // One frame is collected without a copy, so `body` is the reply itself.
-    drop(body);
-    assert_eq!(rest_reply_bytes.available(), BUDGET);
-
-    let again = get().await;
-    assert_eq!(again.status(), StatusCode::OK);
-    drop(again);
-    assert_eq!(
-        rest_reply_bytes.available(),
-        BUDGET,
-        "a dropped body returns its bytes"
-    );
-    let _ = std::fs::remove_dir_all(dir.path());
-}
-
-fn rest_budget_state(budget: usize) -> (AppState, rbitcoin_store::testutil::TempDir) {
-    let (ctx, dir) = http_wait_ctx();
-    let state = AppState {
-        ctx,
-        auth: RpcAuth::new("test-token"),
-        cookie: None,
-        work_queue: Arc::new(Semaphore::new(1)),
-        scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-        received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
-        rest_queue: Arc::new(Semaphore::new(4)),
-        rest_reply_bytes: ReplyBytes::new(budget),
-        rest: true,
-        require_auth: true,
-    };
-    (state, dir)
-}
-
-/// A reply larger than the budget waits for the replies still unwritten
-/// instead of being built and refused. While it waits, a new request is 503
-/// before anything is built, so smaller replies do not keep it out.
-#[tokio::test]
-async fn a_reply_over_the_budget_waits_for_unwritten_replies() {
-    const BUDGET: usize = 16;
-    let (state, dir) = rest_budget_state(BUDGET);
-    let rest_reply_bytes = state.rest_reply_bytes.clone();
-    let get = |state: AppState| {
-        rest_entry(
-            State(state),
-            axum::http::Request::get("/rest/chaininfo.json")
-                .body(Body::empty())
-                .expect("request"),
-        )
-    };
-    let unwritten = rest_reply_bytes.body(vec![0]).await.expect("budget free");
-    let large = tokio::spawn(get(state.clone()));
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while rest_reply_bytes.available() > 0 && !large.is_finished() {
-        assert!(tokio::time::Instant::now() < deadline, "reply never queued");
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        .expect("503 must not wait on the store budget");
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(&bytes[..], b"Work queue depth exceeded\n");
     }
-    assert!(
-        !large.is_finished(),
-        "refused, not waiting: {:?}",
-        large.await
-    );
-    let refused = get(state.clone()).await;
-    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
-    drop(unwritten);
-    let large = large.await.expect("join");
-    assert_eq!(large.status(), StatusCode::OK);
-    drop(large);
-    assert_eq!(rest_reply_bytes.available(), BUDGET);
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
-/// A reply whose bytes stay held past the wait is dropped, and the bytes it
-/// had already taken go back to the budget.
-#[tokio::test(start_paused = true)]
-async fn a_reply_that_waits_too_long_is_dropped() {
-    let budget = ReplyBytes::new(16);
-    let unwritten = budget.body(vec![0; 4]).await.expect("budget free");
-    assert!(budget.body(vec![0; 32]).await.is_none(), "waited forever");
-    assert_eq!(budget.available(), 12);
-    drop(unwritten);
-    assert_eq!(budget.available(), 16);
+fn rest_budget_state(ctx: Arc<rbitcoin_rpc::methods::RpcContext>, budget: usize) -> AppState {
+    let mut state = gbt_app(ctx);
+    state.work_queue = Arc::new(Semaphore::new(1));
+    state.rest_queue = Arc::new(Semaphore::new(4));
+    state.rest_reply_bytes = ReplyBytes::new(budget);
+    state.rest = true;
+    state.require_auth = true;
+    state
 }
 
-/// Hyper drops the body once it has queued the last frame, and that frame
-/// can sit in its write queue while the client stops reading. The budget
-/// covers the reply's memory, so it comes back only when the last frame
-/// handed out is dropped too, not when the body is.
+/// Unwritten REST replies hold the byte budget until collected/dropped (503
+/// while full), oversized replies wait behind unwritten ones before building,
+/// and a queued last frame retains its budget after the `Body` is dropped.
 #[tokio::test]
-async fn a_queued_last_frame_keeps_the_reply_bytes() {
+async fn rest_reply_byte_budget_backpressure_and_last_frame_hold() {
     use hyper::body::Body as _;
-    const BUDGET: usize = 1 << 20;
-    let (state, dir) = rest_budget_state(BUDGET);
-    let rest_reply_bytes = state.rest_reply_bytes.clone();
-    let reply = rest_entry(
-        State(state),
-        axum::http::Request::get("/rest/chaininfo.json")
-            .body(Body::empty())
-            .expect("request"),
-    )
-    .await;
-    assert_eq!(reply.status(), StatusCode::OK);
-    let mut body = reply.into_body();
-    let frame = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx))
-        .await
-        .expect("a frame")
-        .expect("no error");
-    assert!(body.is_end_stream(), "chaininfo is one frame");
-    drop(body);
-    let held = BUDGET - rest_reply_bytes.available();
-    assert!(held > 0, "the queued last frame still holds its bytes");
-    drop(frame);
-    assert_eq!(rest_reply_bytes.available(), BUDGET);
-    let _ = std::fs::remove_dir_all(dir.path());
+    let (ctx, _dir) = http_wait_ctx();
+    let get = |st: AppState| {
+        rest_entry(
+            State(st),
+            axum::http::Request::get("/rest/chaininfo.json")
+                .body(Body::empty())
+                .expect("request"),
+        )
+    };
+
+    // 1. Over-budget reply takes all budget, next gets 503, drop restores budget.
+    {
+        const BUDGET: usize = 16;
+        let state = rest_budget_state(Arc::clone(&ctx), BUDGET);
+        let rb = state.rest_reply_bytes.clone();
+        let held = get(state.clone()).await;
+        assert_eq!(held.status(), StatusCode::OK);
+        assert_eq!(rb.available(), 0);
+        let refused = get(state.clone()).await;
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(refused.into_body(), 64).await.unwrap();
+        assert_eq!(&body[..], b"Work queue depth exceeded\n");
+        let body = axum::body::to_bytes(held.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["chain"],
+            "regtest"
+        );
+        drop(body);
+        assert_eq!(rb.available(), BUDGET);
+        let again = get(state).await;
+        assert_eq!(again.status(), StatusCode::OK);
+        drop(again);
+        assert_eq!(rb.available(), BUDGET);
+    }
+
+    // 2. Oversized reply waits for unwritten replies; concurrent request gets 503.
+    {
+        const BUDGET: usize = 16;
+        let state = rest_budget_state(Arc::clone(&ctx), BUDGET);
+        let rb = state.rest_reply_bytes.clone();
+        let unwritten = rb.body(vec![0]).await.expect("budget free");
+        let large = tokio::spawn(get(state.clone()));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while rb.available() > 0 && !large.is_finished() {
+            assert!(tokio::time::Instant::now() < deadline, "reply never queued");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(!large.is_finished());
+        assert_eq!(get(state).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        drop(unwritten);
+        let large = large.await.unwrap();
+        assert_eq!(large.status(), StatusCode::OK);
+        drop(large);
+        assert_eq!(rb.available(), BUDGET);
+    }
+
+    // 3. Queued last frame holds its bytes even after the Body is dropped.
+    {
+        const BUDGET: usize = 1 << 20;
+        let state = rest_budget_state(Arc::clone(&ctx), BUDGET);
+        let rb = state.rest_reply_bytes.clone();
+        let reply = get(state).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let mut body = reply.into_body();
+        let frame = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx))
+            .await
+            .expect("a frame")
+            .expect("no error");
+        assert!(body.is_end_stream());
+        drop(body);
+        assert!(
+            BUDGET - rb.available() > 0,
+            "queued last frame still holds bytes"
+        );
+        drop(frame);
+        assert_eq!(rb.available(), BUDGET);
+    }
 }
 
 /// A reply over two slices goes out as full slices in order, then the tail,
@@ -2993,39 +2926,34 @@ async fn a_multi_slice_reply_keeps_its_bytes_while_any_slice_lives() {
     assert_eq!(budget.available(), total);
 }
 
+/// A reply whose bytes stay held past the wait is dropped, and the bytes it
+/// had already taken go back to the budget.
+#[tokio::test(start_paused = true)]
+async fn a_reply_that_waits_too_long_is_dropped() {
+    let budget = ReplyBytes::new(16);
+    let unwritten = budget.body(vec![0; 4]).await.expect("budget free");
+    assert!(budget.body(vec![0; 32]).await.is_none(), "waited forever");
+    assert_eq!(budget.available(), 12);
+    drop(unwritten);
+    assert_eq!(budget.available(), 16);
+}
+
 /// A later long-poll drops the work-queue slot. A slot taken during the wait
 /// is waited for, not reported as a queue error. The calls that follow still
 /// run. A POST that has not run a call is still 503.
 #[tokio::test]
 async fn batch_waits_to_retake_the_queue_after_a_long_poll() {
-    let (ctx, dir) = http_wait_ctx();
+    let (ctx, _dir) = http_wait_ctx();
     let work_queue = Arc::new(Semaphore::new(1));
-    let state = AppState {
-        ctx: Arc::clone(&ctx),
-        auth: RpcAuth::new("test-token"),
-        cookie: None,
-        work_queue: Arc::clone(&work_queue),
-        scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-        received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
-        rest_queue: Arc::new(Semaphore::new(1)),
-        rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
-        rest: false,
-        require_auth: true,
-    };
+    let mut state = gbt_app(Arc::clone(&ctx));
+    state.work_queue = Arc::clone(&work_queue);
+    state.require_auth = true;
     let batch = serde_json::json!([
         {"jsonrpc":"1.0","id":1,"method":"getblockcount"},
         {"jsonrpc":"1.0","id":2,"method":"waitfornewblock","params":[60_000]},
         {"jsonrpc":"1.0","id":3,"method":"getblockcount"}
     ]);
-    let waiter = tokio::spawn(async move {
-        rpc_post(
-            State(state),
-            axum::extract::Request::new(Body::from(batch.to_string())),
-        )
-        .await
-    });
-    // getblockcount takes the only slot. The batch drops it before the
-    // long-poll shows in getrpcinfo.
+    let waiter = tokio::spawn(async move { post_rpc_json_body(&state, &batch).await });
     wait_for_active_call(&ctx.active, "waitfornewblock", true).await;
     let held = work_queue
         .clone()
@@ -3040,196 +2968,84 @@ async fn batch_waits_to_retake_the_queue_after_a_long_poll() {
     }
     assert!(
         !waiter.is_finished(),
-        "the batch must wait for a work-queue slot after the long-poll"
+        "batch must wait for work-queue slot after long-poll"
     );
     drop(held);
-    let response = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+    let (st, v) = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
         .await
-        .expect("batch finishes after the slot is free")
+        .expect("batch finishes after slot is free")
         .expect("rpc task");
-    assert_eq!(response.status(), StatusCode::OK, "{response:?}");
-    let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024)
-        .await
-        .expect("body");
-    let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json array");
+    assert_eq!(st, StatusCode::OK);
     let arr = v.as_array().expect("array");
     assert_eq!(arr.len(), 3, "{v}");
     for call in arr {
-        assert!(call["error"].is_null(), "{v}");
-        assert!(!call["result"].is_null(), "{v}");
+        assert!(call["error"].is_null() && !call["result"].is_null(), "{v}");
     }
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
-/// A closed store budget must not be reached when the work queue is already
-/// empty. Acquiring that semaphore would wait forever.
+/// Both REST and JSON-RPC store reads respect their per-surface ceiling of the
+/// shared store-read budget, waiting while at ceiling even with spare permits.
 #[tokio::test]
-async fn full_work_queue_is_503_before_the_store_budget() {
-    let (ctx, dir) = http_wait_ctx();
-    ctx.query.set_api_read_budget(0);
-    let state = AppState {
-        ctx,
-        auth: RpcAuth::new("test-token"),
-        cookie: None,
-        work_queue: Arc::new(Semaphore::new(0)),
-        scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-        received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
-        rest_queue: Arc::new(Semaphore::new(1)),
-        rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
-        rest: false,
-        require_auth: true,
-    };
-    let response = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        rpc_post(
-            State(state),
-            axum::extract::Request::new(Body::from(
-                br#"{"jsonrpc":"1.0","id":1,"method":"getbestblockhash"}"#.as_slice(),
-            )),
-        ),
-    )
-    .await
-    .expect("503 must not wait on the store budget");
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let _ = std::fs::remove_dir_all(dir.path());
-}
+async fn rest_and_rpc_wait_at_their_store_budget_ceilings() {
+    use rbitcoin_query::ApiSurface::{Rest, Rpc};
 
-/// A long-poll whose work queue is already full is HTTP 503 before it waits
-/// on the store budget. Budget 0 would otherwise park the tip poll forever.
-#[tokio::test]
-async fn long_poll_queue_full_is_503_before_the_store_budget() {
-    let (ctx, dir) = http_wait_ctx();
-    ctx.query.set_api_read_budget(0);
-    let state = AppState {
-        ctx,
-        auth: RpcAuth::new("test-token"),
-        cookie: None,
-        work_queue: Arc::new(Semaphore::new(0)),
-        scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-        received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
-        rest_queue: Arc::new(Semaphore::new(1)),
-        rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
-        rest: false,
-        require_auth: true,
-    };
-    let response = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        rpc_post(
-            State(state),
-            axum::extract::Request::new(Body::from(
-                br#"{"jsonrpc":"1.0","id":1,"method":"waitfornewblock","params":[5000]}"#
-                    .as_slice(),
-            )),
-        ),
-    )
-    .await
-    .expect("503 must not wait on the store budget");
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let _ = std::fs::remove_dir_all(dir.path());
-}
-
-/// REST reads count against REST's ceiling of the store-read budget: with
-/// a budget of two and the other surfaces on, REST may hold one permit, so
-/// with it held a REST request waits although the budget has room. REST can
-/// never hold every permit the other readers share.
-#[tokio::test]
-async fn rest_waits_at_its_ceiling_of_the_store_budget() {
-    use rbitcoin_query::ApiSurface::Rest;
-
-    let (ctx, dir) = http_wait_ctx();
+    let (ctx, _dir) = http_wait_ctx();
     ctx.query.set_api_read_budget(2);
     let budget = ctx.query.api_read_budget();
-    assert_eq!(budget.ceil(Rest), 1, "one short of a budget of two");
-    let hold = budget.acquire(Rest).await;
-    let state = || AppState {
-        ctx: Arc::clone(&ctx),
-        auth: RpcAuth::new("test-token"),
-        cookie: None,
-        work_queue: Arc::new(Semaphore::new(4)),
-        scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-        received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
-        rest_queue: Arc::new(Semaphore::new(4)),
-        rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
-        rest: true,
-        require_auth: false,
-    };
-    let get = |st: AppState| {
-        tokio::spawn(rest_entry(
-            State(st),
-            axum::extract::Request::builder()
-                .uri("/rest/chaininfo.json")
-                .body(Body::empty())
-                .unwrap(),
-        ))
-    };
-    let a = get(state());
-    wait_for_store_budget(&ctx).await;
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    assert!(!a.is_finished(), "REST read at its ceiling");
-    assert_eq!(budget.available(), 1, "the budget has room");
-    assert_eq!(budget.waiting(Rest), 1);
-    drop(hold);
-    let resp = tokio::time::timeout(std::time::Duration::from_secs(5), a)
-        .await
-        .expect("REST finishes")
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    // The limits come from the configured budget and the surfaces on, not
-    // from what happens to be free when the listener binds.
-    ctx.query
-        .set_api_surfaces(&[rbitcoin_query::ApiSurface::Rpc, Rest]);
+    let mut state = gbt_app(Arc::clone(&ctx));
+    state.rest_queue = Arc::new(Semaphore::new(4));
+    state.rest = true;
+
+    for surface in [Rest, Rpc] {
+        assert_eq!(
+            budget.ceil(surface),
+            1,
+            "{surface:?}: one short of budget 2"
+        );
+        let hold = budget.acquire(surface).await;
+        let st = state.clone();
+        let req = tokio::spawn(async move {
+            match surface {
+                Rest => {
+                    rest_entry(
+                        State(st),
+                        axum::extract::Request::builder()
+                            .uri("/rest/chaininfo.json")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                }
+                Rpc => {
+                    rpc_post(
+                        State(st),
+                        axum::extract::Request::new(Body::from(
+                            br#"{"jsonrpc":"1.0","id":1,"method":"getblockhash","params":[0]}"#
+                                .as_slice(),
+                        )),
+                    )
+                    .await
+                }
+                _ => unreachable!(),
+            }
+        });
+        wait_for_store_budget(&ctx).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!req.is_finished(), "{surface:?} read at its ceiling");
+        assert_eq!(budget.available(), 1, "the budget has room");
+        assert_eq!(budget.waiting(surface), 1);
+        drop(hold);
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), req)
+            .await
+            .expect("surface finishes")
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    ctx.query.set_api_surfaces(&[Rpc, Rest]);
     ctx.query.set_api_read_budget(8);
     let budget = ctx.query.api_read_budget();
     assert_eq!((budget.min(Rest), budget.ceil(Rest)), (4, 7));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// JSON-RPC reads count against RPC's ceiling, as REST's do: with a budget
-/// of two and the other surfaces on, RPC may hold one permit, so with it
-/// held a store-reading call waits although the budget has room. RPC can
-/// never hold every permit Electrum, Esplora and REST read through.
-#[tokio::test]
-async fn rpc_waits_at_its_ceiling_of_the_store_budget() {
-    use rbitcoin_query::ApiSurface::Rpc;
-
-    let (ctx, dir) = http_wait_ctx();
-    ctx.query.set_api_read_budget(2);
-    let budget = ctx.query.api_read_budget();
-    assert_eq!(budget.ceil(Rpc), 1, "one short of a budget of two");
-    let hold = budget.acquire(Rpc).await;
-    let state = || AppState {
-        ctx: Arc::clone(&ctx),
-        auth: RpcAuth::new("test-token"),
-        cookie: None,
-        work_queue: Arc::new(Semaphore::new(4)),
-        scan_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-        received_tip_waits: Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS)),
-        rest_queue: Arc::new(Semaphore::new(4)),
-        rest_reply_bytes: ReplyBytes::new(REST_REPLY_BYTES),
-        rest: false,
-        require_auth: false,
-    };
-    let post = |st: AppState| {
-        tokio::spawn(rpc_post(
-            State(st),
-            axum::extract::Request::new(Body::from(
-                br#"{"jsonrpc":"1.0","id":1,"method":"getblockhash","params":[0]}"#.as_slice(),
-            )),
-        ))
-    };
-    let a = post(state());
-    wait_for_store_budget(&ctx).await;
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    assert!(!a.is_finished(), "RPC read at its ceiling");
-    assert_eq!(budget.available(), 1, "the budget has room");
-    assert_eq!(budget.waiting(Rpc), 1);
-    drop(hold);
-    let resp = tokio::time::timeout(std::time::Duration::from_secs(5), a)
-        .await
-        .expect("RPC finishes")
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `getblockcount` reads the in-memory tip. It must finish while the only
