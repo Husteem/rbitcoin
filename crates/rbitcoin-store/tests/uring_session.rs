@@ -472,7 +472,7 @@ fn pool_session_pread_harvest_short_read_and_unmatched_cqe() {
 }
 
 #[test]
-fn session_kind_gate_grow_and_tls_reuse() {
+fn default_kind_follows_os_gate_grow_and_tls_reuse() {
     #[cfg(any(target_os = "linux", windows))]
     if std::env::var_os("RBITCOIN_IO").is_none() {
         #[cfg(target_os = "linux")]
