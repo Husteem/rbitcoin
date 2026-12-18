@@ -245,37 +245,44 @@ fn assert_witness_stem_cut(q: &Query) {
     );
 }
 
-/// The prune sidecar can land before the stem cut. Reopen must not finish
-/// that cut at the 288 default when the operator's depth is wider than the tip.
-#[test]
-fn reopen_before_keep_is_set_does_not_cut_a_wider_window() {
-    let (dir, q) = temp_query("prune-keep-reopen");
+fn connect_300_persist_and_reopen(
+    label: &str,
+    witness: u8,
+    persisted_ph: u32,
+) -> (rbitcoin_query::testutil::TempDir, Query, u32, u64) {
+    let (dir, q) = temp_query(label);
     let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 300, &[0x51], &mut hashes);
+    connect_range(&q, Fk::NULL, None, 300, &[witness], &mut hashes);
     let tip = q.tip_height().unwrap().0;
-    assert!((Query::SEQSIGWIT_KEEP_HEIGHTS..400).contains(&tip), "{tip}");
-    q.persist_pruneheight(u32::MAX).unwrap();
-    q.store().sync_spend_durable(tip).unwrap();
-    drop(q);
-
-    let q = Query::open_or_create_tiny(dir.path()).unwrap();
-    assert!(q.prune_seqsigwit());
-    assert_eq!(q.pruneheight(), None);
-    let body = std::fs::metadata(q.store().path().join("seqsigwit.body"))
+    let body_before = std::fs::metadata(q.store().path().join("seqsigwit.body"))
         .unwrap()
         .len();
-    assert!(
-        body > rbitcoin_store::file::FILE_HEADER_LEN as u64,
-        "open cut the stem before the keep depth was set"
-    );
+    assert!(body_before > rbitcoin_store::file::FILE_HEADER_LEN as u64);
+    q.persist_pruneheight(persisted_ph).unwrap();
+    q.store().sync_spend_durable(tip).unwrap();
+    drop(q);
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    let body_after = std::fs::metadata(q.store().path().join("seqsigwit.body"))
+        .unwrap()
+        .len();
+    assert_eq!(body_after, body_before, "{label}: open cut an interrupted stem");
+    (dir, q, tip, body_before)
+}
+
+/// Reopen leaves an interrupted stem intact until startup sets keep depth and
+/// accepts prune: an unset watermark with a wider keep depth (400) keeps genesis.
+#[test]
+fn reopen_before_keep_is_set_does_not_cut_a_wider_window() {
+    let (dir, q, tip, body_before) =
+        connect_300_persist_and_reopen("prune-keep-reopen", 0x51, u32::MAX);
+    assert!((Query::SEQSIGWIT_KEEP_HEIGHTS..400).contains(&tip), "{tip}");
+    assert!(q.prune_seqsigwit());
+    assert_eq!(q.pruneheight(), None);
     q.set_seqsigwit_keep_heights(400).unwrap();
     let still = std::fs::metadata(q.store().path().join("seqsigwit.body"))
         .unwrap()
         .len();
-    assert!(
-        still > rbitcoin_store::file::FILE_HEADER_LEN as u64,
-        "setting the depth cut the stem before prune startup accepted the run"
-    );
+    assert_eq!(still, body_before, "setting depth cut before prune startup");
     q.set_prune_seqsigwit(true).unwrap();
     assert_witness_stem_cut(&q);
     assert_eq!(q.pruneheight(), None);
@@ -284,104 +291,52 @@ fn reopen_before_keep_is_set_does_not_cut_a_wider_window() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A crash can persist a wide prune watermark before the keep-window copy
-/// finishes. The stem is still the archive. Open must leave it. The next
-/// start's keep chooses the copy, and a smaller keep must finish it.
+/// A wide persisted watermark (`0`) restarted with the default smaller keep
+/// finishes the cut without copying the wide window.
 #[test]
 fn interrupted_keep_watermark_restarts_smaller() {
-    let (dir, q) = temp_query("prune-interrupted-wide");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 300, &[0x52], &mut hashes);
-    let tip = q.tip_height().unwrap().0;
+    let (dir, q, tip, _) = connect_300_persist_and_reopen("prune-interrupted-wide", 0x52, 0);
     assert!(tip > Query::SEQSIGWIT_KEEP_HEIGHTS, "{tip}");
-    let body_path = q.store().path().join("seqsigwit.body");
-    let body_before = std::fs::metadata(&body_path).unwrap().len();
-    let header = rbitcoin_store::file::FILE_HEADER_LEN as u64;
-    assert!(body_before > header);
-    q.persist_pruneheight(0).unwrap();
-    q.store().sync_spend_durable(tip).unwrap();
-    drop(q);
-
-    let q = Query::open_or_create_tiny(dir.path()).unwrap();
-    let body = std::fs::metadata(q.store().path().join("seqsigwit.body"))
-        .unwrap()
-        .len();
-    assert_eq!(
-        body, body_before,
-        "open copied the persisted window and cut the stem"
-    );
     q.set_seqsigwit_keep_heights(Query::SEQSIGWIT_KEEP_HEIGHTS)
         .unwrap();
     q.set_prune_seqsigwit(true).unwrap();
     let ph = tip - Query::SEQSIGWIT_KEEP_HEIGHTS;
     assert_eq!(q.pruneheight(), Some(Height(ph)));
     assert_witness_stem_cut(&q);
-    assert!(
-        !q.store()
-            .path()
-            .join("seqsigwit.keep/1.ssw")
-            .exists(),
-        "the restart copied the wide window"
-    );
-    let err = q.reconstruct_block_at_height(Height(ph)).unwrap_err();
-    assert!(
-        matches!(err, StoreError::Pruned { height } if height == ph),
-        "{err:?}"
-    );
+    assert!(!q.store().path().join("seqsigwit.keep/1.ssw").exists());
+    assert!(matches!(
+        q.reconstruct_block_at_height(Height(ph)).unwrap_err(),
+        StoreError::Pruned { height } if height == ph
+    ));
     let kept = q.reconstruct_block_at_height(Height(ph + 1)).unwrap();
-    assert_eq!(
-        kept.txdata[0].input[0].witness.to_vec(),
-        vec![vec![0x52]]
-    );
+    assert_eq!(kept.txdata[0].input[0].witness.to_vec(), vec![vec![0x52]]);
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// An interrupted watermark already at the floor is not lowered when a
-/// later start asks for a wider keep. The stem is still readable.
+/// A narrow persisted watermark is not lowered when a later start widens keep.
 #[test]
 fn interrupted_keep_watermark_does_not_widen() {
-    let (dir, q) = temp_query("prune-interrupted-narrow");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 300, &[0x53], &mut hashes);
-    let tip = q.tip_height().unwrap().0;
-    let ph = tip - Query::SEQSIGWIT_KEEP_HEIGHTS;
+    let ph = 299 - Query::SEQSIGWIT_KEEP_HEIGHTS;
     let wider = Query::SEQSIGWIT_KEEP_HEIGHTS + 2;
+    let (dir, q, tip, _) = connect_300_persist_and_reopen("prune-interrupted-narrow", 0x53, ph);
     assert!(tip >= wider, "{tip}");
-    let body_before = std::fs::metadata(q.store().path().join("seqsigwit.body"))
-        .unwrap()
-        .len();
-    q.persist_pruneheight(ph).unwrap();
-    q.store().sync_spend_durable(tip).unwrap();
-    drop(q);
-
-    let q = Query::open_or_create_tiny(dir.path()).unwrap();
-    let body = std::fs::metadata(q.store().path().join("seqsigwit.body"))
-        .unwrap()
-        .len();
-    assert_eq!(body, body_before, "open cut an interrupted stem");
     q.set_seqsigwit_keep_heights(wider).unwrap();
     q.set_prune_seqsigwit(true).unwrap();
     assert_eq!(q.pruneheight(), Some(Height(ph)));
     assert_witness_stem_cut(&q);
     let would_keep = tip - wider + 1;
     assert!(would_keep < ph + 1, "{would_keep} {ph}");
-    assert!(
-        !q.store()
-            .path()
-            .join(format!("seqsigwit.keep/{would_keep}.ssw"))
-            .exists(),
-        "a wider keep resurrected a height below the watermark"
-    );
-    let err = q.reconstruct_block_at_height(Height(ph)).unwrap_err();
-    assert!(
-        matches!(err, StoreError::Pruned { height } if height == ph),
-        "{err:?}"
-    );
+    assert!(!q
+        .store()
+        .path()
+        .join(format!("seqsigwit.keep/{would_keep}.ssw"))
+        .exists());
+    assert!(matches!(
+        q.reconstruct_block_at_height(Height(ph)).unwrap_err(),
+        StoreError::Pruned { height } if height == ph
+    ));
     let kept = q.reconstruct_block_at_height(Height(ph + 1)).unwrap();
-    assert_eq!(
-        kept.txdata[0].input[0].witness.to_vec(),
-        vec![vec![0x53]]
-    );
+    assert_eq!(kept.txdata[0].input[0].witness.to_vec(), vec![vec![0x53]]);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1042,95 +997,69 @@ fn assert_store_synced_after_window(store: &std::path::Path, dirs: &[std::path::
     );
 }
 
+/// Enabling prune, creating the first spill, spilling a later height, and
+/// confirming a multi-height batch all sync `seqsigwit.keep` once and only
+/// sync `store/` after creating the window dirent.
 #[test]
 #[cfg(unix)]
-fn enabling_prune_syncs_the_window_dirent_before_the_cut() {
-    let (dir, q) = temp_query("prune-fsync-parent");
+fn prune_spill_and_confirm_window_dirent_fsync_order() {
+    // 1. Enabling prune syncs the window dirent before cutting the stem.
+    let (dir1, q1) = temp_query("prune-fsync-parent");
     let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 2, &[0x49], &mut hashes);
+    connect_range(&q1, Fk::NULL, None, 2, &[0x49], &mut hashes);
     rbitcoin_store::file::arm_fsync_dir_trace();
-    q.set_prune_seqsigwit(true).unwrap();
+    q1.set_prune_seqsigwit(true).unwrap();
     let synced = rbitcoin_store::file::take_fsynced_dirs();
-    assert_witness_stem_cut(&q);
-    assert_store_synced_after_window(q.store().path(), &synced);
-    let _ = std::fs::remove_dir_all(dir);
-}
+    assert_witness_stem_cut(&q1);
+    assert_store_synced_after_window(q1.store().path(), &synced);
+    let _ = std::fs::remove_dir_all(dir1);
 
-/// The spill write creates `seqsigwit.keep`. Syncing that directory does
-/// not sync its dirent in `store/`. A later confirm flush is not this write.
-#[test]
-#[cfg(unix)]
-fn spill_write_syncs_the_window_dirent() {
-    let (dir, q) = temp_query("prune-fsync-spill");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 1, &[0x49], &mut hashes);
+    // 2. First spill creates `seqsigwit.keep` and syncs window then `store/`;
+    // a later spill syncs only the window directory.
+    let (dir2, q2) = temp_query("prune-fsync-spill");
+    hashes.clear();
+    connect_range(&q2, Fk::NULL, None, 2, &[0x49], &mut hashes);
+    let window2 = q2.store().path().join("seqsigwit.keep");
     rbitcoin_store::file::arm_fsync_dir_trace();
-    q.persist_seqsigwit_spill_height(Height(0), &[]).unwrap();
+    q2.persist_seqsigwit_spill_height(Height(0), &[]).unwrap();
     let synced = rbitcoin_store::file::take_fsynced_dirs();
-    assert!(q.store().path().join("seqsigwit.keep/0.ssw").is_file());
-    assert_store_synced_after_window(q.store().path(), &synced);
-    let window = q.store().path().join("seqsigwit.keep");
-    let n = synced.iter().filter(|p| p.as_path() == window).count();
-    assert_eq!(
-        n, 1,
-        "one spill write syncs the window directory once; synced {synced:?}"
-    );
-    let _ = std::fs::remove_dir_all(dir);
-}
+    assert!(window2.join("0.ssw").is_file());
+    assert_store_synced_after_window(q2.store().path(), &synced);
+    assert_eq!(synced.iter().filter(|p| p.as_path() == window2).count(), 1);
 
-/// `store/` is synced when `seqsigwit.keep` is created. A later spill
-/// syncs that window directory and leaves `store/` alone.
-#[test]
-#[cfg(unix)]
-fn later_spill_sync_skips_the_store_directory() {
-    let (dir, q) = temp_query("prune-fsync-later");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 2, &[0x49], &mut hashes);
-    q.persist_seqsigwit_spill_height(Height(0), &[]).unwrap();
     rbitcoin_store::file::arm_fsync_dir_trace();
-    q.persist_seqsigwit_spill_height(Height(1), &[]).unwrap();
-    let synced = rbitcoin_store::file::take_fsynced_dirs();
-    let window = q.store().path().join("seqsigwit.keep");
+    q2.persist_seqsigwit_spill_height(Height(1), &[]).unwrap();
+    let later = rbitcoin_store::file::take_fsynced_dirs();
+    assert!(later.iter().any(|p| p.as_path() == window2));
     assert!(
-        synced.iter().any(|p| p.as_path() == window),
-        "the window directory is still synced; synced {synced:?}"
+        later.iter().all(|p| p != q2.store().path()),
+        "a later spill must not fsync store/; synced {later:?}"
     );
-    assert!(
-        synced.iter().all(|p| p != q.store().path()),
-        "a later spill must not fsync store/; synced {synced:?}"
-    );
-    let _ = std::fs::remove_dir_all(dir);
-}
+    let _ = std::fs::remove_dir_all(dir2);
 
-/// A confirm of several heights writes each file, then syncs the window
-/// directory once. The parent `store/` sync still follows that directory.
-#[test]
-#[cfg(unix)]
-fn confirm_batch_syncs_the_window_directory_once() {
-    let (dir, q) = temp_query("prune-fsync-batch");
-    q.set_prune_seqsigwit(true).unwrap();
+    // 3. Multi-height confirm batch syncs the window directory once, then `store/`.
+    let (dir3, q3) = temp_query("prune-fsync-batch");
+    q3.set_prune_seqsigwit(true).unwrap();
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
-    let fk0 = q.commit_class_a_only(&h0, std::slice::from_ref(&t0)).unwrap();
+    let fk0 = q3.commit_class_a_only(&h0, std::slice::from_ref(&t0)).unwrap();
     let (h1, t1) = coinbase_block(1, fk0, Some(h0.hash));
-    let fk1 = q.commit_class_a_only(&h1, std::slice::from_ref(&t1)).unwrap();
+    let fk1 = q3.commit_class_a_only(&h1, std::slice::from_ref(&t1)).unwrap();
     let run = vec![
-        prepared_at(&q, Height(0), fk0),
-        prepared_at(&q, Height(1), fk1),
+        prepared_at(&q3, Height(0), fk0),
+        prepared_at(&q3, Height(1), fk1),
     ];
     rbitcoin_store::file::arm_fsync_dir_trace();
-    q.confirm_blocks_run(&run).unwrap();
-    let synced = rbitcoin_store::file::take_fsynced_dirs();
-    assert_eq!(q.tip_height(), Some(Height(1)));
-    assert!(q.store().path().join("seqsigwit.keep/0.ssw").is_file());
-    assert!(q.store().path().join("seqsigwit.keep/1.ssw").is_file());
-    let window = q.store().path().join("seqsigwit.keep");
-    let n = synced.iter().filter(|p| p.as_path() == window).count();
+    q3.confirm_blocks_run(&run).unwrap();
+    let batch_synced = rbitcoin_store::file::take_fsynced_dirs();
+    let window3 = q3.store().path().join("seqsigwit.keep");
+    assert_eq!(q3.tip_height(), Some(Height(1)));
+    assert!(window3.join("0.ssw").is_file() && window3.join("1.ssw").is_file());
     assert_eq!(
-        n, 1,
-        "a confirm batch syncs the window directory once; synced {synced:?}"
+        batch_synced.iter().filter(|p| p.as_path() == window3).count(),
+        1
     );
-    assert_store_synced_after_window(q.store().path(), &synced);
-    let _ = std::fs::remove_dir_all(dir);
+    assert_store_synced_after_window(q3.store().path(), &batch_synced);
+    let _ = std::fs::remove_dir_all(dir3);
 }
 
 /// Tweaks are on and not caught up. Confirm must not delete a witness the
@@ -1709,54 +1638,34 @@ fn open_refuses_a_missing_keep_file_with_no_prune_height() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Spend replay runs before the node serves. It only needs parent edges.
-/// Those live in `input`, which this prune does not drop.
+/// Pruned keep-window files are obfuscated on disk, serve input prevouts and
+/// witnesses with a single confirmed-header lookup below the RAM cache, and
+/// reopen cleanly for spend-annotation replay.
 #[test]
-fn pruned_reopen_replays_spends_without_the_witness() {
-    let (dir, q) = temp_query("prune-spend-replay");
+fn pruned_keep_window_reads_prevouts_secret_and_reopen_replay() {
+    let (dir, q) = temp_query("prune-window-reads");
     q.set_prune_seqsigwit(true).unwrap();
+    let witness = b"window-secret-marker";
     let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 8, &[0x11], &mut hashes);
+    connect_range(&q, Fk::NULL, None, 8, witness, &mut hashes);
     assert_eq!(q.tip_height(), Some(Height(7)));
-    q.store().sync_spend_durable(0).unwrap();
-    q.flush_for_shutdown().unwrap();
-    drop(q);
-    let q = Query::open_or_create_tiny(dir.path()).unwrap();
-    assert_eq!(q.tip_height(), Some(Height(7)));
-    rbitcoin_query::confirm_run::replay_spend_annotations(&q).unwrap();
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// Verbosity 2 reads prevouts from `input`. Prune mode must not hide a
-/// height the node still serves.
-#[test]
-fn pruned_keep_serves_input_prevouts() {
-    let (dir, q) = temp_query("prune-prevouts");
-    q.set_prune_seqsigwit(true).unwrap();
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 2, &[0x11], &mut hashes);
-    let fk = q.block_tx_fks(Height(1)).unwrap()[0];
-    let (tx, prevs) = q.store().get_tx_meta_and_prevouts(fk).unwrap();
-    assert_eq!(tx.input_count, 1);
-    assert_eq!(prevs.len(), 1);
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// One witness read below the RAM cache takes the confirmed header once.
-/// The span and the hash come from that same row.
-#[test]
-fn pruned_witness_read_looks_up_the_height_header_once() {
-    let (dir, q) = temp_query("prune-one-header-read");
-    q.set_prune_seqsigwit(true).unwrap();
-    let witness = b"one-header";
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 1, witness, &mut hashes);
     assert!(q.store().prune_seqsigwit_mode());
+
+    let raw = std::fs::read(q.store().path().join("seqsigwit.keep/0.ssw")).unwrap();
+    assert!(
+        !raw.windows(witness.len()).any(|w| w == witness.as_slice()),
+        "keep-window file must not store the witness in the clear"
+    );
+
+    let fk1 = q.block_tx_fks(Height(1)).unwrap()[0];
+    let (tx, prevs) = q.store().get_tx_meta_and_prevouts(fk1).unwrap();
+    assert_eq!((tx.input_count, prevs.len()), (1, 1));
+
     q.clear_seqsigwit_ram_window();
-    let fk = q.block_tx_fks(Height(0)).unwrap()[0];
+    let fk0 = q.block_tx_fks(Height(0)).unwrap()[0];
     let before = rbitcoin_query::header_lookup_count();
     let ins = q
-        .seqsigwit_spill_inputs_with_count(fk, 1)
+        .seqsigwit_spill_inputs_with_count(fk0, 1)
         .unwrap()
         .unwrap();
     let after = rbitcoin_query::header_lookup_count();
@@ -1766,26 +1675,14 @@ fn pruned_witness_read_looks_up_the_height_header_once() {
         1,
         "one confirmed-header read per witness; before={before} after={after}"
     );
-    let _ = std::fs::remove_dir_all(dir);
-}
+    assert_eq!(witness_of(&q, fk0), vec![witness.to_vec()]);
 
-/// A reader of `seqsigwit.keep/{height}.ssw` must not see the scripts.
-/// The node still serves them with the store secret.
-#[test]
-fn seqsigwit_window_file_is_not_plaintext() {
-    let (dir, q) = temp_query("prune-window-secret");
-    q.set_prune_seqsigwit(true).unwrap();
-    let witness = b"window-secret-marker";
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 1, witness, &mut hashes);
-    let raw = std::fs::read(q.store().path().join("seqsigwit.keep/0.ssw")).unwrap();
-    assert!(
-        !raw.windows(witness.len()).any(|w| w == witness.as_slice()),
-        "keep-window file must not store the witness in the clear"
-    );
-    q.clear_seqsigwit_ram_window();
-    let fk = q.block_tx_fks(Height(0)).unwrap()[0];
-    assert_eq!(witness_of(&q, fk), vec![witness.to_vec()]);
+    q.store().sync_spend_durable(0).unwrap();
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert_eq!(q.tip_height(), Some(Height(7)));
+    rbitcoin_query::confirm_run::replay_spend_annotations(&q).unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1913,62 +1810,50 @@ fn master_plaintext_window_is_rewritten_before_the_cut() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A height at or below the prune height has no witness file on purpose.
-/// Confirming it again is a no-op.
+/// Enabling prune writes each keep file once, re-confirming a pruned height is
+/// a no-op, and covering a multi-tx height reads that keep file once.
 #[test]
-fn confirm_of_a_pruned_height_stays_ok() {
-    let (dir, q) = temp_query("prune-reconfirm-old");
-    q.set_prune_seqsigwit(true).unwrap();
+fn pruned_keep_io_counts_and_reconfirm_pruned_height() {
+    let (dir1, q1) = temp_query("prune-one-write");
     let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 2, &[0x61], &mut hashes);
-    q.set_pruneheight(Some(Height(0))).unwrap();
-    assert!(!q.store().path().join("seqsigwit.keep/0.ssw").is_file());
-    let fk = q.confirm_block(Height(0), &hashes[0]).unwrap();
-    assert_eq!(q.tip_height(), Some(Height(1)));
-    assert_eq!(q.header_at_height(Height(0)).unwrap().unwrap().0, fk);
-    assert!(!q.store().path().join("seqsigwit.keep/0.ssw").is_file());
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// Turning prune on writes each keep file once. The stem rewrite is that write.
-#[test]
-fn enabling_prune_writes_each_keep_file_once() {
-    let (dir, q) = temp_query("prune-one-write");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 2, &[0x41], &mut hashes);
+    connect_range(&q1, Fk::NULL, None, 2, &[0x41], &mut hashes);
     rbitcoin_query::arm_keep_io_trace();
-    q.set_prune_seqsigwit(true).unwrap();
+    q1.set_prune_seqsigwit(true).unwrap();
     assert_eq!(rbitcoin_query::take_keep_writes(), 2);
-    q.clear_seqsigwit_ram_window();
-    let fk = q.block_tx_fks(Height(1)).unwrap()[0];
-    assert_eq!(witness_of(&q, fk), vec![vec![0x41]]);
-    let _ = std::fs::remove_dir_all(dir);
-}
+    q1.clear_seqsigwit_ram_window();
+    let fk1 = q1.block_tx_fks(Height(1)).unwrap()[0];
+    assert_eq!(witness_of(&q1, fk1), vec![vec![0x41]]);
 
-/// Coverage of one height reads that height file once, however many txs it holds.
-#[test]
-fn pruned_spill_cover_reads_the_height_file_once() {
-    let (dir, q) = temp_query("prune-one-read");
-    q.set_prune_seqsigwit(true).unwrap();
+    q1.set_pruneheight(Some(Height(0))).unwrap();
+    assert!(!q1.store().path().join("seqsigwit.keep/0.ssw").is_file());
+    let fk0 = q1.confirm_block(Height(0), &hashes[0]).unwrap();
+    assert_eq!(q1.tip_height(), Some(Height(1)));
+    assert_eq!(q1.header_at_height(Height(0)).unwrap().unwrap().0, fk0);
+    assert!(!q1.store().path().join("seqsigwit.keep/0.ssw").is_file());
+    let _ = std::fs::remove_dir_all(dir1);
+
+    let (dir2, q2) = temp_query("prune-one-read");
+    q2.set_prune_seqsigwit(true).unwrap();
     let (header, ta) = coinbase_block(0, Fk::NULL, None);
     let mut second = ta.clone();
     second.tx.txid[30] = 0x22;
-    q.connect_block(Height(0), &header, &[ta, second]).unwrap();
-    assert_eq!(q.block_tx_fks(Height(0)).unwrap().len(), 2);
+    q2.connect_block(Height(0), &header, &[ta, second]).unwrap();
+    assert_eq!(q2.block_tx_fks(Height(0)).unwrap().len(), 2);
     rbitcoin_query::arm_keep_io_trace();
-    q.confirm_block(Height(0), &header.hash).unwrap();
+    q2.confirm_block(Height(0), &header.hash).unwrap();
     assert_eq!(rbitcoin_query::take_keep_reads(), 1);
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir2);
 }
 
-/// A replacement block whose txid does not match the stored create is refused.
-/// The stored txid stays, and the missing keep file stays missing.
+/// Resubmitting an archived tip after its keep file is gone rejects mismatched
+/// txids and uncommitted witnesses, then rewrites the exact keep file on a
+/// valid block.
 #[test]
-fn resubmit_rejects_a_coinbase_whose_txid_does_not_match() {
+fn resubmit_pruned_tip_validates_txid_and_witness_then_rewrites_keep_file() {
     use rbitcoin_consensus::{ChainParams, Milestone};
     use rbitcoin_query::accept_and_connect_block;
 
-    let (dir, q) = temp_query("prune-resubmit-txid");
+    let (dir, q) = temp_query("prune-resubmit");
     q.set_prune_seqsigwit(true).unwrap();
     let params = ChainParams::regtest();
     let genesis = rbitcoin_consensus::genesis_block(&params);
@@ -1976,75 +1861,40 @@ fn resubmit_rejects_a_coinbase_whose_txid_does_not_match() {
     let tx_fk = q.block_tx_fks(Height(0)).unwrap()[0];
     let stored = q.store().txs.body_txid(tx_fk).unwrap();
     let spill = q.store().path().join("seqsigwit.keep/0.ssw");
-    std::fs::remove_file(&spill).unwrap();
-    q.clear_seqsigwit_ram_window();
-    let mut evil = genesis.clone();
-    evil.txdata[0].input[0].script_sig = bitcoin::ScriptBuf::from_bytes(vec![0x04, 1, 2, 3, 4]);
-    assert_ne!(evil.txdata[0].compute_txid().to_byte_array(), stored);
-    let header_fk = q.header_at_height(Height(0)).unwrap().unwrap().0;
-    let err = q
-        .note_pruned_archived_seqsigwit(header_fk, &evil)
-        .unwrap_err();
-    let msg = err.to_string();
-    assert!(msg.contains("txid"), "{err:?}");
-    assert_eq!(q.store().txs.body_txid(tx_fk).unwrap(), stored);
-    assert!(!spill.is_file());
-    accept_and_connect_block(&q, &params, Height(0), &genesis, Milestone::NONE).unwrap();
-    assert!(spill.is_file());
-    assert_eq!(q.store().txs.body_txid(tx_fk).unwrap(), stored);
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// The wire facade used to reject a block that is already the tip once its
-/// keep file was gone. Resubmitting that block writes the file again.
-#[test]
-fn resubmit_rewrites_a_missing_keep_file() {
-    use rbitcoin_consensus::{ChainParams, Milestone};
-    use rbitcoin_query::accept_and_connect_block;
-
-    let (dir, q) = temp_query("prune-resubmit-keep");
-    q.set_prune_seqsigwit(true).unwrap();
-    let params = ChainParams::regtest();
-    let genesis = rbitcoin_consensus::genesis_block(&params);
-    accept_and_connect_block(&q, &params, Height(0), &genesis, Milestone::NONE).unwrap();
-    let spill = q.store().path().join("seqsigwit.keep/0.ssw");
     let before = std::fs::read(&spill).unwrap();
     std::fs::remove_file(&spill).unwrap();
     q.clear_seqsigwit_ram_window();
-    accept_and_connect_block(&q, &params, Height(0), &genesis, Milestone::NONE).unwrap();
-    q.clear_seqsigwit_ram_window();
-    assert_eq!(std::fs::read(&spill).unwrap(), before);
-    assert_eq!(q.tip_height(), Some(Height(0)));
-    let _ = std::fs::remove_dir_all(dir);
-}
 
-/// Witness is not in the txid. A resubmit that adds a witness and skips the
-/// commitment must not become the kept copy of this tip.
-#[test]
-fn resubmit_rejects_a_witness_without_a_commitment() {
-    use rbitcoin_consensus::{ChainParams, Milestone};
-    use rbitcoin_query::accept_and_connect_block;
+    // 1. Wrong coinbase txid is refused and leaves the keep file missing.
+    let mut bad_txid = genesis.clone();
+    bad_txid.txdata[0].input[0].script_sig = bitcoin::ScriptBuf::from_bytes(vec![0x04, 1, 2, 3, 4]);
+    assert_ne!(bad_txid.txdata[0].compute_txid().to_byte_array(), stored);
+    let header_fk = q.header_at_height(Height(0)).unwrap().unwrap().0;
+    let err = q
+        .note_pruned_archived_seqsigwit(header_fk, &bad_txid)
+        .unwrap_err();
+    assert!(err.to_string().contains("txid"), "{err:?}");
+    assert_eq!(q.store().txs.body_txid(tx_fk).unwrap(), stored);
+    assert!(!spill.is_file());
 
-    let (dir, q) = temp_query("prune-resubmit-wit");
-    q.set_prune_seqsigwit(true).unwrap();
-    let params = ChainParams::regtest();
-    let genesis = rbitcoin_consensus::genesis_block(&params);
-    accept_and_connect_block(&q, &params, Height(0), &genesis, Milestone::NONE).unwrap();
-    let spill = q.store().path().join("seqsigwit.keep/0.ssw");
-    std::fs::remove_file(&spill).unwrap();
-    q.clear_seqsigwit_ram_window();
-    let mut evil = genesis.clone();
-    evil.txdata[0].input[0].witness = bitcoin::Witness::from_slice(&[&[0u8; 32]]);
-    assert_eq!(evil.block_hash(), genesis.block_hash());
+    // 2. Added witness without a witness commitment is refused.
+    let mut bad_wit = genesis.clone();
+    bad_wit.txdata[0].input[0].witness = bitcoin::Witness::from_slice(&[&[0u8; 32]]);
+    assert_eq!(bad_wit.block_hash(), genesis.block_hash());
     let err =
-        accept_and_connect_block(&q, &params, Height(0), &evil, Milestone::NONE).unwrap_err();
+        accept_and_connect_block(&q, &params, Height(0), &bad_wit, Milestone::NONE).unwrap_err();
     assert!(
         err.to_string().contains("missing witness commitment"),
         "{err}"
     );
     assert!(!spill.is_file());
+
+    // 3. Honest resubmit rewrites the exact keep file and keeps the tip/txid.
     accept_and_connect_block(&q, &params, Height(0), &genesis, Milestone::NONE).unwrap();
-    assert!(spill.is_file());
+    q.clear_seqsigwit_ram_window();
+    assert_eq!(std::fs::read(&spill).unwrap(), before);
+    assert_eq!(q.tip_height(), Some(Height(0)));
+    assert_eq!(q.store().txs.body_txid(tx_fk).unwrap(), stored);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -2126,47 +1976,43 @@ fn spill_file_roundtrip_reads_the_row_and_rejects_a_short_row() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// `Fk(1)` is not allocated, so there is no height row. Prune mode reports
-/// that as `Pruned { height: 0 }`, the empty-fence fallback.
-fn missing_input() -> TxRecord {
-    TxRecord {
+/// Unallocated input misses report `NotFound` with prune off and `Pruned(0)`
+/// with prune on; empty milestone path reads confirmed headers; queued payloads
+/// resolve by hash; unpinning at the prune height fails while tweaks lag.
+#[test]
+fn prune_miss_unpin_milestone_and_bq_payload_neighborhood() {
+    let missing = TxRecord {
         txid: [0u8; 32],
         version: 1,
         locktime: 0,
         input_count: 1,
         output_count: 0,
-    }
-}
-
-/// Prune mode makes a full-body read miss. A create with no height is still
-/// reported pruned, not missing.
-#[test]
-fn tx_input_at_a_missing_fk_is_pruned_when_prune_is_on() {
-    let (dir, q) = temp_query("input-pruned-miss");
-    q.set_prune_seqsigwit(true).unwrap();
-    let err = q.tx_input_at_fk(Fk(1), &missing_input(), 0).unwrap_err();
-    assert!(matches!(err, StoreError::Pruned { height: 0 }), "{err:?}");
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// With prune off, that same miss stays not-found.
-#[test]
-fn tx_input_at_a_missing_fk_is_not_found_when_prune_is_off() {
-    let (dir, q) = temp_query("input-absent-miss");
+    };
+    let (dir, q) = temp_query("prune-miss-misc");
     assert!(!q.prune_seqsigwit());
-    let err = q.tx_input_at_fk(Fk(1), &missing_input(), 0).unwrap_err();
-    assert!(matches!(err, StoreError::NotFound), "{err:?}");
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// A pin at the prune height strands an unsealed tweak index. A pin above
-/// that height does not.
-#[test]
-fn unpin_at_the_prune_height_strands_an_unsealed_tweak() {
-    let (dir, q) = temp_query("unpin-at-fence");
+    assert!(matches!(
+        q.tx_input_at_fk(Fk(1), &missing, 0).unwrap_err(),
+        StoreError::NotFound
+    ));
     q.set_prune_seqsigwit(true).unwrap();
+    assert!(matches!(
+        q.tx_input_at_fk(Fk(1), &missing, 0).unwrap_err(),
+        StoreError::Pruned { height: 0 }
+    ));
+
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 2, b"unpin-fence", &mut hashes);
+    assert!(!q.has_milestone_path());
+    assert_eq!(q.milestone_header_at(0), Some(hashes[0]));
+
+    let bq_hash = [0xabu8; 32];
+    let body = b"queued-body";
+    q.block_queue_enqueue(4, bq_hash, 1, body).unwrap();
+    assert_eq!(
+        q.block_queue_payload_by_hash(&bq_hash).unwrap().as_deref(),
+        Some(body.as_slice())
+    );
+
     q.publish_seqsigwit_pin(0, hashes[0]).unwrap();
     q.publish_seqsigwit_pin(1, hashes[1]).unwrap();
     q.set_pruneheight(Some(Height(0))).unwrap();
@@ -2176,59 +2022,6 @@ fn unpin_at_the_prune_height_strands_an_unsealed_tweak() {
     assert!(q.seqsigwit_pin_contains(0));
     assert!(q.unpin_seqsigwit_height(1).unwrap());
     assert!(!q.seqsigwit_pin_contains(1));
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// An empty milestone path reads the confirmed header.
-#[test]
-fn milestone_header_reads_the_confirmed_chain_when_the_path_is_empty() {
-    let (dir, q) = temp_query("milestone-empty-path");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 1, b"milestone-chain", &mut hashes);
-    assert!(!q.has_milestone_path());
-    assert_eq!(q.milestone_header_at(0), Some(hashes[0]));
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// The stem still needs a cut, the locator is empty, and the keep window is
-/// exactly the tip. A missing tip file has to fail that sync.
-#[test]
-fn keep_sync_refuses_a_missing_file_when_the_window_is_the_tip() {
-    let (dir, q) = temp_query("keep-sync-tip");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 2, b"keep-sync", &mut hashes);
-    assert_eq!(q.tip_height(), Some(Height(1)));
-    q.store().txs.clear_durable_seqsigwit().unwrap();
-    assert!(q.store().txs.seqsigwit_stem_needs_release());
-    q.set_pruneheight(Some(Height(0))).unwrap();
-    // Connect ran with prune off, so the tip keep file was never written.
-    let path = q.seqsigwit_spill_file(1).unwrap();
-    assert!(!path.is_file(), "{}", path.display());
-    let err = q.release_pruned_seqsigwit_stem().unwrap_err();
-    match err {
-        StoreError::Io { path, .. } => {
-            assert!(
-                path.ends_with("seqsigwit.keep/1.ssw"),
-                "{}",
-                path.display()
-            );
-        }
-        other => panic!("expected the tip keep open to fail, got {other:?}"),
-    }
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// The queued body is the one whose hash matches.
-#[test]
-fn block_queue_payload_matches_the_enqueued_hash() {
-    let (dir, q) = temp_query("bq-payload-hash");
-    let hash = [0xabu8; 32];
-    let body = b"queued-body";
-    q.block_queue_enqueue(4, hash, 1, body).unwrap();
-    assert_eq!(
-        q.block_queue_payload_by_hash(&hash).unwrap().as_deref(),
-        Some(body.as_slice())
-    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -2255,38 +2048,52 @@ fn reopen_at(
     Query::open_or_create_tiny(dir.path())
 }
 
-/// A pin whose height is the tip names that block, so open keeps it.
+/// Tip-only keep window guards: stem release refuses a missing tip keep file,
+/// a pin at the tip survives reopen, and removing the tip keep file fails open.
 #[test]
-fn seqsigwit_pin_at_the_tip_stays() {
-    let (dir, q, hashes) = tip_in_prune_mode("pin-at-tip");
-    let tip = q.tip_height().unwrap().0;
-    assert_eq!(tip, 8);
-    q.publish_seqsigwit_pin(tip, hashes[tip as usize]).unwrap();
-    let q = reopen_at(&dir, q, tip).expect("a pin at the tip stays");
-    assert_eq!(q.tip_height(), Some(Height(tip)));
-    assert!(q.seqsigwit_pin_contains(tip));
-    let _ = std::fs::remove_dir_all(dir);
-}
+fn prune_tip_only_window_pin_sync_and_reopen_guard() {
+    // 1. Uncut stem with empty locator and tip-only window fails release if tip keep is missing.
+    let (dir1, q1) = temp_query("keep-sync-tip");
+    let mut hashes1 = Vec::new();
+    connect_range(&q1, Fk::NULL, None, 2, b"keep-sync", &mut hashes1);
+    assert_eq!(q1.tip_height(), Some(Height(1)));
+    q1.store().txs.clear_durable_seqsigwit().unwrap();
+    assert!(q1.store().txs.seqsigwit_stem_needs_release());
+    q1.set_pruneheight(Some(Height(0))).unwrap();
+    let path1 = q1.seqsigwit_spill_file(1).unwrap();
+    assert!(!path1.is_file(), "{}", path1.display());
+    match q1.release_pruned_seqsigwit_stem().unwrap_err() {
+        StoreError::Io { path, .. } => assert!(path.ends_with("seqsigwit.keep/1.ssw")),
+        other => panic!("expected the tip keep open to fail, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(dir1);
 
-/// With the stem cut, the keep check starts at the fence. A missing file
-/// at that single tip height fails open.
-#[test]
-fn open_requires_the_keep_file_when_the_window_is_only_the_tip() {
-    let (dir, q, _hashes) = tip_in_prune_mode("keep-only-tip");
-    let tip = q.tip_height().unwrap().0;
-    assert_eq!(tip, 8);
-    assert_eq!(q.store().txs.seqsigwit_loc.count(), 0);
-    q.persist_pruneheight(tip - 1).unwrap();
-    let path = q.seqsigwit_spill_file(tip).unwrap();
-    assert!(path.is_file(), "{}", path.display());
-    std::fs::remove_file(&path).unwrap();
-    let err = match reopen_at(&dir, q, tip) {
-        Ok(_) => panic!("open skipped the tip keep file"),
-        Err(err) => err,
-    };
+    // 2. Pin at the tip survives reopen.
+    let (dir2, q2, hashes2) = tip_in_prune_mode("pin-at-tip");
+    let tip2 = q2.tip_height().unwrap().0;
+    assert_eq!(tip2, 8);
+    q2.publish_seqsigwit_pin(tip2, hashes2[tip2 as usize])
+        .unwrap();
+    let q2 = reopen_at(&dir2, q2, tip2).expect("a pin at the tip stays");
+    assert_eq!(q2.tip_height(), Some(Height(tip2)));
+    assert!(q2.seqsigwit_pin_contains(tip2));
+    let _ = std::fs::remove_dir_all(dir2);
+
+    // 3. With no pins and the stem cut, removing the tip-only keep file fails open.
+    let (dir3, q3, _hashes3) = tip_in_prune_mode("keep-only-tip");
+    let tip3 = q3.tip_height().unwrap().0;
+    assert_eq!(tip3, 8);
+    assert_eq!(q3.store().txs.seqsigwit_loc.count(), 0);
+    q3.persist_pruneheight(tip3 - 1).unwrap();
+    let tip_path = q3.seqsigwit_spill_file(tip3).unwrap();
+    assert!(tip_path.is_file(), "{}", tip_path.display());
+    std::fs::remove_file(&tip_path).unwrap();
+    let err = reopen_at(&dir3, q3, tip3)
+        .err()
+        .expect("open skipped the tip keep file");
     assert!(
         matches!(err, StoreError::Corrupt("seqsigwit window miss")),
         "{err:?}"
     );
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir3);
 }
