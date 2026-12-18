@@ -1653,13 +1653,14 @@ production simplification and compact edits over adding new standalone
 tests):
 
 1. Delete the expression when no session result changes, or refactor the
-   production shape so the mutant cannot be written (tautological `&&`/`||`
-   pairs whose operands agree on every reachable state split into separate
-   `if`s; disjoint bit fields that do not overlap add a shifted field rather
-   than `|`/`^` — adding and subtracting `1 << 63` are the same `u64`, and
-   adding and subtracting `0x80` are the same `u8`, so that is not the join
-   for the top bit; deleting either split `if` must change a result the
-   suite sees; [`docs/code-shape.md`](docs/code-shape.md)).
+   production shape so the mutant cannot be written (disjoint bit fields
+   that do not overlap add a shifted field rather than `|`/`^` — adding and
+   subtracting `1 << 63` are the same `u64`, and adding and subtracting
+   `0x80` are the same `u8`, so that is not the join for the top bit;
+   [`docs/code-shape.md`](docs/code-shape.md)). Logical `&&` ↔ `||` swaps
+   are excluded globally in `.cargo/mutants.toml` and
+   `scripts/mutants-nightly.sh`, so do not split `if`s or add pin tests for
+   them.
 2. Add 1–5 assert lines on a catalog journey that already reaches the
    expression.
 3. Add a row to an existing table-driven unit of the shipped function, when

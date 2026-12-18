@@ -266,10 +266,8 @@ impl Inflight {
         self.note_clocks();
         let scripts_done = self.script_wave.as_ref().is_none_or(|w| w.is_complete());
         let index_done = self.index_wave.as_ref().is_none_or(|w| w.is_complete());
-        if scripts_done {
-            if index_done {
-                return true;
-            }
+        if scripts_done && index_done {
+            return true;
         }
         false
     }
@@ -323,13 +321,7 @@ impl Inflight {
         let mut script_stop = None;
         for (idx, err) in indexed {
             let height = self.script_heights.get(idx).copied();
-            let mut keep_warn = false;
-            if self.batch.trust_peer {
-                if rbitcoin_consensus::is_warn_and_apply(&err) {
-                    keep_warn = true;
-                }
-            }
-            if keep_warn {
+            if self.batch.trust_peer && rbitcoin_consensus::is_warn_and_apply(&err) {
                 kept.push((height, err));
             } else {
                 script_stop = Some((height, err));
@@ -350,12 +342,10 @@ impl Inflight {
         let _ = self.script_done.set(self.t0.elapsed().as_nanos() as u64);
         // A hard stop drops the kept script faults. Only the stop is logged,
         // and only as not applied. Connect is what logs a kept fault.
-        if script_stop.is_none() {
-            if wave_stop.is_none() {
-                for (height, err) in kept {
-                    let h = fault_height(&self.batch, height);
-                    self.script_warns.push((h, err));
-                }
+        if script_stop.is_none() && wave_stop.is_none() {
+            for (height, err) in kept {
+                let h = fault_height(&self.batch, height);
+                self.script_warns.push((h, err));
             }
         }
         if let Some((height, err)) = script_stop {

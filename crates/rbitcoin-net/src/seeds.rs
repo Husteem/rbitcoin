@@ -960,10 +960,7 @@ impl AddrMan {
         }
         let self_seen = self.last_seen_of(&addr);
         let normalized = other.seen_replaced.get(&addr).copied() == Some(self_seen);
-        if normalized {
-            self.seen.insert(addr, other_seen);
-            self.seen_replaced.remove(&addr);
-        } else if other_seen > self_seen {
+        if normalized || other_seen > self_seen {
             self.seen.insert(addr, other_seen);
             self.seen_replaced.remove(&addr);
         }
@@ -1505,11 +1502,9 @@ impl AddrMan {
                 am.seen.insert(addr, last_seen);
             }
         }
-        if !saw_magic {
-            if am.is_empty() {
-                // Empty or comment-only without magic — treat as empty book.
-                return Ok(Self::new());
-            }
+        if !saw_magic && am.is_empty() {
+            // Empty or comment-only without magic — treat as empty book.
+            return Ok(Self::new());
         }
         am.trim_to_cap(MAX_ADDR_MAN);
         am.sort_order_ipv4_first();

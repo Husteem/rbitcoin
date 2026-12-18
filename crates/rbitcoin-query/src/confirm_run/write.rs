@@ -323,11 +323,9 @@ pub fn write_phase(
     let result = write_phase_inner(query, params, milestone, batch);
     // Script warns stay quiet until this batch connects. A failed write logs
     // only its own hard reason.
-    if result.is_ok() {
-        if !batch.trust_script_warns.is_empty() {
-            for (h, err) in std::mem::take(&mut batch.trust_script_warns) {
-                let _ = rbitcoin_consensus::soften_at(Some(h), err);
-            }
+    if result.is_ok() && !batch.trust_script_warns.is_empty() {
+        for (h, err) in std::mem::take(&mut batch.trust_script_warns) {
+            let _ = rbitcoin_consensus::soften_at(Some(h), err);
         }
     }
     scope.finish(&ids, result.as_ref().err(), true);

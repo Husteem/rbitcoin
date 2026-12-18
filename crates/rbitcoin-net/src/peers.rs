@@ -2047,13 +2047,11 @@ fn insert_rolling<K: std::hash::Hash + Eq + Copy>(
     now: u64,
     cap: usize,
 ) {
-    if !map.contains_key(&key) {
+    if !map.contains_key(&key) && map.len() >= cap {
+        map.retain(|_, t| *t > now);
         if map.len() >= cap {
-            map.retain(|_, t| *t > now);
-            if map.len() >= cap {
-                if let Some(oldest) = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| *k) {
-                    map.remove(&oldest);
-                }
+            if let Some(oldest) = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| *k) {
+                map.remove(&oldest);
             }
         }
     }
@@ -3581,10 +3579,8 @@ impl PeerHub {
         } else {
             *has_out = false;
         }
-        if *n_in == 0 {
-            if !*has_out {
-                g.remove(&hash);
-            }
+        if *n_in == 0 && !*has_out {
+            g.remove(&hash);
         }
     }
 

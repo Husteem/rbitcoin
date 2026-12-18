@@ -1758,13 +1758,11 @@ pub(crate) fn lookup_utxos_pinned(
         let coins = read_utxos_at_view(ctx, &view.chain, outpoints, include_mempool)
             .map_err(UtxoLookupError::Rpc)?;
         let current = view.still_current(&ctx.query).map_err(misc)?;
-        if current {
-            if rbitcoin_net::require_settled(Some(ctx.mempool.as_ref()), settle0).is_ok() {
-                return Ok(PinnedUtxoBatch {
-                    view: view.chain,
-                    coins,
-                });
-            }
+        if current && rbitcoin_net::require_settled(Some(ctx.mempool.as_ref()), settle0).is_ok() {
+            return Ok(PinnedUtxoBatch {
+                view: view.chain,
+                coins,
+            });
         }
         last_error = "chain view moved";
     }

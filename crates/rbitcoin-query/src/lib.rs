@@ -2937,31 +2937,21 @@ impl Query {
             }
         }
         g.by_height.insert(height.0, at_height);
-        loop {
-            let mut evict = false;
-            if g.by_height.len() > Self::SEQSIGWIT_KEEP_HEIGHTS as usize {
-                evict = true;
-            } else if g.bytes > threshold {
-                evict = true;
-            }
-            if evict {
-                let Some((&old_h, old_fks)) = g.by_height.first_key_value() else {
-                    break;
-                };
-                let old_fks = old_fks.clone();
-                g.by_height.remove(&old_h);
-                for fk in old_fks {
-                    if let Some(id) = fk.get() {
-                        if let Some(old) = g.by_fk.remove(&id) {
-                            g.bytes = g.bytes.saturating_sub(
-                                old.iter().map(|i| i.encoded_len() as u64).sum::<u64>(),
-                            );
-                            g.evictions = g.evictions.saturating_add(1);
-                        }
+        while g.by_height.len() > Self::SEQSIGWIT_KEEP_HEIGHTS as usize || g.bytes > threshold {
+            let Some((&old_h, old_fks)) = g.by_height.first_key_value() else {
+                break;
+            };
+            let old_fks = old_fks.clone();
+            g.by_height.remove(&old_h);
+            for fk in old_fks {
+                if let Some(id) = fk.get() {
+                    if let Some(old) = g.by_fk.remove(&id) {
+                        g.bytes = g.bytes.saturating_sub(
+                            old.iter().map(|i| i.encoded_len() as u64).sum::<u64>(),
+                        );
+                        g.evictions = g.evictions.saturating_add(1);
                     }
                 }
-            } else {
-                break;
             }
         }
         Ok(())
@@ -3476,9 +3466,7 @@ impl Query {
                 }
             }
         }
-        if first_err.is_some() {
-            self.store.invalidate_datadir_bytes_cache();
-        } else if released > 0 {
+        if first_err.is_some() || released > 0 {
             self.store.invalidate_datadir_bytes_cache();
         }
         match first_err {

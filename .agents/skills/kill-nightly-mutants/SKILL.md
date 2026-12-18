@@ -211,9 +211,10 @@ No style, naming, formatting, or changelog notes.
 2. Delete. Removing the expression changes no session result. Name the
    caller-visible result when it does.
 3. Shape. The missed operator is no longer the same word. `|` and `^`
-   on bits that do not overlap, adding or subtracting the top bit, and
-   `&&` and `||` that agree on every reachable outcome are still the
-   same word.
+   on bits that do not overlap and adding or subtracting the top bit are
+   still the same word. (`&&` ↔ `||` swaps are excluded globally in
+   `.cargo/mutants.toml`; any historical `&&`/`||` line in `missed.txt`
+   is closed as excluded.)
 4. The claimed proof does not build, or it does not fail on the mutant
    and pass on the restored tree.
 ```

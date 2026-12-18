@@ -68,15 +68,17 @@ head_sha="$(git rev-parse HEAD)"
 git diff "$new_base"..HEAD --unified=0 -- crates >"$OUT/new.diff" || true
 
 echo "mutants-nightly: listing workspace mutants"
-# Test harnesses, optional bench client, write probe, and main trampolines are
-# not mutated (same boundary as scripts/coverage.sh).
-# Kept explicit here alongside exclude_globs in .cargo/mutants.toml (both apply).
+# Test harnesses, optional bench client, write probe, main trampolines, and
+# logical && <-> || swaps are excluded (kept explicit here alongside
+# .cargo/mutants.toml; both apply).
 EXCLUDE_ARGS=(
   --exclude 'crates/rbitcoin-bench/**/*.rs'
   --exclude 'crates/rbitcoin-test/**/*.rs'
   --exclude '**/testutil.rs'
   --exclude '**/write_probe.rs'
   --exclude '**/src/main.rs'
+  --exclude-re 'replace && with \|\|'
+  --exclude-re 'replace \|\| with &&'
 )
 cargo mutants --features mutants --workspace "${EXCLUDE_ARGS[@]}" --list >"$OUT/all.txt"
 

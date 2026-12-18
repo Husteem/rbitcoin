@@ -196,10 +196,8 @@ impl ShRunBuilder {
             }
         }
 
-        if head_empty {
-            if n_existing == 0 {
-                self.wipe_catalog_and_seal()?;
-            }
+        if head_empty && n_existing == 0 {
+            self.wipe_catalog_and_seal()?;
         }
 
         let collect_workers = rbitcoin_store::unsorted_collect_workers();
