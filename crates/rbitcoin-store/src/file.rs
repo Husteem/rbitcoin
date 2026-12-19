@@ -433,6 +433,9 @@ pub struct TableFile {
     pub read_file: File,
     /// Logical length including header/trailer (published HWM).
     pub published_len: AtomicU64,
+    /// Probe state shared with the path-keyed probe APIs.
+    #[cfg(feature = "write-probe")]
+    probe: std::sync::Arc<crate::write_probe::ProbeFile>,
     /// Non-zero: `flush` persists this length instead of `published_len`.
     /// Set when RAM advances without a header write, so a later flush cannot
     /// name bytes whose locator header did not land. Zero follows `published_len`.
@@ -601,7 +604,7 @@ impl TableFile {
         set_file_len(&file, &path, initial)?;
         handle_pwrite_all(&file, &path, 0, &header)?;
         #[cfg(feature = "write-probe")]
-        crate::write_probe::created_leading(&path);
+        let probe = crate::write_probe::created_leading(&path);
         let read_file = file.try_clone().map_err(|e| StoreError::io(&path, e))?;
 
         Ok(Self {
@@ -609,6 +612,8 @@ impl TableFile {
             file: Mutex::new(file),
             read_file,
             published_len: AtomicU64::new(FILE_HEADER_LEN as u64),
+            #[cfg(feature = "write-probe")]
+            probe,
             header_cap: AtomicU64::new(0),
             file_cap: AtomicU64::new(initial),
             trailing_header: false,
@@ -636,13 +641,15 @@ impl TableFile {
         let initial = TRAILING_FOOTER_LEN as u64;
         set_file_len(&file, &path, initial)?;
         #[cfg(feature = "write-probe")]
-        crate::write_probe::created_trailing(&path);
+        let probe = crate::write_probe::created_trailing(&path);
         let read_file = file.try_clone().map_err(|e| StoreError::io(&path, e))?;
         let s = Self {
             path,
             file: Mutex::new(file),
             read_file,
             published_len: AtomicU64::new(initial),
+            #[cfg(feature = "write-probe")]
+            probe,
             header_cap: AtomicU64::new(0),
             file_cap: AtomicU64::new(initial),
             trailing_header: true,
@@ -692,7 +699,7 @@ impl TableFile {
         trailing_ext.copy_from_slice(&footer[16..32]);
         let logical = expect;
         #[cfg(feature = "write-probe")]
-        crate::write_probe::opened_trailing(&path, logical);
+        let probe = crate::write_probe::opened_trailing(&path, logical);
         let read_file = file.try_clone().map_err(|e| StoreError::io(&path, e))?;
         Ok((
             Self {
@@ -700,6 +707,8 @@ impl TableFile {
                 file: Mutex::new(file),
                 read_file,
                 published_len: AtomicU64::new(logical),
+                #[cfg(feature = "write-probe")]
+                probe,
                 header_cap: AtomicU64::new(0),
                 file_cap: AtomicU64::new(file_len.max(logical)),
                 trailing_header: true,
@@ -840,7 +849,7 @@ impl TableFile {
         let file_len = file.metadata().map_err(|e| StoreError::io(&path, e))?.len();
         let mut logical = le_u64!(header, 8);
         #[cfg(feature = "write-probe")]
-        crate::write_probe::opened_leading(&path, logical);
+        let probe = crate::write_probe::opened_leading(&path, logical);
         if logical < FILE_HEADER_LEN as u64 {
             logical = FILE_HEADER_LEN as u64;
         }
@@ -855,6 +864,8 @@ impl TableFile {
             file: Mutex::new(file),
             read_file,
             published_len: AtomicU64::new(logical),
+            #[cfg(feature = "write-probe")]
+            probe,
             header_cap: AtomicU64::new(0),
             file_cap: AtomicU64::new(file_len.max(logical)),
             trailing_header: false,
@@ -1107,7 +1118,29 @@ impl TableFile {
             bytes,
             crate::write_probe::WriteKind::Payload,
         );
-        self.pwrite_door(committed, offset, bytes)
+        {
+            #[cfg(feature = "write-probe")]
+            let header_guard = (!bytes.is_empty()
+                && !self.trailing_header
+                && offset < FILE_HEADER_LEN as u64
+                && offset.saturating_add(bytes.len() as u64) > 8)
+                .then(|| self.probe.lock_header());
+            let res = self.pwrite_door(committed, offset, bytes);
+            #[cfg(feature = "write-probe")]
+            if header_guard.is_some() {
+                let probe_end = offset.saturating_add(bytes.len() as u64);
+                let known = if res.is_ok() && offset <= 8 && probe_end >= FILE_HEADER_LEN as u64 {
+                    let start = (8 - offset) as usize;
+                    let mut raw = [0u8; 8];
+                    raw.copy_from_slice(&bytes[start..start + 8]);
+                    Some(u64::from_le_bytes(raw))
+                } else {
+                    None
+                };
+                self.probe.set_header_cache(known);
+            }
+            res
+        }
     }
 
     /// [`Self::pwrite_checked`] for the length a flush republishes. A
@@ -1123,7 +1156,25 @@ impl TableFile {
             bytes,
             crate::write_probe::WriteKind::Length,
         );
-        let res = self.pwrite_door(committed, offset, bytes);
+        let res = {
+            #[cfg(feature = "write-probe")]
+            let header_guard = (!self.trailing_header && offset == 8 && bytes.len() == 8)
+                .then(|| self.probe.lock_header());
+            let res = self.pwrite_door(committed, offset, bytes);
+            #[cfg(feature = "write-probe")]
+            if header_guard.is_some() {
+                let known = match &res {
+                    Ok(()) => {
+                        let mut raw = [0u8; 8];
+                        raw.copy_from_slice(bytes);
+                        Some(u64::from_le_bytes(raw))
+                    }
+                    Err(_) => None,
+                };
+                self.probe.set_header_cache(known);
+            }
+            res
+        };
         #[cfg(feature = "write-probe")]
         match &res {
             Ok(()) => landing.landed(),
@@ -1139,7 +1190,7 @@ impl TableFile {
         &self,
         offset: u64,
         bytes: &[u8],
-    ) -> crate::write_probe::Landing {
+    ) -> crate::write_probe::Landing<'_> {
         self.probe(
             self.header_len_to_persist(),
             offset,
@@ -1158,7 +1209,8 @@ impl TableFile {
     /// Write probe: the leading header end this file holds now.
     #[cfg(feature = "write-probe")]
     fn probe_header(&self) -> Option<u64> {
-        crate::write_probe::header_on(self.probe_file()?, &self.path)
+        let file = self.probe_file()?;
+        self.probe.header_from_file(file, &self.path)
     }
 
     #[cfg(feature = "write-probe")]
@@ -1168,10 +1220,11 @@ impl TableFile {
         offset: u64,
         bytes: &[u8],
         kind: crate::write_probe::WriteKind,
-    ) -> crate::write_probe::Landing {
+    ) -> crate::write_probe::Landing<'_> {
         // The header in the file, not the RAM length: a publish moves RAM first.
         let committed = self.probe_header().unwrap_or(committed);
-        crate::write_probe::write(
+        crate::write_probe::write_table(
+            &self.probe,
             &self.path,
             committed,
             offset,
@@ -1184,6 +1237,19 @@ impl TableFile {
             },
             kind,
         )
+    }
+
+    #[cfg(feature = "write-probe")]
+    fn probe_sync_begin(&self) -> crate::write_probe::SyncPoint {
+        let leading = !self.trailing_header;
+        self.probe.sync_begin_with(leading, || {
+            if leading {
+                self.probe_file()
+                    .and_then(|file| self.probe.read_header_for_sync(file, &self.path))
+            } else {
+                None
+            }
+        })
     }
 
     fn pwrite_door(&self, committed: u64, offset: u64, bytes: &[u8]) -> Result<(), StoreError> {
@@ -1692,14 +1758,14 @@ impl TableFile {
         #[cfg(debug_assertions)]
         note_sync_barrier(&[&self.path]);
         #[cfg(feature = "write-probe")]
-        let probe_n = crate::write_probe::sync_begin(&self.path, self.probe_file());
+        let probe_n = self.probe_sync_begin();
         self.read_file
             .durable_sync_data()
             .map_err(|e| StoreError::io(&self.path, e))?;
         #[cfg(all(unix, debug_assertions))]
         note_fsynced_dir(&self.path);
         #[cfg(feature = "write-probe")]
-        crate::write_probe::synced(&self.path, probe_n);
+        self.probe.synced(probe_n);
         Ok(())
     }
 
@@ -1791,10 +1857,7 @@ impl TableFile {
         extra: &[(&Path, &File)],
     ) -> Result<(), StoreError> {
         #[cfg(feature = "write-probe")]
-        let probe_n: Vec<_> = files
-            .iter()
-            .map(|f| crate::write_probe::sync_begin(&f.path, f.probe_file()))
-            .collect();
+        let probe_n: Vec<_> = files.iter().map(|f| f.probe_sync_begin()).collect();
         let mut handles: Vec<_> = files.iter().map(|f| f.io_handle()).collect();
         handles.extend(
             extra
@@ -1830,7 +1893,7 @@ impl TableFile {
         }
         #[cfg(feature = "write-probe")]
         for (f, n) in files.iter().zip(probe_n) {
-            crate::write_probe::synced(&f.path, n);
+            f.probe.synced(n);
         }
         Ok(())
     }
@@ -1873,14 +1936,14 @@ impl TableFile {
         #[cfg(debug_assertions)]
         note_sync_barrier(&[&self.path]);
         #[cfg(feature = "write-probe")]
-        let probe_n = crate::write_probe::sync_begin(&self.path, self.probe_file());
+        let probe_n = self.probe_sync_begin();
         self.file
             .lock()
             .unwrap()
             .durable_sync_data()
             .map_err(|e| StoreError::io(&self.path, e))?;
         #[cfg(feature = "write-probe")]
-        crate::write_probe::synced(&self.path, probe_n);
+        self.probe.synced(probe_n);
         Ok(())
     }
 
