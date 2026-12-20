@@ -86,22 +86,6 @@ fn request_task_runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-#[test]
-fn genesis_coinbase_txid_reads_the_query_once_set() {
-    let dir = TempDir::labeled("rpc-genesis-cb").expect("temp dir");
-    let ctx = open_ctx(&dir);
-    let network = rbitcoin_consensus::ChainParams::regtest().genesis_coinbase_txid;
-    assert_eq!(genesis_coinbase_txid(&ctx), network);
-    let testnet5 = ctx_on_network(&ctx, Network::Testnet5);
-    assert_eq!(
-        genesis_coinbase_txid(&testnet5),
-        rbitcoin_consensus::ChainParams::testnet5().genesis_coinbase_txid
-    );
-    let marked = [0x11; 32];
-    ctx.query.set_genesis_coinbase_txid(marked);
-    assert_eq!(genesis_coinbase_txid(&ctx), marked);
-}
-
 /// Genesis plus empty blocks `1..=102` (genesis time + 600s). `collect_coinbases`
 /// does not change those block bytes, so the height-102 mempool tests share one pad.
 struct Empty102Pad {
@@ -343,12 +327,12 @@ const G_X: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81
 const G_Y: &str = "483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8";
 
 #[test]
-fn decodescript_desc_matches_core() {
+fn decodescript_desc_and_script_types_match_core() {
     let ff = "ff".repeat(32);
     let key = format!("02{G_X}");
     let push_key = format!("21{key}");
     let hybrid = format!("06{G_X}{G_Y}");
-    let rows: Vec<(String, String)> = vec![
+    let desc_rows: Vec<(String, String)> = vec![
         (
             "0014751e76e8199196d454941c45d1b3a323f1433bd6".into(),
             "addr(bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080)#8pk5s7ya".into(),
@@ -412,31 +396,14 @@ fn decodescript_desc_matches_core() {
         ("6a04deadbeef".into(), "raw(6a04deadbeef)#uxzjket7".into()),
     ];
     let (mut ctx, _dir) = ctx_empty();
-    for (hex, desc) in &rows {
+    for (hex, desc) in &desc_rows {
         let script = dispatch(&ctx, "decodescript", vec![json!(hex)]).unwrap();
         assert_eq!(script["desc"], json!(desc), "{hex}");
     }
 
-    ctx.network = Network::Mainnet;
-    let mainnet = dispatch(
-        &ctx,
-        "decodescript",
-        vec![json!("0014751e76e8199196d454941c45d1b3a323f1433bd6")],
-    )
-    .unwrap();
-    assert_eq!(
-        mainnet["desc"],
-        json!("addr(bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4)#uyjndxcw")
-    );
-}
-
-#[test]
-fn decodescript_script_types_match_core() {
-    let push_key = format!("2102{G_X}");
     let keys = |n: usize| push_key.repeat(n);
     let program = |version: &str, len: usize| format!("{version}{len:02x}{}", "ab".repeat(len));
-    let ff = "ff".repeat(32);
-    let rows: Vec<(String, &str)> = vec![
+    let type_rows: Vec<(String, &str)> = vec![
         // multisig
         ("5101ab51ae".into(), "nonstandard"),
         (format!("51{push_key}aeae"), "nonstandard"),
@@ -485,25 +452,22 @@ fn decodescript_script_types_match_core() {
         ("6a4d0500ab".into(), "nonstandard"),
         ("6a4e05000000ab".into(), "nonstandard"),
     ];
-    let (ctx, _dir) = ctx_empty();
-    for (hex, ty) in &rows {
+    for (hex, ty) in &type_rows {
         let script = dispatch(&ctx, "decodescript", vec![json!(hex)]).unwrap();
         assert_eq!(script["type"], json!(ty), "{hex}");
     }
-}
 
-#[test]
-fn help_and_getrpcinfo_list_methods() {
-    let (ctx, _dir) = ctx_empty();
-    let help_all = dispatch(&ctx, "help", vec![]).unwrap();
-    let s = help_all.as_str().unwrap();
-    assert!(s.contains("getblockchaininfo"));
-    assert!(s.contains("estimatesmartfee"));
-    let info = dispatch(&ctx, "getrpcinfo", vec![]).unwrap();
-    assert!(info["methods"].as_array().unwrap().len() >= 10);
-    assert!(info["uptime"].as_u64().unwrap() >= 42);
-    assert_eq!(info["active_commands"][0]["method"], json!("getrpcinfo"));
-    assert!(info["active_commands"][0]["duration"].as_u64().unwrap() < 1_000_000);
+    ctx.network = Network::Mainnet;
+    let mainnet = dispatch(
+        &ctx,
+        "decodescript",
+        vec![json!("0014751e76e8199196d454941c45d1b3a323f1433bd6")],
+    )
+    .unwrap();
+    assert_eq!(
+        mainnet["desc"],
+        json!("addr(bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4)#uyjndxcw")
+    );
 }
 
 #[test]
@@ -737,12 +701,8 @@ fn getindexinfo_scripthash_index_lifecycle() {
     drop(unlink_batch);
     assert!(ctx.query.sh_degraded());
     assert_eq!(scripthash_index_info(&ctx), refused, "degraded");
-}
 
-/// Direct IBD indexes scripthash only at the tip finalize: no rows yet, not
-/// even at genesis.
-#[test]
-fn getindexinfo_scripthash_index_is_empty_before_the_tip_finalize() {
+    // Direct IBD indexes scripthash only at the tip finalize: no rows yet, not even at genesis.
     let dir = TempDir::labeled("rpc-gen").expect("temp dir");
     let hub = open_regtest_hub(
         dir.join("store"),
@@ -922,16 +882,18 @@ fn getblockfilter_rebuilds_unsealed_and_chains_from_a_sealed_parent() {
     );
 }
 
+/// Empty-store blockchain/mempool/help/getrpcinfo basics, named parameters,
+/// descriptor helpers, `genesis_coinbase_txid`, `RpcActive`, and mixed params.
 #[test]
-fn blockchain_empty_store() {
+fn empty_store_basics_help_named_params_and_descriptors() {
     let (ctx, dir) = ctx_empty();
-    let count = dispatch(&ctx, "getblockcount", vec![]).unwrap();
-    assert_eq!(count, json!(0));
+
+    // Empty-store blockchain, mempool, and GBT responses.
+    assert_eq!(dispatch(&ctx, "getblockcount", vec![]).unwrap(), json!(0));
     let info = dispatch(&ctx, "getblockchaininfo", vec![]).unwrap();
     assert_eq!(info["chain"], "regtest");
     assert_eq!(info["blocks"], 0);
     assert_eq!(info["initialblockdownload"], true);
-    // No headers → zero work. Empty store still has table files on disk.
     assert_eq!(info["chainwork"], "00".repeat(32));
     let store_bytes = dir_file_bytes(&dir.join("store"));
     assert!(store_bytes > 0);
@@ -943,8 +905,7 @@ fn blockchain_empty_store() {
     assert_eq!(mem["permitbaremultisig"], true);
     assert_eq!(mem["orphanage"]["size"], 0);
     assert_eq!(mem["orphanage"]["bytes"], 0);
-    let raw = dispatch(&ctx, "getrawmempool", vec![]).unwrap();
-    assert_eq!(raw, json!([]));
+    assert_eq!(dispatch(&ctx, "getrawmempool", vec![]).unwrap(), json!([]));
     assert_eq!(
         dispatch(&ctx, "getrawmempool", vec![json!(true)]).unwrap(),
         json!({})
@@ -958,6 +919,114 @@ fn blockchain_empty_store() {
         "{gbt}"
     );
     assert_ne!(gbt["code"], -10, "{gbt}");
+
+    check_empty_store_help_and_named_params(&ctx);
+    check_empty_store_genesis_txid_and_rpc_active(&ctx);
+}
+
+fn check_empty_store_help_and_named_params(ctx: &RpcContext) {
+    let help_all = dispatch(ctx, "help", vec![]).unwrap();
+    let s = help_all.as_str().unwrap();
+    assert!(s.contains("getblockchaininfo"));
+    assert!(s.contains("estimatesmartfee"));
+    let rpcinfo = dispatch(ctx, "getrpcinfo", vec![]).unwrap();
+    assert!(rpcinfo["methods"].as_array().unwrap().len() >= 10);
+    assert!(rpcinfo["uptime"].as_u64().unwrap() >= 42);
+    assert_eq!(rpcinfo["active_commands"][0]["method"], json!("getrpcinfo"));
+    assert!(rpcinfo["active_commands"][0]["duration"].as_u64().unwrap() < 1_000_000);
+    let sub = dispatch(ctx, "getnetworkinfo", vec![]).unwrap()["subversion"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(sub.ends_with("(testnode0)/"), "{sub}");
+
+    assert_eq!(
+        dispatch(ctx, "getblockcount", RpcParams::named(Default::default())).unwrap(),
+        json!(0)
+    );
+    let h = dispatch(ctx, "help", named(json!({"command": "getblockchaininfo"}))).unwrap();
+    assert!(
+        h.as_str().unwrap().starts_with("getblockchaininfo\n"),
+        "{h}"
+    );
+    let unknown = dispatch(ctx, "help", named(json!({"random": "getblockchaininfo"}))).unwrap_err();
+    assert_eq!(unknown["code"], ERR_INVALID_PARAMETER);
+    assert!(
+        unknown["message"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown named parameter"),
+        "{unknown}"
+    );
+    let gh = dispatch(ctx, "getblockhash", named(json!({"height": 0}))).unwrap_err();
+    assert_ne!(
+        gh["message"].as_str().unwrap_or(""),
+        "named params not supported; use array"
+    );
+    assert_eq!(gh["code"], ERR_INVALID_PARAMETER);
+    assert_eq!(
+        dispatch(ctx, "getblock", RpcParams::named(Default::default())).unwrap_err()["code"],
+        ERR_INVALID_PARAMS
+    );
+
+    let pk = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    assert!(parse_wrapped_multi(&format!("sh(wsh(multi(1,{pk})))"))
+        .expect("wrapped")
+        .is_p2sh());
+    assert!(parse_wrapped_multi(&format!("wsh(multi(1,{pk}))"))
+        .unwrap()
+        .is_p2wsh());
+    assert!(parse_wrapped_multi(&format!("sh(multi(1,{pk}))"))
+        .unwrap()
+        .is_p2sh());
+    let spk = parse_combo_descriptor(ctx, &format!("combo({pk})")).expect("combo");
+    let want = Address::from_str("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080")
+        .unwrap()
+        .require_network(BtcNetwork::Regtest)
+        .unwrap()
+        .script_pubkey();
+    assert_eq!(spk, want);
+    let uncompressed = "0408ef68c46d20596cc3f6ddf7c8794f71913add807f1dc55949fa805d764d191c0b7ce6894c126fce0babc6663042f3dde9b0cf76467ea315514e5a6731149c67";
+    assert!(
+        parse_combo_descriptor(ctx, &format!("combo({uncompressed})"))
+            .expect("combo unc")
+            .is_p2pkh()
+    );
+}
+
+fn check_empty_store_genesis_txid_and_rpc_active(ctx: &RpcContext) {
+    assert_eq!(
+        genesis_coinbase_txid(ctx),
+        rbitcoin_consensus::ChainParams::regtest().genesis_coinbase_txid
+    );
+    let testnet5 = ctx_on_network(ctx, Network::Testnet5);
+    assert_eq!(
+        genesis_coinbase_txid(&testnet5),
+        rbitcoin_consensus::ChainParams::testnet5().genesis_coinbase_txid
+    );
+    let marked = [0x11; 32];
+    ctx.query.set_genesis_coinbase_txid(marked);
+    assert_eq!(genesis_coinbase_txid(ctx), marked);
+
+    assert_eq!(ERR_DESERIALIZATION, -22);
+    let mut active = RpcActive::default();
+    assert!(active.is_empty());
+    assert_eq!(active.len(), 0);
+    let slow = active.enter("slow");
+    let _fast = active.enter("fast");
+    assert_eq!(active.len(), 2);
+    assert!(!active.is_empty());
+    active.leave(slow);
+    let names: Vec<String> = active.snapshot().into_iter().map(|(m, _)| m).collect();
+    assert_eq!(names, vec!["fast".to_string()]);
+    let mixed = RpcParams::from_json(&json!({"args": ["from-pos"], "verbose": true})).unwrap();
+    assert_eq!(
+        mixed.get(0, "hexstring").and_then(|v| v.as_str()),
+        Some("from-pos")
+    );
+    assert_eq!(mixed.opt_bool(1, "verbose").unwrap(), Some(true));
+    let named_only = RpcParams::named(json!({"verbose": true}).as_object().unwrap().clone());
+    assert!(named_only.get(0, "hexstring").is_none());
 }
 
 fn chainwork_f64(hex: &str) -> f64 {
@@ -988,18 +1057,10 @@ fn dir_file_bytes(root: &std::path::Path) -> u64 {
 }
 
 #[test]
-fn mempoolinfo_loaded_and_uacomment() {
-    let (ctx, _dir) = ctx_empty();
-    let info = dispatch(&ctx, "getnetworkinfo", vec![]).unwrap();
-    let sub = info["subversion"].as_str().unwrap();
-    assert!(sub.ends_with("(testnode0)/"), "{sub}");
-    let mem = dispatch(&ctx, "getmempoolinfo", vec![]).unwrap();
-    assert_eq!(mem["loaded"], true);
-}
-
-#[test]
-fn trust_peer_warning_line() {
-    let (mut ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+fn trust_peer_warning_line_and_alertnotify() {
+    let (mut ctx, dir, _hub) = ctx_from_mature_pad(300_000_000);
+    let alert = dir.path().join("alert.txt");
+    ctx.alert_notify = Some(format!("echo %s >> {}", alert.display()));
     let no_disagreement = |method: &str, params: Vec<Value>| {
         let info = dispatch(&ctx, method, params).unwrap();
         let text = info["warnings"].to_string();
@@ -1011,19 +1072,16 @@ fn trust_peer_warning_line() {
     no_disagreement("getnetworkinfo", vec![]);
     no_disagreement("getblockchaininfo", vec![]);
     let gbt = dispatch(&ctx, "getblocktemplate", vec![json!({"rules": ["segwit"]})]).unwrap();
-    match gbt.get("warnings") {
-        None => {}
-        Some(w) => {
-            let arr = w
-                .as_array()
-                .unwrap_or_else(|| panic!("warnings is an array or absent: {gbt}"));
-            assert!(!arr.is_empty(), "an empty warnings array is omitted: {gbt}");
-            assert!(
-                !arr.iter()
-                    .any(|x| x.as_str().unwrap_or("").contains("disagreement")),
-                "flag off has no trust warning: {gbt}"
-            );
-        }
+    if let Some(w) = gbt.get("warnings") {
+        let arr = w
+            .as_array()
+            .unwrap_or_else(|| panic!("warnings is an array or absent: {gbt}"));
+        assert!(!arr.is_empty(), "an empty warnings array is omitted: {gbt}");
+        assert!(
+            !arr.iter()
+                .any(|x| x.as_str().unwrap_or("").contains("disagreement")),
+            "flag off has no trust warning: {gbt}"
+        );
     }
 
     let addr: std::net::SocketAddr = "1.2.3.4:8333".parse().unwrap();
@@ -1052,28 +1110,7 @@ fn trust_peer_warning_line() {
             "{method} {warnings:?}"
         );
     }
-}
-
-/// The standing trust line is not the one-shot `-alertnotify`. A later
-/// version-bit warning can still fire it.
-#[test]
-fn trust_peer_warning_does_not_spend_alertnotify() {
-    let (mut ctx, dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let alert = dir.path().join("alert.txt");
-    ctx.alert_notify = Some(format!("echo %s >> {}", alert.display()));
-    let addr: std::net::SocketAddr = "1.2.3.4:8333".parse().unwrap();
-    let peers = rbitcoin_net::PeerHub::new();
-    peers.set_trust_peer(Some(rbitcoin_net::NetAddr::Ip(addr)), None);
-    ctx.peers = peers;
-    ctx.query.set_trust_peer(true);
-    let info = dispatch(&ctx, "getnetworkinfo", vec![]).unwrap();
-    let warnings = info["warnings"].as_array().unwrap();
-    assert!(
-        warnings
-            .iter()
-            .any(|w| w.as_str().unwrap_or("").contains("disagreement")),
-        "{warnings:?}"
-    );
+    // The standing trust line is not the one-shot `-alertnotify`.
     assert!(
         !ctx.alert_fired.load(Ordering::SeqCst),
         "the trust line latched alertnotify"
@@ -1086,7 +1123,7 @@ fn trust_peer_warning_does_not_spend_alertnotify() {
 }
 
 #[test]
-fn getnetworkinfo_networks_report_reach_and_proxy() {
+fn getnetworkinfo_networks_version_and_localrelay() {
     use rbitcoin_net::{AddrMan, Dialer, NetProxies, OnlyNet, PeerHub};
     let row = |name: &str, reachable: bool, proxy: &str, randomize: bool| {
         json!({
@@ -1155,14 +1192,10 @@ fn getnetworkinfo_networks_report_reach_and_proxy() {
             row("cjdns", false, "", false),
         ])
     );
-}
 
-/// `getnetworkinfo.version` is the configured client version. Bark's
-/// `getnetworkinfo.version` follows `client_version` (captaind refuses < 310000),
-/// and `localrelay` tracks `mempool.relay_enabled()` without blocking decode.
-#[test]
-fn getnetworkinfo_version_and_localrelay() {
-    let (mut ctx, _dir) = ctx_empty();
+    // `version` follows `client_version`, and `localrelay` tracks `mempool.relay_enabled()`
+    // without blocking decode.
+    let (mut ctx, _dir2) = ctx_empty();
     let def = dispatch(&ctx, "getnetworkinfo", vec![]).unwrap();
     assert_eq!(def["version"], 190_000, "{def}");
     ctx.client_version = 310_000;
@@ -1170,7 +1203,6 @@ fn getnetworkinfo_version_and_localrelay() {
         dispatch(&ctx, "getnetworkinfo", vec![]).unwrap()["version"],
         310_000
     );
-
     ctx.mempool.set_relay_enabled(false);
     assert_eq!(
         dispatch(&ctx, "getnetworkinfo", vec![]).unwrap()["localrelay"],
@@ -1398,67 +1430,6 @@ fn generate_later_block_failure_still_drops_the_mined_tx() {
     let next = dispatch(&ctx, "getblock", vec![json!(hash)]).unwrap();
     assert_eq!(next["nTx"].as_u64(), Some(1), "{next}");
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn parse_wrapped_multi_sh_wsh_and_wsh() {
-    let pk = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
-    let spk = parse_wrapped_multi(&format!("sh(wsh(multi(1,{pk})))")).expect("wrapped");
-    assert!(spk.is_p2sh());
-    let wsh = parse_wrapped_multi(&format!("wsh(multi(1,{pk}))")).unwrap();
-    assert!(wsh.is_p2wsh());
-    let sh = parse_wrapped_multi(&format!("sh(multi(1,{pk}))")).unwrap();
-    assert!(sh.is_p2sh());
-}
-
-#[test]
-fn parse_combo_compressed_is_p2wpkh_uncompressed_p2pkh() {
-    let (ctx, _dir) = ctx_empty();
-    let compressed = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
-    let spk = parse_combo_descriptor(&ctx, &format!("combo({compressed})")).expect("combo");
-    let want = Address::from_str("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080")
-        .unwrap()
-        .require_network(bitcoin::Network::Regtest)
-        .unwrap()
-        .script_pubkey();
-    assert_eq!(spk, want);
-    let uncompressed = "0408ef68c46d20596cc3f6ddf7c8794f71913add807f1dc55949fa805d764d191c0b7ce6894c126fce0babc6663042f3dde9b0cf76467ea315514e5a6731149c67";
-    let spk2 = parse_combo_descriptor(&ctx, &format!("combo({uncompressed})")).expect("combo unc");
-    assert!(spk2.is_p2pkh());
-}
-
-#[test]
-fn named_params_getblock_object() {
-    let (ctx, _dir) = ctx_empty();
-    // Empty object is valid for methods with no args.
-    let resp = dispatch(&ctx, "getblockcount", RpcParams::named(Default::default())).unwrap();
-    assert_eq!(resp, json!(0));
-
-    let h = dispatch(&ctx, "help", named(json!({"command": "getblockchaininfo"}))).unwrap();
-    let s = h.as_str().unwrap();
-    assert!(s.starts_with("getblockchaininfo\n"), "{s}");
-
-    let unknown =
-        dispatch(&ctx, "help", named(json!({"random": "getblockchaininfo"}))).unwrap_err();
-    assert_eq!(unknown["code"], ERR_INVALID_PARAMETER);
-    assert!(
-        unknown["message"]
-            .as_str()
-            .unwrap()
-            .contains("Unknown named parameter"),
-        "{unknown}"
-    );
-
-    // Named height on empty store: accepted as params (not "named not supported").
-    let gh = dispatch(&ctx, "getblockhash", named(json!({"height": 0}))).unwrap_err();
-    assert_ne!(
-        gh["message"].as_str().unwrap_or(""),
-        "named params not supported; use array"
-    );
-    assert_eq!(gh["code"], ERR_INVALID_PARAMETER); // height out of range
-
-    let missing = dispatch(&ctx, "getblock", RpcParams::named(Default::default())).unwrap_err();
-    assert_eq!(missing["code"], ERR_INVALID_PARAMS);
 }
 
 /// Single-txid mempool RPC must not scan/clone the live set.
@@ -2013,15 +1984,47 @@ fn assert_getblock_core_header_keys(obj: &Value, header: &Value) {
     assert_eq!(cw, header["chainwork"].as_str().unwrap());
 }
 
+/// `getblock` verbosities 1..=4 (active and stale after `invalidateblock`):
+/// size/strippedsize/weight, fee, `coinbase_tx` (plus segwit witness/u32 version
+/// formatting), and `vin[].prevout`.
 #[test]
-fn getblock_verbosity_2_size_weight_and_tx_fee() {
+fn getblock_verbosity_size_prevout_coinbase_tx_and_stale() {
     use bitcoin::consensus::encode::deserialize;
+    use bitcoin::{Sequence, TxIn, Witness};
+
+    // Segwit coinbase reserved value and uint32 version in `coinbase_tx_json`.
+    let segwit_cb = Transaction {
+        version: bitcoin::transaction::Version(-1),
+        lock_time: bitcoin::absolute::LockTime::from_consensus(7),
+        input: vec![TxIn {
+            script_sig: ScriptBuf::from_bytes(vec![0x01, 0x66]),
+            sequence: Sequence(0xffff_fffe),
+            witness: Witness::from_slice(&[[0u8; 32]]),
+            ..Default::default()
+        }],
+        output: vec![],
+    };
+    assert_eq!(
+        coinbase_tx_json(&segwit_cb),
+        json!({
+            "version": 0xffff_ffffu32,
+            "locktime": 7,
+            "sequence": 0xffff_fffeu32,
+            "coinbase": "0166",
+            "witness": "00".repeat(32),
+        })
+    );
 
     let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let (hex, _spend) = mature_coinbase_spend_hex(&ctx, 50_0000_0000 - 1_000);
+    let parent_sat = generated_coinbase_value(&ctx, 1);
+    let (hex, _) =
+        mature_coinbase_spend(&ctx, parent_sat - 1_000, ScriptBuf::from_bytes(vec![0x51]));
     dispatch(&ctx, "sendrawtransaction", vec![json!(hex)]).unwrap();
-    let hashes = dispatch(&ctx, "generate", vec![json!(1)]).unwrap();
-    let tip = hashes.as_array().unwrap()[0].clone();
+    let tip = dispatch(&ctx, "generate", vec![json!(1)]).unwrap()[0].clone();
+    let parent_hash = dispatch(&ctx, "getblockhash", vec![json!(1)]).unwrap();
+    let parent = dispatch(&ctx, "getblock", vec![parent_hash, json!(2)]).unwrap();
+
+    // Verbosity 0..=2 size/weight/strippedsize, coinbase fields, confirmed raw tx, and fee.
     let v2 = dispatch(&ctx, "getblock", vec![tip.clone(), json!(2)]).unwrap();
     let coinbase = &v2["tx"][0];
     assert!(
@@ -2042,17 +2045,15 @@ fn getblock_verbosity_2_size_weight_and_tx_fee() {
     assert_eq!(confirmed["blockhash"], tip);
     assert_eq!(confirmed["blocktime"], confirmed["time"]);
     let raw = dispatch(&ctx, "getblock", vec![tip.clone(), json!(0)]).unwrap();
-    let raw_bytes = rbitcoin_primitives::hex_decode(raw.as_str().unwrap()).unwrap();
-    let block: bitcoin::Block = deserialize(&raw_bytes).unwrap();
+    let block: bitcoin::Block =
+        deserialize(&rbitcoin_primitives::hex_decode(raw.as_str().unwrap()).unwrap()).unwrap();
     assert_eq!(v2["size"].as_u64().unwrap(), block.total_size() as u64);
     assert_eq!(v2["weight"].as_u64().unwrap(), block.weight().to_wu());
     assert_eq!(
         v2["strippedsize"].as_u64().unwrap(),
         (block.weight().to_wu() - block.total_size() as u64) / 3
     );
-    // Core verbosity 1 carries the same three; mempool's block indexer
-    // stores `size` NOT NULL and fails every block without it.
-    let v1 = dispatch(&ctx, "getblock", vec![tip, json!(1)]).unwrap();
+    let v1 = dispatch(&ctx, "getblock", vec![tip.clone(), json!(1)]).unwrap();
     for field in ["size", "strippedsize", "weight"] {
         assert!(v1[field].is_u64(), "v1 {field} missing: {v1}");
         assert_eq!(v1[field], v2[field], "v1 vs v2 {field}");
@@ -2061,6 +2062,48 @@ fn getblock_verbosity_2_size_weight_and_tx_fee() {
     assert!(txs[0].get("fee").is_none(), "coinbase must omit fee: {v2}");
     let fee = txs[1]["fee"].as_f64().expect("spend fee");
     assert!((fee - (1_000.0 / 1e8)).abs() < 1e-10, "fee={fee} v2={v2}");
+    assert_btc_amount(&txs[1]["fee"], 1_000.0 / 1e8);
+    assert!(txs[1]["vin"][0].get("prevout").is_none(), "{v2}");
+
+    // Verbosity 1..=4 coinbase_tx and prevout while active.
+    let want_cb = expected_coinbase_tx(&v2["tx"][0]);
+    for verbosity in [1, 2, 3] {
+        let blk = dispatch(&ctx, "getblock", vec![tip.clone(), json!(verbosity)]).unwrap();
+        assert_eq!(blk["coinbase_tx"], want_cb, "verbosity {verbosity}: {blk}");
+    }
+    for verbosity in [3, 4] {
+        let v3 = dispatch(&ctx, "getblock", vec![tip.clone(), json!(verbosity)]).unwrap();
+        assert_no_fee_or_prevout(&v3["tx"][0]);
+        assert_confirmed_spend_v2(&v3["tx"][1], &parent);
+    }
+
+    // After invalidateblock: size/strippedsize/weight, coinbase_tx, and prevout persist.
+    dispatch(&ctx, "invalidateblock", vec![tip.clone()]).unwrap();
+    assert_stale_getblock_fields(&ctx, &tip, &v1, &want_cb, &parent);
+}
+
+fn assert_stale_getblock_fields(
+    ctx: &RpcContext,
+    tip: &Value,
+    active_v1: &Value,
+    want_cb: &Value,
+    parent: &Value,
+) {
+    for verbosity in [1, 2, 3] {
+        let stale = dispatch(ctx, "getblock", vec![tip.clone(), json!(verbosity)]).unwrap();
+        assert_eq!(stale["confirmations"], json!(-1), "{stale}");
+        for field in ["size", "strippedsize", "weight"] {
+            assert!(
+                stale[field].is_u64(),
+                "v{verbosity} {field} missing: {stale}"
+            );
+            assert_eq!(stale[field], active_v1[field], "v{verbosity} {field}");
+        }
+        if verbosity == 3 {
+            assert_eq!(stale["coinbase_tx"], *want_cb, "{stale}");
+            assert_confirmed_spend_v2(&stale["tx"][1], parent);
+        }
+    }
 }
 
 /// Core `ValueFromAmount`: every BTC amount and BTC/kvB rate is a JSON number
@@ -2125,84 +2168,79 @@ fn expected_coinbase_tx(cb: &Value) -> Value {
     want
 }
 
-/// Core 32.1 on regtest: verbosity >= 3 adds `vin[].prevout` from undo, for an
-/// active block and for one disconnected by `invalidateblock`. Verbosity 2
-/// keeps only `fee`. Every verbosity >= 1 carries `coinbase_tx`.
+/// A reorg can seat another block at the requested hash's height (or its
+/// parent height) between lookups: `getblock` still returns the requested
+/// hash's own body, prevouts, coinbase, and `previousblockhash`.
 #[test]
-fn getblock_verbosity_3_vin_prevout_and_coinbase_tx() {
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let parent_sat = generated_coinbase_value(&ctx, 1);
-    let (hex, _) =
-        mature_coinbase_spend(&ctx, parent_sat - 1_000, ScriptBuf::from_bytes(vec![0x51]));
-    dispatch(&ctx, "sendrawtransaction", vec![json!(hex)]).unwrap();
-    let tip = dispatch(&ctx, "generate", vec![json!(1)]).unwrap()[0].clone();
-    let parent_hash = dispatch(&ctx, "getblockhash", vec![json!(1)]).unwrap();
-    let parent = dispatch(&ctx, "getblock", vec![parent_hash, json!(2)]).unwrap();
-
-    let v2 = dispatch(&ctx, "getblock", vec![tip.clone(), json!(2)]).unwrap();
-    assert_btc_amount(&v2["tx"][1]["fee"], 1_000.0 / 1e8);
-    assert!(v2["tx"][1]["vin"][0].get("prevout").is_none(), "{v2}");
-    let want_cb = expected_coinbase_tx(&v2["tx"][0]);
-    for verbosity in [1, 2, 3] {
-        let blk = dispatch(&ctx, "getblock", vec![tip.clone(), json!(verbosity)]).unwrap();
-        assert_eq!(blk["coinbase_tx"], want_cb, "verbosity {verbosity}: {blk}");
+fn getblock_mid_reorg_and_header_parent_preservation() {
+    // 1. Confirmed slot at the requested height replaced: body/prevouts/coinbase stay intact.
+    {
+        let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+        let parent_sat = generated_coinbase_value(&ctx, 1);
+        let (hex, spend) =
+            mature_coinbase_spend(&ctx, parent_sat - 1_000, ScriptBuf::from_bytes(vec![0x51]));
+        dispatch(&ctx, "sendrawtransaction", vec![json!(hex)]).unwrap();
+        let tip = dispatch(&ctx, "generate", vec![json!(1)]).unwrap()[0].clone();
+        let before = dispatch(&ctx, "getblock", vec![tip.clone(), json!(3)]).unwrap();
+        let height = Height(before["height"].as_u64().unwrap() as u32);
+        let (other_fk, _) = ctx
+            .query
+            .header_at_height(Height(height.0 - 1))
+            .unwrap()
+            .unwrap();
+        ctx.query
+            .store()
+            .confirmed
+            .set(&rbitcoin_store::ClassCWrite::for_test(), height, other_fk)
+            .unwrap();
+        let spend_txid = hash_hex_display(&spend.compute_txid().to_byte_array());
+        for verbosity in [1, 3] {
+            let mid = dispatch(&ctx, "getblock", vec![tip.clone(), json!(verbosity)]).unwrap();
+            assert_eq!(mid["hash"], tip, "{mid}");
+            assert_eq!(mid["confirmations"], json!(-1), "{mid}");
+            assert_eq!(mid["merkleroot"], before["merkleroot"], "{mid}");
+            assert_eq!(mid["coinbase_tx"], before["coinbase_tx"], "{mid}");
+            let txs = mid["tx"].as_array().unwrap();
+            let second = if verbosity == 1 {
+                txs[1].clone()
+            } else {
+                txs[1]["txid"].clone()
+            };
+            assert_eq!(second, json!(spend_txid), "{mid}");
+            if verbosity == 3 {
+                assert_eq!(
+                    mid["tx"][1]["vin"][0]["prevout"],
+                    before["tx"][1]["vin"][0]["prevout"]
+                );
+            }
+        }
     }
-    for verbosity in [3, 4] {
-        let v3 = dispatch(&ctx, "getblock", vec![tip.clone(), json!(verbosity)]).unwrap();
-        assert_no_fee_or_prevout(&v3["tx"][0]);
-        assert_confirmed_spend_v2(&v3["tx"][1], &parent);
-    }
 
-    dispatch(&ctx, "invalidateblock", vec![tip.clone()]).unwrap();
-    let stale = dispatch(&ctx, "getblock", vec![tip, json!(3)]).unwrap();
-    assert_eq!(stale["confirmations"], json!(-1), "{stale}");
-    assert_eq!(stale["coinbase_tx"], want_cb, "{stale}");
-    assert_confirmed_spend_v2(&stale["tx"][1], &parent);
-}
-
-/// A reorg can seat another block at the requested hash's height between the
-/// height lookup and the body read. The answer must still be that hash's own
-/// body, prevouts, and coinbase, not the block now at that height, and it is
-/// no longer an active-chain block.
-#[test]
-fn getblock_mid_reorg_answers_for_the_requested_hash() {
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let parent_sat = generated_coinbase_value(&ctx, 1);
-    let (hex, spend) =
-        mature_coinbase_spend(&ctx, parent_sat - 1_000, ScriptBuf::from_bytes(vec![0x51]));
-    dispatch(&ctx, "sendrawtransaction", vec![json!(hex)]).unwrap();
-    let tip = dispatch(&ctx, "generate", vec![json!(1)]).unwrap()[0].clone();
-    let before = dispatch(&ctx, "getblock", vec![tip.clone(), json!(3)]).unwrap();
-    let height = Height(before["height"].as_u64().unwrap() as u32);
-    let (other_fk, _) = ctx
-        .query
-        .header_at_height(Height(height.0 - 1))
-        .unwrap()
-        .unwrap();
-    ctx.query
-        .store()
-        .confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), height, other_fk)
-        .unwrap();
-    let spend_txid = hash_hex_display(&spend.compute_txid().to_byte_array());
-    for verbosity in [1, 3] {
-        let mid = dispatch(&ctx, "getblock", vec![tip.clone(), json!(verbosity)]).unwrap();
-        assert_eq!(mid["hash"], tip, "{mid}");
-        // The slot no longer holds this block: it is reported off-chain.
-        assert_eq!(mid["confirmations"], json!(-1), "{mid}");
-        assert_eq!(mid["merkleroot"], before["merkleroot"], "{mid}");
-        assert_eq!(mid["coinbase_tx"], before["coinbase_tx"], "{mid}");
-        let txs = mid["tx"].as_array().unwrap();
-        let second = if verbosity == 1 {
-            txs[1].clone()
-        } else {
-            txs[1]["txid"].clone()
-        };
-        assert_eq!(second, json!(spend_txid), "{mid}");
-        if verbosity == 3 {
+    // 2. Confirmed slot at height-1 replaced: previousblockhash is still the header's parent.
+    {
+        let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+        let tip = dispatch(&ctx, "generate", vec![json!(1)]).unwrap()[0].clone();
+        let before = dispatch(&ctx, "getblock", vec![tip.clone(), json!(1)]).unwrap();
+        let height = Height(before["height"].as_u64().unwrap() as u32);
+        let (other_fk, _) = ctx
+            .query
+            .header_at_height(Height(height.0 - 2))
+            .unwrap()
+            .unwrap();
+        ctx.query
+            .store()
+            .confirmed
+            .set(
+                &rbitcoin_store::ClassCWrite::for_test(),
+                Height(height.0 - 1),
+                other_fk,
+            )
+            .unwrap();
+        for verbosity in [1, 2] {
+            let blk = dispatch(&ctx, "getblock", vec![tip.clone(), json!(verbosity)]).unwrap();
             assert_eq!(
-                mid["tx"][1]["vin"][0]["prevout"],
-                before["tx"][1]["vin"][0]["prevout"]
+                blk["previousblockhash"], before["previousblockhash"],
+                "verbosity {verbosity}: {blk}"
             );
         }
     }
@@ -2489,65 +2527,6 @@ fn off_chain_create_height_walk_reaches_the_cap() {
     assert_eq!(past_cap, None);
 }
 
-/// `previousblockhash` is the header's own parent, not whatever header the
-/// height below now holds.
-#[test]
-fn getblock_previousblockhash_is_the_header_parent() {
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let tip = dispatch(&ctx, "generate", vec![json!(1)]).unwrap()[0].clone();
-    let before = dispatch(&ctx, "getblock", vec![tip.clone(), json!(1)]).unwrap();
-    let height = Height(before["height"].as_u64().unwrap() as u32);
-    let (other_fk, _) = ctx
-        .query
-        .header_at_height(Height(height.0 - 2))
-        .unwrap()
-        .unwrap();
-    ctx.query
-        .store()
-        .confirmed
-        .set(
-            &rbitcoin_store::ClassCWrite::for_test(),
-            Height(height.0 - 1),
-            other_fk,
-        )
-        .unwrap();
-    for verbosity in [1, 2] {
-        let blk = dispatch(&ctx, "getblock", vec![tip.clone(), json!(verbosity)]).unwrap();
-        assert_eq!(
-            blk["previousblockhash"], before["previousblockhash"],
-            "verbosity {verbosity}: {blk}"
-        );
-    }
-}
-
-/// A segwit coinbase's reserved value is `coinbase_tx.witness`; the version
-/// is Core's uint32_t.
-#[test]
-fn coinbase_tx_json_witness_and_unsigned_version() {
-    use bitcoin::{Sequence, TxIn, Witness};
-    let cb = Transaction {
-        version: bitcoin::transaction::Version(-1),
-        lock_time: bitcoin::absolute::LockTime::from_consensus(7),
-        input: vec![TxIn {
-            script_sig: ScriptBuf::from_bytes(vec![0x01, 0x66]),
-            sequence: Sequence(0xffff_fffe),
-            witness: Witness::from_slice(&[[0u8; 32]]),
-            ..Default::default()
-        }],
-        output: vec![],
-    };
-    assert_eq!(
-        coinbase_tx_json(&cb),
-        json!({
-            "version": 0xffff_ffffu32,
-            "locktime": 7,
-            "sequence": 0xffff_fffeu32,
-            "coinbase": "0166",
-            "witness": "00".repeat(32),
-        })
-    );
-}
-
 fn object_keys(v: &serde_json::Value) -> Vec<&str> {
     v.as_object()
         .expect("header object")
@@ -2632,32 +2611,45 @@ fn getblock_named_verbose_genesis_and_hex() {
     let body = dispatch(&ctx, "getblock", vec![tip, json!(1)]).unwrap();
     assert_eq!(body["confirmations"], json!(-1), "{body}");
     assert!(!body["tx"].as_array().unwrap().is_empty(), "{body}");
+
+    check_miniwallet_raw_scan_and_gettxout();
 }
 
-/// Core `getblock` verbosity 1 carries `size`, `strippedsize` and `weight` for
-/// a side-branch block too; they are the block's own, equal to what it showed
-/// while it was active and to verbosity 2 and 3.
-#[test]
-fn stale_block_v1_carries_size_fields() {
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let parent_sat = generated_coinbase_value(&ctx, 1);
-    let (hex, _) =
-        mature_coinbase_spend(&ctx, parent_sat - 1_000, ScriptBuf::from_bytes(vec![0x51]));
-    dispatch(&ctx, "sendrawtransaction", vec![json!(hex)]).unwrap();
-    let tip = dispatch(&ctx, "generate", vec![json!(1)]).unwrap()[0].clone();
-    let active = dispatch(&ctx, "getblock", vec![tip.clone(), json!(1)]).unwrap();
-    dispatch(&ctx, "invalidateblock", vec![tip.clone()]).unwrap();
-    for verbosity in [1, 2, 3] {
-        let stale = dispatch(&ctx, "getblock", vec![tip.clone(), json!(verbosity)]).unwrap();
-        assert_eq!(stale["confirmations"], json!(-1), "{stale}");
-        for field in ["size", "strippedsize", "weight"] {
-            assert!(
-                stale[field].is_u64(),
-                "v{verbosity} {field} missing: {stale}"
-            );
-            assert_eq!(stale[field], active[field], "v{verbosity} {field}");
-        }
-    }
+fn check_miniwallet_raw_scan_and_gettxout() {
+    let (ctx, _dir, _hub) = ctx_regtest_hub();
+    let hashes = dispatch(
+        &ctx,
+        "generatetodescriptor",
+        vec![json!(2), json!("raw(51)")],
+    )
+    .unwrap();
+    assert_eq!(hashes.as_array().unwrap().len(), 2);
+    assert_eq!(dispatch(&ctx, "getblockcount", vec![]).unwrap(), json!(2));
+    let tip = dispatch(&ctx, "getbestblockhash", vec![]).unwrap();
+    let blk = dispatch(&ctx, "getblock", vec![tip, json!(1)]).unwrap();
+    let txid = blk["tx"].as_array().unwrap()[0].as_str().unwrap();
+    let utxo = dispatch(&ctx, "gettxout", vec![json!(txid), json!(0)]).unwrap();
+    assert!(utxo["confirmations"].as_u64().unwrap() >= 1);
+    assert_eq!(utxo["coinbase"], true);
+    assert_eq!(utxo["scriptPubKey"]["hex"], "51");
+    let tips = dispatch(&ctx, "getchaintips", vec![]).unwrap();
+    assert_eq!(tips[0]["status"], "active");
+    assert_eq!(tips[0]["height"], 2);
+    assert_eq!(
+        dispatch(&ctx, "waitforblockheight", vec![json!(2), json!(100)]).unwrap()["height"],
+        2
+    );
+    let idx = dispatch(&ctx, "getindexinfo", vec![]).unwrap();
+    assert_eq!(idx["txindex"]["synced"], true);
+    assert_eq!(idx["txindex"]["best_block_height"], 2);
+    assert_eq!(
+        dispatch(&ctx, "getindexinfo", vec![json!("txindex")]).unwrap()["txindex"]["synced"],
+        true
+    );
+    assert_eq!(
+        dispatch(&ctx, "getindexinfo", vec![json!("coinstatsindex")]).unwrap(),
+        json!({})
+    );
 }
 
 /// A stored header whose `bits` decode to a zero target carries all-ones
@@ -2736,56 +2728,67 @@ fn inactive_header_mediantime_is_branch_median() {
     assert_eq!(h2["mediantime"], json!(1_700_000_000u64), "{h2}");
 }
 
+/// Tip waits: missing tip fails immediately without sleeping, `invalidateblock`
+/// wakes `waitfornewblock`, and `note_template_update` wakes GBT longpoll.
 #[test]
-fn miniwallet_raw_scan_and_gettxout() {
-    let (ctx, _dir, _hub) = ctx_regtest_hub();
-    let desc = "raw(51)";
-    let hashes = dispatch(&ctx, "generatetodescriptor", vec![json!(2), json!(desc)]).unwrap();
-    assert_eq!(hashes.as_array().unwrap().len(), 2);
-    assert_eq!(dispatch(&ctx, "getblockcount", vec![]).unwrap(), json!(2));
+fn tip_wait_missing_tip_invalidate_and_gbt_longpoll_wake() {
+    // 1. Missing tip errors immediately without waiting out the timeout.
+    {
+        let (ctx, _dir) = ctx_empty();
+        let t0 = Instant::now();
+        let err = dispatch(&ctx, "waitforblockheight", vec![json!(1), json!(5_000)]).unwrap_err();
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "waitforblockheight slept out a missing tip: {:?}",
+            t0.elapsed()
+        );
+        assert!(rpc_message(&err).contains("no tip"), "{err}");
+    }
 
-    let tip = dispatch(&ctx, "getbestblockhash", vec![]).unwrap();
-    let blk = dispatch(&ctx, "getblock", vec![tip, json!(1)]).unwrap();
-    let txid = blk["tx"].as_array().unwrap()[0].as_str().unwrap();
-    let utxo = dispatch(&ctx, "gettxout", vec![json!(txid), json!(0)]).unwrap();
-    assert!(utxo["confirmations"].as_u64().unwrap() >= 1);
-    assert_eq!(utxo["coinbase"], true);
-    assert_eq!(utxo["scriptPubKey"]["hex"], "51");
+    // 2. Invalidating the tip wakes `waitfornewblock` with the lower height.
+    {
+        let (ctx, _dir, hub) = ctx_regtest_hub();
+        dispatch(&ctx, "generate", vec![json!(2)]).unwrap();
+        let height = hub.tip_height().expect("height");
+        let tip = hub.tip_hash().expect("hash");
+        let got = http_wait_woken_by(ctx, "waitfornewblock", json!([60_000]), move || {
+            request_task_runtime()
+                .block_on(hub.invalidate_block_async(tip))
+                .expect("invalidate tip");
+        });
+        assert!(got["error"].is_null(), "{got}");
+        assert!(
+            got["result"]["height"].as_u64().unwrap() < u64::from(height),
+            "{got}"
+        );
+    }
 
-    let tips = dispatch(&ctx, "getchaintips", vec![]).unwrap();
-    assert_eq!(tips[0]["status"], "active");
-    assert_eq!(tips[0]["height"], 2);
-
-    let waited = dispatch(&ctx, "waitforblockheight", vec![json!(2), json!(100)]).unwrap();
-    assert_eq!(waited["height"], 2);
-
-    let idx = dispatch(&ctx, "getindexinfo", vec![]).unwrap();
-    assert_eq!(idx["txindex"]["synced"], true);
-    assert_eq!(idx["txindex"]["best_block_height"], 2);
-    let only = dispatch(&ctx, "getindexinfo", vec![json!("txindex")]).unwrap();
-    assert_eq!(only["txindex"]["synced"], true);
-    let empty = dispatch(&ctx, "getindexinfo", vec![json!("coinstatsindex")]).unwrap();
-    assert_eq!(empty, json!({}));
-}
-
-/// Invalidating the tip changes the hash the wait is watching and wakes
-/// `waitfornewblock` with the lower height.
-#[test]
-fn invalidate_wakes_a_tip_wait() {
-    let (ctx, _dir, hub) = ctx_regtest_hub();
-    dispatch(&ctx, "generate", vec![json!(2)]).unwrap();
-    let height = hub.tip_height().expect("height");
-    let tip = hub.tip_hash().expect("hash");
-    let got = http_wait_woken_by(ctx, "waitfornewblock", json!([60_000]), move || {
-        request_task_runtime()
-            .block_on(hub.invalidate_block_async(tip))
-            .expect("invalidate tip");
-    });
-    assert!(got["error"].is_null(), "{got}");
-    assert!(
-        got["result"]["height"].as_u64().unwrap() < u64::from(height),
-        "{got}"
-    );
+    // 3. A mempool template bump wakes a GBT longpoll whose tip has not moved.
+    {
+        let (ctx, _dir, _hub) = ctx_regtest_hub();
+        let id = dispatch(
+            &ctx,
+            "getblocktemplate",
+            vec![json!({ "rules": ["segwit"] })],
+        )
+        .unwrap()["longpollid"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mp = Arc::clone(&ctx.mempool);
+        let got = http_wait_woken_by(
+            ctx,
+            "getblocktemplate",
+            json!([{ "rules": ["segwit"], "longpollid": id }]),
+            move || mp.note_template_update(),
+        );
+        assert!(got["result"]["height"].is_number(), "{got}");
+        assert_ne!(
+            got["result"]["longpollid"].as_str(),
+            Some(id.as_str()),
+            "the reply carries the template update that woke it: {got}"
+        );
+    }
 }
 
 /// Invalidating the tip must not publish the stump on either the hub tip
@@ -2851,77 +2854,70 @@ fn invalidate_publishes_the_replacement_fork_not_the_stump() {
     assert_eq!(mp.template_prev(), Some(fork_tip.to_byte_array()));
 }
 
-/// Dropping a mempool tx on the stump must not wake a one-shot wait.
-/// The spend is mature at the tip and immature once the disconnect passes
-/// height 99, which is before the heavier held branch connects.
-#[test]
-fn invalidate_evicting_a_mempool_tx_returns_the_replacement_fork() {
-    let (ctx, _dir, hub) = ctx_from_mature_pad(300_000_000);
-    let mp = Arc::clone(&ctx.mempool);
-    assert!(mp.begin_pool_maintenance());
+/// Holds a 3-block competing fork branching off height 99; returns `(fork_tip, block_100_hash)`.
+fn hold_three_block_fork_at_99(hub: &rbitcoin_net::ChainHub) -> (BlockHash, BlockHash) {
     let parent = hub.block_at_height(99).unwrap().unwrap();
-    let parent_hash = parent.block_hash();
     let t0 = parent.header.time;
     let spk = ScriptBuf::from_bytes(vec![0x51]);
-    let b0 =
-        rbitcoin_consensus::mine_regtest_paying(parent_hash, t0 + 10, 100, spk.clone(), vec![]);
-    let b1 =
-        rbitcoin_consensus::mine_regtest_paying(b0.block_hash(), t0 + 11, 101, spk.clone(), vec![]);
-    let b2 =
-        rbitcoin_consensus::mine_regtest_paying(b1.block_hash(), t0 + 12, 102, spk.clone(), vec![]);
-    let fork_tip = b2.block_hash();
-    hub.hold_body(Arc::new(b0), false);
-    hub.hold_body(Arc::new(b1), false);
-    hub.hold_body(Arc::new(b2), false);
-    let spend = mature_coinbase_spend(&ctx, 49_9999_0000, spk).1;
-    mp.admit(&spend).expect("mature coinbase spend");
-    let cut = hub.block_at_height(100).unwrap().unwrap().block_hash();
-    let invalidator = Arc::clone(&hub);
-    let got = http_wait_woken_by(ctx, "waitfornewblock", json!([60_000]), move || {
-        request_task_runtime()
-            .block_on(invalidator.invalidate_block_async(cut))
-            .expect("invalidate below maturity");
-    });
-    let fork_hex = rbitcoin_rpc::methods::hash_hex_display(&fork_tip.to_byte_array());
-    assert_eq!(got["result"]["hash"], fork_hex, "{got}");
-    assert_eq!(hub.tip_hash(), Some(fork_tip));
-    assert_eq!(mp.template_prev(), Some(fork_tip.to_byte_array()));
-}
-
-/// Relay is still off, so the pool is catching up and maintenance has not
-/// started. The reorg hold must publish the fork tip. The fork point is an
-/// ancestor, and `getblocktemplate` builds on it.
-#[test]
-fn invalidate_on_a_catch_up_pool_builds_on_the_fork() {
-    let (ctx, dir, hub) = ctx_from_mature_pad_relay(300_000_000, false);
-    let mp = Arc::clone(&ctx.mempool);
-    assert!(!mp.pool_maintained());
-    assert!(!mp.relay_enabled());
-    let parent = hub.block_at_height(99).unwrap().unwrap();
-    let parent_hash = parent.block_hash();
-    let t0 = parent.header.time;
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
-    let b0 =
-        rbitcoin_consensus::mine_regtest_paying(parent_hash, t0 + 10, 100, spk.clone(), vec![]);
+    let b0 = rbitcoin_consensus::mine_regtest_paying(
+        parent.block_hash(),
+        t0 + 10,
+        100,
+        spk.clone(),
+        vec![],
+    );
     let b1 =
         rbitcoin_consensus::mine_regtest_paying(b0.block_hash(), t0 + 11, 101, spk.clone(), vec![]);
     let b2 = rbitcoin_consensus::mine_regtest_paying(b1.block_hash(), t0 + 12, 102, spk, vec![]);
     let fork_tip = b2.block_hash();
-    hub.hold_body(Arc::new(b0), false);
-    hub.hold_body(Arc::new(b1), false);
-    hub.hold_body(Arc::new(b2), false);
+    for b in [b0, b1, b2] {
+        hub.hold_body(Arc::new(b), false);
+    }
     let cut = hub.block_at_height(100).unwrap().unwrap().block_hash();
-    request_task_runtime()
-        .block_on(hub.invalidate_block_async(cut))
-        .expect("invalidate");
-    assert_eq!(hub.tip_hash(), Some(fork_tip));
-    assert!(!mp.pool_maintained(), "maintenance hid the fork point");
-    let gbt = dispatch(&ctx, "getblocktemplate", vec![json!({"rules": ["segwit"]})]).unwrap();
-    let fork_hex = rbitcoin_rpc::methods::hash_hex_display(&fork_tip.to_byte_array());
-    assert_eq!(gbt["previousblockhash"], fork_hex, "{gbt}");
-    assert_eq!(gbt["height"].as_u64(), Some(103), "{gbt}");
-    assert_eq!(mp.template_prev(), Some(fork_tip.to_byte_array()));
-    let _ = std::fs::remove_dir_all(&dir);
+    (fork_tip, cut)
+}
+
+/// Invalidating across a heavier held fork: (1) evicting a mature mempool tx
+/// on the stump still wakes a one-shot wait with the replacement fork; (2) on
+/// a catch-up (relay-off) pool, `getblocktemplate` builds on the fork tip.
+#[test]
+fn invalidate_reorg_evicts_mempool_and_updates_catch_up_pool() {
+    {
+        let (ctx, _dir, hub) = ctx_from_mature_pad(300_000_000);
+        let mp = Arc::clone(&ctx.mempool);
+        assert!(mp.begin_pool_maintenance());
+        let (fork_tip, cut) = hold_three_block_fork_at_99(&hub);
+        let spend = mature_coinbase_spend(&ctx, 49_9999_0000, ScriptBuf::from_bytes(vec![0x51])).1;
+        mp.admit(&spend).expect("mature coinbase spend");
+        let invalidator = Arc::clone(&hub);
+        let got = http_wait_woken_by(ctx, "waitfornewblock", json!([60_000]), move || {
+            request_task_runtime()
+                .block_on(invalidator.invalidate_block_async(cut))
+                .expect("invalidate below maturity");
+        });
+        let fork_hex = rbitcoin_rpc::methods::hash_hex_display(&fork_tip.to_byte_array());
+        assert_eq!(got["result"]["hash"], fork_hex, "{got}");
+        assert_eq!(hub.tip_hash(), Some(fork_tip));
+        assert_eq!(mp.template_prev(), Some(fork_tip.to_byte_array()));
+    }
+
+    {
+        let (ctx, _dir, hub) = ctx_from_mature_pad_relay(300_000_000, false);
+        let mp = Arc::clone(&ctx.mempool);
+        assert!(!mp.pool_maintained());
+        assert!(!mp.relay_enabled());
+        let (fork_tip, cut) = hold_three_block_fork_at_99(&hub);
+        request_task_runtime()
+            .block_on(hub.invalidate_block_async(cut))
+            .expect("invalidate");
+        assert_eq!(hub.tip_hash(), Some(fork_tip));
+        assert!(!mp.pool_maintained(), "maintenance hid the fork point");
+        let gbt = dispatch(&ctx, "getblocktemplate", vec![json!({"rules": ["segwit"]})]).unwrap();
+        let fork_hex = rbitcoin_rpc::methods::hash_hex_display(&fork_tip.to_byte_array());
+        assert_eq!(gbt["previousblockhash"], fork_hex, "{gbt}");
+        assert_eq!(gbt["height"].as_u64(), Some(103), "{gbt}");
+        assert_eq!(mp.template_prev(), Some(fork_tip.to_byte_array()));
+    }
 }
 
 /// Sends `method` through the HTTP handler, waits until
@@ -2969,194 +2965,133 @@ fn http_wait_woken_by(
     })
 }
 
-/// A missing tip is an error on the poll that sees it. Treating the error
-/// as "not yet" holds the RPC until `timeout`.
+/// Disconnected Class A rows are not UTXOs (`gettxout` is null), and verbose
+/// `getrawtransaction` / REST tx omit block fields both after `invalidateblock`
+/// and mid-disconnect (before the height fence pops, including if another block
+/// seats at that height).
 #[test]
-fn wait_for_tip_returns_a_missing_tip_without_the_timeout() {
-    let (ctx, _dir) = ctx_empty();
-    let t0 = Instant::now();
-    let err = dispatch(&ctx, "waitforblockheight", vec![json!(1), json!(5_000)]).unwrap_err();
-    assert!(
-        t0.elapsed() < Duration::from_millis(200),
-        "waitforblockheight slept out a missing tip: {:?}",
-        t0.elapsed()
-    );
-    assert!(rpc_message(&err).contains("no tip"), "{err}");
-}
-
-/// A mempool template bump wakes a GBT longpoll whose tip has not moved.
-#[test]
-fn template_update_wakes_gbt_longpoll() {
-    let (ctx, _dir, _hub) = ctx_regtest_hub();
-    let id = dispatch(
-        &ctx,
-        "getblocktemplate",
-        vec![json!({ "rules": ["segwit"] })],
-    )
-    .unwrap()["longpollid"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let mp = Arc::clone(&ctx.mempool);
-    let got = http_wait_woken_by(
-        ctx,
-        "getblocktemplate",
-        json!([{ "rules": ["segwit"], "longpollid": id }]),
-        move || mp.note_template_update(),
-    );
-    assert!(got["result"]["height"].is_number(), "{got}");
-    assert_ne!(
-        got["result"]["longpollid"].as_str(),
-        Some(id.as_str()),
-        "the reply carries the template update that woke it: {got}"
-    );
-}
-
-#[test]
-fn gettxout_disconnected_archive_row_is_null() {
-    let (ctx, _dir, _hub) = ctx_regtest_hub();
-    let (addr, _) = p2wpkh_regtest();
-    dispatch(&ctx, "generatetoaddress", vec![json!(2), json!(addr)]).unwrap();
-    let tip = dispatch(&ctx, "getbestblockhash", vec![])
-        .unwrap()
-        .as_str()
-        .unwrap()
-        .to_string();
-    let blk = dispatch(&ctx, "getblock", vec![json!(tip.clone()), json!(2)]).unwrap();
-    let cb_txid = blk["tx"][0]["txid"].as_str().unwrap().to_string();
-    let live = dispatch(
-        &ctx,
-        "gettxout",
-        vec![json!(cb_txid.clone()), json!(0), json!(false)],
-    )
-    .unwrap();
-    assert_eq!(live["coinbase"], true, "{live}");
-    dispatch(&ctx, "invalidateblock", vec![json!(tip)]).unwrap();
-    let gone = dispatch(
-        &ctx,
-        "gettxout",
-        vec![json!(cb_txid), json!(0), json!(false)],
-    )
-    .unwrap();
-    assert!(
-        gone.is_null(),
-        "disconnected Class A row must not be a UTXO: {gone}"
-    );
-}
-
-/// A Class A row that is no longer on the active chain still resolves
-/// (TipThenAny), so verbose getrawtransaction and REST json must return the
-/// tx object without block fields rather than an error.
-#[test]
-fn getrawtransaction_verbose_disconnected_tx_has_no_block_fields() {
-    let (ctx, _dir, _hub) = ctx_regtest_hub();
-    let (addr, _) = p2wpkh_regtest();
-    dispatch(&ctx, "generatetoaddress", vec![json!(2), json!(addr)]).unwrap();
-    let tip = dispatch(&ctx, "getbestblockhash", vec![])
-        .unwrap()
-        .as_str()
-        .unwrap()
-        .to_string();
-    let blk = dispatch(&ctx, "getblock", vec![json!(tip.clone()), json!(2)]).unwrap();
-    let cb_txid = blk["tx"][0]["txid"].as_str().unwrap().to_string();
-    let connected = dispatch(
-        &ctx,
-        "getrawtransaction",
-        vec![json!(cb_txid.clone()), json!(true)],
-    )
-    .unwrap();
-    assert_eq!(connected["confirmations"], json!(1), "{connected}");
-    assert_eq!(connected["blockhash"], json!(tip), "{connected}");
-
-    dispatch(&ctx, "invalidateblock", vec![json!(tip)]).unwrap();
-    let orphan = dispatch(
-        &ctx,
-        "getrawtransaction",
-        vec![json!(cb_txid.clone()), json!(true)],
-    )
-    .unwrap_or_else(|e| panic!("verbose on a disconnected tx must not error: {e}"));
-    assert_eq!(orphan["txid"], json!(cb_txid), "{orphan}");
-    assert_eq!(orphan["in_mempool"], json!(false), "{orphan}");
-    for field in ["confirmations", "blockhash", "blocktime", "time"] {
-        assert!(orphan.get(field).is_none(), "{field}: {orphan}");
-    }
-    let hex = dispatch(
-        &ctx,
-        "getrawtransaction",
-        vec![json!(cb_txid.clone()), json!(false)],
-    )
-    .unwrap();
-    assert_eq!(orphan["hex"], hex, "{orphan}");
-
-    let rest = dispatch_rest(&ctx, &format!("/rest/tx/{cb_txid}.json"), "", &[]);
-    assert_eq!(
-        rest.status,
-        axum::http::StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&rest.body)
-    );
-    let body: serde_json::Value = serde_json::from_slice(&rest.body).unwrap();
-    assert_eq!(body["txid"], json!(cb_txid), "{body}");
-    assert!(body.get("confirmations").is_none(), "{body}");
-}
-
-/// Disconnect clears confirmed[h] before popping the height fence. A verbose
-/// lookup landing in that window must not error or invent a block.
-#[test]
-fn getrawtransaction_verbose_mid_disconnect_has_no_block_fields() {
-    let (ctx, _dir, _hub) = ctx_regtest_hub();
-    let (addr, _) = p2wpkh_regtest();
-    dispatch(&ctx, "generatetoaddress", vec![json!(2), json!(addr)]).unwrap();
-    let tip = dispatch(&ctx, "getbestblockhash", vec![])
-        .unwrap()
-        .as_str()
-        .unwrap()
-        .to_string();
-    let blk = dispatch(&ctx, "getblock", vec![json!(tip.clone()), json!(2)]).unwrap();
-    let cb_txid = blk["tx"][0]["txid"].as_str().unwrap().to_string();
-    let height = Height(blk["height"].as_u64().unwrap() as u32);
-    // Stop halfway through Query::disconnect_tip: confirmed cleared, fence not.
-    ctx.query
-        .store()
-        .confirmed
-        .disconnect_tip(&rbitcoin_store::ClassCWrite::for_test(), height)
+fn disconnected_tx_gettxout_and_verbose_getrawtransaction() {
+    // 1. After invalidateblock: gettxout is null; verbose getrawtransaction & REST omit block fields.
+    {
+        let (ctx, _dir, _hub) = ctx_regtest_hub();
+        let (addr, _) = p2wpkh_regtest();
+        dispatch(&ctx, "generatetoaddress", vec![json!(2), json!(addr)]).unwrap();
+        let tip = dispatch(&ctx, "getbestblockhash", vec![])
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        let blk = dispatch(&ctx, "getblock", vec![json!(tip.clone()), json!(2)]).unwrap();
+        let cb_txid = blk["tx"][0]["txid"].as_str().unwrap().to_string();
+        let live = dispatch(
+            &ctx,
+            "gettxout",
+            vec![json!(cb_txid.clone()), json!(0), json!(false)],
+        )
         .unwrap();
-    let mid = dispatch(
-        &ctx,
-        "getrawtransaction",
-        vec![json!(cb_txid.clone()), json!(true)],
-    )
-    .unwrap_or_else(|e| panic!("verbose mid-disconnect must not error: {e}"));
-    assert_eq!(mid["txid"], json!(cb_txid), "{mid}");
-    for field in ["confirmations", "blockhash", "blocktime", "time"] {
-        assert!(mid.get(field).is_none(), "{field}: {mid}");
+        assert_eq!(live["coinbase"], true, "{live}");
+        let connected = dispatch(
+            &ctx,
+            "getrawtransaction",
+            vec![json!(cb_txid.clone()), json!(true)],
+        )
+        .unwrap();
+        assert_eq!(connected["confirmations"], json!(1), "{connected}");
+        assert_eq!(connected["blockhash"], json!(tip), "{connected}");
+
+        dispatch(&ctx, "invalidateblock", vec![json!(tip)]).unwrap();
+        let gone = dispatch(
+            &ctx,
+            "gettxout",
+            vec![json!(cb_txid.clone()), json!(0), json!(false)],
+        )
+        .unwrap();
+        assert!(
+            gone.is_null(),
+            "disconnected Class A row must not be a UTXO: {gone}"
+        );
+        let orphan = dispatch(
+            &ctx,
+            "getrawtransaction",
+            vec![json!(cb_txid.clone()), json!(true)],
+        )
+        .unwrap_or_else(|e| panic!("verbose on a disconnected tx must not error: {e}"));
+        assert_eq!(orphan["txid"], json!(cb_txid), "{orphan}");
+        assert_eq!(orphan["in_mempool"], json!(false), "{orphan}");
+        for field in ["confirmations", "blockhash", "blocktime", "time"] {
+            assert!(orphan.get(field).is_none(), "{field}: {orphan}");
+        }
+        let hex = dispatch(
+            &ctx,
+            "getrawtransaction",
+            vec![json!(cb_txid.clone()), json!(false)],
+        )
+        .unwrap();
+        assert_eq!(orphan["hex"], hex, "{orphan}");
+        let rest = dispatch_rest(&ctx, &format!("/rest/tx/{cb_txid}.json"), "", &[]);
+        assert_eq!(
+            rest.status,
+            axum::http::StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&rest.body)
+        );
+        let body: serde_json::Value = serde_json::from_slice(&rest.body).unwrap();
+        assert_eq!(body["txid"], json!(cb_txid), "{body}");
+        assert!(body.get("confirmations").is_none(), "{body}");
     }
 
-    // A reorg can seat another block at that height before the fence pops.
-    // That block does not hold the tx, so it must not be reported as its block.
-    let (other_fk, other) = ctx
-        .query
-        .header_at_height(Height(height.0 - 1))
-        .unwrap()
-        .unwrap();
-    ctx.query
-        .store()
-        .confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), height, other_fk)
-        .unwrap();
-    let replaced = dispatch(
-        &ctx,
-        "getrawtransaction",
-        vec![json!(cb_txid.clone()), json!(true)],
-    )
-    .unwrap_or_else(|e| panic!("verbose after replacement must not error: {e}"));
-    assert_ne!(
-        replaced["blockhash"],
-        json!(hash_hex_display(&other.hash)),
-        "{replaced}"
-    );
-    for field in ["confirmations", "blockhash", "blocktime", "time"] {
-        assert!(replaced.get(field).is_none(), "{field}: {replaced}");
+    // 2. Mid-disconnect (confirmed cleared before fence pops, and replaced by another block).
+    {
+        let (ctx, _dir, _hub) = ctx_regtest_hub();
+        let (addr, _) = p2wpkh_regtest();
+        dispatch(&ctx, "generatetoaddress", vec![json!(2), json!(addr)]).unwrap();
+        let tip = dispatch(&ctx, "getbestblockhash", vec![])
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        let blk = dispatch(&ctx, "getblock", vec![json!(tip.clone()), json!(2)]).unwrap();
+        let cb_txid = blk["tx"][0]["txid"].as_str().unwrap().to_string();
+        let height = Height(blk["height"].as_u64().unwrap() as u32);
+        ctx.query
+            .store()
+            .confirmed
+            .disconnect_tip(&rbitcoin_store::ClassCWrite::for_test(), height)
+            .unwrap();
+        let mid = dispatch(
+            &ctx,
+            "getrawtransaction",
+            vec![json!(cb_txid.clone()), json!(true)],
+        )
+        .unwrap_or_else(|e| panic!("verbose mid-disconnect must not error: {e}"));
+        assert_eq!(mid["txid"], json!(cb_txid), "{mid}");
+        for field in ["confirmations", "blockhash", "blocktime", "time"] {
+            assert!(mid.get(field).is_none(), "{field}: {mid}");
+        }
+        let (other_fk, other) = ctx
+            .query
+            .header_at_height(Height(height.0 - 1))
+            .unwrap()
+            .unwrap();
+        ctx.query
+            .store()
+            .confirmed
+            .set(&rbitcoin_store::ClassCWrite::for_test(), height, other_fk)
+            .unwrap();
+        let replaced = dispatch(
+            &ctx,
+            "getrawtransaction",
+            vec![json!(cb_txid.clone()), json!(true)],
+        )
+        .unwrap_or_else(|e| panic!("verbose after replacement must not error: {e}"));
+        assert_ne!(
+            replaced["blockhash"],
+            json!(hash_hex_display(&other.hash)),
+            "{replaced}"
+        );
+        for field in ["confirmations", "blockhash", "blocktime", "time"] {
+            assert!(replaced.get(field).is_none(), "{field}: {replaced}");
+        }
     }
 }
 
@@ -3467,118 +3402,119 @@ fn getrawtransaction_blockhash_and_verbosity_2() {
     assert_inactive_block_and_pruned(&ctx, &txid, &hex, &block_x, block_y, &genesis_tx);
 }
 
-/// Core never adds an unspendable output to the UTXO set, so `gettxout` is
-/// null for a confirmed `OP_RETURN` or a script over 10,000 bytes. A script
-/// of exactly 10,000 bytes is still a coin. REST `getutxos` follows.
+/// `gettxout` rules: unspendable outputs (`OP_RETURN`, >10,000B script) are
+/// null while 10,000B stays a coin (and REST `getutxos` agrees), mempool
+/// spend/confirm transitions use the connected path, and `scriptPubKey`
+/// matches `getrawtransaction` both unconfirmed and confirmed.
 #[test]
-fn gettxout_unspendable_confirmed_output_is_null() {
+fn gettxout_unspendable_leftover_and_script_pubkey() {
     use bitcoin::TxOut;
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let (_, mut spend) = mature_coinbase_spend_hex(&ctx, 50_0000_0000 - 101_000);
-    spend.output.push(TxOut {
-        value: Amount::from_sat(1_000),
-        script_pubkey: ScriptBuf::from_bytes(vec![0x6a, 0x01, 0x07]),
-    });
-    let mut big = vec![0x51];
-    big.resize(10_001, 0x61);
-    spend.output.push(TxOut {
-        value: Amount::ZERO,
-        script_pubkey: ScriptBuf::from_bytes(big),
-    });
-    spend.output.push(TxOut {
-        value: Amount::ZERO,
-        script_pubkey: ScriptBuf::from_bytes(vec![0x51; 10_000]),
-    });
-    let hex = rbitcoin_primitives::hex_encode(bitcoin::consensus::encode::serialize(&spend));
-    let (addr, _) = p2wpkh_regtest();
-    dispatch(&ctx, "generateblock", vec![json!(addr), json!([hex])]).unwrap();
-    let txid = hash_hex_display(&spend.compute_txid().to_byte_array());
-    let coin = dispatch(&ctx, "gettxout", vec![json!(txid), json!(0)]).unwrap();
-    assert!(!coin.is_null(), "a spendable output is a coin");
-    let boundary = dispatch(&ctx, "gettxout", vec![json!(txid), json!(3)]).unwrap();
-    assert_eq!(
-        boundary["scriptPubKey"]["hex"].as_str().map(str::len),
-        Some(20_000),
-        "a 10,000-byte script is still a coin: {boundary}"
-    );
-    for n in [1, 2] {
-        let out = dispatch(&ctx, "gettxout", vec![json!(txid), json!(n)]).unwrap();
-        assert!(out.is_null(), "unspendable vout {n} is not a coin: {out}");
+
+    // 1. Unspendable confirmed outputs are null; 10,000-byte script is a coin; REST agrees.
+    {
+        let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+        let (_, mut spend) = mature_coinbase_spend_hex(&ctx, 50_0000_0000 - 101_000);
+        spend.output.push(TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x6a, 0x01, 0x07]),
+        });
+        let mut big = vec![0x51];
+        big.resize(10_001, 0x61);
+        spend.output.push(TxOut {
+            value: Amount::ZERO,
+            script_pubkey: ScriptBuf::from_bytes(big),
+        });
+        spend.output.push(TxOut {
+            value: Amount::ZERO,
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51; 10_000]),
+        });
+        let hex = serialize_hex(&spend);
+        let (addr, _) = p2wpkh_regtest();
+        dispatch(&ctx, "generateblock", vec![json!(addr), json!([hex])]).unwrap();
+        let txid = hash_hex_display(&spend.compute_txid().to_byte_array());
+        assert!(
+            !dispatch(&ctx, "gettxout", vec![json!(txid), json!(0)])
+                .unwrap()
+                .is_null(),
+            "a spendable output is a coin"
+        );
+        let boundary = dispatch(&ctx, "gettxout", vec![json!(txid), json!(3)]).unwrap();
+        assert_eq!(
+            boundary["scriptPubKey"]["hex"].as_str().map(str::len),
+            Some(20_000),
+            "a 10,000-byte script is still a coin: {boundary}"
+        );
+        for n in [1, 2] {
+            let out = dispatch(&ctx, "gettxout", vec![json!(txid), json!(n)]).unwrap();
+            assert!(out.is_null(), "unspendable vout {n} is not a coin: {out}");
+        }
+        let (status, body) = rest_text(
+            &ctx,
+            &format!("/rest/getutxos/{txid}-0/{txid}-1/{txid}-2/{txid}-3.json"),
+            "",
+        );
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert!(body.contains("\"bitmap\":\"1001\""), "{body}");
     }
-    let (status, body) = rest_text(
-        &ctx,
-        &format!("/rest/getutxos/{txid}-0/{txid}-1/{txid}-2/{txid}-3.json"),
-        "",
-    );
-    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
-    assert!(body.contains("\"bitmap\":\"1001\""), "{body}");
-}
 
-#[test]
-fn gettxout_leftover_is_connected_not_unconfirmed() {
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let (hex, spend) = mature_coinbase_spend_hex(&ctx, 50_0000_0000 - 1_000);
-    dispatch(&ctx, "sendrawtransaction", vec![json!(hex)]).unwrap();
-    let cb_txid = hash_hex_display(&spend.input[0].previous_output.txid.to_byte_array());
-    let hidden = dispatch(&ctx, "gettxout", vec![json!(cb_txid.clone()), json!(0)]).unwrap();
-    assert!(
-        hidden.is_null(),
-        "default include_mempool must hide mempool-spent confirmed out: {hidden}"
-    );
-    let shown = dispatch(
-        &ctx,
-        "gettxout",
-        vec![json!(cb_txid), json!(0), json!(false)],
-    )
-    .unwrap();
-    assert_eq!(shown["coinbase"], true, "{shown}");
-    assert!(shown["confirmations"].as_u64().unwrap() >= 1, "{shown}");
-    dispatch(&ctx, "generate", vec![json!(1)]).unwrap();
-    let tid = spend.compute_txid();
-    let txid = hash_hex_display(&tid.to_byte_array());
-    assert!(
-        !ctx.mempool.contains(&tid),
-        "generate must drop a tx it just confirmed"
-    );
-    let gbt = dispatch(&ctx, "getblocktemplate", vec![json!({"rules": ["segwit"]})]).unwrap();
-    let republished = gbt["transactions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|t| t["txid"].as_str() == Some(txid.as_str()));
-    assert!(
-        !republished,
-        "template must not contain a tx the new tip already confirmed: {gbt}"
-    );
-    let utxo = dispatch(&ctx, "gettxout", vec![json!(txid), json!(0)]).unwrap();
-    assert_ne!(
-        utxo["confirmations"], 0,
-        "default include_mempool must not treat a tip-connected leftover as mempool-only: {utxo}"
-    );
-    assert!(
-        utxo["confirmations"].as_u64().unwrap() >= 1,
-        "leftover must use the connected path: {utxo}"
-    );
-}
+    // 2. Mempool-spent hiding, post-generate confirmation, and scriptPubKey parity.
+    {
+        let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+        let p2wpkh = ScriptBuf::from_bytes([&[0x00, 0x14][..], &[0x07; 20]].concat());
+        let (hex, spend) = mature_coinbase_spend(&ctx, 50_0000_0000 - 1_000, p2wpkh);
+        dispatch(&ctx, "sendrawtransaction", vec![json!(hex)]).unwrap();
+        let cb_txid = hash_hex_display(&spend.input[0].previous_output.txid.to_byte_array());
+        let hidden = dispatch(&ctx, "gettxout", vec![json!(cb_txid.clone()), json!(0)]).unwrap();
+        assert!(
+            hidden.is_null(),
+            "default include_mempool must hide mempool-spent confirmed out: {hidden}"
+        );
+        let shown = dispatch(
+            &ctx,
+            "gettxout",
+            vec![json!(cb_txid), json!(0), json!(false)],
+        )
+        .unwrap();
+        assert_eq!(shown["coinbase"], true, "{shown}");
+        assert!(shown["confirmations"].as_u64().unwrap() >= 1, "{shown}");
 
-/// A loose coinbase is Core's `coinbase`. Core `CheckTransaction` asks a
-/// coinbase's scriptSig length (2 to 100 bytes) first, so a short one is
-/// `bad-cb-length` (`mempool_accept.py`).
-#[test]
-fn testmempoolaccept_loose_coinbase_reasons_match_core() {
-    use bitcoin::consensus::encode::serialize;
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    let test = |tx: &Transaction| {
-        let hexes = json!([rbitcoin_primitives::hex_encode(serialize(tx))]);
-        dispatch(&ctx, "testmempoolaccept", vec![hexes]).unwrap()
-    };
-    let rows = test(&genesis.txdata[0]);
-    assert_eq!(rows[0]["reject-reason"], "coinbase", "{rows}");
-    let mut short = genesis.txdata[0].clone();
-    short.input[0].script_sig = ScriptBuf::from_bytes(vec![0x51]);
-    let rows = test(&short);
-    assert_eq!(rows[0]["reject-reason"], "bad-cb-length", "{rows}");
+        let tid = spend.compute_txid();
+        let txid = hash_hex_display(&tid.to_byte_array());
+        let described = || {
+            dispatch(&ctx, "getrawtransaction", vec![json!(txid), json!(true)]).unwrap()["vout"][0]
+                ["scriptPubKey"]
+                .clone()
+        };
+        let unconfirmed = dispatch(&ctx, "gettxout", vec![json!(txid), json!(0)]).unwrap();
+        assert_eq!(unconfirmed["confirmations"], 0, "{unconfirmed}");
+        assert_eq!(unconfirmed["scriptPubKey"], described());
+        assert_eq!(unconfirmed["scriptPubKey"]["type"], "witness_v0_keyhash");
+        assert!(
+            unconfirmed["scriptPubKey"]["address"]
+                .as_str()
+                .unwrap()
+                .starts_with("bcrt1q"),
+            "{unconfirmed}"
+        );
+
+        dispatch(&ctx, "generate", vec![json!(1)]).unwrap();
+        assert!(
+            !ctx.mempool.contains(&tid),
+            "generate must drop a tx it just confirmed"
+        );
+        let gbt = dispatch(&ctx, "getblocktemplate", vec![json!({"rules": ["segwit"]})]).unwrap();
+        assert!(
+            !gbt["transactions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["txid"].as_str() == Some(txid.as_str())),
+            "template must not contain a tx the new tip already confirmed: {gbt}"
+        );
+        let confirmed = dispatch(&ctx, "gettxout", vec![json!(txid), json!(0)]).unwrap();
+        assert_eq!(confirmed["confirmations"], 1, "{confirmed}");
+        assert_eq!(confirmed["scriptPubKey"], described());
+    }
 }
 
 /// Core `BroadcastTransaction` returns `-27` when any of the submitted
@@ -3763,67 +3699,44 @@ fn sendrawtransaction_confirmed_output_is_already_in_utxo_set() {
     );
 }
 
-/// Core `BroadcastTransaction` tests the tx before `max_tx_fee`. An overspend
-/// or a repeated input is its own `-26` reason, not the fee cap.
+/// Core reject precedence: loose coinbase (`coinbase` / `bad-cb-length`),
+/// invalid tx before fee cap (`bad-txns-in-belowout` / `bad-txns-inputs-duplicate`),
+/// and spending a mempool `OP_RETURN` is a script reject rather than max-fee.
 #[test]
-fn sendraw_invalid_tx_is_its_reject_not_the_fee_cap() {
-    use bitcoin::consensus::encode::serialize;
+fn sendraw_and_testmempoolaccept_reject_precedence() {
     let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+
+    // 1. Loose coinbase reject reasons in testmempoolaccept.
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let test_one = |tx: &Transaction| {
+        dispatch(&ctx, "testmempoolaccept", vec![json!([serialize_hex(tx)])]).unwrap()
+    };
+    let rows = test_one(&genesis.txdata[0]);
+    assert_eq!(rows[0]["reject-reason"], "coinbase", "{rows}");
+    let mut short = genesis.txdata[0].clone();
+    short.input[0].script_sig = ScriptBuf::from_bytes(vec![0x51]);
+    let rows = test_one(&short);
+    assert_eq!(rows[0]["reject-reason"], "bad-cb-length", "{rows}");
+
+    // 2. Overspend and duplicate input report their -26 reason before maxfeerate.
     let spk = ScriptBuf::from_bytes(vec![0x51]);
     let over = generated_coinbase_value(&ctx, 1) + 1;
     let (overspend, _) = spend_generated_coinbase(&ctx, 1, over, spk.clone());
     let (_, mut repeated) = spend_generated_coinbase(&ctx, 2, 1_000, spk);
     repeated.input.push(repeated.input[0].clone());
-    let repeated = rbitcoin_primitives::hex_encode(serialize(&repeated));
     for (hex, reason) in [
         (overspend, "bad-txns-in-belowout"),
-        (repeated, "bad-txns-inputs-duplicate"),
+        (serialize_hex(&repeated), "bad-txns-inputs-duplicate"),
     ] {
         let err = dispatch(&ctx, "sendrawtransaction", vec![json!(hex)]).unwrap_err();
         assert_eq!(err["code"], ERR_VERIFY_REJECTED, "{err}");
-        let msg = err["message"].as_str().unwrap_or("");
-        assert!(msg.starts_with(reason), "{err}");
+        assert!(
+            err["message"].as_str().unwrap_or("").starts_with(reason),
+            "{err}"
+        );
     }
-}
 
-/// `gettxout` describes its coin with the same `scriptPubKey` object as
-/// `getrawtransaction`, in the mempool and once confirmed: Core's `type`
-/// and, for a standard script, `address`.
-#[test]
-fn gettxout_script_pubkey_matches_getrawtransaction() {
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let p2wpkh = ScriptBuf::from_bytes([&[0x00, 0x14][..], &[0x07; 20]].concat());
-    let (hex, spend) = mature_coinbase_spend(&ctx, 50_0000_0000 - 1_000, p2wpkh);
-    dispatch(&ctx, "sendrawtransaction", vec![json!(hex)]).unwrap();
-    let txid = hash_hex_display(&spend.compute_txid().to_byte_array());
-    let described = || {
-        let raw = dispatch(&ctx, "getrawtransaction", vec![json!(txid), json!(true)]).unwrap();
-        raw["vout"][0]["scriptPubKey"].clone()
-    };
-
-    let unconfirmed = dispatch(&ctx, "gettxout", vec![json!(txid), json!(0)]).unwrap();
-    assert_eq!(unconfirmed["confirmations"], 0, "{unconfirmed}");
-    assert_eq!(unconfirmed["scriptPubKey"], described());
-    assert_eq!(unconfirmed["scriptPubKey"]["type"], "witness_v0_keyhash");
-    assert!(
-        unconfirmed["scriptPubKey"]["address"]
-            .as_str()
-            .unwrap()
-            .starts_with("bcrt1q"),
-        "{unconfirmed}"
-    );
-
-    dispatch(&ctx, "generate", vec![json!(1)]).unwrap();
-    let confirmed = dispatch(&ctx, "gettxout", vec![json!(txid), json!(0)]).unwrap();
-    assert_eq!(confirmed["confirmations"], 1, "{confirmed}");
-    assert_eq!(confirmed["scriptPubKey"], described());
-}
-
-/// A mempool `OP_RETURN` is still admitted. The fee lookup must not price it:
-/// a 1 sat spend is the script reject. Pricing that output is the fee cap.
-#[test]
-fn sendraw_mempool_op_return_spend_is_a_script_reject() {
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+    // 3. Spending a mempool OP_RETURN is a script reject, not a max-fee cap error.
     let value = generated_coinbase_value(&ctx, 1) - 1_000;
     let (hex, parent) = mature_coinbase_spend(&ctx, value, ScriptBuf::from_bytes(vec![0x6a]));
     dispatch(
@@ -4002,67 +3915,51 @@ fn pin_maxfeerate_json_shapes(ctx: &RpcContext) {
 }
 
 #[test]
-fn sendrawtransaction_maxburnamount_default_rejects_op_return() {
+fn sendrawtransaction_maxburnamount_rules_and_json_shapes() {
     let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let burn = 1_000u64;
-    let (hex, spend) = mature_coinbase_spend(&ctx, burn, ScriptBuf::from_bytes(vec![0x6a]));
+    let send = |hex: &str, cap: Value| {
+        dispatch(
+            &ctx,
+            "sendrawtransaction",
+            named(json!({ "hexstring": hex, "maxfeerate": 0, "maxburnamount": cap })),
+        )
+    };
+    let (hex, spend) = mature_coinbase_spend(&ctx, 1_000, ScriptBuf::from_bytes(vec![0x6a]));
     let e = dispatch(&ctx, "sendrawtransaction", vec![json!(hex.clone())]).unwrap_err();
+    assert!(rpc_message(&e).contains("maxburnamount"), "{e}");
+    let short = send(&hex, json!("0.00000999")).unwrap_err();
     assert!(
-        e["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("maxburnamount"),
-        "{e}"
+        rpc_message(&short).contains("maxburnamount"),
+        "amount-1 sat must reject: {short}"
     );
-    let short = dispatch(
-        &ctx,
-        "sendrawtransaction",
-        named(json!({
-            "hexstring": hex,
-            "maxfeerate": 0,
-            "maxburnamount": "0.00000999"
-        })),
-    )
-    .unwrap_err();
-    assert!(
-        short["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("maxburnamount"),
-        "amount−1 sat must reject: {short}"
-    );
-    pin_maxburn_json_shapes(&ctx, &hex);
+    for cap in [json!(0), json!(0.0)] {
+        let e = send(&hex, cap.clone()).unwrap_err();
+        assert!(
+            rpc_message(&e).contains("maxburnamount"),
+            "{cap} must still cap burn: {e}"
+        );
+    }
+    for (cap, msg) in [
+        (json!(-1), "Amount out of range"),
+        (json!(true), "Amount is not a number or string"),
+        (json!(""), "Invalid amount"),
+        (json!("0.000000001"), "Invalid amount"),
+        (json!("x.0"), "Invalid amount"),
+    ] {
+        let e = send(&hex, cap.clone()).unwrap_err();
+        assert_eq!(e["code"], ERR_TYPE_ERROR, "{cap}: {e}");
+        assert_eq!(e["message"], msg, "{cap}: {e}");
+    }
     let pkg = dispatch(&ctx, "submitpackage", vec![json!([hex.clone()])]).unwrap_err();
     assert_eq!(pkg["code"], ERR_VERIFY_ERROR, "{pkg}");
-    assert!(
-        pkg["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("maxburnamount"),
-        "{pkg}"
-    );
+    assert!(rpc_message(&pkg).contains("maxburnamount"), "{pkg}");
     ctx.mempool
         .admit(&spend)
         .expect("P2P/admit path is not capped by RPC maxburnamount");
-    let ok = dispatch(
-        &ctx,
-        "sendrawtransaction",
-        named(json!({
-            "hexstring": hex,
-            "maxfeerate": 0,
-            "maxburnamount": "0.00001000"
-        })),
-    )
-    .unwrap();
-    assert!(ok.as_str().is_some(), "{ok}");
-}
+    assert!(send(&hex, json!("0.00001000")).unwrap().as_str().is_some());
 
-/// Core compares each burn output with `maxburnamount`, not their sum, and
-/// counts an output whose script does not parse (`!HasValidOps`) as a burn.
-/// The reject is `MAX_BURN_EXCEEDED`, which Core answers as `-25`.
-#[test]
-fn sendrawtransaction_maxburnamount_caps_each_output() {
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+    // Core compares each burn output individually and counts invalid-op scripts as burns.
+    let (ctx, _dir2, _hub2) = ctx_from_mature_pad(300_000_000);
     let send = |hex: &str, cap: &str| {
         dispatch(
             &ctx,
@@ -4070,96 +3967,18 @@ fn sendrawtransaction_maxburnamount_caps_each_output() {
             named(json!({ "hexstring": hex, "maxfeerate": 0, "maxburnamount": cap })),
         )
     };
-
     let (_, mut two_burns) = mature_coinbase_spend(&ctx, 1_000, ScriptBuf::from_bytes(vec![0x6a]));
     two_burns.output.push(two_burns.output[0].clone());
-    let ok = send(&serialize_hex(&two_burns), "0.00001000")
-        .expect("each burn output is at the cap, so the 2,000 sat total passes");
-    assert!(ok.as_str().is_some(), "{ok}");
-
-    let truncated_push = vec![0x4c];
-    let above_max_opcode = vec![0xba];
-    for script in [truncated_push, above_max_opcode] {
+    assert!(send(&serialize_hex(&two_burns), "0.00001000")
+        .expect("each burn output is at the cap, so the 2,000 sat total passes")
+        .as_str()
+        .is_some());
+    for script in [vec![0x4c], vec![0xba]] {
         let (hex, _) =
             spend_generated_coinbase(&ctx, 2, 1_000, ScriptBuf::from_bytes(script.clone()));
         let e = send(&hex, "0.00000999").unwrap_err();
         assert_eq!(e["code"], ERR_VERIFY_ERROR, "{script:02x?}: {e}");
         assert_eq!(e["message"], MAX_BURN_MSG, "{script:02x?}: {e}");
-    }
-}
-
-fn pin_maxburn_json_shapes(ctx: &RpcContext, hex: &str) {
-    let n0 = dispatch(
-        ctx,
-        "sendrawtransaction",
-        named(json!({
-            "hexstring": hex,
-            "maxfeerate": 0,
-            "maxburnamount": 0
-        })),
-    )
-    .unwrap_err();
-    assert!(
-        n0["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("maxburnamount"),
-        "numeric 0 BTC must still cap burn: {n0}"
-    );
-    let flt = dispatch(
-        ctx,
-        "sendrawtransaction",
-        named(json!({
-            "hexstring": hex,
-            "maxfeerate": 0,
-            "maxburnamount": 0.0
-        })),
-    )
-    .unwrap_err();
-    assert!(
-        flt["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("maxburnamount"),
-        "float 0.0 BTC must still cap burn: {flt}"
-    );
-    let neg = dispatch(
-        ctx,
-        "sendrawtransaction",
-        named(json!({
-            "hexstring": hex,
-            "maxfeerate": 0,
-            "maxburnamount": -1
-        })),
-    )
-    .unwrap_err();
-    assert_eq!(neg["code"], ERR_TYPE_ERROR, "{neg}");
-    assert_eq!(neg["message"], "Amount out of range", "{neg}");
-    let typ = dispatch(
-        ctx,
-        "sendrawtransaction",
-        named(json!({
-            "hexstring": hex,
-            "maxfeerate": 0,
-            "maxburnamount": true
-        })),
-    )
-    .unwrap_err();
-    assert_eq!(typ["code"], ERR_TYPE_ERROR, "{typ}");
-    assert_eq!(typ["message"], "Amount is not a number or string", "{typ}");
-    for bad in [json!(""), json!("0.000000001"), json!("x.0")] {
-        let e = dispatch(
-            ctx,
-            "sendrawtransaction",
-            named(json!({
-                "hexstring": hex,
-                "maxfeerate": 0,
-                "maxburnamount": bad
-            })),
-        )
-        .unwrap_err();
-        assert_eq!(e["code"], ERR_TYPE_ERROR, "{e}");
-        assert_eq!(e["message"], "Invalid amount", "{e}");
     }
 }
 
@@ -4390,28 +4209,25 @@ fn submitpackage_child_fail_keeps_parent() {
     );
 }
 
-/// Core `rpc_packages.py` `test_submitpackage_other_wtxid`: a member whose
-/// txid is live under another witness reports only `other-wtxid`.
+/// Core `rpc_packages.py`: a live witness variant reports only `other-wtxid`,
+/// and if the package's `LimitMempoolSize` trim evicts it, it reports `mempool full`.
 #[test]
-fn submitpackage_reports_other_wtxid_for_a_live_witness_variant() {
-    use bitcoin::consensus::encode::serialize;
+fn submitpackage_witness_variant_other_wtxid_and_trimmed_full() {
     let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
     let (parent_hex, parent) =
         mature_coinbase_spend(&ctx, 50_0000_0000 - 1_000, p2wsh_script(1).to_p2wsh());
     dispatch(&ctx, "sendrawtransaction", vec![json!(parent_hex)]).unwrap();
-    let prev = bitcoin::OutPoint {
-        txid: parent.compute_txid(),
-        vout: 0,
-    };
+    let prev = bitcoin::OutPoint::new(parent.compute_txid(), 0);
     let value = parent.output[0].value.to_sat();
     let one = p2wsh_with_lens(prev, value, 1_000, 1, &[1]);
     let two = p2wsh_with_lens(prev, value, 1_000, 1, &[2]);
     assert_eq!(one.compute_txid(), two.compute_txid());
     assert_ne!(one.compute_wtxid(), two.compute_wtxid());
-    let one_hex = rbitcoin_primitives::hex_encode(serialize(&one));
-    let two_hex = rbitcoin_primitives::hex_encode(serialize(&two));
-    dispatch(&ctx, "sendrawtransaction", vec![json!(one_hex)]).unwrap();
-    let pkg = dispatch(&ctx, "submitpackage", vec![json!([two_hex])]).unwrap();
+    let two_hex = serialize_hex(&two);
+    dispatch(&ctx, "sendrawtransaction", vec![json!(serialize_hex(&one))]).unwrap();
+
+    // 1. Live witness variant reports only other-wtxid.
+    let pkg = dispatch(&ctx, "submitpackage", vec![json!([two_hex.clone()])]).unwrap();
     assert_eq!(
         pkg,
         json!({
@@ -4425,40 +4241,16 @@ fn submitpackage_reports_other_wtxid_for_a_live_witness_variant() {
             "replaced-transactions": [],
         })
     );
-}
 
-/// Core `AcceptPackage` rechecks each member by txid after `LimitMempoolSize`:
-/// a live witness variant that the package's trim evicted is `mempool full`.
-#[test]
-fn submitpackage_witness_variant_trimmed_by_the_package_is_mempool_full() {
-    use bitcoin::consensus::encode::serialize;
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let (parent_hex, parent) =
-        mature_coinbase_spend(&ctx, 50_0000_0000 - 1_000, p2wsh_script(1).to_p2wsh());
-    dispatch(&ctx, "sendrawtransaction", vec![json!(parent_hex)]).unwrap();
-    let prev = bitcoin::OutPoint {
-        txid: parent.compute_txid(),
-        vout: 0,
-    };
-    let value = parent.output[0].value.to_sat();
-    let one = p2wsh_with_lens(prev, value, 1_000, 1, &[1]);
-    let two = p2wsh_with_lens(prev, value, 1_000, 1, &[2]);
-    dispatch(
-        &ctx,
-        "sendrawtransaction",
-        vec![json!(rbitcoin_primitives::hex_encode(serialize(&one)))],
-    )
-    .unwrap();
+    // 2. When a higher-feerate member triggers trim that evicts `one`, `two` is `mempool full`.
     let (rich_hex, rich) = spend_generated_coinbase(
         &ctx,
         2,
         50_0000_0000 - 200_000,
         ScriptBuf::from_bytes(vec![0x51]),
     );
-    // Room for `rich` alone: the trim after it drops the parent and `one`.
     let mp = &ctx.mempool;
     mp.set_max_weight(rich.weight().to_wu());
-    let two_hex = rbitcoin_primitives::hex_encode(serialize(&two));
     let pkg = dispatch(&ctx, "submitpackage", vec![json!([two_hex, rich_hex])]).unwrap();
     assert!(!mp.contains(&one.compute_txid()), "trim kept `one`: {pkg}");
     assert!(mp.contains(&rich.compute_txid()), "{pkg}");
@@ -4631,48 +4423,134 @@ fn prioritise_refuses_a_tx_with_dust() {
     assert_eq!(child_ok, json!(true));
 }
 
-/// Multi-tx `testmempoolaccept` is a dry run: a low-fee parent and the child
-/// that pays for it are not admitted as 1p1c, and nothing stays in the pool
-/// (Core has no package feerate there, `mempool_ephemeral_dust.py`).
+/// Multi-tx `testmempoolaccept` dry-run isolation: admits nothing (both
+/// maintained and before-maintenance/relay-off), leaves no dead slots or
+/// parent copies, and preserves operator fee deltas and parked orphans.
 #[test]
-fn testmempoolaccept_package_leaves_no_parent_behind() {
-    use bitcoin::consensus::encode::serialize;
-    use bitcoin::transaction::Version as TxVersion;
+fn testmempoolaccept_package_dry_run_isolation_and_state_preservation() {
     use bitcoin::{OutPoint, Sequence, TxIn, TxOut, Witness};
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let hex = |tx: &Transaction| rbitcoin_primitives::hex_encode(serialize(tx));
-    let op_true = || ScriptBuf::from_bytes(vec![0x51]);
-    let (_, parent) = spend_generated_coinbase(&ctx, 1, 50_0000_0000, op_true());
-    let child = Transaction {
-        version: TxVersion::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::new(parent.compute_txid(), 0),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 50_000),
-            script_pubkey: op_true(),
-        }],
-    };
-    let rows = dispatch(
-        &ctx,
-        "testmempoolaccept",
-        vec![json!([hex(&parent), hex(&child)])],
-    )
-    .unwrap();
-    assert_eq!(rows[0]["reject-reason"], "min relay fee not met", "{rows}");
-    assert_eq!(rows[1]["allowed"], false, "{rows}");
-    let mp = &ctx.mempool;
-    assert!(!mp.contains(&parent.compute_txid()), "{rows}");
-    assert!(!mp.contains(&child.compute_txid()), "{rows}");
-    // The dry run keeps no copy of the parent that a later child could
-    // pair with: the child alone is still missing its input.
-    let err = dispatch(&ctx, "sendrawtransaction", vec![json!(hex(&child))]).unwrap_err();
-    assert_eq!(err["message"], "bad-txns-inputs-missingorspent", "{err}");
-    assert!(!mp.contains(&parent.compute_txid()));
+
+    // 1. Low-fee 1p1c pair is not admitted and leaves no parent behind.
+    {
+        let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+        let (_, parent) =
+            spend_generated_coinbase(&ctx, 1, 50_0000_0000, ScriptBuf::from_bytes(vec![0x51]));
+        let child = op_true_spend(parent.compute_txid(), Sequence::MAX, 50_0000_0000 - 50_000);
+        let rows = dispatch(
+            &ctx,
+            "testmempoolaccept",
+            vec![json!([serialize_hex(&parent), serialize_hex(&child)])],
+        )
+        .unwrap();
+        assert_eq!(rows[0]["reject-reason"], "min relay fee not met", "{rows}");
+        assert_eq!(rows[1]["allowed"], false, "{rows}");
+        let mp = &ctx.mempool;
+        assert!(!mp.contains(&parent.compute_txid()), "{rows}");
+        assert!(!mp.contains(&child.compute_txid()), "{rows}");
+        let err = dispatch(
+            &ctx,
+            "sendrawtransaction",
+            vec![json!(serialize_hex(&child))],
+        )
+        .unwrap_err();
+        assert_eq!(err["message"], "bad-txns-inputs-missingorspent", "{err}");
+        assert!(!mp.contains(&parent.compute_txid()));
+    }
+
+    // 2. Before pool maintenance (relay off), dry run admits nothing and leaves no dead slot.
+    {
+        let (ctx, _dir, _hub) = ctx_from_mature_pad_relay(300_000_000, false);
+        let (parent, child) = package_dry_run_pair(&ctx);
+        let mp = &ctx.mempool;
+        let before = mp.lock_read().mempool_sequence();
+        let rows = dispatch(
+            &ctx,
+            "testmempoolaccept",
+            vec![json!([serialize_hex(&parent), serialize_hex(&child)])],
+        )
+        .unwrap();
+        assert_eq!(rows[0]["allowed"], true, "{rows}");
+        assert_eq!(rows[1]["allowed"], true, "{rows}");
+        assert!(!mp.contains(&parent.compute_txid()), "{rows}");
+        assert!(!mp.contains(&child.compute_txid()), "{rows}");
+        assert_eq!(mp.lock_read().mempool_sequence(), before, "nothing in");
+        assert_eq!(mp.lock_read().removed_rows().rows, vec![]);
+        let (_free, live, dead) = mp.lock_read().store.slot_stats();
+        assert_eq!(
+            (live, dead),
+            (0, 0),
+            "a dry run on an empty pool leaves no dead slot behind"
+        );
+    }
+
+    // 3. Preserves operator fee deltas and parked orphans (even when the orphan is tested).
+    {
+        let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+        let (parent, child) = package_dry_run_pair(&ctx);
+        let orphan = Transaction {
+            input: vec![TxIn {
+                previous_output: OutPoint::new(parent.compute_txid(), 1),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(25_0000_0000 - 40_000),
+                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            }],
+            ..child.clone()
+        };
+        let mp = &ctx.mempool;
+        assert!(
+            matches!(
+                mp.accept_with_utxo(
+                    &orphan,
+                    &mp.utxo_provider(),
+                    rbitcoin_net::TxOrigin::Relay(Some(3)),
+                    rbitcoin_net::tx_relay::AcceptPath::Relay,
+                    0,
+                ),
+                Err(rbitcoin_net::AcceptError::Orphaned { .. })
+            ),
+            "the orphan parks"
+        );
+        let parent_id = parent.compute_txid().to_string();
+        dispatch(
+            &ctx,
+            "prioritisetransaction",
+            vec![json!(parent_id), json!(0), json!(1_000)],
+        )
+        .unwrap();
+        let rows = dispatch(
+            &ctx,
+            "testmempoolaccept",
+            vec![json!([serialize_hex(&parent), serialize_hex(&child)])],
+        )
+        .unwrap();
+        assert_eq!(rows[0]["allowed"], true, "{rows}");
+        assert_eq!(rows[1]["allowed"], true, "{rows}");
+        let deltas = dispatch(&ctx, "getprioritisedtransactions", vec![]).unwrap();
+        assert_eq!(deltas[&parent_id]["fee_delta"], 1_000, "{deltas}");
+        assert!(!mp.contains(&parent.compute_txid()), "{rows}");
+        let still_parked = || {
+            !mp.contains(&orphan.compute_txid())
+                && mp
+                    .lock_read()
+                    .orphanage
+                    .announcers_of(&orphan.compute_wtxid())
+                    == vec![3]
+        };
+        assert!(still_parked(), "the orphan stays parked under its peer");
+        let rows = dispatch(
+            &ctx,
+            "testmempoolaccept",
+            vec![json!([serialize_hex(&parent), serialize_hex(&orphan)])],
+        )
+        .unwrap();
+        assert_eq!(rows[0]["allowed"], true, "{rows}");
+        assert_eq!(rows[1]["allowed"], true, "{rows}");
+        assert!(still_parked(), "the orphan stays parked under its peer");
+    }
 }
 
 /// A multi-tx `testmempoolaccept` that admits nothing leaves the mempool
@@ -4681,9 +4559,6 @@ fn testmempoolaccept_package_leaves_no_parent_behind() {
 #[test]
 fn testmempoolaccept_admitting_nothing_leaves_the_store_alone() {
     let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let hex = |tx: &Transaction| {
-        rbitcoin_primitives::hex_encode(bitcoin::consensus::encode::serialize(tx))
-    };
     let spk = || ScriptBuf::from_bytes(vec![0x51]);
     let (parent_hex, parent) = zero_fee_parent(&ctx);
     let bad_hex = script_failing_child(&parent, 50_000);
@@ -4691,7 +4566,7 @@ fn testmempoolaccept_admitting_nothing_leaves_the_store_alone() {
     let v4 = |height: u32| {
         let (_, mut tx) = spend_generated_coinbase(&ctx, height, 50_0000_0000 - 1_000, spk());
         tx.version = bitcoin::transaction::Version::non_standard(4);
-        hex(&tx)
+        serialize_hex(&tx)
     };
     let dry_run = vec![json!([v4(3), v4(4)])];
     let ctx = Arc::new(ctx);
@@ -4753,114 +4628,6 @@ fn package_dry_run_pair(ctx: &RpcContext) -> (Transaction, Transaction) {
         }],
     };
     (parent, child)
-}
-
-/// Before pool maintenance starts (IBD, relay off), the pool keeps what it
-/// admits. A package dry run must not admit anything, so neither member is
-/// in the pool afterwards, the pool numbers no change, and it keeps no
-/// removal row.
-#[test]
-fn testmempoolaccept_package_admits_nothing_before_maintenance() {
-    use bitcoin::consensus::encode::serialize;
-    let (ctx, dir, _hub) = ctx_from_mature_pad_relay(300_000_000, false);
-    let hex = |tx: &Transaction| rbitcoin_primitives::hex_encode(serialize(tx));
-    let (parent, child) = package_dry_run_pair(&ctx);
-    let mp = &ctx.mempool;
-    let before = mp.lock_read().mempool_sequence();
-    let rows = dispatch(
-        &ctx,
-        "testmempoolaccept",
-        vec![json!([hex(&parent), hex(&child)])],
-    )
-    .unwrap();
-    assert_eq!(rows[0]["allowed"], true, "{rows}");
-    assert_eq!(rows[1]["allowed"], true, "{rows}");
-    assert!(!mp.contains(&parent.compute_txid()), "{rows}");
-    assert!(!mp.contains(&child.compute_txid()), "{rows}");
-    assert_eq!(mp.lock_read().mempool_sequence(), before, "nothing in");
-    assert_eq!(mp.lock_read().removed_rows().rows, vec![]);
-    let (_free, live, dead) = mp.lock_read().store.slot_stats();
-    assert_eq!(
-        (live, dead),
-        (0, 0),
-        "a dry run on an empty pool leaves no dead slot behind"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A package dry run leaves the node as it found it: an operator's fee delta
-/// on a member survives, and an orphan waiting on a member stays parked.
-/// Tested after that member, the orphan spends it like any later member.
-#[test]
-fn testmempoolaccept_package_keeps_fee_deltas_and_orphans() {
-    use bitcoin::consensus::encode::serialize;
-    use bitcoin::{OutPoint, Sequence, TxIn, TxOut, Witness};
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let hex = |tx: &Transaction| rbitcoin_primitives::hex_encode(serialize(tx));
-    let (parent, child) = package_dry_run_pair(&ctx);
-    let orphan = Transaction {
-        input: vec![TxIn {
-            previous_output: OutPoint::new(parent.compute_txid(), 1),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(25_0000_0000 - 40_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-        ..child.clone()
-    };
-    let mp = &ctx.mempool;
-    assert!(
-        matches!(
-            mp.accept_with_utxo(
-                &orphan,
-                &mp.utxo_provider(),
-                rbitcoin_net::TxOrigin::Relay(Some(3)),
-                rbitcoin_net::tx_relay::AcceptPath::Relay,
-                0,
-            ),
-            Err(rbitcoin_net::AcceptError::Orphaned { .. })
-        ),
-        "the orphan parks"
-    );
-    let parent_id = parent.compute_txid().to_string();
-    dispatch(
-        &ctx,
-        "prioritisetransaction",
-        vec![json!(parent_id), json!(0), json!(1_000)],
-    )
-    .unwrap();
-    let rows = dispatch(
-        &ctx,
-        "testmempoolaccept",
-        vec![json!([hex(&parent), hex(&child)])],
-    )
-    .unwrap();
-    assert_eq!(rows[0]["allowed"], true, "{rows}");
-    assert_eq!(rows[1]["allowed"], true, "{rows}");
-    let deltas = dispatch(&ctx, "getprioritisedtransactions", vec![]).unwrap();
-    assert_eq!(deltas[&parent_id]["fee_delta"], 1_000, "{deltas}");
-    assert!(!mp.contains(&parent.compute_txid()), "{rows}");
-    let still_parked = || {
-        !mp.contains(&orphan.compute_txid())
-            && mp
-                .lock_read()
-                .orphanage
-                .announcers_of(&orphan.compute_wtxid())
-                == vec![3]
-    };
-    assert!(still_parked(), "the orphan stays parked under its peer");
-    let rows = dispatch(
-        &ctx,
-        "testmempoolaccept",
-        vec![json!([hex(&parent), hex(&orphan)])],
-    )
-    .unwrap();
-    assert_eq!(rows[0]["allowed"], true, "{rows}");
-    assert_eq!(rows[1]["allowed"], true, "{rows}");
-    assert!(still_parked(), "the orphan stays parked under its peer");
 }
 
 /// Core allows no replacement in a multi-tx `testmempoolaccept`, so a second
@@ -6416,10 +6183,12 @@ fn pruned_seqsigwit_life() {
 }
 
 #[test]
-fn getnetworkinfo_localaddresses_from_externalip() {
-    use rbitcoin_net::PeerHub;
+fn getnetworkinfo_localaddresses_externalip_onion_and_i2p() {
+    use rbitcoin_net::{NetAddr, PeerHub};
 
     let (mut ctx, _dir) = ctx_empty();
+
+    // 1. External IPs and onion endpoints with discover on vs off.
     let hub = PeerHub::new();
     hub.set_listen_port(18445);
     let onion = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion";
@@ -6464,13 +6233,8 @@ fn getnetworkinfo_localaddresses_from_externalip() {
     assert_eq!(addrs[0]["port"], 18445);
     assert_eq!(addrs[1]["address"], onion);
     assert_eq!(addrs[1]["port"], 28335);
-}
 
-#[test]
-fn getnetworkinfo_includes_onion_and_i2p_addresses() {
-    use rbitcoin_net::{NetAddr, PeerHub};
-
-    let (mut ctx, _dir) = ctx_empty();
+    // 2. Tor wallet onions, P2P onion, and P2P I2P localaddresses.
     let wallet = PeerHub::new();
     wallet.set_discover(false);
     let electrum = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcd.onion";
@@ -6489,7 +6253,6 @@ fn getnetworkinfo_includes_onion_and_i2p_addresses() {
 
     let p2p = PeerHub::new();
     p2p.set_discover(false);
-    let onion = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion";
     p2p.set_p2p_onion(onion.into(), 18444);
     ctx.peers = p2p;
     let info = dispatch(&ctx, "getnetworkinfo", vec![]).unwrap();
@@ -6937,31 +6700,21 @@ fn getpeerinfo_sent_pingwait_and_limited_services() {
     );
 }
 
-/// Dispatch is the only missing-hub match for `addnode` and `getpeerinfo`.
-/// `getblocktemplate` builds from the query tip, so an empty store still
-/// reports `no tip`.
+/// `addnode` dialer attachment at dispatch, blank-node rejection (`-8`,
+/// leaving no redials), and empty-store `getpeerinfo`/`getblocktemplate`.
 #[test]
-fn addnode_and_getpeerinfo_attach_hubs_at_dispatch() {
-    let (ctx, _dir) = ctx_empty();
+fn addnode_hub_attach_and_blank_node_rejection() {
+    let (mut ctx, _dir) = ctx_empty();
     let err = match ctx.peers.dial_ready() {
         Err(e) => e,
         Ok(_) => panic!("dial_ready succeeded with no dialer"),
     };
     assert!(err.contains("no dialer attached"), "{err}");
     let e = dispatch(&ctx, "addnode", vec![json!("127.0.0.1:1"), json!("onetry")]).unwrap_err();
-    assert!(
-        e["message"]
-            .as_str()
-            .unwrap()
-            .contains("no dialer attached"),
-        "{e}"
-    );
+    assert!(rpc_message(&e).contains("no dialer attached"), "{e}");
     assert_eq!(dispatch(&ctx, "getpeerinfo", vec![]).unwrap(), json!([]));
     let gbt = dispatch(&ctx, "getblocktemplate", vec![json!({"rules": ["segwit"]})]).unwrap_err();
-    assert!(
-        gbt["message"].as_str().unwrap_or("").contains("no tip"),
-        "{gbt}"
-    );
+    assert!(rpc_message(&gbt).contains("no tip"), "{gbt}");
     let info = dispatch(&ctx, "getblockchaininfo", vec![]).unwrap();
     assert!(info["initialblockdownload"].is_boolean(), "{info}");
 
@@ -6976,18 +6729,12 @@ fn addnode_and_getpeerinfo_attach_hubs_at_dispatch() {
         .unwrap_err();
     assert!(!bad.contains("dialer"), "{bad}");
     assert!(bad.contains("bad peer address"), "{bad}");
-}
 
-/// Core #35787: a blank `node` is `-8` for every command, so `add` leaves
-/// nothing to redial.
-#[test]
-fn addnode_rejects_a_blank_node() {
-    use rbitcoin_net::PeerHub;
-    let (mut ctx, _dir) = ctx_empty();
-    let hub = PeerHub::new();
+    // Core #35787: a blank `node` is -8 for every command, leaving nothing to redial.
+    let hub = rbitcoin_net::PeerHub::new();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     hub.set_dialer(tx);
-    ctx.peers = hub.clone();
+    ctx.peers = Arc::clone(&hub);
     for node in ["", " ", "\t\n"] {
         for cmd in ["add", "remove", "onetry"] {
             let e = dispatch(&ctx, "addnode", vec![json!(node), json!(cmd)]).unwrap_err();
@@ -7004,12 +6751,14 @@ fn addnode_rejects_a_blank_node() {
 }
 
 #[test]
-fn setban_listbanned_clearbanned_round_trip() {
+fn setban_round_trip_core_errors_and_bantime_rules() {
     use rbitcoin_net::PeerHub;
     let (mut ctx, _dir) = ctx_empty();
+
+    // 1. Round trip: broad reject, relative/absolute add, duplicate, past, remove, named, clear, help.
     let hub = PeerHub::new();
     hub.set_mock_now(1_700_000_000);
-    ctx.peers = std::sync::Arc::clone(&hub);
+    ctx.peers = Arc::clone(&hub);
     let e = dispatch(&ctx, "setban", vec![json!("0.0.0.0/0"), json!("add")]).unwrap_err();
     assert_eq!(e["code"], ERR_INVALID_PARAMETER, "too broad stays -8: {e}");
     dispatch(
@@ -7056,10 +6805,7 @@ fn setban_listbanned_clearbanned_round_trip() {
     .unwrap_err();
     assert_eq!(past["code"], ERR_INVALID_PARAMETER, "{past}");
     assert!(
-        past["message"]
-            .as_str()
-            .unwrap()
-            .contains("Absolute timestamp is in the past"),
+        rpc_message(&past).contains("Absolute timestamp is in the past"),
         "{past}"
     );
     let rows = dispatch(&ctx, "listbanned", vec![]).unwrap();
@@ -7077,116 +6823,84 @@ fn setban_listbanned_clearbanned_round_trip() {
         "{unknown}"
     );
     dispatch(&ctx, "setban", vec![json!("10.3.0.0/16"), json!("remove")]).unwrap();
-    let mut named = serde_json::Map::new();
-    named.insert("subnet".into(), json!("198.51.100.23"));
-    named.insert("command".into(), json!("add"));
-    named.insert("bantime".into(), json!(60));
-    dispatch(&ctx, "setban", RpcParams::named(named)).unwrap();
-    let rows = dispatch(&ctx, "listbanned", vec![]).unwrap();
-    assert_eq!(rows.as_array().map(Vec::len), Some(2), "{rows}");
-    dispatch(&ctx, "clearbanned", vec![]).unwrap();
-    assert_eq!(dispatch(&ctx, "listbanned", vec![]).unwrap(), json!([]));
-    let help = dispatch(&ctx, "help", vec![]).unwrap();
-    assert!(help.as_str().unwrap().contains("setban"), "{help}");
-    let one = dispatch(&ctx, "help", vec![json!("setban")]).unwrap();
-    assert!(one.as_str().unwrap().contains("bantime"), "{one}");
-}
-
-#[test]
-fn setban_retries_a_pending_directory_sync() {
-    use rbitcoin_net::PeerHub;
-    let (mut ctx, dir) = ctx_empty();
-    let hub = PeerHub::new();
-    hub.set_mock_now(1_700_000_000);
-    hub.set_ban_file(dir.path().join("banlist.json"));
-    ctx.peers = std::sync::Arc::clone(&hub);
-    // The add lands but its directory sync fails: an error is
-    // reported, the ban is in force, and repeating the same command
-    // retries the sync instead of failing as a duplicate.
-    rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(1);
-    let e = dispatch(&ctx, "setban", vec![json!("10.4.0.9"), json!("add")]).unwrap_err();
-    assert_eq!(e["code"], ERR_MISC, "{e}");
-    assert!(
-        e["message"]
-            .as_str()
-            .unwrap()
-            .contains("directory could not be synced"),
-        "{e}"
-    );
-    let rows = dispatch(&ctx, "listbanned", vec![]).unwrap();
-    assert_eq!(rows.as_array().map(Vec::len), Some(1), "{rows}");
-    dispatch(&ctx, "setban", vec![json!("10.4.0.9"), json!("add")]).unwrap();
-    let dup = dispatch(&ctx, "setban", vec![json!("10.4.0.9"), json!("add")]).unwrap_err();
-    assert_eq!(dup["code"], ERR_ALREADY_BANNED, "{dup}");
-    // Same for remove: the first reports the sync failure, the repeat
-    // repairs it and reports success, and only a further remove is
-    // "not previously banned".
-    rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(1);
-    let e = dispatch(&ctx, "setban", vec![json!("10.4.0.9"), json!("remove")]).unwrap_err();
-    assert_eq!(e["code"], ERR_MISC, "{e}");
-    dispatch(&ctx, "setban", vec![json!("10.4.0.9"), json!("remove")]).unwrap();
-    let gone = dispatch(&ctx, "setban", vec![json!("10.4.0.9"), json!("remove")]).unwrap_err();
-    assert_eq!(gone["code"], ERR_INVALID_IP_OR_SUBNET, "{gone}");
-    rbitcoin_store::io_handle::disarm_thread_writes();
-}
-
-#[test]
-fn setban_core_error_and_bantime_rules() {
-    use rbitcoin_net::PeerHub;
-    let (mut ctx, _dir) = ctx_empty();
-    let hub = PeerHub::new();
-    hub.set_mock_now(1_700_000_000);
-    ctx.peers = std::sync::Arc::clone(&hub);
-    let e = dispatch(&ctx, "setban", vec![json!("junk"), json!("add")]).unwrap_err();
-    assert_eq!(e["code"], ERR_INVALID_IP_OR_SUBNET, "{e}");
-    assert_eq!(e["message"], json!("Error: Invalid IP/Subnet"), "{e}");
-    let e = dispatch(&ctx, "setban", vec![json!("10.0.0.1"), json!("bogus")]).unwrap_err();
-    assert_eq!(e["code"], ERR_MISC, "a bad command is -1: {e}");
-    assert!(
-        e["message"]
-            .as_str()
-            .unwrap()
-            .contains("setban subnet command"),
-        "a bad command answers with the method help: {e}"
-    );
-    // A negative relative bantime is Core's default, not an error.
     dispatch(
         &ctx,
+        "setban",
+        named(json!({"subnet": "198.51.100.23", "command": "add", "bantime": 60})),
+    )
+    .unwrap();
+    assert_eq!(
+        dispatch(&ctx, "listbanned", vec![])
+            .unwrap()
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+    dispatch(&ctx, "clearbanned", vec![]).unwrap();
+    assert_eq!(dispatch(&ctx, "listbanned", vec![]).unwrap(), json!([]));
+    assert!(dispatch(&ctx, "help", vec![])
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .contains("setban"));
+    assert!(dispatch(&ctx, "help", vec![json!("setban")])
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .contains("bantime"));
+
+    check_setban_core_errors_and_bantime(&mut ctx);
+}
+
+fn check_setban_core_errors_and_bantime(ctx: &mut RpcContext) {
+    use rbitcoin_net::PeerHub;
+    let hub = PeerHub::new();
+    hub.set_mock_now(1_700_000_000);
+    ctx.peers = Arc::clone(&hub);
+    let e = dispatch(ctx, "setban", vec![json!("junk"), json!("add")]).unwrap_err();
+    assert_eq!(e["code"], ERR_INVALID_IP_OR_SUBNET, "{e}");
+    assert_eq!(e["message"], json!("Error: Invalid IP/Subnet"), "{e}");
+    let e = dispatch(ctx, "setban", vec![json!("10.0.0.1"), json!("bogus")]).unwrap_err();
+    assert_eq!(e["code"], ERR_MISC, "a bad command is -1: {e}");
+    assert!(
+        rpc_message(&e).contains("setban subnet command"),
+        "a bad command answers with the method help: {e}"
+    );
+    dispatch(
+        ctx,
         "setban",
         vec![json!("10.0.0.1"), json!("add"), json!(-5)],
     )
     .unwrap();
-    let rows = dispatch(&ctx, "listbanned", vec![]).unwrap();
+    let rows = dispatch(ctx, "listbanned", vec![]).unwrap();
     assert_eq!(rows.as_array().map(Vec::len), Some(1), "{rows}");
     assert_eq!(rows[0]["ban_duration"], json!(86_400), "{rows}");
-    dispatch(&ctx, "clearbanned", vec![]).unwrap();
-    // A bare host under a covering subnet is already banned; the same
-    // host with an explicit /32 is an exact-key add and goes in.
-    dispatch(&ctx, "setban", vec![json!("10.0.0.0/8"), json!("add")]).unwrap();
-    let covered = dispatch(&ctx, "setban", vec![json!("10.1.2.3"), json!("add")]).unwrap_err();
+    dispatch(ctx, "clearbanned", vec![]).unwrap();
+    dispatch(ctx, "setban", vec![json!("10.0.0.0/8"), json!("add")]).unwrap();
+    let covered = dispatch(ctx, "setban", vec![json!("10.1.2.3"), json!("add")]).unwrap_err();
     assert_eq!(covered["code"], ERR_ALREADY_BANNED, "{covered}");
-    dispatch(&ctx, "setban", vec![json!("10.1.2.3/32"), json!("add")]).unwrap();
-    let rows = dispatch(&ctx, "listbanned", vec![]).unwrap();
-    assert_eq!(rows.as_array().map(Vec::len), Some(2), "{rows}");
-    dispatch(&ctx, "clearbanned", vec![]).unwrap();
-    // `absolute` with no bantime is a timestamp of 0: in the past.
-    let mut named = serde_json::Map::new();
-    named.insert("subnet".into(), json!("203.0.113.8"));
-    named.insert("command".into(), json!("add"));
-    named.insert("absolute".into(), json!(true));
-    let e = dispatch(&ctx, "setban", RpcParams::named(named)).unwrap_err();
+    dispatch(ctx, "setban", vec![json!("10.1.2.3/32"), json!("add")]).unwrap();
+    assert_eq!(
+        dispatch(ctx, "listbanned", vec![])
+            .unwrap()
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+    dispatch(ctx, "clearbanned", vec![]).unwrap();
+    let e = dispatch(
+        ctx,
+        "setban",
+        named(json!({"subnet": "203.0.113.8", "command": "add", "absolute": true})),
+    )
+    .unwrap_err();
     assert_eq!(e["code"], ERR_INVALID_PARAMETER, "{e}");
     assert!(
-        e["message"]
-            .as_str()
-            .unwrap()
-            .contains("Absolute timestamp is in the past"),
+        rpc_message(&e).contains("Absolute timestamp is in the past"),
         "{e}"
     );
-    // An absolute timestamp equal to now is stored, not refused, and is
-    // listed with no time remaining.
     dispatch(
-        &ctx,
+        ctx,
         "setban",
         vec![
             json!("203.0.113.9"),
@@ -7196,67 +6910,104 @@ fn setban_core_error_and_bantime_rules() {
         ],
     )
     .unwrap();
-    let rows = dispatch(&ctx, "listbanned", vec![]).unwrap();
+    let rows = dispatch(ctx, "listbanned", vec![]).unwrap();
     assert_eq!(rows.as_array().map(Vec::len), Some(1), "{rows}");
     assert_eq!(rows[0]["address"], json!("203.0.113.9/32"), "{rows}");
     assert_eq!(rows[0]["time_remaining"], json!(0), "{rows}");
-    // In the expiry second the row no longer counts as banned: adding
-    // the same target again replaces it instead of answering -23.
     dispatch(
-        &ctx,
+        ctx,
         "setban",
         vec![json!("203.0.113.9"), json!("add"), json!(600)],
     )
     .unwrap();
-    let rows = dispatch(&ctx, "listbanned", vec![]).unwrap();
+    let rows = dispatch(ctx, "listbanned", vec![]).unwrap();
     assert_eq!(rows.as_array().map(Vec::len), Some(1), "{rows}");
     assert_eq!(rows[0]["time_remaining"], json!(600), "{rows}");
 }
 
 #[test]
-fn setban_reports_ban_file_write_failure() {
+fn setban_ban_file_sync_retry_and_write_failure() {
     use rbitcoin_net::PeerHub;
-    let (mut ctx, dir) = ctx_empty();
-    let hub = PeerHub::new();
-    hub.set_mock_now(1_700_000_000);
-    hub.set_ban_file(dir.path().join("banlist.json"));
-    ctx.peers = std::sync::Arc::clone(&hub);
-    dispatch(&ctx, "setban", vec![json!("10.0.0.1"), json!("add")]).unwrap();
-    // A directory where the temp file must be created fails every write,
-    // for root and non-root alike.
-    std::fs::create_dir(dir.path().join("banlist.json.new")).unwrap();
-    let e = dispatch(&ctx, "setban", vec![json!("10.0.0.2"), json!("add")]).unwrap_err();
-    assert_eq!(e["code"], ERR_MISC, "failed add reports the write: {e}");
-    let rows = dispatch(&ctx, "listbanned", vec![]).unwrap();
-    assert_eq!(
-        rows.as_array().map(Vec::len),
-        Some(1),
-        "the failed add is not stored: {rows}"
-    );
-    let e = dispatch(&ctx, "clearbanned", vec![]).unwrap_err();
-    assert_eq!(e["code"], ERR_MISC, "failed clear reports the write: {e}");
-    let rows = dispatch(&ctx, "listbanned", vec![]).unwrap();
-    assert_eq!(
-        rows.as_array().map(Vec::len),
-        Some(1),
-        "the failed clear keeps the bans: {rows}"
-    );
-    std::fs::remove_dir(dir.path().join("banlist.json.new")).unwrap();
-    dispatch(&ctx, "clearbanned", vec![]).unwrap();
-    assert_eq!(dispatch(&ctx, "listbanned", vec![]).unwrap(), json!([]));
+
+    // 1. Directory sync failure retries on repeat add/remove instead of reporting duplicate/missing.
+    {
+        let (mut ctx, dir) = ctx_empty();
+        let hub = PeerHub::new();
+        hub.set_mock_now(1_700_000_000);
+        hub.set_ban_file(dir.path().join("banlist.json"));
+        ctx.peers = Arc::clone(&hub);
+        rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(1);
+        let e = dispatch(&ctx, "setban", vec![json!("10.4.0.9"), json!("add")]).unwrap_err();
+        assert_eq!(e["code"], ERR_MISC, "{e}");
+        assert!(
+            rpc_message(&e).contains("directory could not be synced"),
+            "{e}"
+        );
+        assert_eq!(
+            dispatch(&ctx, "listbanned", vec![])
+                .unwrap()
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        dispatch(&ctx, "setban", vec![json!("10.4.0.9"), json!("add")]).unwrap();
+        let dup = dispatch(&ctx, "setban", vec![json!("10.4.0.9"), json!("add")]).unwrap_err();
+        assert_eq!(dup["code"], ERR_ALREADY_BANNED, "{dup}");
+        rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(1);
+        let e = dispatch(&ctx, "setban", vec![json!("10.4.0.9"), json!("remove")]).unwrap_err();
+        assert_eq!(e["code"], ERR_MISC, "{e}");
+        dispatch(&ctx, "setban", vec![json!("10.4.0.9"), json!("remove")]).unwrap();
+        let gone = dispatch(&ctx, "setban", vec![json!("10.4.0.9"), json!("remove")]).unwrap_err();
+        assert_eq!(gone["code"], ERR_INVALID_IP_OR_SUBNET, "{gone}");
+        rbitcoin_store::io_handle::disarm_thread_writes();
+    }
+
+    // 2. Ban file write failure rejects add/clear without mutating the active banlist.
+    {
+        let (mut ctx, dir) = ctx_empty();
+        let hub = PeerHub::new();
+        hub.set_mock_now(1_700_000_000);
+        hub.set_ban_file(dir.path().join("banlist.json"));
+        ctx.peers = Arc::clone(&hub);
+        dispatch(&ctx, "setban", vec![json!("10.0.0.1"), json!("add")]).unwrap();
+        std::fs::create_dir(dir.path().join("banlist.json.new")).unwrap();
+        let e = dispatch(&ctx, "setban", vec![json!("10.0.0.2"), json!("add")]).unwrap_err();
+        assert_eq!(e["code"], ERR_MISC, "failed add reports the write: {e}");
+        assert_eq!(
+            dispatch(&ctx, "listbanned", vec![])
+                .unwrap()
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        let e = dispatch(&ctx, "clearbanned", vec![]).unwrap_err();
+        assert_eq!(e["code"], ERR_MISC, "failed clear reports the write: {e}");
+        assert_eq!(
+            dispatch(&ctx, "listbanned", vec![])
+                .unwrap()
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        std::fs::remove_dir(dir.path().join("banlist.json.new")).unwrap();
+        dispatch(&ctx, "clearbanned", vec![]).unwrap();
+        assert_eq!(dispatch(&ctx, "listbanned", vec![]).unwrap(), json!([]));
+    }
 }
 
-/// A handshaken peer keeps its row until its session returns, but
-/// getpeerinfo hides it once it is leaving. `disconnectnode` misses it too.
+/// `disconnectnode` and `getpeerinfo` for a peer already leaving, an onion
+/// peer, and a `--proxy` name session.
 #[test]
-fn disconnectnode_misses_a_peer_already_leaving() {
-    use rbitcoin_net::{PeerConnType, PeerHub};
+fn disconnectnode_leaving_onion_and_proxied_name() {
+    use rbitcoin_net::{NetAddr, PeerConnType, PeerHub};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     let (mut ctx, _dir) = ctx_empty();
-    let hub = PeerHub::new();
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18444);
     let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18445);
+
+    // 1. Handshaken peer already leaving is hidden from getpeerinfo and missed by disconnectnode.
+    let hub = PeerHub::new();
     let p = hub.register(
         addr,
         bind,
@@ -7266,8 +7017,7 @@ fn disconnectnode_misses_a_peer_already_leaving() {
     );
     p.mark_handshake_complete();
     let id = p.id;
-    ctx.peers = std::sync::Arc::clone(&hub);
-
+    ctx.peers = Arc::clone(&hub);
     dispatch(&ctx, "disconnectnode", vec![Value::Null, json!(id)]).unwrap();
     assert!(hub.get(id).is_some(), "the row waits for its session");
     assert_eq!(dispatch(&ctx, "getpeerinfo", vec![]).unwrap(), json!([]));
@@ -7275,21 +7025,11 @@ fn disconnectnode_misses_a_peer_already_leaving() {
     assert_eq!(rpc_message(&by_id), "Node not found in connected nodes");
     let by_addr = dispatch(&ctx, "disconnectnode", vec![json!("127.0.0.1:18444")]).unwrap_err();
     assert_eq!(rpc_message(&by_addr), "Node not found in connected nodes");
-}
 
-#[test]
-fn getpeerinfo_and_disconnectnode_support_onion_addr() {
-    use rbitcoin_net::{PeerConnType, PeerHub};
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-
-    let (mut ctx, _dir) = ctx_empty();
+    // 2. Onion peer addr and network class, plus disconnectnode by onion addr.
     let hub = PeerHub::new();
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18444);
-    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18445);
-    let onion: rbitcoin_net::NetAddr =
-        "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
-            .parse()
-            .unwrap();
+    let onion_str = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333";
+    let onion: NetAddr = onion_str.parse().unwrap();
     hub.register_net(
         addr,
         onion,
@@ -7299,22 +7039,28 @@ fn getpeerinfo_and_disconnectnode_support_onion_addr() {
         PeerConnType::OutboundFullRelay,
     );
     ctx.peers = hub;
-
     let r = dispatch(&ctx, "getpeerinfo", vec![]).unwrap();
-    let row = &r.as_array().unwrap()[0];
-    assert_eq!(
-        row["addr"],
-        json!("pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333")
+    assert_eq!(r[0]["addr"], json!(onion_str));
+    assert_eq!(r[0]["network"], json!("onion"));
+    dispatch(&ctx, "disconnectnode", vec![json!(onion_str)]).unwrap();
+    assert_eq!(dispatch(&ctx, "getpeerinfo", vec![]).unwrap(), json!([]));
+
+    // 3. Proxied hostname session lists its name as addr and disconnects by that name.
+    let hub = PeerHub::new();
+    let hint = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8333);
+    hub.register_net(
+        hint,
+        NetAddr::name("peer.example", 8333).unwrap(),
+        bind,
+        &test_version(0, 0),
+        false,
+        PeerConnType::Manual,
     );
-    assert_eq!(row["network"], json!("onion"));
-    dispatch(
-        &ctx,
-        "disconnectnode",
-        vec![json!(
-            "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
-        )],
-    )
-    .unwrap();
+    ctx.peers = hub;
+    let r = dispatch(&ctx, "getpeerinfo", vec![]).unwrap();
+    assert_eq!(r[0]["addr"], json!("peer.example:8333"));
+    assert_eq!(r[0]["network"], "not_publicly_routable");
+    dispatch(&ctx, "disconnectnode", vec![json!("peer.example:8333")]).unwrap();
     assert_eq!(dispatch(&ctx, "getpeerinfo", vec![]).unwrap(), json!([]));
 }
 
@@ -7404,37 +7150,15 @@ fn getpeerinfo_uses_the_network_class_of_the_socket_address() {
     }
 }
 
-/// A `--proxy` name session lists its name as `addr`, and `disconnectnode`
-/// takes that `addr` back, as Core matches the name a peer was added by.
 #[test]
-fn disconnectnode_takes_the_addr_of_a_proxied_name() {
-    use rbitcoin_net::{PeerConnType, PeerHub};
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+fn addpeeraddress_and_getnodeaddresses_filters_and_row_time() {
+    use rbitcoin_net::{AddrMan, NetAddr};
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
 
     let (mut ctx, _dir) = ctx_empty();
-    let hub = PeerHub::new();
-    let hint = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8333);
-    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18445);
-    hub.register_net(
-        hint,
-        rbitcoin_net::NetAddr::name("peer.example", 8333).unwrap(),
-        bind,
-        &test_version(0, 0),
-        false,
-        PeerConnType::Manual,
-    );
-    ctx.peers = hub;
 
-    let r = dispatch(&ctx, "getpeerinfo", vec![]).unwrap();
-    assert_eq!(r[0]["addr"], json!("peer.example:8333"));
-    assert_eq!(r[0]["network"], "not_publicly_routable");
-    dispatch(&ctx, "disconnectnode", vec![json!("peer.example:8333")]).unwrap();
-    assert_eq!(dispatch(&ctx, "getpeerinfo", vec![]).unwrap(), json!([]));
-}
-
-#[test]
-fn addpeeraddress_and_getnodeaddresses_filters() {
-    let (ctx, _dir) = ctx_empty();
+    // 1. Validation errors, addpeeraddress, and network filters.
     assert_eq!(
         dispatch(&ctx, "getnodeaddresses", vec![]).unwrap(),
         json!([])
@@ -7449,7 +7173,6 @@ fn addpeeraddress_and_getnodeaddresses_filters() {
             code
         );
     }
-
     assert_eq!(
         dispatch(
             &ctx,
@@ -7495,17 +7218,8 @@ fn addpeeraddress_and_getnodeaddresses_filters() {
     assert_eq!(v6[0]["network"], "ipv6");
     let onion = dispatch(&ctx, "getnodeaddresses", vec![json!(0), json!("onion")]).unwrap();
     assert_eq!(onion.as_array().unwrap().len(), 0);
-}
 
-/// `getnodeaddresses` reports each row's time, not the request time.
-/// `addpeeraddress` stamps the current time, as Core does.
-#[test]
-fn getnodeaddresses_reports_the_row_time() {
-    use rbitcoin_net::{AddrMan, NetAddr};
-    use std::net::SocketAddr;
-    use std::sync::Mutex;
-
-    let (mut ctx, _dir) = ctx_empty();
+    // 2. Row timestamps: filtered-out rows stay unstamped; addpeeraddress stamps node clock.
     let am = Arc::new(Mutex::new(AddrMan::new()));
     ctx.addrman = Arc::clone(&am);
     let hub = rbitcoin_net::peers::PeerHub::new();
@@ -7522,9 +7236,10 @@ fn getnodeaddresses_reports_the_row_time() {
     ));
     let v6: SocketAddr = "[2606:4700:4700::1111]:8333".parse().unwrap();
     am.lock().unwrap().add(v6);
-
-    let got = dispatch(&ctx, "getnodeaddresses", vec![json!(1)]).unwrap();
-    assert_eq!(got[0]["time"], json!(1_699_000_000));
+    assert_eq!(
+        dispatch(&ctx, "getnodeaddresses", vec![json!(1)]).unwrap()[0]["time"],
+        json!(1_699_000_000)
+    );
     let v4_only = dispatch(&ctx, "getnodeaddresses", vec![json!(1), json!("ipv4")]).unwrap();
     assert_eq!(v4_only.as_array().unwrap().len(), 1);
     assert_eq!(
@@ -7532,9 +7247,6 @@ fn getnodeaddresses_reports_the_row_time() {
         0,
         "a row the request filtered out is not stamped"
     );
-
-    // Ten days later the IPv6 row is first returned; its backdate starts
-    // now, not when the IPv4-only request ran.
     let later = 1_700_000_000 + 10 * 24 * 60 * 60;
     hub.set_mock_now(later);
     let all = dispatch(&ctx, "getnodeaddresses", vec![json!(0)]).unwrap();
@@ -7545,7 +7257,6 @@ fn getnodeaddresses_reports_the_row_time() {
         .find(|row| row["address"] == json!("2606:4700:4700::1111"))
         .expect("ipv6 row");
     assert_eq!(v6_row["time"], json!(later - 5 * 24 * 60 * 60));
-
     dispatch(&ctx, "addpeeraddress", vec![json!("9.9.9.9"), json!(8333)]).unwrap();
     let all = dispatch(&ctx, "getnodeaddresses", vec![json!(0)]).unwrap();
     let added = all
@@ -7559,32 +7270,6 @@ fn getnodeaddresses_reports_the_row_time() {
         json!(later),
         "addpeeraddress stamps the node clock"
     );
-}
-
-/// Pure helpers: `RpcActive`, `ERR_DESERIALIZATION`, and `RpcParams` mixed
-/// named-to-positional fallback.
-#[test]
-fn rpc_active_and_mixed_params_neighborhood() {
-    assert_eq!(ERR_DESERIALIZATION, -22);
-    let mut active = RpcActive::default();
-    assert!(active.is_empty());
-    assert_eq!(active.len(), 0);
-    let slow = active.enter("slow");
-    let _fast = active.enter("fast");
-    assert_eq!(active.len(), 2);
-    assert!(!active.is_empty());
-    active.leave(slow);
-    let names: Vec<String> = active.snapshot().into_iter().map(|(m, _)| m).collect();
-    assert_eq!(names, vec!["fast".to_string()]);
-
-    let mixed = RpcParams::from_json(&json!({"args": ["from-pos"], "verbose": true})).unwrap();
-    assert_eq!(
-        mixed.get(0, "hexstring").and_then(|v| v.as_str()),
-        Some("from-pos")
-    );
-    assert_eq!(mixed.opt_bool(1, "verbose").unwrap(), Some(true));
-    let named_only = RpcParams::named(json!({"verbose": true}).as_object().unwrap().clone());
-    assert!(named_only.get(0, "hexstring").is_none());
 }
 
 /// Empty-context `testmempoolaccept` (1..=25 count gate, missing-inputs with
@@ -7780,106 +7465,160 @@ fn rpc_params_type_coercion_and_unknown_named() {
 }
 
 /// Core never sets `BLOCK_FAILED_VALID` on a system error: a store read
-/// fault during `submitblock` must leave the block submittable again.
-/// `BIP22ValidationResult` throws `RPC_VERIFY_ERROR` for `state.IsError()`
-/// instead of returning a reject-reason string.
+/// fault (txout or parent/tip header) during `submitblock` returns
+/// `RPC_VERIFY_ERROR` instead of a BIP22 reject string and leaves the block
+/// submittable again.
 #[test]
-fn submitblock_store_fault_does_not_cache_block_invalid() {
-    let (ctx, dir, hub) = ctx_regtest_hub();
+fn submitblock_store_and_header_read_faults_are_not_cached_invalid() {
+    let setup = || {
+        let (ctx, dir, hub) = ctx_regtest_hub();
+        let op_true = ScriptBuf::from_bytes(vec![0x51]);
+        let mine_on = |prev: BlockHash, height: u32, time: u32| {
+            rbitcoin_consensus::mine_regtest_paying(prev, time, height, op_true.clone(), vec![])
+        };
+        let t0 = hub.tip_header().unwrap().time;
+        let b1 = mine_on(hub.tip_hash().unwrap(), 1, t0 + 1);
+        let b2 = mine_on(b1.block_hash(), 2, t0 + 2);
+        for b in [&b1, &b2] {
+            let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(b))]).unwrap();
+            assert!(r.is_null(), "{r}");
+        }
+        let s2 = mine_on(b1.block_hash(), 2, t0 + 3);
+        (ctx, dir, hub, t0, b1, b2, s2)
+    };
+    let truncate = |dir: &TempDir, name: &str| {
+        let body = walk_for(&dir.join("store"), name).expect(name);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(body)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+    };
     let op_true = ScriptBuf::from_bytes(vec![0x51]);
-    let mine_on = |prev: BlockHash, height: u32, time: u32| {
-        rbitcoin_consensus::mine_regtest_paying(prev, time, height, op_true.clone(), vec![])
-    };
-    let t0 = hub.tip_header().unwrap().time;
-    let b1 = mine_on(hub.tip_hash().unwrap(), 1, t0 + 1);
-    let b2 = mine_on(b1.block_hash(), 2, t0 + 2);
-    for b in [&b1, &b2] {
-        let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(b))]).unwrap();
-        assert!(r.is_null(), "{r}");
-    }
-    let s2 = mine_on(b1.block_hash(), 2, t0 + 3);
-    let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(&s2))]).unwrap();
-    assert_eq!(r, "inconclusive", "equal-work sibling is held");
 
-    let body = walk_for(&dir.join("store"), "txout.body").expect("txout.body");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(body)
-        .unwrap()
-        .set_len(0)
-        .unwrap();
-
-    let s3 = mine_on(s2.block_hash(), 3, t0 + 4);
-    for attempt in 0..2 {
-        let e = dispatch(&ctx, "submitblock", vec![json!(block_hex(&s3))])
-            .expect_err("a local store fault is an RPC error, not a BIP22 result");
-        assert_eq!(e["code"], ERR_VERIFY_ERROR, "attempt {attempt}: {e}");
-        assert!(
-            e["message"]
-                .as_str()
-                .unwrap_or_default()
-                .starts_with("store: "),
-            "attempt {attempt}: the reorg disconnect read must fault: {e}"
+    // 1. Truncated txout.body faults both reorg disconnect and tip-extend spent-output reads.
+    {
+        let (ctx, dir, hub, t0, b1, b2, s2) = setup();
+        let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(&s2))]).unwrap();
+        assert_eq!(r, "inconclusive", "equal-work sibling is held");
+        truncate(&dir, "txout.body");
+        let s3 = rbitcoin_consensus::mine_regtest_paying(
+            s2.block_hash(),
+            t0 + 4,
+            3,
+            op_true.clone(),
+            vec![],
         );
-        assert!(
-            !hub.is_block_invalid(&s3.block_hash()),
-            "attempt {attempt}: a store fault is not a block verdict"
+        for attempt in 0..2 {
+            let e = dispatch(&ctx, "submitblock", vec![json!(block_hex(&s3))])
+                .expect_err("a local store fault is an RPC error, not a BIP22 result");
+            assert_eq!(e["code"], ERR_VERIFY_ERROR, "attempt {attempt}: {e}");
+            assert!(
+                rpc_message(&e).starts_with("store: "),
+                "attempt {attempt}: the reorg disconnect read must fault: {e}"
+            );
+            assert!(
+                !hub.is_block_invalid(&s3.block_hash()),
+                "attempt {attempt}: a store fault is not a block verdict"
+            );
+            assert_eq!(hub.tip_hash(), Some(b2.block_hash()));
+        }
+        let spend = op_true_spend(b1.txdata[0].compute_txid(), bitcoin::Sequence::MAX, 1);
+        let b3 = rbitcoin_consensus::mine_regtest_paying(
+            b2.block_hash(),
+            t0 + 5,
+            3,
+            op_true.clone(),
+            vec![spend],
         );
-        assert_eq!(hub.tip_hash(), Some(b2.block_hash()));
+        let e = dispatch(&ctx, "submitblock", vec![json!(block_hex(&b3))])
+            .expect_err("a spent-output read fault is not bad-txns-inputs-missingorspent");
+        assert_eq!(e["code"], ERR_VERIFY_ERROR, "{e}");
+        assert!(rpc_message(&e).starts_with("store: "), "{e}");
+        assert!(!hub.is_block_invalid(&b3.block_hash()));
     }
 
-    let spend = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![bitcoin::TxIn {
-            previous_output: bitcoin::OutPoint {
-                txid: b1.txdata[0].compute_txid(),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: bitcoin::Sequence::MAX,
-            witness: bitcoin::Witness::new(),
-        }],
-        output: vec![bitcoin::TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: op_true.clone(),
-        }],
-    };
-    let b3 = rbitcoin_consensus::mine_regtest_paying(
-        b2.block_hash(),
-        t0 + 5,
-        3,
-        op_true.clone(),
-        vec![spend],
-    );
-    let e = dispatch(&ctx, "submitblock", vec![json!(block_hex(&b3))])
-        .expect_err("a spent-output read fault is not bad-txns-inputs-missingorspent");
-    assert_eq!(e["code"], ERR_VERIFY_ERROR, "{e}");
-    assert!(
-        e["message"]
-            .as_str()
-            .unwrap_or_default()
-            .starts_with("store: "),
-        "{e}"
-    );
-    assert!(!hub.is_block_invalid(&b3.block_hash()));
+    // 2. Truncated header.body faults both parent-header and tip-header reads without caching invalid.
+    {
+        let (ctx, dir, hub, t0, _b1, b2, s2) = setup();
+        let b3 =
+            rbitcoin_consensus::mine_regtest_paying(b2.block_hash(), t0 + 4, 3, op_true, vec![]);
+        truncate(&dir, "header.body");
+        let e = dispatch(&ctx, "submitblock", vec![json!(block_hex(&s2))])
+            .expect_err("a parent header read fault is an RPC error");
+        assert_eq!(e["code"], ERR_VERIFY_ERROR, "{e}");
+        assert!(rpc_message(&e).starts_with("store: "), "{e}");
+        assert!(!hub.is_block_invalid(&s2.block_hash()));
+        for attempt in 0..2 {
+            let e = dispatch(&ctx, "submitblock", vec![json!(block_hex(&b3))])
+                .expect_err("a tip header read fault is an RPC error");
+            assert_eq!(e["code"], ERR_VERIFY_ERROR, "attempt {attempt}: {e}");
+            assert!(
+                !hub.is_block_invalid(&b3.block_hash()),
+                "attempt {attempt}: a tip header read fault is not a block verdict"
+            );
+        }
+    }
 }
 
-/// Core `GetMinimumTime`: `mintime` is the lowest time the next block can
-/// carry, one past the tip median. At genesis that median is its time.
+/// `getblocktemplate` `mintime` (one past tip median / genesis), 1-based input
+/// `depends` ordering, and HTTP `generateblock` missing-input error mapping.
 #[test]
-fn getblocktemplate_mintime_is_one_past_the_tip_median() {
-    let (ctx, dir, hub) = ctx_from_mature_pad(300_000_000);
-    let gbt = dispatch(&ctx, "getblocktemplate", vec![json!({"rules": ["segwit"]})]).unwrap();
-    let tip = Height(hub.tip_height().unwrap());
-    let mtp = rbitcoin_query::median_time_past(hub.query.as_ref(), tip).unwrap();
-    assert_eq!(gbt["mintime"], u64::from(mtp) + 1, "{gbt}");
-    let _ = std::fs::remove_dir_all(&dir);
+fn getblocktemplate_mintime_depends_and_generateblock_missing_inputs() {
+    // 1. mintime on mature chain, HTTP generateblock missing inputs, and depends ordering.
+    {
+        let (ctx, _dir, hub) = ctx_from_mature_pad(300_000_000);
+        let gbt = dispatch(&ctx, "getblocktemplate", vec![json!({"rules": ["segwit"]})]).unwrap();
+        let tip = Height(hub.tip_height().unwrap());
+        let mtp = rbitcoin_query::median_time_past(hub.query.as_ref(), tip).unwrap();
+        assert_eq!(gbt["mintime"], u64::from(mtp) + 1, "{gbt}");
 
-    let (ctx, _dir, hub) = ctx_regtest_hub();
-    let gbt = dispatch(&ctx, "getblocktemplate", vec![json!({"rules": ["segwit"]})]).unwrap();
-    let genesis = hub.tip_header().unwrap().time;
-    assert_eq!(gbt["mintime"], u64::from(genesis) + 1, "{gbt}");
+        let (addr, _) = p2wpkh_regtest();
+        let (_, mut spend) =
+            mature_coinbase_spend_hex(&ctx, generated_coinbase_value(&ctx, 1) - 1_000);
+        spend.input[0].previous_output.txid = bitcoin::Txid::from_byte_array([0x11; 32]);
+        let hex = serialize_hex(&spend);
+        let shared = Arc::new(ctx_shared(&ctx));
+        let params = RpcParams::positional(vec![json!(addr), json!([hex])]);
+        let err = request_task_runtime()
+            .block_on(rbitcoin_rpc::methods::mine::generateblock_async(
+                &shared, &params,
+            ))
+            .unwrap_err();
+        let msg = rpc_message(&err);
+        assert!(msg.contains("bad-txns-inputs-missingorspent"), "{err}");
+        assert!(!msg.contains("CheckTxInputs:"), "{err}");
+        assert!(msg.contains(&spend.compute_txid().to_string()), "{err}");
+        assert_eq!(err["code"], -25, "{err}");
+
+        let each = (generated_coinbase_value(&ctx, 1) - 1_000) / 2;
+        let root = parent_paying(&ctx, 1, each, true_spk(), true_spk());
+        let root_id = root.compute_txid();
+        let mut parent = spend_outpoints(&[(root_id, 0)], (each - 1_000) / 2);
+        parent.output.push(parent.output[0].clone());
+        let parent_id = parent.compute_txid();
+        let child = spend_outpoints(
+            &[(parent_id, 0), (root_id, 1), (parent_id, 1)],
+            2 * each - 2_000,
+        );
+        for tx in [&root, &parent, &child] {
+            send_tx(&ctx, tx);
+        }
+        let tmpl = dispatch(&ctx, "getblocktemplate", vec![json!({"rules": ["segwit"]})]).unwrap();
+        let txs = &tmpl["transactions"];
+        assert_eq!(txs[0]["depends"], json!([]));
+        assert_eq!(txs[1]["depends"], json!([1]));
+        assert_eq!(txs[2]["depends"], json!([2, 1, 2]));
+    }
+
+    // 2. mintime at genesis.
+    {
+        let (ctx, _dir, hub) = ctx_regtest_hub();
+        let gbt = dispatch(&ctx, "getblocktemplate", vec![json!({"rules": ["segwit"]})]).unwrap();
+        let genesis = hub.tip_header().unwrap().time;
+        assert_eq!(gbt["mintime"], u64::from(genesis) + 1, "{gbt}");
+    }
 }
 
 /// Core bitcoin/bitcoin#36192: six blocks at the two-hour future limit put the
@@ -8175,30 +7914,6 @@ fn hashes_at(ctx: &RpcContext, height: u32) -> Value {
     dispatch(ctx, "getblockhash", vec![json!(height)]).unwrap()
 }
 
-#[test]
-fn getblocktemplate_depends_lists_one_based_positions_in_input_order() {
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let each = (generated_coinbase_value(&ctx, 1) - 1_000) / 2;
-    let root = parent_paying(&ctx, 1, each, true_spk(), true_spk());
-    let root_id = root.compute_txid();
-    let mut parent = spend_outpoints(&[(root_id, 0)], (each - 1_000) / 2);
-    parent.output.push(parent.output[0].clone());
-    let parent_id = parent.compute_txid();
-    let child = spend_outpoints(
-        &[(parent_id, 0), (root_id, 1), (parent_id, 1)],
-        2 * each - 2_000,
-    );
-    for tx in [&root, &parent, &child] {
-        send_tx(&ctx, tx);
-    }
-
-    let tmpl = dispatch(&ctx, "getblocktemplate", vec![json!({"rules": ["segwit"]})]).unwrap();
-    let txs = &tmpl["transactions"];
-    assert_eq!(txs[0]["depends"], json!([]));
-    assert_eq!(txs[1]["depends"], json!([1]));
-    assert_eq!(txs[2]["depends"], json!([2, 1, 2]));
-}
-
 /// Core `BlockAssembler::m_last_block_weight` / `m_last_block_num_txs`: the
 /// reserved 8000 plus the selected transactions of the last block a template
 /// or `generate` assembled.
@@ -8248,118 +7963,74 @@ fn getmininginfo_reports_the_last_assembled_block() {
     assert_eq!(info["currentblocktx"], 0, "{info}");
 }
 
-/// Each block of `generate` records its own assembly, so a request that
-/// fails after its first block still reports that block. A `generateblock`
-/// with a bad `submit` assembles nothing.
+/// Each block of `generate` records its own assembly (a failed `generateblock`
+/// leaves it intact), and `generate` on the request task stays listed in
+/// `active` until it returns.
 #[cfg(debug_assertions)]
 #[test]
-fn getmininginfo_assembly_is_per_block() {
-    let (ctx, _dir, hub) = ctx_from_mature_pad(300_000_000);
-    let (hex, spend) = mature_coinbase_spend_hex(&ctx, generated_coinbase_value(&ctx, 1) - 1_000);
-    dispatch(&ctx, "sendrawtransaction", vec![json!(hex)]).unwrap();
-    let weight = 8_000 + spend.weight().to_wu();
-    hub.generate_fail_before.store(1, Ordering::Relaxed);
-    dispatch(&ctx, "generate", vec![json!(2)]).unwrap_err();
-    hub.generate_fail_before.store(0, Ordering::Relaxed);
-    let info = dispatch(&ctx, "getmininginfo", vec![]).unwrap();
-    assert_eq!(info["currentblockweight"], weight, "{info}");
-    assert_eq!(info["currentblocktx"], 1, "{info}");
+fn generate_per_block_assembly_and_active_command() {
+    // 1. Per-block assembly survives later block failure and invalid generateblock args.
+    {
+        let (ctx, _dir, hub) = ctx_from_mature_pad(300_000_000);
+        let (hex, spend) =
+            mature_coinbase_spend_hex(&ctx, generated_coinbase_value(&ctx, 1) - 1_000);
+        dispatch(&ctx, "sendrawtransaction", vec![json!(hex)]).unwrap();
+        let weight = 8_000 + spend.weight().to_wu();
+        hub.generate_fail_before.store(1, Ordering::Relaxed);
+        dispatch(&ctx, "generate", vec![json!(2)]).unwrap_err();
+        hub.generate_fail_before.store(0, Ordering::Relaxed);
+        let info = dispatch(&ctx, "getmininginfo", vec![]).unwrap();
+        assert_eq!(info["currentblockweight"], weight, "{info}");
+        assert_eq!(info["currentblocktx"], 1, "{info}");
 
-    let (addr, _) = p2wpkh_regtest();
-    dispatch(
-        &ctx,
-        "generateblock",
-        vec![json!(addr), json!([]), json!("yes")],
-    )
-    .unwrap_err();
-    let info = dispatch(&ctx, "getmininginfo", vec![]).unwrap();
-    assert_eq!(info["currentblockweight"], weight, "{info}");
-    assert_eq!(info["currentblocktx"], 1, "{info}");
-    // A rejected transaction list must leave the assembly the failed
-    // generate already recorded.
-    dispatch(&ctx, "generateblock", vec![json!(addr), json!("nope")]).unwrap_err();
-    let info = dispatch(&ctx, "getmininginfo", vec![]).unwrap();
-    assert_eq!(info["currentblockweight"], weight, "{info}");
-    assert_eq!(info["currentblocktx"], 1, "{info}");
-}
-
-/// HTTP `generateblock` reports Core's reject string. The async connect error
-/// displays as `missing prevout` until it is mapped.
-#[test]
-fn http_generateblock_reports_missing_inputs() {
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let (addr, _) = p2wpkh_regtest();
-    let (_, mut spend) = mature_coinbase_spend_hex(&ctx, generated_coinbase_value(&ctx, 1) - 1_000);
-    spend.input[0].previous_output.txid = bitcoin::Txid::from_byte_array([0x11; 32]);
-    let hex = rbitcoin_primitives::hex_encode(bitcoin::consensus::encode::serialize(&spend));
-    let ctx = std::sync::Arc::new(ctx);
-    let params = rbitcoin_rpc::methods::RpcParams::positional(vec![json!(addr), json!([hex])]);
-    let err = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(rbitcoin_rpc::methods::mine::generateblock_async(
-            &ctx, &params,
-        ))
-        .unwrap_err();
-    let msg = err["message"].as_str().unwrap_or("");
-    assert!(msg.contains("bad-txns-inputs-missingorspent"), "{err}");
-    assert!(!msg.contains("CheckTxInputs:"), "{err}");
-    assert!(msg.contains(&spend.compute_txid().to_string()), "{err}");
-    assert_eq!(err["code"], -25, "{err}");
-}
-
-/// `generate` on the request task is an active command until it returns, so
-/// shutdown waits for it.
-#[cfg(debug_assertions)]
-#[test]
-fn request_task_generate_is_an_active_command() {
-    let (ctx, _dir, hub) = ctx_from_mature_pad(300_000_000);
-    let (hex, _) = mature_coinbase_spend_hex(&ctx, generated_coinbase_value(&ctx, 1) - 1_000);
-    dispatch(&ctx, "sendrawtransaction", vec![json!(hex)]).unwrap();
-    hub.pause_before_generate_commit
-        .store(true, Ordering::Release);
-    let ctx = std::sync::Arc::new(ctx);
-    let ctx_job = std::sync::Arc::clone(&ctx);
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async move {
-        let job = tokio::spawn(async move {
-            rbitcoin_rpc::methods::dispatch_tip_connect(
-                &ctx_job,
-                "generate",
-                rbitcoin_rpc::methods::RpcParams::positional(vec![json!(1)]),
-            )
-            .await
-        });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !hub.generate_commit_parked.load(Ordering::Acquire) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "generate never parked"
-            );
-            tokio::task::yield_now().await;
+        let (addr, _) = p2wpkh_regtest();
+        for bad_params in [
+            vec![json!(addr.clone()), json!([]), json!("yes")],
+            vec![json!(addr), json!("nope")],
+        ] {
+            dispatch(&ctx, "generateblock", bad_params).unwrap_err();
+            let info = dispatch(&ctx, "getmininginfo", vec![]).unwrap();
+            assert_eq!(info["currentblockweight"], weight, "{info}");
+            assert_eq!(info["currentblocktx"], 1, "{info}");
         }
-        let names: Vec<String> = ctx
-            .active
-            .lock()
-            .unwrap()
-            .snapshot()
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect();
-        assert!(
-            names.iter().any(|n| n == "generate"),
-            "active commands: {names:?}"
-        );
+    }
+
+    // 2. Request-task `generate` is listed as an active command until it finishes.
+    {
+        let (ctx, _dir, hub) = ctx_from_mature_pad(300_000_000);
+        let (hex, _) = mature_coinbase_spend_hex(&ctx, generated_coinbase_value(&ctx, 1) - 1_000);
+        dispatch(&ctx, "sendrawtransaction", vec![json!(hex)]).unwrap();
         hub.pause_before_generate_commit
-            .store(false, Ordering::Release);
-        job.await.expect("join").expect("generate");
-    });
+            .store(true, Ordering::Release);
+        let ctx = Arc::new(ctx);
+        let ctx_job = Arc::clone(&ctx);
+        request_task_runtime().block_on(async move {
+            let job = tokio::spawn(async move {
+                dispatch_tip_connect(&ctx_job, "generate", RpcParams::positional(vec![json!(1)]))
+                    .await
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !hub.generate_commit_parked.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "generate never parked");
+                tokio::task::yield_now().await;
+            }
+            let names: Vec<String> = ctx
+                .active
+                .lock()
+                .unwrap()
+                .snapshot()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            assert!(
+                names.iter().any(|n| n == "generate"),
+                "active commands: {names:?}"
+            );
+            hub.pause_before_generate_commit
+                .store(false, Ordering::Release);
+            job.await.expect("join").expect("generate");
+        });
+    }
 }
 
 /// Two HTTP `generate` calls must not both copy the same pool transaction.
@@ -8440,104 +8111,101 @@ fn overlapping_generate_mines_the_pool_tx_once() {
     assert!(!ctx.mempool.contains(&txid));
 }
 
-/// Aborting the request after the tx is published still records it
-/// unbroadcast. The note shares the admit task. The latch holds that task
-/// between publish and the note, so the abort is the thing under test.
+/// Unbroadcast note under publish-to-note race: aborting `sendrawtransaction`
+/// or `submitpackage` still records unbroadcast on the admit task, while a
+/// peer `getdata` in that window keeps the tx broadcast.
 #[cfg(debug_assertions)]
 #[test]
-fn dropped_sendraw_still_notes_unbroadcast() {
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let (hex, tx) = spend_generated_coinbase(
-        &ctx,
-        1,
-        50_0000_0000 - 1_000,
-        ScriptBuf::from_bytes(vec![0x51]),
-    );
-    let txid = tx.compute_txid();
-    let ctx = std::sync::Arc::new(ctx);
-    let mp = std::sync::Arc::clone(&ctx.mempool);
-    mp.pause_before_unbroadcast_note
-        .store(true, Ordering::Release);
-    let params = rbitcoin_rpc::methods::RpcParams::positional(vec![json!(hex)]);
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async move {
-            let ctx_job = std::sync::Arc::clone(&ctx);
+fn unbroadcast_note_survives_request_drop_and_respects_getdata() {
+    // 1. Aborted sendrawtransaction and submitpackage still record unbroadcast.
+    for is_package in [false, true] {
+        let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+        let (hex, tx) = spend_generated_coinbase(
+            &ctx,
+            1,
+            50_0000_0000 - 1_000,
+            ScriptBuf::from_bytes(vec![0x51]),
+        );
+        let txid = tx.compute_txid();
+        let ctx = Arc::new(ctx);
+        let mp = Arc::clone(&ctx.mempool);
+        mp.pause_before_unbroadcast_note
+            .store(true, Ordering::Release);
+        let params = if is_package {
+            RpcParams::positional(vec![json!([hex])])
+        } else {
+            RpcParams::positional(vec![json!(hex)])
+        };
+        let label = if is_package {
+            "submitpackage"
+        } else {
+            "sendraw"
+        };
+        request_task_runtime().block_on(async move {
+            let ctx_job = Arc::clone(&ctx);
             let job = tokio::spawn(async move {
-                rbitcoin_rpc::methods::mempool::sendrawtransaction_async(&ctx_job, &params).await
+                if is_package {
+                    submitpackage_async(&ctx_job, &params).await
+                } else {
+                    sendrawtransaction_async(&ctx_job, &params).await
+                }
             });
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(5);
             while !mp.contains(&txid) || !mp.unbroadcast_note_parked.load(Ordering::Acquire) {
                 assert!(
-                    std::time::Instant::now() < deadline,
-                    "sendraw did not park between publish and the note"
+                    Instant::now() < deadline,
+                    "{label} did not park between publish and the note"
                 );
                 tokio::task::yield_now().await;
             }
-            assert_eq!(
-                mp.unbroadcast_count(),
-                0,
-                "abort landed after the note; the drop was not the waiter"
-            );
+            assert_eq!(mp.unbroadcast_count(), 0, "{label}: note ran before drop");
             job.abort();
             let _ = job.await;
             assert_eq!(
                 mp.unbroadcast_count(),
                 0,
-                "abort ran the note on the request"
+                "{label}: abort ran the note on the request"
             );
             assert!(
                 mp.unbroadcast_note_parked.load(Ordering::Acquire),
-                "abort cancelled the admit task"
+                "{label}: abort cancelled the admit task"
             );
             mp.pause_before_unbroadcast_note
                 .store(false, Ordering::Release);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(5);
             while mp.unbroadcast_count() == 0 {
                 assert!(
-                    std::time::Instant::now() < deadline,
-                    "dropped sendraw skipped the unbroadcast note"
+                    Instant::now() < deadline,
+                    "dropped {label} skipped the unbroadcast note"
                 );
                 tokio::task::yield_now().await;
             }
         });
-}
+    }
 
-/// A peer getdata in the publish-to-note window already has the tx.
-/// `note_unbroadcast` must not put it back (`mempool_packages.py`).
-#[cfg(debug_assertions)]
-#[test]
-fn getdata_before_unbroadcast_note_stays_broadcast() {
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let (hex, tx) = spend_generated_coinbase(
-        &ctx,
-        1,
-        50_0000_0000 - 1_000,
-        ScriptBuf::from_bytes(vec![0x51]),
-    );
-    let txid = tx.compute_txid();
-    let ctx = std::sync::Arc::new(ctx);
-    let mp = std::sync::Arc::clone(&ctx.mempool);
-    mp.pause_before_unbroadcast_note
-        .store(true, Ordering::Release);
-    let params = rbitcoin_rpc::methods::RpcParams::positional(vec![json!(hex)]);
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async move {
-            let ctx_job = std::sync::Arc::clone(&ctx);
-            let job = tokio::spawn(async move {
-                rbitcoin_rpc::methods::mempool::sendrawtransaction_async(&ctx_job, &params).await
-            });
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // 2. Peer getdata in the publish-to-note window keeps the tx broadcast.
+    {
+        let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+        let (hex, tx) = spend_generated_coinbase(
+            &ctx,
+            1,
+            50_0000_0000 - 1_000,
+            ScriptBuf::from_bytes(vec![0x51]),
+        );
+        let txid = tx.compute_txid();
+        let ctx = Arc::new(ctx);
+        let mp = Arc::clone(&ctx.mempool);
+        mp.pause_before_unbroadcast_note
+            .store(true, Ordering::Release);
+        let params = RpcParams::positional(vec![json!(hex)]);
+        request_task_runtime().block_on(async move {
+            let ctx_job = Arc::clone(&ctx);
+            let job =
+                tokio::spawn(async move { sendrawtransaction_async(&ctx_job, &params).await });
+            let deadline = Instant::now() + Duration::from_secs(5);
             while !mp.contains(&txid) || !mp.unbroadcast_note_parked.load(Ordering::Acquire) {
                 assert!(
-                    std::time::Instant::now() < deadline,
+                    Instant::now() < deadline,
                     "sendraw did not park between publish and the note"
                 );
                 tokio::task::yield_now().await;
@@ -8552,66 +8220,7 @@ fn getdata_before_unbroadcast_note_stays_broadcast() {
                 "getdata before the note left the tx unbroadcast"
             );
         });
-}
-
-/// Same drop as `dropped_sendraw_still_notes_unbroadcast` for one package member.
-#[cfg(debug_assertions)]
-#[test]
-fn dropped_submitpackage_still_notes_unbroadcast() {
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let (hex, tx) = spend_generated_coinbase(
-        &ctx,
-        1,
-        50_0000_0000 - 1_000,
-        ScriptBuf::from_bytes(vec![0x51]),
-    );
-    let txid = tx.compute_txid();
-    let ctx = std::sync::Arc::new(ctx);
-    let mp = std::sync::Arc::clone(&ctx.mempool);
-    mp.pause_before_unbroadcast_note
-        .store(true, Ordering::Release);
-    let params = rbitcoin_rpc::methods::RpcParams::positional(vec![json!([hex])]);
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async move {
-            let ctx_job = std::sync::Arc::clone(&ctx);
-            let job = tokio::spawn(async move {
-                rbitcoin_rpc::methods::mempool::submitpackage_async(&ctx_job, &params).await
-            });
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !mp.contains(&txid) || !mp.unbroadcast_note_parked.load(Ordering::Acquire) {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "submitpackage did not park between publish and the note"
-                );
-                tokio::task::yield_now().await;
-            }
-            assert_eq!(mp.unbroadcast_count(), 0, "note ran before the drop");
-            job.abort();
-            let _ = job.await;
-            assert_eq!(
-                mp.unbroadcast_count(),
-                0,
-                "abort ran the note on the request"
-            );
-            assert!(
-                mp.unbroadcast_note_parked.load(Ordering::Acquire),
-                "abort cancelled the admit task"
-            );
-            mp.pause_before_unbroadcast_note
-                .store(false, Ordering::Release);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while mp.unbroadcast_count() == 0 {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "dropped submitpackage skipped the unbroadcast note"
-                );
-                tokio::task::yield_now().await;
-            }
-        });
+    }
 }
 
 /// Runs `method` until it parks right after committing `held`, a member it
@@ -8635,47 +8244,42 @@ fn sendraw_while_tentative(
     mp.pause_after_tentative_commit
         .store(true, Ordering::Release);
     let ctx = Arc::clone(ctx);
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async move {
-            let ctx_op = Arc::clone(&ctx);
-            let op = tokio::spawn(async move {
-                dispatch_tip_connect(&ctx_op, method, RpcParams::positional(params)).await
-            });
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !mp.contains(&held) || !mp.tentative_commit_parked.load(Ordering::Acquire) {
-                assert!(
-                    Instant::now() < deadline,
-                    "{method} did not park after committing the member"
-                );
-                tokio::task::yield_now().await;
-            }
-            let send = tokio::spawn(async move {
-                let params = RpcParams::positional(vec![json!(send_hex)]);
-                sendrawtransaction_async(&ctx, &params).await
-            });
-            while !send.is_finished() && mp.tentative_waiters() == 0 {
-                assert!(
-                    Instant::now() < deadline,
-                    "sendrawtransaction neither answered nor waited"
-                );
-                tokio::task::yield_now().await;
-            }
-            mp.pause_after_tentative_commit
-                .store(false, Ordering::Release);
-            while !op.is_finished() || !send.is_finished() {
-                assert!(
-                    Instant::now() < deadline,
-                    "{method} or sendrawtransaction did not finish after the release"
-                );
-                tokio::task::yield_now().await;
-            }
-            let _ = op.await.expect("join the parked call");
-            send.await.expect("join sendrawtransaction")
-        })
+    request_task_runtime().block_on(async move {
+        let ctx_op = Arc::clone(&ctx);
+        let op = tokio::spawn(async move {
+            dispatch_tip_connect(&ctx_op, method, RpcParams::positional(params)).await
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !mp.contains(&held) || !mp.tentative_commit_parked.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "{method} did not park after committing the member"
+            );
+            tokio::task::yield_now().await;
+        }
+        let send = tokio::spawn(async move {
+            let params = RpcParams::positional(vec![json!(send_hex)]);
+            sendrawtransaction_async(&ctx, &params).await
+        });
+        while !send.is_finished() && mp.tentative_waiters() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "sendrawtransaction neither answered nor waited"
+            );
+            tokio::task::yield_now().await;
+        }
+        mp.pause_after_tentative_commit
+            .store(false, Ordering::Release);
+        while !op.is_finished() || !send.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "{method} or sendrawtransaction did not finish after the release"
+            );
+            tokio::task::yield_now().await;
+        }
+        let _ = op.await.expect("join the parked call");
+        send.await.expect("join sendrawtransaction")
+    })
 }
 
 /// `OP_1 OP_EQUAL`: an output a spender of `2` fails only in its scripts.
@@ -8698,26 +8302,73 @@ fn zero_fee_parent(ctx: &RpcContext) -> (String, Transaction) {
     mature_coinbase_spend(ctx, 50_0000_0000, spk)
 }
 
-/// Core holds `cs_main` across `submitpackage`. A `sendrawtransaction` of
-/// a member sees the pool after the package. Here the child fails, the
-/// package takes the 0-fee parent back, and the parent alone is below the
-/// relay floor.
+/// `sendrawtransaction` racing with a tentative commit waits until the
+/// package or 1p1c pair finishes: (1) a failed package's 0-fee parent is
+/// rejected with `min relay fee not met`, (2) a paying spender rescues the
+/// held parent as 1p1c, and (3) a failed 1p1c pair's parent is rejected.
 #[test]
-fn sendraw_of_a_member_answers_after_the_failed_package() {
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let (parent_hex, parent) = zero_fee_parent(&ctx);
-    let bad_hex = script_failing_child(&parent, 50_000);
-    let ctx = Arc::new(ctx);
-    let sent = sendraw_while_tentative(
-        &ctx,
-        "submitpackage",
-        vec![json!([parent_hex.clone(), bad_hex])],
-        parent.compute_txid(),
-        parent_hex,
-    );
-    let err = sent.expect_err("the package took the parent back");
-    assert_eq!(err["message"], "min relay fee not met", "{err}");
-    assert!(!ctx.mempool.contains(&parent.compute_txid()));
+fn sendraw_during_tentative_commit_waits_for_package_or_pair() {
+    // 1. Member of a failed submitpackage sees the pool after rollback.
+    {
+        let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+        let (parent_hex, parent) = zero_fee_parent(&ctx);
+        let bad_hex = script_failing_child(&parent, 50_000);
+        let ctx = Arc::new(ctx);
+        let sent = sendraw_while_tentative(
+            &ctx,
+            "submitpackage",
+            vec![json!([parent_hex.clone(), bad_hex])],
+            parent.compute_txid(),
+            parent_hex,
+        );
+        let err = sent.expect_err("the package took the parent back");
+        assert_eq!(err["message"], "min relay fee not met", "{err}");
+        assert!(!ctx.mempool.contains(&parent.compute_txid()));
+    }
+
+    // 2. Spender of a held parent waits and rescues it from the extra pool as 1p1c.
+    {
+        let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+        let (parent_hex, parent) = zero_fee_parent(&ctx);
+        let bad_hex = script_failing_child(&parent, 50_000);
+        let mut spender = child_of(&parent, 50_000);
+        spender.input[0].witness =
+            bitcoin::Witness::from_slice(&[vec![0x01], one_equal_script().into_bytes()]);
+        let ctx = Arc::new(ctx);
+        let sent = sendraw_while_tentative(
+            &ctx,
+            "submitpackage",
+            vec![json!([parent_hex, bad_hex])],
+            parent.compute_txid(),
+            serialize_hex(&spender),
+        );
+        assert_eq!(
+            sent.expect("the spender pays for its parent"),
+            json!(spender.compute_txid().to_string())
+        );
+        assert!(ctx.mempool.contains(&spender.compute_txid()));
+        assert!(ctx.mempool.contains(&parent.compute_txid()));
+    }
+
+    // 3. Parent of a failed 1p1c pair sees the pool after rollback.
+    {
+        let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
+        let (parent_hex, parent) = zero_fee_parent(&ctx);
+        let alone = dispatch(&ctx, "sendrawtransaction", vec![json!(parent_hex)]).unwrap_err();
+        assert_eq!(alone["message"], "min relay fee not met", "{alone}");
+        let bad_hex = script_failing_child(&parent, 50_000);
+        let ctx = Arc::new(ctx);
+        let sent = sendraw_while_tentative(
+            &ctx,
+            "sendrawtransaction",
+            vec![json!(bad_hex)],
+            parent.compute_txid(),
+            parent_hex,
+        );
+        let err = sent.expect_err("the pair took the parent back");
+        assert_eq!(err["message"], "min relay fee not met", "{err}");
+        assert!(!ctx.mempool.contains(&parent.compute_txid()));
+    }
 }
 
 /// Core stamps an entry's height under the lock that admits it. A block
@@ -8777,45 +8428,11 @@ fn entry_height_is_the_commit_tip_across_a_block() {
         });
 }
 
-/// A package that fails takes back its parent and every spender of it. A
-/// `sendrawtransaction` of a spender that lands while the parent is held
-/// answers after the package: here the parent comes back from the extra
-/// pool as 1p1c, so both are in the pool.
-#[test]
-fn sendraw_of_a_spender_of_a_held_parent_answers_after_the_package() {
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let (parent_hex, parent) = zero_fee_parent(&ctx);
-    let bad_hex = script_failing_child(&parent, 50_000);
-    let mut spender = child_of(&parent, 50_000);
-    spender.input[0].witness =
-        bitcoin::Witness::from_slice(&[vec![0x01], one_equal_script().into_bytes()]);
-    let spender_hex =
-        rbitcoin_primitives::hex_encode(bitcoin::consensus::encode::serialize(&spender));
-    let ctx = Arc::new(ctx);
-    let sent = sendraw_while_tentative(
-        &ctx,
-        "submitpackage",
-        vec![json!([parent_hex, bad_hex])],
-        parent.compute_txid(),
-        spender_hex,
-    );
-    assert_eq!(
-        sent.expect("the spender pays for its parent"),
-        json!(spender.compute_txid().to_string())
-    );
-    let mp = &ctx.mempool;
-    assert!(mp.contains(&spender.compute_txid()));
-    assert!(mp.contains(&parent.compute_txid()));
-}
-
 /// A multi-tx `testmempoolaccept` keeps a `prioritisetransaction` delta
 /// set before the dry run.
 #[test]
 fn testmempoolaccept_package_keeps_a_fee_delta() {
     let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let hex = |tx: &Transaction| {
-        rbitcoin_primitives::hex_encode(bitcoin::consensus::encode::serialize(tx))
-    };
     let spk = || ScriptBuf::from_bytes(vec![0x51]);
     let (parent_hex, parent) = spend_generated_coinbase(&ctx, 1, 50_0000_0000 - 1_000, spk());
     let child = child_of(&parent, 1_000);
@@ -8829,7 +8446,7 @@ fn testmempoolaccept_package_keeps_a_fee_delta() {
     let rows = dispatch(
         &ctx,
         "testmempoolaccept",
-        vec![json!([parent_hex, hex(&child)])],
+        vec![json!([parent_hex, serialize_hex(&child)])],
     )
     .unwrap();
     assert_eq!(rows[1]["allowed"], true, "{rows}");
@@ -8850,7 +8467,7 @@ fn testmempoolaccept_package_keeps_a_fee_delta() {
     let max_rows = dispatch(
         &ctx,
         "testmempoolaccept",
-        vec![json!([parent_hex, hex(&child)])],
+        vec![json!([parent_hex, serialize_hex(&child)])],
     )
     .unwrap();
     assert_eq!(
@@ -8868,29 +8485,6 @@ fn testmempoolaccept_package_keeps_a_fee_delta() {
     assert_eq!(all[&child_id]["fee_delta"], json!(1_234), "{all}");
     assert_eq!(all[&child_id]["in_mempool"], json!(false), "{all}");
     assert!(!ctx.mempool.contains(&child.compute_txid()));
-}
-
-/// A local child completes a 0-fee parent from the extra pool as 1p1c. The
-/// parent is committed first and taken back when the child fails. A
-/// `sendrawtransaction` of the parent in that window answers after the pair.
-#[test]
-fn sendraw_of_a_1p1c_parent_answers_after_the_failed_pair() {
-    let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let (parent_hex, parent) = zero_fee_parent(&ctx);
-    let alone = dispatch(&ctx, "sendrawtransaction", vec![json!(parent_hex)]).unwrap_err();
-    assert_eq!(alone["message"], "min relay fee not met", "{alone}");
-    let bad_hex = script_failing_child(&parent, 50_000);
-    let ctx = Arc::new(ctx);
-    let sent = sendraw_while_tentative(
-        &ctx,
-        "sendrawtransaction",
-        vec![json!(bad_hex)],
-        parent.compute_txid(),
-        parent_hex,
-    );
-    let err = sent.expect_err("the pair took the parent back");
-    assert_eq!(err["message"], "min relay fee not met", "{err}");
-    assert!(!ctx.mempool.contains(&parent.compute_txid()));
 }
 
 /// HTTP `generatetoaddress`, `generatetodescriptor`, `generateblock`, and a
@@ -9234,111 +8828,107 @@ fn submitblock_relays_compact_before_connect() {
     );
 }
 
-/// The `cmpctblock` is already queued when the input reads start, as Core
-/// sends it from `AcceptBlock` before `ConnectBlock`.
+/// Compact-block relay ordering and unchecked-body guard: `cmpctblock` is
+/// queued before input reads start, while an unchecked orphan body whose
+/// parent connects mid-submit is neither announced nor cached invalid.
 #[cfg(debug_assertions)]
 #[test]
-fn submitblock_queues_compact_before_the_input_reads() {
-    let (mut ctx, _dir, hub) = ctx_from_mature_pad(300_000_000);
-    let tip = hub.tip_hash().unwrap();
-    let ((_asked_tx, asked_rx), _behind) = hb_submit_peers(&mut ctx, tip);
-    let asked = Arc::new(std::sync::Mutex::new(asked_rx));
-    let child = rbitcoin_consensus::mine_regtest_paying(
-        tip,
-        hub.tip_header().unwrap().time + 1,
-        hub.tip_height().unwrap() + 1,
-        ScriptBuf::from_bytes(vec![0x51]),
-        vec![op_true_spend(
-            Txid::from_byte_array([7; 32]),
-            bitcoin::Sequence::MAX,
-            1,
-        )],
-    );
-    let at_reads = Arc::new(std::sync::Mutex::new(None));
-    let (seen, rx) = (Arc::clone(&at_reads), Arc::clone(&asked));
-    during_next_submit_inputs(move |point| {
-        if point == SubmitInputsPoint::BeforeInputs {
-            *seen.lock().unwrap() = Some(hb_cmpct_of(&mut rx.lock().unwrap()));
-        }
-    });
-    let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(&child))]).unwrap();
-    assert_eq!(r, "bad-txns-inputs-missingorspent", "{r}");
-    assert_eq!(
-        at_reads.lock().unwrap().take(),
-        Some(vec![child.block_hash()]),
-        "queued before the input reads"
-    );
-}
-
-/// Core announces a block only once `CheckBlock` passed. When the block
-/// checks find no parent they run no body rule, not even the merkle root.
-/// If that parent connects before the relay pick, the unchecked body is not
-/// announced and its inputs are not read: the connect checks it. A body with
-/// a swapped tx then fails its merkle root, which leaves the hash unmarked,
-/// so the honest body still connects.
-#[cfg(debug_assertions)]
-#[test]
-fn submitblock_does_not_relay_a_body_no_rule_checked() {
-    let (mut ctx, _dir, hub) = ctx_from_mature_pad(300_000_000);
-    let op_true = ScriptBuf::from_bytes(vec![0x51]);
-    let (t0, h0) = (hub.tip_header().unwrap().time, hub.tip_height().unwrap());
-    let p1 = rbitcoin_consensus::mine_regtest_paying(
-        hub.tip_hash().unwrap(),
-        t0 + 1,
-        h0 + 1,
-        op_true.clone(),
-        vec![],
-    );
-    let p2 = rbitcoin_consensus::mine_regtest_paying(
-        p1.block_hash(),
-        t0 + 2,
-        h0 + 2,
-        op_true.clone(),
-        vec![],
-    );
-    let mature = hub.query.reconstruct_block_at_height(Height(1)).unwrap();
-    let honest = rbitcoin_consensus::mine_regtest_paying(
-        p2.block_hash(),
-        t0 + 3,
-        h0 + 3,
-        op_true,
-        vec![op_true_spend(
-            mature.txdata[0].compute_txid(),
-            bitcoin::Sequence::MAX,
-            1,
-        )],
-    );
-    // The same header over a tx that spends a coin nobody created.
-    let mut swapped = honest.clone();
-    swapped.txdata[1] = op_true_spend(Txid::from_byte_array([7; 32]), bitcoin::Sequence::MAX, 1);
-    let ((_asked_tx, mut asked_rx), _behind) = hb_submit_peers(&mut ctx, p2.block_hash());
-    // P2 is held with no header, as P1 is unknown.
-    hub.hold_body(Arc::new(p2.clone()), false);
-    let (chain, mut parents) = (Arc::clone(&hub), Some((p1, p2.clone())));
-    during_next_submit_inputs(move |point| {
-        if point == SubmitInputsPoint::AfterBlockChecks {
-            let (p1, p2) = parents.take().unwrap();
-            chain.accept_received_block(p1).unwrap();
-            if chain.tip_hash() != Some(p2.block_hash()) {
-                chain.accept_received_block(p2).unwrap();
+fn submitblock_compact_relay_ordering_and_unchecked_body_guard() {
+    // 1. cmpctblock is already queued when input reads begin.
+    {
+        let (mut ctx, _dir, hub) = ctx_from_mature_pad(300_000_000);
+        let tip = hub.tip_hash().unwrap();
+        let ((_asked_tx, asked_rx), _behind) = hb_submit_peers(&mut ctx, tip);
+        let asked = Arc::new(std::sync::Mutex::new(asked_rx));
+        let child = rbitcoin_consensus::mine_regtest_paying(
+            tip,
+            hub.tip_header().unwrap().time + 1,
+            hub.tip_height().unwrap() + 1,
+            ScriptBuf::from_bytes(vec![0x51]),
+            vec![op_true_spend(
+                Txid::from_byte_array([7; 32]),
+                bitcoin::Sequence::MAX,
+                1,
+            )],
+        );
+        let at_reads = Arc::new(std::sync::Mutex::new(None));
+        let (seen, rx) = (Arc::clone(&at_reads), Arc::clone(&asked));
+        during_next_submit_inputs(move |point| {
+            if point == SubmitInputsPoint::BeforeInputs {
+                *seen.lock().unwrap() = Some(hb_cmpct_of(&mut rx.lock().unwrap()));
             }
-        }
-    });
-    let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(&swapped))]).unwrap();
-    assert_eq!(
-        hub.tip_hash(),
-        Some(p2.block_hash()),
-        "the parent connected mid-submit"
-    );
-    assert_eq!(r, "bad-txnmrklroot", "{r}");
-    assert!(
-        hb_cmpct_of(&mut asked_rx).is_empty(),
-        "an unchecked body is not announced"
-    );
-    assert!(!hub.cache.has_servable(&honest.block_hash()));
-    let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(&honest))]).unwrap();
-    assert!(r.is_null(), "{r}");
-    assert_eq!(hub.tip_hash(), Some(honest.block_hash()));
+        });
+        let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(&child))]).unwrap();
+        assert_eq!(r, "bad-txns-inputs-missingorspent", "{r}");
+        assert_eq!(
+            at_reads.lock().unwrap().take(),
+            Some(vec![child.block_hash()]),
+            "queued before the input reads"
+        );
+    }
+
+    // 2. A body no rule checked (missing parent) is not announced even if its parent connects mid-submit.
+    {
+        let (mut ctx, _dir, hub) = ctx_from_mature_pad(300_000_000);
+        let op_true = ScriptBuf::from_bytes(vec![0x51]);
+        let (t0, h0) = (hub.tip_header().unwrap().time, hub.tip_height().unwrap());
+        let p1 = rbitcoin_consensus::mine_regtest_paying(
+            hub.tip_hash().unwrap(),
+            t0 + 1,
+            h0 + 1,
+            op_true.clone(),
+            vec![],
+        );
+        let p2 = rbitcoin_consensus::mine_regtest_paying(
+            p1.block_hash(),
+            t0 + 2,
+            h0 + 2,
+            op_true.clone(),
+            vec![],
+        );
+        let mature = hub.query.reconstruct_block_at_height(Height(1)).unwrap();
+        let honest = rbitcoin_consensus::mine_regtest_paying(
+            p2.block_hash(),
+            t0 + 3,
+            h0 + 3,
+            op_true,
+            vec![op_true_spend(
+                mature.txdata[0].compute_txid(),
+                bitcoin::Sequence::MAX,
+                1,
+            )],
+        );
+        let mut swapped = honest.clone();
+        swapped.txdata[1] =
+            op_true_spend(Txid::from_byte_array([7; 32]), bitcoin::Sequence::MAX, 1);
+        let ((_asked_tx, mut asked_rx), _behind) = hb_submit_peers(&mut ctx, p2.block_hash());
+        hub.hold_body(Arc::new(p2.clone()), false);
+        let (chain, mut parents) = (Arc::clone(&hub), Some((p1, p2.clone())));
+        during_next_submit_inputs(move |point| {
+            if point == SubmitInputsPoint::AfterBlockChecks {
+                let (p1, p2) = parents.take().unwrap();
+                chain.accept_received_block(p1).unwrap();
+                if chain.tip_hash() != Some(p2.block_hash()) {
+                    chain.accept_received_block(p2).unwrap();
+                }
+            }
+        });
+        let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(&swapped))]).unwrap();
+        assert_eq!(
+            hub.tip_hash(),
+            Some(p2.block_hash()),
+            "the parent connected mid-submit"
+        );
+        assert_eq!(r, "bad-txnmrklroot", "{r}");
+        assert!(
+            hb_cmpct_of(&mut asked_rx).is_empty(),
+            "an unchecked body is not announced"
+        );
+        assert!(!hub.cache.has_servable(&honest.block_hash()));
+        let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(&honest))]).unwrap();
+        assert!(r.is_null(), "{r}");
+        assert_eq!(hub.tip_hash(), Some(honest.block_hash()));
+    }
 }
 
 /// The server drops the request future when the client disconnects. A
@@ -9405,89 +8995,73 @@ fn submitblock_dropped_before_its_answer_releases_its_staged_owner() {
     });
 }
 
-/// With `--trust-peer`, an immature coinbase spend is a retryable reject, so
-/// the block is not marked invalid. The body the relay staged for
-/// `getblocktxn` still goes when the submit is answered.
+/// Retryable `--trust-peer` immature coinbase reject releases its staged body
+/// without caching invalid, and a competing sibling spend is `inconclusive`
+/// rather than a permanent `duplicate-invalid`.
 #[test]
-fn submitblock_retryable_reject_leaves_no_staged_body() {
-    let (mut ctx, _dir, hub) = ctx_from_mature_pad(300_000_000);
-    ctx.query.set_trust_peer(true);
-    let tip = hub.tip_hash().unwrap();
-    let ((_asked_tx, mut asked_rx), _behind) = hb_submit_peers(&mut ctx, tip);
-    let tip_block = hub
-        .query
-        .reconstruct_block_at_height(Height(hub.tip_height().unwrap()))
-        .unwrap();
-    let child = rbitcoin_consensus::mine_regtest_paying(
-        tip,
-        hub.tip_header().unwrap().time + 1,
-        hub.tip_height().unwrap() + 1,
-        ScriptBuf::from_bytes(vec![0x51]),
-        vec![op_true_spend(
-            tip_block.txdata[0].compute_txid(),
-            bitcoin::Sequence::MAX,
-            1,
-        )],
-    );
-    let hash = child.block_hash();
-    let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(&child))]).unwrap();
-    assert_eq!(r, "bad-txns-premature-spend-of-coinbase", "{r}");
-    assert!(!hub.is_block_invalid(&hash), "retryable");
-    assert_eq!(hb_cmpct_of(&mut asked_rx), vec![hash]);
-    assert!(
-        !hub.cache.has_servable(&hash),
-        "no staged body outlives the answer"
-    );
-}
+fn submitblock_retryable_and_sibling_spend_not_cached_invalid() {
+    // 1. --trust-peer immature coinbase spend: retryable, staged body released.
+    {
+        let (mut ctx, _dir, hub) = ctx_from_mature_pad(300_000_000);
+        ctx.query.set_trust_peer(true);
+        let tip = hub.tip_hash().unwrap();
+        let ((_asked_tx, mut asked_rx), _behind) = hb_submit_peers(&mut ctx, tip);
+        let tip_block = hub
+            .query
+            .reconstruct_block_at_height(Height(hub.tip_height().unwrap()))
+            .unwrap();
+        let child = rbitcoin_consensus::mine_regtest_paying(
+            tip,
+            hub.tip_header().unwrap().time + 1,
+            hub.tip_height().unwrap() + 1,
+            ScriptBuf::from_bytes(vec![0x51]),
+            vec![op_true_spend(
+                tip_block.txdata[0].compute_txid(),
+                bitcoin::Sequence::MAX,
+                1,
+            )],
+        );
+        let hash = child.block_hash();
+        let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(&child))]).unwrap();
+        assert_eq!(r, "bad-txns-premature-spend-of-coinbase", "{r}");
+        assert!(!hub.is_block_invalid(&hash), "retryable");
+        assert_eq!(hb_cmpct_of(&mut asked_rx), vec![hash]);
+        assert!(
+            !hub.cache.has_servable(&hash),
+            "no staged body outlives the answer"
+        );
+    }
 
-/// A sibling that spends the coin the current tip also spent is a competing
-/// block, not a permanent `duplicate-invalid`.
-#[test]
-fn submitblock_sibling_spend_is_not_cached_invalid() {
-    use rbitcoin_primitives::Height;
-
-    let (ctx, _dir, hub) = ctx_from_mature_pad(300_000_000);
-    let op_true = ScriptBuf::from_bytes(vec![0x51]);
-    let mature = hub.query.reconstruct_block_at_height(Height(1)).unwrap();
-    let spend = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![bitcoin::TxIn {
-            previous_output: bitcoin::OutPoint {
-                txid: mature.txdata[0].compute_txid(),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: bitcoin::Sequence::MAX,
-            witness: bitcoin::Witness::new(),
-        }],
-        output: vec![bitcoin::TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: op_true.clone(),
-        }],
-    };
-    let parent = hub.tip_hash().unwrap();
-    let t0 = hub.tip_header().unwrap().time;
-    let height = hub.tip_height().unwrap() + 1;
-    let b2 = rbitcoin_consensus::mine_regtest_paying(
-        parent,
-        t0 + 1,
-        height,
-        op_true.clone(),
-        vec![spend.clone()],
-    );
-    let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(&b2))]).unwrap();
-    assert!(r.is_null(), "{r}");
-    let sibling =
-        rbitcoin_consensus::mine_regtest_paying(parent, t0 + 2, height, op_true, vec![spend]);
-    let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(&sibling))]).unwrap();
-    assert_eq!(r, "inconclusive", "{r}");
-    assert!(
-        !hub.is_block_invalid(&sibling.block_hash()),
-        "a competing spend must stay submittable"
-    );
-    let again = dispatch(&ctx, "submitblock", vec![json!(block_hex(&sibling))]).unwrap();
-    assert_ne!(again, "duplicate-invalid", "{again}");
+    // 2. Sibling spending the same coin as current tip stays inconclusive, not duplicate-invalid.
+    {
+        let (ctx, _dir, hub) = ctx_from_mature_pad(300_000_000);
+        let op_true = ScriptBuf::from_bytes(vec![0x51]);
+        let mature = hub.query.reconstruct_block_at_height(Height(1)).unwrap();
+        let spend = op_true_spend(mature.txdata[0].compute_txid(), bitcoin::Sequence::MAX, 1);
+        let parent = hub.tip_hash().unwrap();
+        let t0 = hub.tip_header().unwrap().time;
+        let height = hub.tip_height().unwrap() + 1;
+        let b2 = rbitcoin_consensus::mine_regtest_paying(
+            parent,
+            t0 + 1,
+            height,
+            op_true.clone(),
+            vec![spend.clone()],
+        );
+        assert!(dispatch(&ctx, "submitblock", vec![json!(block_hex(&b2))])
+            .unwrap()
+            .is_null());
+        let sibling =
+            rbitcoin_consensus::mine_regtest_paying(parent, t0 + 2, height, op_true, vec![spend]);
+        let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(&sibling))]).unwrap();
+        assert_eq!(r, "inconclusive", "{r}");
+        assert!(
+            !hub.is_block_invalid(&sibling.block_hash()),
+            "a competing spend must stay submittable"
+        );
+        let again = dispatch(&ctx, "submitblock", vec![json!(block_hex(&sibling))]).unwrap();
+        assert_ne!(again, "duplicate-invalid", "{again}");
+    }
 }
 
 /// A side-branch child may spend an output its held parent created. Core
@@ -9741,55 +9315,6 @@ fn submitblock_adds_the_witness_reserved_value_once_segwit_is_active() {
     );
     assert_eq!(coinbase_witness(6), vec![vec![0u8; 32]]);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A store fault reading the parent header is not `prev-blk-not-found`,
-/// and on the tip-extend path it is not a reject reason that gets cached.
-#[test]
-fn submitblock_prev_header_read_fault_is_rpc_error() {
-    let (ctx, dir, hub) = ctx_regtest_hub();
-    let op_true = ScriptBuf::from_bytes(vec![0x51]);
-    let mine_on = |prev: BlockHash, height: u32, time: u32| {
-        rbitcoin_consensus::mine_regtest_paying(prev, time, height, op_true.clone(), vec![])
-    };
-    let t0 = hub.tip_header().unwrap().time;
-    let b1 = mine_on(hub.tip_hash().unwrap(), 1, t0 + 1);
-    let b2 = mine_on(b1.block_hash(), 2, t0 + 2);
-    for b in [&b1, &b2] {
-        let r = dispatch(&ctx, "submitblock", vec![json!(block_hex(b))]).unwrap();
-        assert!(r.is_null(), "{r}");
-    }
-    let s2 = mine_on(b1.block_hash(), 2, t0 + 3);
-    let b3 = mine_on(b2.block_hash(), 3, t0 + 4);
-    let body = walk_for(&dir.join("store"), "header.body").expect("header.body");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(body)
-        .unwrap()
-        .set_len(0)
-        .unwrap();
-
-    let e = dispatch(&ctx, "submitblock", vec![json!(block_hex(&s2))])
-        .expect_err("a parent header read fault is an RPC error");
-    assert_eq!(e["code"], ERR_VERIFY_ERROR, "{e}");
-    assert!(
-        e["message"]
-            .as_str()
-            .unwrap_or_default()
-            .starts_with("store: "),
-        "{e}"
-    );
-    assert!(!hub.is_block_invalid(&s2.block_hash()));
-
-    for attempt in 0..2 {
-        let e = dispatch(&ctx, "submitblock", vec![json!(block_hex(&b3))])
-            .expect_err("a tip header read fault is an RPC error");
-        assert_eq!(e["code"], ERR_VERIFY_ERROR, "attempt {attempt}: {e}");
-        assert!(
-            !hub.is_block_invalid(&b3.block_hash()),
-            "attempt {attempt}: a tip header read fault is not a block verdict"
-        );
-    }
 }
 
 /// A shared handle on `src` with a different network tag.
