@@ -427,46 +427,92 @@ fn record_fee_sample(hub: &MempoolHub, height: u32, rate_sat_kvb: u64) {
         .insert(height, block, None);
 }
 
-#[test]
-fn tip_script_pres_skips_only_matching_wtxid() {
-    use rbitcoin_mempool::TxEntry;
-    let dir = tmp();
-    let mdir = tmp();
-    let q = Query::open_or_create_tiny(&dir).unwrap();
-    let hub = MempoolHub::open(&mdir, Arc::new(q)).unwrap();
-    let mut good = Transaction {
+fn stub_tx(prev_byte: u8, vout: u32, witness: Witness, value_sat: u64) -> Transaction {
+    Transaction {
         version: Version::TWO,
         lock_time: LockTime::ZERO,
         input: vec![TxIn {
             previous_output: OutPoint {
-                txid: Txid::from_byte_array([9u8; 32]),
+                txid: Txid::from_byte_array([prev_byte; 32]),
+                vout,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness,
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(value_sat),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    }
+}
+
+fn bad_annex_child(parent_id: Txid, spk: ScriptBuf) -> Transaction {
+    let mut child = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: parent_id,
                 vout: 0,
             },
             script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::from_slice(&[vec![0x01]]),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
         }],
         output: vec![TxOut {
-            value: Amount::from_sat(1000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            value: Amount::from_sat(1_000),
+            script_pubkey: spk,
         }],
     };
+    child.input[0].witness = Witness::from_slice(&[vec![0x01], vec![0x50, 0x01]]);
+    child
+}
+
+fn fat_anchor_script() -> ScriptBuf {
+    let mut fat = Vec::with_capacity(5_000);
+    for _ in 0..9 {
+        fat.push(0x4d);
+        fat.extend_from_slice(&520u16.to_le_bytes());
+        fat.extend(std::iter::repeat_n(0u8, 520));
+        fat.push(0x75);
+    }
+    fat.push(0x51);
+    ScriptBuf::from_bytes(fat)
+}
+
+fn open_relay_hub(q: Arc<Query>) -> (std::path::PathBuf, Arc<MempoolHub>) {
+    let dir = tmp();
+    let hub = MempoolHub::open(&dir, q).unwrap();
+    hub.set_relay_enabled(true);
+    (dir, hub)
+}
+
+fn stub_entry(tx: &Transaction) -> rbitcoin_mempool::TxEntry {
+    rbitcoin_mempool::TxEntry {
+        txid: tx.compute_txid(),
+        wtxid: tx.compute_wtxid(),
+        fee_sat: 1,
+        weight: tx.weight().to_wu(),
+        sigop_cost: 0,
+        slot: 0,
+        seq: 0,
+        height: 0,
+        parents: BTreeSet::new(),
+        children: BTreeSet::new(),
+    }
+}
+
+#[test]
+fn tip_script_pres_matching_wtxid_and_legacy_skip() {
+    let dir = tmp();
+    let mdir = tmp();
+    let q = Arc::new(Query::open_or_create_tiny(&dir).unwrap());
+    let hub = MempoolHub::open(&mdir, Arc::clone(&q)).unwrap();
+    let mut good = stub_tx(9, 0, Witness::from_slice(&[vec![0x01]]), 1000);
+    good.input[0].sequence = Sequence::MAX;
     let txid = good.compute_txid();
-    hub.lock_write().graph.insert(
-        TxEntry {
-            txid,
-            wtxid: good.compute_wtxid(),
-            fee_sat: 1,
-            weight: good.weight().to_wu(),
-            sigop_cost: 0,
-            slot: 0,
-            seq: 0,
-            height: 0,
-            parents: BTreeSet::new(),
-            children: BTreeSet::new(),
-        },
-        &good,
-    );
+    hub.lock_write().graph.insert(stub_entry(&good), &good);
     let id = txid.to_byte_array();
     let (_, skip_good) = hub.tip_script_pres(std::slice::from_ref(&good));
     assert!(skip_good.contains(&id), "same witness is preverified");
@@ -477,74 +523,27 @@ fn tip_script_pres_skips_only_matching_wtxid() {
         !skip_bad.contains(&id),
         "different witness must not skip scripts"
     );
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&mdir);
-}
 
-#[test]
-fn tip_script_pres_leaves_a_legacy_tx_on_connect() {
-    use rbitcoin_mempool::TxEntry;
-    let dir = tmp();
-    let mdir = tmp();
-    let q = Query::open_or_create_tiny(&dir).unwrap();
-    let hub = MempoolHub::open(&mdir, Arc::new(q)).unwrap();
-    let live = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: Txid::from_byte_array([3u8; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::from_slice(&[vec![0x01]]),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    hub.lock_write().graph.insert(
-        TxEntry {
-            txid: live.compute_txid(),
-            wtxid: live.compute_wtxid(),
-            fee_sat: 1,
-            weight: live.weight().to_wu(),
-            sigop_cost: 0,
-            slot: 0,
-            seq: 0,
-            height: 0,
-            parents: BTreeSet::new(),
-            children: BTreeSet::new(),
-        },
-        &live,
-    );
-    let legacy = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: Txid::from_byte_array([4u8; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::from_bytes(vec![0x51]),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(500),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    let (pres, skip) = hub.tip_script_pres(std::slice::from_ref(&legacy));
+    let dir2 = tmp();
+    let mdir2 = tmp();
+    let q2 = Query::open_or_create_tiny(&dir2).unwrap();
+    let hub2 = MempoolHub::open(&mdir2, Arc::new(q2)).unwrap();
+    let mut live = stub_tx(3, 0, Witness::from_slice(&[vec![0x01]]), 1000);
+    live.input[0].sequence = Sequence::MAX;
+    hub2.lock_write().graph.insert(stub_entry(&live), &live);
+    let mut legacy = stub_tx(4, 0, Witness::new(), 500);
+    legacy.input[0].sequence = Sequence::MAX;
+    legacy.input[0].script_sig = ScriptBuf::from_bytes(vec![0x51]);
+    let (pres, skip) = hub2.tip_script_pres(std::slice::from_ref(&legacy));
     assert!(skip.is_empty());
     assert!(
         pres[0].sha_prevouts().is_none(),
         "a legacy tx must not start the sighash engines"
     );
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
     let _ = std::fs::remove_dir_all(&mdir);
+    let _ = std::fs::remove_dir_all(&mdir2);
 }
 
 /// Spend `prev` to one OP_TRUE output of `value`.
@@ -579,13 +578,14 @@ pub(crate) fn spend_true(cb: Txid, fee: u64, spk: ScriptBuf) -> Transaction {
     }
 }
 
-/// `RecentConfirmed` FIFO cap eviction and `MempoolShIndex` overwrite/miss edges.
+/// `announce_lists_spent_created_and_freed_outpoints` and `recent_confirmed` /
+/// `MempoolShIndex` edge invariants in one setup.
 #[test]
-fn recent_confirmed_cap_and_sh_index_edges() {
+fn announce_outpoints_recent_confirmed_cap_and_sh_index_edges() {
     let mut r = RecentConfirmed::new();
     let spk = ScriptBuf::from_bytes(vec![0x51]);
     let a = spend_true(Txid::from_byte_array([1u8; 32]), 1, spk.clone());
-    let b = spend_true(Txid::from_byte_array([2u8; 32]), 1, spk);
+    let b = spend_true(Txid::from_byte_array([2u8; 32]), 1, spk.clone());
     r.note_block_capped(std::slice::from_ref(&a), 1);
     r.note_block_capped(std::slice::from_ref(&b), 1);
     assert!(!r.contains_txid(&a.compute_txid()));
@@ -603,6 +603,41 @@ fn recent_confirmed_cap_and_sh_index_edges() {
     idx.remove(&t);
     assert_eq!(idx.txs_for(&sh).count(), 0);
     assert!(idx.txs_for(&[3u8; 32]).next().is_none());
+
+    let (_store, q, cbs) = pad_cbs(12);
+    let (mp, hub) = open_relay_hub(q);
+    let mut rx = hub.subscribe_announces();
+    let kept = OutPoint::new(cbs[4], 0);
+    let freed = OutPoint::new(cbs[5], 0);
+    let input = |previous_output| TxIn {
+        previous_output,
+        script_sig: ScriptBuf::new(),
+        sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+        witness: Witness::new(),
+    };
+    let victim = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![input(kept), input(freed)],
+        output: vec![TxOut {
+            value: Amount::from_sat(100_0000_0000 - 1_000),
+            script_pubkey: spk.clone(),
+        }],
+    };
+    hub.admit(&victim).expect("accept victim");
+    let victim_out = OutPoint::new(victim.compute_txid(), 0);
+    let listed: BTreeSet<OutPoint> = rx.try_recv().unwrap().outpoints.iter().copied().collect();
+    assert_eq!(listed, BTreeSet::from([kept, freed, victim_out]));
+
+    let replacement = spend_true(cbs[4], 20_000, spk);
+    assert_eq!(
+        hub.admit(&replacement).unwrap().replaced,
+        vec![victim.compute_txid()]
+    );
+    let created = OutPoint::new(replacement.compute_txid(), 0);
+    let listed: BTreeSet<OutPoint> = rx.try_recv().unwrap().outpoints.iter().copied().collect();
+    assert_eq!(listed, BTreeSet::from([kept, freed, victim_out, created]));
+    let _ = std::fs::remove_dir_all(&mp);
 }
 
 /// `reorg_reaccept` makes txs servable with sigop-adjusted weight, and
@@ -1113,55 +1148,6 @@ fn scripthash_reopen_drops_parent_then_child() {
     assert!(!hub.scripthash_mempool(&sh).is_empty());
     assert!(hub.remove_for_block(&[child.compute_txid()]) >= 1);
     assert!(hub.scripthash_mempool(&sh).is_empty());
-    let _ = std::fs::remove_dir_all(&mp);
-}
-
-/// The announce names the outpoints an accept spends and creates, and for a
-/// replacement also the ones its victims spent, which it frees, and created.
-#[test]
-fn announce_lists_spent_created_and_freed_outpoints() {
-    let (_store, q, cbs) = pad_cbs(12);
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let mut rx = hub.subscribe_announces();
-    let kept = OutPoint {
-        txid: cbs[4],
-        vout: 0,
-    };
-    let freed = OutPoint {
-        txid: cbs[5],
-        vout: 0,
-    };
-    let input = |previous_output| TxIn {
-        previous_output,
-        script_sig: ScriptBuf::new(),
-        sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-        witness: Witness::new(),
-    };
-    let victim = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![input(kept), input(freed)],
-        output: vec![TxOut {
-            value: Amount::from_sat(100_0000_0000 - 1_000),
-            script_pubkey: spk.clone(),
-        }],
-    };
-    hub.admit(&victim).expect("accept victim");
-    let ann = rx.try_recv().expect("victim announce");
-    let listed: BTreeSet<OutPoint> = ann.outpoints.iter().copied().collect();
-    let victim_out = OutPoint::new(victim.compute_txid(), 0);
-    assert_eq!(listed, BTreeSet::from([kept, freed, victim_out]));
-
-    let replacement = spend_true(cbs[4], 20_000, spk);
-    let r = hub.admit(&replacement).expect("accept replacement");
-    assert_eq!(r.replaced, vec![victim.compute_txid()]);
-    let ann = rx.try_recv().expect("replacement announce");
-    let listed: BTreeSet<OutPoint> = ann.outpoints.iter().copied().collect();
-    let created = OutPoint::new(replacement.compute_txid(), 0);
-    assert_eq!(listed, BTreeSet::from([kept, freed, victim_out, created]));
     let _ = std::fs::remove_dir_all(&mp);
 }
 
@@ -1708,72 +1694,88 @@ fn feerate_diagram_is_cumulative_in_core_chunk_order() {
     let _ = std::fs::remove_dir_all(&mp);
 }
 
+/// Over-standard sigops (still within block limit) fit a block template, and
+/// `chain_create_fks` skips unconfirmed mempool parents unless known confirmed.
 #[test]
-fn over_standard_sigops_still_fit_a_block() {
+fn over_standard_sigops_and_chain_create_fks_mempool_parent() {
     let (_store, q, cbs) = pad_cbs(12);
-    // 4001 legacy CHECKSIG × 4 = 16004: over Core's standard cap, under
-    // the block limit, so Libre policy admits it.
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let tx = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: cbs[11],
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 100_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0xac; 4_001]),
-        }],
-    };
-    hub.admit(&tx).expect("16004 sigop cost fits a block");
+    let (mp, hub) = open_relay_hub(q);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+
+    // 1. 4001 legacy CHECKSIG x 4 = 16004 sigops fits a block template.
+    let sigop_tx = spend_true(cbs[11], 100_000, ScriptBuf::from_bytes(vec![0xac; 4_001]));
+    hub.admit(&sigop_tx).expect("16004 sigop cost fits a block");
     let picked = hub.select_block_template(hub.template_budget(0));
     assert_eq!(picked.len(), 1);
-    assert_eq!(*picked[0].0, tx);
+    assert_eq!(*picked[0].0, sigop_tx);
     assert_eq!(
         (picked[0].1.fee_sat, picked[0].1.sigop_cost),
         (100_000, 16_004)
     );
+
+    // 2. Unconfirmed mempool parent skipped unless resident; confirmed coinbase included.
+    let parent = spend_true(cbs[0], 10_000, spk.clone());
+    hub.admit(&parent).expect("parent");
+    let child = spend_vout(OutPoint::new(parent.compute_txid(), 0), 49_9980_0000);
+    hub.admit(&child).expect("child");
+    let g = hub.lock_read();
+    let empty = HashSet::new();
+    let (op_fk, missing) = hub
+        .chain_create_fks(&g, &[child.compute_txid()], &empty)
+        .expect("create fks");
+    let parent_op = child.input[0].previous_output;
+    assert!(!op_fk.contains_key(&parent_op) && !missing.contains(&parent_op));
+    let mut resident = HashSet::new();
+    resident.insert(parent.compute_txid());
+    let (_op_fk, missing) = hub
+        .chain_create_fks(&g, &[child.compute_txid()], &resident)
+        .expect("resident parent");
+    assert!(missing.contains(&parent_op));
+    drop(g);
+
+    let chain_spend = spend_true(cbs[1], 10_000, spk);
+    hub.admit(&chain_spend).expect("chain spend");
+    let g = hub.lock_read();
+    let (op_fk, missing) = hub
+        .chain_create_fks(&g, &[chain_spend.compute_txid()], &empty)
+        .expect("chain create");
+    assert!(op_fk.contains_key(&chain_spend.input[0].previous_output) && missing.is_empty());
     let _ = std::fs::remove_dir_all(&mp);
 }
 
-/// A Class C coinbase read that errors is not "not a coinbase". The
-/// genesis coinbase is not a coin, including when that read succeeds.
-/// `Ok(false)` on height 0 is not a non-coinbase coin.
+/// Class C coinbase read errors, height-0 genesis coinbase handling, and
+/// resolved-prevout re-reads after block disconnect and connect.
 #[test]
-fn coinbase_table_error_makes_the_prevout_unavailable() {
-    use rbitcoin_consensus::{ChainParams, Milestone};
+fn coinbase_read_and_resolved_prevout_tip_changes() {
+    use rbitcoin_consensus::{mine_regtest_paying, ChainParams, Milestone};
     use rbitcoin_mempool::{ChainPrevout, UtxoProvider};
     use rbitcoin_primitives::Height;
     use rbitcoin_query::accept_and_connect_block;
 
+    // 1. Coinbase table error, height-0 flag=false, unset vs named genesis coinbase.
     let dir = tmp();
     let q = Query::open_or_create_tiny(&dir).unwrap();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+    let accept = |q: &Query, height: u32, block: &bitcoin::Block| {
+        accept_and_connect_block(q, &params, Height(height), block, Milestone::NONE).unwrap();
+    };
+    accept(&q, 0, &genesis);
     let op = OutPoint {
         txid: genesis.txdata[0].compute_txid(),
         vout: 0,
     };
     let provider = QueryUtxoProvider::new(&q);
     provider.coinbase_read.store(3, Ordering::Relaxed);
-    assert!(
-        matches!(provider.chain_prevout(&op), ChainPrevout::KnownUnavailable),
-        "a failed Class C coinbase read must not admit the coin"
-    );
+    assert!(matches!(
+        provider.chain_prevout(&op),
+        ChainPrevout::KnownUnavailable
+    ));
     provider.coinbase_read.store(1, Ordering::Relaxed);
-    assert!(
-        matches!(provider.chain_prevout(&op), ChainPrevout::KnownUnavailable),
-        "height 0 is the genesis coinbase; a false Class C flag does not admit a non-coinbase coin"
-    );
+    assert!(matches!(
+        provider.chain_prevout(&op),
+        ChainPrevout::KnownUnavailable
+    ));
     provider.coinbase_read.store(0, Ordering::Relaxed);
     match provider.chain_prevout(&op) {
         ChainPrevout::Unspent(coin) => assert!(coin.is_coinbase, "genesis is the coinbase"),
@@ -1781,77 +1783,49 @@ fn coinbase_table_error_makes_the_prevout_unavailable() {
         ChainPrevout::Unknown => panic!("genesis coinbase is a known create"),
     }
     q.set_genesis_coinbase_txid(genesis.txdata[0].compute_txid().to_byte_array());
-    assert!(
-        matches!(provider.chain_prevout(&op), ChainPrevout::KnownUnavailable),
-        "the named network genesis coinbase is not a coin"
-    );
-    let _ = std::fs::remove_dir_all(dir);
-}
+    assert!(matches!(
+        provider.chain_prevout(&op),
+        ChainPrevout::KnownUnavailable
+    ));
 
-/// The provider resolved a lone create, then its block disconnected. One
-/// fresh lookup finds no connected row, so the parent is missing.
-#[test]
-fn resolved_prevout_is_unavailable_after_its_block_disconnects() {
-    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("prevout-disconnect");
-    let params = rbitcoin_consensus::ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    let accept = |height, block: &bitcoin::Block| {
-        rbitcoin_query::accept_and_connect_block(
-            &q,
-            &params,
-            Height(height),
-            block,
-            rbitcoin_consensus::Milestone::NONE,
-        )
-        .unwrap();
-    };
-    accept(0, &genesis);
-    let block = rbitcoin_consensus::mine_regtest_paying(
+    // 2. Resolved prevout becomes Unknown after its block disconnects.
+    let op_true = ScriptBuf::from_bytes(vec![0x51]);
+    let b1 = mine_regtest_paying(
         genesis.block_hash(),
         genesis.header.time + 600,
         1,
-        ScriptBuf::from_bytes(vec![0x51]),
+        op_true.clone(),
         vec![],
     );
-    accept(1, &block);
-    let op = OutPoint::new(block.txdata[0].compute_txid(), 0);
+    accept(&q, 1, &b1);
+    let b1_op = OutPoint::new(b1.txdata[0].compute_txid(), 0);
     let resolved = q
-        .connected_tx_outputs_at(&op.txid.to_byte_array(), &[op.vout])
+        .connected_tx_outputs_at(&b1_op.txid.to_byte_array(), &[b1_op.vout])
         .unwrap()
         .expect("connected output");
     let tip = q.tip_height().unwrap().0;
-
     q.disconnect_tip().unwrap();
-
     let _ = q.store().sample_reset_tip_txid_lookups();
-    let result = QueryUtxoProvider::new(&q).chain_prevout_from_resolved(&op, resolved, tip);
+    let result = QueryUtxoProvider::new(&q).chain_prevout_from_resolved(&b1_op, resolved, tip);
     assert!(matches!(result, ChainPrevout::Unknown), "got {result:?}");
     assert_eq!(q.store().sample_reset_tip_txid_lookups(), 1);
-}
+    let _ = std::fs::remove_dir_all(dir);
 
-/// A block connects after the provider resolved the parent. The read is
-/// taken again at the new tip: an empty block leaves the coin unspent, and
-/// a block that spends it makes it unavailable.
-#[test]
-fn resolved_prevout_is_read_again_after_a_block_connects() {
-    use rbitcoin_consensus::{mine_regtest_paying, ChainParams, Milestone};
-
-    let (store, q, cbs) = copy_maturity_pad(3);
-    let params = ChainParams::regtest();
-    let op_true = ScriptBuf::from_bytes(vec![0x51]);
-    let op = OutPoint::new(cbs[0], 0);
-    let provider = QueryUtxoProvider::new(&q);
+    // 3. Resolved prevout stays Unspent after empty connect, KnownUnavailable after spend.
+    let (store, q2, cbs) = copy_maturity_pad(3);
+    let op2 = OutPoint::new(cbs[0], 0);
+    let provider2 = QueryUtxoProvider::new(&q2);
     let capture = || {
-        let resolved = q
-            .connected_tx_outputs_at(&op.txid.to_byte_array(), &[op.vout])
+        let res = q2
+            .connected_tx_outputs_at(&op2.txid.to_byte_array(), &[op2.vout])
             .unwrap()
             .expect("connected output");
-        (resolved, q.tip_height().unwrap().0)
+        (res, q2.tip_height().unwrap().0)
     };
     let connect = |txs: Vec<Transaction>| {
-        let fk = q.tip_header_fk().unwrap().expect("tip header");
-        let rec = q.get_header(fk).unwrap();
-        let height = q.tip_height().unwrap().0 + 1;
+        let fk = q2.tip_header_fk().unwrap().expect("tip header");
+        let rec = q2.get_header(fk).unwrap();
+        let height = q2.tip_height().unwrap().0 + 1;
         let b = mine_regtest_paying(
             bitcoin::BlockHash::from_byte_array(rec.hash),
             rec.timestamp + 600,
@@ -1859,29 +1833,26 @@ fn resolved_prevout_is_read_again_after_a_block_connects() {
             op_true.clone(),
             txs,
         );
-        rbitcoin_query::accept_and_connect_block(&q, &params, Height(height), &b, Milestone::NONE)
-            .unwrap();
+        accept(&q2, height, &b);
     };
-
     let (resolved, tip) = capture();
     connect(vec![]);
-    let _ = q.store().sample_reset_tip_txid_lookups();
-    let result = provider.chain_prevout_from_resolved(&op, resolved, tip);
-    let ChainPrevout::Unspent(coin) = result else {
-        panic!("got {result:?}");
+    let _ = q2.store().sample_reset_tip_txid_lookups();
+    let ChainPrevout::Unspent(coin) = provider2.chain_prevout_from_resolved(&op2, resolved, tip)
+    else {
+        panic!("expected unspent coin");
     };
     assert_eq!(coin.create_height, 1);
-    assert_eq!(q.store().sample_reset_tip_txid_lookups(), 1);
+    assert_eq!(q2.store().sample_reset_tip_txid_lookups(), 1);
 
     let (resolved, tip) = capture();
-    connect(vec![spend_true(op.txid, 1_000, op_true.clone())]);
-    let _ = q.store().sample_reset_tip_txid_lookups();
-    let result = provider.chain_prevout_from_resolved(&op, resolved, tip);
-    assert!(
-        matches!(result, ChainPrevout::KnownUnavailable),
-        "got {result:?}"
-    );
-    assert_eq!(q.store().sample_reset_tip_txid_lookups(), 1);
+    connect(vec![spend_true(op2.txid, 1_000, op_true.clone())]);
+    let _ = q2.store().sample_reset_tip_txid_lookups();
+    assert!(matches!(
+        provider2.chain_prevout_from_resolved(&op2, resolved, tip),
+        ChainPrevout::KnownUnavailable
+    ));
+    assert_eq!(q2.store().sample_reset_tip_txid_lookups(), 1);
     let _ = std::fs::remove_dir_all(&store);
 }
 
@@ -2321,15 +2292,15 @@ fn commit_refuses_a_coin_spent_during_script_check() {
     let _ = std::fs::remove_dir_all(&mp);
 }
 
-/// Package member 0 can evict X and member 1 can then fail. X leaves the
-/// relay maps with that rollback, and a prioritisation delta stays.
+/// Package rollback and 1p1c rollback unindex slot evictions while keeping
+/// prioritisation deltas; failed package child also restores replaced RBF victims.
 #[test]
-fn package_rollback_unindexes_slot_eviction_and_keeps_delta() {
+fn package_and_onep_rollback_unindex_slot_eviction_and_restore_rbf() {
     let (_store, q, cbs) = pad_cbs(3);
-    let dir = tmp();
     let spk = ScriptBuf::from_bytes(vec![0x51]);
-    let hub = MempoolHub::open(&dir, q).unwrap();
-    hub.set_relay_enabled(true);
+
+    // 1. Package rollback unindexes slot eviction and preserves fee delta.
+    let (dir, hub) = open_relay_hub(Arc::clone(&q));
     hub.note_mock_now(10);
     let victim = spend_true(cbs[0], 1_000, spk.clone());
     let victim_id = victim.compute_txid();
@@ -2338,85 +2309,55 @@ fn package_rollback_unindexes_slot_eviction_and_keeps_delta() {
     rbitcoin_mempool::testutil::pin_full_slot_table(&mut hub.lock_write().store);
     let parent = spend_true(cbs[1], 50_000, spk.clone());
     let parent_id = parent.compute_txid();
-    let mut bad_child = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: parent_id,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1_000),
-            script_pubkey: spk,
-        }],
-    };
-    bad_child.input[0].witness = Witness::from_slice(&[vec![0x01], vec![0x50, 0x01]]);
     let err = hub
-        .accept_package(&[parent, bad_child])
+        .accept_package(&[parent, bad_annex_child(parent_id, spk.clone())])
         .expect_err("annex child rolls the package back");
     assert!(matches!(err, AcceptError::Policy("libre annex")), "{err}");
     assert!(!hub.contains(&parent_id));
     assert!(!hub.contains(&victim_id));
-    assert!(
-        !hub.sh_index.lock().unwrap().by_tx.contains_key(&victim_id),
-        "rolled-back member's eviction must leave sh_index"
-    );
+    assert!(!hub.sh_index.lock().unwrap().by_tx.contains_key(&victim_id));
     let ix = hub.relay_index.lock().unwrap();
     assert!(!ix.wtxid_by_txid.contains_key(&victim_id));
     assert!(ix.expiry_order.values().all(|id| *id != victim_id));
     drop(ix);
     assert_eq!(hub.fee_delta(&victim_id), 11);
+    drop(hub);
     let _ = std::fs::remove_dir_all(&dir);
-}
 
-/// A 1-parent-1-child admit that commits the parent, evicts for a slot,
-/// then fails the child, drops the evicted tx's relay maps.
-#[test]
-fn onep_rollback_unindexes_slot_eviction() {
-    let (_store, q, cbs) = pad_cbs(3);
-    let dir = tmp();
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
-    let hub = MempoolHub::open(&dir, q).unwrap();
-    hub.set_relay_enabled(true);
-    hub.note_mock_now(10);
-    let victim = spend_true(cbs[0], 1_000, spk.clone());
-    let victim_id = victim.compute_txid();
-    hub.admit(&victim).expect("victim");
-    rbitcoin_mempool::testutil::pin_full_slot_table(&mut hub.lock_write().store);
-    let parent = spend_true(cbs[1], 50_000, ScriptBuf::from_bytes(vec![0x00]));
-    let parent_id = parent.compute_txid();
-    assert!(hub.try_note_extra_compact(&parent));
-    keep_on_pair_path(&hub, &parent, 50_000);
-    let child = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: parent_id,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1_000),
-            script_pubkey: spk,
-        }],
-    };
-    let _ = hub.admit(&child);
-    assert!(!hub.contains(&parent_id));
-    assert!(!hub.contains(&victim_id));
+    // 2. 1p1c rollback unindexes parent's slot eviction.
+    let (dir2, hub2) = open_relay_hub(Arc::clone(&q));
+    hub2.note_mock_now(10);
+    hub2.admit(&victim).expect("victim");
+    rbitcoin_mempool::testutil::pin_full_slot_table(&mut hub2.lock_write().store);
+    let p2 = spend_true(cbs[1], 50_000, ScriptBuf::from_bytes(vec![0x00]));
+    let p2_id = p2.compute_txid();
+    assert!(hub2.try_note_extra_compact(&p2));
+    keep_on_pair_path(&hub2, &p2, 50_000);
+    let child2 = spend_vout(OutPoint::new(p2_id, 0), 1_000);
+    let _ = hub2.admit(&child2);
+    assert!(!hub2.contains(&p2_id));
+    assert!(!hub2.contains(&victim_id));
+    assert!(!hub2.sh_index.lock().unwrap().by_tx.contains_key(&victim_id));
+    drop(hub2);
+    let _ = std::fs::remove_dir_all(&dir2);
+
+    // 3. Package child failure restores replaced RBF victim.
+    let (dir3, hub3) = open_relay_hub(q);
+    let low = spend_true(cbs[0], 1_0000_0000, spk.clone());
+    let low_id = low.compute_txid();
+    hub3.admit(&low).expect("low fee live");
+    let high = spend_true(cbs[0], 49_0000_0000, spk.clone());
+    let high_id = high.compute_txid();
+    let err = hub3
+        .accept_package(&[high, bad_annex_child(high_id, spk)])
+        .expect_err("annex child must fail");
     assert!(
-        !hub.sh_index.lock().unwrap().by_tx.contains_key(&victim_id),
-        "1p1c rollback must unindex the parent's eviction"
+        matches!(err, AcceptError::Policy("libre annex")),
+        "got {err}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!hub3.contains(&high_id));
+    assert!(hub3.contains(&low_id));
+    let _ = std::fs::remove_dir_all(&dir3);
 }
 
 /// A child that fails after its parent replaced a conflict puts that
@@ -3757,138 +3698,94 @@ fn hub_accept_remove_with_map_utxo_path() {
     let _ = std::fs::remove_dir_all(&store_dir);
 }
 
+/// Orphan announcer erase, compact-block fill from parked orphans and extra
+/// pool (skipping mempool/orphan duplicates), and rejected-parent child marking.
 #[test]
-fn accept_from_peer_erase_drops_orphan() {
-    let dir = tmp();
-    let store_dir = tmp();
-    let q = Query::open_or_create_tiny(&store_dir).unwrap();
-    let hub = MempoolHub::open(&dir, Arc::new(q)).unwrap();
-    hub.set_relay_enabled(true);
-    let tx = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: Txid::from_byte_array([9u8; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    let err = hub.admit_from(&tx, TxOrigin::Relay(Some(4))).unwrap_err();
+fn compact_orphan_extra_fill_and_reject_parent_edges() {
+    use bitcoin::bip152::ShortId;
+    use bitcoin::hashes::Hash;
+
+    let (_store, q, cbs) = pad_cbs(3);
+    let (dir, hub) = open_relay_hub(Arc::clone(&q));
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let nonce = 3u64;
+    let keys = ShortId::calculate_siphash_keys(&genesis.header, nonce);
+    let sid =
+        |tx: &Transaction| ShortId::with_siphash_keys(&tx.compute_wtxid().to_raw_hash(), keys);
+
+    // 1. Orphan announcer tracking and per-peer erase.
+    let parked = parked_orphan_tx();
+    let err = hub
+        .admit_from(&parked, TxOrigin::Relay(Some(4)))
+        .unwrap_err();
     assert!(matches!(err, AcceptError::Orphaned { .. }), "{err}");
     assert_eq!(hub.orphan_snapshot()[0].announcers, vec![4]);
-    hub.add_orphan_announcer(&tx.compute_wtxid(), 8);
+    hub.add_orphan_announcer(&parked.compute_wtxid(), 8);
     assert_eq!(hub.orphan_snapshot()[0].announcers, vec![4, 8]);
     hub.erase_orphans_for_peer(4);
     assert_eq!(hub.orphan_count(), 1);
     hub.erase_orphans_for_peer(8);
     assert_eq!(hub.orphan_count(), 0);
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&store_dir);
-}
 
-#[test]
-fn compact_fill_uses_parked_orphan() {
-    use bitcoin::bip152::ShortId;
-    use bitcoin::hashes::Hash;
-    let dir = tmp();
-    let store_dir = tmp();
-    let q = Query::open_or_create_tiny(&store_dir).unwrap();
-    let hub = MempoolHub::open(&dir, Arc::new(q)).unwrap();
-    hub.set_relay_enabled(true);
-    let tx = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: Txid::from_byte_array([9u8; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    assert!(matches!(hub.admit(&tx), Err(AcceptError::Orphaned { .. })));
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    let nonce = 1u64;
-    let keys = ShortId::calculate_siphash_keys(&genesis.header, nonce);
-    let sid = ShortId::with_siphash_keys(&tx.compute_wtxid().to_raw_hash(), keys);
+    // 2. Parked orphan fills compact short-id clone and prefill classification.
+    assert!(matches!(
+        hub.admit(&parked),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    let k1 = ShortId::calculate_siphash_keys(&genesis.header, 1);
+    let s1 = ShortId::with_siphash_keys(&parked.compute_wtxid().to_raw_hash(), k1);
     let got = hub
-        .try_clone_matching_shortids(&genesis.header, nonce, 2, &[sid])
+        .try_clone_matching_shortids(&genesis.header, 1, 2, &[s1])
         .expect("read lock");
-    let bodies = got.get(&sid).expect("orphan must fill compact short-id");
+    let bodies = got.get(&s1).expect("orphan must fill compact short-id");
     assert_eq!(bodies.len(), 1);
-    assert_eq!(bodies[0].compute_txid(), tx.compute_txid());
-    let w = tx.compute_wtxid();
+    assert_eq!(bodies[0].compute_txid(), parked.compute_txid());
+    let w = parked.compute_wtxid();
     let (_map, fill) = hub
-        .try_cmpct_avail(&genesis.header, nonce, 2, &[sid], &[])
+        .try_cmpct_avail(&genesis.header, 1, 2, &[s1], &[])
         .expect("avail");
-    assert!(
-        fill.orphan.contains(&w),
-        "clone source is the reconstruct fill"
-    );
+    assert!(fill.orphan.contains(&w));
     let (_empty, pref) = hub
-        .try_cmpct_avail(&genesis.header, nonce, 2, &[], &[w])
+        .try_cmpct_avail(&genesis.header, 1, 2, &[], &[w])
         .expect("prefill classify");
-    assert!(
-        pref.orphan.contains(&w),
-        "prefill wtxids classified in the same read as clone"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&store_dir);
-}
+    assert!(pref.orphan.contains(&w));
 
-#[test]
-fn try_note_extra_compact_fills_shortid() {
-    use bitcoin::bip152::ShortId;
-    use bitcoin::hashes::Hash;
-    let dir = tmp();
-    let store_dir = tmp();
-    let q = Query::open_or_create_tiny(&store_dir).unwrap();
-    let hub = MempoolHub::open(&dir, Arc::new(q)).unwrap();
-    let tx = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: Txid::from_byte_array([8u8; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    assert!(hub.try_note_extra_compact(&tx));
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    let nonce = 3u64;
-    let keys = ShortId::calculate_siphash_keys(&genesis.header, nonce);
-    let sid = ShortId::with_siphash_keys(&tx.compute_wtxid().to_raw_hash(), keys);
+    // 3. Extra compact fills when absent from mempool/orphan, skipped otherwise.
+    assert!(hub.try_note_extra_compact(&parked));
     let (_map, fill) = hub
-        .try_cmpct_avail(&genesis.header, nonce, 2, &[sid], &[])
+        .try_cmpct_avail(&genesis.header, nonce, 2, &[sid(&parked)], &[])
+        .expect("orphan avail");
+    assert!(fill.orphan.contains(&w));
+    assert!(!fill.extra.contains(&w));
+
+    let pooled = spend_true(cbs[0], 10_000, ScriptBuf::from_bytes(vec![0x51]));
+    hub.admit(&pooled).expect("pooled");
+    assert!(hub.try_note_extra_compact(&pooled));
+    let (_map, fill) = hub
+        .try_cmpct_avail(&genesis.header, nonce, 2, &[sid(&pooled)], &[])
         .expect("avail");
-    assert!(
-        fill.extra.contains(&tx.compute_wtxid()),
-        "compact-seen extra must fill short-ids"
-    );
+    assert!(fill.mempool.contains(&pooled.compute_wtxid()));
+    assert!(!fill.extra.contains(&pooled.compute_wtxid()));
+
+    let extra_only = stub_tx(8, 0, Witness::new(), 1);
+    assert!(hub.try_note_extra_compact(&extra_only));
+    let (_map, fill) = hub
+        .try_cmpct_avail(&genesis.header, nonce, 2, &[sid(&extra_only)], &[])
+        .expect("extra avail");
+    assert!(fill.extra.contains(&extra_only.compute_wtxid()));
+
+    // 4. Missing prevout marks child txid only when parent is recently rejected.
+    let parent = Txid::from_byte_array([0x21; 32]);
+    let missing = stub_tx(0x21, 0, Witness::from_slice(&[vec![0x01]]), 1);
+    let other = stub_tx(0x22, 0, Witness::from_slice(&[vec![0x01]]), 1);
+    let err = AcceptError::MissingPrevout(missing.input[0].previous_output);
+    hub.note_if_accept_failure(&other, &err);
+    assert!(!hub.try_recent_reject_txid(&other.compute_txid()));
+    hub.note_recent_reject_txid(parent);
+    hub.note_if_accept_failure(&missing, &err);
+    assert!(hub.try_recent_reject_txid(&missing.compute_txid()));
+
     let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&store_dir);
 }
 
 #[test]
@@ -4142,181 +4039,128 @@ fn parent_getdata_inbound_delay_and_resolve_tx_request() {
     assert_eq!((got[0].hash, got[0].wtxid), (txid.to_byte_array(), false));
 }
 
-/// `open_with_weight` rejects empty packages with `PackageEmpty` and rejects
-/// orphan package members without parking them in the orphanage.
-#[test]
-fn open_with_weight_empty_package_and_orphan_package_no_park() {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("txrelay-pkg");
-    let hub = MempoolHub::open_with_weight(dir.join("mp"), Arc::new(q), 1_000_000).unwrap();
-    hub.set_relay_enabled(true);
+fn check_empty_and_orphan_pkg() {
+    let (pkg_dir, pkg_q) = rbitcoin_query::testutil::tiny_query_labeled("txrelay-pkg");
+    let pkg_hub =
+        MempoolHub::open_with_weight(pkg_dir.join("mp"), Arc::new(pkg_q), 1_000_000).unwrap();
+    pkg_hub.set_relay_enabled(true);
     assert!(matches!(
-        hub.accept_package(&[]),
+        pkg_hub.accept_package(&[]),
         Err(AcceptError::PackageEmpty)
     ));
-    let tx = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: Txid::from_byte_array([0x44; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    let err = hub.accept_package(&[tx]).unwrap_err();
+    let err = pkg_hub
+        .accept_package(&[stub_tx(0x44, 0, Witness::new(), 1)])
+        .unwrap_err();
     assert!(matches!(err, AcceptError::Orphaned { .. }), "{err}");
-    assert_eq!(hub.orphan_count(), 0);
+    assert_eq!(pkg_hub.orphan_count(), 0);
 }
 
-/// Core `p2p_orphan_handling.py` `test_orphan_in_mempool`: two witnesses of
-/// one child both wait. An RPC package leaves them parked. The peer's resent
-/// parent erases them once their txid is in the mempool.
+/// `open_with_weight` empty/orphan package rejections, parked orphan witness
+/// handling across RPC package vs resent peer parent, local submit ignoring
+/// the orphanage, refused local orphan not parking, relay admit erasing the
+/// parked copy, and no-peer commit leaving the parked copy.
 #[test]
-fn orphan_witnesses_wait_until_a_resent_parent_finds_their_txid_pooled() {
+fn orphan_park_local_and_relay_erasure_rules() {
+    // 1. open_with_weight rejects empty and orphan packages without parking.
+    check_empty_and_orphan_pkg();
+
     let (_store, q, cbs) = pad_cbs(12);
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let parent = spend_true(cbs[11], 0, ScriptBuf::from_bytes(vec![0x51]));
-    let child = spend_vout(OutPoint::new(parent.compute_txid(), 0), 49_9990_0000);
+    let (dir, hub) = open_relay_hub(Arc::clone(&q));
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let parked = |tx: &Transaction| {
+        hub.lock_read()
+            .orphanage
+            .contains_wtxid(&tx.compute_wtxid())
+    };
     let malleate = |tx: &Transaction| {
         let mut bad = tx.clone();
         bad.input[0].witness = Witness::from_slice(&[[1u8]]);
         bad
     };
-    let parent_bad = malleate(&parent);
-    let child_bad = malleate(&child);
+
+    let pair = |cb_idx: usize, parent_fee: u64| {
+        let p = spend_true(cbs[cb_idx], parent_fee, spk.clone());
+        let c = spend_vout(OutPoint::new(p.compute_txid(), 0), 49_9980_0000);
+        (p, c)
+    };
+    let park = |child: &Transaction, parent: &Transaction, peer: u64| {
+        let ok = hub.lock_write().orphanage.insert_from(
+            child.clone(),
+            BTreeSet::from([parent.compute_txid()]),
+            Some(peer),
+        );
+        assert!(ok);
+    };
+
+    // 2. Two witnesses of one child wait through RPC package; resent parent erases them.
+    let parent1 = spend_true(cbs[11], 0, spk.clone());
+    let child1 = spend_vout(OutPoint::new(parent1.compute_txid(), 0), 49_9990_0000);
+    let parent1_bad = malleate(&parent1);
+    let child1_bad = malleate(&child1);
     let peer = TxOrigin::Relay(Some(4));
-    hub.admit_from(&parent_bad, peer)
-        .expect_err("a 0-fee parent");
-    for tx in [&child, &child_bad] {
-        let err = hub.admit_from(tx, peer).unwrap_err();
-        assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+    assert!(hub.admit_from(&parent1_bad, peer).is_err());
+    for tx in [&child1, &child1_bad] {
+        assert!(matches!(
+            hub.admit_from(tx, peer),
+            Err(AcceptError::Orphaned { .. })
+        ));
     }
-    let parked = |tx: &Transaction| {
-        hub.lock_read()
-            .orphanage
-            .contains_wtxid(&tx.compute_wtxid())
-    };
-    assert!(
-        parked(&child) && parked(&child_bad),
-        "both witnesses of the child wait"
-    );
-    assert!(
-        !hub.try_contains(&child.compute_txid()),
-        "a parked orphan is not a tx the node has"
-    );
-
-    let rows = hub
-        .submit_package_rpc(&[parent.clone(), child.clone()])
-        .rows;
+    assert!(parked(&child1) && parked(&child1_bad));
+    assert!(!hub.try_contains(&child1.compute_txid()));
+    let rows = hub.submit_package_rpc(&[parent1, child1.clone()]).rows;
     assert!(rows.iter().all(|r| r.result.is_ok()), "{rows:?}");
-    assert!(
-        parked(&child) && parked(&child_bad),
-        "an RPC package leaves both orphans parked"
-    );
+    assert!(parked(&child1) && parked(&child1_bad));
+    let _ = hub.admit_from(&parent1_bad, peer);
+    assert!(!parked(&child1) && !parked(&child1_bad));
+    assert!(hub.try_contains(&child1.compute_txid()));
 
-    let _ = hub.admit_from(&parent_bad, peer);
-    assert!(
-        !parked(&child) && !parked(&child_bad),
-        "the resent parent erases the peer's orphans whose txid is pooled"
-    );
-    assert!(hub.try_contains(&child.compute_txid()));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Core `sendrawtransaction` runs ATMP, which does not read the orphanage.
-/// A parked tx whose parents are now in the mempool is admitted.
-#[test]
-fn local_submit_admits_a_parked_tx_whose_parent_is_pooled() {
-    let (_store, q, cbs) = pad_cbs(12);
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let parent = spend_true(cbs[10], 10_000, ScriptBuf::from_bytes(vec![0x51]));
-    let child = spend_vout(OutPoint::new(parent.compute_txid(), 0), 49_9980_0000);
-    hub.admit_from(&parent, TxOrigin::Local)
-        .expect("the parent pays for itself");
-    assert!(hub.lock_write().orphanage.insert_from(
-        child.clone(),
-        BTreeSet::from([parent.compute_txid()]),
-        Some(4),
-    ));
-    hub.admit_from(&child, TxOrigin::Local)
+    // 3. Local submit admits a parked tx whose parent is pooled.
+    let (parent2, child2) = pair(10, 10_000);
+    hub.admit_from(&parent2, TxOrigin::Local).expect("parent2");
+    park(&child2, &parent2, 4);
+    hub.admit_from(&child2, TxOrigin::Local)
         .expect("a local submit ignores the orphanage");
-    assert!(hub.try_contains(&child.compute_txid()));
-    let _ = std::fs::remove_dir_all(&dir);
-}
+    assert!(hub.try_contains(&child2.compute_txid()));
 
-/// Core `sendrawtransaction` forgets a tx whose input is missing. A refused
-/// local submit is not parked, so it never enters the pool once its parent
-/// arrives.
-#[test]
-fn a_refused_local_orphan_is_not_parked() {
-    let (_store, q, cbs) = pad_cbs(12);
-    let dir = tmp();
-    let hub = Arc::new(MempoolHub::open(&dir, Arc::clone(&q)).unwrap());
-    hub.set_relay_enabled(true);
-    let parent = spend_true(cbs[10], 10_000, ScriptBuf::from_bytes(vec![0x51]));
-    let child = spend_vout(OutPoint::new(parent.compute_txid(), 0), 49_9980_0000);
-    let sibling = spend_vout(OutPoint::new(parent.compute_txid(), 0), 49_9970_0000);
-    let parked = |tx: &Transaction| {
-        hub.lock_read()
-            .orphanage
-            .contains_wtxid(&tx.compute_wtxid())
-    };
-
-    let err = block_on(hub.broadcast_local_async(child.clone(), None))
+    // 4. Refused local orphan is not parked (async and sync).
+    let (parent3, child3) = pair(9, 10_000);
+    let sibling3 = spend_vout(OutPoint::new(parent3.compute_txid(), 0), 49_9970_0000);
+    let err = block_on(hub.broadcast_local_async(child3.clone(), None))
         .expect_err("the parent is unknown");
     assert_eq!(
         BroadcastReject::of(&err).message,
         "bad-txns-inputs-missingorspent"
     );
-    hub.admit_from(&sibling, TxOrigin::Local)
-        .expect_err("the parent is unknown");
-    assert!(!parked(&child), "broadcast_local_async parked the child");
-    assert!(!parked(&sibling), "a sync local admit parked the child");
+    assert!(hub.admit_from(&sibling3, TxOrigin::Local).is_err());
+    assert!(!parked(&child3) && !parked(&sibling3));
+    hub.admit_from(&parent3, TxOrigin::Relay(Some(4)))
+        .expect("parent3");
+    assert!(!hub.try_contains(&child3.compute_txid()));
+    assert!(!hub.try_contains(&sibling3.compute_txid()));
 
-    hub.admit_from(&parent, TxOrigin::Relay(Some(4)))
-        .expect("the parent pays for itself");
-    assert!(!hub.try_contains(&child.compute_txid()));
-    assert!(!hub.try_contains(&sibling.compute_txid()));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Core `MempoolAcceptedTx`: a relay admit erases the parked copy of the
-/// same wtxid, with the peer weight it held.
-#[test]
-fn relay_admit_erases_the_parked_copy() {
-    let (_store, q, cbs) = pad_cbs(12);
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let parent = spend_true(cbs[9], 10_000, ScriptBuf::from_bytes(vec![0x51]));
-    let child = spend_vout(OutPoint::new(parent.compute_txid(), 0), 49_9980_0000);
-    hub.admit_from(&parent, TxOrigin::Local)
-        .expect("the parent pays for itself");
-    assert!(hub.lock_write().orphanage.insert_from(
-        child.clone(),
-        BTreeSet::from([parent.compute_txid()]),
-        Some(4),
-    ));
-    hub.admit_from(&child, TxOrigin::Relay(Some(5)))
-        .expect("its parent is pooled");
+    // 5. Relay admit erases the parked copy and clears peer orphan weight.
+    let (parent4, child4) = pair(8, 10_000);
+    hub.admit_from(&parent4, TxOrigin::Local).expect("parent4");
+    park(&child4, &parent4, 14);
+    hub.admit_from(&child4, TxOrigin::Relay(Some(15)))
+        .expect("child4");
     let g = hub.lock_read();
-    assert!(
-        !g.orphanage.contains_wtxid(&child.compute_wtxid()),
-        "the admitted wtxid leaves the orphanage"
-    );
-    assert_eq!(g.orphanage.peer_orphan_weight(4), 0);
+    assert!(!g.orphanage.contains_wtxid(&child4.compute_wtxid()));
+    assert_eq!(g.orphanage.peer_orphan_weight(14), 0);
     drop(g);
+
+    // 6. Commit with no peer (local) leaves the parked copy under its announcer.
+    let (parent5, child5) = pair(7, 10_000);
+    hub.admit_from(&parent5, TxOrigin::Local).expect("parent5");
+    park(&child5, &parent5, 24);
+    hub.admit_from(&child5, TxOrigin::Local).expect("child5");
+    assert!(hub.contains(&child5.compute_txid()));
+    assert_eq!(
+        hub.lock_read()
+            .orphanage
+            .announcers_of(&child5.compute_wtxid()),
+        vec![24]
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4514,36 +4358,6 @@ fn broadcast_waits_for_settle_after_its_tx_left() {
         LocalBroadcast::Admitted
     );
     assert!(hub.contains(&child_id));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Core's `MempoolAcceptedTx` is peer relay only. A local submit commits
-/// with no peer, so the parked copy of it stays parked under its peer.
-#[test]
-fn a_commit_with_no_peer_leaves_its_parked_copy() {
-    let (_store, q, cbs) = pad_cbs(12);
-    let dir = tmp();
-    let hub = Arc::new(MempoolHub::open(&dir, Arc::clone(&q)).unwrap());
-    hub.set_relay_enabled(true);
-    let parent = spend_true(cbs[7], 10_000, ScriptBuf::from_bytes(vec![0x51]));
-    let child = spend_vout(OutPoint::new(parent.compute_txid(), 0), 49_9980_0000);
-    hub.admit_from(&parent, TxOrigin::Local)
-        .expect("the parent pays for itself");
-    assert!(hub.lock_write().orphanage.insert_from(
-        child.clone(),
-        BTreeSet::from([parent.compute_txid()]),
-        Some(4),
-    ));
-    hub.admit_from(&child, TxOrigin::Local)
-        .expect("its parent is pooled");
-    assert!(hub.contains(&child.compute_txid()));
-    assert_eq!(
-        hub.lock_read()
-            .orphanage
-            .announcers_of(&child.compute_wtxid()),
-        vec![4],
-        "a commit with no peer does not erase the parked copy"
-    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -5705,29 +5519,20 @@ fn failed_commit_publishes_raised_fee_floor() {
     }
 }
 
-/// A package whose child is evicted with the low-fee anchor must not drop
-/// the conflict the replacement removed. The replacement does not spend
-/// the anchor: that input is not a parent of the conflict.
+/// Failed replacements keep both an unrelated conflict and a below-floor
+/// victim (without recent-rejecting it, leaving orphan_count 0 and relay map intact).
 #[test]
-fn failed_replacement_keeps_the_conflict() {
-    let (_store, owned_q, owned_cbs) = pad_cbs(3);
-    let q = &owned_q;
-    let cbs = owned_cbs.as_slice();
-    let mut fat = Vec::with_capacity(5_000);
-    for _ in 0..9 {
-        fat.push(0x4d);
-        fat.extend_from_slice(&520u16.to_le_bytes());
-        fat.extend(std::iter::repeat_n(0u8, 520));
-        fat.push(0x75);
-    }
-    fat.push(0x51);
-    let anchor = spend_true(cbs[0], 2_000, ScriptBuf::from_bytes(fat));
-    let victim = spend_true(cbs[1], 3_000, ScriptBuf::from_bytes(vec![0x51]));
+fn failed_replacement_keeps_conflict_and_below_floor_victim() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+
+    // 1. Package child evicted with low-fee anchor keeps unrelated conflict.
+    let anchor = spend_true(cbs[0], 2_000, fat_anchor_script());
+    let victim = spend_true(cbs[1], 3_000, spk.clone());
     let victim_id = victim.compute_txid();
-    let anchor_wu = anchor.weight().to_wu();
-    let budget = anchor_wu + victim.weight().to_wu() + 500;
+    let budget = anchor.weight().to_wu() + victim.weight().to_wu() + 500;
     let dir = tmp();
-    let hub = MempoolHub::open_with_weight(&dir, Arc::clone(q), budget).unwrap();
+    let hub = MempoolHub::open_with_weight(&dir, Arc::clone(&q), budget).unwrap();
     hub.set_relay_enabled(true);
     assert!(hub.admit(&anchor).is_ok(), "anchor fits");
     assert!(hub.admit(&victim).is_ok(), "victim fits");
@@ -5739,11 +5544,42 @@ fn failed_replacement_keeps_the_conflict() {
         "replacement must not stay, got {err:?}"
     );
     assert!(!hub.contains(&replacement_id));
-    assert!(
-        hub.contains(&victim_id),
-        "failed replacement must keep the conflict"
-    );
+    assert!(hub.contains(&victim_id));
+    drop(hub);
     let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. Below-floor conflict stays, is not recent-rejected, and remains relay-indexed.
+    let anchor_spk = cheap_anchor_script();
+    let anchor_wu = spend_true(cbs[0], 0, anchor_spk.clone()).weight().to_wu();
+    let victim_wu = spend_true(cbs[1], 0, spk.clone()).weight().to_wu();
+    let budget2 = anchor_wu + victim_wu + 500;
+    let dir2 = tmp();
+    let hub2 = MempoolHub::open_with_weight(&dir2, q, budget2).unwrap();
+    hub2.set_relay_enabled(true);
+    let floor = hub2.lock_read().mempool_min_fee_sat_kvb();
+    let anchor2 = spend_true(cbs[0], fee_at_least(anchor_wu, floor), anchor_spk);
+    let victim_fee = fee_at_least(victim_wu, floor);
+    let victim2 = spend_true(cbs[1], victim_fee, spk);
+    let victim2_id = victim2.compute_txid();
+    let victim_rate = rbitcoin_consensus::policy::fee_rate_sat_per_kvb(victim_fee, victim_wu);
+    assert!(hub2.admit(&anchor2).is_ok(), "anchor fits");
+    assert!(hub2.admit(&victim2).is_ok(), "victim fits");
+    let [replacement2, child2] =
+        package_evicted_with_anchor(&anchor2, cbs[1], 80_000, 50_000, budget2);
+    let replacement2_id = replacement2.compute_txid();
+    let err = hub2.accept_package(&[replacement2, child2]).map(|_| ());
+    assert!(
+        matches!(err, Err(AcceptError::Policy("mempool full"))),
+        "replacement must not stay, got {err:?}"
+    );
+    let enforced = hub2.lock_read().mempool_min_fee_sat_kvb();
+    assert!(enforced > victim_rate);
+    assert!(!hub2.contains(&replacement2_id));
+    assert!(hub2.contains(&victim2_id));
+    assert!(!hub2.try_recent_reject(&victim2.compute_wtxid()));
+    assert_eq!(hub2.orphan_count(), 0);
+    assert!(hub2.relay_indexed(&victim2_id));
+    let _ = std::fs::remove_dir_all(&dir2);
 }
 
 /// A conflict restored after a failed replacement keeps its accept time
@@ -5754,15 +5590,7 @@ fn failed_replacement_restore_keeps_accept_time_across_restart() {
     let (_store, owned_q, owned_cbs) = pad_cbs(3);
     let q = &owned_q;
     let cbs = owned_cbs.as_slice();
-    let mut fat = Vec::with_capacity(5_000);
-    for _ in 0..9 {
-        fat.push(0x4d);
-        fat.extend_from_slice(&520u16.to_le_bytes());
-        fat.extend(std::iter::repeat_n(0u8, 520));
-        fat.push(0x75);
-    }
-    fat.push(0x51);
-    let anchor = spend_true(cbs[0], 2_000, ScriptBuf::from_bytes(fat));
+    let anchor = spend_true(cbs[0], 2_000, fat_anchor_script());
     let victim = spend_true(cbs[1], 3_000, ScriptBuf::from_bytes(vec![0x51]));
     let victim_id = victim.compute_txid();
     let budget = anchor.weight().to_wu() + victim.weight().to_wu() + 500;
@@ -5803,59 +5631,6 @@ fn failed_replacement_restore_keeps_accept_time_across_restart() {
     );
     assert!(!hub2.contains(&victim_id));
     drop(hub2);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A conflict cheaper than the chunk the failed attempt evicted must stay,
-/// and must not be recent-rejected.
-#[test]
-fn failed_replacement_keeps_below_floor_victim() {
-    let (_store, owned_q, owned_cbs) = pad_cbs(3);
-    let q = &owned_q;
-    let cbs = owned_cbs.as_slice();
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
-    // Cheap anchor so the package child is not its own protected chunk.
-    let anchor_spk = cheap_anchor_script();
-    let anchor_wu = spend_true(cbs[0], 0, anchor_spk.clone()).weight().to_wu();
-    let victim_wu = spend_true(cbs[1], 0, spk.clone()).weight().to_wu();
-    let budget = anchor_wu + victim_wu + 500;
-    let dir = tmp();
-    let hub = MempoolHub::open_with_weight(&dir, Arc::clone(q), budget).unwrap();
-    hub.set_relay_enabled(true);
-    let floor = hub.lock_read().mempool_min_fee_sat_kvb();
-    let anchor = spend_true(cbs[0], fee_at_least(anchor_wu, floor), anchor_spk);
-    let victim_fee = fee_at_least(victim_wu, floor);
-    let victim = spend_true(cbs[1], victim_fee, spk.clone());
-    let victim_id = victim.compute_txid();
-    let victim_rate = rbitcoin_consensus::policy::fee_rate_sat_per_kvb(victim_fee, victim_wu);
-    assert!(hub.admit(&anchor).is_ok(), "anchor fits");
-    assert!(
-        hub.admit(&victim).is_ok(),
-        "victim at the pre-eviction floor fits, fee {victim_fee} floor {floor}"
-    );
-    let [replacement, child] = package_evicted_with_anchor(&anchor, cbs[1], 80_000, 50_000, budget);
-    let replacement_id = replacement.compute_txid();
-    let err = hub.accept_package(&[replacement, child]).map(|_| ());
-    assert!(
-        matches!(err, Err(AcceptError::Policy("mempool full"))),
-        "replacement must not stay, got {err:?}"
-    );
-    let enforced = hub.lock_read().mempool_min_fee_sat_kvb();
-    assert!(
-        enforced > victim_rate,
-        "eviction must price out the victim ({victim_rate} vs {enforced})"
-    );
-    assert!(!hub.contains(&replacement_id));
-    assert!(hub.contains(&victim_id), "below-floor conflict must stay");
-    assert!(
-        !hub.try_recent_reject(&victim.compute_wtxid()),
-        "restored conflict must not be recent-rejected"
-    );
-    assert_eq!(hub.orphan_count(), 0);
-    assert!(
-        hub.relay_indexed(&victim_id),
-        "relay map must still name the conflict"
-    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -6206,46 +5981,27 @@ fn package_inside_promote_admits_parent_orphans() {
     let _ = std::fs::remove_dir_all(&store);
 }
 
-/// A parked chain admits when the root does, on one promote frame.
+/// Parked-chain single-frame promotion and mempool pressure orphan/poisoning rules.
 #[test]
-fn parked_chain_promotes_in_one_frame() {
+fn parked_chain_promotion_and_under_pressure_poisoning() {
     let (_store, q, cbs) = pad_cbs(3);
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (dir, hub) = open_relay_hub(q);
     let spk = ScriptBuf::from_bytes(vec![0x51]);
+
+    // 1. Parked chain admits in one promote frame.
     let mut value = 50_0000_0000 - 10_000;
     let root = spend_true(cbs[0], 10_000, spk.clone());
     let mut parent = root.compute_txid();
     let mut parked = Vec::new();
     for _ in 0..4 {
         value -= 1_000;
-        let child = Transaction {
-            version: Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: parent,
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(value),
-                script_pubkey: spk.clone(),
-            }],
-        };
+        let child = spend_vout(OutPoint::new(parent, 0), value);
         parent = child.compute_txid();
         parked.push(child);
     }
     for child in parked.iter().rev() {
         let err = hub.admit(child).unwrap_err();
-        assert!(
-            matches!(err, AcceptError::Orphaned { .. }),
-            "link must park, got {err:?}"
-        );
+        assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
     }
     assert_eq!(hub.orphan_count(), parked.len());
     rbitcoin_net::tx_relay::reset_promote_depth();
@@ -6253,61 +6009,27 @@ fn parked_chain_promotes_in_one_frame() {
     assert_eq!(hub.orphan_count(), 0);
     assert!(hub.try_contains(&root.compute_txid()));
     for child in &parked {
-        assert!(
-            hub.try_contains(&child.compute_txid()),
-            "descendant must be live"
-        );
+        assert!(hub.try_contains(&child.compute_txid()));
     }
-    assert_eq!(
-        rbitcoin_net::tx_relay::promote_depth_max(),
-        1,
-        "the hub walk must not take a frame per descendant"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
+    assert_eq!(rbitcoin_net::tx_relay::promote_depth_max(), 1);
 
-#[test]
-fn mempool_under_pressure() {
-    let (_store, owned_q, owned_cbs) = pad_cbs(3);
-    let q = &owned_q;
-    let cbs = owned_cbs.as_slice();
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, Arc::clone(q)).unwrap();
-    hub.set_relay_enabled(true);
-    let parent = spend_true(cbs[0], 1, ScriptBuf::from_bytes(vec![0x51]));
+    // 2. Min-relay parent refusal, non-lifting child orphaning, and rejected-parent poisoning.
+    let low_parent = spend_true(cbs[1], 1, spk.clone());
     assert!(matches!(
-        hub.admit(&parent),
+        hub.admit(&low_parent),
         Err(AcceptError::Policy("min relay fee"))
     ));
-    let child = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: parent.compute_txid(),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            // 1 sat: the pair stays below the min relay feerate, so the
-            // child does not lift its parent as 1p1c.
-            value: Amount::from_sat(50_0000_0000 - 1 - 1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    let err = hub.admit_from(&child, TxOrigin::Relay(Some(7)));
-    assert!(
-        matches!(err, Err(AcceptError::Orphaned { .. })),
-        "P2P child that does not lift its min-relay parent must orphan, got {err:?}"
+    let low_child = spend_vout(
+        OutPoint::new(low_parent.compute_txid(), 0),
+        50_0000_0000 - 2,
     );
-    assert!(!hub.contains(&child.compute_txid()));
+    let err = hub.admit_from(&low_child, TxOrigin::Relay(Some(7)));
+    assert!(matches!(err, Err(AcceptError::Orphaned { .. })), "{err:?}");
+    assert!(!hub.contains(&low_child.compute_txid()));
     assert_eq!(hub.orphan_count(), 1);
-    let parked = hub.orphan_count();
+    let count = hub.orphan_count();
 
-    let heavy = spend_true(cbs[0], 1, ScriptBuf::from_bytes(vec![0x6a; 110_000]));
+    let heavy = spend_true(cbs[1], 1, ScriptBuf::from_bytes(vec![0x6a; 110_000]));
     assert!(matches!(
         hub.admit(&heavy),
         Err(AcceptError::Policy("tx weight"))
@@ -6317,25 +6039,18 @@ fn mempool_under_pressure() {
         heavy.compute_wtxid().to_byte_array()
     );
     assert!(hub.try_recent_reject(&heavy.compute_wtxid()));
-    let other = Txid::from_byte_array([0x33; 32]);
     let rejected_child = Transaction {
         version: Version::TWO,
         lock_time: LockTime::ZERO,
         input: vec![
             TxIn {
-                previous_output: OutPoint {
-                    txid: heavy.compute_txid(),
-                    vout: 0,
-                },
+                previous_output: OutPoint::new(heavy.compute_txid(), 0),
                 script_sig: ScriptBuf::new(),
                 sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
                 witness: Witness::new(),
             },
             TxIn {
-                previous_output: OutPoint {
-                    txid: other,
-                    vout: 0,
-                },
+                previous_output: OutPoint::new(Txid::from_byte_array([0x33; 32]), 0),
                 script_sig: ScriptBuf::new(),
                 sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
                 witness: Witness::new(),
@@ -6343,122 +6058,18 @@ fn mempool_under_pressure() {
         ],
         output: vec![TxOut {
             value: Amount::from_sat(40),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    let child_err = hub.admit(&rejected_child);
-    assert!(
-        matches!(child_err, Err(AcceptError::Orphaned { .. })),
-        "missing inputs still orphaned, got {child_err:?}"
-    );
-    assert_eq!(
-        hub.orphan_count(),
-        parked,
-        "known-invalid parent must not park child"
-    );
-    let grandchild = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: rejected_child.compute_txid(),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(30),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    let _ = hub.admit(&grandchild);
-    assert_eq!(
-        hub.orphan_count(),
-        parked,
-        "child of rejected parent must poison descendants"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn accept_package_child_fail_restores_rbf_victims() {
-    let (_store, owned_q, owned_cbs) = pad_cbs(3);
-    let q = &owned_q;
-    let cbs = owned_cbs.as_slice();
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, Arc::clone(q)).unwrap();
-    hub.set_relay_enabled(true);
-    let low = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: cbs[0],
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_0000_0000),
-            script_pubkey: spk.clone(),
-        }],
-    };
-    let low_id = low.compute_txid();
-    hub.admit(&low).expect("low fee live");
-    let high = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: cbs[0],
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1_0000_0000),
-            script_pubkey: spk.clone(),
-        }],
-    };
-    let high_id = high.compute_txid();
-    let mut bad_child = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: high_id,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1_000),
             script_pubkey: spk,
         }],
     };
-    bad_child.input[0].witness = Witness::from_slice(&[vec![0x01], vec![0x50, 0x01]]);
-    let err = hub
-        .accept_package(&[high, bad_child])
-        .expect_err("annex child must fail");
-    assert!(
-        matches!(err, AcceptError::Policy("libre annex")),
-        "got {err}"
-    );
-    assert!(!hub.contains(&high_id));
-    assert!(
-        hub.contains(&low_id),
-        "hub package rollback must restore the RBF victim"
-    );
-    let _ = std::fs::remove_dir_all(&mp);
+    assert!(matches!(
+        hub.admit(&rejected_child),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    assert_eq!(hub.orphan_count(), count);
+    let grandchild = spend_vout(OutPoint::new(rejected_child.compute_txid(), 0), 30);
+    let _ = hub.admit(&grandchild);
+    assert_eq!(hub.orphan_count(), count);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Empty hub UTXO misses, fee estimates/bulk table, spent outpoints, and
@@ -6850,95 +6461,83 @@ fn arrivals_above_the_ladder_leave_near_targets_to_history() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Fee-snapshot refresh publishes live count/vsize/total_fee (GET /mempool).
-#[test]
-fn fee_snapshot_live_totals_match_list_live_meta() {
-    let (_store, owned_q, owned_cbs) = pad_cbs(3);
-    let q = &owned_q;
-    let cbs = owned_cbs.as_slice();
-    let mp_dir = tmp();
-    let hub = MempoolHub::open(&mp_dir, Arc::clone(q)).unwrap();
-    hub.set_relay_enabled(true);
-    let a = spend_true(cbs[0], 1_000, ScriptBuf::from_bytes(vec![0x51]));
-    hub.admit(&a).expect("admit");
-    let live = hub.list_live_meta();
-    let expect_count = live.len();
-    let expect_fee: u64 = live.iter().map(|(_, f, _)| *f).sum();
-    let expect_vsize: u64 = live.iter().map(|(_, _, w)| w.saturating_add(3) / 4).sum();
-    let (count, vsize, total_fee) = hub.mempool_live_totals();
-    assert_eq!(count, expect_count);
-    assert_eq!(vsize, expect_vsize);
-    assert_eq!(total_fee, expect_fee);
-    assert!(expect_count >= 1);
-    assert!(expect_fee > 0);
-    // Electrum histogram buckets are raw vsize, summing to GET /mempool vsize.
-    let hist_vsize: u64 = hub.fee_histogram().iter().map(|(_, v)| v).sum();
-    assert_eq!(hist_vsize, expect_vsize);
-    // getmempoolinfo totals: a plain spend's adjusted vsize is its raw vsize.
-    assert_eq!(
-        hub.live_adjusted_totals(),
-        (expect_count, expect_vsize, expect_fee)
-    );
-    let _ = std::fs::remove_dir_all(&mp_dir);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn accept_tx_async_runs_off_reactor() {
-    let store_dir = tmp();
-    let mp_dir = tmp();
-    let q = Query::open_or_create_tiny(&store_dir).unwrap();
-    let hub = MempoolHub::open(&mp_dir, Arc::new(q)).unwrap();
-    hub.set_relay_enabled(true);
-    let tx = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: Txid::from_byte_array([1u8; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    let r = hub.accept_tx_from_async(tx, TxOrigin::Relay(None)).await;
-    assert!(
-        matches!(
-            r,
-            Err(AcceptError::Orphaned { .. }) | Err(AcceptError::MissingPrevout(_))
-        ),
-        "async accept off reactor: {r:?}"
-    );
-    let _ = std::fs::remove_dir_all(&mp_dir);
-    let _ = std::fs::remove_dir_all(&store_dir);
-}
-
+/// Reactor-safe mempool operations run on a Tokio worker without panicking
+/// (`accept_tx_from_async`, `try_contains`, empty/parked orphan erase,
+/// `add_orphan_announcer`, `min_relay_sat_kvb`, and `rebroadcast_unbroadcast`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn try_contains_does_not_panic_on_tokio_worker() {
-    let store_dir = tmp();
-    let mp_dir = tmp();
-    let q = Query::open_or_create_tiny(&store_dir).unwrap();
-    let hub = MempoolHub::open(&mp_dir, Arc::new(q)).unwrap();
+async fn tokio_worker_mempool_reactor_safety() {
+    let (_dir, hub) = tiny_hub();
     hub.set_relay_enabled(true);
+    hub.set_min_relay_sat_kvb(250);
+    hub.note_unbroadcast(Txid::from_byte_array([1u8; 32]));
+
+    // 1. try_contains, empty erase_orphans_for_peer, min_relay_sat_kvb, rebroadcast stay safe.
     let miss = Txid::from_byte_array([0u8; 32]);
-    let join = tokio::spawn(async move {
+    let h = Arc::clone(&hub);
+    let (name, res) = tokio::spawn(async move {
         let name = std::thread::current().name().unwrap_or("").to_string();
-        let hit = hub.try_contains(&miss);
-        (name, hit)
-    });
-    let (name, hit) = join.await.expect("join worker");
-    assert!(
-        name.starts_with("tokio-rt-worker"),
-        "spawned task must run on a tokio worker, got {name:?}"
-    );
-    assert!(!hit);
-    let _ = std::fs::remove_dir_all(&mp_dir);
-    let _ = std::fs::remove_dir_all(&store_dir);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let hit = h.try_contains(&miss);
+            h.erase_orphans_for_peer(0);
+            let rate = h.min_relay_sat_kvb();
+            h.rebroadcast_unbroadcast();
+            (hit, rate)
+        }));
+        (name, res)
+    })
+    .await
+    .expect("join worker");
+    assert!(name.starts_with("tokio-rt-worker"), "{name:?}");
+    assert_eq!(res.expect("no reactor panic"), (false, 250));
+
+    // 2. accept_tx_from_async runs off a single-worker multi-thread reactor on a fresh hub.
+    std::thread::spawn(|| {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("1-worker runtime");
+        rt.block_on(async {
+            let (_dir_async, hub_async) = tiny_hub();
+            hub_async.set_relay_enabled(true);
+            let r = hub_async
+                .accept_tx_from_async(stub_tx(1, 0, Witness::new(), 1), TxOrigin::Relay(None))
+                .await;
+            assert!(
+                matches!(
+                    r,
+                    Err(AcceptError::Orphaned { .. }) | Err(AcceptError::MissingPrevout(_))
+                ),
+                "async accept off reactor: {r:?}"
+            );
+        });
+    })
+    .join()
+    .expect("join 1-worker thread");
+
+    // 3. Parked orphan announcer + erase stay reactor-safe.
+    let tx = parked_orphan_tx();
+    let wtxid = tx.compute_wtxid();
+    assert!(matches!(
+        hub.admit_from(&tx, TxOrigin::Relay(Some(4))),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    let h = Arc::clone(&hub);
+    let (name, panicked) = tokio::spawn(async move {
+        let name = std::thread::current().name().unwrap_or("").to_string();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert!(h.add_orphan_announcer(&wtxid, 8));
+            assert!(h.add_orphan_announcer(&wtxid, 9));
+            h.erase_orphans_for_peer(4);
+            h.erase_orphans_for_peer(8);
+            h.erase_orphans_for_peer(9);
+        }));
+        (name, panicked)
+    })
+    .await
+    .expect("join worker");
+    assert!(name.starts_with("tokio-rt-worker"), "{name:?}");
+    assert!(panicked.is_ok(), "{panicked:?}");
 }
 
 /// This node's API clients run their admits and tests in one lane: with
@@ -7286,57 +6885,6 @@ pub(crate) fn parked_orphan_tx() -> Transaction {
     }
 }
 
-/// Reactor-safe mempool operations run on a Tokio worker without panicking
-/// (empty `erase_orphans_for_peer`, `add_orphan_announcer` + `erase`,
-/// `min_relay_sat_kvb`, and `rebroadcast_unbroadcast`).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tokio_worker_orphan_erase_announcer_min_relay_and_rebroadcast() {
-    let (_dir, hub) = tiny_hub();
-    hub.set_relay_enabled(true);
-    hub.set_min_relay_sat_kvb(250);
-    hub.note_unbroadcast(Txid::from_byte_array([1u8; 32]));
-    let tx = parked_orphan_tx();
-    let wtxid = tx.compute_wtxid();
-
-    let h = Arc::clone(&hub);
-    let (name, res) = tokio::spawn(async move {
-        let name = std::thread::current().name().unwrap_or("").to_string();
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            h.erase_orphans_for_peer(0);
-            let rate = h.min_relay_sat_kvb();
-            h.rebroadcast_unbroadcast();
-            rate
-        }));
-        (name, res)
-    })
-    .await
-    .expect("join worker");
-    assert!(name.starts_with("tokio-rt-worker"), "{name:?}");
-    assert_eq!(res.expect("no reactor panic"), 250);
-
-    // Parked orphan announcer + erase also stay reactor-safe.
-    assert!(matches!(
-        hub.admit_from(&tx, TxOrigin::Relay(Some(4))),
-        Err(AcceptError::Orphaned { .. })
-    ));
-    let h = Arc::clone(&hub);
-    let (name, panicked) = tokio::spawn(async move {
-        let name = std::thread::current().name().unwrap_or("").to_string();
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            assert!(h.add_orphan_announcer(&wtxid, 8));
-            assert!(h.add_orphan_announcer(&wtxid, 9));
-            h.erase_orphans_for_peer(4);
-            h.erase_orphans_for_peer(8);
-            h.erase_orphans_for_peer(9);
-        }));
-        (name, panicked)
-    })
-    .await
-    .expect("join worker");
-    assert!(name.starts_with("tokio-rt-worker"), "{name:?}");
-    assert!(panicked.is_ok(), "{panicked:?}");
-}
-
 /// A session that ends while the pool is locked still erases its orphans,
 /// as Core `EraseForPeer` does. The erase leaves the Tokio worker.
 #[test]
@@ -7512,18 +7060,26 @@ fn contains_wtxid_during_slow_utxo_prepare() {
     let _ = std::fs::remove_dir_all(&store_dir);
 }
 
+/// `mempool_tx_snapshot` isolation across concurrent admit, pure staleness check,
+/// `Transaction` Arc reuse across refresh/new admit, and live fee-snapshot totals.
 #[test]
-fn mempool_tx_snapshot_two_live_and_accept_while_held() {
-    let (_store, owned_q, owned_cbs) = pad_cbs(3);
-    let q = &owned_q;
-    let cbs = owned_cbs.as_slice();
+fn mempool_tx_snapshot_age_reuse_isolation_and_totals() {
     use std::thread;
 
-    let mp_dir = tmp();
-    let hub = MempoolHub::open(&mp_dir, Arc::clone(q)).unwrap();
-    hub.set_relay_enabled(true);
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
-    let a = spend_true(cbs[0], 1_000, spk.clone());
+    // 1. Pure snapshot staleness check.
+    let now = Instant::now();
+    let max_age = FEE_SNAPSHOT_MAX_AGE;
+    let just_under = now - Duration::from_millis(999);
+    let one_second = now - max_age;
+    assert!(!is_stale(just_under, now, false, max_age));
+    assert!(is_stale(one_second, now, false, max_age));
+    assert!(is_stale(just_under, now, true, max_age));
+    assert!(is_stale(now + Duration::from_secs(1), now, false, max_age));
+
+    // 2. Two live txs, held snapshot isolation across concurrent admit, Arc reuse, and totals.
+    let (_store, q, cbs) = pad_cbs(3);
+    let (mp_dir, hub) = open_relay_hub(q);
+    let a = spend_true(cbs[0], 1_000, ScriptBuf::from_bytes(vec![0x51]));
     let b = spend_true(cbs[1], 2_000, ScriptBuf::from_bytes(vec![0x52]));
     hub.admit(&a).expect("a");
     hub.admit(&b).expect("b");
@@ -7534,86 +7090,56 @@ fn mempool_tx_snapshot_two_live_and_accept_while_held() {
     }
     let aid = a.compute_txid();
     let bid = b.compute_txid();
-    assert!(snap.get(&aid).is_some());
-    assert!(snap.get(&bid).is_some());
-    let _ = snap.get(&aid).unwrap().json.set("keep-a".into());
+    let e1 = snap.get(&aid).expect("a in snap");
+    let _ = e1.json.set("keep-a".into());
     let _ = snap.get(&bid).unwrap().json.set("keep-b".into());
+
+    hub.refresh_tx_snapshot();
+    let snap_ref = hub.mempool_tx_snapshot();
+    let e2 = snap_ref.get(&aid).expect("a in snap_ref");
+    assert!(Arc::ptr_eq(&e1.tx, &e2.tx));
+    assert_eq!(e2.json.get().map(|s| s.as_ref()), Some("keep-a"));
+
     let c = spend_true(cbs[2], 3_000, ScriptBuf::from_bytes(vec![0x53]));
     let cid = c.compute_txid();
     let held = Arc::clone(&snap);
     let h2 = Arc::clone(&hub);
-    let join = thread::spawn(move || h2.admit(&c));
-    join.join().expect("accept thread").expect("c");
-    assert_eq!(held.entries().len(), 2, "held Arc is the old snapshot");
+    thread::spawn(move || h2.admit(&c))
+        .join()
+        .unwrap()
+        .expect("c");
+    assert_eq!(held.entries().len(), 2);
     let snap2 = hub.mempool_tx_snapshot();
     assert_eq!(snap2.entries().len(), 3);
-    assert_eq!(
-        snap2.get(&aid).unwrap().json.get().map(|s| s.as_ref()),
-        Some("keep-a")
-    );
+    let e3a = snap2.get(&aid).expect("a still live");
+    let e3c = snap2.get(&cid).expect("c in snap2");
+    assert!(Arc::ptr_eq(&e2.tx, &e3a.tx));
+    assert!(!Arc::ptr_eq(&e3a.tx, &e3c.tx));
+    assert_eq!(e3a.json.get().map(|s| s.as_ref()), Some("keep-a"));
     assert_eq!(
         snap2.get(&bid).unwrap().json.get().map(|s| s.as_ref()),
         Some("keep-b")
     );
-    assert!(snap2.get(&cid).unwrap().json.get().is_none());
-    let _ = std::fs::remove_dir_all(&mp_dir);
-}
+    assert!(e3c.json.get().is_none());
 
-#[test]
-fn snapshot_age_is_a_pure_stale_check() {
-    let now = Instant::now();
-    let max_age = FEE_SNAPSHOT_MAX_AGE;
-    let just_under = now - Duration::from_millis(999);
-    let one_second = now - max_age;
-    assert!(
-        !is_stale(just_under, now, false, max_age),
-        "a snapshot just under 1s old is fresh"
+    // 3. Fee-snapshot live totals match list_live_meta, fee_histogram, and live_adjusted_totals.
+    let live = hub.list_live_meta();
+    let expect_count = live.len();
+    let expect_fee: u64 = live.iter().map(|(_, f, _)| *f).sum();
+    let expect_vsize: u64 = live.iter().map(|(_, _, w)| w.saturating_add(3) / 4).sum();
+    assert_eq!(
+        hub.mempool_live_totals(),
+        (expect_count, expect_vsize, expect_fee)
     );
-    assert!(
-        is_stale(one_second, now, false, max_age),
-        "a snapshot computed 1s ago is stale"
+    assert!(expect_count >= 1 && expect_fee > 0);
+    assert_eq!(
+        hub.fee_histogram().iter().map(|(_, v)| v).sum::<u64>(),
+        expect_vsize
     );
-    assert!(
-        is_stale(just_under, now, true, max_age),
-        "dirty refreshes before the age"
+    assert_eq!(
+        hub.live_adjusted_totals(),
+        (expect_count, expect_vsize, expect_fee)
     );
-    assert!(
-        is_stale(now + Duration::from_secs(1), now, false, max_age),
-        "a computed_at in the future is stale"
-    );
-}
-
-#[test]
-fn mempool_tx_snapshot_refresh_reuses_tx_arc() {
-    let (_store, owned_q, owned_cbs) = pad_cbs(3);
-    let q = &owned_q;
-    let cbs = owned_cbs.as_slice();
-    let mp_dir = tmp();
-    let hub = MempoolHub::open(&mp_dir, Arc::clone(q)).unwrap();
-    hub.set_relay_enabled(true);
-    let a = spend_true(cbs[0], 1_000, ScriptBuf::from_bytes(vec![0x51]));
-    hub.admit(&a).expect("a");
-    let snap1 = hub.mempool_tx_snapshot();
-    let aid = a.compute_txid();
-    let e1 = snap1.get(&aid).expect("a in snap1");
-    let _ = e1.json.set("keep-a".into());
-    hub.refresh_tx_snapshot();
-    let snap2 = hub.mempool_tx_snapshot();
-    let e2 = snap2.get(&aid).expect("a in snap2");
-    assert!(
-        Arc::ptr_eq(&e1.tx, &e2.tx),
-        "unchanged live set must reuse Transaction Arc"
-    );
-    assert_eq!(e2.json.get().map(|s| s.as_ref()), Some("keep-a"));
-    let b = spend_true(cbs[1], 2_000, ScriptBuf::from_bytes(vec![0x52]));
-    hub.admit(&b).expect("b");
-    let snap3 = hub.mempool_tx_snapshot();
-    let bid = b.compute_txid();
-    let e3a = snap3.get(&aid).expect("a still live");
-    let e3b = snap3.get(&bid).expect("b in snap3");
-    assert!(Arc::ptr_eq(&e2.tx, &e3a.tx), "A reused across new admit");
-    assert!(!Arc::ptr_eq(&e3a.tx, &e3b.tx), "new admit gets its own Arc");
-    assert!(e3b.json.get().is_none());
     let _ = std::fs::remove_dir_all(&mp_dir);
 }
 
@@ -9472,181 +8998,6 @@ fn orphan_write_skips_the_reactor_when_the_lock_is_busy() {
     holder.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&store_dir);
-}
-
-#[test]
-fn extra_compact_fill_skips_mempool_and_orphan_wtxids() {
-    use bitcoin::bip152::ShortId;
-    let (_store, q, cbs) = pad_cbs(3);
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let pooled = spend_true(cbs[0], 10_000, ScriptBuf::from_bytes(vec![0x51]));
-    hub.admit(&pooled).expect("pooled");
-    assert!(hub.try_note_extra_compact(&pooled));
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    let nonce = 3u64;
-    let keys = ShortId::calculate_siphash_keys(&genesis.header, nonce);
-    let sid =
-        |tx: &Transaction| ShortId::with_siphash_keys(&tx.compute_wtxid().to_raw_hash(), keys);
-    let (_map, fill) = hub
-        .try_cmpct_avail(&genesis.header, nonce, 2, &[sid(&pooled)], &[])
-        .expect("avail");
-    assert!(fill.mempool.contains(&pooled.compute_wtxid()));
-    assert!(
-        !fill.extra.contains(&pooled.compute_wtxid()),
-        "a live mempool body is not also extra"
-    );
-
-    let parked = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: Txid::from_byte_array([9u8; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    assert!(matches!(
-        hub.admit(&parked),
-        Err(AcceptError::Orphaned { .. })
-    ));
-    assert!(hub.try_note_extra_compact(&parked));
-    let (_map, fill) = hub
-        .try_cmpct_avail(&genesis.header, nonce, 2, &[sid(&parked)], &[])
-        .expect("orphan avail");
-    assert!(fill.orphan.contains(&parked.compute_wtxid()));
-    assert!(
-        !fill.extra.contains(&parked.compute_wtxid()),
-        "an orphan body is not also extra"
-    );
-
-    let extra_only = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: Txid::from_byte_array([8u8; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    assert!(hub.try_note_extra_compact(&extra_only));
-    let (_map, fill) = hub
-        .try_cmpct_avail(&genesis.header, nonce, 2, &[sid(&extra_only)], &[])
-        .expect("extra avail");
-    assert!(
-        fill.extra.contains(&extra_only.compute_wtxid()),
-        "a compact-seen extra fills when it is in neither mempool nor orphan"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn note_if_accept_failure_marks_child_txid_of_a_rejected_parent() {
-    let dir = tmp();
-    let store_dir = tmp();
-    let q = Query::open_or_create_tiny(&store_dir).unwrap();
-    let hub = MempoolHub::open(&dir, Arc::new(q)).unwrap();
-    let parent = Txid::from_byte_array([0x21; 32]);
-    let child_of = |parent: Txid| Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: parent,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::from_slice(&[vec![0x01]]),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    let missing = child_of(parent);
-    let other = child_of(Txid::from_byte_array([0x22; 32]));
-    let err = AcceptError::MissingPrevout(missing.input[0].previous_output);
-    hub.note_if_accept_failure(&other, &err);
-    assert!(
-        !hub.try_recent_reject_txid(&other.compute_txid()),
-        "a missing prevout without a rejected parent does not mark the child txid"
-    );
-    hub.note_recent_reject_txid(parent);
-    hub.note_if_accept_failure(&missing, &err);
-    assert!(
-        hub.try_recent_reject_txid(&missing.compute_txid()),
-        "a child of a rejected parent is marked by txid"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&store_dir);
-}
-
-#[test]
-fn chain_create_fks_skips_unconfirmed_mempool_parents() {
-    let (_store, q, cbs) = pad_cbs(3);
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let parent = spend_true(cbs[0], 10_000, ScriptBuf::from_bytes(vec![0x51]));
-    hub.admit(&parent).expect("parent");
-    let child = spend_vout(
-        OutPoint {
-            txid: parent.compute_txid(),
-            vout: 0,
-        },
-        49_9980_0000,
-    );
-    hub.admit(&child).expect("child");
-    let g = hub.lock_read();
-    let empty = HashSet::new();
-    let (op_fk, missing) = hub
-        .chain_create_fks(&g, &[child.compute_txid()], &empty)
-        .expect("create fks");
-    let parent_op = child.input[0].previous_output;
-    assert!(
-        !op_fk.contains_key(&parent_op) && !missing.contains(&parent_op),
-        "an unconfirmed mempool parent is not a chain create"
-    );
-    let mut resident = HashSet::new();
-    resident.insert(parent.compute_txid());
-    let (_op_fk, missing) = hub
-        .chain_create_fks(&g, &[child.compute_txid()], &resident)
-        .expect("resident parent");
-    assert!(
-        missing.contains(&parent_op),
-        "a mempool parent already known confirmed is looked up on chain"
-    );
-    drop(g);
-    let chain_spend = spend_true(cbs[1], 10_000, ScriptBuf::from_bytes(vec![0x51]));
-    hub.admit(&chain_spend).expect("chain spend");
-    let g = hub.lock_read();
-    let (op_fk, missing) = hub
-        .chain_create_fks(&g, &[chain_spend.compute_txid()], &empty)
-        .expect("chain create");
-    let cb_op = chain_spend.input[0].previous_output;
-    assert!(
-        op_fk.contains_key(&cb_op) && missing.is_empty(),
-        "a confirmed coinbase parent is a chain create"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
