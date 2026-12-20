@@ -17,31 +17,113 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 #[test]
-fn fork_tips_drop_the_oldest_at_the_cap() {
+fn fork_tips_and_ancestor_walk_bounds() {
+    // 1. ForkTips drops the oldest hash at FORK_TIP_CAP and leaves kept hashes in place.
     let mut tips = ForkTips::new();
-    let hashes: Vec<BlockHash> = (0..65u8)
+    let hashes65: Vec<BlockHash> = (0..65u8)
         .map(|i| BlockHash::from_byte_array([i; 32]))
         .collect();
-    for hash in &hashes {
+    for hash in &hashes65 {
         tips.insert(*hash);
     }
     let kept: Vec<BlockHash> = tips.iter().collect();
     assert_eq!(kept.len(), FORK_TIP_CAP);
-    assert!(!kept.contains(&hashes[0]));
-    assert_eq!(kept[0], hashes[1]);
-    assert_eq!(*kept.last().unwrap(), hashes[64]);
-    tips.remove(&hashes[1]);
-    assert!(!tips.iter().any(|h| h == hashes[1]));
-    let before = tips.iter().count();
-    tips.insert(hashes[64]);
-    assert_eq!(
-        tips.iter().count(),
-        before,
-        "a hash already kept is not moved"
+    assert!(
+        !kept.contains(&hashes65[0])
+            && kept[0] == hashes65[1]
+            && *kept.last().unwrap() == hashes65[64]
     );
-    tips.insert(hashes[1]);
-    assert_eq!(tips.iter().count(), before + 1);
-    assert_eq!(tips.iter().last(), Some(hashes[1]));
+    tips.remove(&hashes65[1]);
+    assert!(!tips.iter().any(|h| h == hashes65[1]));
+    let before = tips.iter().count();
+    tips.insert(hashes65[64]);
+    assert_eq!(tips.iter().count(), before);
+    tips.insert(hashes65[1]);
+    assert_eq!(
+        (tips.iter().count(), tips.iter().last()),
+        (before + 1, Some(hashes65[1]))
+    );
+
+    // 2. ancestor_walk stops at cap and remember_stored_header avoids re-walking.
+    let hashes: Vec<BlockHash> = (0..9u8)
+        .map(|i| BlockHash::from_byte_array([i + 1; 32]))
+        .collect();
+    let header_for = |prev: BlockHash| Header {
+        version: Version::from_consensus(4),
+        prev_blockhash: prev,
+        merkle_root: bitcoin::TxMerkleNode::from_byte_array([0; 32]),
+        time: 1,
+        bits: CompactTarget::from_consensus(0x207f_ffff),
+        nonce: 0,
+    };
+    let lookup = |hash: &BlockHash| {
+        let idx = hashes.iter().position(|h| h == hash)?;
+        Some(header_for(*hashes.get(idx + 1)?))
+    };
+    let known = |hash: &BlockHash| (hash == &hashes[8]).then_some(0);
+    let mut steps = 0u32;
+    assert_eq!(
+        ancestor_walk(
+            &hashes[0],
+            4,
+            |h| {
+                steps += 1;
+                lookup(h)
+            },
+            known
+        ),
+        None
+    );
+    assert_eq!(steps, 4);
+
+    steps = 0;
+    let mut batch = HashMap::new();
+    remember_stored_header(
+        &mut batch,
+        hashes[0].to_byte_array(),
+        hashes[1].to_byte_array(),
+        Fk::NULL,
+        header_for(hashes[1]),
+        || {
+            ancestor_walk(
+                &hashes[0],
+                4,
+                |h| {
+                    steps += 1;
+                    lookup(h)
+                },
+                known,
+            )
+        },
+    );
+    let child = BlockHash::from_byte_array([0x44; 32]);
+    remember_stored_header(
+        &mut batch,
+        child.to_byte_array(),
+        hashes[0].to_byte_array(),
+        Fk(1),
+        header_for(hashes[0]),
+        || {
+            ancestor_walk(
+                &child,
+                4,
+                |h| {
+                    steps += 1;
+                    lookup(h)
+                },
+                known,
+            )
+        },
+    );
+    assert_eq!(steps, 4);
+    assert_eq!(
+        batch.get(&hashes[0].to_byte_array()).map(|n| n.height),
+        Some(None)
+    );
+    assert_eq!(
+        batch.get(&child.to_byte_array()).map(|n| n.height),
+        Some(None)
+    );
 }
 use bitcoin::absolute::LockTime;
 use bitcoin::block::Version;
@@ -221,110 +303,6 @@ fn a_full_invalid_file_keeps_the_newest_failure() {
     assert!(
         !hub.is_block_invalid(&first),
         "a count past the cap does not parse"
-    );
-}
-
-#[test]
-fn ancestor_walk_stops_at_cap() {
-    let hashes: Vec<BlockHash> = (0..9u8)
-        .map(|i| BlockHash::from_byte_array([i + 1; 32]))
-        .collect();
-    let mut steps = 0u32;
-    let got = ancestor_walk(
-        &hashes[0],
-        4,
-        |hash| {
-            steps += 1;
-            let idx = hashes.iter().position(|h| h == hash)?;
-            let prev = *hashes.get(idx + 1)?;
-            Some(Header {
-                version: Version::from_consensus(4),
-                prev_blockhash: prev,
-                merkle_root: bitcoin::TxMerkleNode::from_byte_array([0; 32]),
-                time: 1,
-                bits: CompactTarget::from_consensus(0x207f_ffff),
-                nonce: 0,
-            })
-        },
-        |hash| (hash == &hashes[8]).then_some(0),
-    );
-    assert_eq!(got, None);
-    assert_eq!(steps, 4);
-}
-
-/// A stored header past the cap is still kept, and the next header does
-/// not walk those steps again.
-#[test]
-fn stored_run_past_the_cap_is_kept_and_walks_once() {
-    let hashes: Vec<BlockHash> = (0..9u8)
-        .map(|i| BlockHash::from_byte_array([i + 1; 32]))
-        .collect();
-    let header_for = |prev: BlockHash| Header {
-        version: Version::from_consensus(4),
-        prev_blockhash: prev,
-        merkle_root: bitcoin::TxMerkleNode::from_byte_array([0; 32]),
-        time: 1,
-        bits: CompactTarget::from_consensus(0x207f_ffff),
-        nonce: 0,
-    };
-    let lookup = |hash: &BlockHash| {
-        let idx = hashes.iter().position(|h| h == hash)?;
-        let prev = *hashes.get(idx + 1)?;
-        Some(header_for(prev))
-    };
-    let known = |hash: &BlockHash| (hash == &hashes[8]).then_some(0);
-    let mut steps = 0u32;
-    let mut batch = HashMap::new();
-    let cap = 4;
-    remember_stored_header(
-        &mut batch,
-        hashes[0].to_byte_array(),
-        hashes[1].to_byte_array(),
-        rbitcoin_primitives::Fk::NULL,
-        header_for(hashes[1]),
-        || {
-            ancestor_walk(
-                &hashes[0],
-                cap,
-                |hash| {
-                    steps += 1;
-                    lookup(hash)
-                },
-                known,
-            )
-        },
-    );
-    let child = BlockHash::from_byte_array([0x44; 32]);
-    remember_stored_header(
-        &mut batch,
-        child.to_byte_array(),
-        hashes[0].to_byte_array(),
-        rbitcoin_primitives::Fk(1),
-        header_for(hashes[0]),
-        || {
-            ancestor_walk(
-                &child,
-                cap,
-                |hash| {
-                    steps += 1;
-                    lookup(hash)
-                },
-                known,
-            )
-        },
-    );
-    assert_eq!(
-        steps, 4,
-        "the run walks one capped chain, not one per header"
-    );
-    assert_eq!(
-        batch.get(&hashes[0].to_byte_array()).map(|n| n.height),
-        Some(None),
-        "a header past the cap is still kept"
-    );
-    assert_eq!(
-        batch.get(&child.to_byte_array()).map(|n| n.height),
-        Some(None)
     );
 }
 
@@ -2741,7 +2719,7 @@ fn ensure_headers_batch_chain_and_missing_parent() {
 }
 
 #[test]
-fn tip_accept_line_is_timestamped_json() {
+fn tip_accept_line_format_and_drain_ns() {
     let line = format_tip_accept_sh_line(&TipAcceptShInput {
         height: 961_445,
         tx_count: 4,
@@ -2763,23 +2741,19 @@ fn tip_accept_line_is_timestamped_json() {
         sh_lag: 0,
         sh: rbitcoin_query::TipShSnap::default(),
     });
-    assert!(line.starts_with('{') && line.ends_with('}'), "{line}");
-    assert!(line.contains("\"height\":961445"), "{line}");
-    assert!(line.contains("\"ts\":"), "{line}");
-    assert!(line.contains("\"wall_ns\":2500000000"), "{line}");
-}
-
-#[test]
-fn tip_accept_drain_ns_is_the_head_join() {
+    assert!(
+        line.starts_with('{')
+            && line.ends_with('}')
+            && line.contains("\"height\":961445")
+            && line.contains("\"ts\":")
+            && line.contains("\"wall_ns\":2500000000"),
+        "{line}"
+    );
     let (_dir, hub) = tmp_hub();
     tip_accept_stats_reset(&hub.query);
     rbitcoin_query::note_confirm(&hub.query.confirm_stats().write_head_sub_ns, 42_000);
     rbitcoin_query::note_confirm(&hub.query.confirm_stats().write_drain_join_ns, 99_000);
-    let line = log_tip_accept_sh(&hub.query, 1, 1, 1, 0, 0);
-    assert!(
-        line.contains("\"drain_ns\":99000"),
-        "drain_ns is the residual head join: {line}"
-    );
+    assert!(log_tip_accept_sh(&hub.query, 1, 1, 1, 0, 0).contains("\"drain_ns\":99000"));
 }
 
 #[test]
@@ -2831,32 +2805,6 @@ fn ensure_genesis_accept_extend_and_already_have() {
     );
     assert!(hub.mempool().is_none());
     let _ = hub.subscribe_tips();
-}
-
-/// A failed rebuild must not leave a prefix the next call will extend.
-#[test]
-fn chain_work_error_leaves_prefix_empty() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let b1 = mine(hub.tip_hash().unwrap(), 1_300_000_000, 1);
-    hub.accept_block(b1).unwrap();
-    assert!(hub.chain_work().is_ok());
-    hub.test_clear_chain_work_prefix();
-    hub.query
-        .store()
-        .confirmed
-        .set(
-            &rbitcoin_store::ClassCWrite::for_test(),
-            rbitcoin_primitives::Height(1),
-            Fk(9_000),
-        )
-        .unwrap();
-    assert!(hub.chain_work().is_err());
-    assert_eq!(
-        hub.test_chain_work_prefix_len(),
-        0,
-        "a failed chain-work fill does not keep the heights already summed"
-    );
 }
 
 /// Shifted `nBits` must not still sum, so the three headers use different targets.
@@ -2958,13 +2906,8 @@ fn three_block_hub() -> (rbitcoin_query::testutil::TempDir, ChainHub) {
     (dir, hub)
 }
 
-/// A confirmed header whose `bits` decode to a zero target carries all-ones
-/// work. Both prefix builders saturate there: the append past a warm prefix
-/// and the cold fill from `header.body`. A sum on top of that prefix
-/// saturates too. A range above it is not the difference of two capped
-/// totals: that read is an error, not zero work for the tip side.
 #[test]
-fn chain_work_prefix_saturates_on_zero_target_bits() {
+fn chain_work_zero_target_saturation_and_anti_dos_floor() {
     let (_dir, hub) = three_block_hub();
     plant_zero_target_header(&hub, 2);
     let saturated = Work::from_be_bytes([0xff; 32]);
@@ -2978,16 +2921,13 @@ fn chain_work_prefix_saturates_on_zero_target_bits() {
         saturated
     );
     for fork in [0, 1, 2] {
-        let err = hub.work_from_fork_to_tip(Some(fork)).unwrap_err();
-        assert!(err.is_local_fault(), "fork {fork}: {err}");
+        assert!(hub
+            .work_from_fork_to_tip(Some(fork))
+            .unwrap_err()
+            .is_local_fault());
     }
     assert_eq!(hub.work_from_fork_to_tip(None).unwrap(), saturated);
-}
 
-/// The anti-DoS window adds the tip header's work 144 times. A tip header
-/// with a zero target saturates the window instead of overflowing it.
-#[test]
-fn anti_dos_threshold_with_a_zero_target_tip_header() {
     let (_dir, hub) = three_block_hub();
     plant_zero_target_header(&hub, 3);
     hub.test_clear_chain_work_prefix();
@@ -2996,6 +2936,25 @@ fn anti_dos_threshold_with_a_zero_target_tip_header() {
         .min_chain_work_floor()
         .map_or(Work::from_be_bytes([0u8; 32]), Work::from_be_bytes);
     assert_eq!(hub.anti_dos_work_threshold(), floor);
+
+    // Failed chain-work fill leaves prefix empty.
+    let (_dir, hub) = tmp_hub();
+    hub.ensure_genesis().unwrap();
+    let b1 = mine(hub.tip_hash().unwrap(), 1_300_000_000, 1);
+    hub.accept_block(b1).unwrap();
+    assert!(hub.chain_work().is_ok());
+    hub.test_clear_chain_work_prefix();
+    hub.query
+        .store()
+        .confirmed
+        .set(
+            &rbitcoin_store::ClassCWrite::for_test(),
+            Height(1),
+            Fk(9_000),
+        )
+        .unwrap();
+    assert!(hub.chain_work().is_err());
+    assert_eq!(hub.test_chain_work_prefix_len(), 0);
 }
 
 /// Multi-peer concurrent accept of the same tip block: exactly one Accepted,
