@@ -11,8 +11,7 @@ use rbitcoin_query::*;
 use rbitcoin_store::TxStatRow;
 use rbitcoin_store::{script_hash, HeaderRecord, InputRecord, OutputRecord, StoreError, TxRecord};
 
-#[test]
-fn query_open_clears_strong_above_tip() {
+fn check_open_clears_strong_above_tip_and_restores_in_window() {
     let (dir, q) = temp_query("open-repair-above-tip");
     let (mut h0, _) = coinbase_block(0, Fk::NULL, None);
     h0.hash = rbitcoin_store::block_header_hash(
@@ -24,21 +23,15 @@ fn query_open_clears_strong_above_tip() {
         h0.nonce,
     );
     let hfk = q.put_header(&h0).unwrap();
-    q.store()
-        .confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), hfk)
-        .unwrap();
+    let w = rbitcoin_store::ClassCWrite::for_test();
+    q.store().confirmed.set(&w, Height(0), hfk).unwrap();
     q.store().rebuild_height_fence().unwrap();
     let leftover = Fk(99);
-    q.store()
-        .strong_tx
-        .set_strong(&rbitcoin_store::ClassCWrite::for_test(), leftover, hfk)
-        .unwrap();
+    q.store().strong_tx.set_strong(&w, leftover, hfk).unwrap();
     q.store().flush_class_c_tip().unwrap();
     assert_eq!(q.tip_height(), Some(Height(0)));
     assert!(q.store().strong_tx.is_strong(leftover).unwrap());
     drop(q);
-
     let q = Query::open_or_create_tiny(dir.path()).unwrap();
     assert_eq!(
         q.tip_height(),
@@ -49,6 +42,57 @@ fn query_open_clears_strong_above_tip() {
         !q.store().strong_tx.is_strong(leftover).unwrap(),
         "open must clear leftover strong above the fence"
     );
+
+    let (dir2, q2) = temp_query("strong-open-order");
+    let mut prev = Fk::NULL;
+    let mut hash: Option<[u8; 32]> = None;
+    for h in 0u32..8 {
+        let (mut header, tx) = coinbase_block(h, prev, hash);
+        header.merkle_root = tx.tx.txid;
+        header.hash = rbitcoin_store::block_header_hash(
+            header.version,
+            &hash.unwrap_or([0u8; 32]),
+            &header.merkle_root,
+            header.timestamp,
+            header.bits,
+            header.nonce,
+        );
+        hash = Some(header.hash);
+        prev = q2.connect_block(Height(h), &header, &[tx]).unwrap();
+    }
+    let tip_tx = q2.block_tx_fks(Height(7)).unwrap()[0];
+    q2.store().strong_tx.set_unstrong(&w, tip_tx).unwrap();
+    q2.store().strong_tx.flush().unwrap();
+    assert!(!q2.store().is_confirmed_strong(tip_tx).unwrap());
+    drop(q2);
+    let q2 = Query::open_or_create_tiny(&dir2).unwrap();
+    assert_eq!(
+        q2.tip_height(),
+        Some(Height(7)),
+        "a torn in-window strong bit must not shrink the tip"
+    );
+    assert!(
+        q2.store().is_confirmed_strong(tip_tx).unwrap(),
+        "open must restore the fence bit before revalidation"
+    );
+}
+
+#[test]
+fn query_open_strong_repair_and_spill_skip() {
+    check_open_clears_strong_above_tip_and_restores_in_window();
+
+    let (_dir, q) = temp_query("spill-or");
+    assert!(q.read_spill_rows(0, &[]).unwrap().is_empty());
+    let (h0, ta) = coinbase_block(0, Fk::NULL, None);
+    let _ = q.connect_block(Height(0), &h0, &[ta]).unwrap();
+    let fk = q.block_tx_fks(Height(0)).unwrap()[0];
+    q.set_prune_seqsigwit(true).unwrap();
+    q.set_pruneheight(Some(Height(0))).unwrap();
+    #[cfg(debug_assertions)]
+    rbitcoin_query::arm_spill_read_trace();
+    assert!(q.read_spill_rows(0, &[(fk, 1)]).unwrap().is_empty());
+    #[cfg(debug_assertions)]
+    assert_eq!(rbitcoin_query::take_spill_reads(), 0);
 }
 
 #[test]
@@ -155,80 +199,83 @@ fn published_tip_height_index_and_seed_neighborhood() {
     assert!(q2.published_tip().is_none());
 }
 
-/// Empty wants do not read a missing height. An unretained height does not
-/// open the keep file.
-#[test]
-fn read_spill_rows_skips_empty_or_unretained() {
-    let (_dir, q) = temp_query("spill-or");
-    assert!(
-        q.read_spill_rows(0, &[]).unwrap().is_empty(),
-        "empty wants must not require a block at that height"
-    );
-    let (h0, ta) = coinbase_block(0, Fk::NULL, None);
-    let _ = q.connect_block(Height(0), &h0, &[ta]).unwrap();
-    let fk = q.block_tx_fks(Height(0)).unwrap()[0];
-    q.set_prune_seqsigwit(true).unwrap();
-    q.set_pruneheight(Some(Height(0))).unwrap();
-    // No keep file exists: a missing file also yields an empty map. The
-    // trace is what shows the retention guard never opened it.
-    #[cfg(debug_assertions)]
-    rbitcoin_query::arm_spill_read_trace();
-    assert!(
-        q.read_spill_rows(0, &[(fk, 1)]).unwrap().is_empty(),
-        "a pruned unpinned height is not read"
-    );
-    #[cfg(debug_assertions)]
-    assert_eq!(
-        rbitcoin_query::take_spill_reads(),
-        0,
-        "a pruned unpinned height must not open the keep file"
-    );
-}
-
-#[test]
-fn published_height_index_shrink_lag_and_lock_free_catchup() {
+fn check_height_index_lag_catchup_and_log() {
     let (_dir, q) = temp_query("pub-h-index");
     let hashes = h2h_pad_0_4(&q);
     assert_eq!(q.published_height_of_hash(&hashes[4]), Some(Height(4)));
-
-    // A lagging index does not fill on lookup, and explicit catch-up reads
-    // headers before taking `height_by_hash`.
     q.leave_height_index_gap_for_test(1);
-    assert_eq!(
-        q.published_height_of_hash(&hashes[1]),
-        Some(Height(1)),
-        "a hash at or below the indexed tip is still that height"
-    );
-    assert_eq!(
-        q.published_height_of_hash(&hashes[4]),
-        None,
-        "a lagging index is not filled from this lookup"
-    );
+    assert_eq!(q.published_height_of_hash(&hashes[1]), Some(Height(1)));
+    assert_eq!(q.published_height_of_hash(&hashes[4]), None);
     rbitcoin_query::chain_view::reset_index_io_under_lock();
     q.ensure_height_by_hash_index(q.tip_height().unwrap())
         .unwrap();
-    assert_eq!(
-        rbitcoin_query::chain_view::index_io_under_lock(),
-        0,
-        "catch-up reads headers before taking height_by_hash"
-    );
+    assert_eq!(rbitcoin_query::chain_view::index_io_under_lock(), 0);
     assert_height(&q, &hashes[4], 4);
-
-    // A disconnect lowers the store tip before shrinking the index.
     q.store()
         .confirmed
         .disconnect_tip(&rbitcoin_store::ClassCWrite::for_test(), Height(4))
         .unwrap();
     assert_eq!(q.tip_height(), Some(Height(3)));
-    assert_eq!(
-        q.published_height_of_hash(&hashes[1]),
-        Some(Height(1)),
-        "a hash below the live tip is still connected"
+    assert_eq!(q.published_height_of_hash(&hashes[1]), Some(Height(1)));
+    assert_eq!(q.published_height_of_hash(&hashes[4]), None);
+
+    let (_dir_log, q_log) = temp_query("h2h-log");
+    let hashes_log = h2h_pad_0_4(&q_log);
+    q_log.invalidate_height_by_hash_index();
+    rbitcoin_log::capture_logs(true);
+    q_log
+        .ensure_height_by_hash_index(q_log.tip_height().unwrap())
+        .unwrap();
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    let text = logs
+        .iter()
+        .map(|(_, line)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains("query: height index 0..=4 (5 headers)"),
+        "{text}"
     );
-    assert_eq!(
-        q.published_height_of_hash(&hashes[4]),
-        None,
-        "the height the store left is not connected"
+    assert!(
+        text.contains("query: height index done headers=5"),
+        "{text}"
+    );
+    assert_height(&q_log, &hashes_log[4], 4);
+}
+
+#[test]
+fn height_index_full_log_and_stale_snapshot_shrink() {
+    check_height_index_lag_catchup_and_log();
+
+    let (_dir, q) = temp_query("h2h-stale");
+    let hashes = h2h_pad_0_4(&q);
+    q.invalidate_height_by_hash_index();
+    let w = rbitcoin_store::ClassCWrite::for_test();
+    q.store
+        .confirmed
+        .disconnect_tip(&w, Height(4))
+        .expect("shrink confirmed without map ensure");
+    q.store.height_fence_pop_tip(Height(4));
+    assert_eq!(q.tip_height(), Some(Height(3)));
+    q.ensure_height_by_hash_index(Height(4))
+        .expect("stale snapshot of old tip retries live tip");
+    assert!(q.height_of_hash(&hashes[4]).unwrap().is_none());
+    assert_height(&q, &hashes[3], 3);
+
+    while let Some(h) = q.tip_height() {
+        q.store.confirmed.disconnect_tip(&w, h).unwrap();
+        q.store.height_fence_pop_tip(h);
+    }
+    q.ensure_height_by_hash_index(Height(5))
+        .expect("unpublished height with no tip clears the map");
+    assert!(q.height_of_hash(&hashes[0]).unwrap().is_none());
+    let empty_fill = q
+        .ensure_height_by_hash_index(Height(0))
+        .expect_err("empty confirmed[]");
+    assert!(
+        empty_fill.to_string().contains("height_by_hash"),
+        "{empty_fill}"
     );
 }
 
@@ -621,153 +668,64 @@ fn h2h_pad_0_4(q: &Query) -> Vec<[u8; 32]> {
     hashes
 }
 
-/// Open rebuilds the confirmed hash map from height 0. The walk names its
-/// window so a multi-minute restart is not a silent gap before spend replay.
-#[test]
-fn full_height_index_logs_the_walk() {
-    let (_dir, q) = temp_query("h2h-log");
-    let hashes = h2h_pad_0_4(&q);
-    q.invalidate_height_by_hash_index();
-    rbitcoin_log::capture_logs(true);
-    q.ensure_height_by_hash_index(q.tip_height().unwrap())
-        .unwrap();
-    let logs = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    let text = logs
-        .iter()
-        .map(|(_, line)| line.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        text.contains("query: height index 0..=4 (5 headers)"),
-        "{text}"
-    );
-    assert!(
-        text.contains("query: height index done headers=5"),
-        "{text}"
-    );
-    assert_height(&q, &hashes[4], 4);
-}
-
-/// A concurrent disconnect can shrink `confirmed[]` between a reader's tip
-/// snapshot and its height-index walk. No single session interleaves that,
-/// so the stale-snapshot retry and the empty-chain arms stay a unit.
-#[test]
-fn height_of_hash_stale_snapshot_after_confirmed_shrink_is_none() {
-    let (_dir, q) = temp_query("h2h-stale");
-    let hashes = h2h_pad_0_4(&q);
-    q.invalidate_height_by_hash_index();
-    q.store
-        .confirmed
-        .disconnect_tip(&rbitcoin_store::ClassCWrite::for_test(), Height(4))
-        .expect("shrink confirmed without map ensure");
-    q.store.height_fence_pop_tip(Height(4));
-    assert_eq!(q.tip_height(), Some(Height(3)));
-    q.ensure_height_by_hash_index(Height(4))
-        .expect("stale snapshot of old tip retries live tip");
-    assert!(
-        q.height_of_hash(&hashes[4]).unwrap().is_none(),
-        "disconnected tip hash is not confirmed"
-    );
-    assert_height(&q, &hashes[3], 3);
-
-    while let Some(h) = q.tip_height() {
-        q.store
-            .confirmed
-            .disconnect_tip(&rbitcoin_store::ClassCWrite::for_test(), h)
-            .unwrap();
-        q.store.height_fence_pop_tip(h);
-    }
-    q.ensure_height_by_hash_index(Height(5))
-        .expect("unpublished height with no tip clears the map");
-    assert!(q.height_of_hash(&hashes[0]).unwrap().is_none());
-    let empty_fill = q
-        .ensure_height_by_hash_index(Height(0))
-        .expect_err("empty confirmed[] is not a tip-0 map");
-    assert!(
-        empty_fill.to_string().contains("height_by_hash"),
-        "{empty_fill}"
-    );
-}
-
-#[test]
-fn sh_writebehind_does_not_seed_until_release() {
+fn check_sh_wb_release_and_sync_before_hwm() {
     let (_dir, q) = temp_query("sh-no-seed-until-release");
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
     q.commit_class_a_only(&h0, &[t0]).unwrap();
     q.confirm_block(Height(0), &h0.hash).unwrap();
-
     assert_eq!(q.sh_indexed_through_height(), None);
     assert!(
         q.take_sh_job_for_apply().is_none(),
         "durable apply must not take an unreleased job"
     );
     let sh = script_hash(&[0x51]);
-    assert_eq!(
-        q.scripthash_history(&sh).unwrap().len(),
-        1,
-        "pending records must still be visible before release"
-    );
+    assert_eq!(q.scripthash_history(&sh).unwrap().len(), 1);
     let written0 = q
         .confirm_stats()
         .sh_written_n
         .load(std::sync::atomic::Ordering::Relaxed);
-
     q.release_index_writebehind(Height(0));
     q.apply_sh_pending().unwrap();
     assert_eq!(q.sh_indexed_through_height(), Some(0));
     assert_eq!(q.scripthash_history(&sh).unwrap().len(), 1);
-    let written1 = q
-        .confirm_stats()
-        .sh_written_n
-        .load(std::sync::atomic::Ordering::Relaxed);
     assert!(
-        written1 >= written0,
-        "release+apply must be allowed to write durable SH"
+        q.confirm_stats()
+            .sh_written_n
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= written0
     );
-}
 
-/// Write-behind syncs the scripthash tables before `include_hwm` claims their
-/// creates (a power cut must not leave the HWM ahead of body/head bytes):
-/// once for a burst of queued catch-up jobs, once for a released tip job.
-#[test]
-fn sh_writebehind_syncs_tables_before_include_hwm() {
-    let (_dir, q) = temp_query("sh-sync-before-hwm");
+    let (_dir2, q2) = temp_query("sh-sync-before-hwm");
     let mut prev = Fk::NULL;
     let mut parent = None;
     let mut connect = |h: u32| {
         let (header, ta) = coinbase_block(h, prev, parent);
-        q.commit_class_a_only(&header, &[ta]).unwrap();
-        prev = q.confirm_block(Height(h), &header.hash).unwrap();
+        q2.commit_class_a_only(&header, &[ta]).unwrap();
+        prev = q2.confirm_block(Height(h), &header.hash).unwrap();
         parent = Some(header.hash);
     };
     for h in 0..=2 {
         connect(h);
     }
-    // A queued job also syncs once a second has passed since the last
-    // advance, and a loaded machine can take that long from the open to the
-    // first apply. Date the last advance an hour ahead: `elapsed` is zero
-    // until then, so only the end of the burst syncs.
-    *q.sh.last_durable.lock().unwrap() =
+    *q2.sh.last_durable.lock().unwrap() =
         std::time::Instant::now() + std::time::Duration::from_secs(3600);
-    let _ = q.confirm_stats().take_window();
-    q.apply_sh_pending().unwrap();
-    let burst = q.confirm_stats().take_window();
-    assert_eq!(q.sh_indexed_through_height(), Some(2));
-    let hwm_burst = q.store().scripthash.include_hwm();
-    assert!(hwm_burst > 0, "burst advanced the durable HWM");
+    let _ = q2.confirm_stats().take_window();
+    q2.apply_sh_pending().unwrap();
+    let burst = q2.confirm_stats().take_window();
+    assert_eq!(q2.sh_indexed_through_height(), Some(2));
+    let hwm_burst = q2.store().scripthash.include_hwm();
+    assert!(hwm_burst > 0);
     assert_eq!(burst.sh_sync_n, 1, "a queued burst syncs once");
 
     connect(3);
-    q.release_index_writebehind(Height(3));
-    q.apply_sh_pending().unwrap();
-    let tip = q.confirm_stats().take_window();
-    assert!(q.store().scripthash.include_hwm() > hwm_burst);
+    q2.release_index_writebehind(Height(3));
+    q2.apply_sh_pending().unwrap();
+    let tip = q2.confirm_stats().take_window();
+    assert!(q2.store().scripthash.include_hwm() > hwm_burst);
     assert_eq!(tip.sh_sync_n, 1, "a released tip job syncs before its HWM");
 }
 
-#[test]
-fn ram_sh_head_lookup_is_per_scripthash() {
+fn check_sh_wb_ram_head_apply_and_halt() {
     let (_dir, q) = temp_query("ram-sh-head");
     let (h0, mut t0) = coinbase_block(0, Fk::NULL, None);
     t0.tx.output_count = 2;
@@ -777,40 +735,39 @@ fn ram_sh_head_lookup_is_per_scripthash() {
     ];
     q.commit_class_a_only(&h0, &[t0]).unwrap();
     q.confirm_block(Height(0), &h0.hash).unwrap();
-    let sha = script_hash(&[0x51]);
-    let shb = script_hash(&[0x52]);
-    let fa = q.pending_sh_create_fks(&sha);
-    let fb = q.pending_sh_create_fks(&shb);
-    assert_eq!(fa.len(), 1, "script A must hit only its pending fks");
-    assert_eq!(fb.len(), 1, "script B must hit only its pending fks");
-    assert_eq!(fa, fb, "same create tx funds both scripts");
+    let (sha, shb) = (script_hash(&[0x51]), script_hash(&[0x52]));
+    let (fa, fb) = (q.pending_sh_create_fks(&sha), q.pending_sh_create_fks(&shb));
+    assert_eq!((fa.len(), fb.len()), (1, 1));
+    assert_eq!(fa, fb);
     assert!(q.pending_sh_create_fks(&[0u8; 32]).is_empty());
     q.apply_sh_pending().unwrap();
-    assert!(
-        q.pending_sh_create_fks(&sha).is_empty(),
-        "apply must drop RAM-head keys"
-    );
+    assert!(q.pending_sh_create_fks(&sha).is_empty());
     assert_eq!(q.scripthash_history(&sha).unwrap().len(), 1);
     assert_eq!(q.scripthash_history(&shb).unwrap().len(), 1);
+
+    let (_dir2, q2) = temp_query("apply-sh-pending");
+    assert!(q2.index_mode().expect("index mode cell").is_tip());
+    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
+    q2.commit_class_a_only(&h0, &[t0]).unwrap();
+    q2.confirm_block(Height(0), &h0.hash).unwrap();
+    assert_eq!(
+        (q2.tip_height(), q2.sh_indexed_through_height()),
+        (Some(Height(0)), None)
+    );
+    q2.apply_sh_pending().unwrap();
+    assert_eq!(q2.sh_indexed_through_height(), Some(0));
+    let hist = q2.scripthash_history(&sha).unwrap();
+    assert_eq!((hist.len(), hist[0].height), (1, 0));
+
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    rbitcoin_query::connect::request_sh_writebehind_halt(&stop, 7, &"apply failed");
+    assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 #[test]
-fn apply_sh_pending_writes_creates_and_advances_watermark() {
-    let (_dir, q) = temp_query("apply-sh-pending");
-    assert!(q.index_mode().expect("index mode cell").is_tip());
-
-    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
-    q.commit_class_a_only(&h0, &[t0]).unwrap();
-    q.confirm_block(Height(0), &h0.hash).unwrap();
-    assert_eq!(q.tip_height(), Some(Height(0)));
-    assert_eq!(q.sh_indexed_through_height(), None);
-
-    q.apply_sh_pending().unwrap();
-    assert_eq!(q.sh_indexed_through_height(), Some(0));
-    let sh = script_hash(&[0x51]);
-    let hist = q.scripthash_history(&sh).unwrap();
-    assert_eq!(hist.len(), 1);
-    assert_eq!(hist[0].height, 0);
+fn sh_writebehind_release_sync_ram_head_and_apply() {
+    check_sh_wb_release_and_sync_before_hwm();
+    check_sh_wb_ram_head_apply_and_halt();
 }
 
 /// Tip mode: block 1's locator header write fails. The append fails and
@@ -905,26 +862,15 @@ fn apply_sh_pending_two_drainers_cover_both_heights() {
     assert_eq!(q.scripthash_history(&sh).unwrap().len(), 2);
 }
 
-#[test]
-fn sh_writebehind_recover_requeues_unapplied_heights() {
+fn check_sh_wb_recover_requeue_and_holes() {
     let (dir, q) = temp_query("sh-wb-recover");
     let (mut h0, t0) = coinbase_block(0, Fk::NULL, None);
     h0.merkle_root = t0.tx.txid;
-    h0.hash = rbitcoin_store::block_header_hash(
-        h0.version,
-        &[0u8; 32],
-        &h0.merkle_root,
-        h0.timestamp,
-        h0.bits,
-        h0.nonce,
-    );
+    rehash_header(&mut h0, &[0u8; 32]);
     let hash0 = h0.hash;
     q.connect_block(Height(0), &h0, &[t0]).unwrap();
     q.finalize_sh_runs().unwrap();
-    assert!(
-        q.store().scripthash.has_durable_index(),
-        "write-behind recover requires a pack-complete head"
-    );
+    assert!(q.store().scripthash.has_durable_index());
     let prev_fk = q.tip_header_fk().unwrap().unwrap();
     let (mut h1, t1) = coinbase_block(1, prev_fk, Some(hash0));
     h1.merkle_root = t1.tx.txid;
@@ -936,14 +882,108 @@ fn sh_writebehind_recover_requeues_unapplied_heights() {
     let q = Query::open_or_create_tiny(dir.path()).unwrap();
     assert_eq!(q.sh_indexed_through_height(), Some(0));
     let sh = script_hash(&[0x51]);
-    assert_eq!(
-        q.scripthash_history(&sh).unwrap().len(),
-        2,
-        "requeued pending records must be visible before durable apply"
-    );
+    assert_eq!(q.scripthash_history(&sh).unwrap().len(), 2);
     q.apply_sh_pending().unwrap();
     assert_eq!(q.sh_indexed_through_height(), Some(1));
     assert_eq!(q.scripthash_history(&sh).unwrap().len(), 2);
+
+    let (_dir2, q2) = temp_query("sh-wb-recover-corrupt");
+    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
+    let hash0 = h0.hash;
+    q2.connect_block(Height(0), &h0, &[t0]).unwrap();
+    let prev0 = q2.tip_header_fk().unwrap().unwrap();
+    let (h1, t1) = coinbase_block(1, prev0, Some(hash0));
+    let hash1 = h1.hash;
+    q2.commit_class_a_only(&h1, &[t1]).unwrap();
+    let hfk1 = q2.confirm_block(Height(1), &hash1).unwrap();
+    let (h2, t2) = coinbase_block(2, hfk1, Some(hash1));
+    q2.commit_class_a_only(&h2, &[t2]).unwrap();
+    q2.confirm_block(Height(2), &h2.hash).unwrap();
+    assert!(q2
+        .store()
+        .header_txs
+        .clear_body(&rbitcoin_store::ClassCWrite::for_test(), hfk1)
+        .unwrap());
+    let msg = q2
+        .recover_sh_writebehind()
+        .expect_err("interior hole")
+        .to_string();
+    assert!(
+        msg.contains("invariant:") || msg.contains("missing"),
+        "{msg}"
+    );
+
+    let (_dir3, q3) = temp_query("sh-wb-recover-tip-nobody");
+    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
+    let hash0 = h0.hash;
+    q3.connect_block(Height(0), &h0, &[t0]).unwrap();
+    let prev0 = q3.tip_header_fk().unwrap().unwrap();
+    let (h1, t1) = coinbase_block(1, prev0, Some(hash0));
+    q3.commit_class_a_only(&h1, &[t1]).unwrap();
+    let hfk1 = q3.confirm_block(Height(1), &h1.hash).unwrap();
+    q3.release_index_writebehind(Height(1));
+    let _stolen = q3.take_sh_job_for_apply().expect("height-1 job");
+    q3.finish_sh_job(Height(1));
+    assert_eq!(q3.tip_height(), Some(Height(1)));
+    assert!(q3
+        .store()
+        .header_txs
+        .clear_body(&rbitcoin_store::ClassCWrite::for_test(), hfk1)
+        .unwrap());
+    q3.recover_sh_writebehind()
+        .expect("body-less structural tip must not fail open");
+    assert_eq!(q3.sh_indexed_through_height(), Some(0));
+    assert!(q3.sh_pending_max_height().is_none_or(|h| h < 1));
+}
+
+fn check_clear_archived_body_sync_and_write_channel() {
+    let (_dir, q) = temp_query("clear-syncs-class-a");
+    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
+    let hash0 = h0.hash;
+    q.connect_block(Height(0), &h0, &[t0]).unwrap();
+    let prev0 = q.tip_header_fk().unwrap().unwrap();
+    let (h1, t1) = coinbase_block(1, prev0, Some(hash0));
+    q.commit_class_a_only(&h1, &[t1]).unwrap();
+    let body = q.store().txs.body.body.io_handle();
+    rbitcoin_store::io_handle::arm_fail_sync(body, 1);
+    let cleared = q.clear_archived_body_here(&hash0);
+    rbitcoin_store::io_handle::disarm_sync(body);
+    assert!(cleared.is_err());
+
+    let (_dir2, q2) = temp_query("clear-on-write-channel");
+    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
+    let hash = h0.hash;
+    q2.connect_block(Height(0), &h0, &[t0]).unwrap();
+    let hfk = q2.tip_header_fk().unwrap().unwrap();
+    assert!(q2.store().header_txs.has_body(hfk).unwrap());
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    q2.attach_confirm_write(tx);
+    let cleared = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| q2.clear_archived_body(&hash).unwrap());
+        let msg = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("write-channel item");
+        assert!(q2.store().header_txs.has_body(hfk).unwrap());
+        let rbitcoin_query::ConfirmWriteMsg::ClearArchived { hash: got, reply } = msg else {
+            panic!("clear must not arrive as a script batch");
+        };
+        assert_eq!(got, hash);
+        let result = {
+            let _commit = q2.lock_tip_commit().unwrap();
+            q2.clear_archived_body_here(&got).unwrap()
+        };
+        reply.send(Ok(result)).unwrap();
+        worker.join().unwrap()
+    });
+    assert!(cleared);
+    assert!(!q2.store().header_txs.has_body(hfk).unwrap());
+    q2.detach_confirm_write();
+}
+
+#[test]
+fn sh_writebehind_recover_requeue_holes_and_clear_archived_body() {
+    check_sh_wb_recover_requeue_and_holes();
+    check_clear_archived_body_sync_and_write_channel();
 }
 
 /// A head with no include mark and no SEAL proves nothing. Recovery must
@@ -1025,133 +1065,7 @@ fn unproven_scripthash_head_is_deleted_and_materialized() {
     assert!(q.store().scripthash.include_hwm() > 0);
 }
 
-#[test]
-fn recover_sh_writebehind_fails_open_on_interior_missing_header_txs() {
-    let (_dir, q) = temp_query("sh-wb-recover-corrupt");
-    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
-    let hash0 = h0.hash;
-    q.connect_block(Height(0), &h0, &[t0]).unwrap();
-    let prev0 = q.tip_header_fk().unwrap().unwrap();
-    let (h1, t1) = coinbase_block(1, prev0, Some(hash0));
-    let hash1 = h1.hash;
-    q.commit_class_a_only(&h1, &[t1]).unwrap();
-    let hfk1 = q.confirm_block(Height(1), &hash1).unwrap();
-    let (h2, t2) = coinbase_block(2, hfk1, Some(hash1));
-    q.commit_class_a_only(&h2, &[t2]).unwrap();
-    q.confirm_block(Height(2), &h2.hash).unwrap();
-    assert!(q
-        .store()
-        .header_txs
-        .clear_body(&rbitcoin_store::ClassCWrite::for_test(), hfk1)
-        .unwrap());
-    let err = q.recover_sh_writebehind().expect_err("interior hole");
-    let msg = format!("{err}");
-    assert!(
-        msg.contains("invariant:") || msg.contains("missing"),
-        "expected invariant/missing body, got {msg}"
-    );
-}
-
-/// The clear flushes every dirty `header_txs` row, including another
-/// block's range whose creates are not synced yet. It runs the Class A sync
-/// first, like every other `header_txs` flush.
-#[test]
-fn clear_archived_body_syncs_class_a_before_header_txs() {
-    let (_dir, q) = temp_query("clear-syncs-class-a");
-    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
-    let hash0 = h0.hash;
-    q.connect_block(Height(0), &h0, &[t0]).unwrap();
-    let prev0 = q.tip_header_fk().unwrap().unwrap();
-    let (h1, t1) = coinbase_block(1, prev0, Some(hash0));
-    q.commit_class_a_only(&h1, &[t1]).unwrap();
-    let body = q.store().txs.body.body.io_handle();
-    rbitcoin_store::io_handle::arm_fail_sync(body, 1);
-    let cleared = q.clear_archived_body_here(&hash0);
-    rbitcoin_store::io_handle::disarm_sync(body);
-    assert!(
-        cleared.is_err(),
-        "header_txs reached disk without the Class A sync"
-    );
-}
-
-#[test]
-fn clear_archived_body_waits_for_the_confirm_write_channel() {
-    let (_dir, q) = temp_query("clear-on-write-channel");
-    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
-    let hash = h0.hash;
-    q.connect_block(Height(0), &h0, &[t0]).unwrap();
-    let hfk = q.tip_header_fk().unwrap().unwrap();
-    assert!(q.store().header_txs.has_body(hfk).unwrap());
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    q.attach_confirm_write(tx);
-    let cleared = std::thread::scope(|scope| {
-        let worker = scope.spawn(|| q.clear_archived_body(&hash).unwrap());
-        let msg = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("clear is a write-channel item");
-        assert!(
-            q.store().header_txs.has_body(hfk).unwrap(),
-            "orchestration must not store Class C while the write thread has the channel"
-        );
-        let rbitcoin_query::ConfirmWriteMsg::ClearArchived { hash: got, reply } = msg else {
-            panic!("clear must not arrive as a script batch");
-        };
-        assert_eq!(got, hash);
-        let result = {
-            let _commit = q.lock_tip_commit().unwrap();
-            q.clear_archived_body_here(&got).unwrap()
-        };
-        reply.send(Ok(result)).unwrap();
-        worker.join().unwrap()
-    });
-    assert!(cleared);
-    assert!(!q.store().header_txs.has_body(hfk).unwrap());
-    q.detach_confirm_write();
-}
-
-#[test]
-fn recover_sh_writebehind_skips_bodyless_structural_tip() {
-    let (_dir, q) = temp_query("sh-wb-recover-tip-nobody");
-    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
-    let hash0 = h0.hash;
-    q.connect_block(Height(0), &h0, &[t0]).unwrap();
-    let prev0 = q.tip_header_fk().unwrap().unwrap();
-    let (h1, t1) = coinbase_block(1, prev0, Some(hash0));
-    q.commit_class_a_only(&h1, &[t1]).unwrap();
-    let hfk1 = q.confirm_block(Height(1), &h1.hash).unwrap();
-    q.release_index_writebehind(Height(1));
-    let _stolen = q.take_sh_job_for_apply().expect("height-1 job");
-    q.finish_sh_job(Height(1));
-    assert_eq!(q.tip_height(), Some(Height(1)));
-    assert!(q
-        .store()
-        .header_txs
-        .clear_body(&rbitcoin_store::ClassCWrite::for_test(), hfk1)
-        .unwrap());
-    q.recover_sh_writebehind()
-        .expect("body-less structural tip must not fail open");
-    assert_eq!(q.sh_indexed_through_height(), Some(0));
-    assert!(
-        q.sh_pending_max_height().is_none() || q.sh_pending_max_height().unwrap() < 1,
-        "body-less tip must not be re-queued"
-    );
-}
-
-#[test]
-fn request_sh_writebehind_halt_sets_stop() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let stop = AtomicBool::new(false);
-    rbitcoin_query::connect::request_sh_writebehind_halt(&stop, 7, &"apply failed");
-    assert!(
-        stop.load(Ordering::SeqCst),
-        "apply error must request process stop so the node exits"
-    );
-}
-
-/// Pending write-behind records join at live tip so a confirmed spend is
-/// visible even though durable SH (and mempool) have already moved on.
-#[test]
-fn sh_pending_records_join_at_live_tip_before_apply() {
+fn check_sh_pending_join_at_live_tip() {
     let (_dir, q) = temp_query("sh-pin-watermark");
     let (h0, ta0) = funded_op_true_coinbase(0, Fk::NULL, None);
     let create_txid = ta0.tx.txid;
@@ -1166,114 +1080,63 @@ fn sh_pending_records_join_at_live_tip_before_apply() {
     let hash1 = h1.hash;
     q.commit_class_a_only(&h1, &[spend]).unwrap();
     q.confirm_block(Height(1), &hash1).unwrap();
-
-    assert_eq!(q.tip_height(), Some(Height(1)));
-    assert_eq!(q.sh_indexed_through_height(), Some(0));
+    assert_eq!(
+        (q.tip_height(), q.sh_indexed_through_height()),
+        (Some(Height(1)), Some(0))
+    );
     assert!(q.is_outpoint_spent(&create_txid, 0).unwrap());
 
     let sh_view = q
         .pin_sh_chain_view()
         .unwrap()
         .expect("SH view follows pending");
-    assert_eq!(sh_view.height, Height(1));
-    assert_eq!(sh_view.hash, hash1);
-    let live = q.pin_chain_view().unwrap().expect("live tip");
-    assert_eq!(live.height, Height(1));
-
-    assert!(
-        q.scripthash_listunspent(&sh).unwrap().is_empty(),
-        "pending join at live tip must show the spend (mempool already dropped it)"
+    assert_eq!((sh_view.height, sh_view.hash), (Height(1), hash1));
+    assert_eq!(
+        q.pin_chain_view().unwrap().expect("live tip").height,
+        Height(1)
     );
+    assert!(q.scripthash_listunspent(&sh).unwrap().is_empty());
     assert_eq!(q.scripthash_balance(&sh).unwrap().confirmed, 0);
     let hist = q.scripthash_history(&sh).unwrap();
     assert_eq!(hist.len(), 2);
-    assert!(hist.iter().any(|i| i.txid == create_txid));
-    assert!(hist.iter().any(|i| i.txid == spend_txid));
+    assert!(
+        hist.iter().any(|i| i.txid == create_txid) && hist.iter().any(|i| i.txid == spend_txid)
+    );
 
     q.apply_sh_pending().unwrap();
     assert_eq!(q.sh_indexed_through_height(), Some(1));
     let sh_view = q.pin_sh_chain_view().unwrap().expect("SH caught up");
-    assert_eq!(sh_view.height, Height(1));
-    assert_eq!(sh_view.hash, hash1);
+    assert_eq!((sh_view.height, sh_view.hash), (Height(1), hash1));
     assert!(q.scripthash_listunspent(&sh).unwrap().is_empty());
     assert_eq!(q.scripthash_balance(&sh).unwrap().confirmed, 0);
     assert_eq!(q.scripthash_history(&sh).unwrap().len(), 2);
 }
 
-/// Worker / drain must not hide pending creates between pop and watermark.
-///
-/// Stealing the job (pop without apply) is the in-flight window today's
-/// `rbtc-sh-wb` opens: generate's drain sees an empty queue while apply is
-/// still running, a scripthash read pins the pre-tip watermark, and
-/// a spent coin looks live while Class C already spent it (orphaned).
 #[test]
-fn sh_pending_join_holds_while_job_is_in_flight() {
+fn sh_pending_records_join_live_tip_and_in_flight() {
+    check_sh_pending_join_at_live_tip();
+
     let (_dir, q) = temp_query("sh-pending-inflight");
-    let (h0, mut ta0) = coinbase_block(0, Fk::NULL, None);
-    ta0.outputs = vec![OutputRecord::unspent(10_0000_0000, vec![0x51])];
+    let (h0, ta0) = funded_op_true_coinbase(0, Fk::NULL, None);
     let create_txid = ta0.tx.txid;
     let hash0 = h0.hash;
     let hfk0 = q.connect_block(Height(0), &h0, &[ta0]).unwrap();
     let create_fk = q.block_tx_fks(Height(0)).unwrap()[0];
     let sh = script_hash(&[0x51]);
-
-    let mut spend_txid = [0u8; 32];
-    spend_txid[0] = 0x22;
-    spend_txid[31] = 0xef;
-    let hash1 = rbitcoin_store::block_header_hash(1, &hash0, &[0x22; 32], 2, 0x207fffff, 1);
-    let h1 = HeaderRecord {
-        prev_fk: hfk0,
-        version: 1,
-        timestamp: 2,
-        bits: 0x207fffff,
-        nonce: 1,
-        merkle_root: [0x22; 32],
-        hash: hash1,
-        size: 0,
-        weight: 0,
-    };
-    q.commit_class_a_only(
-        &h1,
-        &[TxApply {
-            tx: TxRecord {
-                txid: spend_txid,
-                version: 1,
-                locktime: 0,
-                input_count: 1,
-                output_count: 1,
-            },
-            inputs: vec![InputRecord {
-                prev_txid: create_txid,
-                parent: rbitcoin_store::InputParent::Prevout { create_fk, vout: 0 },
-                sequence: u32::MAX,
-                script_sig: vec![],
-                witness: vec![],
-            }],
-            outputs: vec![OutputRecord::unspent(9_0000_0000, vec![0x00])],
-        }],
-    )
-    .unwrap();
-    q.confirm_block(Height(1), &hash1).unwrap();
+    let (h1, spend, _) = spend_op_true(hfk0, hash0, create_fk, create_txid);
+    q.commit_class_a_only(&h1, &[spend]).unwrap();
+    q.confirm_block(Height(1), &h1.hash).unwrap();
     assert_eq!(q.sh_indexed_through_height(), Some(0));
     assert!(q.scripthash_listunspent(&sh).unwrap().is_empty());
     q.release_index_writebehind(Height(1));
 
-    // Same transition as rbtc-sh-wb / apply_sh_pending: queue → applying,
-    // durable watermark not advanced yet.
-    let stolen = q.take_sh_job_for_apply();
-    assert!(stolen.is_some(), "confirm must enqueue the spend height");
-    assert!(
-        q.scripthash_listunspent(&sh).unwrap().is_empty(),
-        "in-flight apply window must still join pending at live tip"
-    );
+    let stolen = q.take_sh_job_for_apply().expect("enqueued");
+    assert!(q.scripthash_listunspent(&sh).unwrap().is_empty());
     assert_eq!(
         q.pin_sh_chain_view().unwrap().map(|v| v.height),
-        Some(Height(1)),
-        "visible SH height must stay at tip while the job is in flight"
+        Some(Height(1))
     );
-
-    let job = stolen.expect("enqueued");
-    q.apply_sh_job(job).unwrap();
+    q.apply_sh_job(stolen).unwrap();
     q.finish_sh_job(Height(1));
     assert_eq!(q.sh_indexed_through_height(), Some(1));
     assert!(q.scripthash_listunspent(&sh).unwrap().is_empty());
@@ -1301,15 +1164,11 @@ fn spend_apply(tag: u8, prev_txid: [u8; 32], keep_sat: i64) -> TxApply {
     }
 }
 
-/// Fee history rows from `txstat` alone: stamped (fee, weight) per
-/// non-coinbase tx, the block hash, and cell bytes including the coinbase.
-#[test]
-fn block_txstat_rows_have_fees_hash_and_cell_bytes() {
+fn check_block_txstat_rows_and_overflow() {
     let (_dir, q) = temp_query("fee-rows");
     let (h0, cb0) = coinbase_block(0, Fk::NULL, None);
     let cb0_txid = cb0.tx.txid;
     let hfk0 = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
-
     let (h1, cb1) = coinbase_block(1, hfk0, Some(h0.hash));
     let parent = spend_apply(0x11, cb0_txid, 50_0000_0000 - 10_000);
     let child = spend_apply(0x22, parent.tx.txid, 50_0000_0000 - 60_000);
@@ -1317,8 +1176,7 @@ fn block_txstat_rows_have_fees_hash_and_cell_bytes() {
         .unwrap();
 
     let b1 = q.block_txstat_rows(Height(1)).unwrap().expect("stamped");
-    assert_eq!(b1.hash, h1.hash);
-    assert_eq!(b1.txstat_bytes, 3 * 8);
+    assert_eq!((b1.hash, b1.txstat_bytes), (h1.hash, 3 * 8));
     let rows = b1.rows.expect("every row stamped");
     assert_eq!(
         rows.iter().map(|r| r.0).collect::<Vec<_>>(),
@@ -1330,22 +1188,31 @@ fn block_txstat_rows_have_fees_hash_and_cell_bytes() {
         .unwrap()
         .expect("coinbase only");
     assert_eq!((b0.rows, b0.txstat_bytes), (Some(vec![]), 8));
-    assert!(
-        q.block_txstat_rows(Height(2)).unwrap().is_none(),
-        "above the tip"
-    );
+    assert!(q.block_txstat_rows(Height(2)).unwrap().is_none());
+
+    let (_dir2, q2) = temp_query("txstat-row-ovf");
+    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
+    let hfk = q2.connect_block(Height(0), &h0, &[t0]).unwrap();
+    let fk = q2.block_tx_fks(Height(0)).unwrap()[0];
+    assert!(q2.store().txstat_row(fk).unwrap().is_some());
+    let fat = TxStatRow {
+        fee_sat: u64::from(u32::MAX),
+        base: 4_000_000,
+        wit_extra: 4_000_000,
+    };
+    q2.store()
+        .write_txstat_block(hfk, fk.get().unwrap(), &[fat])
+        .unwrap();
+    assert_eq!(q2.store().txstat_row(fk).unwrap(), Some(fat));
+    unstamp_txstat(&q2, fk);
+    assert_eq!(q2.store().txstat_row(fk).unwrap(), None);
 }
 
-/// Block summary rows: stored txid order, stamped fee and weight, and the
-/// output value sum per tx, coinbase first with fee 0. Unstamped rows give
-/// the same rows from the reconstructed block, and the read writes nothing.
-#[test]
-fn block_tx_summary_rows_match_the_wire_block() {
+fn check_block_tx_summary_wire_and_replaced_header() {
     let (_dir, q) = temp_query("blk-summary");
     let (h0, cb0) = coinbase_block(0, Fk::NULL, None);
     let cb0_txid = cb0.tx.txid;
     let hfk0 = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
-
     let (h1, cb1) = coinbase_block(1, hfk0, Some(h0.hash));
     let mut parent = spend_apply(0x11, cb0_txid, 30_0000_0000);
     parent.inputs[0].witness = vec![vec![0x30; 72], vec![0x02; 33]];
@@ -1367,10 +1234,7 @@ fn block_tx_summary_rows_match_the_wire_block() {
         })
         .collect();
     let witness_tx = rbitcoin_query::testutil::tx_apply_to_tx(&applies[1]);
-    assert!(
-        want[1].2 < 4 * witness_tx.total_size() as u64,
-        "witness discount"
-    );
+    assert!(want[1].2 < 4 * witness_tx.total_size() as u64);
     let rows = |q: &Query| -> Vec<([u8; 32], u64, u64, u64)> {
         q.block_tx_summary(&h1.hash)
             .unwrap()
@@ -1381,55 +1245,49 @@ fn block_tx_summary_rows_match_the_wire_block() {
     };
     assert_eq!(rows(&q), want);
     assert!(q.block_tx_summary(&[0xee; 32]).unwrap().is_none());
-
     for fk in q.block_tx_fks(Height(1)).unwrap() {
         unstamp_txstat(&q, fk);
     }
     assert!(q.stamped_txstat_block(Height(1)).unwrap().is_none());
-    assert_eq!(rows(&q), want, "unstamped rows come from the wire block");
-    assert!(
-        q.stamped_txstat_block(Height(1)).unwrap().is_some(),
-        "the rebuild stamps the rows, so the next summary is a txstat read"
-    );
-    assert_eq!(rows(&q), want, "the stamped rows match the wire block");
-}
+    assert_eq!(rows(&q), want);
+    assert!(q.stamped_txstat_block(Height(1)).unwrap().is_some());
+    assert_eq!(rows(&q), want);
 
-/// The unstamped fallback reads the requested header's own transactions.
-/// After a same-height replace it still gives the first block's rows, never
-/// the replacement's.
-#[test]
-fn block_tx_summary_from_wire_reads_the_requested_header() {
-    let (_dir, q) = temp_query("blk-summary-wire");
+    let (_dir2, q2) = temp_query("blk-summary-wire");
     let (h0, cb0) = coinbase_block(0, Fk::NULL, None);
-    let hfk0 = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    let hfk0 = q2.connect_block(Height(0), &h0, &[cb0]).unwrap();
     let (ha, cba) = coinbase_block(1, hfk0, Some(h0.hash));
-    q.connect_block(Height(1), &ha, std::slice::from_ref(&cba))
+    q2.connect_block(Height(1), &ha, std::slice::from_ref(&cba))
         .unwrap();
     let a_value: u64 = cba.outputs.iter().map(|o| o.value).sum();
-
-    q.disconnect_tip().unwrap();
+    q2.disconnect_tip().unwrap();
     let (mut hb, mut cbb) = coinbase_block(1, hfk0, Some(h0.hash));
     hb.nonce = hb.nonce.wrapping_add(1);
     rehash_header(&mut hb, &h0.hash);
     cbb.tx.txid[30] = 0xbb;
     cbb.outputs[0].value -= 1;
-    q.connect_block(Height(1), &hb, std::slice::from_ref(&cbb))
+    q2.connect_block(Height(1), &hb, std::slice::from_ref(&cbb))
         .unwrap();
-
-    let a = q
+    let a = q2
         .block_tx_summary_from_wire(&ha.hash)
         .unwrap()
-        .expect("the replaced block's header is still stored");
+        .expect("replaced header");
     assert_eq!(
         a.iter().map(|r| (r.txid, r.value_sat)).collect::<Vec<_>>(),
-        vec![(cba.tx.txid, a_value)],
+        vec![(cba.tx.txid, a_value)]
     );
-    assert_eq!(q.block_tx_summary(&ha.hash).unwrap().unwrap(), a);
-    let b = q.block_tx_summary(&hb.hash).unwrap().expect("best chain");
+    assert_eq!(q2.block_tx_summary(&ha.hash).unwrap().unwrap(), a);
+    let b = q2.block_tx_summary(&hb.hash).unwrap().expect("best chain");
     assert_eq!(
         b.iter().map(|r| (r.txid, r.value_sat)).collect::<Vec<_>>(),
-        vec![(cbb.tx.txid, a_value - 1)],
+        vec![(cbb.tx.txid, a_value - 1)]
     );
+}
+
+#[test]
+fn block_txstat_rows_summary_and_overflow_merge() {
+    check_block_txstat_rows_and_overflow();
+    check_block_tx_summary_wire_and_replaced_header();
 }
 
 #[test]
@@ -1846,39 +1704,15 @@ fn archive_plan_fee_rows_follow_packed_txs() {
     assert_ne!(partial.tx_fees.len(), partial.packed.len());
 }
 
-#[test]
-fn txstat_row_merges_overflow_via_header_blob() {
-    let (_dir, q) = temp_query("txstat-row-ovf");
-    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
-    let hfk = q.connect_block(Height(0), &h0, &[t0]).unwrap();
-    let fk = q.block_tx_fks(Height(0)).unwrap()[0];
-    assert!(q.store().txstat_row(fk).unwrap().is_some());
-    let fat = TxStatRow {
-        fee_sat: u64::from(u32::MAX),
-        base: 4_000_000,
-        wit_extra: 4_000_000,
-    };
-    q.store()
-        .write_txstat_block(hfk, fk.get().unwrap(), &[fat])
-        .unwrap();
-    assert_eq!(q.store().txstat_row(fk).unwrap(), Some(fat));
-    unstamp_txstat(&q, fk);
-    assert_eq!(q.store().txstat_row(fk).unwrap(), None);
-}
 include!("query_prune_journey.rs");
 include!("query_pin_journey.rs");
 include!("query_chain_view_journey.rs");
 include!("query_resume_journey.rs");
 include!("query_sh_caps_journey.rs");
 
-/// W-SH.A: write-batch CreatePin supplies outs for SH collect without Class A
-/// body re-read (missing store row still succeeds via pin).
-#[test]
-fn sh_collect_write_pin_skips_store() {
+fn check_sh_collect_and_unspendable_views() {
     let (_dir, q) = temp_query("sh-collect-pin");
-
     let script = vec![0x51, 0xaa, 0xbb];
-    let expected_sh = script_hash(&script);
     let fk = Fk(9_876_543);
     let pin = CreatePinInner::records(
         TxRecord {
@@ -1888,63 +1722,39 @@ fn sh_collect_write_pin_skips_store() {
             input_count: 1,
             output_count: 1,
         },
-        vec![OutputRecord::unspent(42, script)],
+        vec![OutputRecord::unspent(42, script.clone())],
     );
-
     let mut recs = Vec::new();
     q.collect_scripthash_creates(fk, &mut recs, Some(&pin))
-        .expect("pin path must not touch store");
-    assert_eq!(recs.len(), 1);
-    assert_eq!(recs[0].create_tx_fk, fk);
-    assert_eq!(recs[0].scripthash, expected_sh);
-
-    // Without pin and without store row → cold path errors (NotFound).
-    let mut recs2 = Vec::new();
-    assert!(
-        q.collect_scripthash_creates(fk, &mut recs2, None).is_err(),
-        "no pin + no store must not invent records"
+        .expect("pin path");
+    assert_eq!(
+        (recs.len(), recs[0].create_tx_fk, recs[0].scripthash),
+        (1, fk, script_hash(&script))
     );
+    let mut recs2 = Vec::new();
+    assert!(q.collect_scripthash_creates(fk, &mut recs2, None).is_err());
     assert!(recs2.is_empty());
-}
 
-#[test]
-fn sh_collect_cold_then_disconnect_clears_tip() {
-    let (_dir, q) = temp_query("sh-collect-outs-only");
+    let (_dir_c, q_c) = temp_query("sh-collect-outs-only");
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
-    q.connect_block(Height(0), &h0, &[t0]).unwrap();
-    let fks = q.block_tx_fks(Height(0)).unwrap();
-    let mut recs = Vec::new();
-    q.collect_scripthash_creates(fks[0], &mut recs, None)
+    q_c.connect_block(Height(0), &h0, &[t0]).unwrap();
+    let fks = q_c.block_tx_fks(Height(0)).unwrap();
+    let mut cold = Vec::new();
+    q_c.collect_scripthash_creates(fks[0], &mut cold, None)
         .expect("cold collect");
-    assert_eq!(recs.len(), 1);
-    assert_eq!(recs[0].create_tx_fk, fks[0]);
-    q.disconnect_tip().unwrap();
-    assert_eq!(q.tip_height(), None, "disconnect removes the only block");
-}
+    assert_eq!((cold.len(), cold[0].create_tx_fk), (1, fks[0]));
+    q_c.disconnect_tip().unwrap();
+    assert_eq!(q_c.tip_height(), None);
 
-/// Scripthash views follow mempool/electrs run without
-/// `--index-unspendables`. It writes a history row for an output only when
-/// `is_spendable` holds (`src/new_index/schema.rs:1547` at `e55bd2a4`,
-/// `schema.rs:1578` in the ordpool-electrs fork, `add_transaction`;
-/// `is_spendable` in `src/util/transaction.rs` calls
-/// `is_provably_unspendable_` in `src/util/script.rs`): the script's first
-/// opcode is not of class `ReturnOp` or `IllegalOp` in the legacy context.
-/// A script that starts with `OP_RETURN` (the witness commitment too),
-/// `OP_RESERVED` or `OP_VERIF` has no history, no `tx_count` and no
-/// stats. A script over 10,000 bytes is
-/// [`sh_views_keep_history_of_an_oversize_script_without_a_coin`].
-#[test]
-fn sh_views_skip_unspendable_outputs() {
-    let (_dir, q) = temp_query("sh-unspendable");
+    let (_dir_u, q_u) = temp_query("sh-unspendable");
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
-    let hash0 = h0.hash;
-    let hfk0 = q.connect_block(Height(0), &h0, &[t0]).unwrap();
+    let hfk0 = q_u.connect_block(Height(0), &h0, &[t0]).unwrap();
     let op_return = vec![0x6a, 0x01, 0x02];
     let mut commitment = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
     commitment.extend([0x5a; 32]);
     let reserved = vec![0x50, 0x51];
     let verif = vec![0x65, 0x51];
-    let (h1, mut t1) = coinbase_block(1, hfk0, Some(hash0));
+    let (h1, mut t1) = coinbase_block(1, hfk0, Some(h0.hash));
     t1.outputs = vec![
         OutputRecord::unspent(49_0000_0000, vec![0x51]),
         OutputRecord::unspent(1_0000, op_return.clone()),
@@ -1953,41 +1763,159 @@ fn sh_views_skip_unspendable_outputs() {
         OutputRecord::unspent(4_0000, verif.clone()),
     ];
     t1.tx.output_count = 5;
-    q.connect_block(Height(1), &h1, &[t1]).unwrap();
-    let view = q.pin_sh_chain_view().unwrap().expect("SH view");
-    let summary = |sh: &[u8; 32]| -> Vec<Vec<([u8; 32], i64)>> {
-        [
+    q_u.connect_block(Height(1), &h1, &[t1]).unwrap();
+    let view = q_u.pin_sh_chain_view().unwrap().expect("SH view");
+    for s in [&op_return, &commitment, &reserved, &verif] {
+        let sh = script_hash(s);
+        assert!(q_u.scripthash_listunspent(&sh).unwrap().is_empty());
+        assert_eq!(q_u.scripthash_balance(&sh).unwrap().confirmed, 0);
+        let st = q_u.scripthash_chain_stats(&sh).unwrap();
+        assert_eq!(
+            (
+                st.tx_count,
+                st.funded_txo_count,
+                st.funded_txo_sum,
+                st.spent_txo_count,
+                st.spent_txo_sum
+            ),
+            (0, 0, 0, 0, 0)
+        );
+        assert!(q_u.scripthash_history(&sh).unwrap().is_empty());
+        assert_eq!(q_u.scripthash_create_count(&sh).unwrap(), 0);
+        for f in [
             HistoryFilter::open(),
             HistoryFilter::esplora_chain_page(None),
-        ]
-        .iter()
-        .map(|filter| {
-            q.scripthash_history_summary_filtered_in(sh, filter, &view)
+        ] {
+            assert!(q_u
+                .scripthash_history_summary_filtered_in(&sh, &f, &view)
+                .unwrap()
+                .rows
+                .is_empty());
+        }
+    }
+    let sh51 = script_hash(&[0x51]);
+    assert_eq!(q_u.scripthash_listunspent(&sh51).unwrap().len(), 2);
+    assert_eq!(
+        q_u.scripthash_balance(&sh51).unwrap().confirmed,
+        99_0000_0000
+    );
+}
+
+fn check_sh_views_oversize_and_genesis_coinbase() {
+    let (_dir, q) = temp_query("sh-oversize");
+    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
+    let hfk0 = q.connect_block(Height(0), &h0, &[t0]).unwrap();
+    let (oversize, at_limit) = (vec![0x51; 10_001], vec![0x51; 10_000]);
+    let (h1, mut t1) = coinbase_block(1, hfk0, Some(h0.hash));
+    t1.outputs = vec![
+        OutputRecord::unspent(49_0000_0000, vec![0x52]),
+        OutputRecord::unspent(2_0000, oversize.clone()),
+        OutputRecord::unspent(3_0000, at_limit.clone()),
+    ];
+    t1.tx.output_count = 3;
+    let txid1 = t1.tx.txid;
+    q.connect_block(Height(1), &h1, &[t1]).unwrap();
+    let view = q.pin_sh_chain_view().unwrap().expect("SH view");
+    let summary = |sh: &[u8; 32]| -> Vec<([u8; 32], i64)> {
+        q.scripthash_history_summary_filtered_in(sh, &HistoryFilter::open(), &view)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| (r.txid, r.value))
+            .collect()
+    };
+    let sh_over = script_hash(&oversize);
+    let st_over = q.scripthash_chain_stats(&sh_over).unwrap();
+    assert_eq!(
+        (
+            st_over.tx_count,
+            st_over.funded_txo_count,
+            st_over.funded_txo_sum
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(
+        q.scripthash_history(&sh_over)
+            .unwrap()
+            .iter()
+            .map(|r| r.txid)
+            .collect::<Vec<_>>(),
+        vec![txid1]
+    );
+    assert_eq!(q.scripthash_create_count(&sh_over).unwrap(), 1);
+    assert!(q.scripthash_listunspent(&sh_over).unwrap().is_empty());
+    assert_eq!(q.scripthash_balance(&sh_over).unwrap().confirmed, 0);
+    assert_eq!(summary(&sh_over), vec![(txid1, 0)]);
+
+    let sh_lim = script_hash(&at_limit);
+    let st_lim = q.scripthash_chain_stats(&sh_lim).unwrap();
+    assert_eq!(
+        (
+            st_lim.tx_count,
+            st_lim.funded_txo_count,
+            st_lim.funded_txo_sum
+        ),
+        (1, 1, 3_0000)
+    );
+    assert_eq!(q.scripthash_listunspent(&sh_lim).unwrap().len(), 1);
+    assert_eq!(q.scripthash_balance(&sh_lim).unwrap().confirmed, 3_0000);
+    assert_eq!(summary(&sh_lim), vec![(txid1, 3_0000)]);
+
+    let (_dir_g, q_g) = temp_query("sh-genesis-coinbase");
+    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
+    let genesis_txid = t0.tx.txid;
+    let hash0 = h0.hash;
+    q_g.commit_class_a_only(&h0, &[t0]).unwrap();
+    let hfk0 = q_g.confirm_block(Height(0), &hash0).unwrap();
+    let (h1, t1) = coinbase_block(1, hfk0, Some(hash0));
+    let txid1 = t1.tx.txid;
+    q_g.commit_class_a_only(&h1, &[t1]).unwrap();
+    q_g.confirm_block(Height(1), &h1.hash).unwrap();
+    let sh = script_hash(&[0x51]);
+    assert!(!q_g.pending_sh_create_fks(&sh).is_empty());
+    assert_eq!(q_g.scripthash_history(&sh).unwrap().len(), 2);
+    q_g.set_genesis_coinbase_txid(genesis_txid);
+    let check_gen = |state: &str| {
+        for filter in [
+            HistoryFilter::open(),
+            HistoryFilter::esplora_chain_page(None),
+            HistoryFilter::height_window(0, Some(2)),
+        ] {
+            let rows: Vec<_> = q_g
+                .scripthash_history_filtered(&sh, &filter)
                 .unwrap()
                 .rows
                 .iter()
-                .map(|row| (row.txid, row.value))
-                .collect()
-        })
-        .collect()
+                .map(|r| (r.txid, r.height))
+                .collect();
+            assert_eq!(rows, vec![(txid1, 1)], "{state}");
+        }
+        let utxos = q_g.scripthash_listunspent(&sh).unwrap();
+        assert_eq!(
+            (utxos.len(), utxos[0].tx_hash, utxos[0].height),
+            (1, txid1, 1),
+            "{state}"
+        );
+        assert_eq!(q_g.scripthash_balance(&sh).unwrap().confirmed, 50_0000_0000);
+        let st = q_g.scripthash_chain_stats(&sh).unwrap();
+        assert_eq!(
+            (st.tx_count, st.funded_txo_count, st.funded_txo_sum),
+            (1, 1, 50_0000_0000),
+            "{state}"
+        );
     };
+    check_gen("pending");
+    q_g.release_index_writebehind(Height(1));
+    q_g.apply_sh_pending().unwrap();
+    assert_eq!(q_g.sh_indexed_through_height(), Some(1));
+    assert!(q_g.pending_sh_create_fks(&sh).is_empty());
+    check_gen("durable");
+}
 
-    for script in [&op_return, &commitment, &reserved, &verif] {
-        let sh = script_hash(script);
-        assert!(q.scripthash_listunspent(&sh).unwrap().is_empty());
-        assert_eq!(q.scripthash_balance(&sh).unwrap().confirmed, 0);
-        let stats = q.scripthash_chain_stats(&sh).unwrap();
-        assert_eq!(stats.tx_count, 0, "electrs indexes no row for it");
-        assert_eq!((stats.funded_txo_count, stats.funded_txo_sum), (0, 0));
-        assert_eq!((stats.spent_txo_count, stats.spent_txo_sum), (0, 0));
-        assert!(q.scripthash_history(&sh).unwrap().is_empty());
-        assert_eq!(q.scripthash_create_count(&sh).unwrap(), 0);
-        assert_eq!(summary(&sh), vec![Vec::new(), Vec::new()]);
-    }
-
-    let sh = script_hash(&[0x51]);
-    assert_eq!(q.scripthash_listunspent(&sh).unwrap().len(), 2);
-    assert_eq!(q.scripthash_balance(&sh).unwrap().confirmed, 99_0000_0000);
+#[test]
+fn sh_collect_and_views_unspendable_oversize_and_genesis() {
+    check_sh_collect_and_unspendable_views();
+    check_sh_views_oversize_and_genesis_coinbase();
 }
 
 /// A skipped script is read from one create before its posting list: a
@@ -2072,165 +2000,6 @@ fn sh_views_of_a_skipped_script_load_no_posting_list() {
     assert_eq!(reads(&kept).0 .0, 6);
 }
 
-/// A script longer than 10,000 bytes (`MAX_SCRIPT_SIZE`) whose first opcode
-/// electrs indexes keeps the paying transaction in its history and
-/// `tx_count`, as in electrs. Unlike electrs, which has no size rule in
-/// `is_spendable`, it funds no coin: Core's coins view never holds it
-/// (`IsUnspendable`), so no transaction can ever spend it, and a balance or
-/// UTXO for it would be wrong. Listunspent, balance, funded stats and the
-/// summary value are empty or zero.
-#[test]
-fn sh_views_keep_history_of_an_oversize_script_without_a_coin() {
-    let (_dir, q) = temp_query("sh-oversize");
-    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
-    let hash0 = h0.hash;
-    let hfk0 = q.connect_block(Height(0), &h0, &[t0]).unwrap();
-    let oversize = vec![0x51; 10_001];
-    let at_limit = vec![0x51; 10_000];
-    let (h1, mut t1) = coinbase_block(1, hfk0, Some(hash0));
-    t1.outputs = vec![
-        OutputRecord::unspent(49_0000_0000, vec![0x52]),
-        OutputRecord::unspent(2_0000, oversize.clone()),
-        OutputRecord::unspent(3_0000, at_limit.clone()),
-    ];
-    t1.tx.output_count = 3;
-    let txid1 = t1.tx.txid;
-    q.connect_block(Height(1), &h1, &[t1]).unwrap();
-    let view = q.pin_sh_chain_view().unwrap().expect("SH view");
-    let summary = |sh: &[u8; 32]| -> Vec<([u8; 32], i64)> {
-        q.scripthash_history_summary_filtered_in(sh, &HistoryFilter::open(), &view)
-            .unwrap()
-            .rows
-            .iter()
-            .map(|row| (row.txid, row.value))
-            .collect()
-    };
-    let history = |sh: &[u8; 32]| -> Vec<[u8; 32]> {
-        q.scripthash_history(sh)
-            .unwrap()
-            .iter()
-            .map(|row| row.txid)
-            .collect()
-    };
-
-    let sh = script_hash(&oversize);
-    let stats = q.scripthash_chain_stats(&sh).unwrap();
-    assert_eq!(stats.tx_count, 1, "electrs indexes the paying tx");
-    assert_eq!(history(&sh), vec![txid1]);
-    assert_eq!(q.scripthash_create_count(&sh).unwrap(), 1);
-    assert_eq!(
-        (stats.funded_txo_count, stats.funded_txo_sum),
-        (0, 0),
-        "not a coin: electrs would count 1 / 20000"
-    );
-    assert!(q.scripthash_listunspent(&sh).unwrap().is_empty());
-    assert_eq!(q.scripthash_balance(&sh).unwrap().confirmed, 0);
-    assert_eq!(summary(&sh), vec![(txid1, 0)]);
-
-    let sh = script_hash(&at_limit);
-    let stats = q.scripthash_chain_stats(&sh).unwrap();
-    assert_eq!(stats.tx_count, 1);
-    assert_eq!((stats.funded_txo_count, stats.funded_txo_sum), (1, 3_0000));
-    assert_eq!(q.scripthash_listunspent(&sh).unwrap().len(), 1);
-    assert_eq!(q.scripthash_balance(&sh).unwrap().confirmed, 3_0000);
-    assert_eq!(summary(&sh), vec![(txid1, 3_0000)]);
-}
-
-/// The genesis coinbase is not a coin and not an ordinary transaction.
-/// Every scripthash view leaves it out, so Electrum never reports a
-/// confirmed height-0 row (height 0 there means mempool). That holds while
-/// its create is pending write-behind and after apply.
-#[test]
-fn sh_views_skip_the_genesis_coinbase() {
-    let (_dir, q) = temp_query("sh-genesis-coinbase");
-    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
-    let genesis_txid = t0.tx.txid;
-    let hash0 = h0.hash;
-    q.commit_class_a_only(&h0, &[t0]).unwrap();
-    let hfk0 = q.confirm_block(Height(0), &hash0).unwrap();
-    let (h1, t1) = coinbase_block(1, hfk0, Some(hash0));
-    let txid1 = t1.tx.txid;
-    q.commit_class_a_only(&h1, &[t1]).unwrap();
-    q.confirm_block(Height(1), &h1.hash).unwrap();
-    let sh = script_hash(&[0x51]);
-    assert!(!q.pending_sh_create_fks(&sh).is_empty(), "creates pending");
-    assert_eq!(q.scripthash_history(&sh).unwrap().len(), 2, "unset: listed");
-
-    q.set_genesis_coinbase_txid(genesis_txid);
-    let check = |state: &str| {
-        let rows = |filter: &HistoryFilter| -> Vec<([u8; 32], i64)> {
-            q.scripthash_history_filtered(&sh, filter)
-                .unwrap()
-                .rows
-                .iter()
-                .map(|row| (row.txid, row.height))
-                .collect()
-        };
-        let want = vec![(txid1, 1)];
-        assert_eq!(rows(&HistoryFilter::open()), want, "{state}");
-        assert_eq!(
-            rows(&HistoryFilter::esplora_chain_page(None)),
-            want,
-            "{state}"
-        );
-        assert_eq!(
-            rows(&HistoryFilter::height_window(0, Some(2))),
-            want,
-            "{state}"
-        );
-        let utxos = q.scripthash_listunspent(&sh).unwrap();
-        assert_eq!(utxos.len(), 1, "{state}");
-        assert_eq!((utxos[0].tx_hash, utxos[0].height), (txid1, 1), "{state}");
-        assert_eq!(q.scripthash_balance(&sh).unwrap().confirmed, 50_0000_0000);
-        let stats = q.scripthash_chain_stats(&sh).unwrap();
-        assert_eq!(
-            (stats.tx_count, stats.funded_txo_count, stats.funded_txo_sum),
-            (1, 1, 50_0000_0000),
-            "{state}"
-        );
-    };
-    check("pending");
-    q.release_index_writebehind(Height(1));
-    q.apply_sh_pending().unwrap();
-    assert_eq!(q.sh_indexed_through_height(), Some(1));
-    assert!(q.pending_sh_create_fks(&sh).is_empty(), "creates durable");
-    check("durable");
-}
-
-/// A torn scripthash slab found by the write-behind apply schedules a full
-/// rebuild for the next start instead of a crash loop.
-///
-/// The apply is the single writer under `sh.appender`, so a framing fault it
-/// reads is on disk, not a reader racing an append. The replay after a power
-/// cut re-applies the jobs above `include_hwm`, which are the ones that tore.
-#[test]
-fn torn_scripthash_slab_on_apply_marks_a_rebuild() {
-    let (_dir, q) = temp_query("sh-torn-slab-marks-rebuild");
-    let mut prev = Fk::NULL;
-    let mut parent = None;
-    for h in 0..8u32 {
-        let (hdr, tx) = coinbase_block(h, prev, parent);
-        q.commit_class_a_only(&hdr, &[tx]).unwrap();
-        prev = q.confirm_block(Height(h), &hdr.hash).unwrap();
-        parent = Some(hdr.hash);
-    }
-    q.apply_sh_pending().unwrap();
-    assert!(!q.sh_force_rebuild());
-    let body = q.store.scripthash.ovf_file();
-    body.set_logical_len(rbitcoin_store::file::FILE_HEADER_LEN as u64)
-        .unwrap();
-    let (hdr, tx) = coinbase_block(8, prev, parent);
-    q.commit_class_a_only(&hdr, &[tx]).unwrap();
-    q.confirm_block(Height(8), &hdr.hash).unwrap();
-    q.apply_sh_pending()
-        .expect("a torn slab degrades the index; it does not stop the appender");
-    assert!(q.sh_degraded(), "the torn slab degrades the index");
-    assert!(
-        q.sh_degraded_marker_present(),
-        "the next start wipes and rebuilds the index"
-    );
-}
-
 fn apply_sh_pending_in_posting_gap(q: &Query) -> Result<(), rbitcoin_query::QueryError> {
     q.apply_sh_pending()?;
     Ok(())
@@ -2242,72 +2011,6 @@ fn torn_posting_read(q: &Query) -> Result<(), rbitcoin_query::QueryError> {
     Err(StoreError::Corrupt(
         "invariant: scripthash slab used != decoded fk count",
     ))
-}
-
-/// History reads the durable posting list, then a commit drops the RAM copy,
-/// then history reads the pending list. That commit's creates stay in the
-/// result once. A later read of the same script does not repeat them.
-#[test]
-fn sh_history_keeps_a_create_committed_between_the_lists() {
-    let (_dir, q) = temp_query("sh-posting-gap");
-    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
-    let txid0 = t0.tx.txid;
-    let hash0 = h0.hash;
-    q.commit_class_a_only(&h0, &[t0]).unwrap();
-    let hfk0 = q.confirm_block(Height(0), &hash0).unwrap();
-    q.release_index_writebehind(Height(0));
-    q.apply_sh_pending().unwrap();
-
-    let (h1, t1) = coinbase_block(1, hfk0, Some(hash0));
-    let txid1 = t1.tx.txid;
-    q.commit_class_a_only(&h1, &[t1]).unwrap();
-    q.confirm_block(Height(1), &h1.hash).unwrap();
-
-    let sh = script_hash(&[0x51]);
-    assert_eq!(
-        q.store.scripthash.create_fks(&sh).unwrap().len(),
-        1,
-        "only the first create is durable"
-    );
-    assert_eq!(
-        q.pending_sh_create_fks(&sh).len(),
-        1,
-        "the second create is still only in RAM"
-    );
-
-    struct ClearGap;
-    impl Drop for ClearGap {
-        fn drop(&mut self) {
-            rbitcoin_query::scripthash::set_sh_posting_gap_for_test(None);
-        }
-    }
-    let _clear = ClearGap;
-    rbitcoin_query::scripthash::set_sh_posting_gap_for_test(Some(apply_sh_pending_in_posting_gap));
-
-    let first = q.scripthash_history(&sh).unwrap();
-    assert!(
-        q.pending_sh_create_fks(&sh).is_empty(),
-        "the gap commit dropped the RAM copy"
-    );
-    assert_eq!(
-        q.store.scripthash.create_fks(&sh).unwrap().len(),
-        2,
-        "the gap commit appended the second create"
-    );
-    let mut want = vec![txid0, txid1];
-    want.sort();
-    let txids = |rows: &[rbitcoin_query::ScriptHashHistoryItem]| {
-        let mut got: Vec<[u8; 32]> = rows.iter().map(|row| row.txid).collect();
-        got.sort();
-        got
-    };
-    assert_eq!(
-        txids(&first),
-        want,
-        "creates committed between the two lists stay in that read"
-    );
-    let again = q.scripthash_history(&sh).unwrap();
-    assert_eq!(txids(&again), want, "a later read does not duplicate them");
 }
 
 fn sh_two_blocks(
@@ -2335,102 +2038,93 @@ fn sh_two_blocks(
     (dir, q, sh, txid0, txid1)
 }
 
-/// A flush error after the durable append must not leave that create in RAM.
-/// The count is the durable list plus the pending list, so a leftover RAM
-/// copy makes `scripthash_create_count` one high.
-#[test]
-fn sh_create_count_stays_single_when_include_hwm_advance_fails() {
-    let (dir, q, sh, txid0, txid1) = sh_two_blocks("sh-hwm-fail");
-    assert_eq!(q.pending_sh_create_fks(&sh).len(), 1);
-    struct ClearFail;
-    impl Drop for ClearFail {
-        fn drop(&mut self) {
-            rbitcoin_query::connect::set_sh_include_hwm_fail_for_test(false);
-        }
-    }
-    let _clear = ClearFail;
-    rbitcoin_query::connect::set_sh_include_hwm_fail_for_test(true);
-    q.apply_sh_pending()
-        .expect("a failed include_hwm advance degrades the index, it does not stop the appender");
-    assert!(q.sh_degraded(), "the failed advance degrades the index");
-    assert!(
-        q.pending_sh_create_fks(&sh).is_empty(),
-        "a failed include_hwm advance still drops the RAM copy"
-    );
-    let _ = (txid0, txid1);
-    drop(dir);
-}
-
-/// A posting read that errors while the publish sequence moves tries again.
-/// The second pass returns the creates. A stable sequence still returns the error.
-#[test]
-fn sh_history_retries_when_a_torn_posting_read_errors() {
-    let (dir, q) = temp_query("sh-torn-posting");
-    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
-    let txid0 = t0.tx.txid;
-    let hash0 = h0.hash;
-    q.commit_class_a_only(&h0, &[t0]).unwrap();
-    q.confirm_block(Height(0), &hash0).unwrap();
-    q.release_index_writebehind(Height(0));
-    q.apply_sh_pending().unwrap();
-    let sh = script_hash(&[0x51]);
-
+fn check_sh_posting_gap_and_torn_read() {
     struct ClearGap;
     impl Drop for ClearGap {
         fn drop(&mut self) {
             rbitcoin_query::scripthash::set_sh_posting_gap_for_test(None);
         }
     }
-    let _clear = ClearGap;
-    rbitcoin_query::scripthash::set_sh_posting_gap_for_test(Some(torn_posting_read));
-    let rows = q
-        .scripthash_history(&sh)
-        .expect("a torn posting read retries once the sequence moves");
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].txid, txid0);
-    drop(dir);
+    {
+        let (_dir, q, sh, txid0, txid1) = sh_two_blocks("sh-posting-gap");
+        assert_eq!(q.store.scripthash.create_fks(&sh).unwrap().len(), 1);
+        assert_eq!(q.pending_sh_create_fks(&sh).len(), 1);
+        let _clear = ClearGap;
+        rbitcoin_query::scripthash::set_sh_posting_gap_for_test(Some(
+            apply_sh_pending_in_posting_gap,
+        ));
+        let first = q.scripthash_history(&sh).unwrap();
+        assert!(q.pending_sh_create_fks(&sh).is_empty());
+        assert_eq!(q.store.scripthash.create_fks(&sh).unwrap().len(), 2);
+        let mut want = vec![txid0, txid1];
+        want.sort();
+        let txids = |rows: &[rbitcoin_query::ScriptHashHistoryItem]| {
+            let mut got: Vec<[u8; 32]> = rows.iter().map(|r| r.txid).collect();
+            got.sort();
+            got
+        };
+        assert_eq!(txids(&first), want);
+        assert_eq!(txids(&q.scripthash_history(&sh).unwrap()), want);
+    }
+    {
+        let (_dir, q) = temp_query("sh-torn-posting");
+        let (h0, t0) = coinbase_block(0, Fk::NULL, None);
+        let txid0 = t0.tx.txid;
+        q.commit_class_a_only(&h0, &[t0]).unwrap();
+        q.confirm_block(Height(0), &h0.hash).unwrap();
+        q.release_index_writebehind(Height(0));
+        q.apply_sh_pending().unwrap();
+        let _clear = ClearGap;
+        rbitcoin_query::scripthash::set_sh_posting_gap_for_test(Some(torn_posting_read));
+        let rows = q
+            .scripthash_history(&script_hash(&[0x51]))
+            .expect("retries once sequence moves");
+        assert_eq!((rows.len(), rows[0].txid), (1, txid0));
+    }
 }
 
-/// A torn strong bit inside the revalidation window must not shrink a good
-/// tip. Restore runs against the pre-revalidation fence.
-#[test]
-fn open_restores_in_window_strong_before_revalidate() {
-    let (dir, q) = temp_query("strong-open-order");
+fn check_sh_torn_slab_and_hwm_fail() {
+    let (_dir, q) = temp_query("sh-torn-slab-marks-rebuild");
     let mut prev = Fk::NULL;
-    let mut hash: Option<[u8; 32]> = None;
-    for h in 0u32..8 {
-        let (mut header, tx) = coinbase_block(h, prev, hash);
-        // A real merkle root and genesis hash, so a reopen revalidates.
-        header.merkle_root = tx.tx.txid;
-        header.hash = rbitcoin_store::block_header_hash(
-            header.version,
-            &hash.unwrap_or([0u8; 32]),
-            &header.merkle_root,
-            header.timestamp,
-            header.bits,
-            header.nonce,
-        );
-        hash = Some(header.hash);
-        prev = q.connect_block(Height(h), &header, &[tx]).unwrap();
+    let mut parent = None;
+    for h in 0..8u32 {
+        let (hdr, tx) = coinbase_block(h, prev, parent);
+        q.commit_class_a_only(&hdr, &[tx]).unwrap();
+        prev = q.confirm_block(Height(h), &hdr.hash).unwrap();
+        parent = Some(hdr.hash);
     }
-    let tip_tx = q.block_tx_fks(Height(7)).unwrap()[0];
-    let write = rbitcoin_store::ClassCWrite::for_test();
-    q.store().strong_tx.set_unstrong(&write, tip_tx).unwrap();
-    q.store().strong_tx.flush().unwrap();
-    assert!(!q.store().is_confirmed_strong(tip_tx).unwrap());
-    drop(q);
+    q.apply_sh_pending().unwrap();
+    assert!(!q.sh_force_rebuild());
+    q.store
+        .scripthash
+        .ovf_file()
+        .set_logical_len(rbitcoin_store::file::FILE_HEADER_LEN as u64)
+        .unwrap();
+    let (hdr, tx) = coinbase_block(8, prev, parent);
+    q.commit_class_a_only(&hdr, &[tx]).unwrap();
+    q.confirm_block(Height(8), &hdr.hash).unwrap();
+    q.apply_sh_pending().expect("torn slab degrades");
+    assert!(q.sh_degraded() && q.sh_degraded_marker_present());
 
-    let q = Query::open_or_create_tiny(&dir).unwrap();
-    assert_eq!(
-        q.tip_height(),
-        Some(Height(7)),
-        "a torn in-window strong bit must not shrink the tip"
-    );
-    assert!(
-        q.store().is_confirmed_strong(tip_tx).unwrap(),
-        "open must restore the fence bit before revalidation"
-    );
-    drop(dir);
+    struct ClearFail;
+    impl Drop for ClearFail {
+        fn drop(&mut self) {
+            rbitcoin_query::connect::set_sh_include_hwm_fail_for_test(false);
+        }
+    }
+    let (_dir2, q2, sh, _, _) = sh_two_blocks("sh-hwm-fail");
+    assert_eq!(q2.pending_sh_create_fks(&sh).len(), 1);
+    let _clear = ClearFail;
+    rbitcoin_query::connect::set_sh_include_hwm_fail_for_test(true);
+    q2.apply_sh_pending()
+        .expect("failed include_hwm advance degrades");
+    assert!(q2.sh_degraded() && q2.pending_sh_create_fks(&sh).is_empty());
+}
+
+#[test]
+fn sh_posting_gap_torn_read_slab_and_hwm_fail() {
+    check_sh_posting_gap_and_torn_read();
+    check_sh_torn_slab_and_hwm_fail();
 }
 
 fn valid_coinbase_paying(
