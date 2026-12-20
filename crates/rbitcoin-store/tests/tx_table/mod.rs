@@ -1328,7 +1328,8 @@ fn input_backfill_resume_starts_at_backfilled_count() {
 }
 
 #[test]
-fn decode_prevout_at_skips_script_and_witness() {
+fn tx_table_input_prevout_scan_and_denserels_layout() {
+    // 1. decode_prevout_at rejects seqsigwit and parses legacy records.
     let rec = InputRecord {
         prev_txid: [9u8; 32],
         parent: InputParent::Prevout {
@@ -1345,39 +1346,30 @@ fn decode_prevout_at_skips_script_and_witness() {
         Err(StoreError::Corrupt("seqsigwit prevout is on inputs"))
     ));
     let (full, used) = InputRecord::decode_at(&enc).unwrap();
-    assert_eq!(used, enc.len());
-    assert_eq!(full.script_sig.len(), 40);
-    assert_eq!(full.sequence, 0xffff_fffe);
+    assert_eq!(
+        (used, full.script_sig.len(), full.sequence),
+        (enc.len(), 40, 0xffff_fffe)
+    );
     assert!(full.create_fk().is_null());
+
     let mut legacy =
         vec![input_flags::SEQ_FINAL | input_flags::EMPTY_SCRIPT | input_flags::EMPTY_WITNESS];
     legacy.extend_from_slice(&1u64.to_le_bytes());
     legacy.push(3);
-    let (cfk, vout, used) = InputRecord::decode_prevout_at(&legacy).unwrap();
-    assert_eq!(cfk, Fk(1));
-    assert_eq!(vout, 3);
-    assert_eq!(used, legacy.len());
-
-    // Script length 4 so the cursor must advance. Subtracting that length
-    // lands inside create_fk on a zero compact size and stops short.
+    assert_eq!(
+        InputRecord::decode_prevout_at(&legacy).unwrap(),
+        (Fk(1), 3, legacy.len())
+    );
     let mut rich = vec![input_flags::SEQ_FINAL];
     rich.extend_from_slice(&1u64.to_le_bytes());
-    rich.push(3);
-    rich.push(4);
-    rich.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
-    rich.push(1);
-    rich.push(1);
-    rich.push(0x11);
-    let (cfk, vout, used) = InputRecord::decode_prevout_at(&rich).unwrap();
-    assert_eq!(cfk, Fk(1));
-    assert_eq!(vout, 3);
-    assert_eq!(used, rich.len());
-}
+    rich.extend_from_slice(&[3, 4, 0xaa, 0xbb, 0xcc, 0xdd, 1, 1, 0x11]);
+    assert_eq!(
+        InputRecord::decode_prevout_at(&rich).unwrap(),
+        (Fk(1), 3, rich.len())
+    );
 
-/// v10: non-coinbase prev is create_fk(8) + vout, not prev_txid(32) (−24 B).
-#[test]
-fn input_encode_create_fk_not_prev_txid() {
-    let rec = InputRecord {
+    // 2. Non-coinbase encode stores no parent outpoint.
+    let plain = InputRecord {
         prev_txid: [0xaa; 32],
         parent: InputParent::Prevout {
             create_fk: Fk(42),
@@ -1387,115 +1379,62 @@ fn input_encode_create_fk_not_prev_txid() {
         script_sig: vec![],
         witness: vec![],
     };
-    let enc = rec.encode();
+    let penc = plain.encode();
     assert_eq!(
-        enc.len(),
-        1,
-        "seqsigwit stores no parent outpoint, enc={enc:?}"
+        (penc.len(), penc[0] & input_flags::PREV_ON_INPUTS),
+        (1, input_flags::PREV_ON_INPUTS)
     );
-    assert_eq!(
-        enc[0] & input_flags::PREV_ON_INPUTS,
-        input_flags::PREV_ON_INPUTS
-    );
-    let dec = InputRecord::decode(&enc).unwrap();
+    let dec = InputRecord::decode(&penc).unwrap();
     assert!(dec.create_fk().is_null());
-    assert_eq!(dec.prev_index(), 0);
-    assert_eq!(dec.prev_txid, [0u8; 32]);
-    assert_eq!(dec.sequence, u32::MAX);
-}
-
-#[test]
-fn scan_packed_meta_and_prevouts_no_output_alloc() {
-    let tx = TxRecord {
-        txid: [7u8; 32],
-        version: 2,
-        locktime: 0,
-        input_count: 2,
-        output_count: 1,
-    };
-    let inputs = vec![
-        InputRecord {
-            prev_txid: [0u8; 32],
-            parent: InputParent::Coinbase,
-            sequence: u32::MAX,
-            script_sig: vec![0x01],
-            witness: vec![],
-        },
-        InputRecord {
-            prev_txid: [3u8; 32],
-            parent: InputParent::Prevout {
-                create_fk: Fk(1),
-                vout: 1,
-            },
-            sequence: u32::MAX,
-            script_sig: vec![],
-            witness: vec![vec![0xaa]],
-        },
-    ];
-    let outputs = vec![OutputRecord::unspent(50, vec![0x51])];
-    let mut raw = Vec::new();
-    encode_packed_tx_with_secret(&tx, &inputs, &outputs, &mut raw, None);
-    let (meta, _) = TxRecord::decode_body_meta(&raw).unwrap();
-    assert_eq!(meta.txid, [0u8; 32], "body scan has no leading txid");
-    assert_eq!(meta.input_count, 0, "txout meta omits n_in");
-    let mut seqsigwit = Vec::new();
-    encode_seqsigwit_with_secret(&inputs, &mut seqsigwit, None);
-    assert!(matches!(
-        scan_seqsigwit_prevouts(&seqsigwit, tx.input_count),
-        Err(StoreError::Corrupt("seqsigwit prevout is on inputs"))
-    ));
-    let edges = vec![
-        rbitcoin_store::input::InputEdge::coinbase(),
-        rbitcoin_store::input::InputEdge {
-            parent: Fk(1),
-            vout: 1,
-        },
-    ];
     assert_eq!(
-        prevouts_from_edges(&edges),
-        vec![(Fk::NULL, u32::MAX), (Fk(1), 1)]
+        (dec.prev_index(), dec.prev_txid, dec.sequence),
+        (0, [0u8; 32], u32::MAX)
     );
-}
 
-#[test]
-fn packed_output_spender_rels_multi_vout_one_walk() {
-    let tx = TxRecord {
-        txid: [8u8; 32],
-        version: 1,
-        locktime: 0,
-        input_count: 1,
-        output_count: 4,
-    };
-    let inputs = vec![InputRecord {
-        prev_txid: [0u8; 32],
-        parent: InputParent::Coinbase,
-        sequence: u32::MAX,
-        script_sig: vec![0x01],
-        witness: vec![],
-    }];
-    let outputs = vec![
-        OutputRecord::unspent(1, vec![0x51]),
-        OutputRecord::unspent(2, vec![0x51]),
-        OutputRecord::unspent(3, vec![0x51]),
-        OutputRecord::unspent(4, vec![0x51]),
-    ];
-    let mut raw = Vec::new();
-    encode_packed_tx_with_secret(&tx, &inputs, &outputs, &mut raw, None);
-    // Schema 15: decode rels are txout output starts (not spent denserels).
-    let (_, _, decode_rels) = decode_packed_tx_outs_with_spender_rels(&raw, 4).unwrap();
-    assert_eq!(decode_rels.len(), 4);
-    let (_, mut off) = TxRecord::decode_body_meta(&raw).unwrap();
-    for (i, _) in outputs.iter().enumerate() {
-        assert_eq!(decode_rels[i] as usize, off);
-        assert!(off < raw.len());
-        off += OutputRecord::skip_at(&raw[off..]).unwrap();
-    }
-}
-
-/// Exact layout denserels (no encode) match encode+decode for varied shapes.
-#[test]
-fn denserels_layout_exact_matches_encode_decode_shapes() {
+    // 3. scan_packed_meta and denserels match encode+decode shapes.
     let cases: Vec<(TxRecord, Vec<InputRecord>, Vec<OutputRecord>)> = vec![
+        (
+            TxRecord {
+                txid: [7u8; 32],
+                version: 2,
+                locktime: 0,
+                input_count: 2,
+                output_count: 1,
+            },
+            vec![
+                InputRecord {
+                    prev_txid: [0u8; 32],
+                    parent: InputParent::Coinbase,
+                    sequence: u32::MAX,
+                    script_sig: vec![0x01],
+                    witness: vec![],
+                },
+                InputRecord {
+                    prev_txid: [3u8; 32],
+                    parent: InputParent::Prevout {
+                        create_fk: Fk(1),
+                        vout: 1,
+                    },
+                    sequence: u32::MAX,
+                    script_sig: vec![],
+                    witness: vec![vec![0xaa]],
+                },
+            ],
+            vec![OutputRecord::unspent(50, vec![0x51])],
+        ),
+        (
+            TxRecord {
+                txid: [8u8; 32],
+                version: 1,
+                locktime: 0,
+                input_count: 1,
+                output_count: 4,
+            },
+            vec![InputRecord::coinbase(u32::MAX, vec![0x01], vec![])],
+            (1..=4)
+                .map(|v| OutputRecord::unspent(v, vec![0x51]))
+                .collect(),
+        ),
         (
             TxRecord {
                 txid: [1u8; 32],
@@ -1545,19 +1484,38 @@ fn denserels_layout_exact_matches_encode_decode_shapes() {
         ),
     ];
     for (tx, inputs, outputs) in cases {
-        assert_eq!(inputs.len() as u32, tx.input_count);
-        assert_eq!(outputs.len() as u32, tx.output_count);
         let mut raw = Vec::new();
         encode_packed_tx_with_secret(&tx, &inputs, &outputs, &mut raw, None);
+        let (meta, mut off) = TxRecord::decode_body_meta(&raw).unwrap();
+        assert_eq!((meta.txid, meta.input_count), ([0u8; 32], 0));
         let (_, _, decode_rels) =
             decode_packed_tx_outs_with_spender_rels(&raw, outputs.len() as u32).unwrap();
         assert_eq!(decode_rels.len(), outputs.len());
-        let (_, mut off) = TxRecord::decode_body_meta(&raw).unwrap();
-        for (i, _) in outputs.iter().enumerate() {
-            assert_eq!(decode_rels[i] as usize, off);
+        for rel in decode_rels {
+            assert_eq!(rel as usize, off);
             off += OutputRecord::skip_at(&raw[off..]).unwrap();
         }
     }
+    let mut seqsigwit = Vec::new();
+    encode_seqsigwit_with_secret(
+        &[InputRecord::coinbase(u32::MAX, vec![0x01], vec![]), plain],
+        &mut seqsigwit,
+        None,
+    );
+    assert!(matches!(
+        scan_seqsigwit_prevouts(&seqsigwit, 2),
+        Err(StoreError::Corrupt("seqsigwit prevout is on inputs"))
+    ));
+    assert_eq!(
+        prevouts_from_edges(&[
+            rbitcoin_store::input::InputEdge::coinbase(),
+            rbitcoin_store::input::InputEdge {
+                parent: Fk(1),
+                vout: 1
+            }
+        ]),
+        vec![(Fk::NULL, u32::MAX), (Fk(1), 1)]
+    );
 }
 
 /// Bulk body_txid_range matches serial body_txid (idx batch + bulk pread).
@@ -2404,8 +2362,7 @@ fn put_spends_on_create_at_batch_patches_all_vouts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn input_record_witness_flags_and_legacy_rejection() {
+fn check_input_flags_and_run_roundtrip() {
     let rec = InputRecord {
         prev_txid: [1u8; 32],
         parent: InputParent::Prevout {
@@ -2436,28 +2393,16 @@ fn input_record_witness_flags_and_legacy_rejection() {
         | input_flags::EMPTY_WITNESS;
     let enc = cb.encode();
     assert_eq!(enc, vec![expected_flags]);
-    let dec = InputRecord::decode(&enc).unwrap();
-    assert_eq!(dec.sequence, cb.sequence);
-    assert!(dec.script_sig.is_empty() && dec.witness.is_empty() && dec.create_fk().is_null());
-    assert_eq!(dec.prev_index(), 0);
-
-    // Reject trailing legacy local prevout bytes.
+    let dcb = InputRecord::decode(&enc).unwrap();
+    assert!(dcb.script_sig.is_empty() && dcb.witness.is_empty() && dcb.create_fk().is_null());
+    assert_eq!((dcb.sequence, dcb.prev_index()), (cb.sequence, 0));
     let mut legacy = vec![expected_flags];
     write_compact_size(&mut legacy, 42);
     write_compact_size(&mut legacy, 1);
     assert!(InputRecord::decode(&legacy).is_err());
-}
 
-#[test]
-fn input_run_roundtrip() {
     let run = vec![
-        InputRecord {
-            prev_txid: [0u8; 32],
-            parent: InputParent::Coinbase,
-            sequence: u32::MAX,
-            script_sig: vec![0x01],
-            witness: vec![],
-        },
+        InputRecord::coinbase(u32::MAX, vec![0x01], vec![]),
         InputRecord {
             prev_txid: [2u8; 32],
             parent: InputParent::Prevout {
@@ -2479,35 +2424,35 @@ fn input_run_roundtrip() {
             witness: vec![],
         },
     ];
-    let mut enc = Vec::new();
-    encode_input_run_secret(&run, &mut enc, None);
-    let mut dec = decode_input_run(&enc, 3).unwrap();
-    assert_eq!(dec.len(), 3);
-    assert!(!dec[0].is_coinbase());
-    assert!(dec[1].create_fk().is_null());
-    assert_eq!(dec[1].witness, vec![vec![0xab]]);
-    assert_eq!(dec[1].prev_txid, [0u8; 32]);
-    let edges = [
-        rbitcoin_store::input::InputEdge::coinbase(),
-        rbitcoin_store::input::InputEdge {
-            parent: Fk(1),
-            vout: 0,
-        },
-        rbitcoin_store::input::InputEdge {
-            parent: Fk(1),
-            vout: 3,
-        },
-    ];
-    apply_input_edges(&mut dec, &edges).unwrap();
-    assert!(dec[0].is_coinbase());
-    assert_eq!(dec[1].create_fk(), Fk(1));
-    assert_eq!(dec[1].prev_index(), 0);
-    assert_eq!(dec[2].create_fk(), Fk(1));
-    assert_eq!(dec[2].prev_index(), 3);
+    let mut renc = Vec::new();
+    encode_input_run_secret(&run, &mut renc, None);
+    let mut rdec = decode_input_run(&renc, 3).unwrap();
+    assert!(!rdec[0].is_coinbase() && rdec[1].create_fk().is_null());
+    assert_eq!(
+        (rdec[1].witness.clone(), rdec[1].prev_txid),
+        (vec![vec![0xab]], [0u8; 32])
+    );
+    apply_input_edges(
+        &mut rdec,
+        &[
+            rbitcoin_store::input::InputEdge::coinbase(),
+            rbitcoin_store::input::InputEdge {
+                parent: Fk(1),
+                vout: 0,
+            },
+            rbitcoin_store::input::InputEdge {
+                parent: Fk(1),
+                vout: 3,
+            },
+        ],
+    )
+    .unwrap();
+    assert!(rdec[0].is_coinbase());
+    assert_eq!((rdec[1].create_fk(), rdec[1].prev_index()), (Fk(1), 0));
+    assert_eq!((rdec[2].create_fk(), rdec[2].prev_index()), (Fk(1), 3));
 }
 
-#[test]
-fn output_run_and_amount_exp_encoding_roundtrip() {
+fn check_output_run_exp_and_corrupt_arms() {
     let run = vec![
         OutputRecord::unspent(50_0000_0000, vec![0x51]),
         OutputRecord::unspent(0, vec![]),
@@ -2518,13 +2463,7 @@ fn output_run_and_amount_exp_encoding_roundtrip() {
     assert_eq!(decode_output_run(&enc, 3).unwrap(), run);
     let mut tiny = Vec::new();
     run[0].encode_into(&mut tiny);
-    assert!(
-        tiny.len() < 24,
-        "op_true+value should be compact: {}",
-        tiny.len()
-    );
-
-    // Exact exp nibble + 1-byte mantissa cases (0, 330, 1 BTC, 12.5 BTC, 25 BTC, 50 BTC).
+    assert!(tiny.len() < 24);
     for (sats, exp, mantissa) in [
         (0u64, 0u8, 0u8),
         (330, 1, 33),
@@ -2533,68 +2472,92 @@ fn output_run_and_amount_exp_encoding_roundtrip() {
         (2_500_000_000, 8, 25),
         (5_000_000_000, 9, 5),
     ] {
-        let enc = OutputRecord::unspent(sats, vec![0x51]).encode();
+        let e = OutputRecord::unspent(sats, vec![0x51]).encode();
         assert_eq!(
-            (enc[0] & 0x0f, enc[0] >> 4, enc[1], enc.len()),
+            (e[0] & 0x0f, e[0] >> 4, e[1], e.len()),
             (SCRIPT_KIND_V17_OP_TRUE, exp, mantissa, 2),
             "{sats}"
         );
-        assert_eq!(OutputRecord::decode(&enc).unwrap().value, sats);
-        assert_eq!(OutputRecord::skip_at(&enc).unwrap(), enc.len());
+        assert_eq!(
+            (
+                OutputRecord::decode(&e).unwrap().value,
+                OutputRecord::skip_at(&e).unwrap()
+            ),
+            (sats, e.len())
+        );
     }
-
-    // Messy 546 keeps zero exp + multi-byte uleb128.
     let messy = OutputRecord::unspent(546, vec![0x51]).encode();
-    assert_eq!(messy[0] >> 4, 0);
     let (v, n) = read_uleb128(&messy[1..]).unwrap();
-    assert_eq!((v, n + 1), (546, messy.len()));
-    assert_eq!(OutputRecord::decode(&messy).unwrap().value, 546);
-}
+    assert_eq!(
+        (
+            messy[0] >> 4,
+            v,
+            n + 1,
+            OutputRecord::decode(&messy).unwrap().value
+        ),
+        (0, 546, messy.len(), 546)
+    );
 
-#[test]
-fn output_corrupt_exp_mantissa_overflow_and_tx_fixed_roundtrip() {
-    // Exp nibble 10 and non-canonical mantissa (10 * 10^1) both reject on decode & skip_at.
     let mut bad_exp = OutputRecord::unspent(1, vec![0x51]).encode();
     bad_exp[0] = SCRIPT_KIND_V17_OP_TRUE | (10 << 4);
-    assert!(format!("{}", OutputRecord::decode(&bad_exp).unwrap_err()).contains("amount exp"));
-    assert!(format!("{}", OutputRecord::skip_at(&bad_exp).unwrap_err()).contains("amount exp"));
-
+    assert!(OutputRecord::decode(&bad_exp)
+        .unwrap_err()
+        .to_string()
+        .contains("amount exp"));
+    assert!(OutputRecord::skip_at(&bad_exp)
+        .unwrap_err()
+        .to_string()
+        .contains("amount exp"));
     let mut noncanon = vec![SCRIPT_KIND_V17_OP_TRUE | (1 << 4)];
     write_uleb128(&mut noncanon, 10);
-    assert!(format!("{}", OutputRecord::decode(&noncanon).unwrap_err()).contains("amount exp"));
-    assert!(format!("{}", OutputRecord::skip_at(&noncanon).unwrap_err()).contains("amount exp"));
+    assert!(OutputRecord::decode(&noncanon)
+        .unwrap_err()
+        .to_string()
+        .contains("amount exp"));
+    assert!(OutputRecord::skip_at(&noncanon)
+        .unwrap_err()
+        .to_string()
+        .contains("amount exp"));
 
-    // Overflowing raw & scaled amounts report "output value too large".
     let mut raw = vec![SCRIPT_KIND_V17_OP_TRUE];
     write_uleb128(&mut raw, i64::MAX as u64 + 1);
-    assert!(
-        format!("{}", OutputRecord::skip_at(&raw).unwrap_err()).contains("output value too large")
-    );
+    assert!(OutputRecord::skip_at(&raw)
+        .unwrap_err()
+        .to_string()
+        .contains("output value too large"));
     let mut scaled = vec![SCRIPT_KIND_V17_OP_TRUE | (9 << 4)];
     write_uleb128(&mut scaled, i64::MAX as u64 / 1_000_000_000 + 1);
-    assert!(format!("{}", OutputRecord::skip_at(&scaled).unwrap_err())
+    assert!(OutputRecord::skip_at(&scaled)
+        .unwrap_err()
+        .to_string()
         .contains("output value too large"));
-    assert!(format!("{}", OutputRecord::decode(&scaled).unwrap_err())
+    assert!(OutputRecord::decode(&scaled)
+        .unwrap_err()
+        .to_string()
         .contains("output value too large"));
 
-    // TxRecord fixed roundtrip omits n_in on disk.
-    let rec = TxRecord {
+    let tx = TxRecord {
         txid: [9u8; 32],
         version: 2,
         locktime: 100,
         input_count: 1,
         output_count: 0,
     };
-    let enc = rec.encode();
-    assert!(enc.len() > 32, "txid + thin meta");
-    let mut got = TxRecord::decode(&enc).unwrap();
-    assert_eq!(got.input_count, 0, "encode omits n_in");
-    got.input_count = rec.input_count;
-    assert_eq!(got, rec);
+    let tenc = tx.encode();
+    assert!(tenc.len() > 32);
+    let mut got = TxRecord::decode(&tenc).unwrap();
+    assert_eq!(got.input_count, 0);
+    got.input_count = tx.input_count;
+    assert_eq!(got, tx);
 }
 
 #[test]
-fn packed_tx_roundtrip() {
+fn tx_table_input_output_run_and_amount_encodings() {
+    check_input_flags_and_run_roundtrip();
+    check_output_run_exp_and_corrupt_arms();
+}
+
+fn check_packed_tx_secret_xor_and_script_hashes() {
     let tx = TxRecord {
         txid: [7u8; 32],
         version: 2,
@@ -2602,45 +2565,46 @@ fn packed_tx_roundtrip() {
         input_count: 1,
         output_count: 2,
     };
-    let inputs = vec![InputRecord {
-        prev_txid: [0u8; 32],
-        parent: InputParent::Coinbase,
-        sequence: u32::MAX,
-        script_sig: vec![0x01, 0x00],
-        witness: vec![],
-    }];
+    let inputs = vec![InputRecord::coinbase(u32::MAX, vec![0x01, 0x00], vec![])];
     let outputs = vec![
         OutputRecord::unspent(50_0000_0000, vec![0x51]),
         OutputRecord::unspent(1, vec![0x00, 0x14]),
     ];
     let mut enc = Vec::new();
     encode_packed_tx_with_secret(&tx, &inputs, &outputs, &mut enc, None);
-    assert!(TxRecord::decode_body_meta(&enc).is_ok());
-    assert!(enc.len() >= 3, "thin LAYOUT17 meta");
+    assert!(TxRecord::decode_body_meta(&enc).is_ok() && enc.len() >= 3);
     let (dtx, douts, _) = decode_packed_tx_outs_with_spender_rels(&enc, 2).unwrap();
-    assert_eq!(dtx.txid, [0u8; 32], "body decode leaves txid zero");
-    assert_eq!(dtx.input_count, 0, "txout meta omits n_in");
-    assert_eq!(dtx.output_count, 2);
+    assert_eq!(
+        (dtx.txid, dtx.input_count, dtx.output_count),
+        ([0u8; 32], 0, 2)
+    );
     let mut seqsigwit = Vec::new();
     encode_seqsigwit_with_secret(&inputs, &mut seqsigwit, None);
     let dins = decode_seqsigwit_secret(&seqsigwit, tx.input_count, None).unwrap();
-    assert_eq!(dins[0].script_sig, inputs[0].script_sig);
-    assert_eq!(dins[0].sequence, inputs[0].sequence);
-    assert_eq!(dins[0].witness, inputs[0].witness);
-    assert_eq!(douts, outputs);
-}
+    assert_eq!(
+        (
+            &dins[0].script_sig,
+            dins[0].sequence,
+            &dins[0].witness,
+            douts
+        ),
+        (
+            &inputs[0].script_sig,
+            inputs[0].sequence,
+            &inputs[0].witness,
+            outputs
+        )
+    );
 
-#[test]
-fn seqsigwit_and_txout_secret_xor_roundtrip() {
     let secret = rbitcoin_store::store_secret::StoreSecret::from_bytes([0x5au8; 32]);
-    let tx = TxRecord {
+    let stx = TxRecord {
         txid: [3u8; 32],
         version: 1,
         locktime: 0,
         input_count: 1,
         output_count: 1,
     };
-    let inputs = vec![InputRecord {
+    let sin = vec![InputRecord {
         prev_txid: [0u8; 32],
         parent: InputParent::Prevout {
             create_fk: Fk(7),
@@ -2650,64 +2614,50 @@ fn seqsigwit_and_txout_secret_xor_roundtrip() {
         script_sig: vec![0x11, 0x22, 0x33],
         witness: vec![vec![0xaa, 0xbb], vec![0xcc]],
     }];
-    let outputs = vec![OutputRecord::unspent(42, vec![0x00, 0x14, 0x99])];
-    let mut txout = Vec::new();
-    encode_packed_tx_with_secret(&tx, &inputs, &outputs, &mut txout, Some(&secret));
-    let mut seqsigwit = Vec::new();
-    encode_seqsigwit_with_secret(&inputs, &mut seqsigwit, Some(&secret));
-    assert_ne!(seqsigwit, {
-        let mut plain = Vec::new();
-        encode_seqsigwit_with_secret(&inputs, &mut plain, None);
-        plain
-    });
-    let (dtx, douts, _) = decode_packed_tx_outs_with_spender_rels(&txout, 1).unwrap();
-    assert_ne!(douts[0].script, outputs[0].script);
-    assert_eq!(dtx.input_count, 0, "txout meta omits n_in");
-    let (dtx2, douts2, _) =
+    let sout = vec![OutputRecord::unspent(42, vec![0x00, 0x14, 0x99])];
+    let (mut txout, mut ssw, mut plain) = (Vec::new(), Vec::new(), Vec::new());
+    encode_packed_tx_with_secret(&stx, &sin, &sout, &mut txout, Some(&secret));
+    encode_seqsigwit_with_secret(&sin, &mut ssw, Some(&secret));
+    encode_seqsigwit_with_secret(&sin, &mut plain, None);
+    assert_ne!(ssw, plain);
+    let (dx, do1, _) = decode_packed_tx_outs_with_spender_rels(&txout, 1).unwrap();
+    assert!(do1[0].script != sout[0].script && dx.input_count == 0);
+    let (dx2, do2, _) =
         decode_packed_tx_outs_with_spender_rels_secret(&txout, 1, Some(&secret)).unwrap();
-    assert_eq!(dtx2.input_count, 0, "txout meta omits n_in");
-    assert_eq!(douts2[0].script, outputs[0].script);
-    let dins = decode_seqsigwit_secret(&seqsigwit, tx.input_count, Some(&secret)).unwrap();
-    assert_eq!(dins[0].script_sig, inputs[0].script_sig);
-    assert_eq!(dins[0].witness, inputs[0].witness);
-}
+    assert_eq!((dx2.input_count, &do2[0].script), (0, &sout[0].script));
+    let di2 = decode_seqsigwit_secret(&ssw, stx.input_count, Some(&secret)).unwrap();
+    assert_eq!(
+        (&di2[0].script_sig, &di2[0].witness),
+        (&sin[0].script_sig, &sin[0].witness)
+    );
 
-#[test]
-fn visit_packed_script_hashes_matches_full_decode() {
-    let secret = rbitcoin_store::store_secret::StoreSecret::from_bytes([0x3cu8; 32]);
-    let tx = TxRecord {
+    let vsec = rbitcoin_store::store_secret::StoreSecret::from_bytes([0x3cu8; 32]);
+    let vtx = TxRecord {
         txid: [9u8; 32],
         version: 1,
         locktime: 0,
         input_count: 1,
         output_count: 3,
     };
-    let inputs = vec![InputRecord {
-        prev_txid: [0u8; 32],
-        parent: InputParent::Coinbase,
-        sequence: u32::MAX,
-        script_sig: vec![],
-        witness: vec![],
-    }];
-    let outputs = vec![
+    let vin = vec![InputRecord::coinbase(u32::MAX, vec![], vec![])];
+    let mut tr = vec![0x51, 0x20];
+    tr.extend_from_slice(&[0xbb; 32]);
+    let vout = vec![
         OutputRecord::unspent(50, vec![0x51]),
         OutputRecord::unspent(25, vec![0x00, 0x14, 0xaa]),
-        OutputRecord::unspent(1, {
-            let mut s = vec![0x51, 0x20];
-            s.extend_from_slice(&[0xbb; 32]);
-            s
-        }),
+        OutputRecord::unspent(1, tr),
     ];
-    let mut raw = Vec::new();
-    encode_packed_tx_with_secret(&tx, &inputs, &outputs, &mut raw, Some(&secret));
-    let (_, decoded, _) =
-        decode_packed_tx_outs_with_spender_rels_secret(&raw, 3, Some(&secret)).unwrap();
-    let expect: Vec<[u8; 32]> = decoded
-        .iter()
-        .map(|o| rbitcoin_store::scripthash::script_hash(&o.script))
-        .collect();
+    let mut vraw = Vec::new();
+    encode_packed_tx_with_secret(&vtx, &vin, &vout, &mut vraw, Some(&vsec));
+    let expect: Vec<[u8; 32]> =
+        decode_packed_tx_outs_with_spender_rels_secret(&vraw, 3, Some(&vsec))
+            .unwrap()
+            .1
+            .iter()
+            .map(|o| rbitcoin_store::scripthash::script_hash(&o.script))
+            .collect();
     let mut got = Vec::new();
-    visit_packed_script_hashes(&raw, 3, Some(&secret), |h| {
+    visit_packed_script_hashes(&vraw, 3, Some(&vsec), |h| {
         got.push(h);
         Ok(())
     })
@@ -2716,37 +2666,33 @@ fn visit_packed_script_hashes_matches_full_decode() {
 }
 
 #[test]
-fn short_or_truncated_packed_body_rejected() {
-    assert!(TxRecord::decode_body_meta(&[]).is_err());
-    assert!(TxRecord::decode_body_meta(&[0u8; 15]).is_err());
+fn packed_tx_secret_visit_truncated_and_txid_lookup() {
+    check_packed_tx_secret_xor_and_script_hashes();
+
+    assert!(
+        TxRecord::decode_body_meta(&[]).is_err() && TxRecord::decode_body_meta(&[0u8; 15]).is_err()
+    );
     assert!(matches!(
         decode_packed_tx_outs_with_spender_rels(&[0u8; 15], 1),
         Err(StoreError::Corrupt(_))
     ));
-    // v17 empty meta (0 in) is valid; loc n_out 0 is Corrupt.
-    let empty = rec_meta(1, 0, 0, 0);
     let mut empty_raw = Vec::new();
-    empty.encode_body_meta_into(&mut empty_raw);
+    rec_meta(1, 0, 0, 0).encode_body_meta_into(&mut empty_raw);
     assert!(TxRecord::decode_body_meta(&empty_raw).is_ok());
     assert!(matches!(
         decode_packed_tx_outs_with_spender_rels(&empty_raw, 0),
         Err(StoreError::Corrupt(_))
     ));
-    // Meta claims inputs/outputs but payload ends after body meta.
-    let rec = TxRecord {
+    let mut raw = Vec::new();
+    TxRecord {
         txid: [1u8; 32],
         version: 1,
         locktime: 0,
         input_count: 1,
         output_count: 1,
-    };
-    let mut raw = Vec::new();
-    rec.encode_body_meta_into(&mut raw);
+    }
+    .encode_body_meta_into(&mut raw);
     assert!(TxRecord::decode_body_meta(&raw).is_ok());
-    assert!(matches!(
-        decode_packed_tx_outs_with_spender_rels(&raw, 1),
-        Err(StoreError::Corrupt(_))
-    ));
     assert!(matches!(
         decode_packed_tx_outs_with_spender_rels(&raw, 1),
         Err(StoreError::Corrupt(_))
@@ -2765,19 +2711,8 @@ fn short_or_truncated_packed_body_rejected() {
         scan_seqsigwit_prevouts(&irun, u32::MAX),
         Err(StoreError::Corrupt("seqsigwit input count past payload"))
     ));
-}
 
-#[test]
-fn address_head_get_by_txid() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-tx-addr-head-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = rbitcoin_store::testutil::TempDir::labeled("tx-addr-head").unwrap();
     let t = create_tiny(&dir);
     let tx = TxRecord {
         txid: [0x42u8; 32],
@@ -2786,23 +2721,20 @@ fn address_head_get_by_txid() {
         input_count: 1,
         output_count: 1,
     };
-    let inputs = vec![InputRecord {
-        prev_txid: [0u8; 32],
-        parent: InputParent::Coinbase,
-        sequence: u32::MAX,
-        script_sig: vec![],
-        witness: vec![],
-    }];
-    let outputs = vec![OutputRecord::unspent(50_0000_0000, vec![0x51])];
     let fks = t
-        .put_full_batch_indexed(&[(tx.clone(), inputs, outputs)], true)
+        .put_full_batch_indexed(
+            &[(
+                tx.clone(),
+                vec![InputRecord::coinbase(u32::MAX, vec![], vec![])],
+                vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
+            )],
+            true,
+        )
         .unwrap();
     assert_eq!(fks.len(), 1);
     let (fk, rec) = t.get_by_txid(&tx.txid).unwrap().expect("found");
-    assert_eq!(fk, fks[0]);
-    assert_eq!(rec.txid, tx.txid);
+    assert_eq!((fk, rec.txid), (fks[0], tx.txid));
     assert!(t.get_by_txid(&[0x99u8; 32]).unwrap().is_none());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Dense encode/decode + error-arm coverage for packed Class A helpers.
@@ -4580,9 +4512,7 @@ fn rec_meta(version: i32, locktime: u32, n_in: u32, n_out: u32) -> TxRecord {
     }
 }
 
-#[test]
-fn body_meta_v17_encode_decode_and_error_arms() {
-    // 1. v1/v2 locktime-0 (including omitted n_in) and tip uleb locktime.
+fn check_body_meta_v17_and_corrupt_arms() {
     let mut buf = Vec::new();
     encode_body_meta_v17(&rec_meta(1, 0, 7, 1), &mut buf);
     assert_eq!(buf, vec![0x89 | BODY_META_V17_N_IN_TXSTAT]);
@@ -4612,59 +4542,53 @@ fn body_meta_v17_encode_decode_and_error_arms() {
     assert_eq!((buf[0] & 0x80, buf[0] & 0x08), (0x80, 0));
     let (got, n) = decode_body_meta_v17(&buf).unwrap();
     assert_eq!((n, got.version, got.locktime), (buf.len(), 2, 800_000));
-    assert!(buf.len() < 16, "must beat 16 B meta");
+    assert!(buf.len() < 16);
 
-    // 2. High-bit version is explicit i32; version word sits directly after flags.
     let ver = i32::from_le_bytes([0x00, 0x00, 0x00, 0x80]);
     buf.clear();
     encode_body_meta_v17(&rec_meta(ver, 0, 1, 1), &mut buf);
-    assert_eq!(buf[0] & 0x07, 0);
-    assert_eq!(&buf[1..5], &[0x00, 0x00, 0x00, 0x80]);
-    assert_eq!(decode_body_meta_v17(&buf).unwrap().0.version, ver);
+    assert_eq!(
+        (
+            buf[0] & 0x07,
+            &buf[1..5],
+            decode_body_meta_v17(&buf).unwrap().0.version
+        ),
+        (0, &[0x00, 0x00, 0x00, 0x80][..], ver)
+    );
 
     let flags = BODY_META_V17_LAYOUT17 | BODY_META_V17_N_IN_TXSTAT | BODY_META_V17_LOCKTIME_ZERO;
-    assert!(matches!(
-        decode_body_meta_v17(&[flags]),
-        Err(StoreError::Corrupt(m)) if m.contains("short v17 txout version")
-    ));
+    assert!(
+        matches!(decode_body_meta_v17(&[flags]), Err(StoreError::Corrupt(m)) if m.contains("short v17 txout version"))
+    );
     let (got, n) = decode_body_meta_v17(&[flags, 0x07, 0x01, 0x00, 0x00]).unwrap();
     assert_eq!(
         (n, got.version, got.locktime, got.input_count),
         (5, 0x0107, 0, 0)
     );
-}
 
-#[test]
-fn body_meta_v17_corrupt_and_tx_record_prefix() {
-    // Missing LAYOUT17 bit, reserved bits 0x20/0x40, and TxRecord txid prefix/short errors.
     let legacy = [1u8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
-    assert!(matches!(
-        decode_body_meta_v17(&legacy),
-        Err(StoreError::Corrupt(m)) if m.contains("LAYOUT17") || m.contains("legacy")
-    ));
+    assert!(
+        matches!(decode_body_meta_v17(&legacy), Err(StoreError::Corrupt(m)) if m.contains("LAYOUT17") || m.contains("legacy"))
+    );
     for bit in [0x20u8, 0x40] {
-        let bad = [0x89 | BODY_META_V17_N_IN_TXSTAT | bit];
-        assert!(matches!(
-            decode_body_meta_v17(&bad),
-            Err(StoreError::Corrupt(m)) if m.contains("reserved")
-        ));
+        assert!(
+            matches!(decode_body_meta_v17(&[0x89 | BODY_META_V17_N_IN_TXSTAT | bit]), Err(StoreError::Corrupt(m)) if m.contains("reserved"))
+        );
     }
-
     let txid = std::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
-    let rec = TxRecord {
+    let enc = TxRecord {
         txid,
         version: 0x0107,
         locktime: 0,
         input_count: 0,
         output_count: 0,
-    };
-    let enc = rec.encode();
+    }
+    .encode();
     let got = TxRecord::decode(&enc).unwrap();
     assert_eq!((got.txid, got.version, got.locktime), (txid, 0x0107, 0));
-    assert!(matches!(
-        TxRecord::decode(&enc[..31]),
-        Err(StoreError::Corrupt(m)) if m.contains("short tx record")
-    ));
+    assert!(
+        matches!(TxRecord::decode(&enc[..31]), Err(StoreError::Corrupt(m)) if m.contains("short tx record"))
+    );
 }
 
 fn p2pkh_script(h160: [u8; 20]) -> Vec<u8> {
@@ -4712,11 +4636,23 @@ fn assert_kind_roundtrip(script: &[u8], kind: u8, classify_payload: &[u8], disk:
 }
 
 #[test]
-fn script_kind_v17_standard_lookalike_and_invalid_kind() {
+fn v17_meta_script_kind_spent_slot_and_reserved_flags() {
+    check_body_meta_v17_and_corrupt_arms();
+    check_v17_script_kinds();
+    check_v17_spent_slot_encoding();
+    check_v17_reserved_flags();
+}
+
+fn check_v17_script_kinds() {
     assert_kind_roundtrip(&[], SCRIPT_KIND_V17_EMPTY, &[], &[]);
     assert_kind_roundtrip(&[0x51], SCRIPT_KIND_V17_OP_TRUE, &[], &[]);
-    let (h1, h2, h3) = ([0x11u8; 20], [0x22u8; 20], [0x33u8; 20]);
-    let (h4, x5) = ([0x44u8; 32], [0x55u8; 32]);
+    let (h1, h2, h3, h4, x5) = (
+        [0x11u8; 20],
+        [0x22u8; 20],
+        [0x33u8; 20],
+        [0x44u8; 32],
+        [0x55u8; 32],
+    );
     assert_kind_roundtrip(&p2pkh_script(h1), SCRIPT_KIND_V17_P2PKH, &h1, &h1);
     assert_kind_roundtrip(&p2sh_script(h2), SCRIPT_KIND_V17_P2SH, &h2, &h2);
     assert_kind_roundtrip(&p2wpkh_script(h3), SCRIPT_KIND_V17_P2WPKH, &h3, &h3);
@@ -4733,8 +4669,6 @@ fn script_kind_v17_standard_lookalike_and_invalid_kind() {
     disk.extend_from_slice(&data);
     assert_kind_roundtrip(&opret, SCRIPT_KIND_V17_OP_RETURN_PUSH, &data, &disk);
     assert_kind_roundtrip(&[0x51, 0x02, 0x4e, 0x73], SCRIPT_KIND_V17_P2A, &[], &[]);
-
-    // Lookalike P2PKH and non-canonical PUSHDATA1 stay raw; kind 10 is corrupt.
     let mut lookalike = p2pkh_script([0x11; 20]);
     lookalike.push(0x00);
     assert_eq!(lookalike.len(), 26);
@@ -4742,63 +4676,90 @@ fn script_kind_v17_standard_lookalike_and_invalid_kind() {
     write_compact_size(&mut raw_disk, lookalike.len() as u64);
     raw_disk.extend_from_slice(&lookalike);
     assert_kind_roundtrip(&lookalike, SCRIPT_KIND_V17_RAW, &lookalike, &raw_disk);
-
-    let noncanon_opret = [0x6a, 0x4c, 0x04, 0xde, 0xad, 0xbe, 0xef];
-    assert_eq!(classify_script(&noncanon_opret).0, SCRIPT_KIND_V17_RAW);
-    assert!(matches!(
-        decode_script_kind_v17(10, &[]),
-        Err(StoreError::Corrupt(m)) if m.contains("script kind") || m.contains("SCRIPT_KIND")
-    ));
+    assert_eq!(
+        classify_script(&[0x6a, 0x4c, 0x04, 0xde, 0xad, 0xbe, 0xef]).0,
+        SCRIPT_KIND_V17_RAW
+    );
+    assert!(
+        matches!(decode_script_kind_v17(10, &[]), Err(StoreError::Corrupt(m)) if m.contains("script kind") || m.contains("SCRIPT_KIND"))
+    );
 }
 
-#[test]
-fn spent_slot_v17_encoding_bounds_alignment_and_span() {
+fn check_v17_spent_slot_encoding() {
     let zero = encode_spent_slot(0, Fk::NULL, 0).unwrap();
-    assert_eq!(zero, [0u8; 8]);
-    assert_eq!(decode_spent_slot(&zero).unwrap(), (0, Fk::NULL, 0));
-
+    assert_eq!(
+        (zero, decode_spent_slot(&zero).unwrap()),
+        ([0u8; 8], (0, Fk::NULL, 0))
+    );
     let fk = Fk(0x0000_0001_0203_0405);
     let sole = encode_spent_slot(0, fk, 0x1122).unwrap();
-    assert_eq!(sole[0], 0);
-    assert_eq!(decode_spent_slot(&sole).unwrap(), (0, fk, 0x1122));
-
+    assert_eq!(
+        (sole[0], decode_spent_slot(&sole).unwrap()),
+        (0, (0, fk, 0x1122))
+    );
     let multi = encode_spent_slot(output_flags::MULTI_SPENDER, Fk(42), 0).unwrap();
-    assert_eq!(multi[0], output_flags::MULTI_SPENDER);
     let (flags, field, vin) = decode_spent_slot(&multi).unwrap();
     assert_eq!(
-        (flags & output_flags::MULTI_SPENDER, field, vin),
-        (output_flags::MULTI_SPENDER, Fk(42), 0)
+        (multi[0], flags & output_flags::MULTI_SPENDER, field, vin),
+        (
+            output_flags::MULTI_SPENDER,
+            output_flags::MULTI_SPENDER,
+            Fk(42),
+            0
+        )
     );
-
-    assert!(matches!(
-        encode_spent_slot(0, Fk(1u64 << 40), 0),
-        Err(StoreError::Corrupt(m)) if m.contains("40") || m.contains("u40")
-    ));
-    assert!(matches!(
-        encode_spent_slot(0, Fk(1), 1u32 << 16),
-        Err(StoreError::Corrupt(m)) if m.contains("16") || m.contains("u16")
-    ));
+    assert!(
+        matches!(encode_spent_slot(0, Fk(1u64 << 40), 0), Err(StoreError::Corrupt(m)) if m.contains("40") || m.contains("u40"))
+    );
+    assert!(
+        matches!(encode_spent_slot(0, Fk(1), 1u32 << 16), Err(StoreError::Corrupt(m)) if m.contains("16") || m.contains("u16"))
+    );
     assert_eq!(
         rbitcoin_store::var_table::exact_body_starts(16, &[16, 8], 24).unwrap(),
         vec![16, 32]
     );
-    assert!(matches!(
-        rbitcoin_store::var_table::exact_body_starts(17, &[16, 8], 24),
-        Err(StoreError::Corrupt(m)) if m.contains("cursor")
-    ));
-
+    assert!(
+        matches!(rbitcoin_store::var_table::exact_body_starts(17, &[16, 8], 24), Err(StoreError::Corrupt(m)) if m.contains("cursor"))
+    );
     for n_out in [0u32, 1, 4, 500] {
-        let mut buf = Vec::new();
-        encode_spent_zeros(n_out, &mut buf);
-        assert_eq!(buf.len(), n_out as usize * OutputRecord::SPENT_SLOT_LEN);
+        let mut sbuf = Vec::new();
+        encode_spent_zeros(n_out, &mut sbuf);
+        assert_eq!(
+            (sbuf.len(), spent_record_len(n_out)),
+            (
+                n_out as usize * OutputRecord::SPENT_SLOT_LEN,
+                sbuf.len() as u64
+            )
+        );
         for vout in 0..n_out {
             assert_eq!(
                 spent_abs(16, vout),
                 16 + u64::from(vout) * OutputRecord::SPENT_SLOT_LEN as u64
             );
         }
-        assert_eq!(spent_record_len(n_out), buf.len() as u64);
     }
+}
+
+fn check_v17_reserved_flags() {
+    let mut raw = InputRecord::coinbase(u32::MAX, vec![], vec![]).encode();
+    raw[0] |= 1 << 5;
+    assert!(
+        matches!(InputRecord::decode_at(&raw), Err(StoreError::Corrupt(m)) if m.contains("reserved") || m.contains("seqsigwit"))
+    );
+    raw[0] = 1 << 7;
+    assert!(matches!(
+        InputRecord::decode_prevout_at(&raw),
+        Err(StoreError::Corrupt(_))
+    ));
+    assert!(
+        matches!(encode_spent_slot(1, Fk::NULL, 0), Err(StoreError::Corrupt(m)) if m.contains("spent") || m.contains("flag"))
+    );
+    let mut slot = encode_spent_slot(output_flags::MULTI_SPENDER, Fk(3), 0).unwrap();
+    slot[0] |= 1 << 0;
+    assert!(
+        matches!(decode_spent_slot(&slot), Err(StoreError::Corrupt(m)) if m.contains("spent") || m.contains("flag"))
+    );
+    assert_eq!(SCRIPT_HASH_COLLECT_SPAN, 16 * 1024 * 1024);
 }
 
 /// Slot reads of an adopted `spent.body` that need more peeks than one
@@ -4854,34 +4815,6 @@ fn spend_meta_batch_reads_merged_slots_past_one_ring() {
         .0;
     assert_eq!(pread, got);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn reserved_flags_v17_and_script_hash_span() {
-    let mut raw = InputRecord::coinbase(u32::MAX, vec![], vec![]).encode();
-    raw[0] |= 1 << 5;
-    assert!(matches!(
-        InputRecord::decode_at(&raw),
-        Err(StoreError::Corrupt(m)) if m.contains("reserved") || m.contains("seqsigwit")
-    ));
-    raw[0] = 1 << 7;
-    assert!(matches!(
-        InputRecord::decode_prevout_at(&raw),
-        Err(StoreError::Corrupt(_))
-    ));
-
-    assert!(matches!(
-        encode_spent_slot(1, Fk::NULL, 0),
-        Err(StoreError::Corrupt(m)) if m.contains("spent") || m.contains("flag")
-    ));
-    let mut slot = encode_spent_slot(output_flags::MULTI_SPENDER, Fk(3), 0).unwrap();
-    slot[0] |= 1 << 0;
-    assert!(matches!(
-        decode_spent_slot(&slot),
-        Err(StoreError::Corrupt(m)) if m.contains("spent") || m.contains("flag")
-    ));
-
-    assert_eq!(SCRIPT_HASH_COLLECT_SPAN, 16 * 1024 * 1024);
 }
 
 /// Fat seqsigwit uses `seqsigwit.loc` (no `{stem}.idx` dirs).
