@@ -700,7 +700,6 @@ async fn script_failures_disconnect_a_relay_peer_and_policy_rejects_do_not() {
         !pong_after(raw, 2).await,
         "the tenth script failure disconnects the peer"
     );
-    let _ = std::fs::remove_dir_all(&t.dir);
 }
 
 

@@ -742,7 +742,6 @@ async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
     assert!(missing.contains("after_txid not found"), "{missing}");
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Bulk `/addresses/txs` and `/scripthashes/txs` deduplicate, sort, apply
@@ -965,7 +964,6 @@ async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `vsize` on `/mempool/recent` and `/mempool` is BIP141 vsize,
@@ -1070,7 +1068,6 @@ async fn mempool_vsize_rounds_up_as_core() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Position and outpoint output objects. Genesis and a mempool-only tx are
@@ -1253,7 +1250,6 @@ async fn esplora_tcp_wallet_mempool_and_replace() {
     pruned_tail_is_partial_json(&mut pad).await;
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `max_connections` bounds the listener, not each route. Requests held on
@@ -1664,7 +1660,6 @@ async fn reorged_out_tx_is_gone_unless_the_mempool_holds_it() {
     assert_eq!(st, 404, "asof never answers for a txid the store never saw");
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A 102 block chain with the listener and a mempool, and `spend_tx` coins.
@@ -1706,7 +1701,7 @@ async fn reorg_pad(
 #[tokio::test(flavor = "current_thread")]
 async fn by_txid_batch_serves_pruned_rows_beside_live_ones() {
     use bitcoin::hashes::Hash;
-    let (dir, mut pad, handle) = reorg_pad("by-txid-pruned").await;
+    let (_dir, mut pad, handle) = reorg_pad("by-txid-pruned").await;
     let spend = spend_tx(&pad, 0);
     let spend_id = spend.compute_txid().to_byte_array();
     pad.connect(vec![stored_spend(&spend, pad.cbs[0])]);
@@ -1760,7 +1755,6 @@ async fn by_txid_batch_serves_pruned_rows_beside_live_ones() {
     }
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A two-output spend of coinbase `cb`.
@@ -1841,7 +1835,7 @@ fn app_state(pad: &HttpPad) -> AppState {
 #[tokio::test(flavor = "current_thread")]
 async fn reorged_out_tx_in_the_mempool_serves_the_mempool_copy() {
     use bitcoin::consensus::encode::serialize_hex;
-    let (dir, mut pad, handle) = reorg_pad("reorg-mempool-copy").await;
+    let (_dir, mut pad, handle) = reorg_pad("reorg-mempool-copy").await;
     let tx = spend_tx(&pad, 0);
     let id = display_txid(tx.compute_txid());
     pad.connect(vec![stored_with_witness(&tx, pad.cbs[0], vec![0xdd; 100])]);
@@ -1887,7 +1881,6 @@ async fn reorged_out_tx_in_the_mempool_serves_the_mempool_copy() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// While a connect, disconnect or reorg holds the pool (`template_hold`, odd
@@ -1897,7 +1890,7 @@ async fn reorged_out_tx_in_the_mempool_serves_the_mempool_copy() {
 /// that return the transaction answer 404 and `/status` `confirmed: false`.
 #[tokio::test(flavor = "current_thread")]
 async fn unlisted_tx_is_503_while_a_reorg_holds_the_pool() {
-    let (dir, mut pad, handle) = reorg_pad("reorg-window").await;
+    let (_dir, mut pad, handle) = reorg_pad("reorg-window").await;
     let tx = spend_tx(&pad, 0);
     let id = display_txid(tx.compute_txid());
     pad.connect(vec![stored_spend(&tx, pad.cbs[0])]);
@@ -1922,7 +1915,6 @@ async fn unlisted_tx_is_503_while_a_reorg_holds_the_pool() {
     }
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// In the same window the disconnected spend of a coin is neither confirmed
@@ -1930,7 +1922,7 @@ async fn unlisted_tx_is_503_while_a_reorg_holds_the_pool() {
 /// instead of calling the coin unspent, and answer once the pool settles.
 #[tokio::test(flavor = "current_thread")]
 async fn spent_coin_is_503_not_unspent_while_a_reorg_holds_the_pool() {
-    let (dir, mut pad, handle) = reorg_pad("reorg-window-spends").await;
+    let (_dir, mut pad, handle) = reorg_pad("reorg-window-spends").await;
     let tx = spend_tx(&pad, 0);
     use bitcoin::hashes::Hash;
     let cb = display_txid(bitcoin::Txid::from_byte_array(pad.cbs[0]));
@@ -1965,7 +1957,6 @@ async fn spent_coin_is_503_not_unspent_while_a_reorg_holds_the_pool() {
     assert_eq!(slot["status"]["confirmed"], false, "{body}");
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A read at a named block (`?asof=`) answers from that block and never meets
@@ -1973,7 +1964,7 @@ async fn spent_coin_is_503_not_unspent_while_a_reorg_holds_the_pool() {
 #[tokio::test(flavor = "current_thread")]
 async fn reads_at_a_named_block_do_not_wait_out_a_hold() {
     use bitcoin::hashes::Hash;
-    let (dir, pad, handle) = reorg_pad("asof-hold").await;
+    let (_dir, pad, handle) = reorg_pad("asof-hold").await;
     let asof = block_hash_hex(&pad.hashes[pad.hashes.len() - 1]);
     let sh = hex_encode(script_hash(&[0x51]));
     let cb = display_txid(bitcoin::Txid::from_byte_array(pad.cbs[0]));
@@ -1996,7 +1987,6 @@ async fn reads_at_a_named_block_do_not_wait_out_a_hold() {
         );
     }
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A `/utxo` read that arrives while a connect holds the pool waits, then
@@ -2006,7 +1996,7 @@ async fn reads_at_a_named_block_do_not_wait_out_a_hold() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_utxo_read_across_a_connect_pins_the_new_tip() {
     use bitcoin::hashes::Hash;
-    let (dir, mut pad, handle) = reorg_pad("utxo-across-connect").await;
+    let (_dir, mut pad, handle) = reorg_pad("utxo-across-connect").await;
     let tx = spend_tx(&pad, 0);
     let cb = display_txid(bitcoin::Txid::from_byte_array(pad.cbs[0]));
     let path = format!("/scripthash/{}/utxo", hex_encode(script_hash(&[0x51])));
@@ -2037,7 +2027,6 @@ async fn a_utxo_read_across_a_connect_pins_the_new_tip() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A block connected after the view was pinned spends the coin above the
@@ -2048,7 +2037,7 @@ async fn a_utxo_read_across_a_connect_pins_the_new_tip() {
 async fn outspend_after_a_connect_past_the_pinned_view_is_not_unspent() {
     use bitcoin::hashes::Hash;
     use rbitcoin_esplora::handlers::write_outspends;
-    let (dir, pad, handle) = reorg_pad("outspend-after-pin").await;
+    let (_dir, pad, handle) = reorg_pad("outspend-after-pin").await;
     let tx = spend_tx(&pad, 0);
     let cb = pad.cbs[0];
     let settle0 = pad.hub.pool_settle_gen();
@@ -2083,7 +2072,6 @@ async fn outspend_after_a_connect_past_the_pinned_view_is_not_unspent() {
     assert_eq!(err.to_string(), "chain view moved", "{err}");
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `tx_status` reads the status on the view it pinned and asks the mempool
@@ -2092,7 +2080,7 @@ async fn outspend_after_a_connect_past_the_pinned_view_is_not_unspent() {
 /// mempool lacks, and a 503 when the pool moved since the request began.
 #[tokio::test(flavor = "current_thread")]
 async fn status_of_a_tx_dropped_mid_request_waits_for_the_pool() {
-    let (dir, mut pad, handle) = reorg_pad("status-mid-request").await;
+    let (_dir, mut pad, handle) = reorg_pad("status-mid-request").await;
     let st = app_state(&pad);
     let ran = std::cell::Cell::new(0u32);
     let id = |tx: &bitcoin::Transaction| {
@@ -2149,7 +2137,6 @@ async fn status_of_a_tx_dropped_mid_request_waits_for_the_pool() {
 
     assert_eq!(ran.get(), 3, "every gap ran");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Bulk `/addresses/txs`, `/scripthashes/txs`, and their `/summary` variants
@@ -2625,7 +2612,6 @@ async fn bulk_history_pins_one_chain_view_across_tip_extension_and_reorg() {
     assert!(!rows.iter().any(|r| r["txid"] == id_a4c || r["txid"] == id_b4c));
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Contract with mempool/electrs e55bd2a (Blockstream/electrs a5e1bd6 the
@@ -2677,7 +2663,6 @@ async fn mempool_recent_value_is_the_input_sum() {
     assert_eq!(rows[0]["value"], 50_0000_0000u64, "inputs, not outputs: {body}");
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A pool compaction renumbers the slots each pooled tx's row sits in, and a
@@ -2749,5 +2734,4 @@ async fn a_compacted_pool_keeps_its_spenders_across_a_restart() {
     assert_eq!(listed(&parent, 0), 0, "spent in the pool: {body}");
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }

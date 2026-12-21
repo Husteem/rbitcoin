@@ -1240,7 +1240,7 @@ async fn partial_for_a_block_connected_elsewhere_frees_the_slot() {
     use bitcoin::p2p::ServiceFlags;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-    let (dir, hub, [a, b]) = compact_spend_pair("cmpct-stale-partial");
+    let (_dir, hub, [a, b]) = compact_spend_pair("cmpct-stale-partial");
 
     let peers = rbitcoin_net::peers::PeerHub::new();
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18447);
@@ -1321,7 +1321,6 @@ async fn partial_for_a_block_connected_elsewhere_frees_the_slot() {
     .await
     .unwrap();
     assert_eq!(hub.tip_hash(), Some(b.block_hash()), "blocktxn completes B");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Decode-permit gating for serve paths: unknown compact/full/getblocktxn and
@@ -2254,7 +2253,7 @@ async fn silent_compact_peer_holds_the_ping_then_hits_the_download_timeout() {
     use bitcoin::bip152::{BlockTransactions, HeaderAndShortIds};
     use bitcoin::p2p::message_compact_blocks::CmpctBlock;
 
-    let (dir, hub, [a, _]) = compact_spend_pair("cmpct-download-timeout");
+    let (_dir, hub, [a, _]) = compact_spend_pair("cmpct-download-timeout");
     let peers = rbitcoin_net::peers::PeerHub::new();
     let start = 1_700_000_000;
     peers.set_mock_now(start);
@@ -2346,7 +2345,6 @@ async fn silent_compact_peer_holds_the_ping_then_hits_the_download_timeout() {
         Some(a.block_hash()),
         "the other peer completes the block"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A compact body whose witness commitment does not match is not cached as
@@ -2361,7 +2359,7 @@ async fn silent_compact_peer_holds_the_ping_then_hits_the_download_timeout() {
 async fn witness_reconstruct_fail_asks_another_peer() {
     use bitcoin::p2p::message_compact_blocks::CmpctBlock;
 
-    let (dir, hub, [a, mut b]) = compact_spend_pair("cmpct-witness-fail");
+    let (_dir, hub, [a, mut b]) = compact_spend_pair("cmpct-witness-fail");
     let mut spend = a.txdata[1].clone();
     spend.input[0].witness = bitcoin::Witness::from_slice(&[vec![1u8]]);
     let block = rbitcoin_consensus::mine_regtest_paying(
@@ -2449,7 +2447,6 @@ async fn witness_reconstruct_fail_asks_another_peer() {
         "a real blocktxn fill is announced"
     );
     assert_eq!(hub.tip_hash(), Some(good_b.block_hash()));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// `block` with a BIP141 commitment (zero nonce) mined again, and the same
@@ -2505,7 +2502,7 @@ fn sent_cmpct(msgs: &[NetworkMessage], hash: BlockHash) -> bool {
 async fn witness_mutated_block_and_cmpct_reject_then_accept_honest() {
     // 1. Full block: mutated is not announced, honest is announced and connects.
     {
-        let (dir, hub) = open_genesis_announce("relay-wit-block", true);
+        let (_dir, hub) = open_genesis_announce("relay-wit-block", true);
         let (good, bad) = witness_committed_pair(&hb_tip_child(&hub));
         let hash = good.block_hash();
         let peers = rbitcoin_net::peers::PeerHub::new();
@@ -2527,12 +2524,11 @@ async fn witness_mutated_block_and_cmpct_reject_then_accept_honest() {
                 assert!(!announced(&msgs, hash));
             }
         }
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // 2. Compact reconstruct: mutated is not announced; honest is announced and connects.
     {
-        let (dir, hub) = open_genesis_announce("relay-wit-cmpct", true);
+        let (_dir, hub) = open_genesis_announce("relay-wit-cmpct", true);
         let (good, bad) = witness_committed_pair(&hb_tip_child(&hub));
         let hash = good.block_hash();
         let peers = rbitcoin_net::peers::PeerHub::new();
@@ -2562,12 +2558,11 @@ async fn witness_mutated_block_and_cmpct_reject_then_accept_honest() {
                 assert!(!announced(&msgs, hash));
             }
         }
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // 3. Mutated compact reconstruct asks the same manual peer for the full block without banning.
     {
-        let (dir, hub) = open_genesis_announce("cmpct-wit-ask-again", true);
+        let (_dir, hub) = open_genesis_announce("cmpct-wit-ask-again", true);
         let (good, bad) = witness_committed_pair(&hb_tip_child(&hub));
         let hash = good.block_hash();
         let peers = rbitcoin_net::peers::PeerHub::new();
@@ -2595,7 +2590,6 @@ async fn witness_mutated_block_and_cmpct_reject_then_accept_honest() {
             .await
             .unwrap();
         assert_eq!(hub.tip_hash(), Some(hash));
-        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -2603,7 +2597,7 @@ async fn witness_mutated_block_and_cmpct_reject_then_accept_honest() {
 /// active at the block's height. The same block is sent once it is.
 #[tokio::test]
 async fn compact_relay_waits_for_segwit_height() {
-    let (dir, mut hub) = open_genesis_announce("relay-segwit-gate", true);
+    let (_dir, mut hub) = open_genesis_announce("relay-segwit-gate", true);
     hub.params
         .apply_test_activation_height("segwit", 2)
         .unwrap();
@@ -2627,7 +2621,6 @@ async fn compact_relay_waits_for_segwit_height() {
         sent_cmpct(&sent(&mut target_rx), hash),
         "the same block is sent once segwit is active at its height"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Polls `send` once with every decode permit held. Its only await before
@@ -2656,7 +2649,7 @@ async fn hb_relay_aborts_when_chain_changes_during_build() {
         ("relay-tip-moved", 18504, Interruption::ParentLeftTip, false),
         ("relay-invalidated", 18505, Interruption::Invalidated, false),
     ] {
-        let (dir, hub) = open_genesis_announce(tag, true);
+        let (_dir, hub) = open_genesis_announce(tag, true);
         let hub = hub.into_arc();
         let block = hb_tip_child(&hub);
         let hash = block.block_hash();
@@ -2703,7 +2696,6 @@ async fn hb_relay_aborts_when_chain_changes_during_build() {
             "{tag}: aborted build must not leave a staged body"
         );
         assert!(!sent_cmpct(&sent(&mut target_rx), hash), "{tag}");
-        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -2712,7 +2704,7 @@ async fn hb_relay_aborts_when_chain_changes_during_build() {
 /// before the job returns, releases that owner on `rbtc-off-pool`.
 #[tokio::test]
 async fn hb_relay_owner_dropped_unstages_the_body() {
-    let (dir, hub) = open_genesis_announce("relay-owner-dropped", true);
+    let (_dir, hub) = open_genesis_announce("relay-owner-dropped", true);
     let hub = hub.into_arc();
     let block = hb_tip_child(&hub);
     let hash = block.block_hash();
@@ -2729,7 +2721,6 @@ async fn hb_relay_owner_dropped_unstages_the_body() {
         !hub.cache.has_servable(&hash),
         "the last owner took the body with it"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// `cmpctblock` that waits on one transaction, then the `blocktxn` with it.
@@ -2772,7 +2763,7 @@ async fn cmpct_then_blocktxn(
 /// high-bandwidth peer is not asked.
 #[tokio::test]
 async fn header_download_does_not_fan_out_to_high_bandwidth_peers() {
-    let (dir, hub, _) = compact_spend_pair("hdr-no-fanout");
+    let (_dir, hub, _) = compact_spend_pair("hdr-no-fanout");
     let tip_time = u64::from(hub.tip_header().unwrap().time);
     hub.clock
         .set_mock(i64::try_from(tip_time).unwrap().saturating_add(1));
@@ -2807,14 +2798,13 @@ async fn header_download_does_not_fan_out_to_high_bandwidth_peers() {
         !asked_witness(&sent(&mut other_rx), hash),
         "a normal body download does not ask another high-bandwidth peer"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The first short-id miss asks one other high-bandwidth peer. A later miss
 /// of that same hash does not ask again.
 #[tokio::test]
 async fn compact_body_is_asked_of_another_peer_once() {
-    let (dir, hub, [a, _]) = compact_spend_pair("cmpct-fanout-once");
+    let (_dir, hub, [a, _]) = compact_spend_pair("cmpct-fanout-once");
     let peers = rbitcoin_net::peers::PeerHub::new();
     let announcer = inbound_test_peer(&peers, 18471);
     let other = outbound_test_peer(&peers, 18472);
@@ -2848,14 +2838,13 @@ async fn compact_body_is_asked_of_another_peer_once() {
         !asked_witness(&sent(&mut other_rx), hash),
         "the same hash is not asked of that peer again"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A filled compact block refused because catch-up owns the chain is not the
 /// peer's fault. Like a full `block`, it costs no score and asks no body.
 #[tokio::test]
 async fn blocktxn_refused_during_catch_up_keeps_the_session() {
-    let (dir, hub, [a, _]) = compact_spend_pair("blocktxn-catch-up");
+    let (_dir, hub, [a, _]) = compact_spend_pair("blocktxn-catch-up");
     let peers = rbitcoin_net::peers::PeerHub::new();
     let announcer = inbound_test_peer(&peers, 18477);
     let other = outbound_test_peer(&peers, 18478);
@@ -2896,14 +2885,13 @@ async fn blocktxn_refused_during_catch_up_keeps_the_session() {
         "no other peer is asked for the body"
     );
     assert!(!follow.requested_blocks.contains(&hash));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// While catch-up owns the chain the IBD engine fetches bodies, so a body
 /// fallback asks no peer and leaves the body claimable.
 #[tokio::test]
 async fn body_fallback_asks_no_peer_while_catch_up_owns_the_chain() {
-    let (dir, hub, [a, _]) = compact_spend_pair("fallback-catch-up");
+    let (_dir, hub, [a, _]) = compact_spend_pair("fallback-catch-up");
     let peers = rbitcoin_net::peers::PeerHub::new();
     let announcer = inbound_test_peer(&peers, 18479);
     let other = outbound_test_peer(&peers, 18480);
@@ -2927,14 +2915,13 @@ async fn body_fallback_asks_no_peer_while_catch_up_owns_the_chain() {
         hub.claim_block_ask(&hash).is_some(),
         "the body stays claimable"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A refused fill whose store row is missing keeps its ask, as a full
 /// `block` does, so the headers walk does not fetch the same body again.
 #[tokio::test]
 async fn blocktxn_missing_store_row_keeps_the_ask() {
-    let (dir, hub, [a, _]) = compact_spend_pair("blocktxn-not-found");
+    let (_dir, hub, [a, _]) = compact_spend_pair("blocktxn-not-found");
     let peers = rbitcoin_net::peers::PeerHub::new();
     let announcer = inbound_test_peer(&peers, 18481);
     let (ann_tx, mut ann_rx) = announcer.open_out();
@@ -2961,14 +2948,13 @@ async fn blocktxn_missing_store_row_keeps_the_ask() {
         hub.claim_block_ask(&hash).is_none(),
         "the ask is kept, so no session fetches the body again"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// While catch-up owns the chain a compact block's header is kept, but its
 /// body is not rebuilt or asked for: no `getblocktxn`, no `getdata`.
 #[tokio::test]
 async fn compact_block_asks_nothing_while_catch_up_owns_the_chain() {
-    let (dir, hub, [a, _]) = compact_spend_pair("cmpct-catch-up");
+    let (_dir, hub, [a, _]) = compact_spend_pair("cmpct-catch-up");
     let peers = rbitcoin_net::peers::PeerHub::new();
     let announcer = inbound_test_peer(&peers, 18482);
     let (ann_tx, mut ann_rx) = announcer.open_out();
@@ -3005,7 +2991,6 @@ async fn compact_block_asks_nothing_while_catch_up_owns_the_chain() {
         hub.claim_block_ask(&hash).is_some(),
         "the body stays claimable"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Core `ProcessCompactBlockTxns` hands a filled body to `ProcessBlock` and
@@ -3267,7 +3252,6 @@ fn same_peer_pending_cmpct_does_not_getblocktxn_again() {
             "same-peer retry must not consume the second inbound fill slot"
         );
         assert!(!peers.try_cmpct_fill_slot(hash, true));
-        let _ = std::fs::remove_dir_all(dir);
     });
 }
 
@@ -3278,7 +3262,7 @@ fn handle_peer_frame_control_and_inv_paths() {
 
     let rt = Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
-        let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("handle-frame");
+        let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("handle-frame");
         let hub = std::sync::Arc::new(hub);
         hub.ensure_genesis().unwrap();
         let (out_tx, mut out_rx) = peer_out_channel();
@@ -3731,8 +3715,6 @@ fn handle_peer_frame_control_and_inv_paths() {
         )
         .await
         .unwrap();
-
-        let _ = std::fs::remove_dir_all(dir);
     });
 }
 
@@ -3909,8 +3891,6 @@ fn handle_peer_frame_mempool_tx_and_inv_paths() {
         .unwrap();
         assert!(!follow.from_this_peer.contains_key(&pkg_txid));
         assert_eq!(hub.mempool().unwrap().live_count(), 0);
-
-        let _ = std::fs::remove_dir_all(dir);
     });
 }
 
@@ -4069,7 +4049,6 @@ fn recent_reject_skips_atmp_on_second_send(via_cidr: bool) {
             ))),
             "second forcerelay send must skip ATMP, got {second:?}"
         );
-        let _ = std::fs::remove_dir_all(dir);
     });
 }
 
@@ -4481,7 +4460,6 @@ fn recent_reject_is_not_requested_from_other_peers() {
             vec![],
             "a rejected tx is not requested by wtxid"
         );
-        let _ = std::fs::remove_dir_all(dir);
     });
 }
 
@@ -4786,7 +4764,7 @@ fn inv_of_already_asked_block_does_not_getdata() {
 
     let rt = Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
-        let (src_dir, src) = rbitcoin_net::chain::tiny_regtest_hub_labeled("inv-asked-src");
+        let (_src_dir, src) = rbitcoin_net::chain::tiny_regtest_hub_labeled("inv-asked-src");
         let src = Arc::new(src);
         src.ensure_genesis().unwrap();
         src.mine(1, rbitcoin_consensus::testutil::op_true_script(), vec![])
@@ -4794,7 +4772,7 @@ fn inv_of_already_asked_block_does_not_getdata() {
         let hdr = src.query.wire_header_at_height(Height(1)).unwrap();
         let hash = hdr.block_hash();
 
-        let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("inv-asked-dst");
+        let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("inv-asked-dst");
         hub.ensure_genesis().unwrap();
 
         let (out_tx, mut out_rx) = peer_out_channel();
@@ -4831,9 +4809,6 @@ fn inv_of_already_asked_block_does_not_getdata() {
             second.is_empty(),
             "duplicate inv must not getdata, got {second:?}"
         );
-
-        let _ = std::fs::remove_dir_all(src_dir);
-        let _ = std::fs::remove_dir_all(dir);
     });
 }
 
@@ -5551,19 +5526,14 @@ async fn paused_getdata_ends_on_disconnect_or_dead_writer() {
 /// A node with `blocks` mined and a raw BIP324 client for each `agents`
 /// entry, each paired with the node's session for it.
 struct PausedServe {
-    dir: std::path::PathBuf,
     node: rbitcoin_net::P2PNode,
     hashes: Vec<BlockHash>,
     clients: Vec<(V2PlainSession, Arc<rbitcoin_net::peers::LivePeer>)>,
+    dir: rbitcoin_store::testutil::TempDir,
 }
 
 async fn paused_serve(label: &str, blocks: u32, agents: &[&str]) -> PausedServe {
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-{label}-{n}"));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = rbitcoin_store::testutil::TempDir::labeled(label).unwrap();
     let query = Query::open_or_create_tiny(dir.join("store")).unwrap();
     let node = rbitcoin_net::P2PNode::start_with_agent(
         "127.0.0.1:0".parse().unwrap(),
@@ -5599,10 +5569,10 @@ async fn paused_serve(label: &str, blocks: u32, agents: &[&str]) -> PausedServe 
         clients.push((raw, sess));
     }
     PausedServe {
-        dir,
         node,
         hashes,
         clients,
+        dir,
     }
 }
 
@@ -5651,7 +5621,6 @@ async fn mapped_external_endpoint_is_announced_as_ipv4_at_the_public_port() {
     .await;
     raw.close();
     t.node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&t.dir);
     let (addrs, public_port) = announced.expect("read the external addrv2 announcement");
     assert_eq!(addrs.len(), 1);
     assert_eq!(
@@ -5682,7 +5651,6 @@ async fn rate_limited_block_request_disconnects_without_waiting_for_another_mess
     .await;
     raw.close();
     t.node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&t.dir);
     assert!(
         matches!(closed, Ok(true)),
         "an over-budget block request must close the session, not disappear: {closed:?}"
@@ -5754,7 +5722,6 @@ async fn closed_follow_session_releases_its_block_asks() {
     }
     let still_asked = t.node.hub.already_have_or_asked_block(&hash);
     t.node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&t.dir);
     assert!(
         !still_asked,
         "a disconnect must release the session's body asks for other peers"
@@ -5774,7 +5741,6 @@ async fn aborted_follow_session_releases_its_block_asks() {
     let still_asked = t.node.hub.already_have_or_asked_block(&hash);
     t.clients[0].0.close();
     t.node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&t.dir);
     assert!(
         !still_asked,
         "an aborted session must release its body asks for other peers"
@@ -5928,7 +5894,6 @@ async fn v2_bytes_recv_version_lengths_and_unknown_other_journey() {
     }
 
     t.node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&t.dir);
 }
 
 fn getdata_msg(hashes: &[BlockHash]) -> NetworkMessage {
@@ -5987,7 +5952,6 @@ async fn mock_time_wakes_the_session_heartbeat() {
     tokio::time::resume();
     assert!(woke, "mock time did not wake the session heartbeat");
     t.node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&t.dir);
 }
 
 /// Core's ping timeout runs while `ProcessGetData` is paused on
@@ -6032,7 +5996,6 @@ async fn paused_session_still_times_out_a_silent_peer() {
         );
     }
     t.node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&t.dir);
 }
 
 const PING_TIMEOUT_SECS: u64 = 20 * 60;
@@ -6178,7 +6141,6 @@ async fn ping_timeout_waits_while_a_block_is_in_flight() {
     )
     .await;
     t.node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&t.dir);
 }
 
 /// Core does not restart the twenty minutes once the peer's blocks are in.
@@ -6239,7 +6201,6 @@ async fn ping_timeout_applies_a_minute_after_the_last_block() {
         .set_mock_now(delivered + POST_BLOCK_PONG_GRACE_SECS + 1);
     let closed = session_closes(raw).await;
     t.node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&t.dir);
     assert!(
         closed,
         "the unanswered ping must time out after the grace minute"
@@ -6300,7 +6261,6 @@ async fn getdata_reply_precedes_pong_for_a_later_ping() {
     }
     raw.close();
     t.node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&t.dir);
     assert!(
         saw_block && saw_pong,
         "the getdata block must arrive before the pong for the later ping; order={order:?}"
@@ -6369,7 +6329,6 @@ async fn resent_tip_does_not_hold_off_the_ping_timeout() {
         "re-sending the tip held off the ping timeout: {held:?}"
     );
     t.node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&t.dir);
 }
 
 /// With nothing in flight the ping timeout is the twenty minutes alone; the
@@ -6383,7 +6342,6 @@ async fn ping_timeout_without_blocks_in_flight_is_twenty_minutes() {
     let (raw, _) = &mut t.clients[0];
     let closed = session_closes(raw).await;
     t.node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&t.dir);
     assert!(
         closed,
         "an idle peer that never answers the ping must time out"
@@ -6492,7 +6450,6 @@ async fn block_download_timeout_hands_the_body_to_another_peer() {
     serve_from(&mut t, 3, x).await;
     serve_from(&mut t, 3, y).await;
     t.node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&t.dir);
 }
 
 /// Core appends a second getdata behind the paused one and serves both in
@@ -6549,7 +6506,6 @@ async fn paused_getdata_tail_is_served_before_the_next_getdata() {
     .expect("the paused tail and the next getdata are served");
     assert_eq!(served, t.hashes, "tail first, then the next getdata");
     t.node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&t.dir);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -8100,7 +8056,6 @@ async fn over_budget_session_does_not_read_a_ping() {
     .await
     .expect("draining the send budget lets the session read the ping");
     t.node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&t.dir);
 }
 
 /// A decoded non-block frame held for the send budget is still in
@@ -8168,7 +8123,7 @@ async fn held_front_keeps_a_queued_blocktxn_until_the_drain() {
 
     use rbitcoin_net::v2::write_v2_msg;
 
-    let (dir, hub, [a, _]) = compact_spend_pair("held-front-cmpct");
+    let (_dir, hub, [a, _]) = compact_spend_pair("held-front-cmpct");
     let hub = hub.into_arc();
     let peers = rbitcoin_net::peers::PeerHub::new();
     let start = 1_700_000_000_u64;
@@ -8261,7 +8216,6 @@ async fn held_front_keeps_a_queued_blocktxn_until_the_drain() {
         Some(a.block_hash()),
         "the drain applies the queued blocktxn"
     );
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 async fn wait_peer_recv_cmd(peers: &rbitcoin_net::peers::PeerHub, id: u64, cmd: &str) {

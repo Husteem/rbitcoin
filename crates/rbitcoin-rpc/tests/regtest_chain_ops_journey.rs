@@ -115,7 +115,6 @@ fn rpc_regtest_from_genesis() {
     chain_ops_decode_acceptance(&ctx, &hub);
     chain_ops_child_of_invalidated_block(&ctx, &hub);
     chain_ops_side_branch_contextual(&ctx, &hub);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Core `AcceptBlock` runs `ContextualCheckBlockHeader`, `CheckBlock`, and
@@ -804,7 +803,7 @@ fn chain_ops_network_identity(ctx: &RpcContext) {
 /// or left IBD. The long regtest journey has already done both.
 #[test]
 fn chain_ops_fresh_tip_age_template_and_header_cap() {
-    let (ctx, dir, hub) = ctx_regtest_hub();
+    let (ctx, _dir, hub) = ctx_regtest_hub();
     let gen_time = hub.tip_header().unwrap().time;
     // 10_000s is inside a day and outside either `+` rewrite of `24 * 60 * 60`.
     dispatch(
@@ -851,7 +850,6 @@ fn chain_ops_fresh_tip_age_template_and_header_cap() {
     let after = dispatch(&ctx, "getmininginfo", vec![]).unwrap();
     assert_eq!(after["currentblockweight"], 8_000);
     assert_eq!(after["currentblocktx"], 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn chain_ops_echo_overlap(ctx: &RpcContext) {
@@ -964,7 +962,6 @@ fn rpc_regtest_mature_chain_ops() {
     assert!(r.is_null(), "good submitblock on mainnet: {r}");
     assert_eq!(tip_count(&ctx), before + 1);
     chain_ops_corrupt_input_edge(&ctx, &store, fee_block);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn chain_ops_genesis_not_an_ordinary_tx(ctx: &RpcContext) {
@@ -4535,7 +4532,7 @@ fn template_versionbits_follow_regtest_testdummy() {
     );
     dummy.period = 4;
     dummy.threshold = 3;
-    let (ctx, dir, hub) = ctx_regtest_hub_on(params, 300_000_000);
+    let (ctx, _dir, hub) = ctx_regtest_hub_on(params, 300_000_000);
     let defined = bip9_template(&ctx);
     assert_eq!(defined["version"], TOP, "{defined}");
     assert_eq!(defined["rules"], json!(["csv", "!segwit", "taproot"]));
@@ -4602,7 +4599,6 @@ fn template_versionbits_follow_regtest_testdummy() {
     assert_eq!(testdummy_row(&ctx, None), locked_in);
 
     testdummy_reorg_keeps_stale_state(&ctx, &hub, last_signal, old_tip, &locked_in);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Core `generate*` mines through `BlockAssembler`, whose version is
@@ -4618,7 +4614,7 @@ fn generate_signals_deployments_like_core_assembler() {
     let dummy = params.deployments.get_mut(DeploymentId::TestDummy);
     dummy.period = 4;
     dummy.threshold = 3;
-    let (ctx, dir, hub) = ctx_regtest_hub_on(params, 300_000_000);
+    let (ctx, _dir, hub) = ctx_regtest_hub_on(params, 300_000_000);
     let version_at = |h: u32| {
         let hash = dispatch(&ctx, "getblockhash", vec![json!(h)]).unwrap();
         dispatch(&ctx, "getblockheader", vec![hash]).unwrap()["version"].clone()
@@ -4647,7 +4643,6 @@ fn generate_signals_deployments_like_core_assembler() {
     gen_one(&ctx);
     assert_eq!(version_at(12), TOP, "ACTIVE sets no bit");
     assert_eq!(status(), (json!("active"), json!("active")));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A reorg takes away the signal that locked `testdummy` in. The new tip is
@@ -4705,7 +4700,7 @@ fn deployment_states_read_nothing_when_nothing_is_timed() {
     use rbitcoin_consensus::versionbits::{DeploymentId, DeploymentStart, ThresholdState};
     let mut params = rbitcoin_consensus::ChainParams::regtest();
     params.deployments.get_mut(DeploymentId::TestDummy).start = DeploymentStart::NeverActive;
-    let (ctx, dir, hub) = ctx_regtest_hub_on(params.clone(), 300_000_000);
+    let (ctx, _dir, hub) = ctx_regtest_hub_on(params.clone(), 300_000_000);
     let tip = hub.tip_hash().unwrap().to_byte_array();
     let lookups = rbitcoin_query::header_lookup_count();
     let states = ctx.query.deployment_states(&params, Height(0), &tip).unwrap();
@@ -4717,7 +4712,6 @@ fn deployment_states_read_nothing_when_nothing_is_timed() {
         info["deployments"].get("testdummy").is_none(),
         "Core omits a NEVER_ACTIVE deployment: {info}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Core `ALWAYS_ACTIVE` (`--version-bits-params testdummy:-1:0`): active
@@ -4727,7 +4721,7 @@ fn deploymentinfo_always_active_testdummy() {
     use rbitcoin_consensus::versionbits::{DeploymentId, DeploymentStart};
     let mut params = rbitcoin_consensus::ChainParams::regtest();
     params.deployments.get_mut(DeploymentId::TestDummy).start = DeploymentStart::AlwaysActive;
-    let (ctx, dir, _hub) = ctx_regtest_hub_on(params, 300_000_000);
+    let (ctx, _dir, _hub) = ctx_regtest_hub_on(params, 300_000_000);
     assert_eq!(
         testdummy_row(&ctx, None),
         json!({"type": "bip9", "height": 0, "active": true, "bip9": {
@@ -4742,7 +4736,6 @@ fn deploymentinfo_always_active_testdummy() {
         template["rules"],
         json!(["csv", "!segwit", "taproot", "testdummy"])
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Core `GetStateFor` counts a period's signals only while STARTED. Six
@@ -4765,7 +4758,7 @@ fn deployment_states_count_signals_only_while_started() {
     dummy.start = DeploymentStart::Time(genesis_time);
     dummy.timeout = NO_TIMEOUT;
     dummy.min_activation_height = 0;
-    let (ctx, dir, hub) = ctx_regtest_hub_on(params.clone(), 300_000_000);
+    let (ctx, _dir, hub) = ctx_regtest_hub_on(params.clone(), 300_000_000);
     mine_versioned(&ctx, &hub, 0x2000_0000 | 1 << 28, (ENDS * PERIOD - 1) as u32);
     let tip = hub.tip_hash().unwrap().to_byte_array();
     let lookups = rbitcoin_query::header_lookup_count();
@@ -4777,7 +4770,6 @@ fn deployment_states_count_signals_only_while_started() {
     assert_eq!(states[0].state, ThresholdState::Active);
     let bound = 1 + ENDS * 10 + (ENDS - 1) + (PERIOD - 1);
     assert!(read <= bound, "{read} header reads, at most {bound}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Core `GetStateFor` with a start time, a timeout and a minimum activation
@@ -4799,7 +4791,7 @@ fn template_versionbits_follow_start_timeout_and_min_height() {
     dummy.start = DeploymentStart::Time(genesis_time + 6);
     dummy.timeout = genesis_time + 10;
     dummy.min_activation_height = 24;
-    let (ctx, dir, hub) = ctx_regtest_hub_on(params, 300_000_000);
+    let (ctx, _dir, hub) = ctx_regtest_hub_on(params, 300_000_000);
 
     mine_versioned(&ctx, &hub, SIGNAL, 7);
     let defined = bip9_template(&ctx);
@@ -4860,7 +4852,6 @@ fn template_versionbits_follow_start_timeout_and_min_height() {
         testdummy_row(&ctx, None),
         json!({"type": "bip9", "height": 24, "active": true, "bip9": bip9("active", 24, "active")}),
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Core `fPreSegWit`: before segwit the template drops `!segwit`/`taproot`
@@ -4870,7 +4861,7 @@ fn template_versionbits_follow_start_timeout_and_min_height() {
 fn template_before_segwit_uses_legacy_limits() {
     let mut params = rbitcoin_consensus::ChainParams::regtest();
     params.segwit_height_overlay = Some(103);
-    let (ctx, dir, hub) = ctx_from_mature_pad_on(params, 300_000_000);
+    let (ctx, _dir, hub) = ctx_from_mature_pad_on(params, 300_000_000);
     assert_eq!(hub.tip_height(), Some(101));
     let cb = generated_coinbase_value(&ctx, 1);
     let checksig = spend_generated_coinbase(&ctx, 1, cb - 1_000, ScriptBuf::from_bytes(vec![0xac])).1;
@@ -4887,13 +4878,12 @@ fn template_before_segwit_uses_legacy_limits() {
     assert_eq!(t["rules"], json!(["csv", "!segwit", "taproot"]), "{t}");
     assert_eq!(t["sigoplimit"], 80_000);
     assert_eq!(t["weightlimit"], 4_000_000);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Core looks a proposal up in its block index before checking it.
 #[test]
 fn proposal_of_a_known_block_is_a_duplicate() {
-    let (ctx, dir, _hub) = ctx_regtest_hub();
+    let (ctx, _dir, _hub) = ctx_regtest_hub();
     dispatch(&ctx, "generate", vec![json!(2)]).unwrap();
     let tip = best_hash(&ctx);
     let raw = dispatch(&ctx, "getblock", vec![tip.clone(), json!(0)]).unwrap();
@@ -4943,7 +4933,6 @@ fn proposal_of_a_known_block_is_a_duplicate() {
     );
     let off = parse_hash32_display(reorged_off.as_str().unwrap()).unwrap();
     assert!(ctx.query.was_disconnected(&off));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A regtest chain at a fixed harder difficulty (`0x200fffff`, about 1 in 16
@@ -4955,7 +4944,7 @@ fn rpc_regtest_pow_bits_overlay() {
     const LIMIT: u32 = 0x207f_ffff;
     let mut params = rbitcoin_consensus::ChainParams::regtest();
     params.apply_regtest_pow_bits(OVERLAY).unwrap();
-    let (ctx, dir, _hub) = ctx_regtest_hub_on(params, 300_000_000);
+    let (ctx, _dir, _hub) = ctx_regtest_hub_on(params, 300_000_000);
     let (_addr, p2wpkh) = p2wpkh_regtest();
 
     let hashes = dispatch(&ctx, "generate", vec![json!(3)]).unwrap();
@@ -5006,7 +4995,6 @@ fn rpc_regtest_pow_bits_overlay() {
     let hdr = dispatch(&ctx, "getblockheader", vec![more[0].clone()]).unwrap();
     assert_eq!(hdr["bits"], format!("{OVERLAY:08x}"));
     assert_eq!(tip_count(&ctx), 5);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Mines `n` blocks, `spacing` seconds apart on the mock clock, and returns
@@ -5038,7 +5026,7 @@ fn rpc_regtest_retarget_journey() {
     let mut params = rbitcoin_consensus::ChainParams::regtest();
     params.apply_regtest_pow_bits(START).unwrap();
     params.apply_regtest_retarget(10, 2).unwrap();
-    let (ctx, dir, hub) = ctx_regtest_hub_on(params, 300_000_000);
+    let (ctx, _dir, hub) = ctx_regtest_hub_on(params, 300_000_000);
     let (_addr, p2wpkh) = p2wpkh_regtest();
     let bits = |hdr: &Value| u32::from_str_radix(hdr["bits"].as_str().unwrap(), 16).unwrap();
     let diff = |hdr: &Value| hdr["difficulty"].as_f64().unwrap();
@@ -5109,5 +5097,4 @@ fn rpc_regtest_retarget_journey() {
     let tip = dispatch(&ctx, "getblockheader", vec![best_hash(&ctx)]).unwrap();
     assert_eq!(bits(&tip), CEILING);
     assert_eq!(tip_count(&ctx), 14);
-    let _ = std::fs::remove_dir_all(&dir);
 }

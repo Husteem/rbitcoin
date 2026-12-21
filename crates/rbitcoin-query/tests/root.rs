@@ -2651,7 +2651,7 @@ fn sh_index_off_disconnect_marks_rebuild_on_reenable() {
 #[cfg(debug_assertions)]
 #[test]
 fn sh_backfill_does_not_undo_disconnect_clamp_or_skip_new_confirm() {
-    let (dir, q) = temp_query("sh-backfill-race-f33");
+    let (_dir, q) = temp_query("sh-backfill-race-f33");
     let spk_0 = [0x51u8, 0x00];
     let spk_1 = [0x51u8, 0x11];
     let spk_2 = [0x51u8, 0x22];
@@ -2716,7 +2716,6 @@ fn sh_backfill_does_not_undo_disconnect_clamp_or_skip_new_confirm() {
     assert_eq!(q.sh_indexed_through_height(), Some(2));
     assert!(q.sh_is_tip_ready());
     assert_sh_single_tx(&q, &sh_2, txid_2);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Out-of-order Class A archiving (as in parallel IBD, where a child block
@@ -2841,5 +2840,4 @@ fn sh_disconnect_and_recovery_handle_out_of_order_archived_blocks() {
     assert_eq!(q.store().scripthash.include_hwm(), fk_p.0);
     assert_sh_single_tx(&q, &sh_a, txid_a);
     assert_sh_single_tx(&q, &sh_p, txid_p);
-    let _ = std::fs::remove_dir_all(&dir);
 }
