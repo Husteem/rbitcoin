@@ -140,6 +140,7 @@ impl ClassCWrite {
     }
 
     /// Same as [`Self::new`]. Tests are not the confirm-write thread.
+    #[cfg(feature = "testutil")]
     #[doc(hidden)]
     pub fn for_test() -> Self {
         Self::new()
@@ -1130,7 +1131,7 @@ impl ArrayTable {
         max_idx: u64,
         zero_gap: bool,
     ) -> Result<(), StoreError> {
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         if crate::chain::take_fail_fd_before_live(self.file.path()) {
             return Err(StoreError::io(
                 self.file.path(),
