@@ -38,11 +38,7 @@ fn open_tip_announce_hub(
     let dir = rbitcoin_query::testutil::TempDir::labeled(label).expect("tip copy");
     rbitcoin_store::testutil::copy_store_tree(src.store.path(), dir.path());
     let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).expect("open tip copy");
-    let hub = rbitcoin_net::chain::ChainHub::new(
-        q,
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
-    );
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
     let mp = rbitcoin_net::tx_relay::MempoolHub::open(dir.join("mp"), std::sync::Arc::clone(&hub.query))
         .unwrap();
     mp.set_relay_enabled(true);

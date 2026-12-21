@@ -6402,13 +6402,8 @@ pub fn log_tip_accept_sh(
 
 use crate::most_work::work_better;
 
-/// Tiny-head regtest [`ChainHub`] for tests. Not an operator API.
 #[cfg(all(debug_assertions, feature = "testutil"))]
-pub fn tiny_regtest_hub_labeled(label: &str) -> (rbitcoin_query::testutil::TempDir, ChainHub) {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
-    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
-    (dir, hub)
-}
+pub use crate::testutil::tiny_regtest_hub_labeled;
 
 /// The body a merkle-ambiguity attacker sends: one 64-byte non-coinbase tx
 /// whose txid is the header's merkle root. With a ground block `[cb, t1]`

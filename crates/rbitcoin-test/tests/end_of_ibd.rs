@@ -623,10 +623,8 @@ fn indexed_cfg(dir: &Path, follow: Option<SocketAddr>) -> NodeConfig {
 async fn silent_headers_peer() -> SocketAddr {
     use bitcoin::p2p::Magic;
     use rbitcoin_net::peer::{connect_and_handshake_timed, HandshakePolicy};
-    use tokio::net::TcpListener;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
-    let addr = listener.local_addr().expect("addr");
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     tokio::spawn(async move {
         let Ok((stream, from)) = listener.accept().await else {
             return;

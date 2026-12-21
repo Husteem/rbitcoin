@@ -51,11 +51,7 @@ async fn start_rpc(
 }
 
 fn open_regtest_hub(path: &std::path::Path) -> rbitcoin_net::ChainHub {
-    rbitcoin_net::ChainHub::new(
-        Query::open_or_create_tiny(path).unwrap(),
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
-    )
+    rbitcoin_net::testutil::regtest_hub(Query::open_or_create_tiny(path).unwrap())
 }
 
 async fn start_basic_rpc(dir: &std::path::Path) -> RpcHandle {
@@ -1149,10 +1145,8 @@ where
 #[tokio::test]
 async fn large_block_submit_and_proposal_clear_http_413() {
     let dir = rbitcoin_store::testutil::TempDir::for_socket().expect("temp dir");
-    let hub = Arc::new(rbitcoin_net::ChainHub::new(
+    let hub = Arc::new(rbitcoin_net::testutil::regtest_hub(
         Query::open_or_create_tiny(dir.join("store")).unwrap(),
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
     ));
     hub.ensure_genesis().unwrap();
     let block = over_one_mebibyte_block(&hub);
@@ -3068,10 +3062,8 @@ async fn long_poll_single_and_batched_do_not_hold_the_store_budget() {
     ];
     for (label, req_body) in cases {
         let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-wait-budget").expect("dir");
-        let hub = rbitcoin_net::ChainHub::new(
+        let hub = rbitcoin_net::testutil::regtest_hub(
             Query::open_or_create_tiny(dir.join("store")).unwrap(),
-            rbitcoin_consensus::ChainParams::regtest(),
-            rbitcoin_consensus::Milestone::NONE,
         );
         hub.ensure_genesis().unwrap();
         let query = Arc::clone(&hub.query);
@@ -3158,10 +3150,8 @@ fn gbt_prev_ctx() -> (
     Arc<MempoolHub>,
 ) {
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-gbt-prev").expect("temp dir");
-    let hub = Arc::new(rbitcoin_net::ChainHub::new(
+    let hub = Arc::new(rbitcoin_net::testutil::regtest_hub(
         Query::open_or_create_tiny(dir.path().join("store")).unwrap(),
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
     ));
     hub.ensure_genesis().unwrap();
     let mp = MempoolHub::open_with_weight(
@@ -3690,10 +3680,8 @@ async fn tcp_accepts_bearer_and_opted_in_core_cookie_basic() {
         )
         .unwrap();
     }
-    let hub = Arc::new(rbitcoin_net::ChainHub::new(
+    let hub = Arc::new(rbitcoin_net::testutil::regtest_hub(
         Query::open_or_create_tiny(dir.join("store")).unwrap(),
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
     ));
     let query = Arc::clone(&hub.query);
     let without_cookie = regtest_rpc(dir.path());
@@ -4039,10 +4027,8 @@ fn http_wait_ctx_on(
     rbitcoin_store::testutil::TempDir,
 ) {
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-http-wait").expect("temp dir");
-    let hub = Arc::new(rbitcoin_net::ChainHub::new(
+    let hub = Arc::new(rbitcoin_net::testutil::regtest_hub(
         Query::open_or_create_tiny(dir.join("store")).unwrap(),
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
     ));
     hub.ensure_genesis().unwrap();
     let mp = MempoolHub::open_with_weight(dir.join("mempool"), Arc::clone(&hub.query), 300_000_000)
@@ -4263,8 +4249,7 @@ async fn accept_loop_shutdown_signal_and_cap_reject_logging() {
     // 2. Burst of accepts past the cap logs fewer reject lines than connections.
     {
         const N: usize = 8;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
         let shutdown = Arc::new(AtomicBool::new(false));
         let (tx, _) = tokio::sync::watch::channel(());
         rbitcoin_log::reset_repeated_info();

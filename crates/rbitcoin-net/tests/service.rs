@@ -220,8 +220,7 @@ async fn feeler_banned_during_connect_never_handshakes() {
     use std::net::SocketAddr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
+    let (proxy, proxy_addr) = rbitcoin_net::testutil::bind_loopback().await;
     let at_gate = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let (gate_seen, gate_release) = (Arc::clone(&at_gate), Arc::clone(&release));
@@ -401,8 +400,7 @@ async fn tor_only_hostname_dial_is_checked_against_the_resolved_address() {
 async fn proxied_dns_seed_dials_by_name_through_socks() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = listener.local_addr().unwrap();
+    let (listener, proxy) = rbitcoin_net::testutil::bind_loopback().await;
     let socks = tokio::spawn(async move {
         let (mut s, _) = listener.accept().await.unwrap();
         let mut greeting = [0u8; 2];
@@ -666,8 +664,7 @@ async fn outbound_row_keeps_conntime_through_handshake() {
     )
     .await
     .unwrap();
-    let far = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let far_addr = far.local_addr().unwrap();
+    let (far, far_addr) = rbitcoin_net::testutil::bind_loopback().await;
     const T0: u64 = 1_700_000_000;
     node.peers.set_mock_now(T0);
     node.peers
@@ -850,8 +847,7 @@ async fn onion_bind_admission_skips_group_cooldown() {
 /// dial again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn redial_skips_a_connect_target_still_dialling() {
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
+    let (proxy, proxy_addr) = rbitcoin_net::testutil::bind_loopback().await;
     let accepts = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&accepts);
     let wake = Arc::new(tokio::sync::Notify::new());
@@ -946,8 +942,7 @@ async fn redial_skips_a_connect_target_still_dialling() {
 /// answers frees the dial when that bound runs out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proxied_name_connect_gets_the_socks_bound() {
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
+    let (proxy, proxy_addr) = rbitcoin_net::testutil::bind_loopback().await;
     let wake = Arc::new(tokio::sync::Notify::new());
     let wake_accept = Arc::clone(&wake);
     let stall = tokio::spawn(async move {
@@ -1249,8 +1244,7 @@ async fn marked_onion_handshake_uses_and_releases_a_shared_inbound_slot() {
     use tokio::sync::{watch, Semaphore};
     use tokio::time::timeout;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let onion = listener.local_addr().unwrap();
+    let (listener, onion) = rbitcoin_net::testutil::bind_loopback().await;
     let (dir, hub) = tiny_regtest_hub_labeled("onion-shared-inbound-slot");
     let peers = PeerHub::new();
     peers.set_net_perms(NetPermTable {
@@ -2176,11 +2170,9 @@ async fn ban_added_during_dial_blocks_session_publication() {
     use std::net::{Ipv4Addr, SocketAddr};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let far = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let far_addr = far.local_addr().unwrap();
+    let (far, far_addr) = rbitcoin_net::testutil::bind_loopback().await;
 
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
+    let (proxy, proxy_addr) = rbitcoin_net::testutil::bind_loopback().await;
     let at_gate = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let (gate_seen, gate_release) = (Arc::clone(&at_gate), Arc::clone(&release));

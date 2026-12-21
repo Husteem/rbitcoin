@@ -72,6 +72,9 @@ pub mod socks;
 pub mod source;
 #[doc(hidden)]
 pub mod test_accept;
+#[cfg(feature = "testutil")]
+#[doc(hidden)]
+pub mod testutil;
 #[doc(hidden)]
 pub mod tip_accept;
 #[doc(hidden)]

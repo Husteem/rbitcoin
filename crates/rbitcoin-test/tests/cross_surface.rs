@@ -3513,8 +3513,7 @@ async fn node_listen_and_exit() {
 
     // Another process holds a listener the operator asked for. The start
     // stops, as it does for the health port.
-    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let taken = held.local_addr().unwrap();
+    let (held, taken) = rbitcoin_net::testutil::bind_std_loopback();
     type Ask = fn(&mut NodeConfig, SocketAddr);
     let asks: [(&str, Ask); 3] = [
         ("electrum start", |cfg, addr| {
@@ -3619,8 +3618,7 @@ struct FakeTor {
 /// A control port that accepts, reads nothing, and writes `talk` again and
 /// again, or nothing at all.
 async fn wedged_tor(talk: Option<&'static [u8]>) -> SocketAddr {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     tokio::spawn(async move {
         let mut held = Vec::new();
         while let Ok((mut s, _)) = listener.accept().await {
@@ -3951,8 +3949,7 @@ impl IncomingSam {
     async fn start() -> Self {
         use rbitcoin_net::i2p_sam::{write_line, SamControl};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
         let commands = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&commands);
         let (send, accepts) = tokio::sync::mpsc::unbounded_channel();

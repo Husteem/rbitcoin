@@ -28,7 +28,6 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 
 use rbitcoin_query::testutil::FixtureChain;
@@ -1340,8 +1339,7 @@ async fn sh_off_and_chain_view_middleware() {
             stamp_chain_view_mw,
         ))
         .with_state(state);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -2188,10 +2186,8 @@ async fn block_template_rebuilds_for_pool_churn_after_5s() {
 #[tokio::test]
 async fn block_template_does_not_lock_the_cache_across_template_prev() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("gbt-cache-hold").expect("dir");
-    let hub = rbitcoin_net::ChainHub::new(
+    let hub = rbitcoin_net::testutil::regtest_hub(
         Query::open_or_create_tiny(dir.path().join("store")).unwrap(),
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
     );
     hub.ensure_genesis().unwrap();
     let q = Arc::clone(&hub.query);

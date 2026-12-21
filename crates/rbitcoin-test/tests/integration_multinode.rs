@@ -1528,10 +1528,9 @@ fn attach_relay_mempool(node: &P2PNode, dir: &TempDir) {
 /// Outbound feeler: VERSION completes, then the session closes (no live follow).
 async fn pin_feeler_handshake_timeout_after_silence() {
     use bitcoin::p2p::Magic;
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::TcpStream;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     let client = TcpStream::connect(addr).await.unwrap();
     let (server, peer) = listener.accept().await.unwrap();
     let _silent = server;
@@ -2246,13 +2245,13 @@ async fn tip_follow_getheaders_catches_missed_blocks() {
 #[tokio::test]
 async fn reorg_to_longer_branch() {
     use bitcoin::bip158::BlockFilter;
-    use rbitcoin_consensus::{ChainParams, Milestone};
-    use rbitcoin_net::{AcceptOutcome, ChainHub};
+
+    use rbitcoin_net::AcceptOutcome;
 
     let dir = TempDir::new().unwrap();
     let q = Query::open_or_create_tiny(dir.path().join("store")).unwrap();
     q.set_block_filter_index(true).unwrap();
-    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
     // Coinbase-only blocks: the reference never looks up a prevout.
     let reference = |b: &bitcoin::Block| {
         BlockFilter::new_script_filter(b, |op| {
@@ -2412,12 +2411,11 @@ async fn reorg_to_longer_branch() {
 /// A mutated child of a held sibling is not `BLOCK_FAILED` either.
 #[test]
 fn badprev_orphan_does_not_blacklist_then_reorg_reconstructs() {
-    use rbitcoin_consensus::{ChainParams, Milestone};
-    use rbitcoin_net::{AcceptOutcome, ChainHub};
+    use rbitcoin_net::AcceptOutcome;
 
     let dir = TempDir::new().unwrap();
     let q = Query::open_or_create_tiny(dir.path().join("store")).unwrap();
-    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
 
     let genesis = regtest_genesis();
     hub.accept_block(genesis.clone()).unwrap();

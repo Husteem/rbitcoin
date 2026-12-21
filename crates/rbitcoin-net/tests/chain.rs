@@ -272,10 +272,8 @@ fn block_ask_claims_invalid_cap_and_published_tip() {
         let marks = dir.path().join("block.invalid");
         let full = make_invalid(4_096, 0xaa);
         std::fs::write(&marks, &full).unwrap();
-        let hub = ChainHub::new(
+        let hub = rbitcoin_net::testutil::regtest_hub(
             rbitcoin_query::Query::open_or_create_tiny(dir.path()).unwrap(),
-            ChainParams::regtest(),
-            Milestone::NONE,
         );
         let newest = BlockHash::from_byte_array([0xbb; 32]);
         hub.note_failed_connect(newest);
@@ -291,10 +289,8 @@ fn block_ask_claims_invalid_cap_and_published_tip() {
         );
         drop(hub);
         std::fs::write(&marks, make_invalid(4_097, 0xcc)).unwrap();
-        let hub = ChainHub::new(
+        let hub = rbitcoin_net::testutil::regtest_hub(
             rbitcoin_query::Query::open_or_create_tiny(dir.path()).unwrap(),
-            ChainParams::regtest(),
-            Milestone::NONE,
         );
         let mut first_raw = [0u8; 32];
         first_raw[31] = 0xcc;
@@ -2030,7 +2026,7 @@ fn reopened_chain_seeding_has_block_and_block_at_height_across_rewind_and_restar
     );
     drop(hub);
     let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).unwrap();
-    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !hub.has_block(&mid) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2096,7 +2092,7 @@ fn restart_hub(dir: &rbitcoin_query::testutil::TempDir, hub: ChainHub) -> ChainH
     drop(hub);
     let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).unwrap();
     q.set_prune_seqsigwit(prune).unwrap();
-    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
     hub.ensure_genesis().unwrap();
     hub
 }
@@ -2366,7 +2362,7 @@ fn reorg_pad() -> ReorgPad {
     let dir = rbitcoin_query::testutil::TempDir::labeled("reorg").expect("reorg copy");
     rbitcoin_store::testutil::copy_store_tree(seed.dir.path(), dir.path());
     let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).expect("open reorg copy");
-    let hub = Arc::new(ChainHub::new(q, ChainParams::regtest(), Milestone::NONE));
+    let hub = Arc::new(rbitcoin_net::testutil::regtest_hub(q));
     let mp =
         rbitcoin_net::tx_relay::MempoolHub::open(dir.join("mp"), Arc::clone(&hub.query)).unwrap();
     assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
@@ -4861,7 +4857,7 @@ fn short_pwrite_on_tip_connect_does_not_swap_gettxout() {
 
     drop(hub);
     let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).unwrap();
-    hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+    hub = rbitcoin_net::testutil::regtest_hub(q);
     assert!(!hub.is_block_invalid(&failed_hash));
     assert!(!file_has(&failed_hash));
     assert_eq!(connected_outputs(&hub, &base_txid), base_outs);
@@ -4881,7 +4877,7 @@ fn short_pwrite_on_tip_connect_does_not_swap_gettxout() {
 
     drop(hub);
     let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).unwrap();
-    hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+    hub = rbitcoin_net::testutil::regtest_hub(q);
     expect_outputs(&failed, &connected_outputs(&hub, &failed_txid));
     expect_outputs(&next, &connected_outputs(&hub, &next_txid));
     assert!(!file_has(&failed_hash));

@@ -95,10 +95,8 @@ fn ctx_empty() -> (RpcContext, TempDir) {
 }
 
 fn open_ctx(dir: &TempDir) -> RpcContext {
-    let chain = Arc::new(rbitcoin_net::ChainHub::new(
+    let chain = Arc::new(rbitcoin_net::testutil::regtest_hub(
         Query::open_or_create_tiny(dir.join("store")).unwrap(),
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
     ));
     let q = Arc::clone(&chain.query);
     let mp =
