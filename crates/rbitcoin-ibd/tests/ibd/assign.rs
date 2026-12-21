@@ -30,12 +30,22 @@ fn assign_hub() -> (rbitcoin_query::testutil::TempDir, ChainHub) {
     (dir, hub)
 }
 
+fn hub_state(slots: Vec<PeerSlot>, hub: &ChainHub) -> IbdWorkState {
+    IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height())
+}
+
+fn offer_dummy_block(hub: &ChainHub, ht: u32) {
+    hub.query
+        .block_queue_offer(ht, h(ht).to_byte_array(), 1, &[0u8; 81])
+        .unwrap();
+}
+
 #[test]
 fn assign_path_gate_inflight_and_room_helpers() {
     // 1. Empty genesis path has no download; missing tip+1 opens download.
     {
         let (_dir, hub) = assign_hub();
-        let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
+        let mut st = hub_state(Vec::new(), &hub);
         assert!(
             !need_any_valid_body_download(&st, &hub),
             "genesis-only path has no body download"
@@ -54,7 +64,7 @@ fn assign_path_gate_inflight_and_room_helpers() {
     // 2. path_lo occupant settles gate only while hash_height matches and body is needed.
     {
         let (_dir, hub) = assign_hub();
-        let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
+        let mut st = hub_state(Vec::new(), &hub);
         let path_lo = hub.tip_height().unwrap().saturating_add(1);
         let (occupant, other) = (h(0x21), h(0x22));
         st.record_height(occupant, path_lo);
@@ -137,7 +147,7 @@ fn assert_path_split_and_gate() {
             0,
             std::slice::from_ref(&other),
         );
-        let mut st = IbdWorkState::new(vec![slot], hub.tip_hash(), hub.tip_height());
+        let mut st = hub_state(vec![slot], &hub);
         // `new` plants the tip. Settlement runs only once that height has left the path.
         st.height_to_hash.remove(&0);
         assert_eq!(
@@ -161,7 +171,7 @@ fn assert_path_split_and_gate() {
         hub.ensure_header(&first.header).unwrap();
         let second = rbitcoin_consensus::mine_empty_regtest(first.block_hash(), 1_500_070_200, 2);
         hub.ensure_header(&second.header).unwrap();
-        let mut st = IbdWorkState::new(vec![dummy_slot(0)], hub.tip_hash(), hub.tip_height());
+        let mut st = hub_state(vec![dummy_slot(0)], &hub);
         st.header_walk.origin = true;
         st.header_walk.tip.hash = Some(second.block_hash());
         st.header_walk.tip.height = 2;
@@ -183,7 +193,7 @@ fn assert_path_split_and_gate() {
     }
     {
         let (_dir, hub) = assign_hub();
-        let mut st = IbdWorkState::new(vec![dummy_slot(0)], hub.tip_hash(), hub.tip_height());
+        let mut st = hub_state(vec![dummy_slot(0)], &hub);
         plant_work_path(&mut st, 1, 20);
         st.body.mark_rejected(h(1));
         st.confirm_stuck_since = Instant::now().checked_sub(Duration::from_secs(60));
@@ -254,7 +264,7 @@ fn assert_inflight_and_prune() {
     }
     {
         let (_dir, hub) = assign_hub();
-        let mut st = IbdWorkState::new(vec![dummy_slot(0)], hub.tip_hash(), hub.tip_height());
+        let mut st = hub_state(vec![dummy_slot(0)], &hub);
         assert!(
             st.ordered.is_empty() && (st.height_to_hash.is_empty() || st.height_to_hash.len() <= 1)
         );
@@ -502,7 +512,7 @@ fn restart_on(
         s.rate = Default::default();
         s.alive = alive.contains(&s.id);
     }
-    *st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+    *st = hub_state(slots, hub);
 }
 
 fn plant_tip_hole(st: &mut IbdWorkState, hash: BlockHash, ht: u32) {
@@ -512,21 +522,15 @@ fn plant_tip_hole(st: &mut IbdWorkState, hash: BlockHash, ht: u32) {
 }
 
 fn mark_tip_batch_ready(st: &mut IbdWorkState, hub: &ChainHub, path_lo: u32) {
-    use bitcoin::hashes::Hash as _;
     for ht in path_lo..=32 {
-        hub.query
-            .block_queue_offer(ht, h(ht).to_byte_array(), 1, &[0u8; 81])
-            .unwrap();
+        offer_dummy_block(hub, ht);
         st.body.mark_pending(h(ht));
     }
 }
 
 fn mark_heights_ready(st: &mut IbdWorkState, hub: &ChainHub, lo: u32, hi: u32) {
-    use bitcoin::hashes::Hash as _;
     for ht in lo..=hi {
-        hub.query
-            .block_queue_offer(ht, h(ht).to_byte_array(), 1, &[0u8; 81])
-            .unwrap();
+        offer_dummy_block(hub, ht);
         st.body.mark_pending(h(ht));
     }
 }
@@ -534,13 +538,10 @@ fn mark_heights_ready(st: &mut IbdWorkState, hub: &ChainHub, lo: u32, hi: u32) {
 /// 75 header-only bodies past the tip window. At 5 blk/s the confirm window is
 /// 300 blocks, so this is a quarter of that window.
 fn plant_quarter_window(hub: &ChainHub, path_lo: u32) {
-    use bitcoin::hashes::Hash as _;
     let start = path_lo.saturating_add(64);
     for i in 0..75u32 {
         let ht = start.saturating_add(i);
-        hub.query
-            .block_queue_offer(ht, h(ht).to_byte_array(), 1, &[0u8; 81])
-            .unwrap();
+        offer_dummy_block(hub, ht);
     }
 }
 
@@ -665,9 +666,7 @@ fn tip_gap_frontier_and_holes(hub: &ChainHub) {
     let start = path_lo.saturating_add(64);
     for i in 0..rbitcoin_query::TIP_HOLE_MIN_AHEAD_BLOCKS {
         let ht = start.saturating_add(i);
-        hub.query
-            .block_queue_offer(ht, h(ht).to_byte_array(), 1, &[0u8; 81])
-            .unwrap();
+        offer_dummy_block(hub, ht);
     }
     assign_work_ordered(&mut st, hub, &cfg, &stats, AssignDepth::Full, None);
     assert_eq!(
@@ -729,7 +728,7 @@ fn ibd_cover_tip_holes() {
     let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let (slots, mut wire) = wired_slots(6);
-    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+    let mut st = hub_state(slots, &hub);
     let stats = LoopStats::default();
     let mut cfg = IbdConfig::for_test();
     cfg.window = 64;
@@ -1194,7 +1193,7 @@ fn ibd_cover_tip_holes_recovers_all_retired() {
     let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let (slots, mut wire) = wired_slots(4);
-    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+    let mut st = hub_state(slots, &hub);
     let cfg = IbdConfig::for_test();
     let tip1 = hub.tip_height().unwrap_or(0).saturating_add(1);
     let alive = [0, 1, 2, 3];
@@ -1326,7 +1325,7 @@ fn ibd_cover_tip_holes_retired_cap_stays_one_racer() {
     hub.ensure_genesis().unwrap();
     let n = TIP_HOLE_MAX_PEERS + 1;
     let (slots, mut wire) = wired_slots(n);
-    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+    let mut st = hub_state(slots, &hub);
     let cfg = IbdConfig::for_test();
     let tip1 = hub.tip_height().unwrap_or(0).saturating_add(1);
     let alive: Vec<usize> = (0..n).collect();
@@ -1980,7 +1979,7 @@ fn assert_limits_and_frontier() {
     {
         let (_dir, hub) = assign_hub();
         let four_mib = GETDATA_RESERVE_BYTES;
-        let mut st = IbdWorkState::new(vec![dummy_slot(0)], hub.tip_hash(), hub.tip_height());
+        let mut st = hub_state(vec![dummy_slot(0)], &hub);
         st.intake_queued = 0;
         st.intake_stop = four_mib - 1;
         let (mut room, mut issued) = (10usize, 0u64);
@@ -2031,7 +2030,7 @@ fn assert_limits_and_frontier() {
     ] {
         let (_dir, hub) = assign_hub();
         let (slots, mut wire) = wired_slots(2);
-        let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+        let mut st = hub_state(slots, &hub);
         plant_work_path(&mut st, 1, ahead + 1);
         mark_heights_ready(&mut st, &hub, 2, ahead + 1);
         st.slots[0].in_flight.insert(h(1));
@@ -2075,7 +2074,7 @@ fn assert_gate_and_stale_pending() {
     {
         let (_dir, hub) = assign_hub();
         let (slots, mut wire) = wired_slots(2);
-        let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+        let mut st = hub_state(slots, &hub);
         restart_on(&mut st, &hub, &mut wire, &[0]);
         let (stats, cfg) = (LoopStats::default(), assign_cfg(16, 8));
         plant_work_path(&mut st, 1, 8);
@@ -2106,7 +2105,7 @@ fn assert_gate_and_stale_pending() {
     // 4. Stuck gate closes at 30s; archived tip+1 / confirmed reorg need no download; stale pending expires inside tip batch.
     {
         let (_dir, hub) = assign_hub();
-        let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
+        let mut st = hub_state(Vec::new(), &hub);
         let now = Instant::now();
         st.confirm_stuck_since = Some(now);
         assert!(
@@ -2122,7 +2121,7 @@ fn assert_gate_and_stale_pending() {
             "exactly 30s with nothing to fetch closes the gate"
         );
         let (slots, _wire) = wired_slots(1);
-        let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+        let mut st = hub_state(slots, &hub);
         plant_work_path(&mut st, 1, 1);
         st.body.mark_rejected(h(1));
         st.confirm_stuck_since = Some(Instant::now());
@@ -2144,7 +2143,7 @@ fn assert_gate_and_stale_pending() {
     }
     {
         let (_dir, hub) = assign_hub();
-        let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
+        let mut st = hub_state(Vec::new(), &hub);
         let want = h(0x21);
         st.record_height(want, hub.tip_height().unwrap().saturating_add(1));
         st.body.mark_archived(want);
@@ -2163,7 +2162,7 @@ fn assert_gate_and_stale_pending() {
     {
         let (_dir, hub) = assign_hub();
         let (slots, _wire) = wired_slots(1);
-        let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+        let mut st = hub_state(slots, &hub);
         let old = Instant::now() - rbitcoin_ibd::ibd::PENDING_STALE - Duration::from_secs(1);
         for ht in [1u32, 32, 33] {
             st.record_height(h(ht), ht);
@@ -2171,9 +2170,7 @@ fn assert_gate_and_stale_pending() {
             st.body.set_pending_since(h(ht), old);
         }
         for ht in [1u32, 32] {
-            hub.query
-                .block_queue_offer(ht, h(ht).to_byte_array(), 1, &[0u8; 81])
-                .unwrap();
+            offer_dummy_block(&hub, ht);
         }
         let low = h(0x100);
         st.hash_height.insert(low, 0);
@@ -2209,15 +2206,13 @@ fn assign_timeout_rotate_cursor_and_cover_rules() {
     {
         let (_dir, hub) = assign_hub();
         let (slots, _wire) = wired_slots(1);
-        let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+        let mut st = hub_state(slots, &hub);
         let cfg = assign_cfg(16, 8);
         plant_work_path(&mut st, 1, 4);
         st.slots[0].in_flight.insert(h(1));
         st.inflight.insert(h(1), state::InflightReq::new(0));
         st.header_walk.header_timeout_peers.insert(0);
-        hub.query
-            .block_queue_offer(64, h(64).to_byte_array(), 1, &[0u8; 81])
-            .unwrap();
+        offer_dummy_block(&hub, 64);
         assign_work_ordered(
             &mut st,
             &hub,
@@ -2232,7 +2227,7 @@ fn assign_timeout_rotate_cursor_and_cover_rules() {
         );
 
         let (slots, _wire) = wired_slots(2);
-        let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+        let mut st = hub_state(slots, &hub);
         plant_work_path(&mut st, 1, 4);
         for s in &mut st.slots {
             seed_ewma(s, 2_000_000);
@@ -2260,7 +2255,7 @@ fn assign_timeout_rotate_cursor_and_cover_rules() {
         let (_dir, hub) = assign_hub();
         let cfg = assign_cfg(16, 8);
         let (slots, _wire) = wired_slots(1);
-        let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+        let mut st = hub_state(slots, &hub);
         let stats = LoopStats::default();
         plant_work_path(&mut st, 1, 2);
         st.body.mark_archived(h(1));
@@ -2274,7 +2269,7 @@ fn assign_timeout_rotate_cursor_and_cover_rules() {
         assert!(st.inflight.contains_key(&h(1)) && st.inflight.contains_key(&h(2)));
 
         let (slots, _wire) = wired_slots(2);
-        let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+        let mut st = hub_state(slots, &hub);
         let stats = LoopStats::default();
         plant_work_path(&mut st, 1, 2);
         mark_heights_ready(&mut st, &hub, 1, 1);
@@ -2290,7 +2285,7 @@ fn assign_timeout_rotate_cursor_and_cover_rules() {
         );
 
         let (slots, _wire) = wired_slots(2);
-        let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+        let mut st = hub_state(slots, &hub);
         let stats = LoopStats::default();
         let (a, b) = (h(0xab), h(0xac));
         st.reorg.register_explore([a, b], None);
@@ -2305,7 +2300,7 @@ fn assign_timeout_rotate_cursor_and_cover_rules() {
     {
         let (_dir, hub) = assign_hub();
         let (slots, mut wire) = wired_slots(1);
-        let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+        let mut st = hub_state(slots, &hub);
         let (cfg, stats) = (assign_cfg(64, 16), LoopStats::default());
         plant_work_path(&mut st, 1, 90);
         mark_heights_ready(&mut st, &hub, 1, 32);
@@ -2336,7 +2331,7 @@ fn assign_timeout_rotate_cursor_and_cover_rules() {
     {
         let (_dir, hub) = assign_hub();
         let (slots, _wire) = wired_slots(2);
-        let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+        let mut st = hub_state(slots, &hub);
         let cfg = IbdConfig::for_test();
         let (hole, next) = (h(1), h(2));
         plant_tip_hole(&mut st, hole, 1);
@@ -2383,7 +2378,7 @@ fn assign_timeout_rotate_cursor_and_cover_rules() {
 
 fn assert_height_band_and_owner_guards() {
     let (_dir, hub) = assign_hub();
-    let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
+    let mut st = hub_state(Vec::new(), &hub);
     assert!(collect_height_band(&mut st, &hub, 5, 4, 1, 8).is_empty());
     for ht in [5u32, 6] {
         st.record_height(h(ht), ht);
@@ -2397,7 +2392,7 @@ fn assert_height_band_and_owner_guards() {
         vec![h(5)]
     );
     assert_eq!(collect_height_band(&mut st, &hub, 5, 6, 1, 8).len(), 1);
-    let mut gap = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
+    let mut gap = hub_state(Vec::new(), &hub);
     gap.record_height(h(10), 10);
     mark_heights_ready(&mut gap, &hub, 10, 10);
     gap.record_height(h(12), 12);
@@ -2411,7 +2406,7 @@ fn assert_height_band_and_owner_guards() {
     );
     assert_eq!(gap.densify_scan_lo, 11);
 
-    let mut rej = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
+    let mut rej = hub_state(Vec::new(), &hub);
     plant_work_path(&mut rej, 1, 2);
     rej.body.mark_rejected(h(1));
     assert_eq!(first_pre_hole(&mut rej, &hub, TIP_HOLE_MAX), Some(h(2)));
@@ -2446,7 +2441,7 @@ fn assert_height_band_and_owner_guards() {
 
     let (_dir, hub) = assign_hub();
     let (slots, _wire) = wired_slots(2);
-    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+    let mut st = hub_state(slots, &hub);
     plant_work_path(&mut st, 1, 40);
     let (mut room, mut issued) = (1usize, 0u64);
     assert!(issue_one(&mut st, 0, h(40), &mut room, &mut issued));
