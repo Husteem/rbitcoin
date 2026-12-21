@@ -1,25 +1,16 @@
-use bitcoin::absolute::LockTime;
 use bitcoin::script::Script;
-use bitcoin::script::ScriptBuf;
-use bitcoin::{Amount, Sequence, Transaction};
-use bitcoin::{OutPoint, TxIn, Witness};
+use bitcoin::Amount;
+use bitcoin::OutPoint;
 use rbitcoin_consensus::script::interpreter::*;
 
 #[test]
 fn eval_sig_then_p2sh_style() {
     // scriptSig 00 01 51 → stack [[],[0x51]]
     let ss = [0x00u8, 0x01, 0x51];
-    let tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let sc = Script::from_bytes(&ss);
     let ctx = EvalContext::new(&tx, 0, Amount::from_sat(1), sc, SigVersion::Base);
     let mut stack = Vec::new();

@@ -39,7 +39,7 @@ fn orphan_body(prev: BlockHash, nonce: u32) -> bitcoin::Block {
     use bitcoin::absolute::LockTime;
     use bitcoin::block::{Header, Version};
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::{CompactTarget, OutPoint, Sequence, Transaction, TxIn, Witness};
     let coinbase = Transaction {
         version: TxVersion::ONE,
         lock_time: LockTime::ZERO,
@@ -49,10 +49,7 @@ fn orphan_body(prev: BlockHash, nonce: u32) -> bitcoin::Block {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: op_true(),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(50_0000_0000, op_true())],
     };
     let mut block = bitcoin::Block {
         header: Header {
@@ -1569,27 +1566,14 @@ async fn manual_peer_is_asked_again_after_a_mutated_copy(
     hub: &rbitcoin_net::chain::ChainHub,
     peers: &std::sync::Arc<rbitcoin_net::peers::PeerHub>,
 ) {
-    use bitcoin::absolute::LockTime;
-    use bitcoin::transaction::{OutPoint, Sequence, TxIn, TxOut, Version};
-    use bitcoin::{Amount, ScriptBuf, Transaction, Witness};
+    
+    use bitcoin::transaction::OutPoint;
+    use bitcoin::{Amount, Witness};
 
     let tip = hub.tip_hash().unwrap();
     let time = hub.tip_header().unwrap().time.saturating_add(4);
     let height = hub.tip_height().unwrap().saturating_add(1);
-    let spend = |n: u32| Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([7u8; 32]), n),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1_000),
-            script_pubkey: op_true(),
-        }],
-    };
+    let spend = |n: u32| rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::new(bitcoin::Txid::from_byte_array([7u8; 32]), n))], vec![rbitcoin_consensus::testutil::tx_out(1_000, op_true())]);
     // Three transactions: repeating the last keeps the merkle root.
     let block = rbitcoin_consensus::mine_regtest_paying(
         tip,
@@ -3319,7 +3303,7 @@ fn sync_header_work_serve_and_pending_root_helpers() {
 async fn bad_pow_cmpct_scores_and_asks_for_nothing() {
     use bitcoin::bip152::HeaderAndShortIds;
     use bitcoin::p2p::message_compact_blocks::CmpctBlock;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    
 
     let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cmpct-pow");
     let hub = std::sync::Arc::new(hub);
@@ -3423,23 +3407,7 @@ async fn bad_pow_cmpct_scores_and_asks_for_nothing() {
         .into_iter()
         .next()
         .unwrap();
-    let spend = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: cb.compute_txid(),
-                vout: 0,
-            },
-            script_sig: bitcoin::ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_9999_9000),
-            script_pubkey: op_true(),
-        }],
-    };
+    let spend = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_max(cb.compute_txid(), 0)], vec![rbitcoin_consensus::testutil::tx_out(49_9999_9000, op_true())]);
     let spend_id = spend.compute_txid();
     mp.admit(&spend).expect("mature coinbase spend");
     let prev = hub.tip_hash().unwrap();
@@ -3470,27 +3438,11 @@ async fn bad_pow_cmpct_scores_and_asks_for_nothing() {
 /// Next-tip compact with one short id and a nonce that fails proof of work.
 fn bad_pow_cmpct_on_tip(hub: &rbitcoin_net::chain::ChainHub) -> bitcoin::bip152::HeaderAndShortIds {
     use bitcoin::bip152::HeaderAndShortIds;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    
     let prev = hub.tip_hash().unwrap();
     let time = hub.tip_header().unwrap().time.saturating_add(1);
     let height = hub.tip_height().unwrap().saturating_add(1);
-    let extra = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([0x44; 32]),
-                vout: 0,
-            },
-            script_sig: bitcoin::ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: op_true(),
-        }],
-    };
+    let extra = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_max(bitcoin::Txid::from_byte_array([0x44; 32]), 0)], vec![rbitcoin_consensus::testutil::tx_out(1, op_true())]);
     let block = rbitcoin_consensus::mine_regtest_paying(prev, time, height, op_true(), vec![extra]);
     let mut hsi = HeaderAndShortIds::from_block(&block, 1, 2, &[0]).unwrap();
     let target = bitcoin::Target::from_compact(hsi.header.bits);
@@ -4128,22 +4080,14 @@ fn tip_child_spending(
     time_offset: u32,
     height: u32,
 ) -> bitcoin::Block {
-    use bitcoin::{Amount, Transaction, TxOut};
+    
     let coinbase = hub
         .query
         .reconstruct_block_at_height(Height(height))
         .unwrap()
         .txdata[0]
         .compute_txid();
-    let spend = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_max(coinbase, 0)],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_9999_0000),
-            script_pubkey: op_true(),
-        }],
-    };
+    let spend = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_max(coinbase, 0)], vec![rbitcoin_consensus::testutil::tx_out(49_9999_0000, op_true())]);
     mine_child(hub, time_offset, vec![spend])
 }
 
@@ -4290,7 +4234,7 @@ async fn cmpct_partial_of_a_connected_block_expires_without_an_ask() {
 /// `blocktxn`.
 #[tokio::test]
 async fn ended_cmpct_partial_leaves_getpeerinfo_inflight() {
-    use bitcoin::{Amount, Transaction, TxOut, Txid};
+    use bitcoin::Txid;
     let (_dir, hub) = open_tip_announce_hub("cmpct-partial-inflight");
     let hub = &hub;
     let peers = rbitcoin_net::peers::PeerHub::new();
@@ -4310,15 +4254,7 @@ async fn ended_cmpct_partial_leaves_getpeerinfo_inflight() {
     for (n, end) in (0u16..).zip(ends) {
         let peer = live_peer(&peers, 18650 + n, 90 + u64::from(n), false);
         let block = if end == "blocktxn fills an invalid block" {
-            let spend = Transaction {
-                version: bitcoin::transaction::Version::TWO,
-                lock_time: bitcoin::absolute::LockTime::ZERO,
-                input: vec![rbitcoin_consensus::testutil::tx_in_max(Txid::from_byte_array([0x77; 32]), 0)],
-                output: vec![TxOut {
-                    value: Amount::from_sat(1_000),
-                    script_pubkey: op_true(),
-                }],
-            };
+            let spend = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_max(Txid::from_byte_array([0x77; 32]), 0)], vec![rbitcoin_consensus::testutil::tx_out(1_000, op_true())]);
             mine_child(hub, 600, vec![spend])
         } else {
             tip_child_spending(hub, 600, spend_height)

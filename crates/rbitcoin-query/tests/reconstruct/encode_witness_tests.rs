@@ -40,15 +40,13 @@ fn txstat_in_sum_reads_same_block_parent() {
         }],
         output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000)],
     };
-    let child = bitcoin::Transaction {
-        version: bitcoin::transaction::Version::ONE,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_max(
+    let child = rbitcoin_consensus::testutil::tx_v1(
+        vec![rbitcoin_consensus::testutil::tx_in_max(
             parent.compute_txid(),
             0,
         )],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(49_0000_0000)],
-    };
+        vec![rbitcoin_consensus::testutil::op_true_out(49_0000_0000)],
+    );
     let mut same = std::collections::HashMap::new();
     same.insert(parent.compute_txid().to_byte_array(), &parent);
     assert_eq!(

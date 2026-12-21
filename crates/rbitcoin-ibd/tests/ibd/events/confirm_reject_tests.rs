@@ -1426,8 +1426,6 @@ fn mine(
 #[allow(clippy::cognitive_complexity)] // one chain, many fork and reject arms
 #[test]
 fn ibd_bad_prev_fork() {
-    use bitcoin::transaction::Version as TxVersion;
-
     use rbitcoin_ibd::ibd::assign::{assign_work_ordered, AssignDepth};
     use rbitcoin_ibd::ibd::confirm::{ConfirmEvent, ConfirmFeed};
     use rbitcoin_ibd::ibd::events::{
@@ -1979,15 +1977,13 @@ fn ibd_bad_prev_fork() {
         a.push(b);
         a
     });
-    let bad_tx = bitcoin::Transaction {
-        version: TxVersion::ONE,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_max(
+    let bad_tx = rbitcoin_consensus::testutil::tx_v1(
+        vec![rbitcoin_consensus::testutil::tx_in_max(
             bitcoin::Txid::from_byte_array([0xee; 32]),
             0,
         )],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    };
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let b: Vec<bitcoin::Block> = (1..=10u32).fold(Vec::new(), |mut f, i| {
         let prev = f.last().map_or(tip, |b: &bitcoin::Block| b.block_hash());
         let txs = if i == 3 { vec![bad_tx.clone()] } else { vec![] };
@@ -2249,12 +2245,10 @@ impl WireRig {
 
     /// A tx spending output 0 of `prev` to OP_TRUE.
     fn spend(prev: bitcoin::Txid) -> bitcoin::Transaction {
-        bitcoin::Transaction {
-            version: bitcoin::transaction::Version::ONE,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![rbitcoin_consensus::testutil::tx_in_max(prev, 0)],
-            output: vec![rbitcoin_consensus::testutil::op_true_out(49_0000_0000)],
-        }
+        rbitcoin_consensus::testutil::tx_v1(
+            vec![rbitcoin_consensus::testutil::tx_in_max(prev, 0)],
+            vec![rbitcoin_consensus::testutil::op_true_out(49_0000_0000)],
+        )
     }
 
     /// Put `blocks` (tip+1, tip+2, …) on the header path. Every peer is
@@ -4098,12 +4092,7 @@ fn ibd_flag_zero_tx_block_is_consensus_invalid() {
 
     // The merkle root commits to the dummy's legacy encoding, which is the
     // 10-byte wire. rust-bitcoin would serialize it with a segwit flag of 1.
-    let empty = bitcoin::Transaction {
-        version: bitcoin::transaction::Version::ONE,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![],
-        output: vec![],
-    };
+    let empty = rbitcoin_consensus::testutil::tx_v1(vec![], vec![]);
     let block = mine(gen, 10, 1, vec![empty]);
     let hash = block.block_hash();
     let mut wire = serialize(&block.header);

@@ -41,8 +41,7 @@ async fn peer_catchup_compact_reorg() {
     use bitcoin::script::ScriptBuf;
     use bitcoin::transaction::Version as TxVersion;
     use bitcoin::{
-        Amount, CompactTarget, OutPoint, Sequence, Target, Transaction, TxIn, TxMerkleNode,
-        TxOut, Witness,
+        CompactTarget, OutPoint, Sequence, Target, Transaction, TxIn, TxMerkleNode, Witness,
     };
     use rbitcoin_primitives::Height;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -103,10 +102,7 @@ async fn peer_catchup_compact_reorg() {
                 sequence: Sequence::MAX,
                 witness: Witness::new(),
             }],
-            output: vec![TxOut {
-                value: Amount::from_sat(50_0000_0000),
-                script_pubkey: op_true.clone(),
-            }],
+            output: vec![rbitcoin_consensus::testutil::tx_out(50_0000_0000, op_true.clone())],
         }
     };
     let mine = |prev: BlockHash, time: u32, height: u32| {
@@ -382,10 +378,7 @@ async fn peer_catchup_compact_reorg() {
             sequence: Sequence::MAX,
             witness: Witness::from_slice(&[vec![1]]),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1000),
-            script_pubkey: op_true.clone(),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(1000, op_true.clone())],
     };
     let mut side = bitcoin::Block {
         header: Header {
@@ -619,7 +612,7 @@ async fn catchup_reorg_and_drain(
     use bitcoin::script::ScriptBuf;
     use bitcoin::transaction::Version as TxVersion;
     use bitcoin::{
-        Amount, CompactTarget, OutPoint, Sequence, Target, Transaction, TxIn, TxMerkleNode, TxOut,
+        CompactTarget, OutPoint, Sequence, Target, Transaction, TxIn, TxMerkleNode,
         Witness,
     };
     use std::time::{Duration, Instant};
@@ -639,10 +632,7 @@ async fn catchup_reorg_and_drain(
                 sequence: Sequence::MAX,
                 witness: Witness::new(),
             }],
-            output: vec![TxOut {
-                value: Amount::from_sat(50_0000_0000),
-                script_pubkey: op_true.clone(),
-            }],
+            output: vec![rbitcoin_consensus::testutil::tx_out(50_0000_0000, op_true.clone())],
         }
     };
     // Weaker connecting headers drop the stale fork's outstanding asks.

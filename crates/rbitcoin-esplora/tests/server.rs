@@ -2802,20 +2802,13 @@ async fn body_read_before_admission_keeps_the_size_limit() {
 }
 
 fn spend_mempool_cb(cb: bitcoin::Txid, fee: u64, tag: u8) -> bitcoin::Transaction {
-    bitcoin::Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![bitcoin::TxIn {
-            previous_output: bitcoin::OutPoint { txid: cb, vout: 0 },
-            script_sig: bitcoin::ScriptBuf::new(),
-            sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: bitcoin::Witness::new(),
-        }],
-        output: vec![bitcoin::TxOut {
-            value: bitcoin::Amount::from_sat(50_0000_0000 - fee),
-            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51, 0x01, tag]),
-        }],
-    }
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(cb, 0)],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            50_0000_0000 - fee,
+            bitcoin::ScriptBuf::from_bytes(vec![0x51, 0x01, tag]),
+        )],
+    )
 }
 
 fn regtest_mempool_pad(
@@ -3615,25 +3608,17 @@ async fn mempool_txids_heavy_encode_uses_script_workers_once(
 ) {
     use bitcoin::hashes::Hash;
     const N: usize = 64;
-    let fan = bitcoin::Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![bitcoin::TxIn {
-            previous_output: bitcoin::OutPoint {
-                txid: cbs[0],
-                vout: 0,
-            },
-            script_sig: bitcoin::ScriptBuf::new(),
-            sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: bitcoin::Witness::new(),
-        }],
-        output: (0..N)
-            .map(|_| bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(100_000),
-                script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+    let fan = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(cbs[0], 0)],
+        (0..N)
+            .map(|_| {
+                rbitcoin_consensus::testutil::tx_out(
+                    100_000,
+                    bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+                )
             })
             .collect(),
-    };
+    );
     let fan_txid = fan.compute_txid();
     let params = rbitcoin_consensus::ChainParams::regtest();
     let tip_h = q.tip_height().unwrap().0;
@@ -3659,23 +3644,13 @@ async fn mempool_txids_heavy_encode_uses_script_workers_once(
     .unwrap();
     let mut ids = Vec::with_capacity(N);
     for vout in 0..N as u32 {
-        let tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::TWO,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                previous_output: bitcoin::OutPoint {
-                    txid: fan_txid,
-                    vout,
-                },
-                script_sig: bitcoin::ScriptBuf::new(),
-                sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: bitcoin::Witness::new(),
-            }],
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(99_000),
-                script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
-            }],
-        };
+        let tx = rbitcoin_consensus::testutil::tx_v2(
+            vec![rbitcoin_consensus::testutil::tx_in_rbf(fan_txid, vout)],
+            vec![rbitcoin_consensus::testutil::tx_out(
+                99_000,
+                bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+            )],
+        );
         ids.push(tx.compute_txid());
         hub.admit(&tx).expect("admit fan spend");
     }

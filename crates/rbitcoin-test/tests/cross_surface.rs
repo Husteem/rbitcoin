@@ -1,10 +1,8 @@
 //! One `run_p2p` process: Esplora broadcast is visible on RPC and Electrum.
 
-use bitcoin::absolute::LockTime;
 use bitcoin::consensus::Encodable;
 use bitcoin::hashes::Hash;
 use bitcoin::script::ScriptBuf;
-use bitcoin::transaction::Version as TxVersion;
 use bitcoin::{Amount, OutPoint, Transaction, TxOut, Txid};
 use rbitcoin_consensus::{ChainParams, Milestone};
 use rbitcoin_electrum::electrum_scripthash_hex;
@@ -998,20 +996,15 @@ fn assert_package_rows(v: &Value, package_msg: &str, txs: &[&Transaction]) {
 fn acs_spend(prev: Txid, input_sat: u64, fee: u64, spk: ScriptBuf) -> Transaction {
     acs_spend_outputs(
         prev,
-        vec![TxOut {
-            value: Amount::from_sat(input_sat - fee),
-            script_pubkey: spk,
-        }],
+        vec![rbitcoin_consensus::testutil::tx_out(input_sat - fee, spk)],
     )
 }
 
 fn acs_spend_outputs(prev: Txid, output: Vec<TxOut>) -> Transaction {
-    Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(prev, 0)],
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(prev, 0)],
         output,
-    }
+    )
 }
 
 /// One anyone-can-spend parent, one vout per Esplora script class.
@@ -1083,9 +1076,11 @@ fn script_class_outputs(input_sat: u64) -> Vec<TxOut> {
     scripts
         .into_iter()
         .enumerate()
-        .map(|(i, raw)| TxOut {
-            value: Amount::from_sat(if i + 1 == n { 0 } else { each }),
-            script_pubkey: ScriptBuf::from_bytes(raw),
+        .map(|(i, raw)| {
+            rbitcoin_consensus::testutil::tx_out(
+                if i + 1 == n { 0 } else { each },
+                ScriptBuf::from_bytes(raw),
+            )
         })
         .collect()
 }
@@ -2045,15 +2040,13 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
         mempool_has(&mem, &rpc_txid),
         "getrawmempool missing sendraw {rpc_txid}: {mem}"
     );
-    let miss = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+    let miss = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
             Txid::from_byte_array([0x11; 32]),
             0,
         )],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    };
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let mut miss_raw = Vec::new();
     miss.consensus_encode(&mut miss_raw).unwrap();
     let miss_hex = rbitcoin_primitives::hex_encode(&miss_raw);
@@ -2712,18 +2705,15 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     assert_eq!(st, 404, "unknown block: {body}");
     pin_esplora_scripthash_pages(esplora_addr).await;
     let cb_val = (txs[0]["vout"][0]["value"].as_f64().unwrap() * 100_000_000.0).round() as u64;
-    let immature = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+    let immature = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
             Txid::from_str(&cb_txid).expect("coinbase txid"),
             0,
         )],
-        output: vec![TxOut {
-            value: Amount::from_sat(cb_val.saturating_sub(1_000)),
-            script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
-        }],
-    };
+        vec![rbitcoin_consensus::testutil::op_true_out(
+            cb_val.saturating_sub(1_000),
+        )],
+    );
     let mut imm_raw = Vec::new();
     immature.consensus_encode(&mut imm_raw).unwrap();
     let imm = jsonrpc(

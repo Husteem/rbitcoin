@@ -139,10 +139,10 @@ fn two_input_witness() -> Transaction {
     });
     tx.input[0].script_sig = ScriptBuf::new();
     tx.input[0].witness = Witness::from_slice(&[vec![0x30; 71], vec![0x02; 33]]);
-    tx.output.push(TxOut {
-        value: Amount::from_sat(9),
-        script_pubkey: ScriptBuf::from_bytes(vec![0x51, 0x52]),
-    });
+    tx.output.push(rbitcoin_consensus::testutil::tx_out(
+        9,
+        ScriptBuf::from_bytes(vec![0x51, 0x52]),
+    ));
     tx
 }
 
@@ -162,12 +162,10 @@ fn coinbase_witness_nonce() -> Transaction {
 
 #[test]
 fn tx_precompute_and_connect_match_rust_bitcoin() {
-    let zero_in = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    };
+    let zero_in = rbitcoin_consensus::testutil::tx_v2(
+        vec![],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     for tx in [legacy_1in(), p2wpkh_like(), zero_in.clone()] {
         assert_matches_rust_bitcoin(&tx);
         assert_connect_matches_ids(&tx);
@@ -372,12 +370,7 @@ fn decode_block_precomputes_bounds_and_wire_len() {
     bad.extend_from_slice(&u64::MAX.to_le_bytes());
     assert!(decode_block_precomputes(&bad, false).is_none());
 
-    let min_tx = Transaction {
-        version: Version::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![],
-        output: vec![],
-    };
+    let min_tx = rbitcoin_consensus::testutil::tx_v1(vec![], vec![]);
     let raw_min = serialize(&min_tx);
     assert!((10..20).contains(&raw_min.len()));
     let mut min_blk = vec![0u8; 80];
@@ -494,12 +487,10 @@ fn pres_for_tip_from_connect_and_finish_spent() {
         )
     );
 
-    let prev = TxOut {
-        value: Amount::from_sat(100_000),
-        script_pubkey: ScriptBuf::from_bytes(
-            vec![0x00, 0x14].into_iter().chain([0xab; 20]).collect(),
-        ),
-    };
+    let prev = rbitcoin_consensus::testutil::tx_out(
+        100_000,
+        ScriptBuf::from_bytes(vec![0x00, 0x14].into_iter().chain([0xab; 20]).collect()),
+    );
     let mut p = TxPrecompute::from_tx(&live);
     p.finish_spent(std::slice::from_ref(&prev));
     let mut ea = sha256::Hash::engine();

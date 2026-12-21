@@ -179,7 +179,6 @@ async fn received_drain_failure_blocks_catch_up_and_other_writers() {
 /// later body is still queued in received-tip-read mode.
 #[tokio::test(flavor = "current_thread")]
 async fn engine_fault_halt_beats_undrained_when_a_queued_body_remains() {
-    use bitcoin::{Amount, Transaction, TxOut};
     use rbitcoin_consensus::mine_regtest_paying;
     use rbitcoin_net::NetError;
     use rbitcoin_query::pad_empty_from;
@@ -189,14 +188,14 @@ async fn engine_fault_halt_beats_undrained_when_a_queued_body_remains() {
     let params = ChainParams::regtest();
     let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let spk = rbitcoin_consensus::testutil::op_true_script();
-    let spend = |prev| Transaction {
-        version: bitcoin::transaction::Version::ONE,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_max(prev, 0)],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_0000_0000),
-            script_pubkey: spk.clone(),
-        }],
+    let spend = |prev| {
+        rbitcoin_consensus::testutil::tx_v1(
+            vec![rbitcoin_consensus::testutil::tx_in_max(prev, 0)],
+            vec![rbitcoin_consensus::testutil::tx_out(
+                49_0000_0000,
+                spk.clone(),
+            )],
+        )
     };
 
     let last = params.coinbase_maturity() + 1;

@@ -1,7 +1,7 @@
 //! BIP68 checks that read a confirmed median from the store.
 #![cfg(test)]
 use bitcoin::absolute::LockTime;
-use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, Witness};
+use bitcoin::{OutPoint, Sequence, Transaction};
 
 use rbitcoin_consensus::ValidationContext;
 
@@ -9,12 +9,10 @@ fn bare_tx(version: i32, lock_time: LockTime, sequence: Sequence) -> Transaction
     Transaction {
         version: bitcoin::transaction::Version(version),
         lock_time,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
+        input: vec![rbitcoin_consensus::testutil::tx_in_out(
+            OutPoint::null(),
             sequence,
-            witness: Witness::new(),
-        }],
+        )],
         output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     }
 }
@@ -107,11 +105,11 @@ fn seq_tx(seqs: &[u32]) -> Transaction {
         lock_time: LockTime::ZERO,
         input: seqs
             .iter()
-            .map(|seq| TxIn {
-                previous_output: OutPoint::null(),
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::from_consensus(*seq),
-                witness: Witness::new(),
+            .map(|seq| {
+                rbitcoin_consensus::testutil::tx_in_out(
+                    OutPoint::null(),
+                    Sequence::from_consensus(*seq),
+                )
             })
             .collect(),
         output: vec![rbitcoin_consensus::testutil::op_true_out(1)],

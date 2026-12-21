@@ -730,8 +730,8 @@ fn wire_parent_child_big_script_sig() -> (bitcoin::Block, Vec<[u8; 32]>, Vec<u8>
     use bitcoin::hashes::Hash;
     use bitcoin::transaction::Version as TxVersion;
     use bitcoin::{
-        Amount, Block, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
-        TxMerkleNode, TxOut, Witness,
+        Block, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
+        TxMerkleNode, Witness,
     };
     let parent = Transaction {
         version: TxVersion::ONE,
@@ -742,10 +742,10 @@ fn wire_parent_child_big_script_sig() -> (bitcoin::Block, Vec<[u8; 32]>, Vec<u8>
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51, 0xaa]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(
+            50_0000_0000,
+            ScriptBuf::from_bytes(vec![0x51, 0xaa]),
+        )],
     };
     let parent_txid = parent.compute_txid();
     let script_sig = vec![0xab; 10_000];
@@ -762,10 +762,10 @@ fn wire_parent_child_big_script_sig() -> (bitcoin::Block, Vec<[u8; 32]>, Vec<u8>
             sequence: Sequence::MAX,
             witness: Witness::from_slice(&[b"wit-item-1".as_slice(), wit_push.as_slice()]),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51, 0xbb]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(
+            1,
+            ScriptBuf::from_bytes(vec![0x51, 0xbb]),
+        )],
     };
     let txids = vec![
         parent.compute_txid().to_byte_array(),
@@ -786,27 +786,16 @@ fn wire_parent_child_big_script_sig() -> (bitcoin::Block, Vec<[u8; 32]>, Vec<u8>
 }
 
 fn single_tx_wire_pin(value_sat: u64, script: Vec<u8>) -> rbitcoin_query::archive::CreatePin {
-    use bitcoin::absolute::LockTime;
     use bitcoin::block::{Header, Version};
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{
-        Amount, Block, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
-        TxMerkleNode, TxOut, Witness,
-    };
-    let tx = Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(value_sat),
-            script_pubkey: ScriptBuf::from_bytes(script),
-        }],
-    };
+
+    use bitcoin::{Block, BlockHash, CompactTarget, OutPoint, ScriptBuf, TxMerkleNode};
+    let tx = rbitcoin_consensus::testutil::tx_v1(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            value_sat,
+            ScriptBuf::from_bytes(script),
+        )],
+    );
     let txid = tx.compute_txid().to_byte_array();
     let block = Arc::new(Block {
         header: Header {
@@ -1507,11 +1496,10 @@ fn wire_edges_match_rejects_mismatch_and_handles_coinbase_and_max_vout() {
 /// (output `v` holds `100 + v` sats) and pays one output of 1 sat. The
 /// parent's row is outside the plan, so its values come from the store.
 fn wide_parent_wire_plan(q: &Query, vouts: &[u32]) -> rbitcoin_query::ArchiveWritePlan {
-    use bitcoin::absolute::LockTime;
     use bitcoin::block::{Header, Version};
     use bitcoin::hashes::Hash;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Block, BlockHash, CompactTarget, Transaction, TxMerkleNode, Txid};
+
+    use bitcoin::{Block, BlockHash, CompactTarget, TxMerkleNode, Txid};
     use rbitcoin_query::{ArchiveWritePlan, CreatePinInner, SpendEdge};
 
     let parent_txid = [0x77u8; 32];
@@ -1536,17 +1524,15 @@ fn wide_parent_wire_plan(q: &Query, vouts: &[u32]) -> rbitcoin_query::ArchiveWri
             true,
         )
         .unwrap()[0];
-    let tx = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vouts
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vouts
             .iter()
             .map(|&v| {
                 rbitcoin_consensus::testutil::tx_in_max(Txid::from_byte_array(parent_txid), v)
             })
             .collect(),
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    };
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let txid = tx.compute_txid().to_byte_array();
     let block = Arc::new(Block {
         header: Header {

@@ -1,6 +1,5 @@
 //! Transaction finality and BIP68 sequence locks.
-use bitcoin::script::ScriptBuf;
-use bitcoin::{Transaction, Witness};
+use bitcoin::Transaction;
 
 use bitcoin::absolute::LockTime;
 use rbitcoin_consensus::block::{
@@ -8,18 +7,16 @@ use rbitcoin_consensus::block::{
     LOCKTIME_THRESHOLD, SEQUENCE_LOCKTIME_TYPE_FLAG,
 };
 
-use bitcoin::{OutPoint, Sequence, TxIn};
+use bitcoin::{OutPoint, Sequence};
 
 fn bare_tx(version: i32, lock_time: LockTime, sequence: Sequence) -> Transaction {
     Transaction {
         version: bitcoin::transaction::Version(version),
         lock_time,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
+        input: vec![rbitcoin_consensus::testutil::tx_in_out(
+            OutPoint::null(),
             sequence,
-            witness: Witness::new(),
-        }],
+        )],
         output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     }
 }

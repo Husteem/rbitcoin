@@ -38,12 +38,10 @@ const FLAG_ZERO_TX: [u8; 10] = [2, 0, 0, 0, 0x00, 0x00, 7, 0, 0, 0];
 #[test]
 fn block_wire_walk_agrees_with_decode() {
     use bitcoin::consensus::encode::serialize;
-    let zero_in = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    };
+    let zero_in = rbitcoin_consensus::testutil::tx_v2(
+        vec![],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     // Segwit with one empty and one non-empty witness decodes; rewriting
     // the non-empty stack count to 0 hits the all-empty refusal.
     let mut mixed = p2wpkh_like();

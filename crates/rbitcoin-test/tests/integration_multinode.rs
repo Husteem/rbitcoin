@@ -2956,11 +2956,8 @@ async fn pin_blocksonly_electrum_esplora_broadcast(
     electrum_addr: SocketAddr,
     esplora_addr: SocketAddr,
 ) {
-    use bitcoin::absolute::LockTime;
     use bitcoin::consensus::encode::serialize_hex;
 
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::Transaction;
     use serde_json::json;
 
     let junk = electrum_rpc(
@@ -2979,15 +2976,13 @@ async fn pin_blocksonly_electrum_esplora_broadcast(
         "non-hex electrum broadcast: {junk}"
     );
 
-    let miss = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+    let miss = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
             bitcoin::Txid::from_byte_array([0x11; 32]),
             0,
         )],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    };
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let miss_hex = serialize_hex(&miss);
     let bad = electrum_rpc(
         electrum_addr,
@@ -3023,25 +3018,16 @@ async fn pin_blocksonly_seeder_tx_disconnects(
     rpc_addr: SocketAddr,
     seed_peers: &rbitcoin_net::PeerHub,
 ) {
-    use bitcoin::absolute::LockTime;
     use bitcoin::p2p::message::NetworkMessage;
-    use bitcoin::script::ScriptBuf;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{OutPoint, Sequence, Transaction, TxIn, Witness};
+
+    use bitcoin::OutPoint;
     use serde_json::json;
     use std::time::Instant;
 
-    let dummy = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    };
+    let dummy = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     // The node redials its `--connect` peer, so wait for these sessions to
     // end rather than for getpeerinfo to be empty.
     let before = jsonrpc(rpc_addr, "getpeerinfo", json!([])).await;

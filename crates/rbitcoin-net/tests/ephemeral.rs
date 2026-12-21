@@ -13,12 +13,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bitcoin::absolute::LockTime;
 use rbitcoin_net::v2::read_v2_frame;
 
-use bitcoin::transaction::Version as TxVersion;
-use bitcoin::{Amount, TxOut};
-use bitcoin::{ScriptBuf, Sequence, TxIn, Witness};
+use bitcoin::ScriptBuf;
 use std::net::{IpAddr, Ipv4Addr};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -50,20 +47,12 @@ async fn stop_task<T>(handle: tokio::task::JoinHandle<T>) {
 }
 
 fn dummy_tx() -> Transaction {
-    Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: bitcoin::OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50),
-            script_pubkey: ScriptBuf::new(),
-        }],
-    }
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(
+            bitcoin::OutPoint::null(),
+        )],
+        vec![rbitcoin_consensus::testutil::tx_out(50, ScriptBuf::new())],
+    )
 }
 
 async fn socks_userpass(s: &mut TcpStream) -> Vec<u8> {
@@ -661,16 +650,11 @@ async fn ephemeral_broadcast() {
 
     // More local txs than the loop can send while one send is stuck. One
     // block fans a mature coinbase out to a coin per tx.
-    let spend = |prev: OutPoint, sats: u64| Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: prev,
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(sats)],
+    let spend = |prev: OutPoint, sats: u64| {
+        rbitcoin_consensus::testutil::tx_v2(
+            vec![rbitcoin_consensus::testutil::tx_in_out_rbf(prev)],
+            vec![rbitcoin_consensus::testutil::op_true_out(sats)],
+        )
     };
     // Past 32 queued behind the stuck send is what lagged the old kick
     // channel; each extra tx is one more SOCKS and BIP324 handshake.
@@ -898,12 +882,10 @@ async fn ephemeral_broadcast() {
         .unwrap()
         .txdata[0]
         .compute_txid();
-    let local = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(cb, 0)],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(49_9999_0000)],
-    };
+    let local = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(cb, 0)],
+        vec![rbitcoin_consensus::testutil::op_true_out(49_9999_0000)],
+    );
     let no_targets = mp.isolated_laps().no_targets;
     mp.accept_tx_from_async(local.clone(), rbitcoin_net::TxOrigin::Local)
         .await

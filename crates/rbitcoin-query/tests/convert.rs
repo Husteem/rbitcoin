@@ -1,9 +1,6 @@
-use bitcoin::absolute::LockTime;
 use bitcoin::block::Header;
 use bitcoin::block::Version;
 use bitcoin::hashes::Hash;
-use bitcoin::transaction::Version as TxVersion;
-use bitcoin::Transaction;
 use bitcoin::{BlockHash, CompactTarget, TxMerkleNode};
 use rbitcoin_primitives::Fk;
 use rbitcoin_query::convert::*;
@@ -33,15 +30,13 @@ fn header_to_record_stores_caller_hash() {
 /// claims to spend — a stale/mismatched edge is Corrupt, not encoded.
 #[test]
 fn input_encode_rejects_edge_wire_prevout_mismatch() {
-    let tx = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_max(
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_max(
             bitcoin::Txid::from_byte_array([1; 32]),
             3,
         )],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    };
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let edge = |prev_txid: [u8; 32], vout: u32| rbitcoin_query::SpendEdge {
         prev_txid,
         vout,

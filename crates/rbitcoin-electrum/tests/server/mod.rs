@@ -437,8 +437,8 @@ async fn torn_key_read_answers_rebuilding_and_latches_for_every_script() {
 #[tokio::test]
 async fn tcp_unsub_fees_package_and_shutdown() {
     use bitcoin::consensus::encode::serialize;
-    use bitcoin::transaction::Version;
-    use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, Witness};
+
+    use bitcoin::OutPoint;
     use std::sync::atomic::AtomicU8;
 
     let state = Arc::new(AtomicU8::new(LISTEN_DOWN));
@@ -498,17 +498,10 @@ async fn tcp_unsub_fees_package_and_shutdown() {
         json!(false)
     );
 
-    let tx = Transaction {
-        version: Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1_000)],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::op_true_out(1_000)],
+    );
     let hex = rbitcoin_primitives::hex_encode(serialize(&tx));
     let members: Vec<_> = (0..26).map(|_| json!(hex.clone())).collect();
     let err = electrum_tcp_call(
@@ -2713,24 +2706,15 @@ fn pad_funded_outpoint(q: &Query) -> bitcoin::OutPoint {
 
 /// A pool tx spending `op` into one `sat` output paying `OP_2`.
 fn pad_spend(op: bitcoin::OutPoint, sat: u64) -> bitcoin::Transaction {
-    use bitcoin::absolute::LockTime;
     use bitcoin::script::ScriptBuf;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, Sequence, Transaction, TxIn, TxOut, Witness};
-    Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: op,
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(sat),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x52]),
-        }],
-    }
+
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(op)],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            sat,
+            ScriptBuf::from_bytes(vec![0x52]),
+        )],
+    )
 }
 
 /// `blockchain.outpoint.get_status` answers the Electrum 1.7 status. A pool
@@ -5606,23 +5590,13 @@ async fn stalled_scripthash_push_ends_the_connection() {
     }
     stall.store(true, std::sync::atomic::Ordering::SeqCst);
 
-    let tx = bitcoin::Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![bitcoin::TxIn {
-            previous_output: bitcoin::OutPoint {
-                txid: cbs[0],
-                vout: 0,
-            },
-            script_sig: bitcoin::ScriptBuf::new(),
-            sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: bitcoin::Witness::new(),
-        }],
-        output: vec![bitcoin::TxOut {
-            value: bitcoin::Amount::from_sat(50_0000_0000 - 10_000),
-            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(cbs[0], 0)],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            50_0000_0000 - 10_000,
+            bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        )],
+    );
     hub.admit(&tx)
         .expect("mempool spend of the subscribed script");
     let joined = tokio::time::timeout(std::time::Duration::from_secs(2), task)
@@ -5685,10 +5659,10 @@ fn assert_verbose_tx_fields() {
             sequence: bitcoin::Sequence::MAX,
             witness,
         }],
-        output: vec![bitcoin::TxOut {
-            value: bitcoin::Amount::from_sat(50),
-            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(
+            50,
+            bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        )],
     };
     let tx = sample_tx(
         bitcoin::transaction::Version::TWO,

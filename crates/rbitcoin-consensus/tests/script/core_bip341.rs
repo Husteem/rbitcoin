@@ -39,10 +39,10 @@ fn utxos_spent(v: &Value) -> Result<Vec<TxOut>, String> {
             .get("amountSats")
             .and_then(Value::as_i64)
             .ok_or("amountSats")? as u64;
-        out.push(TxOut {
-            value: Amount::from_sat(sats),
-            script_pubkey: ScriptBuf::from_bytes(spk),
-        });
+        out.push(rbitcoin_consensus::testutil::tx_out(
+            sats,
+            ScriptBuf::from_bytes(spk),
+        ));
     }
     Ok(out)
 }
@@ -87,10 +87,7 @@ fn collect_leaves(node: &Value, out: &mut Vec<(usize, Vec<u8>, u8)>) -> Result<(
 fn unknown_leaf_spend(spk_hex: &str, script: &[u8], control_hex: &str) -> Result<(), String> {
     let spk = decode_hex(spk_hex)?;
     let control = decode_hex(control_hex)?;
-    let prevout = TxOut {
-        value: Amount::from_sat(50_000),
-        script_pubkey: ScriptBuf::from_bytes(spk),
-    };
+    let prevout = rbitcoin_consensus::testutil::tx_out(50_000, ScriptBuf::from_bytes(spk));
     let tx = Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: LockTime::ZERO,

@@ -1,7 +1,5 @@
-use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
-use bitcoin::transaction::Version as TxVersion;
-use bitcoin::{Block, CompactTarget, Transaction, TxMerkleNode, Txid};
+use bitcoin::{Block, CompactTarget, TxMerkleNode, Txid};
 use rbitcoin_consensus::{ChainParams, ConsensusError, Milestone};
 use rbitcoin_primitives::Height;
 use rbitcoin_query::confirm_run::lookup::*;
@@ -26,15 +24,13 @@ fn spend_block(prev: [u8; 32]) -> Block {
             bits: CompactTarget::from_consensus(0x207f_ffff),
             nonce: 0,
         },
-        txdata: vec![Transaction {
-            version: TxVersion::ONE,
-            lock_time: LockTime::ZERO,
-            input: vec![rbitcoin_consensus::testutil::tx_in_max(
+        txdata: vec![rbitcoin_consensus::testutil::tx_v1(
+            vec![rbitcoin_consensus::testutil::tx_in_max(
                 Txid::from_byte_array(prev),
                 0,
             )],
-            output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-        }],
+            vec![rbitcoin_consensus::testutil::op_true_out(1)],
+        )],
     }
 }
 

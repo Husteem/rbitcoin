@@ -17,10 +17,7 @@ impl LifeChain {
         let mut id = [0xc0; 32];
         id[..4].copy_from_slice(&self.funded.to_le_bytes());
         let op = out(Txid::from_byte_array(id), 0);
-        let txout = TxOut {
-            value: Amount::from_sat(value),
-            script_pubkey,
-        };
+        let txout = rbitcoin_consensus::testutil::tx_out(value, script_pubkey);
         self.unspent.insert(op, coin(txout));
         op
     }
@@ -781,10 +778,7 @@ fn bip54_refuses_what_no_block_can_hold() {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(90_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51; 2]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(90_000, ScriptBuf::from_bytes(vec![0x51; 2]))],
         ..small.clone()
     };
     assert_eq!(coinbase.base_size(), 64);

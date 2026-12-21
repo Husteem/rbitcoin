@@ -3,9 +3,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
-use bitcoin::transaction::Version as TxVersion;
 use bitcoin::{Amount, Block, BlockHash, Transaction, TxOut, Txid};
 use rbitcoin_consensus::{ChainParams, ConsensusError, Milestone};
 use rbitcoin_primitives::Height;
@@ -586,12 +584,10 @@ fn pay_many(prev: Txid, n: u32, each: Amount) -> Transaction {
             script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
         })
         .collect();
-    Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_max(prev, 0)],
-        output: outputs,
-    }
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_max(prev, 0)],
+        outputs,
+    )
 }
 
 fn spend_vout(prev: Txid, vout: u32, val: Amount) -> Transaction {
@@ -1167,17 +1163,15 @@ fn a_dense_page_folds_into_a_sparse_spent_body_and_reopens() {
     let (off, _) = q.store().tx_spent_range(a_fk).unwrap();
     let page = off.div_ceil(4096) * 4096;
     let vout = |k: u64| ((page - off) / 8 + k) as u32;
-    let spend_many = |ks: std::ops::Range<u64>| Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: ks
-            .clone()
-            .map(|k| rbitcoin_consensus::testutil::tx_in_max(a_txid, vout(k)))
-            .collect(),
-        output: vec![TxOut {
-            value: Amount::from_sat(each.to_sat() * (ks.end - ks.start) - 10_000),
-            script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
-        }],
+    let spend_many = |ks: std::ops::Range<u64>| {
+        rbitcoin_consensus::testutil::tx_v2(
+            ks.clone()
+                .map(|k| rbitcoin_consensus::testutil::tx_in_max(a_txid, vout(k)))
+                .collect(),
+            vec![rbitcoin_consensus::testutil::op_true_out(
+                each.to_sat() * (ks.end - ks.start) - 10_000,
+            )],
+        )
     };
     let b = spend_many(0..300);
     let b_txid = b.compute_txid();

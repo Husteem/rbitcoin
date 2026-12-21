@@ -1,7 +1,5 @@
-use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
-use bitcoin::transaction::Version;
-use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+use bitcoin::{ScriptBuf, Transaction, Txid};
 use rbitcoin_mempool::graph::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,43 +9,36 @@ fn txid_n(n: u8) -> Txid {
 
 fn make_tx(spend: Option<(Txid, u32)>, n_out: u32, seed: u8) -> Transaction {
     let prev = spend.unwrap_or_else(|| (txid_n(0xee), 0));
-    Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(prev.0, prev.1)],
-        output: (0..n_out)
-            .map(|i| TxOut {
-                value: Amount::from_sat(1000 + u64::from(i) + u64::from(seed)),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51, seed, i as u8]),
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(prev.0, prev.1)],
+        (0..n_out)
+            .map(|i| {
+                rbitcoin_consensus::testutil::tx_out(
+                    1000 + u64::from(i) + u64::from(seed),
+                    ScriptBuf::from_bytes(vec![0x51, seed, i as u8]),
+                )
             })
             .collect(),
-    }
+    )
 }
 
 fn spend_all(prevouts: &[(Txid, u32)], n_out: u32, seed: u8) -> Transaction {
     let mut tx = make_tx(None, n_out, seed);
     tx.input = prevouts
         .iter()
-        .map(|&(txid, vout)| TxIn {
-            previous_output: OutPoint { txid, vout },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        })
+        .map(|&(txid, vout)| rbitcoin_consensus::testutil::tx_in_rbf(txid, vout))
         .collect();
     tx
 }
 
 fn spend_op(seed: [u8; 32], _inv: u64, outv: u64) -> Transaction {
-    Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
             Txid::from_byte_array(seed),
             0,
         )],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(outv)],
-    }
+        vec![rbitcoin_consensus::testutil::op_true_out(outv)],
+    )
 }
 
 fn entry_for(tx: &Transaction, fee: u64, slot: u32) -> TxEntry {

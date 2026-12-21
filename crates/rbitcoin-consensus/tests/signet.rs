@@ -346,14 +346,14 @@ fn modified_merkle_and_witness_commitment_index() {
         cb.compute_txid().to_byte_array()
     );
 
-    let dummy = |n: u8| Transaction {
-        version: bitcoin::transaction::Version::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_max(
-            bitcoin::Txid::from_byte_array([n; 32]),
-            0,
-        )],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    let dummy = |n: u8| {
+        rbitcoin_consensus::testutil::tx_v1(
+            vec![rbitcoin_consensus::testutil::tx_in_max(
+                bitcoin::Txid::from_byte_array([n; 32]),
+                0,
+            )],
+            vec![rbitcoin_consensus::testutil::op_true_out(1)],
+        )
     };
     let multi = Block {
         header: block.header,
@@ -410,12 +410,10 @@ fn challenge_pair(spk: ScriptBuf) -> (Transaction, Transaction) {
     let to_spend = Transaction {
         version: bitcoin::transaction::Version::non_standard(0),
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ZERO,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_out(
+            OutPoint::null(),
+            Sequence::ZERO,
+        )],
         output: vec![TxOut {
             value: Amount::ZERO,
             script_pubkey: spk,
@@ -425,12 +423,7 @@ fn challenge_pair(spk: ScriptBuf) -> (Transaction, Transaction) {
     let to_sign = Transaction {
         version: bitcoin::transaction::Version::non_standard(0),
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint { txid, vout: 0 },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ZERO,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in(txid, 0, Sequence::ZERO)],
         output: vec![TxOut {
             value: Amount::ZERO,
             script_pubkey: ScriptBuf::from_bytes(vec![0x6a]),

@@ -7,21 +7,18 @@ use rbitcoin_consensus::script::crypto;
 use rbitcoin_consensus::script::interpreter::{self};
 use rbitcoin_consensus::script::nested::*;
 
-use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
 use bitcoin::script::ScriptBuf;
-use bitcoin::{Amount, TxOut, Witness};
+use bitcoin::{Amount, Witness};
 
 fn dummy_tx() -> Transaction {
-    Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_max(
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_max(
             bitcoin::Txid::from_byte_array([1; 32]),
             0,
         )],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    }
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    )
 }
 
 fn p2sh_spk(redeem: &[u8]) -> ScriptBuf {
@@ -35,10 +32,7 @@ fn p2sh_spk(redeem: &[u8]) -> ScriptBuf {
 fn job_for(tx: Transaction, spk: ScriptBuf, witness_active: bool) -> ScriptCheckJob {
     {
         let txid = [0u8; 32];
-        let prevouts = vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: spk,
-        }];
+        let prevouts = vec![rbitcoin_consensus::testutil::tx_out(1, spk)];
         let flags = if witness_active {
             super::standard_flags()
         } else {
@@ -392,10 +386,7 @@ fn try_nested_error_paths() {
     // Wrong redeem hash
     let job2 = {
         let txid = [0u8; 32];
-        let prevouts = vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: p2sh_spk(&[0xff]),
-        }];
+        let prevouts = vec![rbitcoin_consensus::testutil::tx_out(1, p2sh_spk(&[0xff]))];
         let tx = tx.clone();
         let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
@@ -422,10 +413,10 @@ fn try_nested_error_paths() {
     tx3.input[0].script_sig = ScriptBuf::from_bytes(ss2);
     let job3 = {
         let txid = [0u8; 32];
-        let prevouts = vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x00]),
-        }];
+        let prevouts = vec![rbitcoin_consensus::testutil::tx_out(
+            1,
+            ScriptBuf::from_bytes(vec![0x00]),
+        )];
         let tx = tx3.clone();
         let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
@@ -442,10 +433,7 @@ fn try_nested_error_paths() {
     // wrong hash
     let job4 = {
         let txid = [0u8; 32];
-        let prevouts = vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: p2sh_spk(&[0x01]),
-        }];
+        let prevouts = vec![rbitcoin_consensus::testutil::tx_out(1, p2sh_spk(&[0x01]))];
         let tx = tx3.clone();
         let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
@@ -465,10 +453,7 @@ fn try_nested_error_paths() {
     tx5.input[0].script_sig = ScriptBuf::from_bytes(vec![0x01, 0xaa, 0x01, 0xbb]);
     let job5 = {
         let txid = [0u8; 32];
-        let prevouts = vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: p2sh_spk(&[0xaa]),
-        }];
+        let prevouts = vec![rbitcoin_consensus::testutil::tx_out(1, p2sh_spk(&[0xaa]))];
         let tx = tx5.clone();
         let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
@@ -487,10 +472,7 @@ fn try_nested_error_paths() {
     tx_empty.input[0].script_sig = ScriptBuf::new();
     let job_e = {
         let txid = [0u8; 32];
-        let prevouts = vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: p2sh_spk(&[0x51]),
-        }];
+        let prevouts = vec![rbitcoin_consensus::testutil::tx_out(1, p2sh_spk(&[0x51]))];
         let tx = tx_empty.clone();
         let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
@@ -501,10 +483,7 @@ fn try_nested_error_paths() {
     tx_leg.input[0].script_sig = ScriptBuf::from_bytes(vec![0x01, 0x51]);
     let job_h = {
         let txid = [0u8; 32];
-        let prevouts = vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: p2sh_spk(&[0xff]),
-        }];
+        let prevouts = vec![rbitcoin_consensus::testutil::tx_out(1, p2sh_spk(&[0xff]))];
         let tx = tx_leg.clone();
         let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
@@ -526,10 +505,10 @@ fn try_nested_matching_hash_enters_witness_verify() {
     tx.input[0].script_sig = ScriptBuf::from_bytes(ss);
     let job = {
         let txid = [0u8; 32];
-        let prevouts = vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: p2sh_spk(&redeem_wsh),
-        }];
+        let prevouts = vec![rbitcoin_consensus::testutil::tx_out(
+            1,
+            p2sh_spk(&redeem_wsh),
+        )];
         let tx = tx.clone();
         let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
@@ -558,10 +537,10 @@ fn try_nested_matching_hash_enters_witness_verify() {
         Witness::from_slice(&[&[0x30, 0x06, 0x02, 0x01, 0x01, 0x01][..], &[0x02; 33][..]]);
     let job2 = {
         let txid = [0u8; 32];
-        let prevouts = vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: p2sh_spk(&redeem_wpkh),
-        }];
+        let prevouts = vec![rbitcoin_consensus::testutil::tx_out(
+            1,
+            p2sh_spk(&redeem_wpkh),
+        )];
         let tx = tx2.clone();
         let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
@@ -587,10 +566,7 @@ fn try_nested_matching_hash_enters_witness_verify() {
     tx3.input[0].script_sig = ScriptBuf::from_bytes(ss3);
     let job3 = {
         let txid = [0u8; 32];
-        let prevouts = vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: p2sh_spk(&redeem),
-        }];
+        let prevouts = vec![rbitcoin_consensus::testutil::tx_out(1, p2sh_spk(&redeem))];
         let tx = tx3.clone();
         let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
