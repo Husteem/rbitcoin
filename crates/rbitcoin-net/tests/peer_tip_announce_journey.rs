@@ -26,13 +26,9 @@ fn tip_announce_pad() -> &'static TipAnnouncePad {
         hub.query.flush().expect("flush tip-announce pad");
         let store = rbitcoin_query::testutil::TempDir::labeled("tip-announce-pad")
             .expect("tip pad");
-        copy_store_tree(built.path(), store.path());
+        rbitcoin_store::testutil::copy_store_tree(built.path(), store.path());
         TipAnnouncePad { store }
     })
-}
-
-fn copy_store_tree(src: &std::path::Path, dst: &std::path::Path) {
-    rbitcoin_store::testutil::copy_store_tree(src, dst);
 }
 
 fn open_tip_announce_hub(
@@ -40,7 +36,7 @@ fn open_tip_announce_hub(
 ) -> (rbitcoin_query::testutil::TempDir, rbitcoin_net::chain::ChainHub) {
     let src = tip_announce_pad();
     let dir = rbitcoin_query::testutil::TempDir::labeled(label).expect("tip copy");
-    copy_store_tree(src.store.path(), dir.path());
+    rbitcoin_store::testutil::copy_store_tree(src.store.path(), dir.path());
     let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).expect("open tip copy");
     let hub = rbitcoin_net::chain::ChainHub::new(
         q,

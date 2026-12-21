@@ -28,19 +28,6 @@ struct MatureSpendSeed {
     tip_time: u32,
 }
 
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for ent in std::fs::read_dir(from).unwrap() {
-        let ent = ent.unwrap();
-        let dest = to.join(ent.file_name());
-        if ent.file_type().unwrap().is_dir() {
-            copy_dir(&ent.path(), &dest);
-        } else {
-            std::fs::copy(ent.path(), &dest).unwrap();
-        }
-    }
-}
-
 fn connect_next(
     q: &Query,
     params: &ChainParams,
@@ -158,7 +145,7 @@ fn open_mature_chain(
 ) {
     let seed = mature_spend_seed();
     let dir = rbitcoin_query::testutil::TempDir::labeled(label).unwrap();
-    copy_dir(seed._dir.path(), dir.path());
+    rbitcoin_store::testutil::copy_store_tree(seed._dir.path(), dir.path());
     let q = Query::open_or_create_tiny(dir.path()).unwrap();
     if spend_index {
         q.set_spend_index(true);
@@ -1532,7 +1519,7 @@ fn restore_delta_and_assert_replayed_respend(
     let ms = Milestone::NONE;
     let delta = store.join(rbitcoin_store::spend_delta::SPEND_DELTA_DIR);
     std::fs::remove_dir_all(&delta).unwrap();
-    copy_dir(snap, &delta);
+    rbitcoin_store::testutil::copy_store_tree(snap, &delta);
     let q = reopen_spend_query(store);
     let replayed = rbitcoin_query::replay_spend_annotations(&q).unwrap();
     assert!(replayed >= 1, "{}, replayed {replayed}", msgs.0);
@@ -1578,7 +1565,7 @@ fn stale_delta_behind_the_marker_rejects_the_respend() {
     q.store().checkpoint_spend_through(h1).unwrap();
     let store = q.store().path().to_path_buf();
     let snap = dir.path().join("delta-h1");
-    copy_dir(
+    rbitcoin_store::testutil::copy_store_tree(
         &store.join(rbitcoin_store::spend_delta::SPEND_DELTA_DIR),
         &snap,
     );
@@ -1667,7 +1654,7 @@ fn reorg_below_the_ring_replays_the_replacement_spend() {
 
     let store = q.store().path().to_path_buf();
     let snap = dir.path().join("delta-after-disconnect");
-    copy_dir(
+    rbitcoin_store::testutil::copy_store_tree(
         &store.join(rbitcoin_store::spend_delta::SPEND_DELTA_DIR),
         &snap,
     );

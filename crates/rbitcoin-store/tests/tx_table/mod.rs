@@ -36,7 +36,7 @@ fn spent_field_flush_and_missing_peer_stems() {
         (Fk(0x11_22_33), 0x0102)
     );
 
-    let (dir, t) = tx_tiny("flush-pending");
+    let (_dir, t) = tx_tiny("flush-pending");
     t.txids.append_batch(0, &[[9u8; 32]]).unwrap();
     t.input
         .append(&[vec![rbitcoin_store::input::InputEdge::coinbase()]])
@@ -44,7 +44,6 @@ fn spent_field_flush_and_missing_peer_stems() {
     assert!(t.txids.pending_sync() && t.txstat.pending_sync() && t.input.pending_sync());
     t.flush().unwrap();
     assert!(!t.txids.pending_sync() && !t.txstat.pending_sync() && !t.input.pending_sync());
-    let _ = std::fs::remove_dir_all(&dir);
 
     let dir = tempfile_dir("missing-stems");
     {
@@ -61,20 +60,10 @@ fn spent_field_flush_and_missing_peer_stems() {
         format!("{err}").contains("missing seqsigwit/spent"),
         "{err}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn tempfile_dir(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-tx-{name}-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn tempfile_dir(name: &str) -> rbitcoin_store::testutil::TempDir {
+    rbitcoin_store::testutil::TempDir::labeled(name).unwrap()
 }
 
 fn tiny_layout() -> HeadLayout {
@@ -85,7 +74,7 @@ fn create_tiny(dir: &Path) -> TxTable {
     TxTable::create_with_head_layout(dir, tiny_layout()).unwrap()
 }
 
-fn tx_tiny(name: &str) -> (std::path::PathBuf, TxTable) {
+fn tx_tiny(name: &str) -> (rbitcoin_store::testutil::TempDir, TxTable) {
     let dir = tempfile_dir(name);
     let t = create_tiny(&dir);
     (dir, t)
@@ -184,7 +173,7 @@ fn decode_input_run(buf: &[u8], count: u32) -> Result<Vec<InputRecord>, StoreErr
 #[test]
 fn put_full_batch_pins_txstat_range_outs_and_prevouts() {
     // 1. put_full_batch_from_pins roundtrips loc + full output values/scripts.
-    let (dir, t) = tx_tiny("from-pins");
+    let (_dir, t) = tx_tiny("from-pins");
     let tx = tx_rec([3u8; 32], 1, 1);
     let ins = vec![InputRecord::coinbase(u32::MAX, vec![0x01], vec![])];
     let outs = vec![OutputRecord::unspent(7, vec![0x51])];
@@ -201,7 +190,6 @@ fn put_full_batch_pins_txstat_range_outs_and_prevouts() {
         ([3u8; 32], 1, 1, 1)
     );
     assert_eq!((gouts[0].value, &gouts[0].script), (7, &vec![0x51]));
-    let _ = std::fs::remove_dir_all(&dir);
 
     // 2. put_full_batch_indexed writes unstamped txstat + input n_in across reopen.
     let (dir, t) = tx_tiny("txstat-append");
@@ -226,10 +214,9 @@ fn put_full_batch_pins_txstat_range_outs_and_prevouts() {
         rbitcoin_store::txstat::CellParse::Unstamped
     );
     assert_eq!(t2.input.n_in(Fk(1)).unwrap(), Some(1));
-    let _ = std::fs::remove_dir_all(&dir);
 
     // 3. range_outs leave n_in unstamped; prevouts still read without full txout body.
-    let (dir, t) = tx_tiny("range-and-prevouts");
+    let (_dir, t) = tx_tiny("range-and-prevouts");
     let (tx, ins, outs) = two_input_item();
     let txid = tx.txid;
     let fk = t.put_full_batch_indexed(&[(tx, ins, outs)], true).unwrap()[0];
@@ -259,7 +246,6 @@ fn put_full_batch_pins_txstat_range_outs_and_prevouts() {
             },
         ]
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn two_input_item() -> (TxRecord, Vec<InputRecord>, Vec<OutputRecord>) {
@@ -283,7 +269,7 @@ fn two_input_item() -> (TxRecord, Vec<InputRecord>, Vec<OutputRecord>) {
 
 #[test]
 fn new_create_txout_meta_omits_n_in() {
-    let (dir, t) = tx_tiny("txout-omit-nin");
+    let (_dir, t) = tx_tiny("txout-omit-nin");
     let tx = tx_rec([4u8; 32], 1, 1);
     let ins = vec![InputRecord::coinbase(u32::MAX, vec![0x01], vec![])];
     let outs = vec![OutputRecord::unspent(7, vec![0x51])];
@@ -312,7 +298,6 @@ fn new_create_txout_meta_omits_n_in() {
     let (old, on) = decode_body_meta_v17(&leftover).unwrap();
     assert_eq!(on, 2);
     assert_eq!(old.input_count, 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -328,7 +313,6 @@ fn reopen_without_inputs_refuses_new_seqsigwit() {
         Err(e) => panic!("open without inputs: {e}"),
         Ok(_) => panic!("open without inputs recovered a new seqsigwit"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 
     // New-layout tail: one stamped create, one missing. That create is not
     // stamped n_in = 0. Class A truncates to the stamped input count.
@@ -361,7 +345,6 @@ fn reopen_without_inputs_refuses_new_seqsigwit() {
         t2.input.edges(Fk(2)).is_err(),
         "the edgeless create is not left unstamped"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -406,7 +389,6 @@ fn input_n_in_scans_both_prevouts() {
         t.get_meta_and_prevouts(fk),
         Err(StoreError::NotFound)
     ));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn coinbase_batch(n: u8) -> Vec<(TxRecord, Vec<InputRecord>, Vec<OutputRecord>)> {
@@ -476,7 +458,6 @@ fn pruned_open_short_checkpoint_and_witness_locator_truncation() {
         ),
         (1023, 1023, 1023, 1023)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 
     // 2. Header-first witness cut (locator len 0) keeps creates.
     let (dir, t) = tx_tiny("prune-header-first-cut");
@@ -499,7 +480,6 @@ fn pruned_open_short_checkpoint_and_witness_locator_truncation() {
         ),
         (1100, 1100, 1100, 0)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 
     // 3. Short witness locator drops the tail.
     let (dir, t) = tx_tiny("prune-short-loc");
@@ -511,7 +491,6 @@ fn pruned_open_short_checkpoint_and_witness_locator_truncation() {
     write_prune_sidecar(&dir);
     let t = TxTable::open_tiny(&dir).unwrap();
     assert_eq!((t.count(), t.txids.count()), (2, 2));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Pruned open keeps creates when the witness stem is header-only, keeps the
@@ -531,7 +510,6 @@ fn pruned_open_header_stem_and_short_input_prefixes() {
     let t = TxTable::open_tiny(&dir).unwrap();
     assert_eq!((t.count(), t.input.count()), (2, 2));
     assert!(t.prune_seqsigwit_mode());
-    let _ = std::fs::remove_dir_all(&dir);
 
     // 2. Short input after witness cut keeps the input prefix.
     let (dir, t) = tx_tiny("prune-open-short-input");
@@ -545,7 +523,6 @@ fn pruned_open_header_stem_and_short_input_prefixes() {
     write_prune_sidecar(&dir);
     let t = TxTable::open_tiny(&dir).unwrap();
     assert_eq!((t.count(), t.txids.count(), t.input.count()), (2, 2, 2));
-    let _ = std::fs::remove_dir_all(&dir);
 
     // 3. Positive short witness locator with short input truncates to input count.
     let (dir, t) = tx_tiny("prune-open-positive-short");
@@ -558,12 +535,11 @@ fn pruned_open_header_stem_and_short_input_prefixes() {
     write_prune_sidecar(&dir);
     let t = TxTable::open_tiny(&dir).unwrap();
     assert_eq!((t.count(), t.input.count()), (0, 0));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn pending_head_resolve_before_drain() {
-    let (dir, t) = tx_tiny("pending-hit");
+    let (_dir, t) = tx_tiny("pending-hit");
     let mut txid = [0u8; 32];
     txid[0] = 0x51;
     let rec = tx_rec(txid, 0, 0);
@@ -582,7 +558,6 @@ fn pending_head_resolve_before_drain() {
     assert_eq!(t.head_drain_pending().unwrap(), 1);
     assert_eq!(t.pending_head_len(), 0);
     assert_eq!(t.probe_body_match_fk(&txid).unwrap(), Some(fks[0]));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -631,7 +606,6 @@ fn pending_head_same_page_drains_one_write() {
             "reopen must show each same-page key"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -653,7 +627,6 @@ fn pending_head_reopen_backfills_lagging_head() {
         Some(Fk(1)),
         "open must backfill head from Class A"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Simulate crash after body/idx publish, before `txid.body` catch-up:
@@ -707,7 +680,6 @@ fn open_repairs_body_leading_txid_count() {
     t2.put_full_batch_indexed(&[(tx, Vec::new(), outs)], true)
         .unwrap();
     assert_eq!(t2.count(), 4);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -972,7 +944,6 @@ fn reopen_backfills_legacy_seqsigwit_as_spans() {
             vout: 1
         }]
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A legacy store: two creates whose prevouts sit inline in seqsigwit, and
@@ -1059,7 +1030,6 @@ fn reopen_resumes_partial_legacy_input_backfill() {
         !t2.input.pending_sync(),
         "backfill must sync before open returns"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The backfill syncs its rows before it publishes a length. A failed sync
@@ -1079,7 +1049,6 @@ fn a_failed_backfill_sync_leaves_the_durable_input_count() {
         "a backfilled length moved before its rows synced"
     );
     drop(t);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The prune sidecar is on, and the witness stem still holds the legacy
@@ -1149,7 +1118,6 @@ fn pruned_open_resumes_a_partial_legacy_input_backfill() {
             vout: 0
         }]
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A resumed input backfill starts at the creates already backfilled, so
@@ -1226,7 +1194,6 @@ fn input_backfill_resume_starts_at_backfilled_count() {
     let fin = finished_stages();
     assert!(r.is_err(), "fk 2's record is garbage");
     assert_eq!(fin, [("input backfill", 1, 2)]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1442,7 +1409,6 @@ fn body_txid_range_matches_serial() {
     for (j, id) in (38..=40).enumerate() {
         assert_eq!(tail[j], t.body_txid(Fk(id)).unwrap());
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Fat packed body: sidefile identity matches without reading full payload.
@@ -1477,7 +1443,6 @@ fn body_txid_thin_prefix_matches_fat_packed_body() {
     let (_off, len) = t.seqsigwit_range(fk).unwrap();
     assert!(len > 50_000, "seqsigwit should hold the fat witness");
     assert_eq!(t.probe_body_match_fk(&txid).unwrap(), Some(fk));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Bulk body_range agrees with sequential record_range.
@@ -1529,7 +1494,6 @@ fn bulk_body_range_matches_sequential() {
             assert!(!o.multi_spender);
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Shape A: multi-cand `txid.body` select + one denserels for winner (outs present).
@@ -1595,7 +1559,6 @@ fn get_fk_by_txid_batch_multi_cand_then_outs() {
     assert_eq!(outs_s[0].1.value, 33);
 
     assert!(batch.iter().any(|(id, r)| *id == [0xff; 32] && r.is_none()));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Two same-txid creates: batch resolve prefers the deepest (newest) fk.
@@ -1632,7 +1595,6 @@ fn streaming_resolve_early_exit_fewer_body_lookups() {
     assert_eq!(batch[0].1.map(|(f, _)| f), Some(fk2));
     let pair = batch[0].1.unwrap().1;
     assert!(pair.txout.1 > 0, "body range from loc on winner");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Depth-max match: foreigners + two same-txid creates; batch prefers deepest.
@@ -1692,7 +1654,6 @@ fn get_fk_by_txid_batch_depth_wins() {
             assert_eq!(h, Some(*fk));
         }
         assert!(batch.iter().any(|(t, f)| *t == [0xff; 32] && f.is_none()));
-        let _ = std::fs::remove_dir_all(&dir);
     });
 }
 
@@ -1742,7 +1703,6 @@ fn get_fk_by_txid_batch_matches_single() {
     let miss = t.get_fk_by_txid_batch(&[[0xff; 32]]).unwrap();
     assert_eq!(miss[0].1, None);
     let _ = fks;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Range denserels: known_txid + sparse need_vouts (N2.0/N2.1).
@@ -1797,12 +1757,11 @@ fn get_outs_denserels_by_range_sparse_need() {
     )
     .unwrap();
     assert_eq!(full.1.len(), 3);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn get_outs_by_range_batch_skips_extend_when_need_in_first_page() {
-    let (dir, t) = tx_tiny("range-need-first-page");
+    let (_dir, t) = tx_tiny("range-need-first-page");
     let mut txid = [0u8; 32];
     txid[0] = 0x5a;
     let n_out = 80u32;
@@ -1835,7 +1794,6 @@ fn get_outs_by_range_batch_skips_extend_when_need_in_first_page() {
         .unwrap();
     assert_eq!(all.extend_n, 0);
     assert_eq!(all.guess_full_n, 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1860,13 +1818,12 @@ fn head_primary_slot_stable_and_ordered() {
     let mut keys = [b, a];
     keys.sort_unstable_by_key(|k| t.head_primary_slot(k));
     assert!(t.head_primary_slot(&keys[0]) <= t.head_primary_slot(&keys[1]));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `head_insert_many` of a tiny-N batch round-trips get + occupied (FdOnly).
 #[test]
 fn head_insert_many_tiny_roundtrip() {
-    let (dir, t) = tx_tiny("head-insert-many-tiny");
+    let (_dir, t) = tx_tiny("head-insert-many-tiny");
     let recs: Vec<TxRecord> = (0..64u64)
         .map(|i| {
             let txid = txid_u64(i);
@@ -1886,7 +1843,6 @@ fn head_insert_many_tiny_roundtrip() {
     for (r, fk) in recs.iter().zip(fks.iter()) {
         assert_eq!(t.probe_body_match_fk(&r.txid).unwrap(), Some(*fk));
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1909,7 +1865,6 @@ fn missing_tx_head_with_no_bodies_creates_empty() {
         let t = TxTable::open_tiny(&dir).unwrap();
         assert_eq!(t.count(), 0);
         assert!(rbitcoin_store::segmented_head::head_meta_exists(&dir));
-        let _ = std::fs::remove_dir_all(&dir);
     });
 }
 
@@ -1960,7 +1915,6 @@ fn head_leading_truncated_class_a_rebuilds_on_open() {
                 "truncated fk {i}"
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
     });
 }
 
@@ -2036,7 +1990,6 @@ fn get_output_spender_metas_at_one_walk() {
         .0;
     assert_eq!(mmap, bulk);
     assert_eq!(uring, bulk);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2074,7 +2027,6 @@ fn put_spends_on_create_at_batch_patches_all_vouts() {
     assert!(!m2 && f2 == s2 && v2 == 5);
     let (m1, f1, v1) = t.get_output_spender_meta_at(off, len, 1).unwrap();
     assert!(!m1 && f1.is_null() && v1 == 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn check_input_flags_and_run_roundtrip() {
@@ -2775,7 +2727,6 @@ fn body_txid_range_edges() {
     let t = create_tiny(&dir);
     assert!(t.body_txid_range(10, 5).unwrap().is_empty());
     let _ = t.body_txid_range(1, 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Appended Class A records start 8-aligned; sidefile holds txid.
@@ -2848,12 +2799,11 @@ fn put_full_aligns_record_starts_and_txid_prefix() {
         assert_eq!(off % 8, 0);
         assert_eq!(t.body_txid(*fk).unwrap(), more[j].0.txid);
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn span_prevouts_match_per_create() {
-    let (dir, t) = tx_tiny("span-prevouts");
+    let (_dir, t) = tx_tiny("span-prevouts");
     let mut items = Vec::with_capacity(1025);
     items.push((
         tx_rec([1u8; 32], 1, 1),
@@ -2926,12 +2876,11 @@ fn span_prevouts_match_per_create() {
     assert_eq!(early.len(), 2);
     assert!(early[0].1[0].is_coinbase());
     assert_eq!(early[1].1[0].create_fk(), Fk(1));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn get_full_span_matches_per_fk_get_full() {
-    let (dir, t) = tx_tiny("span-vs-full");
+    let (_dir, t) = tx_tiny("span-vs-full");
     let mut items = Vec::new();
     for i in 0u8..3 {
         let mut txid = [0u8; 32];
@@ -2957,12 +2906,11 @@ fn get_full_span_matches_per_fk_get_full() {
         assert_eq!(got.1, one.1);
         assert_eq!(got.2, one.2);
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn pread_two_spans_parallel_matches_serial() {
-    let (dir, t) = tx_tiny("span-pair");
+    let (_dir, t) = tx_tiny("span-pair");
     let mut items = Vec::new();
     for i in 0u8..4 {
         let mut txid = [0u8; 32];
@@ -2994,7 +2942,6 @@ fn pread_two_spans_parallel_matches_serial() {
     assert_eq!(serial, parallel);
     assert!(!serial.0.is_empty());
     assert!(!serial.1.is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// BIP30 same-txid twice → duplicate fuse keys; seal must still succeed (dedup for build only).
@@ -3037,7 +2984,6 @@ fn bip30_duplicate_txid_seal_succeeds_and_resolves() {
     assert_eq!(all.len(), 2, "both BIP30 creates body-verify");
     assert_eq!(all[0], fks[1]);
     assert_eq!(all[1], fks[0]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A meta v1 head opens, gets its fingerprints written from `txid.body`, and
@@ -3077,7 +3023,6 @@ fn open_tags_a_meta_v1_head() {
         t.head.untagged_open_ranges().is_empty(),
         "meta v2 stays tagged"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Reopen mid-open-segment, then fill to seal: pre-reopen creates must not FN.
@@ -3129,7 +3074,6 @@ fn reopen_mid_segment_then_seal_no_fuse_fn() {
         let txid = txid_u64(i);
         assert_eq!(t.probe_body_match_fk(&txid).unwrap(), Some(Fk(i)), "fk={i}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Mainnet 963556 (rbitcoin-org/rbitcoin#843): two confirm writes appended
@@ -3200,7 +3144,6 @@ fn orphan_class_a_bodies_do_not_drop_head_entries_at_seal() {
     }
     let t = TxTable::open_tiny(&dir).unwrap();
     check(&t, "reopen");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Insert does not retain fuse keys; seal still membership-tests from Class A.
@@ -3228,7 +3171,6 @@ fn seal_without_retained_keys_matches_fuse_contains() {
             "fk={i} after seal without retained keys"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Fat Class A bodies must not roll `tx.head` (OA 80% is the only head cut).
@@ -3262,7 +3204,6 @@ fn fat_creates_do_not_roll_head() {
                 assert_eq!(t.probe_body_match_fk(&txid).unwrap(), Some(Fk(i)));
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
     });
 }
 
@@ -3306,7 +3247,6 @@ fn segmented_head_roll_and_lookup_via_tx_table() {
         t2.probe_body_match_fk(&txid_u64(1u64)).unwrap(),
         Some(Fk(1))
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3340,7 +3280,6 @@ fn empty_occupancy_head_open_rebuilds_mphf_not_oa_backfill() {
             assert!(!dir.join("tx.head").join("000000").is_file());
             let txid = txid_u64(65u64);
             assert_eq!(t.probe_body_match_fk(&txid).unwrap(), Some(Fk(65)));
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
@@ -3399,7 +3338,6 @@ fn rebuild_head_direct_mphf_empty_tail() {
                 let txid = txid_u64(i);
                 assert_eq!(t.probe_body_match_fk(&txid).unwrap(), Some(Fk(i)), "fk={i}");
             }
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
@@ -3443,7 +3381,6 @@ fn rebuild_head_reports_live_progress() {
         assert_eq!(t.probe_body_match_fk(&txid).unwrap(), Some(Fk(i)), "fk={i}");
     }
     drop(t);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A range that fails leaves the ranges that sealed before it counted: the
@@ -3470,7 +3407,6 @@ fn rebuild_head_failure_keeps_sealed_ranges_counted() {
     assert!(r.is_err(), "fk 65 has no txid");
     assert_eq!(fin, [("tx.head rebuild", 64, 65)]);
     drop(t);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3502,14 +3438,13 @@ fn rebuild_head_direct_mphf_bip30_newest_first() {
             assert_eq!(all.len(), 2, "both BIP30 creates");
             assert_eq!(all[0], Fk(2), "newest first {all:?}");
             assert_eq!(all[1], Fk(1));
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
 
 #[test]
 fn plan_head_rebuild_ranges_chunks_seal_bits_not_oa_load() {
-    let (dir, t) = tx_tiny("plan-seal-bits");
+    let (_dir, t) = tx_tiny("plan-seal-bits");
     let recs: Vec<TxRecord> = (0..200u64)
         .map(|i| {
             let mut txid = [0u8; 32];
@@ -3530,9 +3465,9 @@ fn plan_head_rebuild_ranges_chunks_seal_bits_not_oa_load() {
         vec![(1, 128), (129, 72)],
         "bits=7 → T=128 (knob is seal bits, not OA 80%)"
     );
-    let t6 = create_tiny_rebuild(&tempfile_dir("plan-seal-bits-6"), 6, 1);
+    let _dir6 = tempfile_dir("plan-seal-bits-6");
+    let t6 = create_tiny_rebuild(&_dir6, 6, 1);
     assert_eq!(t6.rebuild_seal_bits(), 6);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3563,7 +3498,6 @@ fn plan_head_rebuild_ranges_ignores_body_soft_span() {
                 "rebuild cuts are 2^bits only, not body span, ranges={ranges:?}"
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -3606,8 +3540,6 @@ fn rebuild_opts_parsing_per_table_and_legacy_mono_refusal() {
     );
     assert_eq!((a.rebuild_workers(), a.rebuild_seal_bits()), (3, 6));
     assert_eq!((b.rebuild_workers(), b.rebuild_seal_bits()), (4, 7));
-    let _ = std::fs::remove_dir_all(&dir_a);
-    let _ = std::fs::remove_dir_all(&dir_b);
 
     let dir = tempfile_dir("legacy-mono");
     std::fs::write(dir.join("tx.head"), b"mono").unwrap();
@@ -3618,7 +3550,6 @@ fn rebuild_opts_parsing_per_table_and_legacy_mono_refusal() {
             .expect("must refuse mono head")
     );
     assert!(s.contains("legacy") || s.contains("reindex"), "{s}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // Crash snapshot: seal worker may unlink OA / `.tmp` between readdir and copy.
@@ -3711,7 +3642,6 @@ fn open_tail_snapshot_generation_and_zero_rebuilds() {
             "generation 0 rebuilds fk={i}"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn numbered_txs(from: u64, to: u64) -> Vec<TxRecord> {
@@ -3752,8 +3682,6 @@ fn kill_in_the_first_segment_reopens_a_tail() {
     assert_eq!(t.head.sealed_segment_count(), 0, "open sealed a lost head");
     assert_finds(&t, 8, "refilled tail");
     drop(t);
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&copy);
 }
 
 /// A snapshot that runs out of space keeps the last good image, and the
@@ -3793,7 +3721,6 @@ fn full_disk_snapshot_keeps_the_old_image_and_open_still_starts() {
         "snapshot loads"
     );
     assert_finds(&t, 8, "loaded snapshot");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A tail persisted at `max_keys` with no image must refill and open.
@@ -3832,7 +3759,6 @@ fn open_rebuilds_a_full_untrusted_tail() {
         let txid = txid_u64(i);
         assert_eq!(t.probe_body_match_fk(&txid).unwrap(), Some(Fk(i)), "fk={i}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Kill mid-seal: meta still has an unsealed non-tail. Open rebuilds fuse
@@ -3888,8 +3814,6 @@ fn open_seals_unsealed_nontail_after_copied_roll() {
             "fk={i}"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&copy);
 }
 
 /// Kill right after a roll, with the open cut landing in the new tail:
@@ -3939,8 +3863,6 @@ fn open_cut_past_a_roll_rebuilds_the_in_flight_segment() {
     }
     assert_eq!(t.probe_body_match_fk(&txid_of(205)).unwrap(), None);
     drop(t);
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&copy);
 }
 
 fn rec_meta(version: i32, locktime: u32, n_in: u32, n_out: u32) -> TxRecord {
@@ -4248,7 +4170,6 @@ fn spend_meta_batch_reads_merged_slots_past_one_ring() {
         .unwrap()
         .0;
     assert_eq!(pread, got);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Fat seqsigwit uses `seqsigwit.loc` (no `{stem}.idx` dirs).
@@ -4279,7 +4200,6 @@ fn fat_seqsigwit_uses_delta_loc_not_idx() {
             .with_bytes_at(off, len, |b| Ok(b.to_vec()))
             .unwrap();
         assert!(raw_in.len() >= 1800, "len={}", raw_in.len());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -4328,14 +4248,13 @@ fn create_loc_append_reopen_and_spent_range_uses_loc_not_txout_body() {
         f.set_len(FILE_HEADER_LEN as u64).unwrap();
     }
     assert_eq!(t.spent_range_batch(&[f3, f1]).unwrap(), want);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Tail backfill covers empty/unindexed ranges and starts at already-covered
 /// bodies so `/progress` reports the covered count on failure or completion.
 #[test]
 fn backfill_head_from_empty_unindexed_and_covered_start() {
-    let (dir, t) = tx_tiny("backfill-head");
+    let (_dir, t) = tx_tiny("backfill-head");
     assert_eq!(
         (
             t.backfill_head_from(0).unwrap(),
@@ -4362,10 +4281,9 @@ fn backfill_head_from_empty_unindexed_and_covered_start() {
     assert_eq!(t.backfill_head_from(f2).unwrap(), 1);
     assert_eq!(finished_stages(), [("tx.head backfill", f2, f2)]);
     drop(t);
-    let _ = std::fs::remove_dir_all(&dir);
 
     // Missing txid at f2 stops immediately while reporting covered f2 - 1.
-    let (dir, t) = tx_tiny("backfill-head-covered");
+    let (_dir, t) = tx_tiny("backfill-head-covered");
     let _ = put_n_out(&t, 1, 1);
     let f2 = put_n_out(&t, 2, 1).get().expect("indexed create fk");
     t.flush().unwrap();
@@ -4374,7 +4292,6 @@ fn backfill_head_from_empty_unindexed_and_covered_start() {
     assert!(t.backfill_head_from(f2).is_err(), "fk {f2} has no txid");
     assert_eq!(finished_stages(), [("tx.head backfill", f2 - 1, f2)]);
     drop(t);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 mod packed;
@@ -4403,7 +4320,7 @@ fn put_values(t: &TxTable, tag: u8, values: &[u64]) -> Fk {
 /// everything, one that splits mid-range, and one below every create.
 #[test]
 fn output_value_sums_follow_fk_order_across_span_reads() {
-    let (dir, t) = tx_tiny("value-sums");
+    let (_dir, t) = tx_tiny("value-sums");
     let many: Vec<u64> = (0..300u64)
         .map(|i| if i % 7 == 0 { 0 } else { i * 1_000 + 3 })
         .collect();
@@ -4442,13 +4359,12 @@ fn output_value_sums_follow_fk_order_across_span_reads() {
         .output_value_sums_in_fk_span(last, first, split)
         .unwrap()
         .is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A create in the span without a location is an error, never a short list.
 #[test]
 fn output_value_sums_missing_location_is_an_error() {
-    let (dir, t) = tx_tiny("value-sums-missing");
+    let (_dir, t) = tx_tiny("value-sums-missing");
     let a = put_values(&t, 1, &[5, 6]);
     let b = put_values(&t, 2, &[7]);
     assert_eq!(
@@ -4461,7 +4377,6 @@ fn output_value_sums_missing_location_is_an_error() {
             other => panic!("expected Corrupt for {lo}..={hi}, got {other:?}"),
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -4569,7 +4484,6 @@ fn spent_body_is_not_extended_by_class_a() {
     }
     let t = TxTable::open_tiny(&dir).unwrap();
     assert_eq!(t.count(), 40);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Reopen with `spent.body` filled out to its published end and no
@@ -4620,7 +4534,6 @@ fn older_schema_spent_body_adopt_and_txoutset_override() {
     let t = TxTable::open_tiny(&dir).unwrap();
     assert_eq!(t.get_output_spender_meta(fks[150], 0).unwrap().1, Fk(7));
     drop(t);
-    let _ = std::fs::remove_dir_all(&dir);
 
     let (dir, t) = tx_tiny("txoutset-base");
     let fks = t.put_full_batch_indexed(&coinbases(1100), true).unwrap();
@@ -4642,7 +4555,6 @@ fn older_schema_spent_body_adopt_and_txoutset_override() {
     );
     drop(t);
     drop(s);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `n_out` outputs on one create, as an integration test row.
@@ -4674,7 +4586,6 @@ fn a_populated_store_without_its_spend_delta_refuses_open() {
         .err()
         .expect("a lost delta refuses");
     assert!(err.to_string().contains("wipe datadir"), "{err}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Multi-spender txoutset slot reporting and cooperative txoutset scan
@@ -4703,7 +4614,6 @@ fn txoutset_multi_spender_and_cancelled_scan() {
     );
     drop(t);
     drop(s);
-    let _ = std::fs::remove_dir_all(&dir);
 
     let (_dir, store) = rbitcoin_store::testutil::tiny_store();
     let cancel = AtomicBool::new(true);

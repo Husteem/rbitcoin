@@ -43,6 +43,8 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 http = "1"
+rbitcoin-query = { workspace = true, features = ["testutil"] }
+rbitcoin-store = { workspace = true, features = ["testutil"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]

@@ -1026,11 +1026,7 @@ fn pin_megakey_block_disconnect(q: &Query, tip: Height, tip_hash: [u8; 32]) {
 
 fn copy_flat_dir(from: &std::path::Path, to: &std::path::Path) {
     let _ = std::fs::remove_dir_all(to);
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
-        std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
-    }
+    rbitcoin_store::testutil::copy_store_tree(from, to);
 }
 
 /// Tweak-index crash states, each followed by a reopen: a disconnect whose

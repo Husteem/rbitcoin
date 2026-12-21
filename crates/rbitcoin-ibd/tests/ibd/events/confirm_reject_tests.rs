@@ -2123,10 +2123,6 @@ struct WirePad {
     cbs: Vec<bitcoin::Txid>,
 }
 
-fn copy_store_tree(src: &std::path::Path, dst: &std::path::Path) {
-    rbitcoin_store::testutil::copy_store_tree(src, dst);
-}
-
 /// Direct-index maturity+2 regtest, mined once per process.
 fn wire_pad() -> &'static WirePad {
     use std::sync::OnceLock;
@@ -2170,7 +2166,7 @@ impl WireRig {
         use rbitcoin_consensus::ChainParams;
         let pad = wire_pad();
         let dir = rbitcoin_query::testutil::TempDir::labeled(label).expect("wire copy");
-        copy_store_tree(pad._dir.path(), dir.path());
+        rbitcoin_store::testutil::copy_store_tree(pad._dir.path(), dir.path());
         let q = Query::open_or_create_tiny(dir.path()).unwrap();
         // IndexMode lives on the open Query and defaults to Tip. The pad was
         // connected in Direct; re-enter so later confirms stay on that path.

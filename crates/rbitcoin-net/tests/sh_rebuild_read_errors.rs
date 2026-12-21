@@ -13,22 +13,15 @@ use rbitcoin_consensus::{ChainParams, Milestone};
 use rbitcoin_net::tx_relay::MempoolHub;
 use rbitcoin_primitives::Height;
 use rbitcoin_query::{accept_and_connect_block, Query};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-fn tmp() -> std::path::PathBuf {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("rbitcoin-shrebuild-{n}-{seq}"))
+fn tmp() -> rbitcoin_store::testutil::TempDir {
+    rbitcoin_store::testutil::TempDir::labeled("shrebuild").unwrap()
 }
 
 /// A regtest store with `n` mature coinbases paying `OP_TRUE`.
-fn pad(n: u32) -> (std::path::PathBuf, Arc<Query>, Vec<Txid>) {
+fn pad(n: u32) -> (rbitcoin_store::testutil::TempDir, Arc<Query>, Vec<Txid>) {
     let dir = tmp();
     let q = Query::open_or_create_tiny(&dir).unwrap();
     let params = ChainParams::regtest();
@@ -201,6 +194,5 @@ fn open_fails_on_a_store_read_error_in_the_scripthash_rebuild() {
     assert_eq!(rows(&hub, &paid), vec![known_id]);
     drop(hub);
     drop(q);
-    let _ = std::fs::remove_dir_all(&mp);
     let _ = std::fs::remove_dir_all(&store);
 }

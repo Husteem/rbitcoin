@@ -304,19 +304,6 @@ fn mark_mtime(path: &Path) -> SystemTime {
         .unwrap()
 }
 
-fn copy_dir(src: &Path, dst: &Path) {
-    std::fs::create_dir_all(dst).unwrap();
-    for ent in std::fs::read_dir(src).unwrap() {
-        let ent = ent.unwrap();
-        let to = dst.join(ent.file_name());
-        if ent.file_type().unwrap().is_dir() {
-            copy_dir(&ent.path(), &to);
-        } else {
-            std::fs::copy(ent.path(), &to).unwrap();
-        }
-    }
-}
-
 fn store_tip(store: &Path) -> u32 {
     let query = Query::open_or_create_tiny(store).unwrap();
     query.tip_height().map(|h| h.0).unwrap_or(0)
@@ -520,7 +507,7 @@ async fn partial_with_an_unreachable_peer(miner_dir: &Path, synced: &mut Synced)
     let partial_tip =
         stop_ibd_below_tip(partial_dir.path().as_path(), miner_addr, synced.height).await;
     let held_dir = TestDatadir::new().unwrap();
-    copy_dir(&partial_dir.store_path(), &held_dir.store_path());
+    rbitcoin_store::testutil::copy_store_tree(&partial_dir.store_path(), &held_dir.store_path());
 
     // The held copy restarts with its only peer unreachable: nothing listens
     // on port 1. The miner stays up, so the partial copy finishes during the
@@ -963,8 +950,8 @@ async fn sh_interrupt_journey() {
     freeze_pass1(&frozen.store_path());
     let gap = TestDatadir::new().unwrap();
     let lie = TestDatadir::new().unwrap();
-    copy_dir(&frozen.store_path(), &gap.store_path());
-    copy_dir(&frozen.store_path(), &lie.store_path());
+    rbitcoin_store::testutil::copy_store_tree(&frozen.store_path(), &gap.store_path());
+    rbitcoin_store::testutil::copy_store_tree(&frozen.store_path(), &lie.store_path());
 
     let packed_at = resume_pass1_and_restart(
         frozen.path().as_path(),

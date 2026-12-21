@@ -182,8 +182,6 @@ fn handshake_swap_leaves_no_orphan_erase_queued() {
     rt.block_on(held).expect("off-pool hold");
     rt.block_on(rbitcoin_net::reactor::off_pool(|| ()));
     assert_eq!(mp.orphan_count(), 1);
-    let _ = std::fs::remove_dir_all(&mp_dir);
-    let _ = std::fs::remove_dir_all(&store_dir);
 }
 
 fn net_bytes(recv: u64, sent: u64) -> rbitcoin_net::net_totals::NetBytes {

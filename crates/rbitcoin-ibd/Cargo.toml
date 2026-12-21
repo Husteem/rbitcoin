@@ -37,6 +37,11 @@ serde_json = { workspace = true }
 # proc_pid_rusage: resident size for `ibd: sizes` / `tip: perf`.
 libc = "0.2"
 
+[dev-dependencies]
+rbitcoin-net = { workspace = true, features = ["testutil"] }
+rbitcoin-query = { workspace = true, features = ["testutil"] }
+rbitcoin-store = { workspace = true, features = ["testutil"] }
+
 [[test]]
 name = "suite"
 path = "tests/suite.rs"

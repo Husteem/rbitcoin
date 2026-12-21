@@ -41,7 +41,6 @@ fn get_range_during_put_and_clear_is_one_pair() {
     for r in readers {
         assert!(r.join().is_ok(), "get_range panicked");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[allow(clippy::cognitive_complexity)] // one fixture, many chain surface arms
@@ -211,7 +210,6 @@ fn confirmed_tx_height_header_txs_surface() {
         !ht.has_body(Fk(1)).unwrap(),
         "clear_body durable after reopen"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -233,5 +231,4 @@ fn header_txs_contains_tx_range_edges() {
     assert_eq!(ht.tx_index(Fk(1), Fk(13)).unwrap(), None);
     assert_eq!(ht.tx_index(Fk(1), Fk::NULL).unwrap(), None);
     assert_eq!(ht.tx_index(Fk(2), Fk(10)).unwrap(), None, "other header");
-    let _ = std::fs::remove_dir_all(&dir);
 }
