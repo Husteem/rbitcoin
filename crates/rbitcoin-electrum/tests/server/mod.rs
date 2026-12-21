@@ -1,4 +1,7 @@
 use crate::Admit;
+use rbitcoin_consensus::testutil::{
+    op_true_out, regtest_genesis, tx_in_out_max, tx_in_out_rbf, tx_in_rbf, tx_out, tx_v2,
+};
 use rbitcoin_consensus::ChainParams;
 use rbitcoin_electrum::server::*;
 use rbitcoin_net::MempoolHub;
@@ -17,6 +20,16 @@ use rbitcoin_query::testutil::FixtureChain;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
+fn local_cfg(params: &ChainParams) -> ElectrumConfig {
+    ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), params)
+}
+
+async fn write_json_line(stream: &mut TcpStream, val: &(impl serde::Serialize + ?Sized)) {
+    let mut line = serde_json::to_string(val).unwrap();
+    line.push('\n');
+    stream.write_all(line.as_bytes()).await.unwrap();
+}
+
 fn tmp_store() -> (rbitcoin_query::testutil::TempDir, Query) {
     rbitcoin_query::testutil::tiny_query_labeled("electrum")
 }
@@ -25,7 +38,7 @@ fn tmp_store() -> (rbitcoin_query::testutil::TempDir, Query) {
 #[tokio::test]
 async fn config_helpers_and_param_parsers() {
     let params = ChainParams::regtest();
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     assert_eq!(cfg.genesis_hash_hex, params.genesis_hash.to_string());
     assert!(cfg.banner.contains("rbitcoin"));
     assert_eq!(
@@ -99,7 +112,7 @@ async fn config_helpers_and_param_parsers() {
     let (_dir, q) = tmp_store();
     q.set_sh_index_enabled(false);
     let q = Arc::new(q);
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let (handle, mut stream) = electrum_tcp_client(&q, cfg, None).await;
     let sh = electrum_scripthash_hex(&[0x51]);
     let err = electrum_tcp_call(
@@ -302,13 +315,7 @@ fn restatus_notes_scans_intermediate_tick_heights() {
             input_count: 1,
             output_count: 1,
         },
-        inputs: vec![InputRecord {
-            prev_txid: [0u8; 32],
-            parent: rbitcoin_store::InputParent::Coinbase,
-            sequence: u32::MAX,
-            script_sig: vec![0],
-            witness: vec![],
-        }],
+        inputs: vec![InputRecord::coinbase(u32::MAX, vec![0], vec![])],
         outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
     };
     let hfk0 = q.connect_block(Height(0), &h0, &[ta0]).unwrap();
@@ -337,13 +344,7 @@ fn restatus_notes_scans_intermediate_tick_heights() {
                 input_count: 1,
                 output_count: 1,
             },
-            inputs: vec![InputRecord {
-                prev_txid: [0u8; 32],
-                parent: rbitcoin_store::InputParent::Coinbase,
-                sequence: u32::MAX,
-                script_sig: vec![1],
-                witness: vec![],
-            }],
+            inputs: vec![InputRecord::coinbase(u32::MAX, vec![1], vec![])],
             outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x00])],
         }],
     )
@@ -397,7 +398,7 @@ async fn torn_key_read_answers_rebuilding_and_latches_for_every_script() {
     let (_dir, q, _key) = rbitcoin_query::testutil::heavy_sh_extent_query("electrum-torn", 0);
     let q = Arc::new(q);
     let params = ChainParams::regtest();
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let (handle, _first) = electrum_tcp_client(&q, cfg, None).await;
     // A fresh connection per read: a connection keeps its own join cache, which
     // would serve the pre-tear answer at the same tip.
@@ -444,7 +445,7 @@ async fn tcp_unsub_fees_package_and_shutdown() {
     let (_dir, q) = tmp_store();
     let q = Arc::new(q);
     let params = ChainParams::regtest();
-    let mut cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let mut cfg = local_cfg(&params);
     cfg.listen_state = Some(Arc::clone(&state));
     let (handle, mut stream) = electrum_tcp_client(&q, cfg, None).await;
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -497,9 +498,9 @@ async fn tcp_unsub_fees_package_and_shutdown() {
         json!(false)
     );
 
-    let tx = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
-        vec![rbitcoin_consensus::testutil::op_true_out(1_000)],
+    let tx = tx_v2(
+        vec![tx_in_out_max(OutPoint::null())],
+        vec![op_true_out(1_000)],
     );
     let hex = rbitcoin_primitives::hex_encode(serialize(&tx));
     let members: Vec<_> = (0..26).map(|_| json!(hex.clone())).collect();
@@ -529,7 +530,7 @@ async fn tcp_unsub_fees_package_and_shutdown() {
     mp.set_min_relay_sat_kvb(2_500);
     let params = ChainParams::regtest();
     let (tip_tx, _) = broadcast::channel(4);
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let handle = run_electrum(cfg, q, params, tip_tx, Some(mp))
         .await
         .expect("listen");
@@ -618,7 +619,7 @@ fn assert_protocol_negotiation() {
 fn assert_block_headers_hex_and_list() {
     let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let mut v14 = ElectrumConn::new();
     dispatch_with_join(
         "server.version",
@@ -673,7 +674,7 @@ fn assert_block_header_cp_height() {
 
     let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
-    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
+    let genesis = regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let _ = rbitcoin_query::pad_empty_from(
         &q,
@@ -684,7 +685,7 @@ fn assert_block_header_cp_height() {
         3,
         0,
     );
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let mut conn = ElectrumConn::new();
     let mut call = |method: &str, args: Value| {
         dispatch_with_join(method, &args, &q, &cfg, &params, None, &mut conn)
@@ -733,9 +734,7 @@ pub(crate) async fn electrum_tcp_rpc(
     params: Value,
 ) -> Value {
     let req = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-    let mut line = serde_json::to_string(&req).unwrap();
-    line.push('\n');
-    stream.write_all(line.as_bytes()).await.unwrap();
+    write_json_line(stream, &req).await;
     let resp = read_exact_line(stream).await;
     serde_json::from_str(&resp).unwrap()
 }
@@ -809,9 +808,7 @@ fn assert_wallets_read(server: &str) {
 }
 
 pub(crate) async fn electrum_tcp_batch(stream: &mut TcpStream, items: &[Value]) -> Value {
-    let mut line = serde_json::to_string(items).unwrap();
-    line.push('\n');
-    stream.write_all(line.as_bytes()).await.unwrap();
+    write_json_line(stream, items).await;
     serde_json::from_str(&read_exact_line(stream).await).unwrap()
 }
 
@@ -821,7 +818,7 @@ async fn batch_line_answers_every_item_in_one_array() {
     let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
     let (tip_tx, _) = broadcast::channel(4);
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let banner = cfg.banner.clone();
     let max_line = cfg.max_line_bytes();
     let handle = run_electrum(cfg, Arc::new(q), params, tip_tx, None)
@@ -948,9 +945,7 @@ async fn batch_line_answers_every_item_in_one_array() {
         json!({"jsonrpc":"2.0","method":"server.ping","params":[]}),
         json!({"jsonrpc":"2.0","method":"blockchain.tweaks.subscribe","params":[0,1,false]}),
     ];
-    let mut line = serde_json::to_string(&notes).unwrap();
-    line.push('\n');
-    stream.write_all(line.as_bytes()).await.unwrap();
+    write_json_line(&mut stream, &notes).await;
     let ping = electrum_tcp_rpc(&mut stream, 9, "server.ping", json!([])).await;
     assert_eq!(
         ping,
@@ -989,7 +984,7 @@ async fn read_only_batch_completes_when_the_store_budget_is_one() {
     let q = Arc::new(q);
     let params = ChainParams::regtest();
     let (tip_tx, _) = broadcast::channel(4);
-    let mut cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let mut cfg = local_cfg(&params);
     cfg.batch_window = 4;
     let handle = run_electrum(cfg, Arc::clone(&q), params, tip_tx, None)
         .await
@@ -1018,9 +1013,7 @@ async fn read_only_batch_completes_when_the_store_budget_is_one() {
         .acquire(rbitcoin_query::ApiSurface::Rpc)
         .await;
     let mut stalled = TcpStream::connect(handle.local_addr).await.unwrap();
-    let mut line = serde_json::to_string(&items).unwrap();
-    line.push('\n');
-    stalled.write_all(line.as_bytes()).await.unwrap();
+    write_json_line(&mut stalled, &items).await;
     let early =
         tokio::time::timeout(Duration::from_millis(200), read_exact_line(&mut stalled)).await;
     assert!(early.is_err(), "the batch must wait for the held permit");
@@ -1160,18 +1153,12 @@ fn big_tx_conn(
             input_count: 1,
             output_count: 1,
         },
-        inputs: vec![InputRecord {
-            prev_txid: [0u8; 32],
-            parent: rbitcoin_store::InputParent::Coinbase,
-            sequence: u32::MAX,
-            script_sig: vec![0],
-            witness: vec![],
-        }],
+        inputs: vec![InputRecord::coinbase(u32::MAX, vec![0], vec![])],
         outputs: vec![OutputRecord::unspent(1, vec![0x6a; script])],
     };
     q.connect_block(Height(0), &header, &[ta]).unwrap();
     let params = ChainParams::regtest();
-    let mut cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let mut cfg = local_cfg(&params);
     cfg.batch_window = window;
     let (tip_tx, tip_rx) = broadcast::channel(4);
     let (client, server) = tokio::io::duplex(1 << 16);
@@ -1293,7 +1280,7 @@ fn pure_config_protocol_headers_and_tx_helpers() {
     assert_eq!(batch_window(MIN_BLOCKING_POOL), 2);
     assert_eq!(batch_window(12), 6);
     let params = ChainParams::regtest();
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     assert_eq!(cfg.batch_window, 2, "the smallest pool the node builds");
 
     let lim = ServeLimits::for_public_proxy();
@@ -1348,7 +1335,7 @@ async fn reads_overlap_in_window(window: usize) {
     let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
     let (tip_tx, _) = broadcast::channel(4);
-    let mut cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let mut cfg = local_cfg(&params);
     cfg.batch_window = window;
     let handle = run_electrum(cfg, Arc::new(q), params, tip_tx, None)
         .await
@@ -1505,7 +1492,7 @@ async fn stalled_reader_in_window(window: usize) {
 
     let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
-    let mut cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let mut cfg = local_cfg(&params);
     cfg.batch_window = window;
     let items: Vec<Value> = (0..20).map(get_balance).collect();
     let mut line = serde_json::to_vec(&items).unwrap();
@@ -1637,7 +1624,7 @@ async fn batch_reply_is_written_one_slot_at_a_time() {
 
     let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
-    let mut cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let mut cfg = local_cfg(&params);
     cfg.banner = "b".repeat(64 * 1024);
     let slots = 40;
     let batch: Vec<Value> = (0..slots)
@@ -1700,9 +1687,9 @@ async fn batch_reply_is_written_one_slot_at_a_time() {
 async fn accept_client_ping_and_shutdown() {
     let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
-    let q = std::sync::Arc::new(q);
+    let q = Arc::new(q);
     let (tip_tx, _) = broadcast::channel(4);
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let banner = cfg.banner.clone();
     let handle = run_electrum(cfg, q, params, tip_tx, None)
         .await
@@ -1837,7 +1824,7 @@ async fn ping_overlaps_blocking_headers_on_one_worker() {
 
     let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
-    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
+    let genesis = regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     // Enough headers that a serial walk stays in-flight after ping is scheduled.
     let _ = rbitcoin_query::pad_empty_from(
@@ -1851,7 +1838,7 @@ async fn ping_overlaps_blocking_headers_on_one_worker() {
     );
     let q = Arc::new(q);
     let (tip_tx, _) = broadcast::channel(4);
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let handle = run_electrum(cfg, q, params, tip_tx, None)
         .await
         .expect("listen");
@@ -1871,9 +1858,7 @@ async fn ping_overlaps_blocking_headers_on_one_worker() {
             "jsonrpc":"2.0","id":10,
             "method":"blockchain.block.headers","params":[0, 2016]
         });
-        let mut line = serde_json::to_string(&req).unwrap();
-        line.push('\n');
-        a.write_all(line.as_bytes()).await.unwrap();
+        write_json_line(&mut a, &req).await;
         a_started_c.store(true, Ordering::SeqCst);
         let mut reader = BufReader::new(a);
         let mut resp = String::new();
@@ -1891,9 +1876,7 @@ async fn ping_overlaps_blocking_headers_on_one_worker() {
             tokio::task::yield_now().await;
         }
         let req = json!({"jsonrpc":"2.0","id":11,"method":"server.ping","params":[]});
-        let mut line = serde_json::to_string(&req).unwrap();
-        line.push('\n');
-        b.write_all(line.as_bytes()).await.unwrap();
+        write_json_line(&mut b, &req).await;
         let mut reader = BufReader::new(b);
         let mut resp = String::new();
         reader.read_line(&mut resp).await.unwrap();
@@ -1921,18 +1904,16 @@ async fn api_log_records_electrum_method() {
     let log_path = dir.join("api.jsonl");
     rbitcoin_log::init_api_log(&log_path).unwrap();
     let params = ChainParams::regtest();
-    let q = std::sync::Arc::new(q);
+    let q = Arc::new(q);
     let (tip_tx, _) = broadcast::channel(4);
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let handle = run_electrum(cfg, q, params, tip_tx, None)
         .await
         .expect("listen");
 
     let mut stream = TcpStream::connect(handle.local_addr).await.unwrap();
     let req = json!({"jsonrpc":"2.0","id":1,"method":"server.ping","params":[]});
-    let mut line = serde_json::to_string(&req).unwrap();
-    line.push('\n');
-    stream.write_all(line.as_bytes()).await.unwrap();
+    write_json_line(&mut stream, &req).await;
     let mut reader = BufReader::new(&mut stream);
     let mut resp = String::new();
     tokio::time::timeout(
@@ -2000,13 +1981,7 @@ async fn asof_get_merkle_serves_heights_through_the_pin() {
                 input_count: 1,
                 output_count: 1,
             },
-            inputs: vec![InputRecord {
-                prev_txid: [0u8; 32],
-                parent: rbitcoin_store::InputParent::Coinbase,
-                sequence: u32::MAX,
-                script_sig: vec![h as u8],
-                witness: vec![],
-            }],
+            inputs: vec![InputRecord::coinbase(u32::MAX, vec![h as u8], vec![])],
             outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
         };
         parent_hash = Some(header.hash);
@@ -2015,7 +1990,7 @@ async fn asof_get_merkle_serves_heights_through_the_pin() {
 
     let q = Arc::new(q);
     let params = ChainParams::regtest();
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let (handle, mut stream) = electrum_tcp_client(&q, cfg, None).await;
     let tip_hash = parent_hash.unwrap();
     let mut txid = [0u8; 32];
@@ -2142,13 +2117,7 @@ async fn pool_pad_with_idle(idle: Option<Duration>) -> PoolPad {
             input_count: 1,
             output_count: 1,
         },
-        inputs: vec![InputRecord {
-            prev_txid: [0u8; 32],
-            parent: rbitcoin_store::InputParent::Coinbase,
-            sequence: u32::MAX,
-            script_sig: vec![0],
-            witness: vec![],
-        }],
+        inputs: vec![InputRecord::coinbase(u32::MAX, vec![0], vec![])],
         outputs: vec![OutputRecord::unspent(1, vec![0x51])],
     };
     q.connect_block(Height(0), &header, &[ta]).unwrap();
@@ -2156,7 +2125,7 @@ async fn pool_pad_with_idle(idle: Option<Duration>) -> PoolPad {
     let q = Arc::new(q);
     let mp = MempoolHub::open(dir.join("mempool"), Arc::clone(&q)).unwrap();
     let (tip_tx, tip_rx) = broadcast::channel(4);
-    let mut cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let mut cfg = local_cfg(&params);
     if let Some(idle) = idle {
         cfg.limits.idle_timeout = idle;
     }
@@ -2285,13 +2254,7 @@ fn replace_block(q: &Query) {
             input_count: 1,
             output_count: 1,
         },
-        inputs: vec![InputRecord {
-            prev_txid: [0u8; 32],
-            parent: rbitcoin_store::InputParent::Coinbase,
-            sequence: u32::MAX,
-            script_sig: vec![1],
-            witness: vec![],
-        }],
+        inputs: vec![InputRecord::coinbase(u32::MAX, vec![1], vec![])],
         outputs: vec![OutputRecord::unspent(1, vec![0x00])],
     };
     q.connect_block(Height(0), &header, &[ta]).unwrap();
@@ -2692,12 +2655,9 @@ fn pad_funded_outpoint(q: &Query) -> bitcoin::OutPoint {
 fn pad_spend(op: bitcoin::OutPoint, sat: u64) -> bitcoin::Transaction {
     use bitcoin::script::ScriptBuf;
 
-    rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(op)],
-        vec![rbitcoin_consensus::testutil::tx_out(
-            sat,
-            ScriptBuf::from_bytes(vec![0x52]),
-        )],
+    tx_v2(
+        vec![tx_in_out_rbf(op)],
+        vec![tx_out(sat, ScriptBuf::from_bytes(vec![0x52]))],
     )
 }
 
@@ -3348,23 +3308,17 @@ async fn chain_view_reorg_notifies_dropped_scripthash() {
             input_count: 1,
             output_count: 1,
         },
-        inputs: vec![InputRecord {
-            prev_txid: [0u8; 32],
-            parent: rbitcoin_store::InputParent::Coinbase,
-            sequence: u32::MAX,
-            script_sig: vec![0],
-            witness: vec![],
-        }],
+        inputs: vec![InputRecord::coinbase(u32::MAX, vec![0], vec![])],
         outputs: vec![OutputRecord::unspent(1, vec![0x51])],
     };
     let hfk0 = q.connect_block(Height(0), &header, &[ta]).unwrap();
     let sh = electrum_scripthash_hex(&[0x51]);
 
     let params = ChainParams::regtest();
-    let q = std::sync::Arc::new(q);
+    let q = Arc::new(q);
     let (tip_tx, _) = broadcast::channel(2);
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
-    let handle = run_electrum(cfg, std::sync::Arc::clone(&q), params, tip_tx.clone(), None)
+    let cfg = local_cfg(&params);
+    let handle = run_electrum(cfg, Arc::clone(&q), params, tip_tx.clone(), None)
         .await
         .unwrap();
     let mut stream = TcpStream::connect(handle.local_addr).await.unwrap();
@@ -3433,13 +3387,7 @@ async fn chain_view_reorg_notifies_dropped_scripthash() {
             input_count: 1,
             output_count: 1,
         },
-        inputs: vec![InputRecord {
-            prev_txid: [0u8; 32],
-            parent: rbitcoin_store::InputParent::Coinbase,
-            sequence: u32::MAX,
-            script_sig: vec![1],
-            witness: vec![],
-        }],
+        inputs: vec![InputRecord::coinbase(u32::MAX, vec![1], vec![])],
         outputs: vec![OutputRecord::unspent(1, vec![0x00])],
     };
     q.connect_block(Height(0), &header_b, &[ta_b]).unwrap();
@@ -3749,9 +3697,7 @@ async fn send_tweaks_subscribe(stream: &mut TcpStream, id: &str, start: u32, cou
         "method":"blockchain.tweaks.subscribe",
         "params":[start, count, false]
     });
-    let mut line = serde_json::to_string(&req).unwrap();
-    line.push('\n');
-    stream.write_all(line.as_bytes()).await.unwrap();
+    write_json_line(stream, &req).await;
 }
 
 /// Tweaks subscription wave-0 count `done` + resubscribe on same socket,
@@ -3763,7 +3709,7 @@ async fn tweaks_subscribe_count_done_and_pre_taproot_collapse() {
     let (_dir, q) = tweaks_five_block_chain();
     let params = ChainParams::regtest();
     let (tip_tx, _) = broadcast::channel(4);
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let handle = run_electrum(cfg, Arc::clone(&q), params, tip_tx, None)
         .await
         .expect("listen");
@@ -3892,7 +3838,7 @@ async fn tweaks_subscribe_count_done_and_pre_taproot_collapse() {
     // 3. Pre-Taproot mainnet collapses empty heights 1..=4 into one notify.
     let params = ChainParams::mainnet();
     let (tip_tx, _) = broadcast::channel(4);
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let handle = run_electrum(cfg, q, params, tip_tx, None)
         .await
         .expect("listen");
@@ -3924,7 +3870,7 @@ async fn param_type_edges_and_subscribe_cap() {
     let (_dir, q) = tmp_store();
     let q = Arc::new(q);
     let params = ChainParams::regtest();
-    let mut cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let mut cfg = local_cfg(&params);
     cfg.max_scripthash_subs = 1;
     let (handle, mut stream) = electrum_tcp_client(&q, cfg, None).await;
     let sh = electrum_scripthash_hex(&[0x51]);
@@ -4933,7 +4879,7 @@ async fn silentpayments_unsubscribe_stops_only_the_matching_address() {
     let mut chain = SpChain::new("el-sp-unsub-tip", 0, &[0]);
     let params = ChainParams::regtest();
     let (tip_tx, _) = broadcast::channel(4);
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let handle = run_electrum(cfg, Arc::clone(&chain.q), params, tip_tx.clone(), None)
         .await
         .expect("listen");
@@ -5430,9 +5376,9 @@ async fn stalled_scripthash_push_ends_the_connection() {
     }
 
     struct StallWriter {
-        got: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-        stall: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        wake: std::sync::Arc<tokio::sync::Notify>,
+        got: Arc<std::sync::Mutex<Vec<u8>>>,
+        stall: Arc<std::sync::atomic::AtomicBool>,
+        wake: Arc<tokio::sync::Notify>,
     }
     impl AsyncWrite for StallWriter {
         fn poll_write(
@@ -5486,7 +5432,7 @@ async fn stalled_scripthash_push_ends_the_connection() {
 
     let (dir, q) = tmp_store();
     let params = ChainParams::regtest();
-    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
+    let genesis = regtest_genesis();
     rbitcoin_query::accept_and_connect_block(
         &q,
         &params,
@@ -5505,42 +5451,40 @@ async fn stalled_scripthash_push_ends_the_connection() {
         last,
         1,
     );
-    let q = std::sync::Arc::new(q);
-    let hub = std::sync::Arc::new(
-        MempoolHub::open(dir.join("mempool"), std::sync::Arc::clone(&q)).unwrap(),
-    );
+    let q = Arc::new(q);
+    let hub = Arc::new(MempoolHub::open(dir.join("mempool"), Arc::clone(&q)).unwrap());
     hub.set_relay_enabled(true);
 
     let sh = electrum_scripthash_hex(&[0x51]);
     let line = format!(
         "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"blockchain.scripthash.subscribe\",\"params\":[\"{sh}\"]}}\n"
     );
-    let stall = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+    let stall = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let wake = Arc::new(tokio::sync::Notify::new());
     let stream = Pair {
         reader: ScriptedRead {
             data: line.into_bytes(),
             pos: 0,
         },
         writer: StallWriter {
-            got: std::sync::Arc::clone(&got),
-            stall: std::sync::Arc::clone(&stall),
-            wake: std::sync::Arc::clone(&wake),
+            got: Arc::clone(&got),
+            stall: Arc::clone(&stall),
+            wake: Arc::clone(&wake),
         },
     };
-    let mut cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let mut cfg = local_cfg(&params);
     cfg.write_stall = std::time::Duration::from_millis(80);
     let (tip_tx, tip_rx) = tokio::sync::broadcast::channel(1);
     let stop = ElectrumStop::new(false);
     let task = tokio::spawn(handle_client(
         stream,
         "127.0.0.1:9".parse().unwrap(),
-        std::sync::Arc::clone(&q),
-        std::sync::Arc::new(cfg),
-        std::sync::Arc::new(params),
+        Arc::clone(&q),
+        Arc::new(cfg),
+        Arc::new(params),
         tip_rx,
-        Some(std::sync::Arc::clone(&hub)),
+        Some(Arc::clone(&hub)),
         stop,
     ));
     let _tip_tx = tip_tx;
@@ -5563,9 +5507,9 @@ async fn stalled_scripthash_push_ends_the_connection() {
     }
     stall.store(true, std::sync::atomic::Ordering::SeqCst);
 
-    let tx = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(cbs[0], 0)],
-        vec![rbitcoin_consensus::testutil::tx_out(
+    let tx = tx_v2(
+        vec![tx_in_rbf(cbs[0], 0)],
+        vec![tx_out(
             50_0000_0000 - 10_000,
             bitcoin::ScriptBuf::from_bytes(vec![0x51]),
         )],
@@ -5594,7 +5538,7 @@ async fn client_stop_wakes_without_the_hundred_ms_poll() {
     let stop = ElectrumStop::new(false);
     let params = ChainParams::regtest();
     let (dir, q) = tmp_store();
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     let (_tip_tx, tip_rx) = broadcast::channel(1);
     let task = tokio::spawn(handle_client(
         server,
@@ -5632,10 +5576,7 @@ fn assert_verbose_tx_fields() {
             sequence: bitcoin::Sequence::MAX,
             witness,
         }],
-        output: vec![rbitcoin_consensus::testutil::tx_out(
-            50,
-            bitcoin::ScriptBuf::from_bytes(vec![0x51]),
-        )],
+        output: vec![tx_out(50, bitcoin::ScriptBuf::from_bytes(vec![0x51]))],
     };
     let tx = sample_tx(
         bitcoin::transaction::Version::TWO,
@@ -5690,7 +5631,7 @@ async fn electrum_disconnect_log_levels_and_unknown_txid_error() {
     let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
     let (tip_tx, _) = broadcast::channel(4);
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let cfg = local_cfg(&params);
     rbitcoin_log::capture_logs(true);
     let handle = run_electrum(cfg, Arc::new(q), params, tip_tx, None)
         .await

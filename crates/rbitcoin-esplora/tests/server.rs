@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use bitcoin::Network;
+use rbitcoin_consensus::testutil::{regtest_genesis, tx_in_rbf, tx_out, tx_v2};
 use rbitcoin_electrum::ServeLimits;
 use rbitcoin_esplora::handlers;
 use rbitcoin_esplora::server::*;
@@ -31,6 +32,19 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use rbitcoin_query::testutil::FixtureChain;
+
+fn connect_genesis(q: &Query) {
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+}
+
+async fn wait_until(msg: &str, mut pred: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pred() {
+        assert!(Instant::now() < deadline, "{msg}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
 
 /// A client that stops reading a response cannot hold the connection. The
 /// write deadline cancels the response once it makes no progress. A duplex
@@ -366,8 +380,7 @@ async fn open_capped_idle_tcp(
     idle_timeout: Duration,
 ) -> (rbitcoin_query::testutil::TempDir, EsploraHandle, TcpStream) {
     let (dir, q) = temp_query(label);
-    let (h0, cb0) = coinbase(0, Fk::NULL, None);
-    q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    connect_genesis(&q);
     let mut cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     cfg.limits.max_connections = max_connections;
     cfg.limits.idle_timeout = idle_timeout;
@@ -431,8 +444,7 @@ async fn listener_cap_esplora_idle_and_shutdown_close_tcp() {
 async fn esplora_shutdown_wakes_without_the_fifty_ms_poll() {
     tokio::time::pause();
     let (_dir, q) = temp_query("esplora-stop-wake");
-    let (h0, cb0) = coinbase(0, Fk::NULL, None);
-    q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    connect_genesis(&q);
     let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     let mut handle = run_esplora(cfg, Arc::new(q), None).await.expect("listen");
     for _ in 0..64 {
@@ -1259,8 +1271,7 @@ async fn history_walk_poll_gate_and_stall_cutoff() {
 async fn sh_off_and_chain_view_middleware() {
     let (_dir, q) = temp_query("esplora-sh-off");
     q.set_sh_index_enabled(false);
-    let (h0, cb0) = coinbase(0, Fk::NULL, None);
-    q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    connect_genesis(&q);
     let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     let handle = run_esplora(cfg, Arc::new(q), None).await.expect("listen");
     let addr = handle.local_addr;
@@ -2150,8 +2161,7 @@ async fn esplora_blocks_waits_on_store_budget_and_surface_ceiling() {
 async fn block_template_rebuilds_for_pool_churn_after_5s() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("gbt-5s").expect("dir");
     let q = Arc::new(Query::open_or_create_tiny(dir.path().join("store")).unwrap());
-    let (h0, cb0) = coinbase(0, Fk::NULL, None);
-    q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    connect_genesis(&q);
     let mp = rbitcoin_net::MempoolHub::open(dir.path().join("mempool"), Arc::clone(&q)).unwrap();
     let calls = Arc::new(AtomicU64::new(0));
     let calls_fn = Arc::clone(&calls);
@@ -2247,8 +2257,7 @@ async fn block_template_does_not_lock_the_cache_across_template_prev() {
 async fn block_template_caches_encoded_bytes_without_reencoding_on_hit() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("gbt-bytes-hit").expect("dir");
     let q = Arc::new(Query::open_or_create_tiny(dir.path().join("store")).unwrap());
-    let (h0, cb0) = coinbase(0, Fk::NULL, None);
-    q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    connect_genesis(&q);
     let pad = "a".repeat(rbitcoin_electrum::JSON_CPU_MIN);
     let pad_first = pad.clone();
     let calls = Arc::new(AtomicU64::new(0));
@@ -2443,11 +2452,10 @@ async fn block_template_cancel_during_run_cpu_keeps_holds(q: &Arc<Query>, pad: &
         let st = st.clone();
         async move { handlers::block_template(State(st)).await }
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while st.reply_bytes.available() == budget {
-        assert!(Instant::now() < deadline, "gbt never took budget");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("gbt never took budget", || {
+        !(st.reply_bytes.available() == budget)
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     task.abort();
     let _ = task.await;
@@ -2494,11 +2502,10 @@ async fn block_template_publish_unpinned_when_waiter_queued(q: &Arc<Query>, pad:
         let st = st.clone();
         async move { handlers::block_template(State(st)).await }
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while st.reply_bytes.available() > 0 {
-        assert!(Instant::now() < deadline, "gbt never took full budget");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("gbt never took full budget", || {
+        !(st.reply_bytes.available() > 0)
+    })
+    .await;
     let follower = tokio::spawn({
         let st = st.clone();
         async move { handlers::block_template(State(st)).await }
@@ -2563,11 +2570,10 @@ async fn block_template_cache_age_starts_at_selection(q: &Arc<Query>, pad: &str)
         let st = st.clone();
         async move { handlers::block_template(State(st)).await }
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while selected.load(Ordering::SeqCst) == 0 {
-        assert!(Instant::now() < deadline, "selection never ran");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("selection never ran", || {
+        !(selected.load(Ordering::SeqCst) == 0)
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(80)).await;
     let before_publish = Instant::now();
     drop(hold);
@@ -2748,8 +2754,7 @@ async fn post_raw(addr: SocketAddr, head: &str, body: &[u8]) -> String {
 async fn body_read_before_admission_keeps_the_size_limit() {
     const MAX: usize = 64;
     let (_dir, q) = temp_query("body-limit-wire");
-    let (h0, cb0) = coinbase(0, Fk::NULL, None);
-    q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    connect_genesis(&q);
     q.set_api_read_budget(1);
     let q = Arc::new(q);
     let store = q
@@ -2802,9 +2807,9 @@ async fn body_read_before_admission_keeps_the_size_limit() {
 }
 
 fn spend_mempool_cb(cb: bitcoin::Txid, fee: u64, tag: u8) -> bitcoin::Transaction {
-    rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(cb, 0)],
-        vec![rbitcoin_consensus::testutil::tx_out(
+    tx_v2(
+        vec![tx_in_rbf(cb, 0)],
+        vec![tx_out(
             50_0000_0000 - fee,
             bitcoin::ScriptBuf::from_bytes(vec![0x51, 0x01, tag]),
         )],
@@ -2822,7 +2827,7 @@ fn regtest_mempool_pad(
 ) {
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
     let params = rbitcoin_consensus::ChainParams::regtest();
-    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
+    let genesis = regtest_genesis();
     rbitcoin_query::accept_and_connect_block(
         &q,
         &params,
@@ -3018,11 +3023,10 @@ async fn reply_bytes_unpins_idle_caches_and_keeps_weak_sharing(
         let st = st.clone();
         tokio::spawn(async move { handlers::block_template(State(st)).await })
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while st.reply_bytes.available() > 0 {
-        assert!(Instant::now() < deadline, "gbt never waited on ReplyBytes");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("gbt never waited on ReplyBytes", || {
+        !(st.reply_bytes.available() > 0)
+    })
+    .await;
 
     // While unpinned and active, another /mempool/txids at the same sequence
     // still hits the Weak fallback without rebuilding or waiting.
@@ -3080,11 +3084,10 @@ async fn mempool_txids_singleflight_coalesces(
             tokio::spawn(async move { handlers::mempool_txids(State(st)).await })
         })
         .collect();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while st.reply_bytes.available() > 0 {
-        assert!(Instant::now() < deadline, "leader never waited on budget");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("leader never waited on budget", || {
+        !(st.reply_bytes.available() > 0)
+    })
+    .await;
     #[cfg(debug_assertions)]
     {
         assert_eq!(
@@ -3273,20 +3276,18 @@ async fn mempool_txids_follower_recovers_after_leader_abort(
         let st = st_cancel.clone();
         tokio::spawn(async move { handlers::mempool_txids(State(st)).await })
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while st_cancel.reply_bytes.available() > 0 {
-        assert!(Instant::now() < deadline, "leader never queued");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("leader never queued", || {
+        !(st_cancel.reply_bytes.available() > 0)
+    })
+    .await;
     let follower = {
         let st = st_cancel.clone();
         tokio::spawn(async move { handlers::mempool_txids(State(st)).await })
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while st_cancel.mempool_txids_flight.followers_joined() < 1 {
-        assert!(Instant::now() < deadline, "follower never joined flight");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("follower never joined flight", || {
+        !(st_cancel.mempool_txids_flight.followers_joined() < 1)
+    })
+    .await;
     leader.abort();
     let _ = leader.await;
     drop(blocker);
@@ -3396,11 +3397,10 @@ async fn mempool_txids_growth_past_permit_checks_budget_before_collect(
         let st = st_grow.clone();
         async move { handlers::mempool_txids(State(st)).await }
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while st_grow.reply_bytes.available() > 0 {
-        assert!(Instant::now() < deadline, "leader never waited for 135 B");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("leader never waited for 135 B", || {
+        !(st_grow.reply_bytes.available() > 0)
+    })
+    .await;
     hub.admit(tx2).expect("admit tx2 before permit release");
     drop(blocker);
     let resp = tokio::time::timeout(Duration::from_secs(5), leader)
@@ -3608,15 +3608,10 @@ async fn mempool_txids_heavy_encode_uses_script_workers_once(
 ) {
     use bitcoin::hashes::Hash;
     const N: usize = 64;
-    let fan = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(cbs[0], 0)],
+    let fan = tx_v2(
+        vec![tx_in_rbf(cbs[0], 0)],
         (0..N)
-            .map(|_| {
-                rbitcoin_consensus::testutil::tx_out(
-                    100_000,
-                    bitcoin::ScriptBuf::from_bytes(vec![0x51]),
-                )
-            })
+            .map(|_| tx_out(100_000, bitcoin::ScriptBuf::from_bytes(vec![0x51])))
             .collect(),
     );
     let fan_txid = fan.compute_txid();
@@ -3644,12 +3639,9 @@ async fn mempool_txids_heavy_encode_uses_script_workers_once(
     .unwrap();
     let mut ids = Vec::with_capacity(N);
     for vout in 0..N as u32 {
-        let tx = rbitcoin_consensus::testutil::tx_v2(
-            vec![rbitcoin_consensus::testutil::tx_in_rbf(fan_txid, vout)],
-            vec![rbitcoin_consensus::testutil::tx_out(
-                99_000,
-                bitcoin::ScriptBuf::from_bytes(vec![0x51]),
-            )],
+        let tx = tx_v2(
+            vec![tx_in_rbf(fan_txid, vout)],
+            vec![tx_out(99_000, bitcoin::ScriptBuf::from_bytes(vec![0x51]))],
         );
         ids.push(tx.compute_txid());
         hub.admit(&tx).expect("admit fan spend");
@@ -3773,11 +3765,10 @@ async fn mempool_txids_cancel_during_run_cpu_keeps_holds(
         let st = st.clone();
         async move { handlers::mempool_txids(State(st)).await }
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while st.mempool_txids_flight.builds() < 1 {
-        assert!(Instant::now() < deadline, "leader never reached run_cpu");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("leader never reached run_cpu", || {
+        !(st.mempool_txids_flight.builds() < 1)
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     leader.abort();
     let _ = leader.await;
@@ -3791,11 +3782,10 @@ async fn mempool_txids_cancel_during_run_cpu_keeps_holds(
         "cancelling leader mid-run_cpu must keep singleflight slot held until worker exits"
     );
     drop(hold);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while st.reply_bytes.available() != budget || st.mempool_txids_flight.in_flight() {
-        assert!(Instant::now() < deadline, "detached job never freed holds");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("detached job never freed holds", || {
+        !(st.reply_bytes.available() != budget || st.mempool_txids_flight.in_flight())
+    })
+    .await;
 }
 
 async fn mempool_txids_publish_unpinned_when_waiter_queued(
@@ -3809,11 +3799,10 @@ async fn mempool_txids_publish_unpinned_when_waiter_queued(
         let st = st.clone();
         async move { handlers::mempool_txids(State(st)).await }
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while st.reply_bytes.available() > 0 {
-        assert!(Instant::now() < deadline, "builder never took full budget");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("builder never took full budget", || {
+        !(st.reply_bytes.available() > 0)
+    })
+    .await;
     let waiter = tokio::spawn({
         let rb = st.reply_bytes.clone();
         async move { rb.body(vec![0u8; 64]).await }
