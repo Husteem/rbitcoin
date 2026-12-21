@@ -78,13 +78,9 @@ fn open_electrum_maturity(dir: &TempDir) -> (Query, bitcoin::BlockHash, u32, Vec
     let pad = electrum_maturity();
     let store = dir.path().join("store");
     std::fs::create_dir_all(&store).unwrap();
-    copy_store(pad.keep.path().join("store").as_path(), &store);
+    rbitcoin_store::testutil::copy_store_tree(pad.keep.path().join("store").as_path(), &store);
     let q = Query::open_or_create_tiny(&store).unwrap();
     (q, pad.tip, pad.tip_time, pad.coinbases.clone())
-}
-
-fn copy_store(src: &std::path::Path, dst: &std::path::Path) {
-    rbitcoin_store::testutil::copy_store_tree(src, dst);
 }
 
 async fn pin_wallet_protocol_1_6(stream: &mut TcpStream) {

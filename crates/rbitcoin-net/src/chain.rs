@@ -6403,7 +6403,7 @@ pub fn log_tip_accept_sh(
 use crate::most_work::work_better;
 
 /// Tiny-head regtest [`ChainHub`] for tests. Not an operator API.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 pub fn tiny_regtest_hub_labeled(label: &str) -> (rbitcoin_query::testutil::TempDir, ChainHub) {
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
     let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);

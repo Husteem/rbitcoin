@@ -49,10 +49,6 @@ async fn start_node_inbound(dir: &TempDir, max_inbound: usize) -> P2PNode {
     .expect("listen")
 }
 
-fn copy_store_tree(src: &std::path::Path, dst: &std::path::Path) {
-    rbitcoin_store::testutil::copy_store_tree(src, dst);
-}
-
 fn tip_hash_of(q: &Query) -> BlockHash {
     let h = q.tip_height().expect("tip");
     let (_, rec) = q.header_at_height(h).unwrap().unwrap();
@@ -113,7 +109,7 @@ fn padded_query_pad() -> &'static PaddedQueryPad {
 fn open_padded_query(dir: &TempDir) -> Query {
     let dest = dir.path().join("store");
     std::fs::create_dir_all(&dest).unwrap();
-    copy_store_tree(&padded_query_pad().keep.path().join("store"), &dest);
+    rbitcoin_store::testutil::copy_store_tree(&padded_query_pad().keep.path().join("store"), &dest);
     let q = Query::open_or_create_tiny(&dest).unwrap();
     q.set_block_filter_index(true).unwrap();
     assert_eq!(q.basic_filter_hwm().unwrap(), Some(1));

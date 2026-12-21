@@ -44,6 +44,8 @@ pub mod sp_tweaks;
 pub mod spend_sync;
 #[doc(hidden)]
 pub mod stamp;
+#[cfg(feature = "testutil")]
+#[doc(hidden)]
 pub mod testutil;
 #[doc(hidden)]
 pub mod wave_prevout;

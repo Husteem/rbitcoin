@@ -28,7 +28,6 @@ fn strong_commit_is_the_used_prefix_not_a_second_image() {
         "meter stays the logical body"
     );
     drop(t);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -48,7 +47,6 @@ fn strong_bit_past_the_reservation_is_corrupt() {
     );
     assert_eq!(t.committed_bytes(), 0);
     drop(t);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The image now holds the bit that used to be the 256 MiB boundary.
@@ -70,7 +68,6 @@ fn strong_bits_grow_past_the_old_256_mib_reservation() {
         t.committed_bytes()
     );
     drop(t);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Two flushes of the bit image and one store all return. Loom cannot run
@@ -114,7 +111,6 @@ fn two_strong_flushes_keep_a_store_that_returned() {
         );
     }
     drop(table);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A bit store after the flush has noticed dirt, and before new stores are
@@ -143,7 +139,6 @@ fn strong_store_before_exclude_is_in_this_flush() {
         "earlier byte must be in this flush"
     );
     assert!(!t.is_strong(Fk(9)).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Flush persists the live bit image. A bit store from the write hook is
@@ -184,7 +179,6 @@ fn strong_flush_writes_live_bytes_and_refuses_a_store() {
     drop(t);
     let t = StrongTxTable::open_tiny(&dir).unwrap();
     assert!(!t.is_strong(Fk(2)).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A failed bit-image `write_at` leaves that range dirty. The retry writes it.
@@ -223,7 +217,6 @@ fn strong_failed_write_keeps_the_range_dirty() {
         .read_at(FILE_HEADER_LEN as u64, &mut byte)
         .unwrap();
     assert_eq!(byte[0] & 1, 0, "retry writes the same slots");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A same-length bit rewrite still publishes the recorded body length.
@@ -246,7 +239,6 @@ fn strong_same_length_rewrite_publishes_logical_len() {
     let t = StrongTxTable::open_tiny(&dir).unwrap();
     assert!(!t.is_strong(Fk(3)).unwrap());
     assert!(t.is_strong(Fk(1)).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -270,7 +262,6 @@ fn strong_bitset_range_and_clear() {
     let t = StrongTxTable::open_tiny(&dir).unwrap();
     assert!(t.is_strong(Fk(1)).unwrap());
     assert!(!t.is_strong(Fk(5)).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An open that reads the body in several chunks sets the same bits as one
@@ -296,7 +287,6 @@ fn strong_open_in_chunks_reads_every_bit() {
             );
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -316,7 +306,6 @@ fn count_strong_in_fk_range_skips_zero_bytes() {
     drop(t);
     let t = StrongTxTable::open_tiny(&dir).unwrap();
     assert_eq!(t.count_strong_in_fk_range(1, 17).unwrap(), 2);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Count uses the L2 image. A scribbled `strong_tx.body` does not change it.
@@ -338,7 +327,6 @@ fn strong_tx_count_reads_l2_not_the_file() {
     }
     std::fs::write(&path, &bytes).unwrap();
     assert_eq!(t.count_strong_in_fk_range(1, 21).unwrap(), 20);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `strong_tx` stays L2 even when the Class C array cap would demote it.
@@ -367,7 +355,6 @@ fn strong_tx_always_l2_above_class_c_cap() {
         );
         assert!(t.is_strong(fk).unwrap());
     });
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -410,7 +397,6 @@ fn strong_store_on_another_thread_during_flush_is_refused() {
     drop(t);
     let t = StrongTxTable::open_tiny(&dir).unwrap();
     assert!(t.is_strong(Fk(1)).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -431,7 +417,6 @@ fn strong_write_behind_no_flush_keeps_old() {
         !t.is_strong(Fk(9)).unwrap(),
         "unflushed strong must not survive"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// High-fk-only dirties must write a suffix, not the full L2 image.
@@ -453,7 +438,6 @@ fn strong_high_fk_flush_writes_suffix_not_full_image() {
     t.flush_dirty().unwrap();
     assert!(t.is_strong(Fk(1)).unwrap());
     assert!(!t.is_strong(Fk(80_000)).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// In-prefix high-bit dirties must flush without losing low bits (suffix write).
@@ -486,7 +470,6 @@ fn strong_suffix_dirty_flush_preserves_prefix() {
     assert!(s.is_strong(Fk(5000)).unwrap());
     assert!(s.is_strong(Fk(9000)).unwrap());
     assert!(s.is_strong(Fk(9099)).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -506,7 +489,6 @@ fn strong_write_behind_flush_reopen() {
     assert!(!t.is_strong(Fk(5)).unwrap());
     assert!(!t.is_strong(Fk(8)).unwrap());
     assert!(t.is_strong(Fk(9)).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -554,5 +536,4 @@ fn strong_partial_bytes_unstrong_range_and_errors() {
         Err(StoreError::InvalidFk)
     ));
     assert!(matches!(t.is_strong(Fk::NULL), Err(StoreError::InvalidFk)));
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -91,7 +91,6 @@ fn header_txs_pair_crash_and_retry_restore_from_one_mark() {
     let t = rbitcoin_store::HeaderTxsTable::open(&dir).unwrap();
     assert_eq!((t.first.get(0).unwrap(), t.count.get(0).unwrap()), (5, 3));
     assert!(!class_c_mark(&dir).exists());
-    let _ = std::fs::remove_dir_all(&dir);
 
     // Retry rewriting one sidecar after a split crash still restores the pair.
     let dir2 = tmp("class-c-ahead");
@@ -108,7 +107,6 @@ fn header_txs_pair_crash_and_retry_restore_from_one_mark() {
     }
     let t = rbitcoin_store::HeaderTxsTable::open(&dir2).unwrap();
     assert_eq!((t.first.get(0).unwrap(), t.count.get(0).unwrap()), (5, 3));
-    let _ = std::fs::remove_dir_all(&dir2);
 }
 
 #[test]
@@ -129,14 +127,13 @@ fn header_txs_flush_dirsyncs_the_pair_once() {
             "the pair should sync guard/ once after the sidecars and once after the unlinks, got {dirs:?}"
         );
         assert!(
-            dirs.iter().any(|p| p == &dir),
+            dirs.iter().any(|p| p == dir.path()),
             "creating guard/ must sync the store directory, got {dirs:?}"
         );
     }
     // Windows `fsync_parent_dir` is a no-op, so the trace stays empty.
     #[cfg(not(unix))]
     drop(dirs);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -210,7 +207,6 @@ fn torn_header_txs_block_restores_from_ahead_image() {
         "the page-zero range was not restored"
     );
     assert!(!class_c_mark(&dir).exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -278,7 +274,6 @@ fn leftover_ahead_pages_survive_a_later_write() {
         s.header_txs.has_body(Fk(600)).unwrap(),
         "the committed range on the first page was lost"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The `confirmed[]` sidecar's rename must be durable before the payload

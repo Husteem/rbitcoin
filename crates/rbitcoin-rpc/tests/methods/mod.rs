@@ -196,7 +196,7 @@ fn empty_102_pad() -> &'static Empty102Pad {
 fn ctx_from_empty_102() -> (RpcContext, TempDir, Vec<Txid>) {
     let dir = TempDir::labeled("rpc-meth").expect("temp dir");
     let dest = dir.path().join("store");
-    copy_store_tree(&empty_102_pad().store, &dest);
+    rbitcoin_store::testutil::copy_store_tree(&empty_102_pad().store, &dest);
     let ctx = open_ctx(&dir);
     ctx.query.flush().expect("flush empty-102 copy");
     assert_eq!(ctx.query.tip_height(), Some(Height(102)));
@@ -1910,7 +1910,7 @@ fn ctx_from_mature_pad_with(
 ) -> (RpcContext, TempDir, Arc<rbitcoin_net::ChainHub>) {
     let dir = TempDir::labeled("rpc-gen").expect("temp dir");
     let dest = dir.path().join("store");
-    copy_store_tree(&mature_regtest_pad().store, &dest);
+    rbitcoin_store::testutil::copy_store_tree(&mature_regtest_pad().store, &dest);
     let hub = open_regtest_hub(&dest, params);
     hub.ensure_genesis().unwrap();
     regtest_ctx(dir, hub, max_wu, relay)
@@ -1971,10 +1971,6 @@ fn regtest_ctx(
         client_version: 190_000,
     };
     (ctx, dir, hub)
-}
-
-fn copy_store_tree(src: &std::path::Path, dst: &std::path::Path) {
-    rbitcoin_store::testutil::copy_store_tree(src, dst);
 }
 
 fn p2wpkh_regtest() -> (String, ScriptBuf) {

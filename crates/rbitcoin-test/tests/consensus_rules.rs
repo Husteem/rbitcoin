@@ -50,11 +50,11 @@ fn empty_chain_snaps() -> &'static EmptyChainSnaps {
         extend_empty_chain(&live, 11);
         let h11 = keep.path().join("h11");
         std::fs::create_dir_all(&h11).unwrap();
-        copy_store_tree(&live, &h11);
+        rbitcoin_store::testutil::copy_store_tree(&live, &h11);
         extend_empty_chain(&live, 99);
         let h99 = keep.path().join("h99");
         std::fs::create_dir_all(&h99).unwrap();
-        copy_store_tree(&live, &h99);
+        rbitcoin_store::testutil::copy_store_tree(&live, &h99);
         extend_empty_chain(&live, 100);
         EmptyChainSnaps {
             _keep: keep,
@@ -82,10 +82,6 @@ fn extend_empty_chain(store: &std::path::Path, last: u32) {
     q.flush().expect("flush empty chain");
 }
 
-fn copy_store_tree(src: &std::path::Path, dst: &std::path::Path) {
-    rbitcoin_store::testutil::copy_store_tree(src, dst);
-}
-
 fn open_empty_snap(which: EmptySnap) -> (TestDatadir, Query) {
     let pad = empty_chain_snaps();
     let src = match which {
@@ -96,7 +92,7 @@ fn open_empty_snap(which: EmptySnap) -> (TestDatadir, Query) {
     let td = TestDatadir::new().unwrap();
     let dst = td.store_path();
     std::fs::create_dir_all(&dst).unwrap();
-    copy_store_tree(src, &dst);
+    rbitcoin_store::testutil::copy_store_tree(src, &dst);
     let q = Query::open_or_create_tiny(&dst).unwrap();
     q.flush().expect("flush empty chain copy");
     (td, q)

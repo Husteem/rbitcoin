@@ -2784,18 +2784,6 @@ fn fold_rounds_open_page_checkpoint_policy_and_written_dir_bytes() {
     assert_eq!(log.stats().idx_bytes, 16 + 2 * 16 + 3 * 12);
 }
 
-fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
-        if e.file_type().unwrap().is_dir() {
-            copy_dir(&e.path(), &to.join(e.file_name()));
-        } else {
-            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
-        }
-    }
-}
-
 /// A damaged directory refuses open; it never reads as pages without a
 /// record. Each case damages a copy of one store whose directory is a base
 /// with pages and a log of two batches.
@@ -2856,7 +2844,7 @@ fn a_damaged_directory_refuses_open() {
     ];
     for (what, damage) in cases {
         let copy = dir();
-        copy_dir(&d, &copy);
+        rbitcoin_store::testutil::copy_store_tree(&d, &copy);
         damage(&delta_dir(&copy));
         assert!(reload(&copy, pub_len).is_err(), "{what}");
     }
