@@ -146,7 +146,7 @@ pub use reactor::{
     hold_store_permit, is_join_error, off_pool, off_pool_budgeted, release_store_permit,
     spawn_with_store_budget, with_heavy_turn, with_store_budget, BlockingRegion, StorePermitGuard,
 };
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 pub use reactor::{with_store_budget_waiters, StoreBudgetWait};
 pub use seeds::{
     default_port, default_rpc_port, dns_seeds, resolve_dns_seeds, socks_dns_seed_dests, AddrMan,

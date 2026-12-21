@@ -27,7 +27,7 @@ use rbitcoin_store::durability::Durable as _;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -1806,7 +1806,7 @@ pub struct MempoolHub {
     #[doc(hidden)]
     pub broadcast_admit_parked: AtomicBool,
     /// Local broadcasts waiting for the admit that holds their txid to settle.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     tentative_waiters: AtomicUsize,
     next_tentative: AtomicU64,
     /// Wakes local broadcasts when a [`Tentative`] admit settles.
@@ -1842,7 +1842,7 @@ pub struct MempoolHub {
     template_prev: Mutex<Option<[u8; 32]>>,
     /// Readers blocked in [`Self::template_prev`]. The uncontended path does
     /// not touch it.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     template_prev_waiters: AtomicUsize,
     /// Hash the active [`TemplateHold`] will publish on drop. Nested holds
     /// write this; only the outer hold sends it.
@@ -1971,10 +1971,10 @@ std::thread_local! {
     static TEMPLATE_HOLD_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 struct LeaveWait<'a>(&'a AtomicUsize);
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 impl Drop for LeaveWait<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
@@ -2397,7 +2397,7 @@ impl MempoolHub {
             pause_after_broadcast_admit: AtomicBool::new(false),
             #[cfg(debug_assertions)]
             broadcast_admit_parked: AtomicBool::new(false),
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "testutil"))]
             tentative_waiters: AtomicUsize::new(0),
             next_tentative: AtomicU64::new(0),
             tentative_settled: tokio::sync::Notify::new(),
@@ -2428,7 +2428,7 @@ impl MempoolHub {
             template_updates: AtomicU64::new(0),
             template_watch: tokio::sync::watch::channel(0).0,
             template_prev: Mutex::new(None),
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "testutil"))]
             template_prev_waiters: AtomicUsize::new(0),
             template_commit: Mutex::new(None),
             pool_settle: SettleGate::new(),
@@ -7806,7 +7806,7 @@ impl MempoolHub {
     }
 
     /// Reads parked waiting for a hold to end on this hub.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     #[doc(hidden)]
     pub fn settle_waiters(&self) -> usize {
         self.pool_settle.waiting.load(Ordering::SeqCst)
@@ -7834,9 +7834,9 @@ impl MempoolHub {
             Ok(guard) => *guard,
             Err(std::sync::TryLockError::Poisoned(poisoned)) => *poisoned.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
-                #[cfg(debug_assertions)]
+                #[cfg(all(debug_assertions, feature = "testutil"))]
                 self.template_prev_waiters.fetch_add(1, Ordering::SeqCst);
-                #[cfg(debug_assertions)]
+                #[cfg(all(debug_assertions, feature = "testutil"))]
                 let _leave = LeaveWait(&self.template_prev_waiters);
                 let guard = self
                     .template_prev
@@ -7848,13 +7848,13 @@ impl MempoolHub {
     }
 
     /// Readers parked in [`Self::template_prev`].
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     pub fn template_prev_waiters(&self) -> usize {
         self.template_prev_waiters.load(Ordering::SeqCst)
     }
 
     /// Local broadcasts waiting for the admit that holds their txid to settle.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     pub fn tentative_waiters(&self) -> usize {
         self.tentative_waiters.load(Ordering::SeqCst)
     }
@@ -7923,9 +7923,9 @@ impl MempoolHub {
             if !tentative {
                 return live;
             }
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "testutil"))]
             self.tentative_waiters.fetch_add(1, Ordering::SeqCst);
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "testutil"))]
             let _leave = LeaveWait(&self.tentative_waiters);
             settled.await;
         }
@@ -7943,9 +7943,9 @@ impl MempoolHub {
         if held == 0 {
             return false;
         }
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         self.tentative_waiters.fetch_add(1, Ordering::SeqCst);
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         let _leave = LeaveWait(&self.tentative_waiters);
         settled.await;
         true

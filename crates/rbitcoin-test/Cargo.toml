@@ -19,7 +19,7 @@ rbitcoin-store = { workspace = true, features = ["testutil"] }
 rbitcoin-query = { workspace = true, features = ["testutil"] }
 rbitcoin-consensus = { workspace = true, features = ["testutil"] }
 rbitcoin-net = { workspace = true, features = ["testutil"] }
-rbitcoin-ibd = { workspace = true }
+rbitcoin-ibd = { workspace = true, features = ["testutil"] }
 rbitcoin-rpc = { workspace = true }
 rbitcoin-electrum = { workspace = true }
 rbitcoin-esplora = { workspace = true }

@@ -1247,7 +1247,7 @@ impl ActiveMempool {
         let compacted = self.compact_and_remap();
         self.compact_stats.runs += 1;
         let wall = started.elapsed();
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         let wall = wall + self.store.testing_compact_stretch();
         self.compact_stats.wall_ns = self
             .compact_stats
@@ -1302,7 +1302,7 @@ impl ActiveMempool {
             }
         }
         for row in &rows {
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "testutil"))]
             self.store.testing_remap_interrupt(row.slot, rows.len());
             self.graph.set_slot(&row.txid, row.slot);
             if row.trust_kept {
