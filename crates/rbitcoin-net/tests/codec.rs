@@ -73,7 +73,7 @@ fn frame_decode_headers_block_and_command_validation() {
         None
     );
 
-    let regtest_genesis = genesis_block(Network::Regtest);
+    let regtest_genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let rg_payload = serialize(&regtest_genesis);
     let rg_magic = Magic::from(Network::Regtest);
     for extra in [&[][..], &[0u8][..], &[0u8; 6][..], &[0xffu8; 3][..]] {
@@ -282,7 +282,7 @@ fn frame_helpers_ping_headers_notfound_and_encode_cost() {
     }
 
     assert!(!encode_is_cpu_heavy(&NetworkMessage::Verack));
-    let one = genesis_block(Network::Regtest).header;
+    let one = rbitcoin_consensus::testutil::regtest_genesis().header;
     assert!(!encode_is_cpu_heavy(&NetworkMessage::Headers(vec![])));
     assert!(!encode_is_cpu_heavy(&NetworkMessage::Headers(vec![one; 8])));
     assert!(encode_is_cpu_heavy(&NetworkMessage::Headers(vec![one; 9])));
@@ -474,7 +474,7 @@ fn short_merkleblock_is_unknown_without_decoding() {
     use bitcoin::consensus::serialize;
     use bitcoin::MerkleBlock;
 
-    let genesis = genesis_block(Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let mb = MerkleBlock::from_block_with_predicate(&genesis, |_| true);
     let payload = serialize(&mb);
     match frame(*b"merkleblock\0", payload).try_decode() {
@@ -592,7 +592,7 @@ fn witness_tx_cmpctblock_and_blocktxn_still_decode() {
         other => panic!("expected tx, got {other:?}"),
     }
 
-    let genesis = genesis_block(Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let compact = CmpctBlock {
         compact_block: HeaderAndShortIds {
             header: genesis.header,

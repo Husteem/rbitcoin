@@ -565,7 +565,7 @@ async fn hostile_peer_session() {
         "inv, notfound, tx, and addr share the send budget"
     );
 
-    let block = bitcoin::blockdata::constants::genesis_block(Network::Regtest);
+    let block = rbitcoin_consensus::testutil::regtest_genesis();
     let block_n = block.total_size();
     assert!(block_n > 64, "a block is not the fallback size");
     assert_eq!(
@@ -668,11 +668,11 @@ async fn pong_after(raw: &mut V2PlainSession, nonce: u64) -> bool {
 /// policy reject leave the session up. The tenth script failure closes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn script_failures_disconnect_a_relay_peer_and_policy_rejects_do_not() {
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::{Amount, Transaction, TxOut};
 
     let mut t = paused_serve("script-reject-score", 0, &["/rbitcoin:test(script-reject)/"]).await;
     let hub = Arc::clone(&t.node.hub);
-    let op_true = ScriptBuf::from_bytes(vec![0x51]);
+    let op_true = rbitcoin_consensus::testutil::op_true_script();
     hub.mine(10, ScriptBuf::from_bytes(vec![0x00]), vec![])
         .unwrap();
     hub.mine(100, op_true.clone(), vec![]).unwrap();
@@ -691,15 +691,7 @@ async fn script_failures_disconnect_a_relay_peer_and_policy_rejects_do_not() {
         Transaction {
             version: bitcoin::transaction::Version::TWO,
             lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: coinbase.compute_txid(),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
+            input: vec![rbitcoin_consensus::testutil::tx_in_max(coinbase.compute_txid(), 0)],
             output: vec![TxOut {
                 value: Amount::from_sat(value.saturating_add_signed(extra)),
                 script_pubkey: op_true.clone(),
@@ -1222,7 +1214,7 @@ async fn cap_evicts_only_after_the_store_accepts() {
     let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cap-evict-store");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
-    hub.mine(CAP_TIP, ScriptBuf::from_bytes(vec![0x51]), vec![])
+    hub.mine(CAP_TIP, rbitcoin_consensus::testutil::op_true_script(), vec![])
         .unwrap();
     let tip = hub
         .query
@@ -1385,7 +1377,7 @@ async fn cap_accepts_the_next_header_when_equal_work_fills_the_map() {
     let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cap-evict-equal");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
-    hub.mine(CAP_TIP, ScriptBuf::from_bytes(vec![0x51]), vec![])
+    hub.mine(CAP_TIP, rbitcoin_consensus::testutil::op_true_script(), vec![])
         .unwrap();
     let tip = hub
         .query
@@ -1498,7 +1490,7 @@ async fn cap_accepts_the_next_header_when_failed_pow_fills_the_map() {
     let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cap-evict-pow");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
-    hub.mine(CAP_TIP, ScriptBuf::from_bytes(vec![0x51]), vec![])
+    hub.mine(CAP_TIP, rbitcoin_consensus::testutil::op_true_script(), vec![])
         .unwrap();
     let tip = hub
         .query
@@ -1604,7 +1596,7 @@ async fn cap_counts_one_repeated_header() {
     let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cap-evict-repeat");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
-    hub.mine(CAP_TIP, ScriptBuf::from_bytes(vec![0x51]), vec![])
+    hub.mine(CAP_TIP, rbitcoin_consensus::testutil::op_true_script(), vec![])
         .unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
     let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18444);
@@ -1700,7 +1692,7 @@ async fn cap_store_kept_headers_skip_a_rejected_tip_child() {
     let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cap-evict-reject");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
-    hub.mine(CAP_TIP, ScriptBuf::from_bytes(vec![0x51]), vec![])
+    hub.mine(CAP_TIP, rbitcoin_consensus::testutil::op_true_script(), vec![])
         .unwrap();
     let tip = hub
         .query
@@ -1776,7 +1768,7 @@ async fn cap_store_kept_headers_skip_an_earlier_hash() {
     let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cap-evict-walk");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
-    hub.mine(CAP_TIP, ScriptBuf::from_bytes(vec![0x51]), vec![])
+    hub.mine(CAP_TIP, rbitcoin_consensus::testutil::op_true_script(), vec![])
         .unwrap();
     let tip = hub
         .query
@@ -1831,7 +1823,7 @@ async fn cap_already_stored_tip_frees_no_slot() {
     let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cap-evict-stored-tip");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
-    hub.mine(CAP_TIP, ScriptBuf::from_bytes(vec![0x51]), vec![])
+    hub.mine(CAP_TIP, rbitcoin_consensus::testutil::op_true_script(), vec![])
         .unwrap();
     let tip = hub
         .query

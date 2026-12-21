@@ -25,6 +25,7 @@ mutants = []
 testutil = []
 
 [dev-dependencies]
+rbitcoin-consensus = { workspace = true, features = ["testutil"] }
 rbitcoin-mempool = { path = ".", features = ["testutil"] }
 rbitcoin-store = { workspace = true, features = ["testutil"] }
 

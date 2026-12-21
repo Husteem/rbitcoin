@@ -37,19 +37,11 @@ fn overlay_csv_102_is_lax_at_101_strict_at_102() {
         100,
         1,
     );
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let parent = Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: cbs[0],
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(cbs[0], 0)],
         output: vec![TxOut {
             value: Amount::from_sat(50_0000_0000 - 1_000),
             script_pubkey: spk.clone(),
@@ -108,15 +100,7 @@ fn overlay_csv_102_is_lax_at_101_strict_at_102() {
     let p_lax = Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: cbs2[0],
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(cbs2[0], 0)],
         output: vec![TxOut {
             value: Amount::from_sat(50_0000_0000 - 1_000),
             script_pubkey: spk.clone(),
@@ -145,7 +129,7 @@ fn overlay_csv_102_is_lax_at_101_strict_at_102() {
         b101l.block_hash(),
         b101l.header.time + 600,
         102,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
         vec![c_lax],
     );
     accept_and_connect_block(&q2, &lax, Height(102), &b102l, Milestone::NONE)

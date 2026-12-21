@@ -25,7 +25,7 @@ fn block_with(txs: Vec<Transaction>) -> Block {
         },
         txdata: txs,
     };
-    block.header.merkle_root = block.compute_merkle_root().expect("merkle");
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
     block
 }
 
@@ -39,10 +39,7 @@ fn coinbase() -> Transaction {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000)],
     }
 }
 
@@ -63,10 +60,7 @@ fn tx_with(input: Vec<TxIn>) -> Transaction {
         version: bitcoin::transaction::Version::ONE,
         lock_time: LockTime::ZERO,
         input,
-        output: vec![TxOut {
-            value: Amount::from_sat(1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1_000)],
     }
 }
 
@@ -99,15 +93,10 @@ fn duplicate_input_is_one_set_for_the_block() {
     for i in 0..64u32 {
         let mut tid = [0u8; 32];
         tid[..4].copy_from_slice(&i.to_le_bytes());
-        input.push(TxIn {
-            previous_output: OutPoint {
-                txid: Txid::from_byte_array(tid),
-                vout: i,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        });
+        input.push(rbitcoin_consensus::testutil::tx_in_max(
+            Txid::from_byte_array(tid),
+            i,
+        ));
     }
     validate_block_structure(&block_with(vec![coinbase(), tx_with(input)]), &ctx())
         .expect("64 unique inputs");

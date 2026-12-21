@@ -80,10 +80,7 @@ fn make_script_path_spend_with(
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness: Witness::from_slice(&wit),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
     };
     let job = {
         let txid = [0u8; 32];
@@ -112,7 +109,7 @@ fn script_path_job(leaf_ver: u8, mut stack: Vec<Vec<u8>>, annex: bool) -> Script
     let internal_sk = SecretKey::from_slice(&[3u8; 32]).unwrap();
     let internal_kp = Keypair::from_secret_key(&secp, &internal_sk);
     let (internal, _) = internal_kp.x_only_public_key();
-    let leaf = ScriptBuf::from_bytes(vec![0x51]);
+    let leaf = rbitcoin_consensus::testutil::op_true_script();
     let mut eng = TapLeafHash::engine();
     leaf_ver.consensus_encode(&mut eng).expect("engine");
     leaf.as_script().consensus_encode(&mut eng).expect("engine");
@@ -145,10 +142,7 @@ fn script_path_job(leaf_ver: u8, mut stack: Vec<Vec<u8>>, annex: bool) -> Script
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness: Witness::from_slice(&refs),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
     };
     ScriptCheckJob::with_txid([0u8; 32], vec![prevout], tx, super::super::standard_flags())
 }
@@ -323,7 +317,7 @@ fn script_path_accepts_two_merkle_nodes() {
     let internal_sk = SecretKey::from_slice(&[3u8; 32]).unwrap();
     let internal_kp = Keypair::from_secret_key(&secp, &internal_sk);
     let (internal_xonly, _) = internal_kp.x_only_public_key();
-    let leaf = ScriptBuf::from_bytes(vec![0x51]);
+    let leaf = rbitcoin_consensus::testutil::op_true_script();
     let spend_info = TaprootBuilder::new()
         .add_leaf(2, leaf.clone())
         .expect("leaf")
@@ -415,10 +409,7 @@ fn empty_witness_and_bad_sig_len() {
                 sequence: Sequence::MAX,
                 witness: Witness::new(),
             }],
-            output: vec![TxOut {
-                value: Amount::from_sat(1),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
+            output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
         };
         let flags = super::super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
@@ -479,10 +470,7 @@ fn key_path_accepts_valid_schnorr() {
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
     };
 
     let mut cache = SighashCache::new(&tx);
@@ -527,10 +515,7 @@ fn key_path_rejects_65_byte_sighash_byte_zero() {
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
     };
 
     let mut cache = SighashCache::new(&tx);
@@ -596,10 +581,7 @@ fn key_path_annex_must_enter_sighash() {
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
     };
     let annex_bytes: &[u8] = &[0x50, 0x00, 0xde, 0xad]; // Libre-legal payload
     let prevouts = Prevouts::All(std::slice::from_ref(&prevout));
@@ -680,10 +662,7 @@ fn key_path_empty_annex_payload() {
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
     };
     let prevouts = Prevouts::All(std::slice::from_ref(&prevout));
     let annex = Annex::new(annex_bytes).unwrap();
@@ -755,10 +734,7 @@ fn script_path_annex_checksig() {
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
     };
     let leaf_hash = TapLeafHash::from_script(leaf.as_script(), LeafVersion::TapScript);
     let prevouts = Prevouts::All(std::slice::from_ref(&prevout));
@@ -946,20 +922,14 @@ fn script_path_many_inputs_hash_spent_outputs_once() {
         version: bitcoin::transaction::Version::TWO,
         lock_time: LockTime::ZERO,
         input: (0..prevouts.len())
-            .map(|i| TxIn {
-                previous_output: OutPoint {
-                    txid: bitcoin::Txid::from_byte_array([1; 32]),
-                    vout: i as u32,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
+            .map(|i| {
+                rbitcoin_consensus::testutil::tx_in_rbf(
+                    bitcoin::Txid::from_byte_array([1; 32]),
+                    i as u32,
+                )
             })
             .collect(),
-        output: vec![TxOut {
-            value: Amount::from_sat(1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1_000)],
     };
     let leaf_hash = TapLeafHash::from_script(&leaf, LeafVersion::TapScript);
     let mut cache = SighashCache::new(tx.clone());
@@ -1024,7 +994,7 @@ fn script_path_two_leaf_merkle_path() {
 
     // DFS order: left then right at depth 1.
     let left = ScriptBuf::from_bytes(vec![0x51, 0x51]); // OP_TRUE OP_TRUE (not used)
-    let right = ScriptBuf::from_bytes(vec![0x51]); // OP_TRUE
+    let right = rbitcoin_consensus::testutil::op_true_script(); // OP_TRUE
     let builder = TaprootBuilder::new()
         .add_leaf(1, left)
         .unwrap()
@@ -1051,10 +1021,7 @@ fn script_path_two_leaf_merkle_path() {
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness: Witness::from_slice(&[right.as_bytes(), control.serialize().as_slice()]),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
     };
     let job = {
         let txid = [0u8; 32];
@@ -1119,10 +1086,7 @@ fn script_path_codeseparator_checksig_chain() {
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
     };
 
     let leaf_hash = TapLeafHash::from_script(leaf.as_script(), LeafVersion::TapScript);
@@ -1194,10 +1158,7 @@ fn key_path_rejects_bad_sig() {
             sequence: Sequence::MAX,
             witness: Witness::from_slice(&[[0u8; 64].as_slice()]),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
     };
     let job = {
         let txid = [0u8; 32];

@@ -1,7 +1,5 @@
-use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
-use bitcoin::transaction::Version;
-use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, Txid};
 use rbitcoin_mempool::accept::MapUtxoProvider;
 use rbitcoin_mempool::{ActiveMempool, ChainTipCtx, Coin, Removal, RemovalReason};
 
@@ -32,10 +30,7 @@ fn chain_coins(n: u32) -> MapUtxoProvider {
     let map = (0..n)
         .map(|i| {
             let coin = Coin {
-                txout: TxOut {
-                    value: Amount::from_sat(COIN_SAT),
-                    script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-                },
+                txout: rbitcoin_consensus::testutil::op_true_out(COIN_SAT),
                 create_height: 1,
                 create_mtp: 0,
                 is_coinbase: false,
@@ -50,22 +45,12 @@ fn chain_coins(n: u32) -> MapUtxoProvider {
 /// Spend `op` (worth `value`) into `outs` equal outputs, paying `fee`.
 fn spend(op: OutPoint, value: u64, outs: u64, fee: u64) -> Transaction {
     let each = (value - fee) / outs;
-    Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: op,
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: (0..outs)
-            .map(|_| TxOut {
-                value: Amount::from_sat(each),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            })
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(op.txid, op.vout)],
+        (0..outs)
+            .map(|_| rbitcoin_consensus::testutil::op_true_out(each))
             .collect(),
-    }
+    )
 }
 
 /// One cluster: a single tx, a chain, or a parent with children. Members are

@@ -1505,9 +1505,7 @@ fn confirm_txstat_miss_is_corrupt() {
     use bitcoin::absolute::LockTime;
     use bitcoin::block::{Header as BlockHeader, Version as BlockVersion};
     use bitcoin::transaction::Version;
-    use bitcoin::{
-        Amount, Block, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
-    };
+    use bitcoin::{Block, Transaction};
 
     let (_dir, q) = temp_query("txstat-miss-pinned");
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
@@ -1518,19 +1516,11 @@ fn confirm_txstat_miss_is_corrupt() {
     let spend = Transaction {
         version: Version::ONE,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(parent_txid),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(
+            bitcoin::Txid::from_byte_array(parent_txid),
+            0,
+        )],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     let txid = spend.compute_txid().to_byte_array();
     let block = std::sync::Arc::new(Block {
@@ -1595,9 +1585,7 @@ fn archive_plan_fee_rows_follow_packed_txs() {
     use bitcoin::absolute::LockTime;
     use bitcoin::block::{Header as BlockHeader, Version as BlockVersion};
     use bitcoin::transaction::Version;
-    use bitcoin::{
-        Amount, Block, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
-    };
+    use bitcoin::{Block, Transaction};
 
     let (_dir, q) = temp_query("txstat-fee-rows");
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
@@ -1607,19 +1595,11 @@ fn archive_plan_fee_rows_follow_packed_txs() {
     let spend = Transaction {
         version: Version::ONE,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(parent_txid),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(
+            bitcoin::Txid::from_byte_array(parent_txid),
+            0,
+        )],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     let txid = spend.compute_txid().to_byte_array();
     let block = std::sync::Arc::new(Block {

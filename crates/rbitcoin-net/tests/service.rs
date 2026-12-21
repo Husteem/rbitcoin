@@ -167,9 +167,7 @@ fn magic_for_all_networks() {
 
 #[test]
 fn custom_signet_uses_challenge_derived_magic() {
-    use bitcoin::ScriptBuf;
-
-    let challenge = ScriptBuf::from_bytes(vec![0x51]);
+    let challenge = rbitcoin_consensus::testutil::op_true_script();
     let params = ChainParams::custom_signet(challenge, 60).unwrap();
     assert_eq!(
         magic_for_params(&params),

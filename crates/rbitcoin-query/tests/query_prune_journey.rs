@@ -1390,8 +1390,7 @@ fn wire_reorg_restores_the_archived_witness() {
     use bitcoin::absolute::LockTime;
     use bitcoin::block::{Header, Version};
     use bitcoin::{
-        Amount, Block, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode,
-        TxOut, Witness,
+        Block, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode, Witness,
     };
     use rbitcoin_consensus::{ChainParams, Milestone};
     use rbitcoin_query::accept_and_connect_block;
@@ -1408,10 +1407,7 @@ fn wire_reorg_restores_the_archived_witness() {
                 sequence: Sequence::MAX,
                 witness: Witness::new(),
             }],
-            output: vec![TxOut {
-                value: Amount::from_sat(50_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
+            output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000)],
         }
     }
     fn mine(prev: bitcoin::BlockHash, time: u32, height: u32, tag: u8) -> Block {
@@ -1427,7 +1423,7 @@ fn wire_reorg_restores_the_archived_witness() {
             },
             txdata: vec![coinbase(height, tag)],
         };
-        block.header.merkle_root = block.compute_merkle_root().unwrap();
+        rbitcoin_consensus::testutil::seal_merkle(&mut block);
         let target = bitcoin::Target::from_compact(bits);
         for nonce in 0..u32::MAX {
             block.header.nonce = nonce;

@@ -299,7 +299,10 @@ fn inputs_that_never_hash_cannot_pay_for_22_script_inputs() {
     );
     let spk = ScriptBuf::from_bytes(spk);
     let mut prevouts = vec![txout(&spk); script_inputs];
-    prevouts.extend(vec![txout(&ScriptBuf::from_bytes(vec![0x51])); credit]);
+    prevouts.extend(vec![
+        txout(&rbitcoin_consensus::testutil::op_true_script());
+        credit
+    ]);
     let hashed = (script_inputs * 100) as u64 * preimage_len(&tx, 0, spk.as_bytes());
     assert!(tx.weight().to_wu() < 400_000);
     assert_eq!(hashed, 228_868_200);

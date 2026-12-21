@@ -2833,7 +2833,7 @@ fn regtest_mempool_pad(
 ) {
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
     let params = rbitcoin_consensus::ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     rbitcoin_query::accept_and_connect_block(
         &q,
         &params,

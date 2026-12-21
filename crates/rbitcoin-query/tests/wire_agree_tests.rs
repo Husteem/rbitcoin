@@ -2,7 +2,7 @@
 #![cfg(test)]
 use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
-use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, Witness};
 
 use bitcoin::transaction::Version;
 
@@ -19,10 +19,7 @@ fn legacy_1in() -> Transaction {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_000)],
     }
 }
 
@@ -45,10 +42,7 @@ fn block_wire_walk_agrees_with_decode() {
         version: Version::TWO,
         lock_time: LockTime::ZERO,
         input: vec![],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     // Segwit with one empty and one non-empty witness decodes; rewriting
     // the non-empty stack count to 0 hits the all-empty refusal.

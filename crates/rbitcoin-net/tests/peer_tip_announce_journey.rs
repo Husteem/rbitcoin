@@ -5,7 +5,7 @@ enum Ann {
 }
 
 fn op_true() -> ScriptBuf {
-    ScriptBuf::from_bytes(vec![0x51])
+    rbitcoin_consensus::testutil::op_true_script()
 }
 
 struct TipAnnouncePad {
@@ -244,7 +244,7 @@ fn getblocks_ibd_stop_tx_skip_and_continuation() {
 
     // 2. Shared height-102 hub: getblocks MSG_BLOCK order, hashStop, and gone tx skip.
     let (_dir, hub) = open_tip_announce_hub("getblocks-inv");
-    let genesis = bitcoin::blockdata::constants::genesis_block(Network::Regtest).block_hash();
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis().block_hash();
     let chain = best_chain_from_1(&hub, 102);
     let inv = getblocks_inv(
         &hub,
@@ -338,7 +338,7 @@ fn best_chain_from_1(hub: &ChainHub, n: usize) -> Vec<BlockHash> {
         out.push(prev);
     }
     out.reverse();
-    let genesis = bitcoin::blockdata::constants::genesis_block(Network::Regtest).block_hash();
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis().block_hash();
     assert_eq!(
         hub.header_of(&out[0]).expect("height 1").prev_blockhash,
         genesis,
@@ -372,7 +372,7 @@ fn getblocks_full_page_continues_with_a_tip_inv() {
     // 144-block confirm waves, not 510 single accepts on the tip-accept lane.
     hub.confirm_empty_regtest(510).unwrap();
     let chain = best_chain_from_1(&hub, 510);
-    let genesis = bitcoin::blockdata::constants::genesis_block(Network::Regtest).block_hash();
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis().block_hash();
     let mut follow = PeerFollowState::new();
     let inv = getblocks_inv(
         &hub,
@@ -748,7 +748,7 @@ async fn tip_announce_prefill_knob() {
     let (_dir, hub) = open_tip_announce_hub("tip-prefill-knob");
     let hub = &hub;
     use bitcoin::absolute::LockTime;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::{Amount, Transaction, TxOut};
     use rbitcoin_primitives::Height;
     let tip = hub.tip_hash().unwrap();
     let cb = hub
@@ -760,12 +760,7 @@ async fn tip_announce_prefill_knob() {
     let extra = Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint { txid: cb, vout: 0 },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(cb, 0 )],
         output: vec![TxOut {
             value: Amount::from_sat(49_9999_0000),
             script_pubkey: op_true(),
@@ -838,7 +833,7 @@ async fn tip_announce_hb_relays_before_connect() {
     let hub = &hub;
     use bitcoin::absolute::LockTime;
     use bitcoin::bip152::HeaderAndShortIds;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::{Amount, Transaction, TxOut};
     use rbitcoin_primitives::Height;
     let cb = hub
         .query
@@ -849,12 +844,7 @@ async fn tip_announce_hb_relays_before_connect() {
     let bad = Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: LockTime::from_height(500_000).unwrap(),
-        input: vec![TxIn {
-            previous_output: OutPoint { txid: cb, vout: 0 },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(cb, 0 )],
         output: vec![TxOut {
             value: Amount::from_sat(49_9999_0000),
             script_pubkey: op_true(),
@@ -969,7 +959,7 @@ async fn tip_announce_unsolicited_blocktxn_does_not_feed_extra() {
         },
         txdata: vec![coinbase.clone(), spend.clone()],
     };
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
     rbitcoin_consensus::grind_regtest_pow(&mut block.header);
     let hsi = HeaderAndShortIds::from_block(&block, 0xbeef, 2, &[0, 1]).unwrap();
     let (out_tx, _out_rx) = peer_out_channel();

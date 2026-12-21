@@ -265,7 +265,7 @@ fn pin_subsidy_interval_two_overlay() {
 
     let mut excess = mine_regtest_block(h1.block_hash(), h1.header.time + 601, 2, vec![]);
     excess.txdata[0].output[0].value = Amount::from_sat(25_0000_0000 + 1);
-    excess.header.merkle_root = excess.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut excess);
     grind_pow(&mut excess);
     let err = accept_and_connect_block(&q, &params, Height(2), &excess, Milestone::NONE);
     assert!(
@@ -275,7 +275,7 @@ fn pin_subsidy_interval_two_overlay() {
 
     let mut h2 = mine_regtest_block(h1.block_hash(), h1.header.time + 600, 2, vec![]);
     h2.txdata[0].output[0].value = Amount::from_sat(25_0000_0000);
-    h2.header.merkle_root = h2.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut h2);
     grind_pow(&mut h2);
     accept_and_connect_block(&q, &params, Height(2), &h2, Milestone::NONE)
         .expect("first halving empty is 25 BTC");
@@ -707,7 +707,7 @@ fn header_and_spending_boundaries() {
 
     let mut excess = mine_regtest_block(tip, time, 101, vec![]);
     excess.txdata[0].output[0].value = Amount::from_sat(50_0000_0000 + 1);
-    excess.header.merkle_root = excess.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut excess);
     grind_pow(&mut excess);
     let err = accept_and_connect_block(&q, &params, Height(101), &excess, Milestone::NONE);
     assert!(
@@ -786,7 +786,7 @@ fn bip30_duplicate_coinbase_in_one_batch() {
     let b1 = mine_regtest_block(g.block_hash(), g.header.time + 600, 1, vec![]);
     let mut b2 = mine_regtest_block(b1.block_hash(), b1.header.time + 600, 2, vec![]);
     b2.txdata[0] = b1.txdata[0].clone();
-    b2.header.merkle_root = b2.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut b2);
     rbitcoin_consensus::grind_regtest_pow(&mut b2.header);
     let bip30 = |r: &Result<_, ConfirmError>| matches!(r, Err(ConfirmError::Rules(ConsensusError::BadTx(s))) if s.contains("BIP30"));
 
@@ -844,7 +844,7 @@ fn repeated_coinbase_chain(
             (1, _) => x = Some(b.txdata[0].clone()),
             (103, Some(first)) if recreate => {
                 b.txdata[0] = first.clone();
-                b.header.merkle_root = b.compute_merkle_root().unwrap();
+                rbitcoin_consensus::testutil::seal_merkle(&mut b);
                 rbitcoin_consensus::grind_regtest_pow(&mut b.header);
             }
             _ => {}
@@ -923,7 +923,7 @@ fn future_height_coinbase_over_unspent() -> Chain {
         let mut b = rbitcoin_consensus::mine_regtest_paying(prev, time, h, op_true.clone(), vec![]);
         if h != 2 {
             b.txdata[0] = x.clone();
-            b.header.merkle_root = b.compute_merkle_root().unwrap();
+            rbitcoin_consensus::testutil::seal_merkle(&mut b);
             rbitcoin_consensus::grind_regtest_pow(&mut b.header);
         }
         run.push((Height(h), b));
@@ -1038,7 +1038,7 @@ fn bip34_ancestor_reorg_drops_the_match() {
         vec![],
     );
     b3.txdata[0] = b1.txdata[0].clone();
-    b3.header.merkle_root = b3.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut b3);
     rbitcoin_consensus::grind_regtest_pow(&mut b3.header);
     confirm_wire_run(&q, &params, Milestone::NONE, &[(Height(2), b2)]).unwrap();
     let err = confirm_wire_run(&q, &params, Milestone::NONE, &[(Height(3), b3)]);
@@ -1082,7 +1082,7 @@ fn repeat_chain(
         let mut b = rbitcoin_consensus::mine_regtest_paying(prev, time, h, op_true.clone(), txs(h));
         if x_at.contains(&h) {
             b.txdata[0] = x.clone();
-            b.header.merkle_root = b.compute_merkle_root().unwrap();
+            rbitcoin_consensus::testutil::seal_merkle(&mut b);
             rbitcoin_consensus::grind_regtest_pow(&mut b.header);
         }
         run.push((Height(h), b));

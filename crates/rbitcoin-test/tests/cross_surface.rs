@@ -5,7 +5,7 @@ use bitcoin::consensus::Encodable;
 use bitcoin::hashes::Hash;
 use bitcoin::script::ScriptBuf;
 use bitcoin::transaction::Version as TxVersion;
-use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+use bitcoin::{Amount, OutPoint, Transaction, TxOut, Txid};
 use rbitcoin_consensus::{ChainParams, Milestone};
 use rbitcoin_electrum::electrum_scripthash_hex;
 use rbitcoin_node::{run_p2p, NodeConfig, Sv2AuthoritySecret};
@@ -1123,15 +1123,7 @@ fn acs_spend_outputs(prev: Txid, output: Vec<TxOut>) -> Transaction {
     Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: prev,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(prev, 0)],
         output,
     }
 }
@@ -1700,7 +1692,7 @@ async fn fee_history_backfills_from_the_chain_when_relay_starts() {
 async fn listing_diff_finds_each_removal_reason_on_esplora() {
     let td = TestDatadir::new().unwrap();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let cbs = {
         let q = Query::open_or_create_tiny(td.store_path()).unwrap();
         accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -1747,7 +1739,7 @@ async fn listing_diff_finds_each_removal_reason_on_esplora() {
     assert!(mined["result"].is_array(), "{mined}");
     wait_relay_enabled(rpc_addr).await;
 
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let coin = 50_0000_0000;
     let child_of = |parent: &Transaction| {
         acs_spend(
@@ -1967,7 +1959,7 @@ async fn listing_diff_finds_each_removal_reason_on_esplora() {
 async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     let td = TestDatadir::new().unwrap();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let (
         coinbase_txid,
         rpc_cb,
@@ -2184,19 +2176,11 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     let miss = Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: Txid::from_byte_array([0x11; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+            Txid::from_byte_array([0x11; 32]),
+            0,
+        )],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     let mut miss_raw = Vec::new();
     miss.consensus_encode(&mut miss_raw).unwrap();
@@ -2538,7 +2522,12 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     let mut prev = chain_cb;
     let mut val = 50_0000_0000u64;
     for _ in 0..25u32 {
-        let tx = acs_spend(prev, val, 1_000, ScriptBuf::from_bytes(vec![0x51]));
+        let tx = acs_spend(
+            prev,
+            val,
+            1_000,
+            rbitcoin_consensus::testutil::op_true_script(),
+        );
         prev = tx.compute_txid();
         val -= 1_000;
         chain_txs.push(tx);
@@ -2584,7 +2573,12 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
         "over-weight HTTP package: {body}"
     );
 
-    let cheap_parent = acs_spend(cpfp_cb, 50_0000_0000, 1, ScriptBuf::from_bytes(vec![0x51]));
+    let cheap_parent = acs_spend(
+        cpfp_cb,
+        50_0000_0000,
+        1,
+        rbitcoin_consensus::testutil::op_true_script(),
+    );
     let cheap_tma = jsonrpc(
         rpc_addr,
         "testmempoolaccept",
@@ -2835,7 +2829,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     pin_esplora_tx_status(esplora_addr, new_hash, &cb_txid, 108).await;
     pin_esplora_tx_json_unknown_coinbase(esplora_addr, &cb_txid).await;
     pin_esplora_script_classes(esplora_addr, &script_txid).await;
-    let genesis_id = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
+    let genesis_id = rbitcoin_consensus::testutil::regtest_genesis()
         .block_hash()
         .to_string();
     let (st, body) = http_get(esplora_addr, &format!("/block/{genesis_id}")).await;
@@ -2849,18 +2843,13 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     let immature = Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: Txid::from_str(&cb_txid).expect("coinbase txid"),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+            Txid::from_str(&cb_txid).expect("coinbase txid"),
+            0,
+        )],
         output: vec![TxOut {
             value: Amount::from_sat(cb_val.saturating_sub(1_000)),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
         }],
     };
     let mut imm_raw = Vec::new();
@@ -2902,7 +2891,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
         script_parent.compute_txid(),
         50_0000_0000 - 1_000,
         1_000,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
     );
     let fail_body = json!([encode_tx(&script_parent), encode_tx(&script_child)]).to_string();
     let (st, body) = http_post(esplora_addr, "/txs/package", &fail_body).await;
@@ -3036,7 +3025,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
         rpc_cpfp_cb,
         50_0000_0000,
         1,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
     );
     let rpc_cpfp_child = acs_spend(
         rpc_cpfp_parent.compute_txid(),
@@ -3241,15 +3230,20 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     // `maxfeerate` is BTC/kvB at satoshi precision, as bitcoind reads it:
     // 0.000015 caps at 1500 sat/kvB, so a transaction paying 1800 sat/kvB is
     // refused, and the same transaction passes under 0.00002 (2000 sat/kvB).
-    let vsize =
-        acs_spend(cap_cb, 50_0000_0000, 0, ScriptBuf::from_bytes(vec![0x51])).vsize() as u64;
+    let vsize = acs_spend(
+        cap_cb,
+        50_0000_0000,
+        0,
+        rbitcoin_consensus::testutil::op_true_script(),
+    )
+    .vsize() as u64;
     let cap_fee = vsize * 18 / 10;
     assert!(cap_fee * 1000 > 1500 * vsize && cap_fee * 1000 <= 2000 * vsize);
     let capped = acs_spend(
         cap_cb,
         50_0000_0000,
         cap_fee,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
     );
     let capped_txid = capped.compute_txid().to_string();
     let capped_body = json!([encode_tx(&capped)]).to_string();
@@ -6236,7 +6230,7 @@ async fn enter_tip_mode_indexes() {
         let run: Vec<_> = (tip + 1..=tip + keep + 1)
             .map(|h| {
                 time += 1;
-                let op_true = ScriptBuf::from_bytes(vec![0x51]);
+                let op_true = rbitcoin_consensus::testutil::op_true_script();
                 let b = rbitcoin_consensus::mine_regtest_paying(prev, time, h, op_true, Vec::new());
                 prev = b.block_hash();
                 (Height(h), b)
@@ -6438,7 +6432,7 @@ async fn sv2_tp_bootstrap() {
         coinbase,
         50_0000_0000,
         fee,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
     );
     let sent = jsonrpc(rpc_addr, "sendrawtransaction", json!([encode_tx(&tx)])).await;
     assert_eq!(sent["result"], tx.compute_txid().to_string(), "{sent}");
@@ -6594,13 +6588,13 @@ async fn sv2_tp_bootstrap() {
         tx.compute_txid(),
         50_0000_0000 - fee,
         2_000,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
     );
     let grandchild = acs_spend(
         child.compute_txid(),
         50_0000_0000 - fee - 2_000,
         9_000,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
     );
     let sent = jsonrpc(rpc_addr, "sendrawtransaction", json!([encode_tx(&child)])).await;
     assert_eq!(sent["result"], child.compute_txid().to_string(), "{sent}");

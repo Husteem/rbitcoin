@@ -29,7 +29,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 fn op_true_script() -> ScriptBuf {
-    ScriptBuf::from_bytes(vec![0x51])
+    rbitcoin_consensus::testutil::op_true_script()
 }
 
 fn op_true_out(sat: u64) -> TxOut {
@@ -166,7 +166,7 @@ fn empty_102_pad() -> &'static Empty102Pad {
     PAD.get_or_init(|| {
         let (ctx, dir) = ctx_empty();
         let params = rbitcoin_consensus::ChainParams::regtest();
-        let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+        let genesis = rbitcoin_consensus::testutil::regtest_genesis();
         rbitcoin_query::accept_and_connect_block(
             &ctx.query,
             &params,
@@ -1482,7 +1482,7 @@ fn mempool_txid_lookups_do_not_list_live() {
 
     let (ctx, _dir) = ctx_empty();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(
         &ctx.query,
         &params,
@@ -3582,7 +3582,7 @@ fn sendrawtransaction_confirmed_output_is_already_in_utxo_set() {
     );
 
     // Genesis is confirmed and has no spender. It is not a coin.
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let genesis_hex =
         rbitcoin_primitives::hex_encode(bitcoin::consensus::encode::serialize(&genesis.txdata[0]));
     let genesis_err = dispatch(&ctx, "sendrawtransaction", vec![json!(genesis_hex)]).unwrap_err();
@@ -3618,7 +3618,7 @@ fn sendrawtransaction_confirmed_output_is_already_in_utxo_set() {
     );
 
     // Not a coin, so the implied fee must not become the max-fee error.
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let genesis_spend = one_sat_spend(bitcoin::OutPoint {
         txid: genesis.txdata[0].compute_txid(),
         vout: 0,
@@ -3705,7 +3705,7 @@ fn sendraw_and_testmempoolaccept_reject_precedence() {
     let (ctx, _dir, _hub) = mature_ctx();
 
     // 1. Loose coinbase reject reasons in testmempoolaccept.
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let test_one = |tx: &Transaction| {
         dispatch(&ctx, "testmempoolaccept", vec![json!([serialize_hex(tx)])]).unwrap()
     };
@@ -5503,7 +5503,7 @@ fn generate_selects_chained_mempool_parent_first() {
 
     let (ctx, _dir, _hub) = ctx_regtest_hub();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let (_tip, _t, cbs) = pad_empty_from(
         ctx.query.as_ref(),
         &params,
@@ -8950,7 +8950,7 @@ fn submitblock_adds_the_witness_reserved_value_once_segwit_is_active() {
                 value: Amount::ZERO,
                 script_pubkey: ScriptBuf::from_bytes(commitment),
             });
-            b.header.merkle_root = b.compute_merkle_root().unwrap();
+            rbitcoin_consensus::testutil::seal_merkle(&mut b);
             regrind(&mut b);
         }
         b
@@ -9430,7 +9430,7 @@ fn shipped_rpc_reads_cover_fallback_and_reject_arms() {
     let mut fat_cb: Block = deserialize(&rbitcoin_primitives::hex_decode(&hex).unwrap()).unwrap();
     let cb = &mut fat_cb.txdata[0].output[0].value;
     *cb = bitcoin::Amount::from_sat(cb.to_sat() + 1);
-    fat_cb.header.merkle_root = fat_cb.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut fat_cb);
     let over_subsidy = dispatch(
         &ctx,
         "getblocktemplate",
@@ -10211,7 +10211,7 @@ fn rpc_surface_neighborhood_units() {
         "{unhardened}"
     );
 
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     assert!(submit_reason_is_mutated(&genesis, "bad-txnmrklroot"));
     assert!(submit_reason_is_mutated(&genesis, "bad-txns-duplicate"));
     assert!(!submit_reason_is_mutated(&genesis, "high-hash"));
@@ -10330,7 +10330,7 @@ fn submit_reject_reason_hashps_signet_gate_and_catch_up_warmup() {
 
     // 3. Signet local-miner gate requires OP_TRUE challenge and Signet network.
     {
-        let challenge = ScriptBuf::from_bytes(vec![rbitcoin_primitives::OP_TRUE]);
+        let challenge = rbitcoin_consensus::testutil::op_true_script();
         let params = rbitcoin_consensus::ChainParams::custom_signet(challenge, 60).unwrap();
         let (mut ctx, _dir, _hub) = ctx_regtest_hub_on(params, 300_000_000);
         ctx.network = Network::Testnet5;

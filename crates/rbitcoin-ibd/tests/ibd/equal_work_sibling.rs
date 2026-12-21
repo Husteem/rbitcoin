@@ -5,8 +5,7 @@
 use bitcoin::hashes::Hash as _;
 use bitcoin::p2p::{message::NetworkMessage, message_blockdata::Inventory, Magic};
 use bitcoin::{
-    absolute::LockTime, transaction::Version, Amount, Block, BlockHash, OutPoint, ScriptBuf,
-    Sequence, Transaction, TxIn, TxOut, Txid, Witness,
+    absolute::LockTime, transaction::Version, Amount, Block, BlockHash, Transaction, Txid,
 };
 use rbitcoin_consensus::{ChainParams, Milestone};
 use rbitcoin_ibd::ibd::IbdConfig;
@@ -65,23 +64,15 @@ impl Fixture {
             parent.block_hash(),
             parent.time + 602,
             height,
-            ScriptBuf::from_bytes(vec![rbitcoin_primitives::OP_TRUE]),
+            rbitcoin_consensus::testutil::op_true_script(),
             vec![Transaction {
                 version: Version::TWO,
                 lock_time: LockTime::ZERO,
-                input: vec![TxIn {
-                    previous_output: OutPoint {
-                        txid: Txid::all_zeros(),
-                        vout: 0,
-                    },
-                    script_sig: ScriptBuf::new(),
-                    sequence: Sequence::MAX,
-                    witness: Witness::new(),
-                }],
-                output: vec![TxOut {
-                    value: Amount::from_sat(1),
-                    script_pubkey: ScriptBuf::from_bytes(vec![rbitcoin_primitives::OP_TRUE]),
-                }],
+                input: vec![rbitcoin_consensus::testutil::tx_in_max(
+                    Txid::all_zeros(),
+                    0,
+                )],
+                output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
             }],
         );
         assert_eq!(a.header.work(), b.header.work());

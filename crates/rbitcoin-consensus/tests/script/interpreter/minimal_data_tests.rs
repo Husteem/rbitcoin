@@ -15,10 +15,7 @@ fn eval_md(script_bytes: &[u8], md: bool) -> Result<(), String> {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     let script = Script::from_bytes(script_bytes);
     let mut ctx = EvalContext::new(&tx, 0, Amount::from_sat(50_000), script, SigVersion::Base);
@@ -84,10 +81,7 @@ fn production_default_minimal_data_off() {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     let script = Script::from_bytes(&[0x51]);
     let ctx = EvalContext::new(&tx, 0, Amount::from_sat(1), script, SigVersion::Base);
@@ -109,10 +103,7 @@ fn dersig_hard_fails_invalid_encoding() {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     let sc = Script::from_bytes(&script);
     let ctx_on = EvalContext::new_with_flags(
@@ -206,10 +197,7 @@ fn nullfail_hard_fails_nonzero_bad_sig() {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     let sc = Script::from_bytes(&script);
     let mut ctx = EvalContext::new_with_flags(

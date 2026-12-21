@@ -712,7 +712,7 @@ fn encode_v2_payload_keeps_a_short_message_on_the_caller() {
     )
     .unwrap();
     assert_eq!(short, encode_v2_contents(NetworkMessage::Verack).unwrap());
-    let one = genesis_block(Network::Regtest).header;
+    let one = rbitcoin_consensus::testutil::regtest_genesis().header;
     let headers = poll_until(
         Box::pin(encode_v2_payload(NetworkMessage::Headers(vec![one; 8]))),
         short_limit,
@@ -747,7 +747,10 @@ fn encode_v2_payload_keeps_a_short_message_on_the_caller() {
     let got = poll_until(heavy, Duration::from_secs(2)).unwrap();
     assert_eq!(
         got,
-        encode_v2_contents(NetworkMessage::Block(genesis_block(Network::Regtest))).unwrap()
+        encode_v2_contents(NetworkMessage::Block(
+            rbitcoin_consensus::testutil::regtest_genesis()
+        ))
+        .unwrap()
     );
 }
 

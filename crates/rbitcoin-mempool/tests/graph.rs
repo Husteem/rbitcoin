@@ -14,15 +14,7 @@ fn make_tx(spend: Option<(Txid, u32)>, n_out: u32, seed: u8) -> Transaction {
     Transaction {
         version: Version::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: prev.0,
-                vout: prev.1,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(prev.0, prev.1)],
         output: (0..n_out)
             .map(|i| TxOut {
                 value: Amount::from_sat(1000 + u64::from(i) + u64::from(seed)),
@@ -50,19 +42,11 @@ fn spend_op(seed: [u8; 32], _inv: u64, outv: u64) -> Transaction {
     Transaction {
         version: Version::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: Txid::from_byte_array(seed),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(outv),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+            Txid::from_byte_array(seed),
+            0,
+        )],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(outv)],
     }
 }
 

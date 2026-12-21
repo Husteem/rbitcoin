@@ -635,7 +635,7 @@ fn the_engine_reports_the_lookup_set_heap() {
     hub.query.enter_direct_index_mode().unwrap();
     let hub = Arc::new(hub);
     hub.ensure_genesis().unwrap();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
 
     let feed = Arc::new(ConfirmFeed::new());
@@ -1131,9 +1131,7 @@ fn confirm_reject_class_trust_batch_and_error_arms() {
         ConfirmRejectClass::SoftWire
     );
 
-    let time = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
-        .header
-        .time;
+    let time = rbitcoin_consensus::testutil::regtest_genesis().header.time;
     let on_tip = mine_empty_regtest(hub.tip_hash().unwrap(), time + 600, 1);
     hub.ensure_header(&on_tip.header).unwrap();
     assert_eq!(
@@ -1459,9 +1457,9 @@ fn next_reject(
 fn ibd_confirm_pin_fault() {
     use bitcoin::absolute::LockTime;
     use bitcoin::consensus::encode::serialize;
-    use bitcoin::script::ScriptBuf;
+
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+    use bitcoin::{Amount, Transaction, TxOut, Txid};
     use rbitcoin_consensus::{mine_empty_regtest, mine_regtest_paying, ChainParams};
     use rbitcoin_ibd::ibd::confirm::{
         finish_connected_write_after_session_fault, load_fail_rewind_wave,
@@ -1483,27 +1481,17 @@ fn ibd_confirm_pin_fault() {
     let hub = Arc::new(hub0);
     hub.ensure_genesis().unwrap();
     let genesis = hub.tip_hash().expect("genesis");
-    let gen_time = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
-        .header
-        .time;
+    let gen_time = rbitcoin_consensus::testutil::regtest_genesis().header.time;
     let maturity = params.coinbase_maturity();
     let (mut tip, mut tip_time, cbs) =
         pad_empty_from(&hub.query, &params, genesis, gen_time, 1, maturity + 4, 5);
     let spend = |prev: Txid, val: Amount| Transaction {
         version: TxVersion::ONE,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: prev,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(prev, 0)],
         output: vec![TxOut {
             value: val,
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
         }],
     };
     // Parent spends a matured coinbase, `gap` empty blocks follow, and the
@@ -1514,7 +1502,7 @@ fn ibd_confirm_pin_fault() {
             tip,
             tip_time + 600,
             h,
-            ScriptBuf::from_bytes(vec![0x51]),
+            rbitcoin_consensus::testutil::op_true_script(),
             vec![spend(cb, Amount::from_sat(49_0000_0000))],
         );
         let mut blocks = vec![(h, parent.clone())];
@@ -1529,7 +1517,7 @@ fn ibd_confirm_pin_fault() {
             prev.block_hash(),
             prev.header.time + 600,
             h + 1,
-            ScriptBuf::from_bytes(vec![0x51]),
+            rbitcoin_consensus::testutil::op_true_script(),
             vec![spend(
                 parent.txdata[1].compute_txid(),
                 Amount::from_sat(48_0000_0000),
@@ -1919,9 +1907,7 @@ fn confirm_reject_rearm_and_uring_recover_requeue() {
     let hub = Arc::new(hub0);
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
-    let time = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
-        .header
-        .time;
+    let time = rbitcoin_consensus::testutil::regtest_genesis().header.time;
     let b1 = mine_empty_regtest(tip, time + 600, 1);
     let b2 = mine_empty_regtest(b1.block_hash(), time + 1200, 2);
     let wave = [(1, b1.block_hash(), &b1), (2, b2.block_hash(), &b2)];
@@ -2029,9 +2015,7 @@ fn confirm_reject_holds_and_script_write_requeue() {
     let hub = Arc::new(hub0);
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
-    let time = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
-        .header
-        .time;
+    let time = rbitcoin_consensus::testutil::regtest_genesis().header.time;
     let b1 = mine_empty_regtest(tip, time + 600, 1);
     let b2 = mine_empty_regtest(b1.block_hash(), time + 1200, 2);
     let (h1, h2) = (b1.block_hash(), b2.block_hash());
@@ -2284,9 +2268,7 @@ fn parent_check_reads_the_tip() {
     hub.ensure_genesis().unwrap();
     cover_parent_fence(&hub);
     let tip = hub.tip_hash().unwrap();
-    let time = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
-        .header
-        .time;
+    let time = rbitcoin_consensus::testutil::regtest_genesis().header.time;
     let on_tip = mine_empty_regtest(tip, time + 600, 1);
     let off = mine_empty_regtest(
         bitcoin::BlockHash::from_byte_array([0x44; 32]),
@@ -2378,7 +2360,7 @@ fn stale_reoffer_load_rewind_and_stopped_parent_check() {
     let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("stale-rewind-stop");
     hub.ensure_genesis().unwrap();
     let tip = hub.tip_hash().unwrap();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let fresh = mine_empty_regtest(tip, genesis.header.time + 600, 1);
     let off = mine_empty_regtest(
         BlockHash::from_byte_array([0x44; 32]),
@@ -2683,9 +2665,7 @@ fn pre_write_stale_and_failed_write_settlement() {
     }
 
     // Cache-only body (has_block=true, is_connected=false) is neither accepted nor kept.
-    let time = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
-        .header
-        .time;
+    let time = rbitcoin_consensus::testutil::regtest_genesis().header.time;
     let cached = mine_empty_regtest(tip, time + 1200, 2);
     let chash = cached.block_hash();
     hub.cache
@@ -2834,9 +2814,7 @@ fn engine_with_blocks(
     hub0.query.enter_direct_index_mode().unwrap();
     let hub = Arc::new(hub0);
     hub.ensure_genesis().unwrap();
-    let time = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
-        .header
-        .time;
+    let time = rbitcoin_consensus::testutil::regtest_genesis().header.time;
     let mut prev = hub.tip_hash().unwrap();
     let mut prev_time = time;
     let mut wires = Vec::new();

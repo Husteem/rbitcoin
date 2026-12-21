@@ -14,9 +14,7 @@
 
 use crate::Admit;
 use bitcoin::hashes::Hash;
-use bitcoin::{
-    Amount, BlockHash, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
-};
+use bitcoin::{Amount, BlockHash, OutPoint, ScriptBuf, Transaction, TxOut};
 use rbitcoin_consensus::{grind_regtest_pow, ChainParams, ConsensusError, Milestone};
 use rbitcoin_net::MempoolHub;
 use rbitcoin_primitives::Height;
@@ -136,21 +134,16 @@ fn analog_milestone_and_mempool_persist() {
     phantom.txdata.push(Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([0xcd; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(
+            bitcoin::Txid::from_byte_array([0xcd; 32]),
+            0,
+        )],
         output: vec![TxOut {
             value: Amount::from_sat(1),
             script_pubkey: ScriptBuf::new(),
         }],
     });
-    phantom.header.merkle_root = phantom.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut phantom);
     grind_regtest_pow(&mut phantom.header);
     let err = accept_and_connect_block(q, &params, Height(h + 1), &phantom, ms_hi)
         .expect_err("prevout must fail");
@@ -651,19 +644,14 @@ fn analog_block_filters_from_class_a() {
     let mut blocks = chain.blocks.clone();
 
     let spend = &blocks[chain.spend_height as usize].txdata[1];
-    let op_true = ScriptBuf::from_bytes(vec![0x51]);
+    let op_true = rbitcoin_consensus::testutil::op_true_script();
     let mixed = Transaction {
         version: bitcoin::transaction::Version::ONE,
         lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: spend.compute_txid(),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(
+            spend.compute_txid(),
+            0,
+        )],
         output: vec![
             TxOut {
                 value: Amount::from_sat(1_000),
@@ -791,7 +779,7 @@ fn analog_block_filters_from_class_a() {
         vec![],
     );
     alt.txdata[0].output[0].value = Amount::from_sat(1_0000_0000);
-    alt.header.merkle_root = alt.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut alt);
     grind_regtest_pow(&mut alt.header);
     accept_and_connect_block(&q, &params, Height(last), &alt, Milestone::NONE).unwrap();
     drop(q);

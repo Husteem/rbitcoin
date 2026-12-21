@@ -68,7 +68,7 @@ fn proposal_on_tip(ctx: &RpcContext, extra: Vec<Transaction>) -> Block {
         },
         txdata,
     };
-    next.header.merkle_root = next.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut next);
     next
 }
 
@@ -1986,7 +1986,7 @@ fn chain_ops_empty_template_and_proposals(ctx: &RpcContext) {
         "bad-txnmrklroot",
         "the header still commits to the coinbase txid"
     );
-    bad_cb.header.merkle_root = bad_cb.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut bad_cb);
     assert_eq!(propose(ctx, &bad_cb), "bad-cb-missing");
     let mut empty = next.clone();
     empty.txdata.clear();
@@ -1995,9 +1995,7 @@ fn chain_ops_empty_template_and_proposals(ctx: &RpcContext) {
         "bad-txnmrklroot",
         "an empty body the header does not commit to"
     );
-    empty.header.merkle_root = empty
-        .compute_merkle_root()
-        .unwrap_or_else(|| bitcoin::TxMerkleNode::from_byte_array([0; 32]));
+    rbitcoin_consensus::testutil::seal_merkle(&mut empty);
     assert_eq!(propose(ctx, &empty), "bad-blk-length");
     let mut bits_bad = next.clone();
     bits_bad.header.bits = bitcoin::CompactTarget::from_consensus(469762303);
@@ -2037,7 +2035,7 @@ fn chain_ops_header_rejects(ctx: &RpcContext, hub: &rbitcoin_net::ChainHub, p2wp
     let h = tip_h as u32 + 1;
     let mut parent = rbitcoin_consensus::mine_regtest_paying(prev, time, h, p2wpkh.clone(), vec![]);
     parent.txdata[0].output[0].value = Amount::from_sat(100 * 100_000_000);
-    parent.header.merkle_root = parent.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut parent);
     regrind(&mut parent);
     let child = rbitcoin_consensus::mine_regtest_paying(
         parent.block_hash(),
@@ -2087,9 +2085,7 @@ fn chain_ops_submit_rejects(ctx: &RpcContext, hub: &rbitcoin_net::ChainHub, p2wp
     // Core CheckMerkleRoot runs before every body rule, so each body below
     // is committed to by its header first.
     let commit = |mut block: Block| {
-        block.header.merkle_root = block
-            .compute_merkle_root()
-            .unwrap_or_else(|| bitcoin::TxMerkleNode::from_byte_array([0; 32]));
+        rbitcoin_consensus::testutil::seal_merkle(&mut block);
         regrind(&mut block);
         block
     };
@@ -2185,7 +2181,7 @@ fn chain_ops_submit_rejects(ctx: &RpcContext, hub: &rbitcoin_net::ChainHub, p2wp
     )];
     inner.txdata[0].output[0].script_pubkey = ScriptBuf::from_bytes(vec![0x51; 4]);
     assert_eq!(inner.txdata[0].base_size(), 64);
-    inner.header.merkle_root = inner.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut inner);
     regrind(&mut inner);
     let r = dispatch(ctx, "submitblock", vec![json!(block_hex(&inner))]).unwrap();
     assert_eq!(r, "bad-cb-missing");
@@ -2241,9 +2237,7 @@ fn chain_ops_equal_work_sibling_checkblock(ctx: &RpcContext, hub: &rbitcoin_net:
         rbitcoin_consensus::mine_regtest_paying(parent, time, h, op_true.clone(), vec![])
     };
     let commit = |mut block: Block| {
-        block.header.merkle_root = block
-            .compute_merkle_root()
-            .unwrap_or_else(|| bitcoin::TxMerkleNode::from_byte_array([0; 32]));
+        rbitcoin_consensus::testutil::seal_merkle(&mut block);
         regrind(&mut block);
         block
     };
@@ -2359,7 +2353,7 @@ fn chain_ops_coinbase_script_and_sigops(
     for script_sig in [vec![0x52], vec![]] {
         let mut short = mine_claiming(h);
         short.txdata[0].input[0].script_sig = ScriptBuf::from_bytes(script_sig);
-        short.header.merkle_root = short.compute_merkle_root().unwrap();
+        rbitcoin_consensus::testutil::seal_merkle(&mut short);
         regrind(&mut short);
         assert_eq!(submit(&short), "bad-cb-length");
     }
@@ -2371,7 +2365,7 @@ fn chain_ops_coinbase_script_and_sigops(
     let mut ss = rbitcoin_consensus::bip34_height_script(h + 1);
     ss.resize(100, 0x00);
     wide.txdata[0].input[0].script_sig = ScriptBuf::from_bytes(ss);
-    wide.header.merkle_root = wide.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut wide);
     regrind(&mut wide);
     let r = submit(&wide);
     assert!(r.is_null(), "a 100-byte coinbase scriptSig connects: {r}");
@@ -2379,7 +2373,7 @@ fn chain_ops_coinbase_script_and_sigops(
     let mut ss = rbitcoin_consensus::bip34_height_script(h + 2);
     ss.resize(101, 0x00);
     too_long.txdata[0].input[0].script_sig = ScriptBuf::from_bytes(ss);
-    too_long.header.merkle_root = too_long.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut too_long);
     regrind(&mut too_long);
     assert_eq!(submit(&too_long), "bad-cb-length");
 
@@ -2387,13 +2381,13 @@ fn chain_ops_coinbase_script_and_sigops(
     // Legacy sigops cost is 20_000 × 4. The next CHECKSIG is over the cap.
     let mut sig_ok = mine_claiming(h + 2);
     sig_ok.txdata[0].output[0].script_pubkey = ScriptBuf::from_bytes(vec![0xac; 20_000]);
-    sig_ok.header.merkle_root = sig_ok.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut sig_ok);
     regrind(&mut sig_ok);
     let r = submit(&sig_ok);
     assert!(r.is_null(), "20_000 legacy sigops connects: {r}");
     let mut sig_bad = mine_claiming(h + 3);
     sig_bad.txdata[0].output[0].script_pubkey = ScriptBuf::from_bytes(vec![0xac; 20_001]);
-    sig_bad.header.merkle_root = sig_bad.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut sig_bad);
     regrind(&mut sig_bad);
     assert_eq!(submit(&sig_bad), "bad-blk-sigops");
 }
@@ -2465,7 +2459,7 @@ fn chain_ops_submit_tx_shape(
             script_pubkey: p2wpkh.clone(),
         },
     ];
-    sum.header.merkle_root = sum.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut sum);
     regrind(&mut sum);
     assert_eq!(submit(&sum), "bad-txns-txouttotal-toolarge");
 
@@ -2481,7 +2475,7 @@ fn chain_ops_submit_tx_shape(
                 script_pubkey: p2wpkh.clone(),
             })
             .collect();
-        block.header.merkle_root = block.compute_merkle_root().unwrap();
+        rbitcoin_consensus::testutil::seal_merkle(&mut block);
         regrind(&mut block);
         block
     };
@@ -2519,7 +2513,7 @@ fn chain_ops_submit_tx_shape(
     // A coinbase's outputs are checked before its scriptSig length.
     let mut short_coinbase = with_outputs(&[negative]);
     short_coinbase.txdata[0].input[0].script_sig = op_true_script();
-    short_coinbase.header.merkle_root = short_coinbase.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut short_coinbase);
     regrind(&mut short_coinbase);
     assert_eq!(submit(&short_coinbase), "bad-txns-vout-negative");
 
@@ -2544,7 +2538,7 @@ fn chain_ops_submit_tx_shape(
         value: Amount::ZERO,
         script_pubkey: ScriptBuf::from_bytes(spk),
     });
-    wrong.header.merkle_root = wrong.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut wrong);
     regrind(&mut wrong);
     assert_eq!(submit(&wrong), "witness commitment mismatch");
     assert_eq!(tip_count(ctx), before);
@@ -3165,7 +3159,7 @@ fn chain_ops_big_sigops_cluster(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
         },
         txdata,
     };
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
     assert_eq!(rbitcoin_rpc::methods::mine::gbt_check_proposal(ctx, &block), Ok(()));
     chain_ops_mine_pool_empty(ctx);
 }
@@ -4037,7 +4031,7 @@ fn chain_ops_submit_repeated_txids(
     };
     let mut mutated = mine(h, vec![]);
     mutated.txdata.push(mutated.txdata[0].clone());
-    mutated.header.merkle_root = mutated.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut mutated);
     regrind(&mut mutated);
     let other_cb = mine(h + 1, vec![]).txdata[0].clone();
     let before = tip_count(ctx);
@@ -4461,7 +4455,7 @@ fn chain_ops_reconsider_most_work(
     );
     let value = &mut bad.txdata[0].output[0].value;
     *value = bitcoin::Amount::from_sat(value.to_sat() + 1);
-    bad.header.merkle_root = bad.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut bad);
     rbitcoin_consensus::grind_regtest_pow(&mut bad.header);
     call("invalidateblock", h[2]);
     let refused = hub.accept_received_block(bad.clone()).unwrap_err();

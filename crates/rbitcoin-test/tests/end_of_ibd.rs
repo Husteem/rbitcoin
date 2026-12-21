@@ -5,10 +5,7 @@ use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
 use bitcoin::script::ScriptBuf;
 use bitcoin::transaction::Version as TxVersion;
-use bitcoin::{
-    Amount, BlockHash, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness,
-    Work,
-};
+use bitcoin::{Amount, BlockHash, CompactTarget, Transaction, TxOut, Txid, Work};
 use rbitcoin_consensus::{next_work_bits, ChainParams, Milestone};
 use rbitcoin_electrum::electrum_scripthash_hex;
 use rbitcoin_ibd::IbdConfig;
@@ -40,15 +37,7 @@ fn spend_to(prev: Txid, value: Amount, script: Vec<u8>) -> Transaction {
     Transaction {
         version: TxVersion::ONE,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: prev,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(prev, 0)],
         output: vec![TxOut {
             value,
             script_pubkey: ScriptBuf::from_bytes(script),
@@ -383,7 +372,7 @@ async fn extend_one(
     let before = history_txids(electrum, &[0x51]).await;
     miner
         .hub
-        .mine(1, ScriptBuf::from_bytes(vec![0x51]), vec![])
+        .mine(1, rbitcoin_consensus::testutil::op_true_script(), vec![])
         .unwrap();
     let height = miner.tip_height().unwrap();
     let hash = miner.hub.tip_hash().unwrap().to_string();
@@ -554,7 +543,7 @@ async fn crash_with_class_a_above_tip(miner: &P2PNode, synced: &mut Synced) {
         .expect("crash syncer ibd");
     node.shutdown().await;
 
-    let op_true = ScriptBuf::from_bytes(vec![0x51]);
+    let op_true = rbitcoin_consensus::testutil::op_true_script();
     let matured = miner
         .query
         .reconstruct_block_at_height(Height(2))
@@ -867,7 +856,7 @@ async fn resume_pass1_and_restart(
 fn mine_one_a(miner: &P2PNode) -> (u32, String, String) {
     miner
         .hub
-        .mine(1, ScriptBuf::from_bytes(vec![0x51]), vec![])
+        .mine(1, rbitcoin_consensus::testutil::op_true_script(), vec![])
         .unwrap();
     let height = miner.tip_height().unwrap();
     let hash = miner.hub.tip_hash().unwrap().to_string();
@@ -1317,7 +1306,7 @@ fn extend_split(chain: &mut Vec<bitcoin::Block>, top: u32, halved: bool, skew: u
         let mut block = mine_regtest_block(prev.block_hash(), time, height, vec![]);
         if halved && height >= SPLIT_HALVING {
             block.txdata[0] = coinbase_tx(height, Amount::from_sat(25_0000_0000));
-            block.header.merkle_root = block.compute_merkle_root().unwrap();
+            rbitcoin_consensus::testutil::seal_merkle(&mut block);
             rbitcoin_consensus::grind_regtest_pow(&mut block.header);
         }
         chain.push(block);
@@ -1692,7 +1681,7 @@ async fn genesis_peer_journey() {
 
     miner
         .hub
-        .mine(1, ScriptBuf::from_bytes(vec![0x51]), vec![])
+        .mine(1, rbitcoin_consensus::testutil::op_true_script(), vec![])
         .unwrap();
     let hash = miner.hub.tip_hash().unwrap().to_string();
     wait_tip(rpc, 1, &hash).await;

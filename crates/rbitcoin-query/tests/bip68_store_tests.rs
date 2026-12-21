@@ -1,7 +1,7 @@
 //! BIP68 checks that read a confirmed median from the store.
 #![cfg(test)]
 use bitcoin::absolute::LockTime;
-use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, Witness};
 
 use rbitcoin_consensus::ValidationContext;
 
@@ -15,10 +15,7 @@ fn bare_tx(version: i32, lock_time: LockTime, sequence: Sequence) -> Transaction
             sequence,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     }
 }
 
@@ -100,7 +97,7 @@ fn height_zero_timelock_block(sequence: u32) -> bitcoin::Block {
         },
         txdata: vec![coinbase, spend],
     };
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
     block
 }
 
@@ -117,10 +114,7 @@ fn seq_tx(seqs: &[u32]) -> Transaction {
                 witness: Witness::new(),
             })
             .collect(),
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     }
 }
 
@@ -139,7 +133,7 @@ fn csv_block(txs: Vec<Transaction>) -> bitcoin::Block {
         },
         txdata: txs,
     };
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
     block
 }
 
@@ -226,7 +220,7 @@ fn bip68_skips_a_coinbase_whose_relative_lock_would_fail() {
 
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("bip68-coinbase");
     let params = rbitcoin_consensus::ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     rbitcoin_query::accept_and_connect_block(
         &q,
         &params,

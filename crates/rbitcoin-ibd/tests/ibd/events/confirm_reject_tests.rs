@@ -1076,9 +1076,7 @@ fn apply_peer_event_block_framed_bq_horizon_and_headers_done() {
     use bitcoin::consensus::Encodable;
     use bitcoin::script::ScriptBuf;
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{
-        Amount, Block, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness,
-    };
+    use bitcoin::{Block, CompactTarget, OutPoint, Sequence, Transaction, TxIn, Witness};
     use rbitcoin_ibd::ibd::events::{
         apply_peer_event, drain_ready_peer_and_body_events, inject_learned_addrs,
     };
@@ -1142,10 +1140,7 @@ fn apply_peer_event_block_framed_bq_horizon_and_headers_done() {
                 sequence: Sequence::MAX,
                 witness: Witness::new(),
             }],
-            output: vec![TxOut {
-                value: Amount::from_sat(50_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
+            output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000)],
         }
     }
     fn shell(prev: BlockHash, height: u32, n: u32) -> Block {
@@ -1161,7 +1156,7 @@ fn apply_peer_event_block_framed_bq_horizon_and_headers_done() {
             header,
             txdata: vec![coinbase(height)],
         };
-        b.header.merkle_root = b.compute_merkle_root().unwrap();
+        rbitcoin_consensus::testutil::seal_merkle(&mut b);
         rbitcoin_consensus::grind_regtest_pow(&mut b.header);
         b
     }
@@ -1382,7 +1377,7 @@ fn coinbase(height: u32) -> bitcoin::Transaction {
     use bitcoin::absolute::LockTime;
     use bitcoin::script::ScriptBuf;
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, Sequence, TxIn, TxOut, Witness};
+    use bitcoin::{OutPoint, Sequence, TxIn, Witness};
     let mut ss = rbitcoin_consensus::bip34_height_script(height);
     while ss.len() < 2 {
         ss.push(0x00);
@@ -1396,10 +1391,7 @@ fn coinbase(height: u32) -> bitcoin::Transaction {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000)],
     }
 }
 
@@ -1422,7 +1414,7 @@ fn mine(
         },
         txdata: std::iter::once(coinbase(height)).chain(txdata).collect(),
     };
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
     rbitcoin_consensus::grind_regtest_pow(&mut block.header);
     block
 }
@@ -1435,7 +1427,7 @@ fn mine(
 #[test]
 fn ibd_bad_prev_fork() {
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, TxIn, TxOut, Witness};
+
     use rbitcoin_ibd::ibd::assign::{assign_work_ordered, AssignDepth};
     use rbitcoin_ibd::ibd::confirm::{ConfirmEvent, ConfirmFeed};
     use rbitcoin_ibd::ibd::events::{
@@ -1990,19 +1982,11 @@ fn ibd_bad_prev_fork() {
     let bad_tx = bitcoin::Transaction {
         version: TxVersion::ONE,
         lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([0xee; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(
+            bitcoin::Txid::from_byte_array([0xee; 32]),
+            0,
+        )],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     let b: Vec<bitcoin::Block> = (1..=10u32).fold(Vec::new(), |mut f, i| {
         let prev = f.last().map_or(tip, |b: &bitcoin::Block| b.block_hash());
@@ -2135,9 +2119,7 @@ fn wire_pad() -> &'static WirePad {
         let hub = std::sync::Arc::new(hub0);
         hub.ensure_genesis().unwrap();
         let params = ChainParams::regtest();
-        let gen_time = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
-            .header
-            .time;
+        let gen_time = rbitcoin_consensus::testutil::regtest_genesis().header.time;
         let last = params.coinbase_maturity() + 2;
         let (tip, tip_time, cbs) = pad_empty_from(
             &hub.query,
@@ -2201,9 +2183,7 @@ impl WireRig {
             rbitcoin_consensus::Milestone::NONE,
         ));
         hub.ensure_genesis().unwrap();
-        let gen_time = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
-            .header
-            .time;
+        let gen_time = rbitcoin_consensus::testutil::regtest_genesis().header.time;
         let pad = pad_empty_from(
             &hub.query,
             &params,
@@ -2275,23 +2255,11 @@ impl WireRig {
 
     /// A tx spending output 0 of `prev` to OP_TRUE.
     fn spend(prev: bitcoin::Txid) -> bitcoin::Transaction {
-        use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, TxIn, TxOut, Witness};
         bitcoin::Transaction {
             version: bitcoin::transaction::Version::ONE,
             lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: prev,
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(49_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
+            input: vec![rbitcoin_consensus::testutil::tx_in_max(prev, 0)],
+            output: vec![rbitcoin_consensus::testutil::op_true_out(49_0000_0000)],
         }
     }
 
@@ -2392,9 +2360,8 @@ impl WireRig {
         count: u32,
         corrupt: impl FnOnce(&mut bitcoin::Transaction, u32),
     ) -> Vec<bitcoin::Block> {
-        use bitcoin::ScriptBuf;
         use rbitcoin_consensus::{grind_regtest_pow, mine_regtest_paying};
-        let spk = ScriptBuf::from_bytes(vec![0x51]);
+        let spk = rbitcoin_consensus::testutil::op_true_script();
         let mut prev = self.tip;
         let mut chain = Vec::new();
         for i in 1..=count + 1 {
@@ -2405,7 +2372,7 @@ impl WireRig {
         }
         let bad = chain.last_mut().expect("one block");
         corrupt(&mut bad.txdata[0], self.t + count + 1);
-        bad.header.merkle_root = bad.compute_merkle_root().unwrap();
+        rbitcoin_consensus::testutil::seal_merkle(bad);
         grind_regtest_pow(&mut bad.header);
         chain
     }
@@ -2650,7 +2617,7 @@ fn wire_pad_copy_keeps_the_other_tip() {
         a.tip,
         a.tip_time + 600,
         a.t + 1,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
         vec![WireRig::spend(a.cbs[0])],
     );
     a.hub.accept_block(block).unwrap();
@@ -2669,7 +2636,7 @@ fn wire_pad_copy_keeps_the_other_tip() {
 /// honest body from another peer connects.
 #[test]
 fn ibd_mutated_body_is_refetched_not_blacklisted() {
-    use bitcoin::{ScriptBuf, Transaction, Witness};
+    use bitcoin::{Transaction, Witness};
 
     let mut rig = WireRig::new("mutated-body", 5);
     let (t, cbs) = (rig.t, rig.cbs.clone());
@@ -2677,7 +2644,7 @@ fn ibd_mutated_body_is_refetched_not_blacklisted() {
         rig.tip,
         rig.tip_time + 600,
         t + 1,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
         vec![WireRig::spend(cbs[0]), WireRig::spend(cbs[1])],
     );
     let hash = honest.block_hash();
@@ -2995,7 +2962,7 @@ fn the_write_takes_every_body_with_its_decoded_charge() {
 
     let mut rig = WireRig::new("decoded-held", 1);
     let (t, cbs) = (rig.t, rig.cbs.clone());
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let b1 = mine_regtest_paying(
         rig.tip,
         rig.tip_time + 600,
@@ -3032,7 +2999,7 @@ fn the_write_takes_every_body_with_its_decoded_charge() {
 fn isolation_claims_one_block_at_a_time() {
     let mut rig = WireRig::new("isolate-serial", 1);
     let (t, cbs) = (rig.t, rig.cbs.clone());
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let b1 = mine_regtest_paying(
         rig.tip,
         rig.tip_time + 600,
@@ -3078,7 +3045,7 @@ fn isolation_claims_one_block_at_a_time() {
 fn ibd_batched_mutated_body_is_isolated_to_its_block() {
     let mut rig = WireRig::new("batched-mutated", 3);
     let (t, cbs) = (rig.t, rig.cbs.clone());
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let b1 = mine_regtest_paying(
         rig.tip,
         rig.tip_time + 600,
@@ -3135,11 +3102,11 @@ fn ibd_batched_mutated_body_is_isolated_to_its_block() {
 /// tip+2 alone is rejected as invalid.
 #[test]
 fn batched_write_reject_offers_the_wave_back() {
-    use bitcoin::{ScriptBuf, Sequence};
+    use bitcoin::Sequence;
 
     let mut rig = WireRig::new("write-reject", 2);
     let (t, cbs) = (rig.t, rig.cbs.clone());
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let b1 = mine_regtest_paying(
         rig.tip,
         rig.tip_time + 600,
@@ -3230,7 +3197,7 @@ fn batched_write_reject_offers_the_wave_back() {
 fn batched_spend_of_a_later_block_is_rejected_alone() {
     let mut rig = WireRig::new("forward-spend", 2);
     let (t, cbs) = (rig.t, rig.cbs.clone());
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let parent = WireRig::spend(cbs[0]);
     let child = WireRig::spend(parent.compute_txid());
     let b1 = mine_regtest_paying(rig.tip, rig.tip_time + 600, t + 1, spk.clone(), vec![child]);
@@ -3276,11 +3243,11 @@ fn batched_spend_of_a_later_block_is_rejected_alone() {
 /// must still be rejected on top of tip+2.
 #[test]
 fn merged_respend_of_a_same_block_spend_is_rejected_alone() {
-    use bitcoin::{Amount, ScriptBuf};
+    use bitcoin::Amount;
 
     let mut rig = WireRig::new("merged-respend", 1);
     let (t, cbs) = (rig.t, rig.cbs.clone());
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let p = WireRig::spend(cbs[0]);
     let s1 = WireRig::spend(p.compute_txid());
     let mut s2 = WireRig::spend(p.compute_txid());
@@ -3369,7 +3336,7 @@ fn merged_respend_of_a_same_block_spend_is_rejected_alone() {
 fn forward_spend_behind_a_valid_block(label: &str, b0_first: bool) {
     let mut rig = WireRig::new(label, 3);
     let (t, cbs) = (rig.t, rig.cbs.clone());
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let parent = WireRig::spend(cbs[0]);
     let child = WireRig::spend(parent.compute_txid());
     let b0 = mine_regtest_paying(rig.tip, rig.tip_time + 600, t + 1, spk.clone(), vec![]);
@@ -3463,12 +3430,12 @@ fn forward_spend_after_a_valid_block_connected_alone_is_invalid() {
 /// the archive, and that retry must still pin the same-block parent.
 #[test]
 fn archived_retry_pins_a_same_block_parent() {
-    use bitcoin::{Amount, ScriptBuf};
+    use bitcoin::Amount;
     use rbitcoin_consensus::{grind_regtest_pow, mine_regtest_paying};
 
     let mut rig = WireRig::new("archived-same-block", 2);
     let (t, cbs) = (rig.t, rig.cbs.clone());
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let parent = WireRig::spend(cbs[0]);
     let child = WireRig::spend(parent.compute_txid());
     let b1 = mine_regtest_paying(
@@ -3480,7 +3447,7 @@ fn archived_retry_pins_a_same_block_parent() {
     );
     let mut b2 = mine_regtest_paying(b1.block_hash(), rig.tip_time + 1200, t + 2, spk, vec![]);
     b2.txdata[0].output[0].value += Amount::from_sat(1);
-    b2.header.merkle_root = b2.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut b2);
     grind_regtest_pow(&mut b2.header);
     let (h1, h2) = (b1.block_hash(), b2.block_hash());
     rig.plant(&[&b1, &b2]);
@@ -3514,7 +3481,7 @@ fn archived_retry_pins_a_same_block_parent() {
 fn archived_wave_pins_a_parent_from_the_previous_chunk() {
     let mut rig = WireRig::new("archived-cross-chunk", 1);
     let (t, cbs) = (rig.t, rig.cbs.clone());
-    let op_true = ScriptBuf::from_bytes(vec![0x51]);
+    let op_true = rbitcoin_consensus::testutil::op_true_script();
     let n = rbitcoin_ibd::ibd::confirm::CONFIRM_RUN_MAX_BLOCKS as u32 + 1;
     let parent = WireRig::spend(cbs[0]);
     let mut child = Some(WireRig::spend(parent.compute_txid()));
@@ -3595,7 +3562,7 @@ fn load_engine_fault_near_the_tip_retakes_the_wave() {
         rig.tip,
         rig.tip_time + 600,
         t + 1,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
         vec![WireRig::spend(cbs[0])],
     );
     let h1 = b1.block_hash();
@@ -3625,7 +3592,7 @@ fn load_engine_fault_near_the_tip_retakes_the_wave() {
 fn batched_pin_engine_fault_retries_one_block_at_a_time() {
     let mut rig = WireRig::new("pin-engine-fault", 1);
     let (t, cbs) = (rig.t, rig.cbs.clone());
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let b1 = mine_regtest_paying(
         rig.tip,
         rig.tip_time + 600,
@@ -3744,7 +3711,7 @@ fn cascade_halt_exclusions_for_isolated_soft_and_future_blocks() {
 fn batched_scripts_reject_offers_the_wave_back() {
     let mut rig = WireRig::new("scripts-reject", 2);
     let (t, cbs) = (rig.t, rig.cbs.clone());
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let b1 = mine_regtest_paying(
         rig.tip,
         rig.tip_time + 600,
@@ -3921,7 +3888,7 @@ fn mutated_clear_deferral_lock_release_and_height_replacement() {
 fn isolated_mutated_head_punishes_its_sender_when_lookup_runs_ahead() {
     let mut rig = WireRig::new("mutated-head-ahead", 3);
     let (t, cbs) = (rig.t, rig.cbs.clone());
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let b1 = mine_regtest_paying(
         rig.tip,
         rig.tip_time + 600,
@@ -4013,7 +3980,7 @@ fn mutated_verdict_punishes_its_copy_not_a_replacement() {
         rig.tip,
         rig.tip_time + 600,
         t + 1,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
         vec![WireRig::spend(cbs[0])],
     );
     let h1 = b1.block_hash();
@@ -4089,7 +4056,7 @@ fn mutated_body_from_an_earlier_run_punishes_no_current_peer() {
         rig.tip,
         rig.tip_time + 600,
         t + 1,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
         vec![WireRig::spend(cbs[0])],
     );
     let h1 = b1.block_hash();
@@ -4349,7 +4316,7 @@ fn a_block_too_far_ahead_waits_and_then_connects() {
 fn ibd_spend_of_an_unknown_txid_is_invalid() {
     let mut rig = WireRig::new("unknown-parent", 2);
     let (t, cbs) = (rig.t, rig.cbs.clone());
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let ghost = WireRig::spend(bitcoin::Txid::from_byte_array([0xab; 32]));
     let bad = mine_regtest_paying(rig.tip, rig.tip_time + 600, t + 1, spk.clone(), vec![ghost]);
     let good = mine_regtest_paying(
@@ -4397,7 +4364,7 @@ fn spend_of_an_unknown_txid_after_restart_is_invalid() {
         rig.tip,
         rig.tip_time + 600,
         t + 1,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
         vec![ghost],
     );
     let hb = bad.block_hash();
@@ -4421,7 +4388,7 @@ fn spend_of_an_unknown_txid_after_restart_is_invalid() {
 fn lone_spend_of_the_block_just_written_connects() {
     let mut rig = WireRig::new("spend-just-written", 1);
     let (t, cbs) = (rig.t, rig.cbs.clone());
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let parent = WireRig::spend(cbs[0]);
     let child = WireRig::spend(parent.compute_txid());
     let b1 = mine_regtest_paying(
@@ -4466,7 +4433,7 @@ fn spend_of_a_reorged_out_tx_is_invalid() {
 
     let mut rig = WireRig::new("reorged-parent", 1);
     let (t, cbs) = (rig.t, rig.cbs.clone());
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let parent = WireRig::spend(cbs[0]);
     let left = mine_regtest_paying(
         rig.tip,
@@ -4525,7 +4492,7 @@ fn verdict_applied_after_the_tip_moved_asks_for_the_body_again() {
 
     let mut rig = WireRig::new("verdict-tip-moved", 1);
     let t = rig.t;
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let ghost = WireRig::spend(bitcoin::Txid::from_byte_array([0xef; 32]));
     let p = mine_regtest_paying(rig.tip, rig.tip_time + 600, t + 1, spk.clone(), vec![]);
     let bad = mine_regtest_paying(p.block_hash(), rig.tip_time + 1200, t + 2, spk, vec![ghost]);
@@ -4652,7 +4619,7 @@ fn batched_load_reject_lands_on_the_valid_prefix() {
 fn spend_of_a_create_the_head_lost_is_not_invalid() {
     let mut rig = WireRig::new("lost-head-row", 1);
     let (t, cbs) = (rig.t, rig.cbs.clone());
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let parent = WireRig::spend(cbs[0]);
     let b1 = mine_regtest_paying(
         rig.tip,
@@ -4698,7 +4665,7 @@ fn spend_of_a_create_the_head_lost_before_a_roll_is_not_invalid() {
 
     let mut rig = WireRig::new_small_head("lost-head-row-roll", 1);
     let (t, cbs) = (rig.t, rig.cbs.clone());
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let parent = WireRig::spend(cbs[0]);
     let b1 = mine_regtest_paying(
         rig.tip,
@@ -4876,9 +4843,7 @@ fn coord_loop_body_and_reject_apply_from_event_facts() {
     use bitcoin::hashes::Hash;
     use bitcoin::script::ScriptBuf;
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{
-        Amount, Block, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness,
-    };
+    use bitcoin::{Block, CompactTarget, OutPoint, Sequence, Transaction, TxIn, Witness};
     use rbitcoin_ibd::ibd::events::apply_peer_event;
     use rbitcoin_ibd::ibd::peer_io::{PeerEvent, PeerSlot};
     use tokio::sync::mpsc;
@@ -4935,10 +4900,7 @@ fn coord_loop_body_and_reject_apply_from_event_facts() {
                 sequence: Sequence::MAX,
                 witness: Witness::new(),
             }],
-            output: vec![TxOut {
-                value: Amount::from_sat(50_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
+            output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000)],
         }
     }
     fn shell(prev: BlockHash, height: u32, n: u32) -> Block {
@@ -4954,7 +4916,7 @@ fn coord_loop_body_and_reject_apply_from_event_facts() {
             header,
             txdata: vec![coinbase(height)],
         };
-        b.header.merkle_root = b.compute_merkle_root().unwrap();
+        rbitcoin_consensus::testutil::seal_merkle(&mut b);
         rbitcoin_consensus::grind_regtest_pow(&mut b.header);
         b
     }
@@ -5175,14 +5137,13 @@ fn check_sibling_cap_and_write_misses() {
 }
 
 fn assert_retire_unservable_and_siblings() {
-    use bitcoin::Network;
     use rbitcoin_ibd::ibd::confirm::ConfirmFeed;
     use rbitcoin_ibd::ibd::events::{abandon_unwritable_sibling, take_confirm_events};
     use rbitcoin_ibd::ibd::header_walk::{retire_unservable, rewind_above};
     use std::time::Instant;
 
     let (_dir, hub, tip, t) = cr_hub("retire-rearm-siblings");
-    let time = bitcoin::blockdata::constants::genesis_block(Network::Regtest)
+    let time = rbitcoin_consensus::testutil::regtest_genesis()
         .header
         .time
         .saturating_add(600);
@@ -5299,12 +5260,11 @@ fn assert_retire_unservable_and_siblings() {
 }
 
 fn assert_resume_refuses_unservable() {
-    use bitcoin::Network;
     use rbitcoin_ibd::ibd::path::install_resume;
 
     let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("resume-unservable");
     hub.ensure_genesis().unwrap();
-    let time = bitcoin::blockdata::constants::genesis_block(Network::Regtest)
+    let time = rbitcoin_consensus::testutil::regtest_genesis()
         .header
         .time
         .saturating_add(600);
@@ -5322,7 +5282,7 @@ fn assert_resume_refuses_unservable() {
     for (i, block) in blocks.iter().enumerate() {
         let fk = hub.ensure_headers_batch(&[block.header]).unwrap()[0];
         let prev_hash = if i == 0 {
-            bitcoin::blockdata::constants::genesis_block(Network::Regtest).block_hash()
+            rbitcoin_consensus::testutil::regtest_genesis().block_hash()
         } else {
             blocks[i - 1].block_hash()
         };
@@ -5350,7 +5310,6 @@ fn abandoned_header_reopen_bounds_probe_and_edge_cases() {
 }
 
 fn assert_abandoned_reopen_bounds_and_probe() {
-    use bitcoin::Network;
     use rbitcoin_ibd::ibd::events::{
         apply_headers_event, finish_deferred_archived_clear, on_headers_batch, plan_header_batch,
         BadPrevParent, DeferredArchivedClear, MUTATED_COPIES_BEFORE_ABANDON,
@@ -5359,7 +5318,7 @@ fn assert_abandoned_reopen_bounds_and_probe() {
 
     let (_dir, hub, tip, t) = cr_hub("reopen-bounds-probe");
     let height = t + 1;
-    let time = bitcoin::blockdata::constants::genesis_block(Network::Regtest)
+    let time = rbitcoin_consensus::testutil::regtest_genesis()
         .header
         .time
         .saturating_add(600);
@@ -5461,14 +5420,13 @@ fn abandoned_a_at(
     IbdWorkState,
     bitcoin::Block,
 ) {
-    use bitcoin::Network;
     use rbitcoin_ibd::ibd::events::{
         apply_headers_event, finish_deferred_archived_clear, BadPrevParent, DeferredArchivedClear,
         MUTATED_COPIES_BEFORE_ABANDON,
     };
 
     let (dir, hub, tip, t) = cr_hub(label);
-    let time = bitcoin::blockdata::constants::genesis_block(Network::Regtest)
+    let time = rbitcoin_consensus::testutil::regtest_genesis()
         .header
         .time
         .saturating_add(600);

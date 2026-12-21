@@ -38,6 +38,7 @@ serde_json = { workspace = true }
 libc = "0.2"
 
 [dev-dependencies]
+rbitcoin-consensus = { workspace = true, features = ["testutil"] }
 rbitcoin-net = { workspace = true, features = ["testutil"] }
 rbitcoin-query = { workspace = true, features = ["testutil"] }
 rbitcoin-store = { workspace = true, features = ["testutil"] }

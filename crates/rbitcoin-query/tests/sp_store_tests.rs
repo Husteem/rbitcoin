@@ -130,7 +130,7 @@ fn live_connect_seals_tweaks_and_reorg_truncates() {
     let params = ChainParams::regtest();
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
     prepare_live_indexes(&q).unwrap();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     assert_eq!(q.sptweaks_next_height(), Some(Height(1)));
     let thin0 = q.load_thin_tweaks(Height(0)).unwrap().expect("indexed");
@@ -160,7 +160,7 @@ fn live_connect_seals_tweaks_builder_leaves_them() {
     let params = ChainParams::regtest();
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
     prepare_live_indexes(&q).unwrap();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
     accept_and_connect_block(&q, &params, Height(1), &b1, Milestone::NONE).unwrap();

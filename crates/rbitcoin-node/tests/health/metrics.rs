@@ -186,7 +186,7 @@ async fn ibd_header_height_survives_resume() {
             .unwrap();
         rejected.header.time = hub.tip_header().unwrap().time + 1;
         rejected.txdata[0].input[0].script_sig = bitcoin::ScriptBuf::from_bytes(vec![0]);
-        rejected.header.merkle_root = rejected.compute_merkle_root().unwrap();
+        rbitcoin_consensus::testutil::seal_merkle(&mut rejected);
         rbitcoin_consensus::grind_regtest_pow(&mut rejected.header);
         let rejected_hash = rejected.block_hash();
         assert!(!hub.knows_header(&rejected_hash));

@@ -65,7 +65,7 @@ fn orphan_body(prev: BlockHash, nonce: u32) -> bitcoin::Block {
         },
         txdata: vec![coinbase],
     };
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
     block
 }
 
@@ -592,7 +592,7 @@ async fn unknown_parent_bodies(
     peer.note_awaiting_headers();
     let mut child = block.clone();
     child.header.prev_blockhash = block.block_hash();
-    child.header.merkle_root = child.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut child);
     rbitcoin_consensus::grind_regtest_pow(&mut child.header);
     let child_hsi = HeaderAndShortIds::from_block(&child, 1, 2, &[0]).unwrap();
     push(
@@ -1805,8 +1805,8 @@ async fn duplicate_pair_disconnects(
     peers: &std::sync::Arc<rbitcoin_net::peers::PeerHub>,
 ) {
     use bitcoin::absolute::LockTime;
-    use bitcoin::transaction::{OutPoint, Sequence, TxIn, TxOut, Version};
-    use bitcoin::{Amount, ScriptBuf, Transaction, Witness};
+    use bitcoin::transaction::{OutPoint, Sequence, TxIn, Version};
+    use bitcoin::{ScriptBuf, Transaction, Witness};
 
     let cb = Transaction {
         version: Version::TWO,
@@ -1817,10 +1817,7 @@ async fn duplicate_pair_disconnects(
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000)],
     };
     let mut block = bitcoin::Block {
         header: bitcoin::block::Header {
@@ -1833,7 +1830,7 @@ async fn duplicate_pair_disconnects(
         },
         txdata: vec![cb.clone(), cb],
     };
-    block.header.merkle_root = block.compute_merkle_root().expect("pair");
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
     assert!(
         block.check_merkle_root(),
         "the duplicated pair still matches the header root"
@@ -3262,7 +3259,7 @@ fn sync_header_work_serve_and_pending_root_helpers() {
 
     let (_dir, cache_hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cache-serve");
     assert!(cache_hub.tip_height().is_none());
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     cache_hub.cache.push_best(0, genesis.clone());
     let mut prev = genesis.block_hash();
     let mut time = genesis.header.time;
@@ -4131,7 +4128,7 @@ fn tip_child_spending(
     time_offset: u32,
     height: u32,
 ) -> bitcoin::Block {
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::{Amount, Transaction, TxOut};
     let coinbase = hub
         .query
         .reconstruct_block_at_height(Height(height))
@@ -4141,15 +4138,7 @@ fn tip_child_spending(
     let spend = Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: coinbase,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(coinbase, 0)],
         output: vec![TxOut {
             value: Amount::from_sat(49_9999_0000),
             script_pubkey: op_true(),
@@ -4301,7 +4290,7 @@ async fn cmpct_partial_of_a_connected_block_expires_without_an_ask() {
 /// `blocktxn`.
 #[tokio::test]
 async fn ended_cmpct_partial_leaves_getpeerinfo_inflight() {
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+    use bitcoin::{Amount, Transaction, TxOut, Txid};
     let (_dir, hub) = open_tip_announce_hub("cmpct-partial-inflight");
     let hub = &hub;
     let peers = rbitcoin_net::peers::PeerHub::new();
@@ -4324,15 +4313,7 @@ async fn ended_cmpct_partial_leaves_getpeerinfo_inflight() {
             let spend = Transaction {
                 version: bitcoin::transaction::Version::TWO,
                 lock_time: bitcoin::absolute::LockTime::ZERO,
-                input: vec![TxIn {
-                    previous_output: OutPoint {
-                        txid: Txid::from_byte_array([0x77; 32]),
-                        vout: 0,
-                    },
-                    script_sig: ScriptBuf::new(),
-                    sequence: Sequence::MAX,
-                    witness: Witness::new(),
-                }],
+                input: vec![rbitcoin_consensus::testutil::tx_in_max(Txid::from_byte_array([0x77; 32]), 0)],
                 output: vec![TxOut {
                     value: Amount::from_sat(1_000),
                     script_pubkey: op_true(),
@@ -5172,7 +5153,7 @@ async fn drain_pending_once_clears_parked_no_base_marks() {
         ss.push(0x01);
     }
     tip_child.txdata[0].input[0].script_sig = bitcoin::ScriptBuf::from_bytes(ss);
-    tip_child.header.merkle_root = tip_child.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut tip_child);
     tip_child.header.time = tip.time + 1;
     rbitcoin_consensus::grind_regtest_pow(&mut tip_child.header);
     let tip_child_hash = tip_child.block_hash();

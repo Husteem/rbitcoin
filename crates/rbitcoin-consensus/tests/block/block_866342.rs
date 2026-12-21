@@ -6,7 +6,7 @@
 use bitcoin::block::Block;
 use bitcoin::hashes::Hash;
 use bitcoin::script::ScriptBuf;
-use bitcoin::{Amount, Transaction, TxOut, Witness};
+use bitcoin::{Amount, Transaction, TxOut};
 use rbitcoin_consensus::error::ConsensusError;
 use rbitcoin_consensus::milestone::Milestone;
 use rbitcoin_consensus::params::ChainParams;
@@ -23,7 +23,7 @@ use bitcoin::consensus::deserialize;
 use rbitcoin_consensus::script::core_script::decode_hex;
 use rbitcoin_consensus::witness_commitment_script;
 
-use bitcoin::{BlockHash, OutPoint, Sequence, TxIn};
+use bitcoin::BlockHash;
 
 use serde_json::Value;
 use std::io::Read;
@@ -83,15 +83,10 @@ fn oversized_866342(mut block: Block) -> Block {
     let extra = Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([0u8; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(
+            bitcoin::Txid::from_byte_array([0u8; 32]),
+            0,
+        )],
         output: vec![TxOut {
             value: Amount::from_sat(1),
             script_pubkey: ScriptBuf::from_bytes(vec![0x61; 1_636]),
@@ -123,7 +118,7 @@ fn oversized_866342(mut block: Block) -> Block {
         })
         .expect("witness commitment");
     block.txdata[0].output[pos].script_pubkey = ScriptBuf::from_bytes(spk);
-    block.header.merkle_root = block.compute_merkle_root().expect("merkle");
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
     block
 }
 
