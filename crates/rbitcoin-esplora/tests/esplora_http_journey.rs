@@ -1,3 +1,20 @@
+use rbitcoin_consensus::testutil::{op_true_out, op_true_script, tx_in_max, tx_in_out_rbf};
+
+async fn start_relay_esplora(
+    dir: &std::path::Path,
+    q: &Arc<Query>,
+) -> (Arc<rbitcoin_net::MempoolHub>, EsploraHandle) {
+    let mp_dir = dir.join("mp");
+    std::fs::create_dir_all(&mp_dir).unwrap();
+    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(q)).unwrap();
+    hub.set_relay_enabled(true);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(q), Some(Arc::clone(&hub)))
+        .await
+        .expect("listen");
+    (hub, handle)
+}
+
 struct HttpPad {
     q: Arc<Query>,
     hub: Arc<rbitcoin_net::MempoolHub>,
@@ -359,7 +376,7 @@ async fn mempool_spend_is_full_json(pad: &HttpPad) -> bitcoin::Transaction {
     
 
     let addr = pad.addr;
-    let spend = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_rbf(bitcoin::Txid::from_byte_array(pad.cbs[0]), 0)], vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000 - 1_000)]);
+    let spend = tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(pad.cbs[0]), 0)], vec![op_true_out(50_0000_0000 - 1_000)]);
     let (st, body) = http_post(addr, "/tx", serialize_hex(&spend).as_bytes()).await;
     assert_eq!(st, 200, "POST /tx: {body}");
     let txid_hex = display_txid(spend.compute_txid());
@@ -654,14 +671,7 @@ async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
 
     let (dir, q) = temp_query("mempool-past-page");
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     let mut pad = HttpPad {
         q,
         hub,
@@ -676,7 +686,7 @@ async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
     let sh = hex_encode(script_hash(&[0x51]));
     let mut admitted = Vec::new();
     for i in 0..51u32 {
-        let tx = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_rbf(bitcoin::Txid::from_byte_array(pad.cbs[i as usize]), 0)], vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000 - 2_000 - u64::from(i))]);
+        let tx = tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(pad.cbs[i as usize]), 0)], vec![op_true_out(50_0000_0000 - 2_000 - u64::from(i))]);
         let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx).as_bytes()).await;
         assert_eq!(st, 200, "POST /tx {i}: {body}");
         admitted.push(tx.compute_txid().to_byte_array());
@@ -757,14 +767,7 @@ async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
 
     let (dir, q) = temp_query("multi-mempool-cap");
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     let mut pad = HttpPad {
         q,
         hub,
@@ -816,9 +819,9 @@ async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
     pad.connect(vec![c_new]);
 
     // One mempool batch tx paying all 20 distinct addresses.
-    let shared_mp_tx = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_rbf(bitcoin::Txid::from_byte_array(fan_txid), 0)], shared_pairs
+    let shared_mp_tx = tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(fan_txid), 0)], shared_pairs
             .iter()
-            .map(|(_, spk)| rbitcoin_consensus::testutil::tx_out(249_900, spk.clone()))
+            .map(|(_, spk)| tx_out(249_900, spk.clone()))
             .collect());
     let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&shared_mp_tx).as_bytes()).await;
     assert_eq!(st, 200, "POST /tx shared: {body}");
@@ -874,7 +877,7 @@ async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
     let mut distinct_mp = Vec::with_capacity(60);
     for i in 0..60usize {
         let spk = if i < 30 { spk_a.clone() } else { spk_b.clone() };
-        let tx = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_rbf(bitcoin::Txid::from_byte_array(fan_txid), (1 + i) as u32)], vec![rbitcoin_consensus::testutil::tx_out(5_000_000 - 2_000 - i as u64, spk)]);
+        let tx = tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(fan_txid), (1 + i) as u32)], vec![tx_out(5_000_000 - 2_000 - i as u64, spk)]);
         let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx).as_bytes()).await;
         assert_eq!(st, 200, "POST /tx distinct {i}: {body}");
         distinct_mp.push(tx.compute_txid().to_string());
@@ -984,14 +987,7 @@ async fn mempool_vsize_rounds_up_as_core() {
 
     let (dir, q) = temp_query("mempool-vsize");
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     let mut pad = HttpPad {
         q,
         hub,
@@ -1003,11 +999,11 @@ async fn mempool_vsize_rounds_up_as_core() {
     for _ in 0..102u32 {
         pad.connect(Vec::new());
     }
-    let witness_script = rbitcoin_consensus::testutil::op_true_script();
+    let witness_script = op_true_script();
     let p2wsh = ScriptBuf::new_p2wsh(&witness_script.wscript_hash());
-    let parent = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_max(bitcoin::Txid::from_byte_array(pad.cbs[1]), 0)], vec![
-            rbitcoin_consensus::testutil::tx_out(25_0000_0000, p2wsh.clone()),
-            rbitcoin_consensus::testutil::tx_out(25_0000_0000 - 2_000, p2wsh),
+    let parent = tx_v2(vec![tx_in_max(bitcoin::Txid::from_byte_array(pad.cbs[1]), 0)], vec![
+            tx_out(25_0000_0000, p2wsh.clone()),
+            tx_out(25_0000_0000 - 2_000, p2wsh),
         ]);
     let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&parent).as_bytes()).await;
     assert_eq!(st, 200, "POST /tx parent: {body}");
@@ -1026,7 +1022,7 @@ async fn mempool_vsize_rounds_up_as_core() {
             }],
             output: vec![TxOut {
                 value: parent.output[vout as usize].value - Amount::from_sat(3_000),
-                script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
+                script_pubkey: op_true_script(),
             }],
         })
         .collect();
@@ -1118,7 +1114,7 @@ async fn mempool_spend_stays_unspent(pad: &HttpPad) {
     
 
     let addr = pad.addr;
-    let spend = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_rbf(bitcoin::Txid::from_byte_array(pad.cbs[1]), 0)], vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000 - 1_000)]);
+    let spend = tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(pad.cbs[1]), 0)], vec![op_true_out(50_0000_0000 - 1_000)]);
     let (st, body) = http_post(addr, "/tx", serialize_hex(&spend).as_bytes()).await;
     assert_eq!(st, 200, "POST spend of height-1 coinbase: {body}");
     let (st, body) = http_get(addr, "/block-height/1/tx/0/out/0").await;
@@ -1206,14 +1202,7 @@ async fn esplora_tcp_wallet_mempool_and_replace() {
 
     let (dir, q) = temp_query("esplora-tcp");
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     empty_chain_has_no_tip(handle.local_addr).await;
 
     let mut pad = HttpPad {
@@ -1538,14 +1527,7 @@ async fn reorged_out_tx_is_gone_unless_the_mempool_holds_it() {
 
     let (dir, q) = temp_query("reorged-out-tx");
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     let mut pad = HttpPad {
         q,
         hub,
@@ -1558,9 +1540,9 @@ async fn reorged_out_tx_is_gone_unless_the_mempool_holds_it() {
         pad.connect(Vec::new());
     }
     let cbs = pad.cbs.clone();
-    let spend = |cb: usize, tweak: u64| rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_rbf(bitcoin::Txid::from_byte_array(cbs[cb]), 0)], vec![
-            rbitcoin_consensus::testutil::op_true_out(20_0000_0000),
-            rbitcoin_consensus::testutil::op_true_out(30_0000_0000 - 2_000 - tweak),
+    let spend = |cb: usize, tweak: u64| tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(cbs[cb]), 0)], vec![
+            op_true_out(20_0000_0000),
+            op_true_out(30_0000_0000 - 2_000 - tweak),
         ]);
     // `conflicted` loses its input to `other`. `dropped` is reorged out and
     // spends a coin nobody else takes, so the mempool can hold it again.
@@ -1672,14 +1654,7 @@ async fn reorg_pad(
 ) {
     let (dir, q) = temp_query(label);
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     let mut pad = HttpPad {
         q,
         hub,
@@ -1763,9 +1738,9 @@ fn spend_tx(pad: &HttpPad, cb: usize) -> bitcoin::Transaction {
     use bitcoin::hashes::Hash;
     
     
-    rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_rbf(bitcoin::Txid::from_byte_array(pad.cbs[cb]), 0)], vec![
-            rbitcoin_consensus::testutil::op_true_out(20_0000_0000),
-            rbitcoin_consensus::testutil::op_true_out(30_0000_0000 - 2_000),
+    tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(pad.cbs[cb]), 0)], vec![
+            op_true_out(20_0000_0000),
+            op_true_out(30_0000_0000 - 2_000),
         ])
 }
 
@@ -2155,14 +2130,7 @@ async fn bulk_history_pins_one_chain_view_across_tip_extension_and_reorg() {
 
     let (dir, q) = temp_query("bulk-pin-view");
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     let mut pad = HttpPad {
         q: Arc::clone(&q),
         hub: Arc::clone(&hub),
@@ -2214,7 +2182,7 @@ async fn bulk_history_pins_one_chain_view_across_tip_extension_and_reorg() {
     pad.connect(vec![fan_tx, tx_a1, tx_b1]);
     let hash1 = pad.hashes[1];
 
-    let mp_pay = |vout: u32, spk: &ScriptBuf| rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_rbf(bitcoin::Txid::from_byte_array(fan_txid), vout)], vec![rbitcoin_consensus::testutil::tx_out(4_998_000, spk.clone())]);
+    let mp_pay = |vout: u32, spk: &ScriptBuf| tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(fan_txid), vout)], vec![tx_out(4_998_000, spk.clone())]);
     let tx_m = mp_pay(0, &spk_a);
     let id_m = tx_m.compute_txid().to_string();
     let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx_m).as_bytes()).await;
@@ -2629,14 +2597,7 @@ async fn mempool_recent_value_is_the_input_sum() {
 
     let (dir, q) = temp_query("mempool-recent-value");
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     let mut pad = HttpPad {
         q,
         hub,
@@ -2648,9 +2609,9 @@ async fn mempool_recent_value_is_the_input_sum() {
     for _ in 0..102u32 {
         pad.connect(Vec::new());
     }
-    let tx = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_max(bitcoin::Txid::from_byte_array(pad.cbs[1]), 0)], vec![
-            rbitcoin_consensus::testutil::op_true_out(30_0000_0000),
-            rbitcoin_consensus::testutil::tx_out(20_0000_0000 - 3_000, ScriptBuf::from_bytes(vec![0x52])),
+    let tx = tx_v2(vec![tx_in_max(bitcoin::Txid::from_byte_array(pad.cbs[1]), 0)], vec![
+            op_true_out(30_0000_0000),
+            tx_out(20_0000_0000 - 3_000, ScriptBuf::from_bytes(vec![0x52])),
         ]);
     let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx).as_bytes()).await;
     assert_eq!(st, 200, "POST /tx: {body}");
@@ -2682,7 +2643,7 @@ async fn a_compacted_pool_keeps_its_spenders_across_a_restart() {
     let first = spend_tx(&pad, 0);
     let moved = spend_tx(&pad, 1);
     let parent = spend_tx(&pad, 2);
-    let child = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_out_rbf(OutPoint::new(parent.compute_txid(), 0))], vec![rbitcoin_consensus::testutil::op_true_out(20_0000_0000 - 2_000)]);
+    let child = tx_v2(vec![tx_in_out_rbf(OutPoint::new(parent.compute_txid(), 0))], vec![op_true_out(20_0000_0000 - 2_000)]);
     let last = spend_tx(&pad, 3);
     for tx in [&first, &moved, &parent, &child, &last] {
         pad.hub.admit(tx).expect("admit");
