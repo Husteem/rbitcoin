@@ -3,7 +3,7 @@ use bitcoin::block::{Block, Header, Version};
 use bitcoin::hashes::Hash;
 use bitcoin::{
     Amount, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
-    TxMerkleNode, TxOut, Txid, Witness,
+    TxMerkleNode, Txid, Witness,
 };
 use rbitcoin_consensus::block::{validate_block_structure, JobPrevouts};
 use rbitcoin_consensus::{ChainParams, ConsensusError, ValidationContext, REGTEST_POW_BITS};
@@ -44,24 +44,14 @@ fn coinbase() -> Transaction {
 }
 
 fn spend(txid_byte: u8, vout: u32) -> TxIn {
-    TxIn {
-        previous_output: OutPoint {
-            txid: Txid::from_byte_array([txid_byte; 32]),
-            vout,
-        },
-        script_sig: ScriptBuf::new(),
-        sequence: Sequence::MAX,
-        witness: Witness::new(),
-    }
+    rbitcoin_consensus::testutil::tx_in_max(Txid::from_byte_array([txid_byte; 32]), vout)
 }
 
 fn tx_with(input: Vec<TxIn>) -> Transaction {
-    Transaction {
-        version: bitcoin::transaction::Version::ONE,
-        lock_time: LockTime::ZERO,
+    rbitcoin_consensus::testutil::tx_v1(
         input,
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1_000)],
-    }
+        vec![rbitcoin_consensus::testutil::op_true_out(1_000)],
+    )
 }
 
 fn assert_dup(err: ConsensusError) {
@@ -107,10 +97,10 @@ fn job_prevouts_empty_follows_len() {
     let empty = JobPrevouts::owned(Vec::new());
     assert!(empty.is_empty());
     assert_eq!(empty.len(), 0);
-    let one = JobPrevouts::owned(vec![TxOut {
-        value: Amount::from_sat(1),
-        script_pubkey: ScriptBuf::new(),
-    }]);
+    let one = JobPrevouts::owned(vec![rbitcoin_consensus::testutil::tx_out(
+        1,
+        ScriptBuf::new(),
+    )]);
     assert!(!one.is_empty());
     assert_eq!(one.len(), 1);
 }

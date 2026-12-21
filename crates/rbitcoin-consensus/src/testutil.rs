@@ -13,22 +13,42 @@ pub fn op_true_script() -> ScriptBuf {
     ScriptBuf::from_bytes(vec![rbitcoin_primitives::OP_TRUE])
 }
 
-/// Output paying `sat` satoshis to `OP_TRUE`.
-pub fn op_true_out(sat: u64) -> TxOut {
+/// Output paying `sat` satoshis to `script_pubkey`.
+pub fn tx_out(sat: u64, script_pubkey: ScriptBuf) -> TxOut {
     TxOut {
         value: Amount::from_sat(sat),
-        script_pubkey: op_true_script(),
+        script_pubkey,
     }
 }
 
-/// Empty-scriptSig, empty-witness input spending `(txid, vout)` with `sequence`.
-pub fn tx_in(txid: Txid, vout: u32, sequence: Sequence) -> TxIn {
+/// Output paying `sat` satoshis to `OP_TRUE`.
+pub fn op_true_out(sat: u64) -> TxOut {
+    tx_out(sat, op_true_script())
+}
+
+/// Empty-scriptSig, empty-witness input spending `previous_output` with `sequence`.
+pub fn tx_in_out(previous_output: OutPoint, sequence: Sequence) -> TxIn {
     TxIn {
-        previous_output: OutPoint { txid, vout },
+        previous_output,
         script_sig: ScriptBuf::new(),
         sequence,
         witness: Witness::new(),
     }
+}
+
+/// [`tx_in_out`] with `Sequence::MAX`.
+pub fn tx_in_out_max(previous_output: OutPoint) -> TxIn {
+    tx_in_out(previous_output, Sequence::MAX)
+}
+
+/// [`tx_in_out`] with `Sequence::ENABLE_RBF_NO_LOCKTIME`.
+pub fn tx_in_out_rbf(previous_output: OutPoint) -> TxIn {
+    tx_in_out(previous_output, Sequence::ENABLE_RBF_NO_LOCKTIME)
+}
+
+/// Empty-scriptSig, empty-witness input spending `(txid, vout)` with `sequence`.
+pub fn tx_in(txid: Txid, vout: u32, sequence: Sequence) -> TxIn {
+    tx_in_out(OutPoint { txid, vout }, sequence)
 }
 
 /// [`tx_in`] with `Sequence::MAX`.

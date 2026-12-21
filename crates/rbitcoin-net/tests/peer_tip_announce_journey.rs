@@ -743,8 +743,8 @@ fn hb_follow() -> PeerFollowState {
 async fn tip_announce_prefill_knob() {
     let (_dir, hub) = open_tip_announce_hub("tip-prefill-knob");
     let hub = &hub;
-    use bitcoin::absolute::LockTime;
-    use bitcoin::{Amount, Transaction, TxOut};
+    
+    
     use rbitcoin_primitives::Height;
     let tip = hub.tip_hash().unwrap();
     let cb = hub
@@ -753,15 +753,7 @@ async fn tip_announce_prefill_knob() {
         .unwrap()
         .txdata[0]
         .compute_txid();
-    let extra = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_max(cb, 0 )],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_9999_0000),
-            script_pubkey: op_true(),
-        }],
-    };
+    let extra = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_max(cb, 0 )], vec![rbitcoin_consensus::testutil::tx_out(49_9999_0000, op_true())]);
     let block = mine_child(hub, 600, vec![extra]);
     let hash = block.block_hash();
     let prev = block.header.prev_blockhash;
@@ -829,7 +821,7 @@ async fn tip_announce_hb_relays_before_connect() {
     let hub = &hub;
     use bitcoin::absolute::LockTime;
     use bitcoin::bip152::HeaderAndShortIds;
-    use bitcoin::{Amount, Transaction, TxOut};
+    use bitcoin::Transaction;
     use rbitcoin_primitives::Height;
     let cb = hub
         .query
@@ -841,10 +833,7 @@ async fn tip_announce_hb_relays_before_connect() {
         version: bitcoin::transaction::Version::TWO,
         lock_time: LockTime::from_height(500_000).unwrap(),
         input: vec![rbitcoin_consensus::testutil::tx_in_rbf(cb, 0 )],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_9999_0000),
-            script_pubkey: op_true(),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(49_9999_0000, op_true())],
     };
     let block = mine_child(hub, 600, vec![bad]);
     let hash = block.block_hash();
@@ -911,7 +900,7 @@ async fn tip_announce_unsolicited_blocktxn_does_not_feed_extra() {
     use bitcoin::block::{Header, Version};
     use bitcoin::p2p::message_compact_blocks::BlockTxn;
     use bitcoin::{
-        Amount, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxMerkleNode, TxOut, Witness,
+        CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxMerkleNode, Witness,
     };
     let coinbase = Transaction {
         version: bitcoin::transaction::Version::ONE,
@@ -922,10 +911,7 @@ async fn tip_announce_unsolicited_blocktxn_does_not_feed_extra() {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: op_true(),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(50_0000_0000, op_true())],
     };
     let spend = Transaction {
         version: bitcoin::transaction::Version::TWO,
@@ -939,10 +925,7 @@ async fn tip_announce_unsolicited_blocktxn_does_not_feed_extra() {
             sequence: Sequence::MAX,
             witness: Witness::from_slice(&[vec![1]]),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1000),
-            script_pubkey: op_true(),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(1000, op_true())],
     };
     let mut block = bitcoin::Block {
         header: Header {
@@ -995,10 +978,7 @@ async fn tip_announce_unsolicited_blocktxn_does_not_feed_extra() {
             sequence: Sequence::MAX,
             witness: Witness::from_slice(&[vec![2]]),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(2000),
-            script_pubkey: op_true(),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(2000, op_true())],
     };
     handle_peer_frame(
         frame_for(NetworkMessage::BlockTxn(BlockTxn {
@@ -1370,25 +1350,12 @@ async fn send_cmpct_once(
 async fn tip_announce_merkle_second_cmpct_disconnects() {
     let (_dir, hub) = open_tip_announce_hub("tip-merkle-second-cmpct-disconnects");
     let hub = &hub;
-    use bitcoin::absolute::LockTime;
+    
     use bitcoin::bip152::HeaderAndShortIds;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::OutPoint;
     let child = mine_child(hub, 90, vec![]);
     let mut hsi = HeaderAndShortIds::from_block(&child, 1, 2, &[0]).unwrap();
-    hsi.prefilled_txs[0].tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: op_true(),
-        }],
-    };
+    hsi.prefilled_txs[0].tx = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())], vec![rbitcoin_consensus::testutil::tx_out(1, op_true())]);
     let hash = hsi.header.block_hash();
     assert!(!hub.has_block(&hash));
     let peers = rbitcoin_net::peers::PeerHub::new();
@@ -1572,7 +1539,7 @@ fn tip_announce_reorg_inv_until_caught_up() {
 
 /// A tip child with a tx no mempool holds, so a reconstruct must ask for it.
 fn tip_child_missing_tx(hub: &rbitcoin_net::chain::ChainHub, time_offset: u32) -> bitcoin::Block {
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::{OutPoint, Sequence, Transaction, TxIn, Witness};
     let spend = Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: bitcoin::absolute::LockTime::ZERO,
@@ -1585,10 +1552,7 @@ fn tip_child_missing_tx(hub: &rbitcoin_net::chain::ChainHub, time_offset: u32) -
             sequence: Sequence::MAX,
             witness: Witness::from_slice(&[vec![1]]),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1000),
-            script_pubkey: op_true(),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(1000, op_true())],
     };
     mine_child(hub, time_offset, vec![spend])
 }

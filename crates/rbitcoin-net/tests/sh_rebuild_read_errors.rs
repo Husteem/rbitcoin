@@ -5,10 +5,8 @@
 //! not change the backend of the rest of the suite.
 #![cfg(debug_assertions)]
 
-use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
-use bitcoin::transaction::Version;
-use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, Txid, Witness};
+use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, Txid};
 use rbitcoin_consensus::{ChainParams, Milestone};
 use rbitcoin_net::tx_relay::MempoolHub;
 use rbitcoin_primitives::Height;
@@ -42,17 +40,10 @@ fn pad(n: u32) -> (rbitcoin_store::testutil::TempDir, Arc<Query>, Vec<Txid>) {
 
 /// Spend `prev` to one `OP_TRUE` output of `value`.
 fn spend_vout(prev: OutPoint, value: u64) -> Transaction {
-    Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: prev,
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(value)],
-    }
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(prev)],
+        vec![rbitcoin_consensus::testutil::op_true_out(value)],
+    )
 }
 
 /// Open rebuilds the mempool scripthash index. A pool input without a stored

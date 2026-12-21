@@ -273,12 +273,10 @@ fn trust_peer_script_then_spent_input_is_not_applied() {
         tip,
         tip_time + 600,
         spend_h,
-        Transaction {
-            version: TxVersion::ONE,
-            lock_time: LockTime::ZERO,
-            input: vec![rbitcoin_consensus::testutil::tx_in_max(cbs[0], 0)],
-            output: vec![rbitcoin_consensus::testutil::op_true_out(49_0000_0000)],
-        },
+        rbitcoin_consensus::testutil::tx_v1(
+            vec![rbitcoin_consensus::testutil::tx_in_max(cbs[0], 0)],
+            vec![rbitcoin_consensus::testutil::op_true_out(49_0000_0000)],
+        ),
     );
     accept_and_connect_block(&q, &params, Height(spend_h), &spent, Milestone::NONE)
         .expect("spend one mature coinbase");
@@ -295,12 +293,10 @@ fn trust_peer_script_then_spent_input_is_not_applied() {
             49_0000_0000,
         ),
     );
-    bad.txdata.push(Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_max(cbs[0], 0)],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    });
+    bad.txdata.push(rbitcoin_consensus::testutil::tx_v1(
+        vec![rbitcoin_consensus::testutil::tx_in_max(cbs[0], 0)],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    ));
     prepare_regtest_candidate(&mut bad, spent.block_hash(), spent.header.time + 600);
     q.set_trust_peer(true);
     capture_logs(false);
@@ -367,15 +363,10 @@ fn trust_peer_staged_two_scripts() {
         tip,
         tip_time + 600,
         fund_h,
-        Transaction {
-            version: TxVersion::ONE,
-            lock_time: LockTime::ZERO,
-            input: vec![rbitcoin_consensus::testutil::tx_in_max(cbs[0], 0)],
-            output: vec![TxOut {
-                value: Amount::from_sat(49_0000_0000),
-                script_pubkey: p2wpkh,
-            }],
-        },
+        rbitcoin_consensus::testutil::tx_v1(
+            vec![rbitcoin_consensus::testutil::tx_in_max(cbs[0], 0)],
+            vec![rbitcoin_consensus::testutil::tx_out(49_0000_0000, p2wpkh)],
+        ),
     );
     accept_and_connect_block(&q, &params, Height(fund_h), &fund, Milestone::NONE)
         .expect("fund p2wpkh");
@@ -393,12 +384,10 @@ fn trust_peer_staged_two_scripts() {
             1_000,
         ),
     );
-    bad.txdata.push(Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_max(fund_txid, 0)],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(48_0000_0000)],
-    });
+    bad.txdata.push(rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_max(fund_txid, 0)],
+        vec![rbitcoin_consensus::testutil::op_true_out(48_0000_0000)],
+    ));
     prepare_regtest_candidate(&mut bad, fund.block_hash(), fund.header.time + 600);
     capture_logs(false);
     capture_logs(true);
@@ -434,12 +423,10 @@ fn same_block_coinbase_spend(
     let mut block = mine_empty_regtest(prev.block_hash(), prev.header.time + 600, height);
     block.txdata[0].output[0].value = Amount::from_sat(cb_value);
     let cb_txid = block.txdata[0].compute_txid();
-    block.txdata.push(Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_max(cb_txid, 0)],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(spend_value)],
-    });
+    block.txdata.push(rbitcoin_consensus::testutil::tx_v1(
+        vec![rbitcoin_consensus::testutil::tx_in_max(cb_txid, 0)],
+        vec![rbitcoin_consensus::testutil::op_true_out(spend_value)],
+    ));
     prepare_regtest_candidate(&mut block, prev.block_hash(), prev.header.time + 600);
     block
 }
@@ -724,25 +711,15 @@ fn trust_peer_forwarded_coinbase_is_not_a_fee() {
     block.txdata[0].output[0].value = Amount::from_sat(cb_value);
     let cb_txid = block.txdata[0].compute_txid();
     let spk = rbitcoin_consensus::testutil::op_true_script();
-    block.txdata.push(Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_max(cb_txid, 0)],
-        output: vec![TxOut {
-            value: Amount::from_sat(cb_value),
-            script_pubkey: spk.clone(),
-        }],
-    });
+    block.txdata.push(rbitcoin_consensus::testutil::tx_v1(
+        vec![rbitcoin_consensus::testutil::tx_in_max(cb_txid, 0)],
+        vec![rbitcoin_consensus::testutil::tx_out(cb_value, spk.clone())],
+    ));
     let mid_txid = block.txdata[1].compute_txid();
-    block.txdata.push(Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_max(mid_txid, 0)],
-        output: vec![TxOut {
-            value: Amount::from_sat(subsidy),
-            script_pubkey: spk,
-        }],
-    });
+    block.txdata.push(rbitcoin_consensus::testutil::tx_v1(
+        vec![rbitcoin_consensus::testutil::tx_in_max(mid_txid, 0)],
+        vec![rbitcoin_consensus::testutil::tx_out(subsidy, spk)],
+    ));
     prepare_regtest_candidate(&mut block, b1.block_hash(), b1.header.time + 600);
     capture_logs(false);
     capture_logs(true);
@@ -802,15 +779,13 @@ fn loaded_two_bad_scripts(
         tip,
         tip_time + 600,
         fund_h,
-        Transaction {
-            version: TxVersion::ONE,
-            lock_time: LockTime::ZERO,
-            input: vec![rbitcoin_consensus::testutil::tx_in_max(cbs[0], 0)],
-            output: vec![TxOut {
-                value: Amount::from_sat(49_0000_0000),
-                script_pubkey: ScriptBuf::new_p2wpkh(&wpkh),
-            }],
-        },
+        rbitcoin_consensus::testutil::tx_v1(
+            vec![rbitcoin_consensus::testutil::tx_in_max(cbs[0], 0)],
+            vec![rbitcoin_consensus::testutil::tx_out(
+                49_0000_0000,
+                ScriptBuf::new_p2wpkh(&wpkh),
+            )],
+        ),
     );
     accept_and_connect_block(&q, &params, Height(fund_h), &fund, Milestone::NONE).unwrap();
     let fund_txid = fund.txdata[1].compute_txid();

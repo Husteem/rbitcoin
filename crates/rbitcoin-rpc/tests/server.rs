@@ -1014,10 +1014,7 @@ fn over_one_mebibyte_block(hub: &Arc<rbitcoin_net::ChainHub>) -> bitcoin::Block 
             } else {
                 each
             };
-            TxOut {
-                value: Amount::from_sat(value),
-                script_pubkey: spk.clone(),
-            }
+            rbitcoin_consensus::testutil::tx_out(value, spk.clone())
         })
         .collect();
     let mut coinbase = regtest_coinbase(1, Amount::from_sat(subsidy), spk);
@@ -1068,10 +1065,7 @@ fn over_one_mebibyte_block(hub: &Arc<rbitcoin_net::ChainHub>) -> bitcoin::Block 
                 witness: witness.clone(),
             })
             .collect(),
-        output: vec![TxOut {
-            value: Amount::from_sat(subsidy),
-            script_pubkey: op_true_script(),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(subsidy)],
     };
     let block = mine_regtest_paying(
         hub.tip_hash().expect("mature tip"),

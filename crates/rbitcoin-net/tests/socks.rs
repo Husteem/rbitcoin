@@ -513,17 +513,10 @@ async fn onion_only_dialer_keeps_clearnet_direct() {
 
 #[tokio::test]
 async fn connect_isolated_net_never_dials_direct() {
-    use bitcoin::absolute::LockTime;
-    use bitcoin::transaction::Version;
     use rbitcoin_net::ephemeral::send_tx_isolated;
     use rbitcoin_net::NetAddr;
 
-    let tx = bitcoin::Transaction {
-        version: Version::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![],
-        output: vec![],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v1(vec![], vec![]);
     let magic = bitcoin::Network::Bitcoin.magic();
     let onion = NetAddr::Onion {
         pk: [0x11; 32],

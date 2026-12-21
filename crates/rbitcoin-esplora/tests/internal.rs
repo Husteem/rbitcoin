@@ -1,7 +1,6 @@
 use crate::Admit;
-use bitcoin::absolute::LockTime;
 use bitcoin::Txid;
-use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+use bitcoin::{ScriptBuf, Transaction, Witness};
 use rbitcoin_consensus::{ChainParams, Milestone};
 use rbitcoin_esplora::internal::*;
 use rbitcoin_esplora::server::{run_esplora, EsploraConfig, EsploraListen};
@@ -37,15 +36,13 @@ fn cache_json_str_does_not_store_empty_on_err() {
 }
 
 fn spend_true(cb: Txid, fee: u64, spk: ScriptBuf) -> Transaction {
-    Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(cb, 0)],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - fee),
-            script_pubkey: spk,
-        }],
-    }
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(cb, 0)],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            50_0000_0000 - fee,
+            spk,
+        )],
+    )
 }
 
 struct Pad {
@@ -440,10 +437,7 @@ fn mine_fan_tx_from(pad: &Pad, cb: usize, nout: u32) -> Txid {
     let spk = rbitcoin_consensus::testutil::op_true_script();
     let mut fan = spend_true(pad.cbs[cb], 0, spk.clone());
     fan.output = (0..nout)
-        .map(|_| TxOut {
-            value: Amount::from_sat(10_000),
-            script_pubkey: spk.clone(),
-        })
+        .map(|_| rbitcoin_consensus::testutil::tx_out(10_000, spk.clone()))
         .collect();
     mine_txs(pad, vec![fan.clone()]);
     fan.compute_txid()
@@ -452,23 +446,14 @@ fn mine_fan_tx_from(pad: &Pad, cb: usize, nout: u32) -> Txid {
 /// Spend each of `outs` of the OP_TRUE fan `fan` (10,000 sats each) to one
 /// OP_TRUE output, paying `fee`.
 fn spend_fan(fan: Txid, outs: &[u32], fee: u64) -> Transaction {
-    Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: outs
-            .iter()
-            .map(|&vout| TxIn {
-                previous_output: OutPoint { txid: fan, vout },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            })
+    rbitcoin_consensus::testutil::tx_v2(
+        outs.iter()
+            .map(|&vout| rbitcoin_consensus::testutil::tx_in_rbf(fan, vout))
             .collect(),
-        output: vec![TxOut {
-            value: Amount::from_sat(10_000 * outs.len() as u64 - fee),
-            script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
-        }],
-    }
+        vec![rbitcoin_consensus::testutil::op_true_out(
+            10_000 * outs.len() as u64 - fee,
+        )],
+    )
 }
 
 /// Mine `txs` in one block on the tip. Returns its height.
@@ -751,17 +736,10 @@ async fn outspends_bounds_total_entries() {
         let fan_id: Txid = fan.parse().unwrap();
         let mut pooled = Vec::new();
         for vout in 0..=rbitcoin_esplora::handlers::MEMPOOL_TX_PAGE as u32 + 1 {
-            let tx = Transaction {
-                version: bitcoin::transaction::Version::TWO,
-                lock_time: LockTime::ZERO,
-                input: vec![TxIn {
-                    previous_output: OutPoint { txid: fan_id, vout },
-                    script_sig: ScriptBuf::new(),
-                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                    witness: Witness::new(),
-                }],
-                output: vec![rbitcoin_consensus::testutil::op_true_out(9_000)],
-            };
+            let tx = rbitcoin_consensus::testutil::tx_v2(
+                vec![rbitcoin_consensus::testutil::tx_in_rbf(fan_id, vout)],
+                vec![rbitcoin_consensus::testutil::op_true_out(9_000)],
+            );
             pad.hub
                 .admit(&tx)
                 .expect("a spend of the fan enters the pool");

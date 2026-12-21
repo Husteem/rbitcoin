@@ -1,24 +1,21 @@
-use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
-use bitcoin::{Amount, ScriptBuf, Transaction, TxOut, Txid};
+use bitcoin::{ScriptBuf, Transaction, Txid};
 use rbitcoin_mempool::MAX_PACKAGE_WEIGHT;
 use rbitcoin_net::test_accept::TestAcceptVerdict;
 use rbitcoin_net::MempoolHub;
 use std::sync::Arc;
 
 fn padded(script_len: usize) -> Transaction {
-    Transaction {
-        version: bitcoin::transaction::Version::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_max(
+    rbitcoin_consensus::testutil::tx_v1(
+        vec![rbitcoin_consensus::testutil::tx_in_max(
             Txid::from_byte_array([0x44; 32]),
             0,
         )],
-        output: vec![TxOut {
-            value: Amount::from_sat(1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51; script_len.max(1)]),
-        }],
-    }
+        vec![rbitcoin_consensus::testutil::tx_out(
+            1_000,
+            ScriptBuf::from_bytes(vec![0x51; script_len.max(1)]),
+        )],
+    )
 }
 
 fn tx_at_weight(target: u64) -> Transaction {

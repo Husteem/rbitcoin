@@ -6,7 +6,7 @@
 use bitcoin::block::Block;
 use bitcoin::hashes::Hash;
 use bitcoin::script::ScriptBuf;
-use bitcoin::{Amount, Transaction, TxOut};
+use bitcoin::TxOut;
 use rbitcoin_consensus::error::ConsensusError;
 use rbitcoin_consensus::milestone::Milestone;
 use rbitcoin_consensus::params::ChainParams;
@@ -18,7 +18,6 @@ use rbitcoin_consensus::block::{
     validate_block_structure_hashed, ScriptCheckJob, ValidationContext,
 };
 
-use bitcoin::absolute::LockTime;
 use bitcoin::consensus::deserialize;
 use rbitcoin_consensus::script::core_script::decode_hex;
 use rbitcoin_consensus::witness_commitment_script;
@@ -66,10 +65,7 @@ fn prevouts_from_json_zst(path: &Path) -> Vec<TxOut> {
             let txout = &u["txout"];
             let sats = txout["value"].as_u64().expect("value sats");
             let spk = decode_hex(txout["script_pubkey"].as_str().expect("spk")).expect("spk hex");
-            TxOut {
-                value: Amount::from_sat(sats),
-                script_pubkey: ScriptBuf::from_bytes(spk),
-            }
+            rbitcoin_consensus::testutil::tx_out(sats, ScriptBuf::from_bytes(spk))
         })
         .collect()
 }
@@ -80,18 +76,16 @@ fn ctx() -> ValidationContext<'static> {
 }
 
 fn oversized_866342(mut block: Block) -> Block {
-    let extra = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_max(
+    let extra = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_max(
             bitcoin::Txid::from_byte_array([0u8; 32]),
             0,
         )],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x61; 1_636]),
-        }],
-    };
+        vec![rbitcoin_consensus::testutil::tx_out(
+            1,
+            ScriptBuf::from_bytes(vec![0x61; 1_636]),
+        )],
+    );
     block.txdata.insert(1, extra);
     let reserved = {
         let w = block.txdata[0].input[0]

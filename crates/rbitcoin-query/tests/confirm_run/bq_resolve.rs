@@ -4,10 +4,7 @@ use bitcoin::consensus::encode::serialize;
 use bitcoin::hashes::Hash;
 use bitcoin::transaction::Version as TxVersion;
 use bitcoin::Block;
-use bitcoin::{
-    Amount, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
-    TxMerkleNode, TxOut, Txid, Witness,
-};
+use bitcoin::{Amount, BlockHash, CompactTarget, Transaction, TxMerkleNode, TxOut, Txid};
 use rbitcoin_consensus::mine_empty_regtest;
 use rbitcoin_consensus::{ChainParams, Milestone};
 use rbitcoin_primitives::Height;
@@ -163,12 +160,7 @@ fn spend_op_true(prev: Txid, vout: u32, value: Amount) -> Transaction {
     Transaction {
         version: TxVersion::ONE,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint { txid: prev, vout },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(prev, vout)],
         output: vec![TxOut {
             value,
             script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
@@ -205,15 +197,13 @@ fn wire_input_count_and_push_resolve_keys_contracts() {
 
     let params = ChainParams::regtest();
     let prev = Txid::from_byte_array([0x11u8; 32]);
-    let spend = Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![
+    let spend = rbitcoin_consensus::testutil::tx_v1(
+        vec![
             rbitcoin_consensus::testutil::tx_in_max(prev, 0),
             rbitcoin_consensus::testutil::tx_in_max(prev, 1),
         ],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    };
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let height = params.btc.bip34_height;
     let block = Block {
         header: Header {

@@ -432,15 +432,10 @@ fn stub_tx(prev_byte: u8, vout: u32, witness: Witness, value_sat: u64) -> Transa
 }
 
 fn bad_annex_child(parent_id: Txid, spk: ScriptBuf) -> Transaction {
-    let mut child = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(parent_id, 0)],
-        output: vec![TxOut {
-            value: Amount::from_sat(1_000),
-            script_pubkey: spk,
-        }],
-    };
+    let mut child = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(parent_id, 0)],
+        vec![rbitcoin_consensus::testutil::tx_out(1_000, spk)],
+    );
     child.input[0].witness = Witness::from_slice(&[vec![0x01], vec![0x50, 0x01]]);
     child
 }
@@ -536,10 +531,10 @@ fn keep_on_pair_path(hub: &MempoolHub, parent: &Transaction, parent_fee: u64) {
 pub(crate) fn spend_true(cb: Txid, fee: u64, spk: ScriptBuf) -> Transaction {
     rbitcoin_consensus::testutil::tx_v2(
         vec![rbitcoin_consensus::testutil::tx_in_rbf(cb, 0)],
-        vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - fee),
-            script_pubkey: spk,
-        }],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            50_0000_0000 - fee,
+            spk,
+        )],
     )
 }
 
@@ -574,21 +569,14 @@ fn announce_outpoints_recent_confirmed_cap_and_sh_index_edges() {
     let mut rx = hub.subscribe_announces();
     let kept = OutPoint::new(cbs[4], 0);
     let freed = OutPoint::new(cbs[5], 0);
-    let input = |previous_output| TxIn {
-        previous_output,
-        script_sig: ScriptBuf::new(),
-        sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-        witness: Witness::new(),
-    };
-    let victim = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![input(kept), input(freed)],
-        output: vec![TxOut {
-            value: Amount::from_sat(100_0000_0000 - 1_000),
-            script_pubkey: spk.clone(),
-        }],
-    };
+    let input = |previous_output| rbitcoin_consensus::testutil::tx_in_out_rbf(previous_output);
+    let victim = rbitcoin_consensus::testutil::tx_v2(
+        vec![input(kept), input(freed)],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            100_0000_0000 - 1_000,
+            spk.clone(),
+        )],
+    );
     hub.admit(&victim).expect("accept victim");
     let victim_out = OutPoint::new(victim.compute_txid(), 0);
     let listed: BTreeSet<OutPoint> = rx.try_recv().unwrap().outpoints.iter().copied().collect();
@@ -933,12 +921,7 @@ fn unbroadcast_survives_reopen_and_logs_confirm_before_broadcast() {
     hub.set_relay_enabled(true);
     let tx = spend_true(cbs[1], 1_000, spk.clone());
     hub.admit_from(&tx, TxOrigin::Local).expect("accept");
-    let extra = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![],
-        output: vec![],
-    };
+    let extra = rbitcoin_consensus::testutil::tx_v2(vec![], vec![]);
     let (pres, skip) = hub.tip_script_pres(&[tx.clone(), extra]);
     let live_id = tx.compute_txid().to_byte_array();
     assert_eq!(skip.len(), 1);
@@ -1086,15 +1069,13 @@ fn scripthash_reopen_drops_parent_then_child() {
     hub.admit(&parent).expect("accept");
     let ann = rx.try_recv().expect("announce");
     assert!(ann.scripthashes.contains(&sh));
-    let child = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+    let child = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
             parent.compute_txid(),
             0,
         )],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(49_9998_0000)],
-    };
+        vec![rbitcoin_consensus::testutil::op_true_out(49_9998_0000)],
+    );
     hub.admit(&child).expect("child");
     assert!(hub.scripthash_mempool(&sh).len() >= 2);
     hub.flush().unwrap();
@@ -1143,10 +1124,7 @@ fn live_pool_recent_accepts_and_1p1c_rollback() {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50),
-            script_pubkey: spk.clone(),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(50, spk.clone())],
     };
     assert!(matches!(hub.admit(&coinbase), Err(AcceptError::Coinbase)));
     assert!(hub.try_recent_reject(&coinbase.compute_wtxid()));
@@ -1164,18 +1142,16 @@ fn live_pool_recent_accepts_and_1p1c_rollback() {
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0].txid, parent.compute_txid());
     assert_eq!(recent[0].fee_sat, 1_000);
-    let child = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+    let child = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
             parent.compute_txid(),
             0,
         )],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 2_000),
-            script_pubkey: spk.clone(),
-        }],
-    };
+        vec![rbitcoin_consensus::testutil::tx_out(
+            50_0000_0000 - 2_000,
+            spk.clone(),
+        )],
+    );
     let second = spend_true(cbs[4], 5_000, ScriptBuf::from_bytes(vec![0x52]));
     let second_id = second.compute_txid();
     hub.admit(&child).expect("child");
@@ -1231,14 +1207,8 @@ fn live_pool_recent_accepts_and_1p1c_rollback() {
     hub.set_min_relay_sat_kvb(50_000);
     let lp = Transaction {
         output: vec![
-            TxOut {
-                value: Amount::from_sat(25_0000_0000),
-                script_pubkey: spk.clone(),
-            },
-            TxOut {
-                value: Amount::from_sat(25_0000_0000 - 200),
-                script_pubkey: spk.clone(),
-            },
+            rbitcoin_consensus::testutil::tx_out(25_0000_0000, spk.clone()),
+            rbitcoin_consensus::testutil::tx_out(25_0000_0000 - 200, spk.clone()),
         ],
         ..spend_true(cbs[9], 0, spk.clone())
     };
@@ -1288,14 +1258,8 @@ fn live_pool_recent_accepts_and_1p1c_rollback() {
     hub.set_min_relay_sat_kvb(50_000);
     let lp2 = Transaction {
         output: vec![
-            TxOut {
-                value: Amount::from_sat(25_0000_0000),
-                script_pubkey: spk.clone(),
-            },
-            TxOut {
-                value: Amount::from_sat(25_0000_0000 - 200),
-                script_pubkey: spk.clone(),
-            },
+            rbitcoin_consensus::testutil::tx_out(25_0000_0000, spk.clone()),
+            rbitcoin_consensus::testutil::tx_out(25_0000_0000 - 200, spk.clone()),
         ],
         ..spend_true(cbs[8], 0, spk.clone())
     };
@@ -1438,9 +1402,11 @@ fn open_reads_each_confirmed_parent_once_for_its_spent_outputs() {
         .map(|(p, (&n, cb))| {
             let mut tx = spend_true(*cb, 0, ScriptBuf::new());
             tx.output = (0..n)
-                .map(|v| TxOut {
-                    value: Amount::from_sat(2_000),
-                    script_pubkey: ScriptBuf::from_bytes(vec![0x01, p as u8, 0x01, v, 0x6d, 0x51]),
+                .map(|v| {
+                    rbitcoin_consensus::testutil::tx_out(
+                        2_000,
+                        ScriptBuf::from_bytes(vec![0x01, p as u8, 0x01, v, 0x6d, 0x51]),
+                    )
                 })
                 .collect();
             tx
@@ -1906,14 +1872,8 @@ fn get_coin_decodes_once_and_skips_mtp_without_time_lock() {
     let mut confirmed = spend_true(cbs[0], 1_000, spk.clone());
     let total = confirmed.output[0].value.to_sat();
     confirmed.output = vec![
-        TxOut {
-            value: Amount::from_sat(5_000),
-            script_pubkey: spk.clone(),
-        },
-        TxOut {
-            value: Amount::from_sat(total - 5_000),
-            script_pubkey: spk.clone(),
-        },
+        rbitcoin_consensus::testutil::tx_out(5_000, spk.clone()),
+        rbitcoin_consensus::testutil::tx_out(total - 5_000, spk.clone()),
     ];
     let b = rbitcoin_consensus::mine_regtest_paying(
         tip,
@@ -1928,18 +1888,16 @@ fn get_coin_decodes_once_and_skips_mtp_without_time_lock() {
     let hub = MempoolHub::open(&mp, Arc::clone(q)).unwrap();
     hub.set_relay_enabled(true);
     let _ = hub.sample_reset_perf();
-    let child = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+    let child = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
             confirmed.compute_txid(),
             1,
         )],
-        output: vec![TxOut {
-            value: Amount::from_sat(confirmed.output[1].value.to_sat() - 1_000),
-            script_pubkey: spk.clone(),
-        }],
-    };
+        vec![rbitcoin_consensus::testutil::tx_out(
+            confirmed.output[1].value.to_sat() - 1_000,
+            spk.clone(),
+        )],
+    );
     let _ = q.store().txs.sample_reset_body_decodes();
     let _ = q.store().sample_reset_tip_txid_lookups();
     hub.admit(&child).expect("non-coinbase chain spend");
@@ -2006,18 +1964,13 @@ fn get_coin_decodes_once_and_skips_mtp_without_time_lock() {
         "reorg must drop wtxid AlreadyHave"
     );
     assert!(hub.try_contains(&confirmed.compute_txid()));
-    let oob = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+    let oob = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
             confirmed.compute_txid(),
             99,
         )],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: spk.clone(),
-        }],
-    };
+        vec![rbitcoin_consensus::testutil::tx_out(1, spk.clone())],
+    );
     let err = hub.admit(&oob).unwrap_err();
     assert!(
         matches!(err, AcceptError::MissingPrevout(_)),
@@ -2027,18 +1980,16 @@ fn get_coin_decodes_once_and_skips_mtp_without_time_lock() {
 
     hub.remove_for_block(&[child.compute_txid()]);
     q.disconnect_tip().unwrap();
-    let ghost = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+    let ghost = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
             confirmed.compute_txid(),
             0,
         )],
-        output: vec![TxOut {
-            value: Amount::from_sat(confirmed.output[0].value.to_sat() - 2_000),
-            script_pubkey: spk.clone(),
-        }],
-    };
+        vec![rbitcoin_consensus::testutil::tx_out(
+            confirmed.output[0].value.to_sat() - 2_000,
+            spk.clone(),
+        )],
+    );
     let err = hub.admit(&ghost).unwrap_err();
     assert!(
         matches!(err, AcceptError::Orphaned { .. }),
@@ -2046,23 +1997,14 @@ fn get_coin_decodes_once_and_skips_mtp_without_time_lock() {
     );
 
     let _ = hub.sample_reset_perf();
-    let timed = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: cbs[1],
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::from_consensus((1 << 22) | 1),
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_9999_0000),
-            script_pubkey: spk,
-        }],
-    };
+    let timed = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in(
+            cbs[1],
+            0,
+            Sequence::from_consensus((1 << 22) | 1),
+        )],
+        vec![rbitcoin_consensus::testutil::tx_out(49_9999_0000, spk)],
+    );
     hub.admit(&timed).expect("bip68 time-lock spend");
     let s = hub.sample_reset_perf();
     assert!(
@@ -2089,15 +2031,10 @@ fn reorg_evict_does_not_template_a_parentless_child() {
     let parent = spend_true(cbs[0], 1_000, spk.clone());
     let parent_id = parent.compute_txid();
     hub.admit(&parent).expect("parent");
-    let child = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(parent_id, 0)],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_9998_0000),
-            script_pubkey: spk,
-        }],
-    };
+    let child = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(parent_id, 0)],
+        vec![rbitcoin_consensus::testutil::tx_out(49_9998_0000, spk)],
+    );
     let child_id = child.compute_txid();
     hub.admit(&child).expect("child");
     while q.tip_height().map(|h| h.0).unwrap_or(0) > 0 {
@@ -2166,29 +2103,16 @@ fn commit_refuses_a_coin_spent_during_script_check() {
         vout: 0,
     };
     let coin = Coin {
-        txout: TxOut {
-            value: Amount::from_sat(100_000),
-            script_pubkey: spk.clone(),
-        },
+        txout: rbitcoin_consensus::testutil::tx_out(100_000, spk.clone()),
         create_height: 1,
         create_mtp: 0,
         is_coinbase: false,
         create_fk: None,
     };
-    let tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: op,
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(90_000),
-            script_pubkey: spk,
-        }],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(op)],
+        vec![rbitcoin_consensus::testutil::tx_out(90_000, spk)],
+    );
     let utxo = Flip {
         map: HashMap::from([(op, coin)]),
         hits: AtomicUsize::new(0),
@@ -2534,17 +2458,12 @@ fn fee_look_copies_one_output() {
     hub.set_relay_enabled(true);
     let n = 200;
     let spk = rbitcoin_consensus::testutil::op_true_script();
-    let parent = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(cbs[0], 0)],
-        output: (0..n)
-            .map(|_| TxOut {
-                value: Amount::from_sat(100_000),
-                script_pubkey: spk.clone(),
-            })
+    let parent = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(cbs[0], 0)],
+        (0..n)
+            .map(|_| rbitcoin_consensus::testutil::tx_out(100_000, spk.clone()))
             .collect(),
-    };
+    );
     block_on(hub.accept_tx_from_async(parent.clone(), TxOrigin::Local)).expect("parent");
     let child = spend_vout(OutPoint::new(parent.compute_txid(), 0), 50_000);
     let watched = std::mem::size_of::<TxOut>() * n;
@@ -2707,15 +2626,13 @@ fn unindex_drops_relay_seq_and_accept_at() {
     // parked is not a tx the node has.
     hub.unindex_if_absent(&stay);
     assert!(hub.relay_seq_of(&stay_w).is_some());
-    let orphan = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+    let orphan = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
             Txid::from_byte_array([0x7eu8; 32]),
             0,
         )],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    };
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     assert!(matches!(
         hub.admit(&orphan),
         Err(AcceptError::Orphaned { .. })
@@ -3529,15 +3446,13 @@ fn hub_accept_remove_with_map_utxo_path() {
     assert!(hub.relay_enabled());
     assert_eq!(hub.live_count(), 0);
     // Without chain UTXO, accept parks as orphan (soft path).
-    let tx = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
             Txid::from_byte_array([9u8; 32]),
             0,
         )],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    };
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let err = hub.test_accept(&tx).unwrap_err();
     assert!(
         matches!(err, AcceptError::MissingPrevout(_)),
@@ -3671,18 +3586,10 @@ fn startup_recomputes_unknown_sigops_with_configured_reserve() {
     let (_store, owned_q, owned_cbs) = pad_cbs(3);
     let q = &owned_q;
     let cbs = owned_cbs.as_slice();
-    let tx = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(cbs[0], 0)],
-        output: vec![
-            TxOut {
-                value: Amount::from_sat(1),
-                script_pubkey: ScriptBuf::from_bytes(vec![0xae]),
-            };
-            999
-        ],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(cbs[0], 0)],
+        vec![rbitcoin_consensus::testutil::tx_out(1, ScriptBuf::from_bytes(vec![0xae])); 999],
+    );
     let (txid, wtxid) = (tx.compute_txid(), tx.compute_wtxid());
     let mempool_dir = tmp();
     {
@@ -4052,20 +3959,12 @@ fn broadcast_replaces_the_conflict_a_failed_package_restores() {
     let c_id = c.compute_txid();
     hub.admit(&a).expect("A is live");
 
-    let mut bad_child = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::new(b_id, 0),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1_000),
-            script_pubkey: spk,
-        }],
-    };
+    let mut bad_child = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(OutPoint::new(
+            b_id, 0,
+        ))],
+        vec![rbitcoin_consensus::testutil::tx_out(1_000, spk)],
+    );
     bad_child.input[0].witness = Witness::from_slice(&[vec![0x01], vec![0x50, 0x01]]);
 
     // As on a runner with one API script lane permit (macOS CI): the parked
@@ -4275,21 +4174,13 @@ fn hub_package_admits_its_parked_child() {
     let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
     hub.set_relay_enabled(true);
     let spk = rbitcoin_consensus::testutil::op_true_script();
-    let parent = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(cbs[0], 0)],
-        output: vec![
-            TxOut {
-                value: Amount::from_sat(20_0000_0000),
-                script_pubkey: spk.clone(),
-            },
-            TxOut {
-                value: Amount::from_sat(20_0000_0000),
-                script_pubkey: spk.clone(),
-            },
+    let parent = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(cbs[0], 0)],
+        vec![
+            rbitcoin_consensus::testutil::tx_out(20_0000_0000, spk.clone()),
+            rbitcoin_consensus::testutil::tx_out(20_0000_0000, spk.clone()),
         ],
-    };
+    );
     let parent_id = parent.compute_txid();
     let child = spend_vout(
         OutPoint {
@@ -4415,15 +4306,13 @@ fn failed_package_leaves_its_parked_child_parked() {
         g.park_orphan_from(&child, missing, Some(4));
     }
     hub.add_orphan_announcer(&child.compute_wtxid(), 8);
-    let dummy = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+    let dummy = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
             Txid::from_byte_array([0x44; 32]),
             0,
         )],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    };
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let err = hub
         .accept_package(&[child.clone(), dummy])
         .expect_err("the second member has no parent");
@@ -4465,15 +4354,13 @@ fn failed_package_leaves_its_parked_child_parked() {
         g.park_orphan_from(&child, missing, Some(4));
     }
     hub.add_orphan_announcer(&child.compute_wtxid(), 8);
-    let dummy = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+    let dummy = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
             Txid::from_byte_array([0x45; 32]),
             0,
         )],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    };
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let err = hub
         .accept_package(&[child, dummy])
         .expect_err("the child still misses a parent");
@@ -4577,12 +4464,7 @@ fn v3_spend(prevs: &[OutPoint], outputs: Vec<TxOut>) -> Transaction {
         lock_time: LockTime::ZERO,
         input: prevs
             .iter()
-            .map(|&previous_output| TxIn {
-                previous_output,
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            })
+            .map(|&previous_output| rbitcoin_consensus::testutil::tx_in_out_rbf(previous_output))
             .collect(),
         output: outputs,
     }
@@ -5042,23 +4924,21 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
         ),
         "parent must fail min-relay alone"
     );
-    let child = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+    let child = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
             parent.compute_txid(),
             0,
         )],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 1 - 50_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x63]),
-        }],
-    };
+        vec![rbitcoin_consensus::testutil::tx_out(
+            50_0000_0000 - 1 - 50_000,
+            ScriptBuf::from_bytes(vec![0x63]),
+        )],
+    );
     let unpaid = Transaction {
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x63]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(
+            50_0000_0000 - 1,
+            ScriptBuf::from_bytes(vec![0x63]),
+        )],
         ..child.clone()
     };
     let missed = hub.submit_package_rpc(&[parent.clone(), unpaid]).rows;
@@ -5108,18 +4988,16 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
         Err(AcceptError::Policy("min relay fee"))
     ));
     let in_val = (50_0000_0000 - 10_000) + (50_0000_0000 - 1);
-    let sponsored = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![
+    let sponsored = rbitcoin_consensus::testutil::tx_v2(
+        vec![
             rbitcoin_consensus::testutil::tx_in_rbf(poor.compute_txid(), 0),
             rbitcoin_consensus::testutil::tx_in_rbf(sponsor.compute_txid(), 0),
         ],
-        output: vec![TxOut {
-            value: Amount::from_sat(in_val - 50_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x63]),
-        }],
-    };
+        vec![rbitcoin_consensus::testutil::tx_out(
+            in_val - 50_000,
+            ScriptBuf::from_bytes(vec![0x63]),
+        )],
+    );
     let rows = hub
         .submit_package_rpc(&[poor.clone(), sponsored.clone()])
         .rows;
@@ -5148,18 +5026,16 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
     let hub2 = MempoolHub::open(&dir2, Arc::clone(q)).unwrap();
     hub2.set_relay_enabled(true);
     let parent = spend_true(cbs[8], 1, rbitcoin_consensus::testutil::op_true_script());
-    let child = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+    let child = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
             parent.compute_txid(),
             0,
         )],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 1 - 50_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x63]),
-        }],
-    };
+        vec![rbitcoin_consensus::testutil::tx_out(
+            50_0000_0000 - 1 - 50_000,
+            ScriptBuf::from_bytes(vec![0x63]),
+        )],
+    );
     let held =
         block_on(hub2.submit_package_rpc_eval_async(vec![parent.clone(), child.clone()], false))
             .rows;
@@ -5222,18 +5098,16 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
     let hub4 = MempoolHub::open(&dir4, Arc::clone(q)).unwrap();
     hub4.set_relay_enabled(true);
     let parent = spend_true(cbs[3], 1, rbitcoin_consensus::testutil::op_true_script());
-    let child = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+    let child = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
             parent.compute_txid(),
             0,
         )],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 1 - 50_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x63]),
-        }],
-    };
+        vec![rbitcoin_consensus::testutil::tx_out(
+            50_0000_0000 - 1 - 50_000,
+            ScriptBuf::from_bytes(vec![0x63]),
+        )],
+    );
     let mut locked = spend_true(
         cbs[4],
         1_000,
@@ -5288,18 +5162,16 @@ fn failed_commit_publishes_raised_fee_floor() {
             "package={package}: parent must fit"
         );
         let advertised = hub.fee_floor_sat_kvb();
-        let child = Transaction {
-            version: Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+        let child = rbitcoin_consensus::testutil::tx_v2(
+            vec![rbitcoin_consensus::testutil::tx_in_rbf(
                 parent.compute_txid(),
                 0,
             )],
-            output: vec![TxOut {
-                value: Amount::from_sat(50_0000_0000 - 100_000 - 200_000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51; 9_000]),
-            }],
-        };
+            vec![rbitcoin_consensus::testutil::tx_out(
+                50_0000_0000 - 100_000 - 200_000,
+                ScriptBuf::from_bytes(vec![0x51; 9_000]),
+            )],
+        );
         let err = if package {
             hub.accept_package(std::slice::from_ref(&child)).map(|_| ())
         } else {
@@ -5573,28 +5445,13 @@ fn heavier_than(a: OutPoint, b: OutPoint, value: u64, min_wu: u64) -> Transactio
 }
 
 fn two_in_one_out(a: OutPoint, b: OutPoint, value: u64, spk: ScriptBuf) -> Transaction {
-    Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![
-            TxIn {
-                previous_output: a,
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            },
-            TxIn {
-                previous_output: b,
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            },
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![
+            rbitcoin_consensus::testutil::tx_in_out_rbf(a),
+            rbitcoin_consensus::testutil::tx_in_out_rbf(b),
         ],
-        output: vec![TxOut {
-            value: Amount::from_sat(value),
-            script_pubkey: spk,
-        }],
-    }
+        vec![rbitcoin_consensus::testutil::tx_out(value, spk)],
+    )
 }
 
 /// Parent fee is 1 sat. Child txid sorts before the parent.
@@ -5654,18 +5511,16 @@ fn submit_package_rpc_cpf_ps_parent_under_mempool_min_fee() {
         "parent clears static min relay and fails the dynamic floor, got {:?}",
         hub.admit(&parent)
     );
-    let child = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+    let child = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
             parent.compute_txid(),
             0,
         )],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 500 - 50_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x63]),
-        }],
-    };
+        vec![rbitcoin_consensus::testutil::tx_out(
+            50_0000_0000 - 500 - 50_000,
+            ScriptBuf::from_bytes(vec![0x63]),
+        )],
+    );
     let rows = hub
         .submit_package_rpc(&[parent.clone(), child.clone()])
         .rows;
@@ -5692,21 +5547,13 @@ fn package_inside_promote_admits_parent_orphans() {
     hub.set_relay_enabled(true);
     let spk = rbitcoin_consensus::testutil::op_true_script();
     let half = (50_0000_0000 - 1) / 2;
-    let low_parent = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(cbs[0], 0)],
-        output: vec![
-            TxOut {
-                value: Amount::from_sat(half),
-                script_pubkey: spk.clone(),
-            },
-            TxOut {
-                value: Amount::from_sat(50_0000_0000 - 1 - half),
-                script_pubkey: spk.clone(),
-            },
+    let low_parent = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(cbs[0], 0)],
+        vec![
+            rbitcoin_consensus::testutil::tx_out(half, spk.clone()),
+            rbitcoin_consensus::testutil::tx_out(50_0000_0000 - 1 - half, spk.clone()),
         ],
-    };
+    );
     let sibling = spend_vout(
         OutPoint {
             txid: low_parent.compute_txid(),
@@ -5729,18 +5576,16 @@ fn package_inside_promote_admits_parent_orphans() {
     );
     assert!(!hub.try_contains(&low_parent.compute_txid()));
     let conf = spend_true(cbs[1], 10_000, spk.clone());
-    let child = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![
+    let child = rbitcoin_consensus::testutil::tx_v2(
+        vec![
             rbitcoin_consensus::testutil::tx_in_rbf(conf.compute_txid(), 0),
             rbitcoin_consensus::testutil::tx_in_rbf(low_parent.compute_txid(), 0),
         ],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 10_000 + half - 40_000),
-            script_pubkey: spk.clone(),
-        }],
-    };
+        vec![rbitcoin_consensus::testutil::tx_out(
+            50_0000_0000 - 10_000 + half - 40_000,
+            spk.clone(),
+        )],
+    );
     let err = hub
         .admit_from(&child, TxOrigin::Relay(Some(1)))
         .unwrap_err();
@@ -5834,28 +5679,16 @@ fn parked_chain_promotion_and_under_pressure_poisoning() {
         heavy.compute_wtxid().to_byte_array()
     );
     assert!(hub.try_recent_reject(&heavy.compute_wtxid()));
-    let rejected_child = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![
-            TxIn {
-                previous_output: OutPoint::new(heavy.compute_txid(), 0),
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            },
-            TxIn {
-                previous_output: OutPoint::new(Txid::from_byte_array([0x33; 32]), 0),
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            },
+    let rejected_child = rbitcoin_consensus::testutil::tx_v2(
+        vec![
+            rbitcoin_consensus::testutil::tx_in_out_rbf(OutPoint::new(heavy.compute_txid(), 0)),
+            rbitcoin_consensus::testutil::tx_in_out_rbf(OutPoint::new(
+                Txid::from_byte_array([0x33; 32]),
+                0,
+            )),
         ],
-        output: vec![TxOut {
-            value: Amount::from_sat(40),
-            script_pubkey: spk,
-        }],
-    };
+        vec![rbitcoin_consensus::testutil::tx_out(40, spk)],
+    );
     assert!(matches!(
         hub.admit(&rejected_child),
         Err(AcceptError::Orphaned { .. })
@@ -6687,15 +6520,13 @@ async fn promoted_orphan_missing_another_parent_sync_and_async() {
 }
 
 pub(crate) fn parked_orphan_tx() -> Transaction {
-    Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
             Txid::from_byte_array([9u8; 32]),
             0,
         )],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    }
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    )
 }
 
 /// A session that ends while the pool is locked still erases its orphans,
@@ -6829,15 +6660,13 @@ fn contains_wtxid_during_slow_utxo_prepare() {
         entered: Arc::clone(&entered),
         release: Arc::clone(&release),
     };
-    let tx = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
             Txid::from_byte_array([7u8; 32]),
             0,
         )],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    };
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let h = Arc::clone(&hub);
     let join = thread::spawn(move || {
         h.accept_with_utxo(&tx, &stall, TxOrigin::Relay(None), AcceptPath::Relay, 0)
@@ -7295,17 +7124,15 @@ fn trust_peer_admit_from_peer_only() {
     let parent = spend_true(cbs[0], 1_000, ScriptBuf::new_p2wpkh(&wpkh));
     hub.admit(&parent).expect("fund p2wpkh");
     let parent_value = parent.output[0].value.to_sat();
-    let child = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+    let child = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
             parent.compute_txid(),
             0,
         )],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(
+        vec![rbitcoin_consensus::testutil::op_true_out(
             parent_value - 1_000,
         )],
-    };
+    );
     let err = hub.admit(&child).unwrap_err();
     assert!(matches!(err, AcceptError::Script(_)), "{err}");
     assert!(!hub.try_contains(&child.compute_txid()));
@@ -7376,10 +7203,7 @@ fn trust_peer_admit_staged_script() {
     map.insert(
         op,
         Coin {
-            txout: TxOut {
-                value: Amount::from_sat(100_000),
-                script_pubkey: ScriptBuf::new_p2wpkh(&wpkh),
-            },
+            txout: rbitcoin_consensus::testutil::tx_out(100_000, ScriptBuf::new_p2wpkh(&wpkh)),
             create_height: 1,
             create_mtp: 0,
             is_coinbase: false,
@@ -7387,17 +7211,10 @@ fn trust_peer_admit_staged_script() {
         },
     );
     let utxos = MapUtxoProvider { map };
-    let tx = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: op,
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(99_000)],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(op)],
+        vec![rbitcoin_consensus::testutil::op_true_out(99_000)],
+    );
     rbitcoin_log::capture_logs(false);
     rbitcoin_log::capture_logs(true);
     let off = hub
@@ -7587,10 +7404,7 @@ fn wide_parent_pad() -> (rbitcoin_store::testutil::TempDir, Arc<Query>, Transact
     let spk = rbitcoin_consensus::testutil::op_true_script();
     let mut wide = spend_true(cbs[0], 1_000, spk.clone());
     wide.output = (0..1_000u64)
-        .map(|i| TxOut {
-            value: Amount::from_sat(40_000 + i),
-            script_pubkey: spk.clone(),
-        })
+        .map(|i| rbitcoin_consensus::testutil::tx_out(40_000 + i, spk.clone()))
         .collect();
     let b = rbitcoin_consensus::mine_regtest_paying(
         tip,
@@ -7610,18 +7424,13 @@ fn spend_wide(wide: &Transaction, vouts: &[u32]) -> Transaction {
         .iter()
         .map(|&v| wide.output[v as usize].value.to_sat())
         .sum();
-    Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vouts
+    rbitcoin_consensus::testutil::tx_v2(
+        vouts
             .iter()
             .map(|&v| rbitcoin_consensus::testutil::tx_in_rbf(wide.compute_txid(), v))
             .collect(),
-        output: vec![TxOut {
-            value: Amount::from_sat(total - 1_000),
-            script_pubkey: spk,
-        }],
-    }
+        vec![rbitcoin_consensus::testutil::tx_out(total - 1_000, spk)],
+    )
 }
 
 /// A coin lookup decodes the spent output only. The parent has 1,000
@@ -7942,7 +7751,6 @@ fn admit_1p1c_meters_the_chunk_before_orphan_promotion() {
 /// the rest.
 #[tokio::test]
 async fn inv_bucket_caps_a_burst_and_outbound_drains_faster() {
-    use bitcoin::transaction::Version as TxVersion;
     use rbitcoin_net::inv_bucket::InvDirection;
     use rbitcoin_primitives::Height;
 
@@ -7958,20 +7766,15 @@ async fn inv_bucket_caps_a_burst_and_outbound_drains_faster() {
         .clone();
     let each = coinbase.output[0].value.to_sat() / 2 / 700;
     let spk = rbitcoin_consensus::testutil::op_true_script();
-    let fanout = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+    let fanout = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
             coinbase.compute_txid(),
             0,
         )],
-        output: (0..700)
-            .map(|_| TxOut {
-                value: Amount::from_sat(each),
-                script_pubkey: spk.clone(),
-            })
+        (0..700)
+            .map(|_| rbitcoin_consensus::testutil::tx_out(each, spk.clone()))
             .collect(),
-    };
+    );
     hub.mine(
         1,
         rbitcoin_consensus::testutil::op_true_script(),
@@ -7984,20 +7787,13 @@ async fn inv_bucket_caps_a_burst_and_outbound_drains_faster() {
     assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
     let parent = fanout.compute_txid();
     for vout in 0..700u32 {
-        let child = Transaction {
-            version: TxVersion::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint { txid: parent, vout },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(each - 1_000),
-                script_pubkey: spk.clone(),
-            }],
-        };
+        let child = rbitcoin_consensus::testutil::tx_v2(
+            vec![rbitcoin_consensus::testutil::tx_in_rbf(parent, vout)],
+            vec![rbitcoin_consensus::testutil::tx_out(
+                each - 1_000,
+                spk.clone(),
+            )],
+        );
         mp.accept_tx_async(child).await.expect("child");
     }
     assert_eq!(mp.inv_backlog_len(InvDirection::Inbound), 700);
@@ -8118,7 +7914,6 @@ async fn released_inv_log_prunes_dead_rows_caps_and_advances_cursor() {
 /// session does not resume at 20 kB/s; an outbound one resumes at 50 kB/s.
 #[tokio::test]
 async fn inv_size_bucket_stops_at_the_floor_and_resumes() {
-    use bitcoin::transaction::Version as TxVersion;
     use rbitcoin_net::inv_bucket::InvDirection;
     let (_store, q, cbs) = pad_cbs(4);
     let dir = tmp();
@@ -8127,17 +7922,12 @@ async fn inv_size_bucket_stops_at_the_floor_and_resumes() {
     hub.note_mock_now(1_000);
     let spk = rbitcoin_consensus::testutil::op_true_script();
     // ~66 kB: one tx crosses the -50 kB floor from a positive balance.
-    let large = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(cbs[0], 0)],
-        output: (0..6_000)
-            .map(|_| TxOut {
-                value: Amount::from_sat(1_000),
-                script_pubkey: spk.clone(),
-            })
+    let large = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(cbs[0], 0)],
+        (0..6_000)
+            .map(|_| rbitcoin_consensus::testutil::tx_out(1_000, spk.clone()))
             .collect(),
-    };
+    );
     let small: Vec<_> = cbs[1..3]
         .iter()
         .map(|cb| spend_true(*cb, 1_000, spk.clone()))
@@ -8207,12 +7997,10 @@ fn bip68_time_lock_and_api_script_lane_neighborhood() {
     let mk = |ver, seq| Transaction {
         version: ver,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::from_consensus(seq),
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_out(
+            OutPoint::null(),
+            Sequence::from_consensus(seq),
+        )],
         output: vec![],
     };
     let time = rbitcoin_consensus::SEQUENCE_LOCKTIME_TYPE_FLAG;
@@ -8418,14 +8206,8 @@ fn reorg_before_commit_rechecks_finality_maturity_and_bip68() {
     let mut parent = spend_true(cbs[1], 1_000, spk(0x51));
     let total = parent.output[0].value.to_sat();
     parent.output = vec![
-        TxOut {
-            value: Amount::from_sat(100_000),
-            script_pubkey: spk(0x51),
-        },
-        TxOut {
-            value: Amount::from_sat(total - 100_000),
-            script_pubkey: spk(0x51),
-        },
+        rbitcoin_consensus::testutil::tx_out(100_000, spk(0x51)),
+        rbitcoin_consensus::testutil::tx_out(total - 100_000, spk(0x51)),
     ];
     let parent_id = parent.compute_txid();
     connect_regtest_block(&q, vec![parent.clone()], 600);
@@ -8435,19 +8217,11 @@ fn reorg_before_commit_rechecks_finality_maturity_and_bip68() {
     let spend_parent = |vout: u32, seq: Sequence, lock_time: LockTime, tag: u8| Transaction {
         version: Version::TWO,
         lock_time,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: parent_id,
-                vout,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: seq,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(parent.output[vout as usize].value.to_sat() - 1_000),
-            script_pubkey: spk(tag),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in(parent_id, vout, seq)],
+        output: vec![rbitcoin_consensus::testutil::tx_out(
+            parent.output[vout as usize].value.to_sat() - 1_000,
+            spk(tag),
+        )],
     };
 
     let bip68_height = spend_parent(0, Sequence::from_consensus(2), LockTime::ZERO, 0x55);
@@ -8547,32 +8321,18 @@ fn reorg_parent_to_mempool_clears_stale_chain_coins_for_bip68() {
     let mut parent = spend_true(cbs[0], 1_000, spk.clone());
     let total = parent.output[0].value.to_sat();
     parent.output = vec![
-        TxOut {
-            value: Amount::from_sat(100_000),
-            script_pubkey: spk.clone(),
-        },
-        TxOut {
-            value: Amount::from_sat(total - 100_000),
-            script_pubkey: spk.clone(),
-        },
+        rbitcoin_consensus::testutil::tx_out(100_000, spk.clone()),
+        rbitcoin_consensus::testutil::tx_out(total - 100_000, spk.clone()),
     ];
     let parent_id = parent.compute_txid();
-    let child_spending = |vout: u32, seq: Sequence, out_spk: ScriptBuf| Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: parent_id,
-                vout,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: seq,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(parent.output[vout as usize].value.to_sat() - 1_000),
-            script_pubkey: out_spk,
-        }],
+    let child_spending = |vout: u32, seq: Sequence, out_spk: ScriptBuf| {
+        rbitcoin_consensus::testutil::tx_v2(
+            vec![rbitcoin_consensus::testutil::tx_in(parent_id, vout, seq)],
+            vec![rbitcoin_consensus::testutil::tx_out(
+                parent.output[vout as usize].value.to_sat() - 1_000,
+                out_spk,
+            )],
+        )
     };
 
     for (at, tag) in [
@@ -9216,14 +8976,8 @@ fn trusted_spend_of_a_skipped_script_stays_out_of_its_scripthash_view() {
         let mut tx = spend_true(cb, 1_000, spk.clone());
         let total = tx.output[0].value.to_sat();
         tx.output = vec![
-            TxOut {
-                value: Amount::from_sat(total - 5_000),
-                script_pubkey: spk.clone(),
-            },
-            TxOut {
-                value: Amount::from_sat(5_000),
-                script_pubkey: skipped.clone(),
-            },
+            rbitcoin_consensus::testutil::tx_out(total - 5_000, spk.clone()),
+            rbitcoin_consensus::testutil::tx_out(5_000, skipped.clone()),
         ];
         tx
     };
@@ -9349,14 +9103,8 @@ fn open_indexes_a_marked_spend_whose_confirmed_parent_the_head_lost() {
     let mut parent = spend_true(cbs[0], 1_000, spk.clone());
     let total = parent.output[0].value.to_sat();
     parent.output = vec![
-        TxOut {
-            value: Amount::from_sat(total - 5_000),
-            script_pubkey: spk.clone(),
-        },
-        TxOut {
-            value: Amount::from_sat(5_000),
-            script_pubkey: faulting,
-        },
+        rbitcoin_consensus::testutil::tx_out(total - 5_000, spk.clone()),
+        rbitcoin_consensus::testutil::tx_out(5_000, faulting),
     ];
     let block = rbitcoin_consensus::mine_regtest_paying(
         bitcoin::BlockHash::from_byte_array(rec.hash),
@@ -9385,10 +9133,7 @@ fn open_indexes_a_marked_spend_whose_confirmed_parent_the_head_lost() {
     let mut ordinary = spend.input[0].clone();
     ordinary.previous_output.vout = 0;
     spend.input.push(ordinary);
-    spend.output[0] = TxOut {
-        value: Amount::from_sat(total - 2_000),
-        script_pubkey: to.clone(),
-    };
+    spend.output[0] = rbitcoin_consensus::testutil::tx_out(total - 2_000, to.clone());
     let txid = spend.compute_txid();
     let mp = tmp();
     {

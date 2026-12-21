@@ -19,17 +19,10 @@ fn eval_with_null_dummy(
     sig_version: SigVersion,
     null_dummy: bool,
 ) -> Result<bool, ConsensusError> {
-    let tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let script = Script::from_bytes(script_bytes);
     let mut ctx = EvalContext::new(&tx, 0, Amount::from_sat(50_000), script, sig_version);
     ctx.null_dummy = null_dummy;
@@ -41,17 +34,10 @@ fn eval_stack(
     script_bytes: &[u8],
     sig_version: SigVersion,
 ) -> Result<Vec<Vec<u8>>, ConsensusError> {
-    let tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let script = Script::from_bytes(script_bytes);
     let ctx = EvalContext::new(&tx, 0, Amount::from_sat(50_000), script, sig_version);
     let mut stack = Vec::new();
@@ -78,12 +64,10 @@ fn dummy_tx(
     Transaction {
         version,
         lock_time,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
+        input: vec![rbitcoin_consensus::testutil::tx_in_out(
+            OutPoint::null(),
             sequence,
-            witness: Witness::new(),
-        }],
+        )],
         output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     }
 }
@@ -213,17 +197,10 @@ fn tapscript_allows_scripts_over_10k() {
     let err = eval(&script, SigVersion::WitnessV0).unwrap_err();
     assert!(format!("{err}").contains("too large"));
 
-    let tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let nop = Script::from_bytes(&[0x61]);
     let ctx = EvalContext::new(&tx, 0, Amount::from_sat(1), nop, SigVersion::TapScript);
     let mut at_limit = vec![vec![1u8]; MAX_STACK_SIZE];
@@ -432,17 +409,13 @@ fn csv_fails_when_tx_version_below_2() {
     eval_script(nop_script, &mut stack_nop, &ctx_nop).expect("CSV disable bit does not enforce");
 
     // Input disable flag fails even when the numeric lock would pass.
-    let tx_dis = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::from_consensus(0x8000_0001),
-            witness: Witness::new(),
-        }],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    };
+    let tx_dis = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out(
+            OutPoint::null(),
+            Sequence::from_consensus(0x8000_0001),
+        )],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let ctx_dis = EvalContext::new_with_flags(
         &tx_dis,
         0,
@@ -830,17 +803,10 @@ fn find_and_delete_clean_script_matches_the_input() {
     let sep = [0x51, 0xab, 0x52];
     assert_eq!(strip_op_codeseparator(&sep).as_ref(), &[0x51, 0x52]);
 
-    let tx = Transaction {
-        version: bitcoin::transaction::Version::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v1(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+        vec![],
+    );
     let code = Script::from_bytes(&script);
     let ctx = EvalContext::new(&tx, 0, Amount::from_sat(1), code, SigVersion::Base);
     let ours = sighash_for_script(&ctx, 1, &script, PreTapscript::Base).expect("sighash");

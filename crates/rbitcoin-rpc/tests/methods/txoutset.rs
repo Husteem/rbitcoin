@@ -8,7 +8,7 @@ use bitcoin::absolute::LockTime;
 use bitcoin::consensus::encode::serialize;
 use bitcoin::hashes::{sha256, Hash};
 use bitcoin::transaction::Version as TxVersion;
-use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+use bitcoin::{Amount, ScriptBuf, Transaction, TxOut};
 use rbitcoin_primitives::{display_hash_hex, hex_decode, hex_encode, parse_display_hash32};
 use rbitcoin_rpc::methods::{
     ERR_INTERNAL, ERR_INVALID_ADDRESS_OR_KEY, ERR_INVALID_PARAMETER, ERR_METHOD_NOT_FOUND, ERR_MISC,
@@ -702,10 +702,9 @@ fn gettxoutsetinfo_counts_a_spend_after_a_checkpoint() {
     let later: Vec<(bitcoin::Txid, u32)> = (820..828).map(|v| (wide_id, v)).collect();
     let spend = spend_inputs(
         &later,
-        vec![TxOut {
-            value: Amount::from_sat(wide.output[820].value.to_sat() * 8 - 100_000),
-            script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
-        }],
+        vec![rbitcoin_consensus::testutil::op_true_out(
+            wide.output[820].value.to_sat() * 8 - 100_000,
+        )],
     );
     submit_tx(&ctx, &spend);
     drain_mempool(&ctx);
@@ -760,38 +759,26 @@ fn split_outputs(value: u64, n: u32, fee: u64, script: ScriptBuf) -> Vec<TxOut> 
             } else {
                 each
             };
-            TxOut {
-                value: Amount::from_sat(v),
-                script_pubkey: script.clone(),
-            }
+            rbitcoin_consensus::testutil::tx_out(v, script.clone())
         })
         .collect()
 }
 
 fn one_in_tx(txid: bitcoin::Txid, vout: u32, output: Vec<TxOut>) -> Transaction {
-    Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint { txid, vout },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_max(txid, vout)],
         output,
-    }
+    )
 }
 
 fn spend_inputs(inputs: &[(bitcoin::Txid, u32)], output: Vec<TxOut>) -> Transaction {
-    Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: inputs
+    rbitcoin_consensus::testutil::tx_v2(
+        inputs
             .iter()
             .map(|(txid, vout)| rbitcoin_consensus::testutil::tx_in_max(*txid, *vout))
             .collect(),
         output,
-    }
+    )
 }
 
 fn submit_tx(ctx: &rbitcoin_rpc::methods::RpcContext, tx: &Transaction) {
@@ -844,10 +831,9 @@ fn folded_wide_spend(ctx: &rbitcoin_rpc::methods::RpcContext) -> (Transaction, u
     let first: Vec<(bitcoin::Txid, u32)> = (512..812).map(|v| (wide_id, v)).collect();
     let send = spend_inputs(
         &first,
-        vec![TxOut {
-            value: Amount::from_sat(wide.output[512].value.to_sat() * 300 - FEE),
-            script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
-        }],
+        vec![rbitcoin_consensus::testutil::op_true_out(
+            wide.output[512].value.to_sat() * 300 - FEE,
+        )],
     );
     submit_tx(ctx, &send);
     drain_mempool(ctx);

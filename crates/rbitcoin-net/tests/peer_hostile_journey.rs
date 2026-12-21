@@ -549,12 +549,7 @@ async fn hostile_peer_session() {
     .unwrap();
     out_tx.send(NetworkMessage::NotFound(vec![Inventory::Block(genesis)]))
     .unwrap();
-    let tx = bitcoin::Transaction {
-        version: bitcoin::transaction::Version::ONE,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![],
-        output: vec![],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v1(vec![], vec![]);
     let tx_n = tx.total_size();
     out_tx.send(NetworkMessage::Tx(tx)).unwrap();
     out_tx.send(NetworkMessage::Addr(vec![(0, Address::new(&bind, ServiceFlags::NONE))]))
@@ -668,7 +663,7 @@ async fn pong_after(raw: &mut V2PlainSession, nonce: u64) -> bool {
 /// policy reject leave the session up. The tenth script failure closes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn script_failures_disconnect_a_relay_peer_and_policy_rejects_do_not() {
-    use bitcoin::{Amount, Transaction, TxOut};
+    
 
     let mut t = paused_serve("script-reject-score", 0, &["/rbitcoin:test(script-reject)/"]).await;
     let hub = Arc::clone(&t.node.hub);
@@ -688,15 +683,7 @@ async fn script_failures_disconnect_a_relay_peer_and_policy_rejects_do_not() {
             .txdata
             .swap_remove(0);
         let value = coinbase.output[0].value.to_sat();
-        Transaction {
-            version: bitcoin::transaction::Version::TWO,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![rbitcoin_consensus::testutil::tx_in_max(coinbase.compute_txid(), 0)],
-            output: vec![TxOut {
-                value: Amount::from_sat(value.saturating_add_signed(extra)),
-                script_pubkey: op_true.clone(),
-            }],
-        }
+        rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_max(coinbase.compute_txid(), 0)], vec![rbitcoin_consensus::testutil::tx_out(value.saturating_add_signed(extra), op_true.clone())])
     };
     let (raw, _) = &mut t.clients[0];
     for height in 1..=9 {

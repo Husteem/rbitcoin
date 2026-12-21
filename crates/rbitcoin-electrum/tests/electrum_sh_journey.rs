@@ -1,9 +1,7 @@
 use crate::Admit;
-use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
 use bitcoin::script::ScriptBuf;
-use bitcoin::transaction::Version as TxVersion;
-use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+use bitcoin::{OutPoint, Transaction, TxOut};
 use rbitcoin_consensus::{ChainParams, Milestone};
 use rbitcoin_electrum::server::*;
 use rbitcoin_net::MempoolHub;
@@ -391,31 +389,22 @@ pub async fn batch_reads_time_themselves_and_keep_the_join(q: Arc<Query>) {
 
 #[doc(hidden)]
 pub fn spend_coinbase(cbtxid: bitcoin::Txid, fee: u64) -> Transaction {
-    Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(cbtxid, 0)],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(cbtxid, 0)],
+        vec![rbitcoin_consensus::testutil::op_true_out(
             50_0000_0000 - fee,
         )],
-    }
+    )
 }
 
 fn tx_spending(txid: bitcoin::Txid, value: u64, script: &[u8]) -> Transaction {
-    Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint { txid, vout: 0 },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(value),
-            script_pubkey: ScriptBuf::from_bytes(script.to_vec()),
-        }],
-    }
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(txid, 0)],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            value,
+            ScriptBuf::from_bytes(script.to_vec()),
+        )],
+    )
 }
 
 #[doc(hidden)]
@@ -1279,10 +1268,10 @@ async fn pooled_unspendable_output_is_not_unspent() {
     hub.set_relay_enabled(true);
     let burn_script = vec![0x6a, 0x01, 0x02];
     let mut tx = spend_coinbase(cbs[0], 1_000 + BURN);
-    tx.output.push(TxOut {
-        value: Amount::from_sat(BURN),
-        script_pubkey: ScriptBuf::from_bytes(burn_script.clone()),
-    });
+    tx.output.push(rbitcoin_consensus::testutil::tx_out(
+        BURN,
+        ScriptBuf::from_bytes(burn_script.clone()),
+    ));
     hub.admit(&tx).expect("accept burn");
 
     let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
@@ -1499,10 +1488,12 @@ async fn mempool_stats_count_spends_inside_the_pool() {
         SUBSIDY - 2 * FEE - SIDE,
         &mixed_script,
     );
-    mixed_spend.output.push(TxOut {
-        value: Amount::from_sat(SIDE),
-        script_pubkey: ScriptBuf::from_bytes(elsewhere.to_vec()),
-    });
+    mixed_spend
+        .output
+        .push(rbitcoin_consensus::testutil::tx_out(
+            SIDE,
+            ScriptBuf::from_bytes(elsewhere.to_vec()),
+        ));
     let mut mixed_onward = tx_spending(mixed_spend.compute_txid(), SUBSIDY - 3 * FEE, &elsewhere);
     let mut side_input = mixed_onward.input[0].clone();
     side_input.previous_output.vout = 1;

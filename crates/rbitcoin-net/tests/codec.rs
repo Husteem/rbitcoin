@@ -578,10 +578,10 @@ fn witness_tx_cmpctblock_and_blocktxn_still_decode() {
             sequence: bitcoin::Sequence::MAX,
             witness: bitcoin::Witness::from_slice(&[b"abcd"]),
         }],
-        output: vec![bitcoin::TxOut {
-            value: bitcoin::Amount::from_sat(1),
-            script_pubkey: bitcoin::ScriptBuf::new(),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(
+            1,
+            bitcoin::ScriptBuf::new(),
+        )],
     };
     match frame(*b"tx\0\0\0\0\0\0\0\0\0\0", serialize(&tx))
         .try_decode()

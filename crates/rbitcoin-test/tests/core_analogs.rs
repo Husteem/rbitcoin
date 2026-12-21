@@ -131,18 +131,13 @@ fn analog_milestone_and_mempool_persist() {
         h + 1,
         vec![],
     );
-    phantom.txdata.push(Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_max(
+    phantom.txdata.push(rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_max(
             bitcoin::Txid::from_byte_array([0xcd; 32]),
             0,
         )],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::new(),
-        }],
-    });
+        vec![rbitcoin_consensus::testutil::tx_out(1, ScriptBuf::new())],
+    ));
     rbitcoin_consensus::testutil::seal_merkle(&mut phantom);
     grind_regtest_pow(&mut phantom.header);
     let err = accept_and_connect_block(q, &params, Height(h + 1), &phantom, ms_hi)
@@ -653,22 +648,16 @@ fn analog_block_filters_from_class_a() {
             0,
         )],
         output: vec![
-            TxOut {
-                value: Amount::from_sat(1_000),
-                script_pubkey: op_true.clone(),
-            },
-            TxOut {
-                value: Amount::from_sat(1_000),
-                script_pubkey: op_true,
-            },
+            rbitcoin_consensus::testutil::tx_out(1_000, op_true.clone()),
+            rbitcoin_consensus::testutil::tx_out(1_000, op_true),
             TxOut {
                 value: Amount::ZERO,
                 script_pubkey: ScriptBuf::from_bytes(vec![0x6a, 0x04, 1, 2, 3, 4]),
             },
-            TxOut {
-                value: Amount::from_sat(1_000),
-                script_pubkey: ScriptBuf::from_bytes([&[0x00, 0x14][..], &[7u8; 20]].concat()),
-            },
+            rbitcoin_consensus::testutil::tx_out(
+                1_000,
+                ScriptBuf::from_bytes([&[0x00, 0x14][..], &[7u8; 20]].concat()),
+            ),
         ],
     };
     let tip = blocks.last().unwrap();
