@@ -2271,10 +2271,7 @@ async fn received_tip_wait_deadline_includes_sampling_and_readmission() {
             .unwrap_or_else(|_| panic!("tip read exceeded deadline at {stall}"))
             .unwrap();
         drop((lane, work, disk));
-        let bytes = axum::body::to_bytes(response.into_body(), 8192)
-            .await
-            .unwrap();
-        let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let reply = resp_json(response, 8192).await;
         assert_eq!(reply["id"], 7);
         assert_eq!(reply["error"]["code"], -1);
         assert_eq!(
@@ -2330,10 +2327,7 @@ async fn received_tip_wait_preserves_snapshot_across_work_and_store_admission() 
     for request in [best, count] {
         let response = timeout(deadline, request).await.unwrap().unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), 8192)
-            .await
-            .unwrap();
-        let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let reply = resp_json(response, 8192).await;
         results.push(reply["result"].clone());
     }
     assert_eq!(
@@ -2402,10 +2396,7 @@ async fn received_tip_wait_leaves_one_slot_rpc_queue_and_store_budget_available(
         let response = timeout(deadline, read).await.unwrap().unwrap();
         readers.finish();
         assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), 8192)
-            .await
-            .unwrap();
-        let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let reply = resp_json(response, 8192).await;
         if req.is_array() {
             assert_eq!(reply[0]["id"], 3);
             assert_eq!(reply[1]["id"], 2);
@@ -3398,10 +3389,7 @@ fn gbt_longpoll_poll_does_not_hold_pool_or_budget() {
             .expect("long-poll finishes after stop")
             .expect("join");
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024)
-            .await
-            .expect("body");
-        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let v = resp_json(response, 8 * 1024).await;
         assert_eq!(v["error"]["message"], "Shutting down", "{v}");
         holder.join().unwrap();
     });
@@ -3472,10 +3460,7 @@ fn getblocktemplate_rebuilds_when_the_tip_moves_during_the_permit_wait() {
             .expect("template finishes after the permit")
             .expect("join");
         assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-            .await
-            .expect("body");
-        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let v = resp_json(response, 1024 * 1024).await;
         assert_eq!(
             v["result"]["previousblockhash"].as_str(),
             Some(new_hash.to_string().as_str()),
@@ -4334,10 +4319,7 @@ async fn earlier_wait_reports_the_tip_from_when_it_finished() {
         .expect("the second wait ends when the block connects")
         .expect("join");
     assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
-        .await
-        .expect("body");
-    let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    let v = resp_json(response, 1_000_000).await;
     let arr = v.as_array().expect("batch");
     assert_eq!(
         arr[0]["result"]["hash"], genesis,
@@ -4347,4 +4329,11 @@ async fn earlier_wait_reports_the_tip_from_when_it_finished() {
         arr[1]["result"]["hash"], genesis,
         "the second wait saw the block: {arr:?}"
     );
+}
+
+async fn resp_json(response: axum::response::Response, limit: usize) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(response.into_body(), limit)
+        .await
+        .expect("body");
+    serde_json::from_slice(&bytes).expect("json")
 }
