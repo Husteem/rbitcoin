@@ -3,6 +3,10 @@ use crate::Mine;
 use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut, Txid, Wtxid};
+use rbitcoin_consensus::testutil::{
+    op_true_out, op_true_script, regtest_genesis, seal_merkle, tx_in, tx_in_out, tx_in_out_rbf,
+    tx_in_rbf, tx_out, tx_v2,
+};
 use rbitcoin_mempool::{
     fee_at_target_sat_kvb, AcceptError, ChainPrevout, Coin, CoreDatTx, CoreMempoolDat, UtxoProvider,
 };
@@ -209,12 +213,10 @@ fn snapshot_mark_during_refresh_stays_dirty() {
 #[test]
 fn expire_stale_reopen_and_relay_index_lock_skip() {
     let (_store, q, cbs) = pad_cbs(3);
-    let spk = || rbitcoin_consensus::testutil::op_true_script();
+    let spk = || op_true_script();
 
     // 1. Direct expiry without a new accept.
-    let dir1 = tmp();
-    let hub = MempoolHub::open(&dir1, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_dir1, hub) = open_relay_hub(Arc::clone(&q));
     let tx = spend_true(cbs[0], 1_000, spk());
     let tid = tx.compute_txid();
     hub.admit(&tx).expect("admit");
@@ -251,9 +253,7 @@ fn expire_stale_reopen_and_relay_index_lock_skip() {
     assert!(!hub2.contains(&tid));
 
     // 3. try_expire_stale skips when relay_index is held.
-    let dir3 = tmp();
-    let hub = MempoolHub::open(&dir3, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_dir3, hub) = open_relay_hub(Arc::clone(&q));
     hub.note_mock_now(1);
     let tx = spend_true(cbs[2], 1_000, spk());
     let tid = tx.compute_txid();
@@ -274,14 +274,12 @@ fn expire_stale_reopen_and_relay_index_lock_skip() {
 fn expire_stale_drops_oldest_accepts_within_one_scan() {
     const N: u32 = 257;
     let (_store_dir, q, cbs) = pad_cbs(N);
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, q).unwrap();
-    hub.set_relay_enabled(true);
+    let (_dir, hub) = open_relay_hub(q);
     let mut ids = Vec::with_capacity(N as usize);
     for (i, cb) in cbs.iter().enumerate() {
         hub.note_mock_now((i as u64) + 1);
         // Regtest halves every 150 blocks, so later coinbases are under 50 BTC.
-        let mut tx = spend_true(*cb, 0, rbitcoin_consensus::testutil::op_true_script());
+        let mut tx = spend_true(*cb, 0, op_true_script());
         tx.output[0].value = Amount::from_sat(1_000_000);
         hub.admit(&tx).expect("admit");
         ids.push(tx.compute_txid());
@@ -316,16 +314,10 @@ fn expire_stale_drops_oldest_accepts_within_one_scan() {
 fn expire_stale_reaches_a_live_tx_behind_evicted_ghosts() {
     const GHOSTS: usize = 256;
     let (_store, q, cbs) = pad_cbs(3);
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, q).unwrap();
-    hub.set_relay_enabled(true);
+    let (_dir, hub) = open_relay_hub(q);
     hub.set_expiry_hours(1);
     hub.note_mock_now(10_000);
-    let live = spend_true(
-        cbs[0],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let live = spend_true(cbs[0], 1_000, op_true_script());
     let live_id = live.compute_txid();
     hub.admit(&live).expect("admit live");
     {
@@ -370,7 +362,7 @@ async fn released_inv_log_is_bounded_and_resumes_from_the_cursor() {
     let hub = MempoolHub::open(&dir, q).unwrap();
     let rows = RELEASED_INV_SCAN_MAX * 2 + 5;
     let dirn = rbitcoin_net::inv_bucket::InvDirection::Outbound;
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let live = spend_true(cbs[0], 1_000, spk);
     hub.accept_tx_async(live.clone()).await.expect("accept");
     let (txid, wtxid) = (live.compute_txid(), live.compute_wtxid());
@@ -427,15 +419,12 @@ fn stub_tx(prev_byte: u8, vout: u32, witness: Witness, value_sat: u64) -> Transa
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness,
         }],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(value_sat)],
+        output: vec![op_true_out(value_sat)],
     }
 }
 
 fn bad_annex_child(parent_id: Txid, spk: ScriptBuf) -> Transaction {
-    let mut child = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(parent_id, 0)],
-        vec![rbitcoin_consensus::testutil::tx_out(1_000, spk)],
-    );
+    let mut child = tx_v2(vec![tx_in_rbf(parent_id, 0)], vec![tx_out(1_000, spk)]);
     child.input[0].witness = Witness::from_slice(&[vec![0x01], vec![0x50, 0x01]]);
     child
 }
@@ -457,6 +446,27 @@ fn open_relay_hub(q: Arc<Query>) -> (rbitcoin_store::testutil::TempDir, Arc<Memp
     let hub = MempoolHub::open(&dir, q).unwrap();
     hub.set_relay_enabled(true);
     (dir, hub)
+}
+
+fn tiny_relay_hub() -> (rbitcoin_query::testutil::TempDir, Arc<MempoolHub>) {
+    let (dir, hub) = tiny_hub();
+    hub.set_relay_enabled(true);
+    (dir, hub)
+}
+
+/// Bind `_store` and `_dir` first when destructuring so they drop after `hub` and `q`.
+fn pad_relay_hub(
+    n: u32,
+) -> (
+    Option<rbitcoin_store::testutil::TempDir>,
+    rbitcoin_store::testutil::TempDir,
+    Arc<Query>,
+    Vec<Txid>,
+    Arc<MempoolHub>,
+) {
+    let (store, q, cbs) = pad_cbs(n);
+    let (dir, hub) = open_relay_hub(Arc::clone(&q));
+    (store, dir, q, cbs, hub)
 }
 
 fn stub_entry(tx: &Transaction) -> rbitcoin_mempool::TxEntry {
@@ -504,7 +514,7 @@ fn tip_script_pres_matching_wtxid_and_legacy_skip() {
     hub2.lock_write().graph.insert(stub_entry(&live), &live);
     let mut legacy = stub_tx(4, 0, Witness::new(), 500);
     legacy.input[0].sequence = Sequence::MAX;
-    legacy.input[0].script_sig = rbitcoin_consensus::testutil::op_true_script();
+    legacy.input[0].script_sig = op_true_script();
     let (pres, skip) = hub2.tip_script_pres(std::slice::from_ref(&legacy));
     assert!(skip.is_empty());
     assert!(
@@ -515,7 +525,7 @@ fn tip_script_pres_matching_wtxid_and_legacy_skip() {
 
 /// Spend `prev` to one OP_TRUE output of `value`.
 fn spend_vout(prev: OutPoint, value: u64) -> Transaction {
-    let mut tx = spend_true(prev.txid, 0, rbitcoin_consensus::testutil::op_true_script());
+    let mut tx = spend_true(prev.txid, 0, op_true_script());
     tx.input[0].previous_output = prev;
     tx.output[0].value = Amount::from_sat(value);
     tx
@@ -529,12 +539,9 @@ fn keep_on_pair_path(hub: &MempoolHub, parent: &Transaction, parent_fee: u64) {
 }
 
 pub(crate) fn spend_true(cb: Txid, fee: u64, spk: ScriptBuf) -> Transaction {
-    rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(cb, 0)],
-        vec![rbitcoin_consensus::testutil::tx_out(
-            50_0000_0000 - fee,
-            spk,
-        )],
+    tx_v2(
+        vec![tx_in_rbf(cb, 0)],
+        vec![tx_out(50_0000_0000 - fee, spk)],
     )
 }
 
@@ -543,7 +550,7 @@ pub(crate) fn spend_true(cb: Txid, fee: u64, spk: ScriptBuf) -> Transaction {
 #[test]
 fn announce_outpoints_recent_confirmed_cap_and_sh_index_edges() {
     let mut r = RecentConfirmed::new();
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let a = spend_true(Txid::from_byte_array([1u8; 32]), 1, spk.clone());
     let b = spend_true(Txid::from_byte_array([2u8; 32]), 1, spk.clone());
     r.note_block_capped(std::slice::from_ref(&a), 1);
@@ -569,13 +576,10 @@ fn announce_outpoints_recent_confirmed_cap_and_sh_index_edges() {
     let mut rx = hub.subscribe_announces();
     let kept = OutPoint::new(cbs[4], 0);
     let freed = OutPoint::new(cbs[5], 0);
-    let input = |previous_output| rbitcoin_consensus::testutil::tx_in_out_rbf(previous_output);
-    let victim = rbitcoin_consensus::testutil::tx_v2(
+    let input = |previous_output| tx_in_out_rbf(previous_output);
+    let victim = tx_v2(
         vec![input(kept), input(freed)],
-        vec![rbitcoin_consensus::testutil::tx_out(
-            100_0000_0000 - 1_000,
-            spk.clone(),
-        )],
+        vec![tx_out(100_0000_0000 - 1_000, spk.clone())],
     );
     hub.admit(&victim).expect("accept victim");
     let victim_out = OutPoint::new(victim.compute_txid(), 0);
@@ -596,16 +600,9 @@ fn announce_outpoints_recent_confirmed_cap_and_sh_index_edges() {
 /// `remove_for_block` unindexes them from relay maps.
 #[test]
 fn reorg_reaccept_unindex_drops_relay_and_records_adjusted_weight() {
-    let (_store, q, cbs) = pad_cbs(12);
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_store, _mp, _q, cbs, hub) = pad_relay_hub(12);
 
-    let tx = spend_true(
-        cbs[0],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let tx = spend_true(cbs[0], 1_000, op_true_script());
     let w = tx.compute_wtxid();
     assert!(!hub.is_reorg_servable(&w));
     assert_eq!(hub.reorg_reaccept(std::slice::from_ref(&tx)), 1);
@@ -628,12 +625,9 @@ fn reorg_reaccept_unindex_drops_relay_and_records_adjusted_weight() {
 
 #[tokio::test]
 async fn unreturned_isolated_tx_is_sent_again_until_the_cap() {
-    let (_store, q, cbs) = pad_cbs(12);
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_store, _mp_dir, _q, cbs, hub) = pad_relay_hub(12);
     hub.set_isolated_broadcast(true);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
 
     hub.note_mock_now(1_000);
     let tx = spend_true(cbs[3], 1_000, spk.clone());
@@ -731,12 +725,9 @@ async fn unreturned_isolated_tx_is_sent_again_until_the_cap() {
 
 #[tokio::test]
 async fn returned_tx_waits_for_in_flight_isolated_sends() {
-    let (_store, q, cbs) = pad_cbs(12);
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_store, _mp_dir, _q, cbs, hub) = pad_relay_hub(12);
     hub.set_isolated_broadcast(true);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
 
     hub.note_mock_now(1_000);
     let sending = spend_true(cbs[1], 1_000, spk.clone());
@@ -795,10 +786,8 @@ async fn returned_tx_waits_for_in_flight_isolated_sends() {
 #[tokio::test]
 async fn inv_floor_follows_the_oldest_live_accept() {
     let (_store, q, cbs) = pad_cbs(6);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let spk = op_true_script();
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
     let admit = |cb: Txid, at: u64| {
         hub.note_mock_now(at);
         let tx = spend_true(cb, 1_000, spk.clone());
@@ -822,9 +811,7 @@ async fn inv_floor_follows_the_oldest_live_accept() {
     hub.note_mock_now(5_030);
     assert!(hub.any_tx_inv_due(), "the 5000 accept is 30s old");
 
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
     hub.set_isolated_broadcast(true);
     hub.note_mock_now(1_000);
     let local = spend_true(cbs[4], 1_000, spk.clone());
@@ -880,12 +867,9 @@ fn row_stays_until_age_stamp(
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn ending_the_broadcast_keeps_the_row_until_the_age_moves() {
-    let (_store, q, cbs) = pad_cbs(12);
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_store, _mp_dir, _q, cbs, hub) = pad_relay_hub(12);
     hub.set_isolated_broadcast(true);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
 
     hub.note_mock_now(1_000);
     let sending = spend_true(cbs[1], 1_000, spk.clone());
@@ -914,14 +898,12 @@ async fn ending_the_broadcast_keeps_the_row_until_the_age_moves() {
 fn unbroadcast_survives_reopen_and_logs_confirm_before_broadcast() {
     use rbitcoin_store::script_hash;
     let (_store, q, cbs) = pad_cbs(12);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let sh = script_hash(spk.as_bytes());
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (mp, hub) = open_relay_hub(Arc::clone(&q));
     let tx = spend_true(cbs[1], 1_000, spk.clone());
     hub.admit_from(&tx, TxOrigin::Local).expect("accept");
-    let extra = rbitcoin_consensus::testutil::tx_v2(vec![], vec![]);
+    let extra = tx_v2(vec![], vec![]);
     let (pres, skip) = hub.tip_script_pres(&[tx.clone(), extra]);
     let live_id = tx.compute_txid().to_byte_array();
     assert_eq!(skip.len(), 1);
@@ -997,13 +979,10 @@ fn unbroadcast_set_is_published_through_a_synced_rename() {
 /// duplicate, an expired entry, and a tx that cannot enter.
 #[test]
 fn importmempool_counts_each_load_outcome() {
-    let (_store, q, cbs) = pad_cbs(12);
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
     hub.note_mock_now(10_000);
     hub.set_expiry_hours(1);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let ok = spend_true(cbs[8], 1_000, spk.clone());
     let expired = spend_true(cbs[9], 1_000, spk.clone());
     let mut missing = spend_true(cbs[10], 1_000, spk);
@@ -1059,22 +1038,17 @@ fn importmempool_counts_each_load_outcome() {
 fn scripthash_reopen_drops_parent_then_child() {
     use rbitcoin_store::script_hash;
     let (_store, q, cbs) = pad_cbs(12);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let sh = script_hash(spk.as_bytes());
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (mp, hub) = open_relay_hub(Arc::clone(&q));
     let mut rx = hub.subscribe_announces();
     let parent = spend_true(cbs[2], 1_000, spk.clone());
     hub.admit(&parent).expect("accept");
     let ann = rx.try_recv().expect("announce");
     assert!(ann.scripthashes.contains(&sh));
-    let child = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(
-            parent.compute_txid(),
-            0,
-        )],
-        vec![rbitcoin_consensus::testutil::op_true_out(49_9998_0000)],
+    let child = tx_v2(
+        vec![tx_in_rbf(parent.compute_txid(), 0)],
+        vec![op_true_out(49_9998_0000)],
     );
     hub.admit(&child).expect("child");
     assert!(hub.scripthash_mempool(&sh).len() >= 2);
@@ -1094,11 +1068,9 @@ fn scripthash_reopen_drops_parent_then_child() {
 fn live_pool_recent_accepts_and_1p1c_rollback() {
     use rbitcoin_store::script_hash;
     let (_store, q, cbs) = pad_cbs(12);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let sh = script_hash(spk.as_bytes());
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_mp, hub) = open_relay_hub(Arc::clone(&q));
     let mut ann_rx = hub.subscribe_announces();
     let provider = QueryUtxoProvider::new(q.as_ref());
     let op0 = OutPoint {
@@ -1124,7 +1096,7 @@ fn live_pool_recent_accepts_and_1p1c_rollback() {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![rbitcoin_consensus::testutil::tx_out(50, spk.clone())],
+        output: vec![tx_out(50, spk.clone())],
     };
     assert!(matches!(hub.admit(&coinbase), Err(AcceptError::Coinbase)));
     assert!(hub.try_recent_reject(&coinbase.compute_wtxid()));
@@ -1142,15 +1114,9 @@ fn live_pool_recent_accepts_and_1p1c_rollback() {
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0].txid, parent.compute_txid());
     assert_eq!(recent[0].fee_sat, 1_000);
-    let child = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(
-            parent.compute_txid(),
-            0,
-        )],
-        vec![rbitcoin_consensus::testutil::tx_out(
-            50_0000_0000 - 2_000,
-            spk.clone(),
-        )],
+    let child = tx_v2(
+        vec![tx_in_rbf(parent.compute_txid(), 0)],
+        vec![tx_out(50_0000_0000 - 2_000, spk.clone())],
     );
     let second = spend_true(cbs[4], 5_000, ScriptBuf::from_bytes(vec![0x52]));
     let second_id = second.compute_txid();
@@ -1207,8 +1173,8 @@ fn live_pool_recent_accepts_and_1p1c_rollback() {
     hub.set_min_relay_sat_kvb(50_000);
     let lp = Transaction {
         output: vec![
-            rbitcoin_consensus::testutil::tx_out(25_0000_0000, spk.clone()),
-            rbitcoin_consensus::testutil::tx_out(25_0000_0000 - 200, spk.clone()),
+            tx_out(25_0000_0000, spk.clone()),
+            tx_out(25_0000_0000 - 200, spk.clone()),
         ],
         ..spend_true(cbs[9], 0, spk.clone())
     };
@@ -1258,8 +1224,8 @@ fn live_pool_recent_accepts_and_1p1c_rollback() {
     hub.set_min_relay_sat_kvb(50_000);
     let lp2 = Transaction {
         output: vec![
-            rbitcoin_consensus::testutil::tx_out(25_0000_0000, spk.clone()),
-            rbitcoin_consensus::testutil::tx_out(25_0000_0000 - 200, spk.clone()),
+            tx_out(25_0000_0000, spk.clone()),
+            tx_out(25_0000_0000 - 200, spk.clone()),
         ],
         ..spend_true(cbs[8], 0, spk.clone())
     };
@@ -1285,11 +1251,9 @@ fn live_pool_recent_accepts_and_1p1c_rollback() {
 fn accept_stage_meters_then_expiry_drops_stale_child() {
     use rbitcoin_store::script_hash;
     let (_store, q, cbs) = pad_cbs(12);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let sh = script_hash(spk.as_bytes());
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_mp, hub) = open_relay_hub(Arc::clone(&q));
     let _ = hub.sample_reset_perf();
     let mut fee_sum = 0i64;
     let mut spends = Vec::new();
@@ -1353,7 +1317,7 @@ fn accept_stage_meters_then_expiry_drops_stale_child() {
 fn missing_vin_aux_batches_class_a_on_open() {
     use rbitcoin_store::script_hash;
     let (_store, q, cbs) = pad_cbs(12);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let sh = script_hash(spk.as_bytes());
     let mp = tmp();
     let tx = spend_true(cbs[0], 1_000, spk.clone());
@@ -1403,7 +1367,7 @@ fn open_reads_each_confirmed_parent_once_for_its_spent_outputs() {
             let mut tx = spend_true(*cb, 0, ScriptBuf::new());
             tx.output = (0..n)
                 .map(|v| {
-                    rbitcoin_consensus::testutil::tx_out(
+                    tx_out(
                         2_000,
                         ScriptBuf::from_bytes(vec![0x01, p as u8, 0x01, v, 0x6d, 0x51]),
                     )
@@ -1416,7 +1380,7 @@ fn open_reads_each_confirmed_parent_once_for_its_spent_outputs() {
         bitcoin::BlockHash::from_byte_array(rec.hash),
         rec.timestamp + 600,
         tip_h + 1,
-        rbitcoin_consensus::testutil::op_true_script(),
+        op_true_script(),
         parents.clone(),
     );
     rbitcoin_query::accept_and_connect_block(
@@ -1484,7 +1448,7 @@ fn open_reads_each_confirmed_parent_once_for_its_spent_outputs() {
 #[test]
 fn open_recomputes_unknown_sigops_and_drops_unresolvable() {
     let (_store, q, cbs) = pad_cbs(12);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     // Unknown sigop cost (schema-2 migrate): open recomputes it from
     // chain coins and drops the entry whose input is not a coin.
     let mp = tmp();
@@ -1537,7 +1501,7 @@ fn hub_with_live_rows(
 #[test]
 fn sigop_adjusted_weight_feeds_cluster_and_confirm_memory() {
     let (_store, q, cbs) = pad_cbs(12);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     // Sigop-adjusted weight: max(400, 100 * 20) until bps is 0.
     let tx = spend_true(cbs[0], 1_000, spk.clone());
     let tid = tx.compute_txid();
@@ -1568,7 +1532,7 @@ fn sigop_adjusted_weight_feeds_cluster_and_confirm_memory() {
 #[test]
 fn feerate_diagram_is_cumulative_in_core_chunk_order() {
     let (_store, q, cbs) = pad_cbs(12);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let high = spend_true(cbs[0], 1_000, spk.clone());
     let low = spend_true(cbs[1], 1_089, spk.clone());
     let parent = spend_true(cbs[2], 600, spk.clone());
@@ -1610,7 +1574,7 @@ fn feerate_diagram_is_cumulative_in_core_chunk_order() {
 fn over_standard_sigops_and_chain_create_fks_mempool_parent() {
     let (_store, q, cbs) = pad_cbs(12);
     let (_mp, hub) = open_relay_hub(q);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
 
     // 1. 4001 legacy CHECKSIG x 4 = 16004 sigops fits a block template.
     let sigop_tx = spend_true(cbs[11], 100_000, ScriptBuf::from_bytes(vec![0xac; 4_001]));
@@ -1665,7 +1629,7 @@ fn coinbase_read_and_resolved_prevout_tip_changes() {
     let dir = tmp();
     let q = Query::open_or_create_tiny(&dir).unwrap();
     let params = ChainParams::regtest();
-    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
+    let genesis = regtest_genesis();
     let accept = |q: &Query, height: u32, block: &bitcoin::Block| {
         accept_and_connect_block(q, &params, Height(height), block, Milestone::NONE).unwrap();
     };
@@ -1698,7 +1662,7 @@ fn coinbase_read_and_resolved_prevout_tip_changes() {
     ));
 
     // 2. Resolved prevout becomes Unknown after its block disconnects.
-    let op_true = rbitcoin_consensus::testutil::op_true_script();
+    let op_true = op_true_script();
     let b1 = mine_regtest_paying(
         genesis.block_hash(),
         genesis.header.time + 600,
@@ -1774,7 +1738,7 @@ fn resolved_prevout_rereads_the_older_spent_copy_after_a_disconnect() {
     let mut params = ChainParams::regtest();
     // BIP34 off lets two blocks carry one coinbase; BIP30 stays on.
     params.btc.bip34_height = u32::MAX;
-    let op_true = rbitcoin_consensus::testutil::op_true_script();
+    let op_true = op_true_script();
     let accept = |height, block: &bitcoin::Block| {
         rbitcoin_query::accept_and_connect_block(
             &q,
@@ -1799,11 +1763,11 @@ fn resolved_prevout_rereads_the_older_spent_copy_after_a_disconnect() {
     let with_cb = |prev, time, height| {
         let mut b = mine_regtest_paying(prev, time, height, op_true.clone(), vec![]);
         b.txdata[0] = cb.clone();
-        rbitcoin_consensus::testutil::seal_merkle(&mut b);
+        seal_merkle(&mut b);
         grind_regtest_pow(&mut b.header);
         b
     };
-    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
+    let genesis = regtest_genesis();
     accept(0, &genesis);
     let first = with_cb(genesis.block_hash(), genesis.header.time + 600, 1);
     accept(1, &first);
@@ -1868,12 +1832,12 @@ fn get_coin_decodes_once_and_skips_mtp_without_time_lock() {
     let rec = q.get_header(fk).unwrap();
     let tip = bitcoin::BlockHash::from_byte_array(rec.hash);
     let next = tip_h + 1;
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let mut confirmed = spend_true(cbs[0], 1_000, spk.clone());
     let total = confirmed.output[0].value.to_sat();
     confirmed.output = vec![
-        rbitcoin_consensus::testutil::tx_out(5_000, spk.clone()),
-        rbitcoin_consensus::testutil::tx_out(total - 5_000, spk.clone()),
+        tx_out(5_000, spk.clone()),
+        tx_out(total - 5_000, spk.clone()),
     ];
     let b = rbitcoin_consensus::mine_regtest_paying(
         tip,
@@ -1884,16 +1848,11 @@ fn get_coin_decodes_once_and_skips_mtp_without_time_lock() {
     );
     accept_and_connect_block(q, &params, Height(next), &b, Milestone::NONE).unwrap();
     q.apply_sh_pending().unwrap();
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, Arc::clone(q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_mp, hub) = open_relay_hub(Arc::clone(q));
     let _ = hub.sample_reset_perf();
-    let child = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(
-            confirmed.compute_txid(),
-            1,
-        )],
-        vec![rbitcoin_consensus::testutil::tx_out(
+    let child = tx_v2(
+        vec![tx_in_rbf(confirmed.compute_txid(), 1)],
+        vec![tx_out(
             confirmed.output[1].value.to_sat() - 1_000,
             spk.clone(),
         )],
@@ -1964,12 +1923,9 @@ fn get_coin_decodes_once_and_skips_mtp_without_time_lock() {
         "reorg must drop wtxid AlreadyHave"
     );
     assert!(hub.try_contains(&confirmed.compute_txid()));
-    let oob = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(
-            confirmed.compute_txid(),
-            99,
-        )],
-        vec![rbitcoin_consensus::testutil::tx_out(1, spk.clone())],
+    let oob = tx_v2(
+        vec![tx_in_rbf(confirmed.compute_txid(), 99)],
+        vec![tx_out(1, spk.clone())],
     );
     let err = hub.admit(&oob).unwrap_err();
     assert!(
@@ -1980,12 +1936,9 @@ fn get_coin_decodes_once_and_skips_mtp_without_time_lock() {
 
     hub.remove_for_block(&[child.compute_txid()]);
     q.disconnect_tip().unwrap();
-    let ghost = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(
-            confirmed.compute_txid(),
-            0,
-        )],
-        vec![rbitcoin_consensus::testutil::tx_out(
+    let ghost = tx_v2(
+        vec![tx_in_rbf(confirmed.compute_txid(), 0)],
+        vec![tx_out(
             confirmed.output[0].value.to_sat() - 2_000,
             spk.clone(),
         )],
@@ -1997,13 +1950,9 @@ fn get_coin_decodes_once_and_skips_mtp_without_time_lock() {
     );
 
     let _ = hub.sample_reset_perf();
-    let timed = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in(
-            cbs[1],
-            0,
-            Sequence::from_consensus((1 << 22) | 1),
-        )],
-        vec![rbitcoin_consensus::testutil::tx_out(49_9999_0000, spk)],
+    let timed = tx_v2(
+        vec![tx_in(cbs[1], 0, Sequence::from_consensus((1 << 22) | 1))],
+        vec![tx_out(49_9999_0000, spk)],
     );
     hub.admit(&timed).expect("bip68 time-lock spend");
     let s = hub.sample_reset_perf();
@@ -2025,15 +1974,15 @@ fn get_coin_decodes_once_and_skips_mtp_without_time_lock() {
 fn reorg_evict_does_not_template_a_parentless_child() {
     let (_store, q, cbs) = copy_maturity_pad(3);
     let mp = tmp();
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
     hub.set_relay_enabled(true);
     let parent = spend_true(cbs[0], 1_000, spk.clone());
     let parent_id = parent.compute_txid();
     hub.admit(&parent).expect("parent");
-    let child = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(parent_id, 0)],
-        vec![rbitcoin_consensus::testutil::tx_out(49_9998_0000, spk)],
+    let child = tx_v2(
+        vec![tx_in_rbf(parent_id, 0)],
+        vec![tx_out(49_9998_0000, spk)],
     );
     let child_id = child.compute_txid();
     hub.admit(&child).expect("child");
@@ -2094,25 +2043,20 @@ fn commit_refuses_a_coin_spent_during_script_check() {
         }
     }
     let (_store, q, _cbs) = pad_cbs(3);
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, q).unwrap();
-    hub.set_relay_enabled(true);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let (_mp, hub) = open_relay_hub(q);
+    let spk = op_true_script();
     let op = OutPoint {
         txid: Txid::from_byte_array([0x11; 32]),
         vout: 0,
     };
     let coin = Coin {
-        txout: rbitcoin_consensus::testutil::tx_out(100_000, spk.clone()),
+        txout: tx_out(100_000, spk.clone()),
         create_height: 1,
         create_mtp: 0,
         is_coinbase: false,
         create_fk: None,
     };
-    let tx = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(op)],
-        vec![rbitcoin_consensus::testutil::tx_out(90_000, spk)],
-    );
+    let tx = tx_v2(vec![tx_in_out_rbf(op)], vec![tx_out(90_000, spk)]);
     let utxo = Flip {
         map: HashMap::from([(op, coin)]),
         hits: AtomicUsize::new(0),
@@ -2134,7 +2078,7 @@ fn commit_refuses_a_coin_spent_during_script_check() {
 #[test]
 fn package_and_onep_rollback_unindex_slot_eviction_and_restore_rbf() {
     let (_store, q, cbs) = pad_cbs(3);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
 
     // 1. Package rollback unindexes slot eviction and preserves fee delta.
     let (_dir, hub) = open_relay_hub(Arc::clone(&q));
@@ -2205,7 +2149,7 @@ fn child_failure_restores_the_replaced_conflict() {
     use rbitcoin_store::script_hash;
     let (_store, q, cbs) = pad_cbs(2);
     let dir = tmp();
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let sh = script_hash(spk.as_bytes());
     let hub = Arc::new(MempoolHub::open(&dir, Arc::clone(&q)).unwrap());
     hub.set_relay_enabled(true);
@@ -2226,7 +2170,7 @@ fn child_failure_restores_the_replaced_conflict() {
         bitcoin::BlockHash::from_byte_array(rec.hash),
         rec.timestamp + 600,
         entered + 1,
-        rbitcoin_consensus::testutil::op_true_script(),
+        op_true_script(),
         vec![],
     );
     accept_and_connect_block(
@@ -2273,7 +2217,7 @@ fn child_failure_restores_a_trust_marked_conflict() {
     use rbitcoin_mempool::RemovalReason;
     let (_store, q, cbs) = pad_cbs(2);
     let dir = tmp();
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let hub = Arc::new(MempoolHub::open(&dir, q).unwrap());
     hub.set_relay_enabled(true);
     let victim = spend_true(cbs[0], 1_000, spk.clone());
@@ -2312,7 +2256,7 @@ fn child_failure_restores_a_trust_marked_conflict() {
 fn child_failure_publishes_the_floor_with_the_conflict_back() {
     let (_store, q, cbs) = pad_cbs(2);
     let dir = tmp();
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let victim = spend_true(cbs[0], 1_000, spk.clone());
     let budget = victim.weight().to_wu() + rbitcoin_consensus::policy::MAX_STANDARD_TX_WEIGHT - 1;
     let hub = Arc::new(MempoolHub::open_with_weight(&dir, q, budget).unwrap());
@@ -2344,7 +2288,7 @@ fn a_parent_that_stays_keeps_its_replacement() {
     use rbitcoin_mempool::RemovalReason;
     let (_store, q, cbs) = pad_cbs(2);
     let dir = tmp();
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let hub = MempoolHub::open(&dir, q).unwrap();
     hub.set_relay_enabled(true);
     let victim = spend_true(cbs[0], 1_000, spk.clone());
@@ -2385,13 +2329,11 @@ fn a_parent_that_stays_keeps_its_replacement() {
 #[test]
 fn local_and_pooled_child_max_fee_cap_checks() {
     let (_store, q, cbs) = pad_cbs(4);
-    let spk = || rbitcoin_consensus::testutil::op_true_script();
+    let spk = || op_true_script();
     let cap = rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB;
 
     // 1. Extra-pool 1p1c parent: over-cap rolls back parent; under-cap commits both.
-    let dir1 = tmp();
-    let hub = Arc::new(MempoolHub::open(&dir1, Arc::clone(&q)).unwrap());
-    hub.set_relay_enabled(true);
+    let (_dir1, hub) = open_relay_hub(Arc::clone(&q));
     let parent = spend_true(cbs[0], 0, spk());
     let pid = parent.compute_txid();
     assert!(hub.try_note_extra_compact(&parent));
@@ -2416,9 +2358,7 @@ fn local_and_pooled_child_max_fee_cap_checks() {
     assert!(hub.contains(&mid) && hub.contains(&ok.compute_txid()));
 
     // 2. Pooled parent: over-cap leaves parent in pool and rejects child; under-cap admits; missing input reports missing.
-    let dir2 = tmp();
-    let hub = Arc::new(MempoolHub::open(&dir2, q).unwrap());
-    hub.set_relay_enabled(true);
+    let (_dir2, hub) = open_relay_hub(q);
     let parent = spend_true(cbs[2], 1_000, spk());
     let pid = parent.compute_txid();
     block_on(hub.accept_tx_from_async(parent, TxOrigin::Local)).expect("parent");
@@ -2453,16 +2393,12 @@ fn local_and_pooled_child_max_fee_cap_checks() {
 #[test]
 fn fee_look_copies_one_output() {
     let (_store, q, cbs) = pad_cbs(2);
-    let dir = tmp();
-    let hub = Arc::new(MempoolHub::open(&dir, q).unwrap());
-    hub.set_relay_enabled(true);
+    let (_dir, hub) = open_relay_hub(q);
     let n = 200;
-    let spk = rbitcoin_consensus::testutil::op_true_script();
-    let parent = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(cbs[0], 0)],
-        (0..n)
-            .map(|_| rbitcoin_consensus::testutil::tx_out(100_000, spk.clone()))
-            .collect(),
+    let spk = op_true_script();
+    let parent = tx_v2(
+        vec![tx_in_rbf(cbs[0], 0)],
+        (0..n).map(|_| tx_out(100_000, spk.clone())).collect(),
     );
     block_on(hub.accept_tx_from_async(parent.clone(), TxOrigin::Local)).expect("parent");
     let child = spend_vout(OutPoint::new(parent.compute_txid(), 0), 50_000);
@@ -2483,7 +2419,7 @@ fn fee_look_copies_one_output() {
 #[test]
 fn failed_1p1c_trim_restores_the_conflict() {
     let (_store, q, cbs) = pad_cbs(3);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     for (round, on_async) in [false, true].into_iter().enumerate() {
         let victim = spend_true(cbs[round], 1_000, spk.clone());
         let victim_id = victim.compute_txid();
@@ -2533,7 +2469,7 @@ fn failed_1p1c_trim_restores_the_conflict() {
 #[test]
 fn eviction_priority_and_relay_map_unindexing() {
     let (_store, q, cbs) = pad_cbs(3);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
 
     // 1. Failed restore drops trust mark for an absent tx.
     let dir1 = tmp();
@@ -2579,9 +2515,7 @@ fn eviction_priority_and_relay_map_unindexing() {
     assert_eq!(hub.fee_delta(&low_id), 0);
 
     // 3. Full slot-table eviction unindexes the evicted tx from sh_index & relay_index.
-    let dir3 = tmp();
-    let hub = MempoolHub::open(&dir3, q).unwrap();
-    hub.set_relay_enabled(true);
+    let (_dir3, hub) = open_relay_hub(q);
     hub.note_mock_now(10);
     let first = spend_true(cbs[0], 2_000, spk.clone());
     let second = spend_true(cbs[1], 2_000, spk);
@@ -2605,10 +2539,8 @@ fn unindex_drops_relay_seq_and_accept_at() {
     let (_store, owned_q, owned_cbs) = pad_cbs(3);
     let q = &owned_q;
     let cbs = owned_cbs.as_slice();
-    let spk = rbitcoin_consensus::testutil::op_true_script();
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, Arc::clone(q)).unwrap();
-    hub.set_relay_enabled(true);
+    let spk = op_true_script();
+    let (_mp, hub) = open_relay_hub(Arc::clone(q));
     hub.note_mock_now(10);
     let gone = spend_true(cbs[0], 1_000, spk.clone());
     let stay = spend_true(cbs[1], 2_000, spk);
@@ -2626,12 +2558,9 @@ fn unindex_drops_relay_seq_and_accept_at() {
     // parked is not a tx the node has.
     hub.unindex_if_absent(&stay);
     assert!(hub.relay_seq_of(&stay_w).is_some());
-    let orphan = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(
-            Txid::from_byte_array([0x7eu8; 32]),
-            0,
-        )],
-        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    let orphan = tx_v2(
+        vec![tx_in_rbf(Txid::from_byte_array([0x7eu8; 32]), 0)],
+        vec![op_true_out(1)],
     );
     assert!(matches!(
         hub.admit(&orphan),
@@ -2645,11 +2574,7 @@ fn unindex_drops_relay_seq_and_accept_at() {
         hub.relay_seq_of(&orphan_w).is_none(),
         "a parked orphan is not indexed"
     );
-    let absent = spend_true(
-        cbs[2],
-        3_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let absent = spend_true(cbs[2], 3_000, op_true_script());
     let absent_w = absent.compute_wtxid();
     hub.insert_relay_maps(absent.compute_txid(), absent_w, 1, hub.relay_now_secs());
     assert!(hub.relay_seq_of(&absent_w).is_some());
@@ -2671,15 +2596,9 @@ fn tx_inv_due_uses_wall_clock_when_mocktime_unset() {
     let q = &owned_q;
     let cbs = owned_cbs.as_slice();
 
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, Arc::clone(q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_mp, hub) = open_relay_hub(Arc::clone(q));
     assert_eq!(hub.mock_now.load(Ordering::Relaxed), 0);
-    let tx = spend_true(
-        cbs[0],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let tx = spend_true(cbs[0], 1_000, op_true_script());
     hub.admit(&tx).expect("accept");
     let w = tx.compute_wtxid();
     assert!(
@@ -2727,7 +2646,7 @@ fn purge_confirmed_drops_relay_maps() {
     );
     let dir = tmp();
     let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let sh = script_hash(spk.as_bytes());
     let parent = spend_true(cbs[0], 1_000, spk.clone());
     let child = spend_vout(
@@ -2755,7 +2674,7 @@ fn purge_confirmed_drops_relay_maps() {
         prev,
         rec.timestamp + 600,
         tip_h + 1,
-        rbitcoin_consensus::testutil::op_true_script(),
+        op_true_script(),
         vec![parent.clone()],
     );
     accept_and_connect_block(&q, &params, Height(tip_h + 1), &block, Milestone::NONE)
@@ -2842,21 +2761,9 @@ fn purge_fault_unindexes_txs_that_already_left() {
     let params = ChainParams::regtest();
     let dir = tmp();
     let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-    let confirmed = spend_true(
-        cbs[0],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
-    let conflict = spend_true(
-        cbs[1],
-        2_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
-    let chain_spend = spend_true(
-        cbs[1],
-        3_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let confirmed = spend_true(cbs[0], 1_000, op_true_script());
+    let conflict = spend_true(cbs[1], 2_000, op_true_script());
+    let chain_spend = spend_true(cbs[1], 3_000, op_true_script());
     hub.admit(&confirmed).expect("admit confirmed");
     hub.admit(&conflict).expect("admit conflict");
     let confirmed_id = confirmed.compute_txid();
@@ -2871,7 +2778,7 @@ fn purge_fault_unindexes_txs_that_already_left() {
         prev,
         rec.timestamp + 600,
         tip_h + 1,
-        rbitcoin_consensus::testutil::op_true_script(),
+        op_true_script(),
         vec![confirmed.clone(), chain_spend],
     );
     accept_and_connect_block(&q, &params, Height(tip_h + 1), &block, Milestone::NONE)
@@ -2922,7 +2829,7 @@ fn a_cached_create_holding_another_txid_is_not_trusted() {
     use rbitcoin_query::accept_and_connect_block;
 
     let (store, q, cbs) = copy_maturity_pad(12);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let parent = spend_true(cbs[0], 1_000, spk.clone());
     let tip_h = q.tip_height().unwrap().0;
     let rec = q.get_header(q.tip_header_fk().unwrap().unwrap()).unwrap();
@@ -2997,7 +2904,7 @@ fn maintenance_keeps_a_child_whose_confirmed_parent_the_head_lost() {
     use rbitcoin_query::accept_and_connect_block;
 
     let (store, q, cbs) = copy_maturity_pad(12);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let parent = spend_true(cbs[0], 1_000, spk.clone());
     let child = spend_vout(
         OutPoint {
@@ -3121,7 +3028,7 @@ fn maintenance_drops_reloaded_txs_whose_parent_is_gone() {
 
     let (_store, q, cbs) = copy_maturity_pad(12);
     let params = ChainParams::regtest();
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let connect = |txs: Vec<Transaction>| {
         let tip_h = q.tip_height().unwrap().0;
         let rec = q.get_header(q.tip_header_fk().unwrap().unwrap()).unwrap();
@@ -3446,12 +3353,9 @@ fn hub_accept_remove_with_map_utxo_path() {
     assert!(hub.relay_enabled());
     assert_eq!(hub.live_count(), 0);
     // Without chain UTXO, accept parks as orphan (soft path).
-    let tx = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(
-            Txid::from_byte_array([9u8; 32]),
-            0,
-        )],
-        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    let tx = tx_v2(
+        vec![tx_in_rbf(Txid::from_byte_array([9u8; 32]), 0)],
+        vec![op_true_out(1)],
     );
     let err = hub.test_accept(&tx).unwrap_err();
     assert!(
@@ -3496,9 +3400,8 @@ fn compact_orphan_extra_fill_and_reject_parent_edges() {
     use bitcoin::bip152::ShortId;
     use bitcoin::hashes::Hash;
 
-    let (_store, q, cbs) = pad_cbs(3);
-    let (_dir, hub) = open_relay_hub(Arc::clone(&q));
-    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(3);
+    let genesis = regtest_genesis();
     let nonce = 3u64;
     let keys = ShortId::calculate_siphash_keys(&genesis.header, nonce);
     let sid =
@@ -3549,11 +3452,7 @@ fn compact_orphan_extra_fill_and_reject_parent_edges() {
     assert!(fill.orphan.contains(&w));
     assert!(!fill.extra.contains(&w));
 
-    let pooled = spend_true(
-        cbs[0],
-        10_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let pooled = spend_true(cbs[0], 10_000, op_true_script());
     hub.admit(&pooled).expect("pooled");
     assert!(hub.try_note_extra_compact(&pooled));
     let (_map, fill) = hub
@@ -3586,9 +3485,9 @@ fn startup_recomputes_unknown_sigops_with_configured_reserve() {
     let (_store, owned_q, owned_cbs) = pad_cbs(3);
     let q = &owned_q;
     let cbs = owned_cbs.as_slice();
-    let tx = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(cbs[0], 0)],
-        vec![rbitcoin_consensus::testutil::tx_out(1, ScriptBuf::from_bytes(vec![0xae])); 999],
+    let tx = tx_v2(
+        vec![tx_in_rbf(cbs[0], 0)],
+        vec![tx_out(1, ScriptBuf::from_bytes(vec![0xae])); 999],
     );
     let (txid, wtxid) = (tx.compute_txid(), tx.compute_wtxid());
     let mempool_dir = tmp();
@@ -3840,9 +3739,8 @@ fn orphan_park_local_and_relay_erasure_rules() {
     // 1. open_with_weight rejects empty and orphan packages without parking.
     check_empty_and_orphan_pkg();
 
-    let (_store, q, cbs) = pad_cbs(12);
-    let (_dir, hub) = open_relay_hub(Arc::clone(&q));
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let spk = op_true_script();
     let parked = |tx: &Transaction| {
         hub.lock_read()
             .orphanage
@@ -3944,11 +3842,8 @@ fn orphan_park_local_and_relay_erasure_rules() {
 /// victim the rollback restores.
 #[test]
 fn broadcast_replaces_the_conflict_a_failed_package_restores() {
-    let (_store, q, cbs) = pad_cbs(12);
-    let dir = tmp();
-    let hub = Arc::new(MempoolHub::open(&dir, Arc::clone(&q)).unwrap());
-    hub.set_relay_enabled(true);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let spk = op_true_script();
     // A is live at 1,000 sat fee. B replaces it at 5,000. C replaces A at
     // 3,000: too little for B, enough for A once the rollback restores it.
     let a = spend_true(cbs[0], 1_000, spk.clone());
@@ -3959,11 +3854,9 @@ fn broadcast_replaces_the_conflict_a_failed_package_restores() {
     let c_id = c.compute_txid();
     hub.admit(&a).expect("A is live");
 
-    let mut bad_child = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(OutPoint::new(
-            b_id, 0,
-        ))],
-        vec![rbitcoin_consensus::testutil::tx_out(1_000, spk)],
+    let mut bad_child = tx_v2(
+        vec![tx_in_out_rbf(OutPoint::new(b_id, 0))],
+        vec![tx_out(1_000, spk)],
     );
     bad_child.input[0].witness = Witness::from_slice(&[vec![0x01], vec![0x50, 0x01]]);
 
@@ -4017,28 +3910,17 @@ fn broadcast_replaces_the_conflict_a_failed_package_restores() {
 /// between two member commits does not split the package's relay age.
 #[test]
 fn package_members_share_one_accept_time() {
-    let (_store, q, cbs) = pad_cbs(4);
-    let dir = tmp();
-    let hub = Arc::new(MempoolHub::open(&dir, Arc::clone(&q)).unwrap());
-    hub.set_relay_enabled(true);
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(4);
     let start = 1_900_000_000u64;
 
     // Members committed one by one, as `submitpackage` tries each alone.
     hub.note_mock_now(start);
     let admit = hub.begin_tentative();
-    let a = spend_true(
-        cbs[0],
-        10_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let a = spend_true(cbs[0], 10_000, op_true_script());
     hub.accept_tx_defer_trim(&a, admit)
         .expect("a pays for itself");
     hub.note_mock_now(start + 1);
-    let b = spend_true(
-        cbs[1],
-        10_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let b = spend_true(cbs[1], 10_000, op_true_script());
     hub.accept_tx_defer_trim(&b, admit)
         .expect("b pays for itself");
     hub.settle(admit);
@@ -4047,7 +3929,7 @@ fn package_members_share_one_accept_time() {
 
     // A package admit whose clock ticks between its two commits.
     hub.note_mock_now(start + 10);
-    let parent = spend_true(cbs[2], 1, rbitcoin_consensus::testutil::op_true_script());
+    let parent = spend_true(cbs[2], 1, op_true_script());
     let child = spend_vout(
         OutPoint::new(parent.compute_txid(), 0),
         50_0000_0000 - 1 - 50_000,
@@ -4075,15 +3957,8 @@ fn package_members_share_one_accept_time() {
 /// would take their inputs and drop the restore.
 #[test]
 fn broadcast_waits_for_settle_after_its_tx_left() {
-    let (_store, q, cbs) = pad_cbs(12);
-    let dir = tmp();
-    let hub = Arc::new(MempoolHub::open(&dir, Arc::clone(&q)).unwrap());
-    hub.set_relay_enabled(true);
-    let parent = spend_true(
-        cbs[7],
-        10_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let parent = spend_true(cbs[7], 10_000, op_true_script());
     let child = spend_vout(OutPoint::new(parent.compute_txid(), 0), 9_000);
     let child_id = child.compute_txid();
 
@@ -4143,9 +4018,7 @@ fn broadcast_waits_for_settle_after_its_tx_left() {
 fn peer_anchor_pair_erases_the_parents_parked_copy() {
     let (_store, q, cbs) = pad_cbs(12);
     for (round, on_async) in [false, true].into_iter().enumerate() {
-        let dir = tmp();
-        let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-        hub.set_relay_enabled(true);
+        let (_dir, hub) = open_relay_hub(Arc::clone(&q));
         let parent = zero_fee_anchor(cbs[round * 2]);
         let child = spend_anchor(&parent, cbs[round * 2 + 1], 50_000);
         from_peer(&hub, &parent, 7, on_async).expect_err("alone");
@@ -4169,16 +4042,13 @@ fn peer_anchor_pair_erases_the_parents_parked_copy() {
 /// `submitpackage` and Electrum use this hub path.
 #[test]
 fn hub_package_admits_its_parked_child() {
-    let (_store, q, cbs) = pad_cbs(3);
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
-    let parent = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(cbs[0], 0)],
+    let (_store, _dir, q, cbs, hub) = pad_relay_hub(3);
+    let spk = op_true_script();
+    let parent = tx_v2(
+        vec![tx_in_rbf(cbs[0], 0)],
         vec![
-            rbitcoin_consensus::testutil::tx_out(20_0000_0000, spk.clone()),
-            rbitcoin_consensus::testutil::tx_out(20_0000_0000, spk.clone()),
+            tx_out(20_0000_0000, spk.clone()),
+            tx_out(20_0000_0000, spk.clone()),
         ],
     );
     let parent_id = parent.compute_txid();
@@ -4235,9 +4105,7 @@ fn hub_package_admits_its_parked_child() {
     );
     assert_eq!(hub.orphan_count(), 0);
 
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_dir, hub) = open_relay_hub(Arc::clone(&q));
     let parent = spend_true(cbs[1], 10_000, spk);
     let parent_id = parent.compute_txid();
     let child = spend_vout(
@@ -4284,10 +4152,8 @@ fn hub_package_admits_its_parked_child() {
 #[test]
 fn failed_package_leaves_its_parked_child_parked() {
     let (_store, q, cbs) = pad_cbs(3);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let spk = op_true_script();
+    let (_dir, hub) = open_relay_hub(Arc::clone(&q));
     let parent = spend_true(cbs[0], 10_000, spk);
     let parent_id = parent.compute_txid();
     hub.admit(&parent).expect("parent pays for itself");
@@ -4306,12 +4172,9 @@ fn failed_package_leaves_its_parked_child_parked() {
         g.park_orphan_from(&child, missing, Some(4));
     }
     hub.add_orphan_announcer(&child.compute_wtxid(), 8);
-    let dummy = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(
-            Txid::from_byte_array([0x44; 32]),
-            0,
-        )],
-        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    let dummy = tx_v2(
+        vec![tx_in_rbf(Txid::from_byte_array([0x44; 32]), 0)],
+        vec![op_true_out(1)],
     );
     let err = hub
         .accept_package(&[child.clone(), dummy])
@@ -4324,14 +4187,8 @@ fn failed_package_leaves_its_parked_child_parked() {
     assert_eq!(hub.orphan_snapshot()[0].announcers, vec![4, 8]);
     assert!(hub.contains(&parent_id));
 
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let parent = spend_true(
-        cbs[1],
-        10_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let (_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let parent = spend_true(cbs[1], 10_000, op_true_script());
     let parent_id = parent.compute_txid();
     hub.admit(&parent).expect("parent");
     let absent = Txid::from_byte_array([0xab; 32]);
@@ -4342,9 +4199,7 @@ fn failed_package_leaves_its_parked_child_parked() {
         },
         49_0000_0000,
     );
-    child
-        .input
-        .push(rbitcoin_consensus::testutil::tx_in_rbf(absent, 0));
+    child.input.push(tx_in_rbf(absent, 0));
     let child_id = child.compute_txid();
     {
         let mut missing = BTreeSet::new();
@@ -4354,12 +4209,9 @@ fn failed_package_leaves_its_parked_child_parked() {
         g.park_orphan_from(&child, missing, Some(4));
     }
     hub.add_orphan_announcer(&child.compute_wtxid(), 8);
-    let dummy = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(
-            Txid::from_byte_array([0x45; 32]),
-            0,
-        )],
-        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    let dummy = tx_v2(
+        vec![tx_in_rbf(Txid::from_byte_array([0x45; 32]), 0)],
+        vec![op_true_out(1)],
     );
     let err = hub
         .accept_package(&[child, dummy])
@@ -4421,7 +4273,7 @@ fn build_maturity_pad(n: u32) -> MaturityPad {
     let dir = tmp();
     let q = Query::open_or_create_tiny(&dir).unwrap();
     let params = ChainParams::regtest();
-    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
+    let genesis = regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let last = n + params.coinbase_maturity();
     let (_tip, _t, cbs) = rbitcoin_query::pad_empty_from(
@@ -4455,7 +4307,7 @@ pub(crate) fn copy_maturity_pad(
 }
 
 fn pay_true(value: u64) -> TxOut {
-    rbitcoin_consensus::testutil::op_true_out(value)
+    op_true_out(value)
 }
 
 fn v3_spend(prevs: &[OutPoint], outputs: Vec<TxOut>) -> Transaction {
@@ -4464,7 +4316,7 @@ fn v3_spend(prevs: &[OutPoint], outputs: Vec<TxOut>) -> Transaction {
         lock_time: LockTime::ZERO,
         input: prevs
             .iter()
-            .map(|&previous_output| rbitcoin_consensus::testutil::tx_in_out_rbf(previous_output))
+            .map(|&previous_output| tx_in_out_rbf(previous_output))
             .collect(),
         output: outputs,
     }
@@ -4480,9 +4332,7 @@ const COINBASE_SAT: u64 = 50_0000_0000;
 fn truc_sibling_eviction_needs_its_own_fee() {
     let (_store, q, cbs) = pad_cbs(12);
     for (round, on_async) in [false, true].into_iter().enumerate() {
-        let dir = tmp();
-        let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-        hub.set_relay_enabled(true);
+        let (_dir, hub) = open_relay_hub(Arc::clone(&q));
         let half = COINBASE_SAT / 2;
         let parent = v3_spend(
             &[OutPoint::new(cbs[round * 3], 0)],
@@ -4555,10 +4405,7 @@ fn spend_anchor(parent: &Transaction, fund: Txid, fee: u64) -> Transaction {
 /// is `missing-ephemeral-spends` and the parent does not stay.
 #[test]
 fn submit_package_rpc_admits_zero_fee_anchor() {
-    let (_store, q, cbs) = pad_cbs(12);
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
 
     let parent = zero_fee_anchor(cbs[0]);
     let err = hub.admit(&parent).expect_err("a lone anchor parent");
@@ -4617,10 +4464,7 @@ fn submit_package_rpc_admits_zero_fee_anchor() {
 /// Restoring the 0-fee parent must not bounce it as dust.
 #[test]
 fn failed_package_restores_the_anchor_pair_it_replaced() {
-    let (_store, q, cbs) = pad_cbs(12);
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
 
     let parent = zero_fee_anchor(cbs[3]);
     let child = spend_anchor(&parent, cbs[4], 50_000);
@@ -4674,9 +4518,7 @@ fn peer_anchor_pair_admits_under_static_and_rolling_floors() {
     let (_store, q, cbs) = pad_cbs(12);
     for on_async in [false, true] {
         // 1. Static floor: either arrival order admits.
-        let _mp_dir = tmp();
-        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-        hub.set_relay_enabled(true);
+        let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
         let parent = zero_fee_anchor(cbs[0]);
         let child = spend_anchor(&parent, cbs[1], 50_000);
         assert!(matches!(
@@ -4700,9 +4542,7 @@ fn peer_anchor_pair_admits_under_static_and_rolling_floors() {
         assert_eq!(hub.orphan_count(), 0);
 
         // 2. Raised rolling floor: paying pair admits in either order; underpaying pair fails both.
-        let _mp_dir = tmp();
-        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-        hub.set_relay_enabled(true);
+        let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
         hub.lock_write().note_evicted_feerate(5_000);
         let parent = zero_fee_anchor(cbs[4]);
         let child = spend_anchor(&parent, cbs[5], 50_000);
@@ -4723,9 +4563,7 @@ fn peer_anchor_pair_admits_under_static_and_rolling_floors() {
         assert!(hub.contains(&child.compute_txid()));
 
         // 3. Underpaying pair on a fresh raised-floor hub stays out in either order.
-        let _mp_dir = tmp();
-        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-        hub.set_relay_enabled(true);
+        let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
         hub.lock_write().note_evicted_feerate(5_000);
         let big_p = padded_anchor(cbs[8], 9_000);
         let cheap_c = spend_anchor(&big_p, cbs[9], 2_000);
@@ -4748,9 +4586,7 @@ fn peer_anchor_pair_admits_under_static_and_rolling_floors() {
 fn invalid_anchor_spenders_do_not_hold_the_slot() {
     let (_store, q, cbs) = pad_cbs(12);
     for on_async in [false, true] {
-        let dir = tmp();
-        let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-        hub.set_relay_enabled(true);
+        let (_dir, hub) = open_relay_hub(Arc::clone(&q));
         let parent = zero_fee_anchor(cbs[0]);
         for fee in 1..=5u64 {
             let mut bad = spend_anchor(&parent, cbs[1], 50_000 + fee);
@@ -4807,9 +4643,7 @@ fn invalid_anchor_spenders_do_not_hold_the_slot() {
 fn peer_anchor_pair_dust_child_and_sender_priority() {
     let (_store, q, cbs) = pad_cbs(12);
     for on_async in [false, true] {
-        let _mp_dir = tmp();
-        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-        hub.set_relay_enabled(true);
+        let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
 
         // 1. Dust-skipping child from peer 7 is skipped; dust-spending child from peer 8 admits.
         let parent = zero_fee_anchor(cbs[0]);
@@ -4872,9 +4706,7 @@ fn padded_anchor(coin: Txid, pad: usize) -> Transaction {
 fn peer_anchor_pair_failure_remembered_until_next_block() {
     let (_store, q, cbs) = pad_cbs(12);
     for on_async in [false, true] {
-        let _mp_dir = tmp();
-        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-        hub.set_relay_enabled(true);
+        let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
 
         // 1. Pre-remembered package hash skips retrying an oversize TRUC parent.
         let oversize = padded_anchor(cbs[0], 10_100);
@@ -4913,10 +4745,8 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
     let (_store, owned_q, owned_cbs) = pad_cbs(12);
     let q = &owned_q;
     let cbs = owned_cbs.as_slice();
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, Arc::clone(q)).unwrap();
-    hub.set_relay_enabled(true);
-    let parent = spend_true(cbs[0], 1, rbitcoin_consensus::testutil::op_true_script());
+    let (_dir, hub) = open_relay_hub(Arc::clone(q));
+    let parent = spend_true(cbs[0], 1, op_true_script());
     assert!(
         matches!(
             hub.admit(&parent),
@@ -4924,21 +4754,15 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
         ),
         "parent must fail min-relay alone"
     );
-    let child = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(
-            parent.compute_txid(),
-            0,
-        )],
-        vec![rbitcoin_consensus::testutil::tx_out(
+    let child = tx_v2(
+        vec![tx_in_rbf(parent.compute_txid(), 0)],
+        vec![tx_out(
             50_0000_0000 - 1 - 50_000,
             ScriptBuf::from_bytes(vec![0x63]),
         )],
     );
     let unpaid = Transaction {
-        output: vec![rbitcoin_consensus::testutil::tx_out(
-            50_0000_0000 - 1,
-            ScriptBuf::from_bytes(vec![0x63]),
-        )],
+        output: vec![tx_out(50_0000_0000 - 1, ScriptBuf::from_bytes(vec![0x63]))],
         ..child.clone()
     };
     let missed = hub.submit_package_rpc(&[parent.clone(), unpaid]).rows;
@@ -4976,27 +4800,20 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
 
     // Child also spends a parent already in the mempool. The package
     // remainder is only the under-fee parent plus the child.
-    let sponsor = spend_true(
-        cbs[1],
-        10_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let sponsor = spend_true(cbs[1], 10_000, op_true_script());
     assert!(hub.admit(&sponsor).is_ok());
-    let poor = spend_true(cbs[2], 1, rbitcoin_consensus::testutil::op_true_script());
+    let poor = spend_true(cbs[2], 1, op_true_script());
     assert!(matches!(
         hub.admit(&poor),
         Err(AcceptError::Policy("min relay fee"))
     ));
     let in_val = (50_0000_0000 - 10_000) + (50_0000_0000 - 1);
-    let sponsored = rbitcoin_consensus::testutil::tx_v2(
+    let sponsored = tx_v2(
         vec![
-            rbitcoin_consensus::testutil::tx_in_rbf(poor.compute_txid(), 0),
-            rbitcoin_consensus::testutil::tx_in_rbf(sponsor.compute_txid(), 0),
+            tx_in_rbf(poor.compute_txid(), 0),
+            tx_in_rbf(sponsor.compute_txid(), 0),
         ],
-        vec![rbitcoin_consensus::testutil::tx_out(
-            in_val - 50_000,
-            ScriptBuf::from_bytes(vec![0x63]),
-        )],
+        vec![tx_out(in_val - 50_000, ScriptBuf::from_bytes(vec![0x63]))],
     );
     let rows = hub
         .submit_package_rpc(&[poor.clone(), sponsored.clone()])
@@ -5022,16 +4839,11 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
     assert!(hub.tx_inv_due(&poor.compute_wtxid()));
     assert!(hub.tx_inv_due(&sponsored.compute_wtxid()));
 
-    let dir2 = tmp();
-    let hub2 = MempoolHub::open(&dir2, Arc::clone(q)).unwrap();
-    hub2.set_relay_enabled(true);
-    let parent = spend_true(cbs[8], 1, rbitcoin_consensus::testutil::op_true_script());
-    let child = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(
-            parent.compute_txid(),
-            0,
-        )],
-        vec![rbitcoin_consensus::testutil::tx_out(
+    let (_dir2, hub2) = open_relay_hub(Arc::clone(q));
+    let parent = spend_true(cbs[8], 1, op_true_script());
+    let child = tx_v2(
+        vec![tx_in_rbf(parent.compute_txid(), 0)],
+        vec![tx_out(
             50_0000_0000 - 1 - 50_000,
             ScriptBuf::from_bytes(vec![0x63]),
         )],
@@ -5056,11 +4868,7 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
 
     let heavy = ScriptBuf::from_bytes(vec![0x51; 9_000]);
     let filler = spend_true(cbs[9], 50_000, heavy);
-    let paying_parent = spend_true(
-        cbs[10],
-        50_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let paying_parent = spend_true(cbs[10], 50_000, op_true_script());
     let paying_child = spend_vout(
         OutPoint {
             txid: paying_parent.compute_txid(),
@@ -5094,25 +4902,16 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
         "the CPFP pair must evict the filler"
     );
 
-    let dir4 = tmp();
-    let hub4 = MempoolHub::open(&dir4, Arc::clone(q)).unwrap();
-    hub4.set_relay_enabled(true);
-    let parent = spend_true(cbs[3], 1, rbitcoin_consensus::testutil::op_true_script());
-    let child = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(
-            parent.compute_txid(),
-            0,
-        )],
-        vec![rbitcoin_consensus::testutil::tx_out(
+    let (_dir4, hub4) = open_relay_hub(Arc::clone(q));
+    let parent = spend_true(cbs[3], 1, op_true_script());
+    let child = tx_v2(
+        vec![tx_in_rbf(parent.compute_txid(), 0)],
+        vec![tx_out(
             50_0000_0000 - 1 - 50_000,
             ScriptBuf::from_bytes(vec![0x63]),
         )],
     );
-    let mut locked = spend_true(
-        cbs[4],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let mut locked = spend_true(cbs[4], 1_000, op_true_script());
     locked.lock_time = LockTime::from_height(1_000_000).unwrap();
     locked.input[0].sequence = Sequence::from_consensus(0xfffffffe);
     let rows =
@@ -5162,12 +4961,9 @@ fn failed_commit_publishes_raised_fee_floor() {
             "package={package}: parent must fit"
         );
         let advertised = hub.fee_floor_sat_kvb();
-        let child = rbitcoin_consensus::testutil::tx_v2(
-            vec![rbitcoin_consensus::testutil::tx_in_rbf(
-                parent.compute_txid(),
-                0,
-            )],
-            vec![rbitcoin_consensus::testutil::tx_out(
+        let child = tx_v2(
+            vec![tx_in_rbf(parent.compute_txid(), 0)],
+            vec![tx_out(
                 50_0000_0000 - 100_000 - 200_000,
                 ScriptBuf::from_bytes(vec![0x51; 9_000]),
             )],
@@ -5219,7 +5015,7 @@ fn failed_commit_publishes_raised_fee_floor() {
 #[test]
 fn failed_replacement_keeps_conflict_and_below_floor_victim() {
     let (_store, q, cbs) = pad_cbs(3);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
 
     // 1. Package child evicted with low-fee anchor keeps unrelated conflict.
     let anchor = spend_true(cbs[0], 2_000, fat_anchor_script());
@@ -5284,11 +5080,7 @@ fn failed_replacement_restore_keeps_accept_time_across_restart() {
     let q = &owned_q;
     let cbs = owned_cbs.as_slice();
     let anchor = spend_true(cbs[0], 2_000, fat_anchor_script());
-    let victim = spend_true(
-        cbs[1],
-        3_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let victim = spend_true(cbs[1], 3_000, op_true_script());
     let victim_id = victim.compute_txid();
     let budget = anchor.weight().to_wu() + victim.weight().to_wu() + 500;
     let dir = tmp();
@@ -5337,7 +5129,7 @@ fn failed_replacement_keeps_cpfp_conflict_set() {
     let (_store, owned_q, owned_cbs) = pad_cbs(3);
     let q = &owned_q;
     let cbs = owned_cbs.as_slice();
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let anchor_spk = cheap_anchor_script();
     let anchor_wu = spend_true(cbs[0], 0, anchor_spk.clone()).weight().to_wu();
     let (parent, paying) = cpfp_child_sorts_first(cbs[1], &spk);
@@ -5406,11 +5198,7 @@ fn package_evicted_with_anchor(
     child_fee: u64,
     budget: u64,
 ) -> [Transaction; 2] {
-    let replacement = spend_true(
-        conflict,
-        repl_fee,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let replacement = spend_true(conflict, repl_fee, op_true_script());
     let held = anchor.weight().to_wu() + replacement.weight().to_wu();
     assert!(
         held <= budget,
@@ -5445,12 +5233,9 @@ fn heavier_than(a: OutPoint, b: OutPoint, value: u64, min_wu: u64) -> Transactio
 }
 
 fn two_in_one_out(a: OutPoint, b: OutPoint, value: u64, spk: ScriptBuf) -> Transaction {
-    rbitcoin_consensus::testutil::tx_v2(
-        vec![
-            rbitcoin_consensus::testutil::tx_in_out_rbf(a),
-            rbitcoin_consensus::testutil::tx_in_out_rbf(b),
-        ],
-        vec![rbitcoin_consensus::testutil::tx_out(value, spk)],
+    tx_v2(
+        vec![tx_in_out_rbf(a), tx_in_out_rbf(b)],
+        vec![tx_out(value, spk)],
     )
 }
 
@@ -5502,7 +5287,7 @@ fn submit_package_rpc_cpf_ps_parent_under_mempool_min_fee() {
         floor > rbitcoin_consensus::policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB,
         "eviction must raise the dynamic floor, got {floor}"
     );
-    let parent = spend_true(cbs[2], 500, rbitcoin_consensus::testutil::op_true_script());
+    let parent = spend_true(cbs[2], 500, op_true_script());
     assert!(
         matches!(
             hub.admit(&parent),
@@ -5511,12 +5296,9 @@ fn submit_package_rpc_cpf_ps_parent_under_mempool_min_fee() {
         "parent clears static min relay and fails the dynamic floor, got {:?}",
         hub.admit(&parent)
     );
-    let child = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(
-            parent.compute_txid(),
-            0,
-        )],
-        vec![rbitcoin_consensus::testutil::tx_out(
+    let child = tx_v2(
+        vec![tx_in_rbf(parent.compute_txid(), 0)],
+        vec![tx_out(
             50_0000_0000 - 500 - 50_000,
             ScriptBuf::from_bytes(vec![0x63]),
         )],
@@ -5542,16 +5324,14 @@ fn package_inside_promote_admits_parent_orphans() {
 
     let (_store, q, cbs) = copy_maturity_pad(3);
     let params = ChainParams::regtest();
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let (_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let spk = op_true_script();
     let half = (50_0000_0000 - 1) / 2;
-    let low_parent = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(cbs[0], 0)],
+    let low_parent = tx_v2(
+        vec![tx_in_rbf(cbs[0], 0)],
         vec![
-            rbitcoin_consensus::testutil::tx_out(half, spk.clone()),
-            rbitcoin_consensus::testutil::tx_out(50_0000_0000 - 1 - half, spk.clone()),
+            tx_out(half, spk.clone()),
+            tx_out(50_0000_0000 - 1 - half, spk.clone()),
         ],
     );
     let sibling = spend_vout(
@@ -5576,15 +5356,12 @@ fn package_inside_promote_admits_parent_orphans() {
     );
     assert!(!hub.try_contains(&low_parent.compute_txid()));
     let conf = spend_true(cbs[1], 10_000, spk.clone());
-    let child = rbitcoin_consensus::testutil::tx_v2(
+    let child = tx_v2(
         vec![
-            rbitcoin_consensus::testutil::tx_in_rbf(conf.compute_txid(), 0),
-            rbitcoin_consensus::testutil::tx_in_rbf(low_parent.compute_txid(), 0),
+            tx_in_rbf(conf.compute_txid(), 0),
+            tx_in_rbf(low_parent.compute_txid(), 0),
         ],
-        vec![rbitcoin_consensus::testutil::tx_out(
-            50_0000_0000 - 10_000 + half - 40_000,
-            spk.clone(),
-        )],
+        vec![tx_out(50_0000_0000 - 10_000 + half - 40_000, spk.clone())],
     );
     let err = hub
         .admit_from(&child, TxOrigin::Relay(Some(1)))
@@ -5626,7 +5403,7 @@ fn package_inside_promote_admits_parent_orphans() {
 fn parked_chain_promotion_and_under_pressure_poisoning() {
     let (_store, q, cbs) = pad_cbs(3);
     let (_dir, hub) = open_relay_hub(q);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
 
     // 1. Parked chain admits in one promote frame.
     let mut value = 50_0000_0000 - 10_000;
@@ -5679,15 +5456,12 @@ fn parked_chain_promotion_and_under_pressure_poisoning() {
         heavy.compute_wtxid().to_byte_array()
     );
     assert!(hub.try_recent_reject(&heavy.compute_wtxid()));
-    let rejected_child = rbitcoin_consensus::testutil::tx_v2(
+    let rejected_child = tx_v2(
         vec![
-            rbitcoin_consensus::testutil::tx_in_out_rbf(OutPoint::new(heavy.compute_txid(), 0)),
-            rbitcoin_consensus::testutil::tx_in_out_rbf(OutPoint::new(
-                Txid::from_byte_array([0x33; 32]),
-                0,
-            )),
+            tx_in_out_rbf(OutPoint::new(heavy.compute_txid(), 0)),
+            tx_in_out_rbf(OutPoint::new(Txid::from_byte_array([0x33; 32]), 0)),
         ],
-        vec![rbitcoin_consensus::testutil::tx_out(40, spk)],
+        vec![tx_out(40, spk)],
     );
     assert!(matches!(
         hub.admit(&rejected_child),
@@ -5758,7 +5532,7 @@ fn fee_history_preload_empty_chain_and_reuses_held_heights() {
     // 2. Populated chain scans once and retains heights on repeat.
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("txrelay-feehist");
     let params = ChainParams::regtest();
-    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
+    let genesis = regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     rbitcoin_query::pad_empty_from(
         &q,
@@ -5804,7 +5578,7 @@ fn fee_history_file_survives_a_restart_and_drops_heights_off_the_chain() {
     let store_dir = tmp();
     let q = Query::open_or_create_tiny(&store_dir).unwrap();
     let params = ChainParams::regtest();
-    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
+    let genesis = regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let (tip, tip_time, _) = rbitcoin_query::pad_empty_from(
         &q,
@@ -6013,21 +5787,14 @@ fn fee_estimates_follow_the_floor_after_a_package_rollback() {
     hub.admit(&victim).expect("victim");
     let near_full = hub.lock_read().mempool_min_fee_sat_kvb();
     assert!(near_full > 150, "near-full floor {near_full}");
-    let replacement = spend_true(
-        cbs[0],
-        20_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let replacement = spend_true(cbs[0], 20_000, op_true_script());
     let overspend = Transaction {
         version: Version::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
-            replacement.compute_txid(),
-            0,
-        )],
+        input: vec![tx_in_rbf(replacement.compute_txid(), 0)],
         output: vec![TxOut {
             value: replacement.output[0].value + Amount::from_sat(1),
-            script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
+            script_pubkey: op_true_script(),
         }],
     };
     assert!(hub.accept_package(&[replacement, overspend]).is_err());
@@ -6050,15 +5817,9 @@ fn fee_estimates_follow_the_floor_after_a_package_rollback() {
 #[test]
 fn arrivals_above_the_ladder_leave_near_targets_to_history() {
     let (_store, q, cbs) = pad_cbs(3);
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, q).unwrap();
-    hub.set_relay_enabled(true);
-    hub.admit(&spend_true(
-        cbs[0],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    ))
-    .expect("live stock");
+    let (_dir, hub) = open_relay_hub(q);
+    hub.admit(&spend_true(cbs[0], 1_000, op_true_script()))
+        .expect("live stock");
     let vsize = rbitcoin_mempool::BLOCK_WEIGHT_WU / 4;
     for _ in 0..3 {
         hub.note_fee_flow_admit(rbitcoin_mempool::BLOCK_WEIGHT_WU, 2_000 * vsize);
@@ -6082,8 +5843,7 @@ fn arrivals_above_the_ladder_leave_near_targets_to_history() {
 /// `add_orphan_announcer`, `min_relay_sat_kvb`, and `rebroadcast_unbroadcast`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tokio_worker_mempool_reactor_safety() {
-    let (_dir, hub) = tiny_hub();
-    hub.set_relay_enabled(true);
+    let (_dir, hub) = tiny_relay_hub();
     hub.set_min_relay_sat_kvb(250);
     hub.note_unbroadcast(Txid::from_byte_array([1u8; 32]));
 
@@ -6162,40 +5922,13 @@ async fn tokio_worker_mempool_reactor_safety() {
 /// lane leaves script workers to blocks.
 #[test]
 fn api_admits_wait_on_their_script_lane() {
-    let (_store, q, cbs) = pad_cbs(6);
-    let mp_dir = tmp();
-    let hub = Arc::new(MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap());
-    hub.set_relay_enabled(true);
-    let relayed = spend_true(
-        cbs[0],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
-    let probed = spend_true(
-        cbs[1],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
-    let local = spend_true(
-        cbs[2],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
-    let pkg = spend_true(
-        cbs[3],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
-    let member_tx = spend_true(
-        cbs[4],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
-    let other_member = spend_true(
-        cbs[5],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let (_store, _mp_dir, _q, cbs, hub) = pad_relay_hub(6);
+    let relayed = spend_true(cbs[0], 1_000, op_true_script());
+    let probed = spend_true(cbs[1], 1_000, op_true_script());
+    let local = spend_true(cbs[2], 1_000, op_true_script());
+    let pkg = spend_true(cbs[3], 1_000, op_true_script());
+    let member_tx = spend_true(cbs[4], 1_000, op_true_script());
+    let other_member = spend_true(cbs[5], 1_000, op_true_script());
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -6264,15 +5997,8 @@ fn dropped_test_accept_keeps_its_lane() {
     use rbitcoin_consensus::script_pool;
     use std::sync::{Condvar, Mutex};
 
-    let (_store, q, cbs) = pad_cbs(1);
-    let mp_dir = tmp();
-    let hub = Arc::new(MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap());
-    hub.set_relay_enabled(true);
-    let probed = spend_true(
-        cbs[0],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let (_store, _mp_dir, _q, cbs, hub) = pad_relay_hub(1);
+    let probed = spend_true(cbs[0], 1_000, op_true_script());
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -6336,20 +6062,9 @@ fn dropped_test_accept_keeps_its_lane() {
 /// A script-bearing admit must finish while the one blocking thread is parked.
 #[test]
 fn script_admit_finishes_while_the_blocking_pool_is_parked() {
-    let (_store, q, cbs) = pad_cbs(3);
-    let mp_dir = tmp();
-    let hub = Arc::new(MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap());
-    hub.set_relay_enabled(true);
-    let spend = spend_true(
-        cbs[0],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
-    let parent = spend_true(
-        cbs[1],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let (_store, _mp_dir, _q, cbs, hub) = pad_relay_hub(3);
+    let spend = spend_true(cbs[0], 1_000, op_true_script());
+    let parent = spend_true(cbs[1], 1_000, op_true_script());
     let child = spend_vout(
         OutPoint {
             txid: parent.compute_txid(),
@@ -6357,11 +6072,7 @@ fn script_admit_finishes_while_the_blocking_pool_is_parked() {
         },
         parent.output[0].value.to_sat() - 1_000,
     );
-    let probed = spend_true(
-        cbs[2],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let probed = spend_true(cbs[2], 1_000, op_true_script());
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(1)
@@ -6421,14 +6132,8 @@ async fn package_admit_waits_on_the_store_budget() {
     let (_store_dir, q, cbs) = pad_cbs(2);
     q.set_api_read_budget(1);
     let budget = q.api_read_budget();
-    let mp_dir = tmp();
-    let hub = Arc::new(MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap());
-    hub.set_relay_enabled(true);
-    let parent = spend_true(
-        cbs[0],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let parent = spend_true(cbs[0], 1_000, op_true_script());
     let parent_id = parent.compute_txid();
     let child = spend_vout(
         OutPoint {
@@ -6465,7 +6170,7 @@ async fn package_admit_waits_on_the_store_budget() {
 /// `[parent, child]`. The child also spends a coin nobody has, so it is
 /// still an orphan after the parent is admitted.
 fn parent_and_two_parent_orphan(cb: Txid) -> (Transaction, Transaction) {
-    let parent = spend_true(cb, 10_000, rbitcoin_consensus::testutil::op_true_script());
+    let parent = spend_true(cb, 10_000, op_true_script());
     let mut child = spend_vout(
         OutPoint::new(parent.compute_txid(), 0),
         parent.output[0].value.to_sat() - 10_000,
@@ -6520,12 +6225,9 @@ async fn promoted_orphan_missing_another_parent_sync_and_async() {
 }
 
 pub(crate) fn parked_orphan_tx() -> Transaction {
-    rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(
-            Txid::from_byte_array([9u8; 32]),
-            0,
-        )],
-        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    tx_v2(
+        vec![tx_in_rbf(Txid::from_byte_array([9u8; 32]), 0)],
+        vec![op_true_out(1)],
     )
 }
 
@@ -6533,8 +6235,7 @@ pub(crate) fn parked_orphan_tx() -> Transaction {
 /// as Core `EraseForPeer` does. The erase leaves the Tokio worker.
 #[test]
 fn disconnect_erases_orphans_while_the_pool_is_locked() {
-    let (_dir, hub) = tiny_hub();
-    hub.set_relay_enabled(true);
+    let (_dir, hub) = tiny_relay_hub();
     let err = hub
         .admit_from(&parked_orphan_tx(), TxOrigin::Relay(Some(4)))
         .unwrap_err();
@@ -6592,20 +6293,14 @@ fn accept_rechecks_confirmed_input_under_write() {
         }
     }
 
-    let mp_dir = tmp();
-    let hub = MempoolHub::open(&mp_dir, Arc::clone(q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(q));
     let hits = Arc::new(AtomicU64::new(0));
     let probe = ProbeUtxo {
         hub: Arc::clone(&hub),
         inner: QueryUtxoProvider::new(q.as_ref()),
         write_hits: Arc::clone(&hits),
     };
-    let tx = spend_true(
-        cbs[0],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let tx = spend_true(cbs[0], 1_000, op_true_script());
     hub.accept_with_utxo(&tx, &probe, TxOrigin::Relay(None), AcceptPath::Relay, 0)
         .expect("accept");
     assert_eq!(
@@ -6660,12 +6355,9 @@ fn contains_wtxid_during_slow_utxo_prepare() {
         entered: Arc::clone(&entered),
         release: Arc::clone(&release),
     };
-    let tx = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(
-            Txid::from_byte_array([7u8; 32]),
-            0,
-        )],
-        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    let tx = tx_v2(
+        vec![tx_in_rbf(Txid::from_byte_array([7u8; 32]), 0)],
+        vec![op_true_out(1)],
     );
     let h = Arc::clone(&hub);
     let join = thread::spawn(move || {
@@ -6714,11 +6406,7 @@ fn mempool_tx_snapshot_age_reuse_isolation_and_totals() {
     // 2. Two live txs, held snapshot isolation across concurrent admit, Arc reuse, and totals.
     let (_store, q, cbs) = pad_cbs(3);
     let (_mp_dir, hub) = open_relay_hub(q);
-    let a = spend_true(
-        cbs[0],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let a = spend_true(cbs[0], 1_000, op_true_script());
     let b = spend_true(cbs[1], 2_000, ScriptBuf::from_bytes(vec![0x52]));
     hub.admit(&a).expect("a");
     hub.admit(&b).expect("b");
@@ -6790,18 +6478,12 @@ fn mempool_tx_snapshot_age_reuse_isolation_and_totals() {
 #[test]
 fn trust_peer_reorg_evict_keeps_nonfinal() {
     let (_store, q, cbs) = copy_maturity_pad(3);
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_mp, hub) = open_relay_hub(Arc::clone(&q));
     q.set_trust_peer(true);
     let session = 11u64;
     hub.set_trusted_session(Some(session));
     let tip = q.tip_height().unwrap().0;
-    let mut tx = spend_true(
-        cbs[0],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let mut tx = spend_true(cbs[0], 1_000, op_true_script());
     tx.lock_time = LockTime::from_height(tip + 10).unwrap();
     tx.input[0].sequence = Sequence::from_consensus(0xfffffffe);
     hub.admit_from(&tx, TxOrigin::Relay(Some(session)))
@@ -6882,9 +6564,7 @@ fn trust_peer_reorg_evict_keeps_nonfinal() {
 fn trust_peer_reorg_evict_keeps_immature_and_bip68() {
     use rbitcoin_mempool::RemovalReason;
     let (_store, q, cbs) = copy_maturity_pad(3);
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_mp, hub) = open_relay_hub(Arc::clone(&q));
     q.set_trust_peer(true);
     let session = 11u64;
     hub.set_trusted_session(Some(session));
@@ -6898,7 +6578,7 @@ fn trust_peer_reorg_evict_keeps_immature_and_bip68() {
             .collect()
     };
     let relative_lock = |cb: Txid, blocks: u32| {
-        let mut tx = spend_true(cb, 1_000, rbitcoin_consensus::testutil::op_true_script());
+        let mut tx = spend_true(cb, 1_000, op_true_script());
         tx.input[0].sequence = Sequence::from_consensus(blocks);
         tx
     };
@@ -6975,18 +6655,12 @@ fn trust_peer_reorg_evict_keeps_immature_and_bip68() {
 #[test]
 fn review_trust_flag_off_open_drops_marked_tree() {
     let (_store, q, cbs) = copy_maturity_pad(3);
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (mp, hub) = open_relay_hub(Arc::clone(&q));
     q.set_trust_peer(true);
     let session = 11u64;
     hub.set_trusted_session(Some(session));
     let tip = q.tip_height().unwrap().0;
-    let mut parent = spend_true(
-        cbs[0],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let mut parent = spend_true(cbs[0], 1_000, op_true_script());
     parent.lock_time = LockTime::from_height(tip + 10).unwrap();
     parent.input[0].sequence = Sequence::from_consensus(0xfffffffe);
     hub.admit_from(&parent, TxOrigin::Relay(Some(session)))
@@ -7036,14 +6710,12 @@ fn review_trust_orphan_keeps_session_waiver() {
     use bitcoin::WPubkeyHash;
 
     let (_store, q, cbs) = copy_maturity_pad(3);
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_mp, hub) = open_relay_hub(Arc::clone(&q));
     q.set_trust_peer(true);
     let session = 7u64;
     hub.set_trusted_session(Some(session));
     let tip = q.tip_height().unwrap().0;
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let parent = spend_true(cbs[0], 1_000, spk.clone());
     let other_parent = spend_true(cbs[1], 1_000, spk.clone());
     let mut trusted = spend_vout(
@@ -7116,22 +6788,15 @@ fn trust_peer_admit_from_peer_only() {
     use bitcoin::WPubkeyHash;
 
     let (_store, q, cbs) = copy_maturity_pad(3);
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_mp, hub) = open_relay_hub(Arc::clone(&q));
     q.set_trust_peer(true);
     let wpkh = WPubkeyHash::from_byte_array([0x44; 20]);
     let parent = spend_true(cbs[0], 1_000, ScriptBuf::new_p2wpkh(&wpkh));
     hub.admit(&parent).expect("fund p2wpkh");
     let parent_value = parent.output[0].value.to_sat();
-    let child = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(
-            parent.compute_txid(),
-            0,
-        )],
-        vec![rbitcoin_consensus::testutil::op_true_out(
-            parent_value - 1_000,
-        )],
+    let child = tx_v2(
+        vec![tx_in_rbf(parent.compute_txid(), 0)],
+        vec![op_true_out(parent_value - 1_000)],
     );
     let err = hub.admit(&child).unwrap_err();
     assert!(matches!(err, AcceptError::Script(_)), "{err}");
@@ -7203,7 +6868,7 @@ fn trust_peer_admit_staged_script() {
     map.insert(
         op,
         Coin {
-            txout: rbitcoin_consensus::testutil::tx_out(100_000, ScriptBuf::new_p2wpkh(&wpkh)),
+            txout: tx_out(100_000, ScriptBuf::new_p2wpkh(&wpkh)),
             create_height: 1,
             create_mtp: 0,
             is_coinbase: false,
@@ -7211,10 +6876,7 @@ fn trust_peer_admit_staged_script() {
         },
     );
     let utxos = MapUtxoProvider { map };
-    let tx = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(op)],
-        vec![rbitcoin_consensus::testutil::op_true_out(99_000)],
-    );
+    let tx = tx_v2(vec![tx_in_out_rbf(op)], vec![op_true_out(99_000)]);
     rbitcoin_log::capture_logs(false);
     rbitcoin_log::capture_logs(true);
     let off = hub
@@ -7305,9 +6967,7 @@ fn review_trust_recent_reject_does_not_drop_session_tx() {
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness: Witness::from_slice(&[vec![0x01]]),
         }],
-        output: vec![rbitcoin_consensus::testutil::op_true_out(
-            parent_value - 1_000,
-        )],
+        output: vec![op_true_out(parent_value - 1_000)],
     };
     let err = mp.admit(&child).unwrap_err();
     assert!(matches!(err, AcceptError::Script(_)), "{err}");
@@ -7373,11 +7033,7 @@ fn review_trust_recent_reject_does_not_drop_session_tx() {
 
     // `on_tx` commits on the blocking pool, so this thread's log buffer
     // cannot see the applied line. The mempool test pins that log.
-    let dust = spend_true(
-        cbs[1],
-        50_0000_0000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let dust = spend_true(cbs[1], 50_0000_0000, op_true_script());
     rt.block_on(async {
         let mut follow = PeerFollowState::new();
         on_tx(&hub, &out_tx, &mut follow, Some(&trusted), &dust)
@@ -7401,10 +7057,10 @@ fn wide_parent_pad() -> (rbitcoin_store::testutil::TempDir, Arc<Query>, Transact
     let rec = q.get_header(fk).unwrap();
     let tip = bitcoin::BlockHash::from_byte_array(rec.hash);
     let next = tip_h + 1;
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let mut wide = spend_true(cbs[0], 1_000, spk.clone());
     wide.output = (0..1_000u64)
-        .map(|i| rbitcoin_consensus::testutil::tx_out(40_000 + i, spk.clone()))
+        .map(|i| tx_out(40_000 + i, spk.clone()))
         .collect();
     let b = rbitcoin_consensus::mine_regtest_paying(
         tip,
@@ -7419,17 +7075,17 @@ fn wide_parent_pad() -> (rbitcoin_store::testutil::TempDir, Arc<Query>, Transact
 }
 
 fn spend_wide(wide: &Transaction, vouts: &[u32]) -> Transaction {
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let total: u64 = vouts
         .iter()
         .map(|&v| wide.output[v as usize].value.to_sat())
         .sum();
-    rbitcoin_consensus::testutil::tx_v2(
+    tx_v2(
         vouts
             .iter()
-            .map(|&v| rbitcoin_consensus::testutil::tx_in_rbf(wide.compute_txid(), v))
+            .map(|&v| tx_in_rbf(wide.compute_txid(), v))
             .collect(),
-        vec![rbitcoin_consensus::testutil::tx_out(total - 1_000, spk)],
+        vec![tx_out(total - 1_000, spk)],
     )
 }
 
@@ -7439,9 +7095,7 @@ fn spend_wide(wide: &Transaction, vouts: &[u32]) -> Transaction {
 #[test]
 fn get_coin_decodes_only_the_spent_output_of_a_wide_parent() {
     let (_store, q, wide) = wide_parent_pad();
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_mp, hub) = open_relay_hub(Arc::clone(&q));
     let _ = hub.sample_reset_perf();
     let child = spend_wide(&wide, &[500]);
     let _ = q.store().txs.sample_reset_body_decodes();
@@ -7482,7 +7136,7 @@ fn cpfp_package_meters_the_chunk_once() {
             .map(|(i, _)| i)
             .collect()
     }
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let (_store, q, cbs) = pad_cbs(12);
     let mut parent = spend_true(cbs[0], 1, spk);
     let parent_fee = parent.weight().to_wu().div_ceil(4);
@@ -7501,9 +7155,7 @@ fn cpfp_package_meters_the_chunk_once() {
     let parent_value = 50_0000_0000 - parent_fee;
     child.output[0].value = Amount::from_sat(parent_value - child_fee);
 
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_dir, hub) = open_relay_hub(Arc::clone(&q));
     let accepted = hub
         .accept_package(&[parent.clone(), child.clone()])
         .expect("package");
@@ -7552,9 +7204,7 @@ fn cpfp_package_meters_the_chunk_once() {
         "package must move the chunk bucket once, flow={flow:?}"
     );
 
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_dir, hub) = open_relay_hub(Arc::clone(&q));
     hub.admit(&parent).expect("parent");
     let (after_parent, admitted_before_child) = {
         let flow = hub.fee_flow.lock().unwrap();
@@ -7628,7 +7278,7 @@ fn admit_1p1c_meters_the_chunk_before_orphan_promotion() {
             .map(|(i, _)| i)
             .collect()
     }
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let (_store, q, cbs) = pad_cbs(4);
     let mut parent = spend_true(cbs[0], 0, spk.clone());
     parent.output.push(TxOut {
@@ -7657,9 +7307,7 @@ fn admit_1p1c_meters_the_chunk_before_orphan_promotion() {
     sibling.output[0].value = Amount::from_sat(v0 - sibling_fee);
     let sibling_id = sibling.compute_txid();
 
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_dir, hub) = open_relay_hub(Arc::clone(&q));
     hub.set_min_relay_sat_kvb(50_000);
     // The sibling arrives before the parent is known, so it parks instead
     // of pairing with it as 1p1c. The local parent does not take a waiting
@@ -7765,34 +7413,21 @@ async fn inv_bucket_caps_a_burst_and_outbound_drains_faster() {
         .txdata[0]
         .clone();
     let each = coinbase.output[0].value.to_sat() / 2 / 700;
-    let spk = rbitcoin_consensus::testutil::op_true_script();
-    let fanout = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(
-            coinbase.compute_txid(),
-            0,
-        )],
-        (0..700)
-            .map(|_| rbitcoin_consensus::testutil::tx_out(each, spk.clone()))
-            .collect(),
+    let spk = op_true_script();
+    let fanout = tx_v2(
+        vec![tx_in_rbf(coinbase.compute_txid(), 0)],
+        (0..700).map(|_| tx_out(each, spk.clone())).collect(),
     );
-    hub.mine(
-        1,
-        rbitcoin_consensus::testutil::op_true_script(),
-        vec![fanout.clone()],
-    )
-    .unwrap();
+    hub.mine(1, op_true_script(), vec![fanout.clone()]).unwrap();
     let mp = MempoolHub::open(dir.path().join("pool"), hub.query.clone()).unwrap();
     mp.set_relay_enabled(true);
     mp.note_mock_now(1_000);
     assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
     let parent = fanout.compute_txid();
     for vout in 0..700u32 {
-        let child = rbitcoin_consensus::testutil::tx_v2(
-            vec![rbitcoin_consensus::testutil::tx_in_rbf(parent, vout)],
-            vec![rbitcoin_consensus::testutil::tx_out(
-                each - 1_000,
-                spk.clone(),
-            )],
+        let child = tx_v2(
+            vec![tx_in_rbf(parent, vout)],
+            vec![tx_out(each - 1_000, spk.clone())],
         );
         mp.accept_tx_async(child).await.expect("child");
     }
@@ -7822,12 +7457,10 @@ async fn inv_bucket_caps_a_burst_and_outbound_drains_faster() {
 async fn released_inv_log_prunes_dead_rows_caps_and_advances_cursor() {
     use rbitcoin_net::inv_bucket::InvDirection;
     let (_store, q, cbs) = pad_cbs(6);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
 
     // 1. Confirmed front row is pruned and cap is enforced.
-    let dir1 = tmp();
-    let hub = MempoolHub::open(&dir1, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_dir1, hub) = open_relay_hub(Arc::clone(&q));
     hub.note_mock_now(1_000);
     let gone = spend_true(cbs[0], 1_000, spk.clone());
     let stay = spend_true(cbs[1], 1_000, spk.clone());
@@ -7865,9 +7498,7 @@ async fn released_inv_log_prunes_dead_rows_caps_and_advances_cursor() {
     );
 
     // 2. Dead middle row is skipped cleanly without stalling later live releases.
-    let dir2 = tmp();
-    let hub = MempoolHub::open(&dir2, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_dir2, hub) = open_relay_hub(Arc::clone(&q));
     hub.note_mock_now(1_000);
     let txs: Vec<_> = cbs[2..5]
         .iter()
@@ -7916,17 +7547,13 @@ async fn released_inv_log_prunes_dead_rows_caps_and_advances_cursor() {
 async fn inv_size_bucket_stops_at_the_floor_and_resumes() {
     use rbitcoin_net::inv_bucket::InvDirection;
     let (_store, q, cbs) = pad_cbs(4);
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, q).unwrap();
-    hub.set_relay_enabled(true);
+    let (_dir, hub) = open_relay_hub(q);
     hub.note_mock_now(1_000);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     // ~66 kB: one tx crosses the -50 kB floor from a positive balance.
-    let large = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(cbs[0], 0)],
-        (0..6_000)
-            .map(|_| rbitcoin_consensus::testutil::tx_out(1_000, spk.clone()))
-            .collect(),
+    let large = tx_v2(
+        vec![tx_in_rbf(cbs[0], 0)],
+        (0..6_000).map(|_| tx_out(1_000, spk.clone())).collect(),
     );
     let small: Vec<_> = cbs[1..3]
         .iter()
@@ -7975,7 +7602,7 @@ fn package_cluster_check_counts_a_member_pooled_since_its_test_once() {
     let (_store, q, cbs) = pad_cbs(3);
     let mp_dir = tmp();
     let hub = MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    let spk = || rbitcoin_consensus::testutil::op_true_script();
+    let spk = || op_true_script();
     let x = spend_true(cbs[0], 1_000, spk());
     let a = spend_true(x.compute_txid(), 2_000, spk());
     let b = spend_true(a.compute_txid(), 3_000, spk());
@@ -7997,10 +7624,7 @@ fn bip68_time_lock_and_api_script_lane_neighborhood() {
     let mk = |ver, seq| Transaction {
         version: ver,
         lock_time: LockTime::ZERO,
-        input: vec![rbitcoin_consensus::testutil::tx_in_out(
-            OutPoint::null(),
-            Sequence::from_consensus(seq),
-        )],
+        input: vec![tx_in_out(OutPoint::null(), Sequence::from_consensus(seq))],
         output: vec![],
     };
     let time = rbitcoin_consensus::SEQUENCE_LOCKTIME_TYPE_FLAG;
@@ -8089,7 +7713,7 @@ fn connect_regtest_block(q: &Query, extra_txs: Vec<Transaction>, ts_bump: u32) {
         prev,
         rec.timestamp + ts_bump,
         next,
-        rbitcoin_consensus::testutil::op_true_script(),
+        op_true_script(),
         extra_txs,
     );
     accept_and_connect_block(q, &params, Height(next), &block, Milestone::NONE).unwrap();
@@ -8103,9 +7727,7 @@ fn connect_regtest_block(q: &Query, extra_txs: Vec<Transaction>, ts_bump: u32) {
 fn reorg_before_commit_rechecks_finality_maturity_and_bip68() {
     use rbitcoin_store::script_hash;
     let (_store, q, cbs) = copy_maturity_pad(3);
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_mp, hub) = open_relay_hub(Arc::clone(&q));
     let spk = |b: u8| ScriptBuf::from_bytes(vec![b]);
     let in_template = |txid: &Txid| {
         hub.select_block_template(hub.template_budget(0))
@@ -8206,8 +7828,8 @@ fn reorg_before_commit_rechecks_finality_maturity_and_bip68() {
     let mut parent = spend_true(cbs[1], 1_000, spk(0x51));
     let total = parent.output[0].value.to_sat();
     parent.output = vec![
-        rbitcoin_consensus::testutil::tx_out(100_000, spk(0x51)),
-        rbitcoin_consensus::testutil::tx_out(total - 100_000, spk(0x51)),
+        tx_out(100_000, spk(0x51)),
+        tx_out(total - 100_000, spk(0x51)),
     ];
     let parent_id = parent.compute_txid();
     connect_regtest_block(&q, vec![parent.clone()], 600);
@@ -8217,8 +7839,8 @@ fn reorg_before_commit_rechecks_finality_maturity_and_bip68() {
     let spend_parent = |vout: u32, seq: Sequence, lock_time: LockTime, tag: u8| Transaction {
         version: Version::TWO,
         lock_time,
-        input: vec![rbitcoin_consensus::testutil::tx_in(parent_id, vout, seq)],
-        output: vec![rbitcoin_consensus::testutil::tx_out(
+        input: vec![tx_in(parent_id, vout, seq)],
+        output: vec![tx_out(
             parent.output[vout as usize].value.to_sat() - 1_000,
             spk(tag),
         )],
@@ -8308,10 +7930,8 @@ fn reorg_before_commit_rechecks_finality_maturity_and_bip68() {
 #[test]
 fn reorg_parent_to_mempool_clears_stale_chain_coins_for_bip68() {
     let (_store, q, cbs) = copy_maturity_pad(3);
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let (_mp, hub) = open_relay_hub(Arc::clone(&q));
+    let spk = op_true_script();
     let in_template = |txid: &Txid| {
         hub.select_block_template(hub.template_budget(0))
             .iter()
@@ -8321,14 +7941,14 @@ fn reorg_parent_to_mempool_clears_stale_chain_coins_for_bip68() {
     let mut parent = spend_true(cbs[0], 1_000, spk.clone());
     let total = parent.output[0].value.to_sat();
     parent.output = vec![
-        rbitcoin_consensus::testutil::tx_out(100_000, spk.clone()),
-        rbitcoin_consensus::testutil::tx_out(total - 100_000, spk.clone()),
+        tx_out(100_000, spk.clone()),
+        tx_out(total - 100_000, spk.clone()),
     ];
     let parent_id = parent.compute_txid();
     let child_spending = |vout: u32, seq: Sequence, out_spk: ScriptBuf| {
-        rbitcoin_consensus::testutil::tx_v2(
-            vec![rbitcoin_consensus::testutil::tx_in(parent_id, vout, seq)],
-            vec![rbitcoin_consensus::testutil::tx_out(
+        tx_v2(
+            vec![tx_in(parent_id, vout, seq)],
+            vec![tx_out(
                 parent.output[vout as usize].value.to_sat() - 1_000,
                 out_spk,
             )],
@@ -8562,16 +8182,9 @@ fn txrelay_debug(logs: &[(rbitcoin_log::Level, String)], needle: &str) -> Vec<St
 /// recently rejected parent, each leave a DEBUG line with the reason.
 #[test]
 fn dropped_orphans_leave_a_debug_line() {
-    let (_store, q, cbs) = pad_cbs(12);
-    let dir = tmp();
-    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
     let peer = TxOrigin::Relay(Some(4));
-    let parent = spend_true(
-        cbs[11],
-        10_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let parent = spend_true(cbs[11], 10_000, op_true_script());
     let free_child = spend_vout(
         OutPoint::new(parent.compute_txid(), 0),
         parent.output[0].value.to_sat(),
@@ -8641,9 +8254,7 @@ fn relay_node_with_peer() -> RelayNode {
     };
     let hub = rbitcoin_net::testutil::regtest_hub(q);
     hub.finished_ibd.store(true, Ordering::Release);
-    let mp_dir = tmp();
-    let mp = MempoolHub::open(&mp_dir, Arc::clone(&hub.query)).unwrap();
-    mp.set_relay_enabled(true);
+    let (mp_dir, mp) = open_relay_hub(Arc::clone(&hub.query));
     if hub.attach_mempool(Arc::clone(&mp)).is_err() {
         panic!("mempool already attached");
     }
@@ -8705,11 +8316,7 @@ fn a_tx_dropped_unvalidated_leaves_a_debug_line() {
         })
     };
 
-    let rejected = spend_true(
-        cbs[0],
-        1_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let rejected = spend_true(cbs[0], 1_000, op_true_script());
     mp.note_recent_reject(rejected.compute_wtxid());
     let orphan = spend_vout(OutPoint::new(Txid::from_byte_array([0x25; 32]), 0), 1_000);
     let err = mp
@@ -8790,10 +8397,7 @@ fn an_announced_recent_reject_leaves_a_debug_line() {
 /// rejected-parent DEBUG line on both sync and async admit paths.
 #[tokio::test]
 async fn invalid_parent_child_logs_rejected_parent_sync_and_async() {
-    let (_store, q, _cbs) = pad_cbs(2);
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_store, _mp_dir, _q, _cbs, hub) = pad_relay_hub(2);
 
     // 1. Sync path.
     let invalid = Txid::from_byte_array([0x24; 32]);
@@ -8907,11 +8511,8 @@ fn expiry_tick_writes_a_due_orphan_eviction_summary_once() {
 #[test]
 fn mempool_scripthash_views_skip_outputs_electrs_does_not_index() {
     use rbitcoin_store::script_hash;
-    let (_store, q, cbs) = pad_cbs(4);
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let (_store, mp, q, cbs, hub) = pad_relay_hub(4);
+    let spk = op_true_script();
     let op_return = ScriptBuf::from_bytes(vec![0x6a, 0x02, 0xab, 0xcd]);
     let mut tx = spend_true(cbs[3], 2_000, spk.clone());
     tx.output.push(TxOut {
@@ -8970,14 +8571,14 @@ fn trusted_spend_of_a_skipped_script_stays_out_of_its_scripthash_view() {
     let fk = q.tip_header_fk().unwrap().expect("tip header");
     let rec = q.get_header(fk).unwrap();
     let tip = bitcoin::BlockHash::from_byte_array(rec.hash);
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     let skipped = ScriptBuf::from_bytes(vec![0x50]);
     let paying_skipped = |cb: Txid| {
         let mut tx = spend_true(cb, 1_000, spk.clone());
         let total = tx.output[0].value.to_sat();
         tx.output = vec![
-            rbitcoin_consensus::testutil::tx_out(total - 5_000, spk.clone()),
-            rbitcoin_consensus::testutil::tx_out(5_000, skipped.clone()),
+            tx_out(total - 5_000, spk.clone()),
+            tx_out(5_000, skipped.clone()),
         ];
         tx
     };
@@ -8992,9 +8593,7 @@ fn trusted_spend_of_a_skipped_script_stays_out_of_its_scripthash_view() {
     accept_and_connect_block(&q, &params, Height(tip_h + 1), &b, Milestone::NONE).unwrap();
     q.apply_sh_pending().unwrap();
 
-    let mp = tmp();
-    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (mp, hub) = open_relay_hub(Arc::clone(&q));
     q.set_trust_peer(true);
     let session = 13u64;
     hub.set_trusted_session(Some(session));
@@ -9096,16 +8695,13 @@ fn open_indexes_a_marked_spend_whose_confirmed_parent_the_head_lost() {
     let rec = q
         .get_header(q.tip_header_fk().unwrap().expect("tip header"))
         .unwrap();
-    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spk = op_true_script();
     // `OP_RESERVED` fails the spend's script check, so only the trusted
     // session admits it, and that sets the trust mark.
     let faulting = ScriptBuf::from_bytes(vec![0x50]);
     let mut parent = spend_true(cbs[0], 1_000, spk.clone());
     let total = parent.output[0].value.to_sat();
-    parent.output = vec![
-        rbitcoin_consensus::testutil::tx_out(total - 5_000, spk.clone()),
-        rbitcoin_consensus::testutil::tx_out(5_000, faulting),
-    ];
+    parent.output = vec![tx_out(total - 5_000, spk.clone()), tx_out(5_000, faulting)];
     let block = rbitcoin_consensus::mine_regtest_paying(
         bitcoin::BlockHash::from_byte_array(rec.hash),
         rec.timestamp + 600,
@@ -9133,7 +8729,7 @@ fn open_indexes_a_marked_spend_whose_confirmed_parent_the_head_lost() {
     let mut ordinary = spend.input[0].clone();
     ordinary.previous_output.vout = 0;
     spend.input.push(ordinary);
-    spend.output[0] = rbitcoin_consensus::testutil::tx_out(total - 2_000, to.clone());
+    spend.output[0] = tx_out(total - 2_000, to.clone());
     let txid = spend.compute_txid();
     let mp = tmp();
     {
@@ -9217,9 +8813,7 @@ fn cpfp_pair(coin: Txid, fee_p: u64, fee_c: u64, v3: bool) -> (Transaction, Tran
 fn peer_cpfp_pair_under_the_rolling_floor_admits_in_either_order() {
     let (_store, q, cbs) = pad_cbs(12);
     for (round, on_async) in [false, true].into_iter().enumerate() {
-        let _mp_dir = tmp();
-        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-        hub.set_relay_enabled(true);
+        let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
         hub.lock_write().note_evicted_feerate(5_000);
         let base = round * 4;
 
@@ -9310,9 +8904,7 @@ fn peer_child_lifts_a_zero_fee_v2_parent() {
         .into_iter()
         .enumerate()
     {
-        let _mp_dir = tmp();
-        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-        hub.set_relay_enabled(true);
+        let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
         if raised {
             hub.lock_write().note_evicted_feerate(5_000);
         }
@@ -9359,9 +8951,7 @@ fn peer_child_lifts_a_zero_fee_v2_parent() {
 fn peer_pair_is_judged_on_modified_fees() {
     let (_store, q, cbs) = pad_cbs(4);
     for (round, on_async) in [false, true].into_iter().enumerate() {
-        let _mp_dir = tmp();
-        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-        hub.set_relay_enabled(true);
+        let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
         hub.lock_write().note_evicted_feerate(5_000);
         let base = round * 2;
 
@@ -9390,9 +8980,7 @@ fn lifted_parent_enters_alone_across_prioritise_unprioritise_decay_and_wait() {
     let (_store, q, cbs) = pad_cbs(12);
     for on_async in [false, true] {
         // 1. Positive prioritise lifts parent over rolling floor; child is judged alone.
-        let _mp_dir = tmp();
-        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-        hub.set_relay_enabled(true);
+        let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
         hub.lock_write().note_evicted_feerate(5_000);
         let (p1, c1) = cpfp_pair(cbs[0], 100, 100, false);
         from_peer(&hub, &p1, 7, on_async).expect_err("alone");
@@ -9411,9 +8999,7 @@ fn lifted_parent_enters_alone_across_prioritise_unprioritise_decay_and_wait() {
         assert!(hub.contains(&p2.compute_txid()) && hub.contains(&c2.compute_txid()));
 
         // 2. Reverting a negative delta lets a retained parent enter alone at static floor.
-        let _mp_dir = tmp();
-        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-        hub.set_relay_enabled(true);
+        let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
         let (p3, c3) = cpfp_pair(cbs[2], 10_000, 0, false);
         hub.prioritise_tx(p3.compute_txid(), -10_000);
         assert!(matches!(
@@ -9443,9 +9029,7 @@ fn lifted_parent_enters_alone_via_floor_decay_or_wait() {
     let (_store, q, cbs) = pad_cbs(12);
     for on_async in [false, true] {
         // 1. Rolling-floor decay admits a retained parent alone; 0-fee child is refused.
-        let _mp_dir = tmp();
-        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-        hub.set_relay_enabled(true);
+        let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
         hub.lock_write().note_evicted_feerate(5_000);
         let (p5, c5) = cpfp_pair(cbs[4], 100, 0, false);
         assert!(matches!(
@@ -9468,9 +9052,7 @@ fn lifted_parent_enters_alone_via_floor_decay_or_wait() {
         assert_eq!(hub.orphan_count(), 0);
 
         // 4. Parent lifted while its child waits enters alone and promotes the waiting child.
-        let _mp_dir = tmp();
-        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-        hub.set_relay_enabled(true);
+        let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
         hub.lock_write().note_evicted_feerate(5_000);
         let (p6, c6) = cpfp_pair(cbs[5], 100, 50_000, false);
         assert!(matches!(
@@ -9497,9 +9079,7 @@ fn capped_broadcast_and_concurrent_lone_parent_hold_rules() {
     let (_store, q, cbs) = pad_cbs(4);
 
     // 1. Pre-parked child: broadcast reports max_fee, then peer copy promotes uncapped.
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
     hub.lock_write().note_evicted_feerate(5_000);
     let (parent, child) = cpfp_pair(cbs[0], 100, 1_000_000, false);
     assert!(matches!(
@@ -9519,9 +9099,7 @@ fn capped_broadcast_and_concurrent_lone_parent_hold_rules() {
     assert_eq!(hub.orphan_count(), 0);
 
     // 2. Child parked during lone-parent hook still waits for broadcast verdict then promotes.
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
     hub.lock_write().note_evicted_feerate(5_000);
     let (parent, child) = cpfp_pair(cbs[1], 100, 1_000_000, false);
     let pid = parent.compute_txid();
@@ -9544,9 +9122,7 @@ fn capped_broadcast_and_concurrent_lone_parent_hold_rules() {
     assert!(hub.contains(&pid) && hub.contains(&child.compute_txid()));
 
     // 3. Held child refuses 1p1c pairing with a peer parent when parent delta is reverted.
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
     hub.lock_write().note_evicted_feerate(5_000);
     let (parent, child) = cpfp_pair(cbs[2], 100, 1_000_000, false);
     let pid = parent.compute_txid();
@@ -9573,9 +9149,7 @@ fn capped_broadcast_and_concurrent_lone_parent_hold_rules() {
 
     // 4. Concurrent admit puts the lone parent in -> waiting child is still judged against it.
     for on_async in [false, true] {
-        let _mp_dir = tmp();
-        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-        hub.set_relay_enabled(true);
+        let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
         hub.lock_write().note_evicted_feerate(5_000);
         let (parent, child) = cpfp_pair(cbs[3], 100, 50_000, false);
         let pid = parent.compute_txid();
@@ -9599,10 +9173,7 @@ fn capped_broadcast_and_concurrent_lone_parent_hold_rules() {
 /// again afterwards.
 #[test]
 fn dropped_lone_parent_call_releases_its_hold() {
-    let (_store, q, cbs) = pad_cbs(1);
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_store, _mp_dir, _q, cbs, hub) = pad_relay_hub(1);
     hub.lock_write().note_evicted_feerate(5_000);
 
     let (parent, child) = cpfp_pair(cbs[0], 100, 50_000, false);
@@ -9658,10 +9229,7 @@ fn dropped_lone_parent_call_releases_its_hold() {
 /// promoted without a further call, so the peer's parked copy enters.
 #[test]
 fn dropped_call_after_the_lone_parent_promotes_the_parked_copy() {
-    let (_store, q, cbs) = pad_cbs(1);
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_store, _mp_dir, _q, cbs, hub) = pad_relay_hub(1);
     hub.lock_write().note_evicted_feerate(5_000);
 
     // Over the broadcast's cap, so only the peer's copy can enter.
@@ -9716,10 +9284,7 @@ fn dropped_call_after_the_lone_parent_promotes_the_parked_copy() {
 #[test]
 fn promotion_after_a_dropped_call_keeps_its_store_budget() {
     use rbitcoin_query::{ApiReadBudget, ApiSurface};
-    let (_store, q, cbs) = pad_cbs(1);
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_store, _mp_dir, _q, cbs, hub) = pad_relay_hub(1);
     hub.lock_write().note_evicted_feerate(5_000);
 
     // Over the broadcast's cap, so only the peer's copy can enter.
@@ -9794,10 +9359,7 @@ struct ParkedBroadcast {
 }
 
 fn parked_lone_parent_broadcast() -> ParkedBroadcast {
-    let (store, q, cbs) = pad_cbs(2);
-    let mp_dir = tmp();
-    let hub = MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (store, mp_dir, q, cbs, hub) = pad_relay_hub(2);
     hub.lock_write().note_evicted_feerate(5_000);
     let (parent, child) = cpfp_pair(cbs[0], 100, 1_000_000, false);
     let pid = parent.compute_txid();
@@ -9857,11 +9419,7 @@ fn promotion_after_a_dropped_call_does_not_hold_up_commits() {
         spare,
         mut send,
     } = parked_lone_parent_broadcast();
-    let other = spend_true(
-        spare,
-        10_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let other = spend_true(spare, 10_000, op_true_script());
     let parked = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
@@ -9940,11 +9498,7 @@ fn panicking_promotion_after_a_dropped_call_is_caught() {
     }
     assert!(!hub.contains(&child.compute_txid()));
 
-    let other = spend_true(
-        spare,
-        10_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
+    let other = spend_true(spare, 10_000, op_true_script());
     block_on(async {
         tokio::time::timeout(Duration::from_secs(10), hub.accept_tx_async(other.clone())).await
     })
@@ -9964,7 +9518,7 @@ fn connect_block_with(q: &Query, txs: Vec<Transaction>) {
         tip,
         rec.timestamp + 600,
         tip_h + 1,
-        rbitcoin_consensus::testutil::op_true_script(),
+        op_true_script(),
         txs,
     );
     rbitcoin_query::accept_and_connect_block(
@@ -9986,9 +9540,7 @@ fn unwinding_and_dropped_lone_parent_calls_promote_parked_children() {
     let (_store, q, cbs) = pad_cbs(2);
 
     // 1. Sync unwind with lone parent in mempool promotes the parked child.
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
     hub.lock_write().note_evicted_feerate(5_000);
     let (parent, child) = cpfp_pair(cbs[0], 100, 50_000, false);
     let pid = parent.compute_txid();
@@ -10007,9 +9559,7 @@ fn unwinding_and_dropped_lone_parent_calls_promote_parked_children() {
     assert_eq!(hub.orphan_count(), 0);
 
     // 2. Sync unwind after lone parent confirmed into a block still promotes the parked child.
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
     hub.lock_write().note_evicted_feerate(5_000);
     let (parent, child) = cpfp_pair(cbs[1], 100, 50_000, false);
     let pid = parent.compute_txid();
@@ -10077,9 +9627,7 @@ fn unwinding_and_dropped_lone_parent_calls_promote_parked_children() {
 fn failed_lone_parent_keeps_the_child_entry_of_its_peer() {
     let (_store, q, cbs) = pad_cbs(2);
     for (round, on_async) in [false, true].into_iter().enumerate() {
-        let _mp_dir = tmp();
-        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-        hub.set_relay_enabled(true);
+        let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
         hub.lock_write().note_evicted_feerate(5_000);
 
         let (parent, child) = cpfp_pair(cbs[round], 100, 50_000, false);
@@ -10123,9 +9671,7 @@ fn peer_child_of_a_parent_below_min_relay_waits() {
         .into_iter()
         .enumerate()
     {
-        let _mp_dir = tmp();
-        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-        hub.set_relay_enabled(true);
+        let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
         let floor_kvb: u64 = if raised { 5_000 } else { 100 };
         if raised {
             hub.lock_write().note_evicted_feerate(floor_kvb);
