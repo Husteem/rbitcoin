@@ -1041,7 +1041,7 @@ fn over_one_mebibyte_block(hub: &Arc<rbitcoin_net::ChainHub>) -> bitcoin::Block 
         },
         txdata: vec![coinbase],
     };
-    funding.header.merkle_root = funding.compute_merkle_root().expect("funding merkle");
+    rbitcoin_consensus::testutil::seal_merkle(&mut funding);
     grind_regtest_pow(&mut funding.header);
     let txid = funding.txdata[0].compute_txid();
     hub.accept_block(funding).expect("fund the padded spends");

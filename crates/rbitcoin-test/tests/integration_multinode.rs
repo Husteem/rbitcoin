@@ -3039,9 +3039,9 @@ async fn pin_blocksonly_electrum_esplora_broadcast(
 ) {
     use bitcoin::absolute::LockTime;
     use bitcoin::consensus::encode::serialize_hex;
-    use bitcoin::script::ScriptBuf;
+
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::Transaction;
     use serde_json::json;
 
     let junk = electrum_rpc(
@@ -3063,19 +3063,11 @@ async fn pin_blocksonly_electrum_esplora_broadcast(
     let miss = Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([0x11; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+            bitcoin::Txid::from_byte_array([0x11; 32]),
+            0,
+        )],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     let miss_hex = serialize_hex(&miss);
     let bad = electrum_rpc(
@@ -3116,7 +3108,7 @@ async fn pin_blocksonly_seeder_tx_disconnects(
     use bitcoin::p2p::message::NetworkMessage;
     use bitcoin::script::ScriptBuf;
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::{OutPoint, Sequence, Transaction, TxIn, Witness};
     use serde_json::json;
     use std::time::Instant;
 
@@ -3129,10 +3121,7 @@ async fn pin_blocksonly_seeder_tx_disconnects(
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     // The node redials its `--connect` peer, so wait for these sessions to
     // end rather than for getpeerinfo to be empty.

@@ -356,25 +356,14 @@ async fn mempool_spend_is_full_json(pad: &HttpPad) -> bitcoin::Transaction {
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::Transaction;
 
     let addr = pad.addr;
     let spend = Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(pad.cbs[0]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(bitcoin::Txid::from_byte_array(pad.cbs[0]), 0)],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000 - 1_000)],
     };
     let (st, body) = http_post(addr, "/tx", serialize_hex(&spend).as_bytes()).await;
     assert_eq!(st, 200, "POST /tx: {body}");
@@ -666,7 +655,7 @@ async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::{Amount, Transaction, TxOut};
 
     let (dir, q) = temp_query("mempool-past-page");
     let q = Arc::new(q);
@@ -695,18 +684,10 @@ async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
         let tx = Transaction {
             version: TxVersion::TWO,
             lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: bitcoin::Txid::from_byte_array(pad.cbs[i as usize]),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            }],
+            input: vec![rbitcoin_consensus::testutil::tx_in_rbf(bitcoin::Txid::from_byte_array(pad.cbs[i as usize]), 0)],
             output: vec![TxOut {
                 value: Amount::from_sat(50_0000_0000 - 2_000 - u64::from(i)),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+                script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
             }],
         };
         let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx).as_bytes()).await;
@@ -786,7 +767,7 @@ async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::{Amount, ScriptBuf, Transaction, TxOut};
 
     let (dir, q) = temp_query("multi-mempool-cap");
     let q = Arc::new(q);
@@ -852,15 +833,7 @@ async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
     let shared_mp_tx = Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(fan_txid),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(bitcoin::Txid::from_byte_array(fan_txid), 0)],
         output: shared_pairs
             .iter()
             .map(|(_, spk)| TxOut {
@@ -926,15 +899,7 @@ async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
         let tx = Transaction {
             version: TxVersion::TWO,
             lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: bitcoin::Txid::from_byte_array(fan_txid),
-                    vout: (1 + i) as u32,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            }],
+            input: vec![rbitcoin_consensus::testutil::tx_in_rbf(bitcoin::Txid::from_byte_array(fan_txid), (1 + i) as u32)],
             output: vec![TxOut {
                 value: Amount::from_sat(5_000_000 - 2_000 - i as u64),
                 script_pubkey: spk,
@@ -1069,20 +1034,12 @@ async fn mempool_vsize_rounds_up_as_core() {
     for _ in 0..102u32 {
         pad.connect(Vec::new());
     }
-    let witness_script = ScriptBuf::from_bytes(vec![0x51]);
+    let witness_script = rbitcoin_consensus::testutil::op_true_script();
     let p2wsh = ScriptBuf::new_p2wsh(&witness_script.wscript_hash());
     let parent = Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(pad.cbs[1]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(bitcoin::Txid::from_byte_array(pad.cbs[1]), 0)],
         output: vec![
             TxOut {
                 value: Amount::from_sat(25_0000_0000),
@@ -1111,7 +1068,7 @@ async fn mempool_vsize_rounds_up_as_core() {
             }],
             output: vec![TxOut {
                 value: parent.output[vout as usize].value - Amount::from_sat(3_000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+                script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
             }],
         })
         .collect();
@@ -1201,25 +1158,14 @@ async fn mempool_spend_stays_unspent(pad: &HttpPad) {
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::Transaction;
 
     let addr = pad.addr;
     let spend = Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(pad.cbs[1]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(bitcoin::Txid::from_byte_array(pad.cbs[1]), 0)],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000 - 1_000)],
     };
     let (st, body) = http_post(addr, "/tx", serialize_hex(&spend).as_bytes()).await;
     assert_eq!(st, 200, "POST spend of height-1 coinbase: {body}");
@@ -1637,7 +1583,7 @@ async fn reorged_out_tx_is_gone_unless_the_mempool_holds_it() {
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::Transaction;
 
     let (dir, q) = temp_query("reorged-out-tx");
     let q = Arc::new(q);
@@ -1664,24 +1610,10 @@ async fn reorged_out_tx_is_gone_unless_the_mempool_holds_it() {
     let spend = |cb: usize, tweak: u64| Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(cbs[cb]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(bitcoin::Txid::from_byte_array(cbs[cb]), 0)],
         output: vec![
-            TxOut {
-                value: Amount::from_sat(20_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
-            TxOut {
-                value: Amount::from_sat(30_0000_0000 - 2_000 - tweak),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
+            rbitcoin_consensus::testutil::op_true_out(20_0000_0000),
+            rbitcoin_consensus::testutil::op_true_out(30_0000_0000 - 2_000 - tweak),
         ],
     };
     // `conflicted` loses its input to `other`. `dropped` is reorged out and
@@ -1886,28 +1818,14 @@ fn spend_tx(pad: &HttpPad, cb: usize) -> bitcoin::Transaction {
     use bitcoin::absolute::LockTime;
     use bitcoin::hashes::Hash;
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::Transaction;
     Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(pad.cbs[cb]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(bitcoin::Txid::from_byte_array(pad.cbs[cb]), 0)],
         output: vec![
-            TxOut {
-                value: Amount::from_sat(20_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
-            TxOut {
-                value: Amount::from_sat(30_0000_0000 - 2_000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
+            rbitcoin_consensus::testutil::op_true_out(20_0000_0000),
+            rbitcoin_consensus::testutil::op_true_out(30_0000_0000 - 2_000),
         ],
     }
 }
@@ -2792,7 +2710,7 @@ async fn mempool_recent_value_is_the_input_sum() {
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::{Amount, ScriptBuf, Transaction, TxOut};
 
     let (dir, q) = temp_query("mempool-recent-value");
     let q = Arc::new(q);
@@ -2818,20 +2736,9 @@ async fn mempool_recent_value_is_the_input_sum() {
     let tx = Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(pad.cbs[1]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(bitcoin::Txid::from_byte_array(pad.cbs[1]), 0)],
         output: vec![
-            TxOut {
-                value: Amount::from_sat(30_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
+            rbitcoin_consensus::testutil::op_true_out(30_0000_0000),
             TxOut {
                 value: Amount::from_sat(20_0000_0000 - 3_000),
                 script_pubkey: ScriptBuf::from_bytes(vec![0x52]),
@@ -2859,7 +2766,7 @@ async fn mempool_recent_value_is_the_input_sum() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_compacted_pool_keeps_its_spenders_across_a_restart() {
     use bitcoin::hashes::Hash;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, Witness};
     let (dir, mut pad, handle) = reorg_pad("compact-restart").await;
     for _ in 0..4 {
         pad.connect(Vec::new());
@@ -2878,10 +2785,7 @@ async fn a_compacted_pool_keeps_its_spenders_across_a_restart() {
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(20_0000_0000 - 2_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(20_0000_0000 - 2_000)],
     };
     let last = spend_tx(&pad, 3);
     for tx in [&first, &moved, &parent, &child, &last] {

@@ -8,7 +8,7 @@
 use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
 use bitcoin::transaction::Version;
-use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, Txid, Witness};
 use rbitcoin_consensus::{ChainParams, Milestone};
 use rbitcoin_net::tx_relay::MempoolHub;
 use rbitcoin_primitives::Height;
@@ -25,7 +25,7 @@ fn pad(n: u32) -> (rbitcoin_store::testutil::TempDir, Arc<Query>, Vec<Txid>) {
     let dir = tmp();
     let q = Query::open_or_create_tiny(&dir).unwrap();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let (_tip, _t, cbs) = rbitcoin_query::pad_empty_from(
         &q,
@@ -51,10 +51,7 @@ fn spend_vout(prev: OutPoint, value: u64) -> Transaction {
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(value),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(value)],
     }
 }
 
@@ -78,7 +75,7 @@ fn open_fails_on_a_store_read_error_in_the_scripthash_rebuild() {
     let fk = q.tip_header_fk().unwrap().expect("tip header");
     let rec = q.get_header(fk).unwrap();
     let tip = bitcoin::BlockHash::from_byte_array(rec.hash);
-    let paid = ScriptBuf::from_bytes(vec![0x51]);
+    let paid = rbitcoin_consensus::testutil::op_true_script();
     let mut confirmed = spend_vout(
         OutPoint {
             txid: cbs[0],

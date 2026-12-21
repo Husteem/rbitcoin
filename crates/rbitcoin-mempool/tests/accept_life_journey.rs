@@ -9,7 +9,7 @@ struct LifeChain {
 
 impl LifeChain {
     fn fund(&mut self, value: u64) -> OutPoint {
-        self.fund_paying(value, ScriptBuf::from_bytes(vec![0x51]))
+        self.fund_paying(value, rbitcoin_consensus::testutil::op_true_script())
     }
 
     fn fund_paying(&mut self, value: u64, script_pubkey: ScriptBuf) -> OutPoint {
@@ -100,10 +100,7 @@ fn fan_out(op: OutPoint, values: &[u64]) -> Transaction {
     let mut tx = spend_tx(op, 0);
     tx.output = values
         .iter()
-        .map(|v| TxOut {
-            value: Amount::from_sat(*v),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        })
+        .map(|v| rbitcoin_consensus::testutil::op_true_out(*v))
         .collect();
     tx
 }
@@ -259,7 +256,7 @@ fn full_rbf_and_staged_commit(life: &mut Life) -> (OutPoint, Txid) {
 /// A replacement that underpays and also fails its scripts is refused for
 /// the fee: the replacement check runs before scripts, as in Core.
 fn underpaying_bad_script_replacement_reports_the_fee(life: &mut Life) {
-    let wscript = ScriptBuf::from_bytes(vec![0x51]);
+    let wscript = rbitcoin_consensus::testutil::op_true_script();
     let c = life
         .chain
         .fund_paying(100_000, ScriptBuf::new_p2wsh(&wscript.wscript_hash()));
@@ -591,10 +588,7 @@ fn sigop_rbf_package_and_cluster(life: &mut Life) {
 
     let (wide_op, _, wide_utxos) = chain_utxo(1_000_000);
     let mut wide = multisig_outputs_tx(wide_op, 501);
-    wide.output[0] = TxOut {
-        value: Amount::from_sat(900_000),
-        script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-    };
+    wide.output[0] = rbitcoin_consensus::testutil::op_true_out(900_000);
     let wid = wide.compute_txid();
     let wide_child = spend_tx(OutPoint { txid: wid, vout: 0 }, 800_000);
     let r = life

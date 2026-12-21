@@ -33,6 +33,7 @@ skip-flushes = []
 testutil = ["rbitcoin-store/testutil"]
 
 [dev-dependencies]
+rbitcoin-consensus = { workspace = true, features = ["testutil"] }
 rbitcoin-query = { path = ".", features = ["testutil"] }
 rbitcoin-store = { workspace = true, features = ["testutil"] }
 

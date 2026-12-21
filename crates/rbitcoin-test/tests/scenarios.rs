@@ -2590,7 +2590,7 @@ fn pin_both_vouts_of_one_input_parent(
 ) -> (BlockHash, u32) {
     use bitcoin::absolute::LockTime;
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::Transaction;
     use rbitcoin_query::confirm_wire_run;
     use rbitcoin_query::testutil::{commit_class_a_block, commit_class_a_run};
     use rbitcoin_test::mine::{spend_many_anyone_can_spend, split_anyone_can_spend};
@@ -2610,34 +2610,12 @@ fn pin_both_vouts_of_one_input_parent(
         version: TxVersion::ONE,
         lock_time: LockTime::ZERO,
         input: vec![
-            TxIn {
-                previous_output: OutPoint {
-                    txid: parent_txid,
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            },
-            TxIn {
-                previous_output: OutPoint {
-                    txid: parent_txid,
-                    vout: 1,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            },
+            rbitcoin_consensus::testutil::tx_in_max(parent_txid, 0),
+            rbitcoin_consensus::testutil::tx_in_max(parent_txid, 1),
         ],
         output: vec![
-            TxOut {
-                value: Amount::from_sat(20_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
-            TxOut {
-                value: Amount::from_sat(28_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
+            rbitcoin_consensus::testutil::op_true_out(20_0000_0000),
+            rbitcoin_consensus::testutil::op_true_out(28_0000_0000),
         ],
     };
     let t1_txid = t1.compute_txid();

@@ -81,15 +81,10 @@ fn classifier_edges() {
             }),
         }],
     };
-    tx.input.push(TxIn {
-        previous_output: OutPoint {
-            txid: bitcoin::Txid::from_byte_array([0u8; 32]),
-            vout: 0,
-        },
-        script_sig: ScriptBuf::new(),
-        sequence: Sequence::MAX,
-        witness: Witness::new(),
-    });
+    tx.input.push(rbitcoin_consensus::testutil::tx_in_max(
+        bitcoin::Txid::from_byte_array([0u8; 32]),
+        0,
+    ));
     let hashed = input_hash_mul_a(&tx, &pk);
     tx.input.swap(0, 1);
     assert_eq!(input_hash_mul_a(&tx, &pk), hashed);

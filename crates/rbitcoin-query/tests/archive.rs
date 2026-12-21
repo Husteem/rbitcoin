@@ -1435,7 +1435,7 @@ fn wire_edges_match_rejects_mismatch_and_handles_coinbase_and_max_vout() {
     use bitcoin::absolute::LockTime;
     use bitcoin::hashes::Hash;
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, Witness};
     use rbitcoin_query::archive::{plan_in_from_txin, wire_edges_match};
     use rbitcoin_query::SpendEdge;
     use rbitcoin_store::StoreError;
@@ -1451,20 +1451,9 @@ fn wire_edges_match_rejects_mismatch_and_handles_coinbase_and_max_vout() {
                 sequence: Sequence::MAX,
                 witness: Witness::new(),
             },
-            TxIn {
-                previous_output: OutPoint {
-                    txid: prev,
-                    vout: 1,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            },
+            rbitcoin_consensus::testutil::tx_in_max(prev, 1),
         ],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     let spend = Fk(7);
     let mut edges = [
@@ -1508,15 +1497,7 @@ fn wire_edges_match_rejects_mismatch_and_handles_coinbase_and_max_vout() {
     edges[1].vout = 1;
     assert!(wire_edges_match(&tx, spend, &edges).is_ok());
 
-    let max_vout = TxIn {
-        previous_output: OutPoint {
-            txid: prev,
-            vout: u32::MAX,
-        },
-        script_sig: ScriptBuf::new(),
-        sequence: Sequence::MAX,
-        witness: Witness::new(),
-    };
+    let max_vout = rbitcoin_consensus::testutil::tx_in_max(prev, u32::MAX);
     let planned = plan_in_from_txin(&max_vout);
     assert!(!planned.is_coinbase);
     assert_eq!(planned.prev_index, u32::MAX);
@@ -1530,10 +1511,7 @@ fn wide_parent_wire_plan(q: &Query, vouts: &[u32]) -> rbitcoin_query::ArchiveWri
     use bitcoin::block::{Header, Version};
     use bitcoin::hashes::Hash;
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{
-        Amount, Block, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
-        TxMerkleNode, TxOut, Txid, Witness,
-    };
+    use bitcoin::{Block, BlockHash, CompactTarget, Transaction, TxMerkleNode, Txid};
     use rbitcoin_query::{ArchiveWritePlan, CreatePinInner, SpendEdge};
 
     let parent_txid = [0x77u8; 32];
@@ -1563,20 +1541,11 @@ fn wide_parent_wire_plan(q: &Query, vouts: &[u32]) -> rbitcoin_query::ArchiveWri
         lock_time: LockTime::ZERO,
         input: vouts
             .iter()
-            .map(|&v| TxIn {
-                previous_output: OutPoint {
-                    txid: Txid::from_byte_array(parent_txid),
-                    vout: v,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
+            .map(|&v| {
+                rbitcoin_consensus::testutil::tx_in_max(Txid::from_byte_array(parent_txid), v)
             })
             .collect(),
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     let txid = tx.compute_txid().to_byte_array();
     let block = Arc::new(Block {

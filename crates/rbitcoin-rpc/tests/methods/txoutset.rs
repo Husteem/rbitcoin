@@ -488,20 +488,12 @@ fn gettxoutsetinfo_reports_tip_and_hash_or_height() {
     let spend = Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(parse_display_hash32(cb_txid).unwrap()),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(
+            bitcoin::Txid::from_byte_array(parse_display_hash32(cb_txid).unwrap()),
+            0,
+        )],
         output: vec![
-            TxOut {
-                value: Amount::from_sat(keep),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
+            rbitcoin_consensus::testutil::op_true_out(keep),
             TxOut {
                 value: Amount::ZERO,
                 script_pubkey: ScriptBuf::new_op_return([0xde, 0xad, 0xbe, 0xef]),
@@ -580,7 +572,12 @@ fn gettxoutsetinfo_splits_a_dense_membership_batch() {
         let tx = one_in_tx(
             cb_txid,
             0,
-            split_outputs(value, N, 500_000, ScriptBuf::from_bytes(vec![0x51])),
+            split_outputs(
+                value,
+                N,
+                500_000,
+                rbitcoin_consensus::testutil::op_true_script(),
+            ),
         );
         submit_tx(&ctx, &tx);
     }
@@ -642,10 +639,7 @@ fn gettxoutsetinfo_waits_for_a_held_muhash_batch() {
         } else {
             each
         };
-        outputs.push(TxOut {
-            value: Amount::from_sat(v),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        });
+        outputs.push(rbitcoin_consensus::testutil::op_true_out(v));
     }
     let wide = one_in_tx(cb_txid, 0, outputs);
     submit_tx(&ctx, &wide);
@@ -710,7 +704,7 @@ fn gettxoutsetinfo_counts_a_spend_after_a_checkpoint() {
         &later,
         vec![TxOut {
             value: Amount::from_sat(wide.output[820].value.to_sat() * 8 - 100_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
         }],
     );
     submit_tx(&ctx, &spend);
@@ -794,15 +788,7 @@ fn spend_inputs(inputs: &[(bitcoin::Txid, u32)], output: Vec<TxOut>) -> Transact
         lock_time: LockTime::ZERO,
         input: inputs
             .iter()
-            .map(|(txid, vout)| TxIn {
-                previous_output: OutPoint {
-                    txid: *txid,
-                    vout: *vout,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            })
+            .map(|(txid, vout)| rbitcoin_consensus::testutil::tx_in_max(*txid, *vout))
             .collect(),
         output,
     }
@@ -844,7 +830,12 @@ fn folded_wide_spend(ctx: &rbitcoin_rpc::methods::RpcContext) -> (Transaction, u
     let wide = one_in_tx(
         cb_txid,
         0,
-        split_outputs(value, N, FEE, ScriptBuf::from_bytes(vec![0x51])),
+        split_outputs(
+            value,
+            N,
+            FEE,
+            rbitcoin_consensus::testutil::op_true_script(),
+        ),
     );
     submit_tx(ctx, &wide);
     drain_mempool(ctx);
@@ -855,7 +846,7 @@ fn folded_wide_spend(ctx: &rbitcoin_rpc::methods::RpcContext) -> (Transaction, u
         &first,
         vec![TxOut {
             value: Amount::from_sat(wide.output[512].value.to_sat() * 300 - FEE),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
         }],
     );
     submit_tx(ctx, &send);

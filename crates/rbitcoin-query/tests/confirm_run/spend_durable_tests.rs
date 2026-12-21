@@ -6,10 +6,7 @@ use std::sync::OnceLock;
 use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
 use bitcoin::transaction::Version as TxVersion;
-use bitcoin::{
-    Amount, Block, BlockHash, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid,
-    Witness,
-};
+use bitcoin::{Amount, Block, BlockHash, Transaction, TxOut, Txid};
 use rbitcoin_consensus::{ChainParams, ConsensusError, Milestone};
 use rbitcoin_primitives::Height;
 use rbitcoin_query::{accept_and_connect_block, ConfirmError, Query};
@@ -80,7 +77,7 @@ fn mature_chain(
     let params = ChainParams::regtest();
     let ms = Milestone::NONE;
     let maturity = params.coinbase_maturity();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, ms).unwrap();
     let mut tip = genesis.block_hash();
     let mut tip_time = genesis.header.time;
@@ -586,21 +583,13 @@ fn pay_many(prev: Txid, n: u32, each: Amount) -> Transaction {
     let outputs = (0..n)
         .map(|_| TxOut {
             value: each,
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
         })
         .collect();
     Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: prev,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(prev, 0)],
         output: outputs,
     }
 }
@@ -863,7 +852,7 @@ fn chain_at_height(label: &str, height: u32) -> (rbitcoin_query::testutil::TempD
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
     let params = ChainParams::regtest();
     let ms = Milestone::NONE;
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, ms).unwrap();
     let mut tip = genesis.block_hash();
     let mut tip_time = genesis.header.time;
@@ -1183,19 +1172,11 @@ fn a_dense_page_folds_into_a_sparse_spent_body_and_reopens() {
         lock_time: LockTime::ZERO,
         input: ks
             .clone()
-            .map(|k| TxIn {
-                previous_output: OutPoint {
-                    txid: a_txid,
-                    vout: vout(k),
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            })
+            .map(|k| rbitcoin_consensus::testutil::tx_in_max(a_txid, vout(k)))
             .collect(),
         output: vec![TxOut {
             value: Amount::from_sat(each.to_sat() * (ks.end - ks.start) - 10_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
         }],
     };
     let b = spend_many(0..300);

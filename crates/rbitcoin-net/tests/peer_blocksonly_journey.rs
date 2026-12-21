@@ -39,7 +39,7 @@ fn writer_of(sess: &rbitcoin_net::peers::LivePeer) -> PeerOutRx {
 fn spend_coinbase(hub: &rbitcoin_net::chain::ChainHub, height: u32) -> bitcoin::Transaction {
     use bitcoin::absolute::LockTime;
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, Sequence, TxIn, TxOut, Witness};
+    use bitcoin::{Amount, TxOut};
     let cb = hub
         .query
         .reconstruct_block_at_height(Height(height))
@@ -49,12 +49,7 @@ fn spend_coinbase(hub: &rbitcoin_net::chain::ChainHub, height: u32) -> bitcoin::
     bitcoin::Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint { txid: cb, vout: 0 },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(cb, 0 )],
         output: vec![TxOut {
             value: Amount::from_sat(49_9999_0000),
             script_pubkey: op_true(),

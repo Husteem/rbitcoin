@@ -4592,7 +4592,7 @@ fn mine_block(prev: BlockHash, height: u32) -> bitcoin::Block {
     use bitcoin::absolute::LockTime;
     use bitcoin::script::ScriptBuf;
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::{OutPoint, Sequence, Transaction, TxIn, Witness};
     let mut ss = rbitcoin_consensus::bip34_height_script(height);
     while ss.len() < 2 {
         ss.push(0x00);
@@ -4606,16 +4606,13 @@ fn mine_block(prev: BlockHash, height: u32) -> bitcoin::Block {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000)],
     };
     let mut block = bitcoin::Block {
         header: mine(prev, height),
         txdata: vec![coinbase],
     };
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
     rbitcoin_consensus::grind_regtest_pow(&mut block.header);
     block
 }

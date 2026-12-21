@@ -32,10 +32,7 @@ fn job_with_witness(items: &[&[u8]]) -> ScriptCheckJob {
                 sequence: Sequence::MAX,
                 witness: Witness::from_slice(items),
             }],
-            output: vec![TxOut {
-                value: Amount::from_sat(1),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
+            output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
         };
         let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)

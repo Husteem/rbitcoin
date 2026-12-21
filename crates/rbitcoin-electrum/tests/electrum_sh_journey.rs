@@ -394,19 +394,10 @@ pub fn spend_coinbase(cbtxid: bitcoin::Txid, fee: u64) -> Transaction {
     Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: cbtxid,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - fee),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(cbtxid, 0)],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(
+            50_0000_0000 - fee,
+        )],
     }
 }
 
@@ -885,7 +876,7 @@ async fn from_height_ignores_a_spend_of_another_output() {
 fn sh_join_store() -> (rbitcoin_query::testutil::TempDir, Query, Vec<bitcoin::Txid>) {
     let (dir, q) = tmp_store();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     const N_SPENDS: u32 = 4;
     let (tip, _tip_time, coinbase_txids) = rbitcoin_query::pad_empty_from(
@@ -948,7 +939,7 @@ async fn unconfirmed_until_sh_visible() {
 
     let (dir, q) = tmp_store();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let maturity = params.coinbase_maturity();
     let (mut tip, mut tip_time, cbs) = rbitcoin_query::pad_empty_from(
@@ -1028,7 +1019,7 @@ async fn unconfirmed_until_sh_visible() {
                 tip,
                 tip_time + 600,
                 height,
-                ScriptBuf::from_bytes(vec![0x51]),
+                rbitcoin_consensus::testutil::op_true_script(),
                 vec![tx],
             );
             accept_and_connect_block(&q, &params, Height(height), &block, Milestone::NONE).unwrap();
@@ -1271,7 +1262,7 @@ async fn pooled_unspendable_output_is_not_unspent() {
     const BURN: u64 = 10_000;
     let (dir, q) = tmp_store();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let maturity = params.coinbase_maturity();
     let (_tip, _tip_time, cbs) = rbitcoin_query::pad_empty_from(
@@ -1463,7 +1454,7 @@ async fn mempool_stats_count_spends_inside_the_pool() {
 
     let (dir, q) = tmp_store();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let maturity = params.coinbase_maturity();
     let (tip, tip_time, cbs) = rbitcoin_query::pad_empty_from(
@@ -1488,7 +1479,7 @@ async fn mempool_stats_count_spends_inside_the_pool() {
         tip,
         tip_time + 600,
         maturity + 2,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
         vec![confirmed_pay.clone()],
     );
     accept_and_connect_block(&q, &params, Height(maturity + 2), &block, Milestone::NONE).unwrap();

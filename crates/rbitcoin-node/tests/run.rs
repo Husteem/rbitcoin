@@ -482,7 +482,7 @@ fn tip_follow_wake_stale_reorg_and_blockmintxfee() {
         assert_eq!(tip_follow_checks_stale(kind), want, "{kind:?}");
     }
 
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let ev = TipEvent {
         height: 5,
         hash: genesis.block_hash(),

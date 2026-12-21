@@ -8,7 +8,7 @@
 use super::{block_hex, ctx_from_mature_pad, dispatch, request_task_runtime};
 use bitcoin::absolute::LockTime;
 use bitcoin::transaction::Version as TxVersion;
-use bitcoin::{Amount, Block, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+use bitcoin::{Block, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, Witness};
 use rbitcoin_primitives::Height;
 use rbitcoin_rpc::methods::mine::{
     during_next_submit_inputs, finish_submit, prepare_submit, submit_input_reads,
@@ -40,10 +40,7 @@ fn spend(op: OutPoint, value: u64) -> Transaction {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(value),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(value)],
     }
 }
 

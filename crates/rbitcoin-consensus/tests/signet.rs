@@ -16,7 +16,7 @@ fn signet_challenge_magic_header_and_basic_blocks() {
     let c = default_signet_challenge();
     assert!(c.as_bytes().len() > 70 && c.as_bytes()[0] == 0x51);
     assert_eq!(
-        signet_magic(ScriptBuf::from_bytes(vec![0x51]).as_script()),
+        signet_magic(rbitcoin_consensus::testutil::op_true_script().as_script()),
         [0x54, 0xd2, 0x6f, 0xbd]
     );
     assert_eq!(signet_magic(c.as_script()), [0x0a, 0x03, 0xcf, 0x40]);
@@ -61,10 +61,7 @@ fn signet_challenge_magic_header_and_basic_blocks() {
         Err(ConsensusError::BadBlock(_))
     ));
     let mut no_comm = block;
-    no_comm.txdata[0].output = vec![TxOut {
-        value: Amount::from_sat(1),
-        script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-    }];
+    no_comm.txdata[0].output = vec![rbitcoin_consensus::testutil::op_true_out(1)];
     assert!(matches!(
         signet_challenge_transactions(&no_comm, c.as_script()),
         Err(ConsensusError::BadBlock(_))
@@ -76,10 +73,7 @@ fn signet_challenge_magic_header_and_basic_blocks() {
 fn review_trust_signet_parse_and_solution_soften_only_while_collecting() {
     let challenge = default_signet_challenge();
     let mut missing = signet_block_1();
-    missing.txdata[0].output = vec![TxOut {
-        value: Amount::from_sat(1),
-        script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-    }];
+    missing.txdata[0].output = vec![rbitcoin_consensus::testutil::op_true_out(1)];
     let hard = validate_signet_block_solution(&missing, challenge.as_script());
     assert!(
         matches!(hard, Err(ConsensusError::BadBlock(s)) if s.contains("signet:")),
@@ -355,19 +349,11 @@ fn modified_merkle_and_witness_commitment_index() {
     let dummy = |n: u8| Transaction {
         version: bitcoin::transaction::Version::ONE,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([n; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(
+            bitcoin::Txid::from_byte_array([n; 32]),
+            0,
+        )],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     let multi = Block {
         header: block.header,

@@ -114,10 +114,7 @@ fn legacy_1in() -> Transaction {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_000)],
     }
 }
 
@@ -159,10 +156,7 @@ fn coinbase_witness_nonce() -> Transaction {
             sequence: Sequence::MAX,
             witness: Witness::from_slice(&[vec![0xab; 32]]),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000)],
     }
 }
 
@@ -172,10 +166,7 @@ fn tx_precompute_and_connect_match_rust_bitcoin() {
         version: Version::TWO,
         lock_time: LockTime::ZERO,
         input: vec![],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     for tx in [legacy_1in(), p2wpkh_like(), zero_in.clone()] {
         assert_matches_rust_bitcoin(&tx);
@@ -371,9 +362,7 @@ fn sighash_midstates_come_from_wire_spans() {
 
 #[test]
 fn decode_block_precomputes_bounds_and_wire_len() {
-    use bitcoin::blockdata::constants::genesis_block;
     use bitcoin::consensus::encode::serialize;
-    use bitcoin::Network;
 
     for (count, bytes, ok) in [(1, 10, true), (0, 0, true), (2, 15, false), (1, 9, false)] {
         assert_eq!(block_tx_count_fits(count, bytes), ok);
@@ -398,7 +387,7 @@ fn decode_block_precomputes_bounds_and_wire_len() {
     assert_eq!((block.txdata.len(), pres.len()), (1, 1));
     assert!(block.txdata[0].input.is_empty() && block.txdata[0].output.is_empty());
 
-    let genesis = genesis_block(Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let raw = serialize(&genesis);
     let (block, pres, _) = decode_block_precomputes(&raw, false).expect("decode");
     let want = TxPrecompute::from_tx_connect(&genesis.txdata[0]);

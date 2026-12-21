@@ -50,7 +50,7 @@ async fn peer_catchup_compact_reorg() {
     use std::time::{Duration, Instant};
 
 
-    let op_true = ScriptBuf::from_bytes(vec![0x51]);
+    let op_true = rbitcoin_consensus::testutil::op_true_script();
     let (_src_dir, src) = rbitcoin_net::chain::tiny_regtest_hub_labeled("catchup-journey-src");
     let src = std::sync::Arc::new(src);
     src.ensure_genesis().unwrap();
@@ -122,7 +122,7 @@ async fn peer_catchup_compact_reorg() {
             },
             txdata: vec![coinbase(height, 0x01)],
         };
-        block.header.merkle_root = block.compute_merkle_root().unwrap();
+        rbitcoin_consensus::testutil::seal_merkle(&mut block);
         let target = Target::from_compact(bits);
         for nonce in 0..u32::MAX {
             block.header.nonce = nonce;
@@ -398,7 +398,7 @@ async fn peer_catchup_compact_reorg() {
         },
         txdata: vec![coinbase(2, 0x02), spend.clone()],
     };
-    side.header.merkle_root = side.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut side);
     let side_hash = side.block_hash();
     let side_hsi = HeaderAndShortIds::from_block(&side, 0xbeef, 2, &[]).unwrap();
     let tip_before_side = hub.tip_hash();
@@ -516,7 +516,7 @@ async fn peer_catchup_compact_reorg() {
         },
         txdata: vec![coinbase(161, 0x03), spend],
     };
-    pending_block.header.merkle_root = pending_block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut pending_block);
     rbitcoin_consensus::grind_regtest_pow(&mut pending_block.header);
     let pending_hash = pending_block.block_hash();
     let pending_hsi = HeaderAndShortIds::from_block(&pending_block, 0xbeef, 2, &[]).unwrap();
@@ -624,7 +624,7 @@ async fn catchup_reorg_and_drain(
     };
     use std::time::{Duration, Instant};
 
-    let op_true = ScriptBuf::from_bytes(vec![0x51]);
+    let op_true = rbitcoin_consensus::testutil::op_true_script();
     let coinbase = |height: u32, tag: u8| {
         let mut ss = rbitcoin_consensus::bip34_height_script(height);
         while ss.len() < 2 {
@@ -942,7 +942,7 @@ async fn catchup_reorg_and_drain(
         },
         txdata: vec![coinbase(1, 0x07)],
     };
-    orphan.header.merkle_root = orphan.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut orphan);
     let target = Target::from_compact(bits);
     for nonce in 0..u32::MAX {
         orphan.header.nonce = nonce;

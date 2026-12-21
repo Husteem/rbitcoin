@@ -42,7 +42,7 @@ const PUBKEY: [u8; 33] = [
 ];
 
 fn op_true() -> ScriptBuf {
-    ScriptBuf::from_bytes(vec![0x51])
+    rbitcoin_consensus::testutil::op_true_script()
 }
 
 fn push_sig_pubkey(ht: u8) -> Vec<u8> {
@@ -414,15 +414,7 @@ fn admit_accepts_p2sh_multisig_spends_of_any_input_count_and_hash_types() {
             lock_time: LockTime::ZERO,
             input: coins
                 .iter()
-                .map(|c| TxIn {
-                    previous_output: OutPoint {
-                        txid: c.compute_txid(),
-                        vout: 0,
-                    },
-                    script_sig: ScriptBuf::new(),
-                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                    witness: Witness::new(),
-                })
+                .map(|c| rbitcoin_consensus::testutil::tx_in_rbf(c.compute_txid(), 0))
                 .collect(),
             output: vec![TxOut {
                 value: Amount::from_sat(

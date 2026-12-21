@@ -40,12 +40,7 @@ fn spend_true(cb: Txid, fee: u64, spk: ScriptBuf) -> Transaction {
     Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint { txid: cb, vout: 0 },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(cb, 0)],
         output: vec![TxOut {
             value: Amount::from_sat(50_0000_0000 - fee),
             script_pubkey: spk,
@@ -64,7 +59,7 @@ struct Pad {
 fn pad_hub(label: &str, n_cb: u32) -> Pad {
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let (_tip, _time, cbs) = rbitcoin_query::pad_empty_from(
         &q,
@@ -339,7 +334,7 @@ async fn internal_mempool_pages(sock: &std::path::Path) {
 
 /// The public dialect `/block/:hash/txs/summary` is on the unix listener too.
 async fn unix_block_txs_summary(sock: &std::path::Path, pad: &Pad) {
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let cb = genesis.txdata[0].compute_txid().to_string();
     let (st, sum) = http_get_unix(sock, &format!("/block/{}/txs/summary", pad.genesis)).await;
     assert_eq!(st, 200, "{sum}");
@@ -442,7 +437,7 @@ fn mine_fan_tx(pad: &Pad, nout: u32) -> Txid {
 
 /// [`mine_fan_tx`] spending coinbase `cb` of the pad.
 fn mine_fan_tx_from(pad: &Pad, cb: usize, nout: u32) -> Txid {
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let mut fan = spend_true(pad.cbs[cb], 0, spk.clone());
     fan.output = (0..nout)
         .map(|_| TxOut {
@@ -471,7 +466,7 @@ fn spend_fan(fan: Txid, outs: &[u32], fee: u64) -> Transaction {
             .collect(),
         output: vec![TxOut {
             value: Amount::from_sat(10_000 * outs.len() as u64 - fee),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
         }],
     }
 }
@@ -494,7 +489,7 @@ fn mine_txs(pad: &Pad, txs: Vec<Transaction>) -> u32 {
         bitcoin::BlockHash::from_byte_array(rec.hash),
         time,
         h,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
         txs,
         bits,
     );
@@ -765,10 +760,7 @@ async fn outspends_bounds_total_entries() {
                     sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
                     witness: Witness::new(),
                 }],
-                output: vec![TxOut {
-                    value: Amount::from_sat(9_000),
-                    script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-                }],
+                output: vec![rbitcoin_consensus::testutil::op_true_out(9_000)],
             };
             pad.hub
                 .admit(&tx)
@@ -836,7 +828,7 @@ async fn esplora_txs_test_reports_cores_package_errors() {
         Some(Arc::clone(&pad.hub)),
     )
     .await;
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let test = |txs: &[&Transaction]| {
         let hexes: Vec<String> = txs.iter().map(|tx| serialize_hex(*tx)).collect();
         let body = serde_json::to_vec(&hexes).unwrap();
@@ -886,7 +878,7 @@ async fn esplora_txs_test_reports_cores_package_errors() {
 async fn test_rounds_vsize_up(sock: &std::path::Path, pad: &Pad) {
     use bitcoin::consensus::encode::serialize_hex;
 
-    let witness_script = ScriptBuf::from_bytes(vec![0x51]);
+    let witness_script = rbitcoin_consensus::testutil::op_true_script();
     let parent = spend_true(
         pad.cbs[3],
         1_000,
@@ -897,7 +889,7 @@ async fn test_rounds_vsize_up(sock: &std::path::Path, pad: &Pad) {
     let mut child = spend_true(
         parent.compute_txid(),
         2_000,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
     );
     child.input[0].witness = Witness::from_slice(&[witness_script.as_bytes()]);
     let weight = child.weight().to_wu();
@@ -993,7 +985,7 @@ async fn esplora_unix_internal() {
     assert_eq!(st, 200, "{body}");
     assert_eq!(body, pad.q.tip_height().unwrap().0.to_string());
 
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let txs: Vec<Transaction> = (0..3)
         .map(|i| spend_true(pad.cbs[i], 1_000 + i as u64, spk.clone()))
         .collect();
@@ -1034,7 +1026,7 @@ async fn mempool_removed_lists_rows_on_the_unix_listener() {
         json!({"oldest": 1, "removed": []})
     );
 
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = rbitcoin_consensus::testutil::op_true_script();
     let first = spend_true(pad.cbs[0], 1_000, spk.clone());
     let bump = spend_true(pad.cbs[0], 50_000, spk);
     for tx in [&first, &bump] {
@@ -1306,7 +1298,8 @@ async fn internal_history_lifts_the_cap(
 /// routes still refuse on the socket and on TCP, and TCP has no such route.
 async fn internal_totals_lift_the_cap(sock: &std::path::Path, pad: &Pad) {
     let q = &pad.q;
-    let p2wsh = ScriptBuf::new_p2wsh(&ScriptBuf::from_bytes(vec![0x51]).wscript_hash());
+    let p2wsh =
+        ScriptBuf::new_p2wsh(&rbitcoin_consensus::testutil::op_true_script().wscript_hash());
     mine_paying(q, &p2wsh, 3, Vec::new());
     let addr = bitcoin::Address::from_script(&p2wsh, bitcoin::Network::Regtest)
         .unwrap()

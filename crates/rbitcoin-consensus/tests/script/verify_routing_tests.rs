@@ -72,10 +72,7 @@ fn verify_job_uses_stashed_pre_for_bip143() {
             sequence: Sequence::MAX,
             witness: Witness::from_slice(&[vec![0x30; 71], vec![0x51]]),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_000)],
     };
     let pre = std::sync::Arc::new(rbitcoin_consensus::TxScriptPrecompute::from_tx(&tx));
     let wscript = bitcoin::script::Script::from_bytes(&[0x51]);
@@ -221,25 +218,14 @@ fn annotate_preserves_non_script_and_existing_txid() {
     let tx = Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([2; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(
+            bitcoin::Txid::from_byte_array([2; 32]),
+            0,
+        )],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     let job = ScriptCheckJob::new(
-        vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
         tx,
         rbitcoin_consensus::block::ScriptVerifyFlags::buried(true, true, true, true, true),
     );
@@ -276,19 +262,11 @@ fn taproot_inactive_is_anyone_can_spend() {
         let tx = Transaction {
             version: bitcoin::transaction::Version::TWO,
             lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: bitcoin::Txid::from_byte_array([3; 32]),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(1),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
+            input: vec![rbitcoin_consensus::testutil::tx_in_max(
+                bitcoin::Txid::from_byte_array([3; 32]),
+                0,
+            )],
+            output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
         };
         let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
             taproot_active: false,
@@ -333,15 +311,7 @@ fn bip143_sighash_arms_single_acp_and_p2wsh() {
         version: bitcoin::transaction::Version::TWO,
         lock_time: LockTime::ZERO,
         input: vec![
-            TxIn {
-                previous_output: OutPoint {
-                    txid: bitcoin::Txid::from_byte_array([1; 32]),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            },
+            rbitcoin_consensus::testutil::tx_in_max(bitcoin::Txid::from_byte_array([1; 32]), 0),
             TxIn {
                 previous_output: OutPoint {
                     txid: bitcoin::Txid::from_byte_array([2; 32]),
@@ -353,10 +323,7 @@ fn bip143_sighash_arms_single_acp_and_p2wsh() {
             },
         ],
         output: vec![
-            TxOut {
-                value: Amount::from_sat(1000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
+            rbitcoin_consensus::testutil::op_true_out(1000),
             TxOut {
                 value: Amount::from_sat(2000),
                 script_pubkey: ScriptBuf::from_bytes(vec![0x52]),
@@ -618,10 +585,7 @@ fn bip16_inactive_treats_p2sh_as_bare() {
                 sequence: Sequence::MAX,
                 witness: Witness::new(),
             }],
-            output: vec![TxOut {
-                value: Amount::from_sat(1),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
+            output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
         };
         let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
             bip65_active: false,
@@ -667,10 +631,7 @@ fn p2pkh_fast_path_matches_interpreter_including_hash_collision() {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
     };
     let sighash = SighashCache::new(&shell)
         .legacy_signature_hash(0, spk.as_script(), EcdsaSighashType::All as u32)
@@ -740,10 +701,7 @@ fn script_job_build_rejects_unusable_prevouts() {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50)],
     };
     let spend = Transaction {
         version: bitcoin::transaction::Version::TWO,
@@ -758,10 +716,7 @@ fn script_job_build_rejects_unusable_prevouts() {
     };
     let all_rules =
         rbitcoin_consensus::block::ScriptVerifyFlags::buried(true, true, true, true, true);
-    let one_out = TxOut {
-        value: Amount::from_sat(50),
-        script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-    };
+    let one_out = rbitcoin_consensus::testutil::op_true_out(50);
     for prevouts in [vec![], vec![one_out.clone(), one_out]] {
         let n = prevouts.len();
         let built = ScriptCheckJob::try_from_parts(

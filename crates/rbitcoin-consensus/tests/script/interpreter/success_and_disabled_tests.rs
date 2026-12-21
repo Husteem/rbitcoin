@@ -2,7 +2,7 @@ use bitcoin::absolute::LockTime;
 use bitcoin::script::Script;
 use bitcoin::script::ScriptBuf;
 use bitcoin::{Amount, Sequence, Transaction};
-use bitcoin::{OutPoint, TxIn, TxOut, Witness};
+use bitcoin::{OutPoint, TxIn, Witness};
 use rbitcoin_consensus::error::ConsensusError;
 use rbitcoin_consensus::script::interpreter::*;
 
@@ -28,10 +28,7 @@ fn eval_with_null_dummy(
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     let script = Script::from_bytes(script_bytes);
     let mut ctx = EvalContext::new(&tx, 0, Amount::from_sat(50_000), script, sig_version);
@@ -53,10 +50,7 @@ fn eval_stack(
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     let script = Script::from_bytes(script_bytes);
     let ctx = EvalContext::new(&tx, 0, Amount::from_sat(50_000), script, sig_version);
@@ -90,10 +84,7 @@ fn dummy_tx(
             sequence,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     }
 }
 
@@ -231,10 +222,7 @@ fn tapscript_allows_scripts_over_10k() {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     let nop = Script::from_bytes(&[0x61]);
     let ctx = EvalContext::new(&tx, 0, Amount::from_sat(1), nop, SigVersion::TapScript);
@@ -387,10 +375,7 @@ fn csv_fails_when_tx_version_below_2() {
             sequence: Sequence::from_consensus(0), // would fail real CSV
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     // v1: Core fails (not NOP) when BIP112 active and disable bit clear.
     let tx1 = mk(1);
@@ -456,10 +441,7 @@ fn csv_fails_when_tx_version_below_2() {
             sequence: Sequence::from_consensus(0x8000_0001),
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     let ctx_dis = EvalContext::new_with_flags(
         &tx_dis,

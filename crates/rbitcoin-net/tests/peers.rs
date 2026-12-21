@@ -2521,7 +2521,7 @@ fn filter_and_compact_block_replies_charge_their_consensus_payload() {
         cfcheckpt_n
     );
 
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let fat = bitcoin::Transaction {
         version: bitcoin::transaction::Version::ONE,
         lock_time: bitcoin::absolute::LockTime::ZERO,
@@ -2570,7 +2570,7 @@ fn every_message_kind_is_charged_its_payload() {
     const ROW_COUNT_MAX: usize = 9;
     const WIRE_HEADER: usize = 24;
 
-    let block = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let block = rbitcoin_consensus::testutil::regtest_genesis();
     let hash = block.block_hash();
     let tx = block.txdata[0].clone();
     let mut fat = block.clone();
@@ -2968,7 +2968,7 @@ fn peer_hub_flags_host_port_and_charge_neighborhood() {
 
     use bitcoin::bip152::HeaderAndShortIds;
     use bitcoin::p2p::message_compact_blocks::CmpctBlock;
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let extra = bitcoin::Transaction {
         version: bitcoin::transaction::Version::ONE,
         lock_time: bitcoin::absolute::LockTime::ZERO,

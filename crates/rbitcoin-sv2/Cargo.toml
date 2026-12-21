@@ -38,6 +38,7 @@ template_distribution_sv2 = { workspace = true }
 socket2 = { workspace = true }
 
 [dev-dependencies]
+rbitcoin-consensus = { workspace = true, features = ["testutil"] }
 rbitcoin-sv2 = { path = ".", features = ["testutil"] }
 rbitcoin-query = { workspace = true, features = ["testutil"] }
 rbitcoin-store = { workspace = true, features = ["testutil"] }

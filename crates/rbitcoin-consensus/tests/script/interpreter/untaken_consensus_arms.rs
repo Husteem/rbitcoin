@@ -21,7 +21,7 @@ fn tx_with_inputs(n: usize) -> Transaction {
             .collect(),
         output: vec![TxOut {
             value: Amount::ZERO,
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
         }],
     }
 }

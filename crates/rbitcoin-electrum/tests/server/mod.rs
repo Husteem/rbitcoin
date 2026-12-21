@@ -438,7 +438,7 @@ async fn torn_key_read_answers_rebuilding_and_latches_for_every_script() {
 async fn tcp_unsub_fees_package_and_shutdown() {
     use bitcoin::consensus::encode::serialize;
     use bitcoin::transaction::Version;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, Witness};
     use std::sync::atomic::AtomicU8;
 
     let state = Arc::new(AtomicU8::new(LISTEN_DOWN));
@@ -507,10 +507,7 @@ async fn tcp_unsub_fees_package_and_shutdown() {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1_000)],
     };
     let hex = rbitcoin_primitives::hex_encode(serialize(&tx));
     let members: Vec<_> = (0..26).map(|_| json!(hex.clone())).collect();
@@ -684,7 +681,7 @@ fn assert_block_header_cp_height() {
 
     let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let _ = rbitcoin_query::pad_empty_from(
         &q,
@@ -1853,7 +1850,7 @@ async fn ping_overlaps_blocking_headers_on_one_worker() {
 
     let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     // Enough headers that a serial walk stays in-flight after ping is scheduled.
     let _ = rbitcoin_query::pad_empty_from(
@@ -5532,7 +5529,7 @@ async fn stalled_scripthash_push_ends_the_connection() {
 
     let (dir, q) = tmp_store();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     rbitcoin_query::accept_and_connect_block(
         &q,
         &params,

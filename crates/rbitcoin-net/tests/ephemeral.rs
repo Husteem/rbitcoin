@@ -675,10 +675,7 @@ async fn ephemeral_broadcast() {
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(sats),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(sats)],
     };
     // Past 32 queued behind the stuck send is what lagged the old kick
     // channel; each extra tx is one more SOCKS and BIP324 handshake.
@@ -692,7 +689,7 @@ async fn ephemeral_broadcast() {
     let mut fan = spend(OutPoint { txid: cb2, vout: 0 }, 90_000_000);
     fan.output = vec![fan.output[0].clone(); BURST as usize + 10];
     let fan_id = fan.compute_txid();
-    hub.mine(1, ScriptBuf::from_bytes(vec![0x51]), vec![fan])
+    hub.mine(1, rbitcoin_consensus::testutil::op_true_script(), vec![fan])
         .expect("fan-out block");
     let locals: Vec<Transaction> = (0..BURST + 10)
         .map(|vout| spend(OutPoint { txid: fan_id, vout }, 89_990_000))
@@ -730,7 +727,7 @@ async fn ephemeral_broadcast() {
     let mined = locals[5].compute_txid();
     hub.mine(
         1,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
         vec![locals[5].clone()],
     )
     .expect("mine a queued local tx");
@@ -788,8 +785,12 @@ async fn ephemeral_broadcast() {
         .await
         .expect("the first send reaches the recipient")
         .unwrap();
-    hub.mine(1, ScriptBuf::from_bytes(vec![0x51]), vec![gone.clone()])
-        .expect("mine the tx in flight");
+    hub.mine(
+        1,
+        rbitcoin_consensus::testutil::op_true_script(),
+        vec![gone.clone()],
+    )
+    .expect("mine the tx in flight");
     gate_tx.send(()).unwrap();
     assert_eq!(
         next_sent(&mut got_rx).await,
@@ -908,16 +909,8 @@ async fn ephemeral_broadcast() {
     let local = Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint { txid: cb, vout: 0 },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_9999_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(cb, 0)],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(49_9999_0000)],
     };
     let no_targets = mp.isolated_laps().no_targets;
     mp.accept_tx_from_async(local.clone(), rbitcoin_net::TxOrigin::Local)

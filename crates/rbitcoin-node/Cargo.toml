@@ -53,6 +53,7 @@ base64 = "0.23"
 libc = "0.2"
 
 [dev-dependencies]
+rbitcoin-consensus = { workspace = true, features = ["testutil"] }
 rbitcoin-net = { workspace = true, features = ["testutil"] }
 rbitcoin-query = { workspace = true, features = ["testutil"] }
 rbitcoin-store = { workspace = true, features = ["testutil"] }

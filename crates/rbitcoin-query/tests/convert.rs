@@ -4,10 +4,7 @@ use bitcoin::block::Version;
 use bitcoin::hashes::Hash;
 use bitcoin::transaction::Version as TxVersion;
 use bitcoin::Transaction;
-use bitcoin::{
-    Amount, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, TxIn, TxMerkleNode, TxOut,
-    Witness,
-};
+use bitcoin::{BlockHash, CompactTarget, TxMerkleNode};
 use rbitcoin_primitives::Fk;
 use rbitcoin_query::convert::*;
 
@@ -39,19 +36,11 @@ fn input_encode_rejects_edge_wire_prevout_mismatch() {
     let tx = Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([1; 32]),
-                vout: 3,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(
+            bitcoin::Txid::from_byte_array([1; 32]),
+            3,
+        )],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     let edge = |prev_txid: [u8; 32], vout: u32| rbitcoin_query::SpendEdge {
         prev_txid,
