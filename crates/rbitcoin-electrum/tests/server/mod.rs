@@ -96,7 +96,7 @@ async fn config_helpers_and_param_parsers() {
     assert_eq!(param_str(&json!(["hi"]), 0).unwrap(), "hi");
     assert!(param_str(&json!([1]), 0).is_err());
 
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     q.set_sh_index_enabled(false);
     let q = Arc::new(q);
     let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
@@ -115,7 +115,6 @@ async fn config_helpers_and_param_parsers() {
         .unwrap();
     assert_eq!(ping, Value::Null);
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 
     let mut sh_bytes = [0u8; 32];
     sh_bytes[0] = 0xaa;
@@ -1045,7 +1044,7 @@ fn subscription_restatus_waits_without_a_pool_thread() {
         .build()
         .expect("runtime");
     rt.block_on(async {
-        let (dir, q) = tmp_store();
+        let (_dir, q) = tmp_store();
         q.set_api_read_budget(1);
         let q = Arc::new(q);
         // Another surface holds the one permit.
@@ -1081,7 +1080,6 @@ fn subscription_restatus_waits_without_a_pool_thread() {
             .expect("restatus finishes after the permit is released")
             .expect("join")
             .expect("restatus");
-        let _ = std::fs::remove_dir_all(&dir);
     });
 }
 
@@ -1215,7 +1213,7 @@ fn tx_get_batch(txid_hex: &str, n: usize) -> String {
 #[cfg(debug_assertions)]
 #[tokio::test]
 async fn stalled_batch_holds_bounded_reply_bytes() {
-    let (mut client, dir, txid_hex, _tip_tx) = big_tx_conn(600_000, 4);
+    let (mut client, _dir, txid_hex, _tip_tx) = big_tx_conn(600_000, 4);
     let line = tx_get_batch(&txid_hex, 4);
     let _ = take_batch_held_peak();
     batch_trace_arm();
@@ -1253,7 +1251,6 @@ async fn stalled_batch_holds_bounded_reply_bytes() {
         .filter(|s| matches!(s, BatchStep::Again(_)))
         .count();
     assert!((1..=3).contains(&again), "{trace:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Held reply bytes go down as slots are written: eight ~300 KB replies in a
@@ -1262,7 +1259,7 @@ async fn stalled_batch_holds_bounded_reply_bytes() {
 #[cfg(debug_assertions)]
 #[tokio::test]
 async fn read_batch_releases_held_bytes_as_slots_are_written() {
-    let (mut client, dir, txid_hex, _tip_tx) = big_tx_conn(150_000, 3);
+    let (mut client, _dir, txid_hex, _tip_tx) = big_tx_conn(150_000, 3);
     let line = tx_get_batch(&txid_hex, 8);
     batch_trace_arm();
     client.get_mut().write_all(line.as_bytes()).await.unwrap();
@@ -1278,7 +1275,6 @@ async fn read_batch_releases_held_bytes_as_slots_are_written() {
         !trace.iter().any(|s| matches!(s, BatchStep::Again(_))),
         "three replies fit, so none ran again: {trace:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Pure config, protocol negotiation, header encoding/`cp_height`,
@@ -1349,7 +1345,7 @@ async fn batch_reads_overlap_and_land_in_request_order() {
 #[cfg(debug_assertions)]
 #[allow(clippy::cognitive_complexity)] // one batch, every scheduling rule
 async fn reads_overlap_in_window(window: usize) {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
     let (tip_tx, _) = broadcast::channel(4);
     let mut cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
@@ -1418,7 +1414,6 @@ async fn reads_overlap_in_window(window: usize) {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A client that stops reading stops the batch: the server writes slot i
@@ -1508,7 +1503,7 @@ async fn stalled_reader_in_window(window: usize) {
         }
     }
 
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let params = ChainParams::regtest();
     let mut cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
     cfg.batch_window = window;
@@ -1556,7 +1551,6 @@ async fn stalled_reader_in_window(window: usize) {
         (0..=window).collect::<Vec<_>>(),
         "slot 0 is written before read {window} starts, and slot 1 blocks the rest: {trace:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A batch reply goes to the socket one slot per write, so a client that
@@ -2083,12 +2077,12 @@ async fn asof_get_merkle_serves_heights_through_the_pin() {
 /// subscribed to that script and read its confirmed status. The tests pause
 /// the clock, so a tick fires only when one advances it.
 struct PoolPad {
-    dir: rbitcoin_query::testutil::TempDir,
     q: Arc<Query>,
     mp: Arc<MempoolHub>,
     tip_tx: broadcast::Sender<TipNotify>,
     client: BufReader<tokio::io::DuplexStream>,
     sh: String,
+    _dir: rbitcoin_query::testutil::TempDir,
 }
 
 impl PoolPad {
@@ -2178,7 +2172,7 @@ async fn pool_pad_with_idle(idle: Option<Duration>) -> PoolPad {
         ElectrumStop::new(false),
     ));
     PoolPad {
-        dir,
+        _dir: dir,
         q,
         mp,
         tip_tx,
@@ -2401,7 +2395,6 @@ async fn coin_reads_connect_hold_wait_asof_bypass_and_refusal() {
     assert_eq!(bal["result"]["confirmed"], 1, "{bal}");
     let status = pad.call(32, calls[2].0, calls[2].1.clone()).await;
     assert_eq!(status["result"], json!({"funder_height": 0}), "{status}");
-    let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
 /// A block connect during a balance read retries once and answers at the new
@@ -2427,7 +2420,6 @@ async fn balance_read_across_connect_retries_only_settle_refusal() {
         let bal = pad
             .call(1, "blockchain.scripthash.get_balance", json!([sh]))
             .await;
-        let _ = std::fs::remove_dir_all(&pad.dir);
         bal
     }
 
@@ -2483,7 +2475,6 @@ async fn balance_read_across_a_reorg_pins_again_on_a_new_sample() {
             "balance reads after the reorg"
         );
     }
-    let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
 /// Electrum reads count against Electrum's ceiling of the store-read
@@ -2518,7 +2509,6 @@ async fn electrum_reads_wait_at_their_ceiling_of_the_store_budget() {
     drop(held);
     let bal = pad.read().await;
     assert_eq!(bal["result"]["confirmed"], 1, "{bal}");
-    let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
 fn empty_mempool_announce(i: u32) -> rbitcoin_net::tx_relay::MempoolAnnounce {
@@ -2549,7 +2539,6 @@ async fn restatus_waits_for_held_pool_across_reorg_tip_and_announces() {
         pad.q.disconnect_tip().unwrap();
         tokio::time::advance(Duration::from_millis(60)).await;
         ping_then_null_push(&mut pad, hold).await;
-        let _ = std::fs::remove_dir_all(&pad.dir);
     }
     // 2. Tip event during a later hold.
     {
@@ -2565,7 +2554,6 @@ async fn restatus_waits_for_held_pool_across_reorg_tip_and_announces() {
             })
             .unwrap();
         ping_then_null_push(&mut pad, hold).await;
-        let _ = std::fs::remove_dir_all(&pad.dir);
     }
     // 3. Direct mempool announce during a hold.
     {
@@ -2586,7 +2574,6 @@ async fn restatus_waits_for_held_pool_across_reorg_tip_and_announces() {
             })
             .unwrap();
         ping_then_null_push(&mut pad, hold).await;
-        let _ = std::fs::remove_dir_all(&pad.dir);
     }
     // 4. Lagged announce channel during a hold.
     {
@@ -2598,7 +2585,6 @@ async fn restatus_waits_for_held_pool_across_reorg_tip_and_announces() {
             pad.mp.announce.send(empty_mempool_announce(i)).unwrap();
         }
         ping_then_null_push(&mut pad, hold).await;
-        let _ = std::fs::remove_dir_all(&pad.dir);
     }
 }
 
@@ -2626,7 +2612,6 @@ async fn request_split_across_ticks_is_answered() {
     let reply = pad.read().await;
     assert_eq!(reply["id"], 7, "{reply}");
     assert_eq!(reply["result"], Value::Null, "{reply}");
-    let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
 /// Resubscribing before reconciling on lag keeps a single concurrent announce
@@ -2660,7 +2645,6 @@ async fn lagged_announce_resubscribes_before_reconciling() {
     let ping = pad.call(99, "server.ping", json!([])).await;
     assert_eq!(ping["id"], 99, "concurrent accept retriggered lag: {ping}");
     drop(held_after);
-    let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
 /// A confirmed outpoint the pool can spend: one 99 000 sat `OP_TRUE`
@@ -2763,7 +2747,6 @@ async fn outpoint_status_is_the_1_7_shape() {
             .await;
         assert_eq!(got["result"], want, "{op}: {got}");
     }
-    let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
 /// A block that takes a pool parent out of the pool moves its pool child's
@@ -2797,7 +2780,6 @@ async fn tip_pushes_a_pool_funder_whose_parent_left_the_pool() {
             "params": [hex, 0, {"funder_height": 0}],
         })
     );
-    let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
 /// An accept that creates a subscribed outpoint pushes it at once, and so
@@ -2833,7 +2815,6 @@ async fn accept_pushes_a_subscribed_outpoint_it_creates_or_replaces() {
         ping["id"], 2,
         "pushed {other}, which nobody subscribed: {ping}"
     );
-    let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
 /// A disconnect that takes out an outpoint's funder while its pool spender
@@ -2865,7 +2846,6 @@ async fn outpoint_whose_funder_a_disconnect_took_out_waits_for_the_pool() {
         )
         .map(|s| s.to_json());
         assert_eq!(status, Err("chain view moved".into()), "{step:?}");
-        let _ = std::fs::remove_dir_all(&pad.dir);
     }
 }
 
@@ -2962,8 +2942,6 @@ async fn lagged_outpoint_rescan_retries_after_settle_refusal() {
             "params": [watched_hex, 0, {"funder_height": 2}],
         })
     );
-
-    let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
 /// Announce pushes only subscribed outpoints (with no scripthash sub), and a
@@ -3084,7 +3062,6 @@ async fn outpoint_announce_and_tip_touch_filter() {
         ping["id"], 9,
         "pushed an outpoint the block did not touch: {ping}"
     );
-    let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
 #[cfg(debug_assertions)]
@@ -3226,7 +3203,6 @@ async fn tip_after_a_lag_restatuses_every_outpoint() {
         let push = pad.read().await;
         assert_eq!(push["params"][0]["height"], h, "{push}");
     }
-    let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
 #[cfg(debug_assertions)]
@@ -3282,7 +3258,6 @@ async fn failed_outpoint_read_is_retried_at_the_next_tip() {
         json!({"funder_height": 0, "spender_txhash": spender, "spender_height": 1}),
         "{push}"
     );
-    let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
 #[cfg(debug_assertions)]
@@ -3317,7 +3292,6 @@ async fn touch_set_is_the_block_whose_header_was_read() {
         "the block that spent the outpoint did not touch it: {push}"
     );
     assert_eq!(push["params"][0], genesis, "{push}");
-    let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
 #[cfg(debug_assertions)]
@@ -3343,7 +3317,6 @@ async fn spender_disconnected_mid_read_is_not_a_height_0_spend() {
         json!({"funder_height": 0}),
         "a spend the chain no longer has"
     );
-    let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
 #[tokio::test]

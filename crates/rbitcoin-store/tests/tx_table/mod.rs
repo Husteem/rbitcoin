@@ -1372,15 +1372,7 @@ fn tx_table_input_prevout_scan_and_denserels_layout() {
 /// Bulk body_txid_range matches serial body_txid (idx batch + bulk pread).
 #[test]
 fn body_txid_range_matches_serial() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-tx-txid-range-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile_dir("tx-txid-range");
     let t = create_tiny(&dir);
     let mk = |i: u64| {
         let mut txid = txid_u64(i);
@@ -1414,15 +1406,7 @@ fn body_txid_range_matches_serial() {
 /// Fat packed body: sidefile identity matches without reading full payload.
 #[test]
 fn body_txid_thin_prefix_matches_fat_packed_body() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-tx-thin-txid-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile_dir("tx-thin-txid");
     let t = create_tiny(&dir);
     let mut txid = [0xabu8; 32];
     txid[0] = 0x7e;
@@ -1448,15 +1432,7 @@ fn body_txid_thin_prefix_matches_fat_packed_body() {
 /// Bulk body_range agrees with sequential record_range.
 #[test]
 fn bulk_body_range_matches_sequential() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-tx-bulk-body-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile_dir("tx-bulk-body");
     let t = create_tiny(&dir);
     let mut fks = Vec::new();
     for i in 0u8..12 {
@@ -1502,15 +1478,7 @@ fn bulk_body_range_matches_sequential() {
 /// decode returns outs for pin without a second denserels wave on wrong cands.
 #[test]
 fn get_fk_by_txid_batch_multi_cand_then_outs() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-shape-a-multi-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile_dir("shape-a-multi");
     let t = create_tiny(&dir);
     let txid = [0x5a; 32];
     let mk = |hint: u8, value: u64| {
@@ -1572,15 +1540,7 @@ fn streaming_resolve_early_exit_fewer_body_lookups() {
     if !rbitcoin_store::bulk_io::io_uring_enabled() {
         return;
     }
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-stream-early-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile_dir("stream-early");
     let t = create_tiny(&dir);
     let txid = [0xcd; 32];
     let mk = |hint: u8| {
@@ -1601,15 +1561,7 @@ fn streaming_resolve_early_exit_fewer_body_lookups() {
 #[test]
 fn get_fk_by_txid_batch_depth_wins() {
     with_env_lock(|| {
-        let dir = std::env::temp_dir().join(format!(
-            "rbitcoin-tx-batch-depth-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile_dir("tx-batch-depth");
         let t = create_tiny(&dir);
         let txid = [0xab; 32];
         let mk = |hint: u8| {
@@ -1659,15 +1611,7 @@ fn get_fk_by_txid_batch_depth_wins() {
 
 #[test]
 fn get_fk_by_txid_batch_matches_single() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-tx-batch-fk-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile_dir("tx-batch-fk");
     let t = create_tiny(&dir);
     let mut items = Vec::new();
     for i in 0u8..5 {
@@ -1708,15 +1652,7 @@ fn get_fk_by_txid_batch_matches_single() {
 /// Range denserels: known_txid + sparse need_vouts (N2.0/N2.1).
 #[test]
 fn get_outs_denserels_by_range_sparse_need() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-range-dens-txid-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile_dir("range-dens-txid");
     let t = create_tiny(&dir);
     let want_txid = {
         let mut x = [0u8; 32];
@@ -1798,15 +1734,7 @@ fn get_outs_by_range_batch_skips_extend_when_need_in_first_page() {
 
 #[test]
 fn head_primary_slot_stable_and_ordered() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-tx-slot-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile_dir("tx-slot");
     let t = create_tiny(&dir);
     let a = [1u8; 32];
     let b = [2u8; 32];
@@ -1848,15 +1776,7 @@ fn head_insert_many_tiny_roundtrip() {
 #[test]
 fn missing_tx_head_with_no_bodies_creates_empty() {
     with_env_lock(|| {
-        let dir = std::env::temp_dir().join(format!(
-            "rbitcoin-tx-head-empty-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile_dir("tx-head-empty");
         {
             let t = create_tiny(&dir);
             t.flush().unwrap();
@@ -1920,15 +1840,7 @@ fn head_leading_truncated_class_a_rebuilds_on_open() {
 
 #[test]
 fn get_output_spender_metas_at_one_walk() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-tx-metas-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile_dir("tx-metas");
     let t = create_tiny(&dir);
     let spenders = rbitcoin_store::spender_table::SpenderTable::create(&dir).unwrap();
     let tx = tx_rec([0xcd; 32], 1, 3);
@@ -1994,15 +1906,7 @@ fn get_output_spender_metas_at_one_walk() {
 
 #[test]
 fn put_spends_on_create_at_batch_patches_all_vouts() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-tx-spend-batch-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile_dir("tx-spend-batch");
     let t = create_tiny(&dir);
     let spenders = rbitcoin_store::spender_table::SpenderTable::create(&dir).unwrap();
     let tx = tx_rec([0xab; 32], 1, 3);
@@ -2715,15 +2619,7 @@ fn packed_encode_decode_flags_and_error_arms() {
 /// body_txid_range edge / corrupt paths (empty body, inverted range).
 #[test]
 fn body_txid_range_edges() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-txid-range-edge-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile_dir("txid-range-edge");
     let t = create_tiny(&dir);
     assert!(t.body_txid_range(10, 5).unwrap().is_empty());
     let _ = t.body_txid_range(1, 1);
@@ -2732,15 +2628,7 @@ fn body_txid_range_edges() {
 /// Appended Class A records start 8-aligned; sidefile holds txid.
 #[test]
 fn put_full_aligns_record_starts_and_txid_prefix() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-tx-align-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile_dir("tx-align");
     let t = create_tiny(&dir);
 
     let mut items = Vec::new();

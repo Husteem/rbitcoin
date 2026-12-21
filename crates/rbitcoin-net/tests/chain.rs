@@ -1412,7 +1412,7 @@ fn linux_thread_comms() -> Vec<String> {
 /// publisher — this pin needs N≥2.
 #[test]
 fn tip_accept_script_jobs_use_steal_pool() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let hub = std::sync::Arc::new(hub);
     hub.confirm_empty_regtest(101).expect("mature coinbases");
     let cb1 = hub.block_at_height(1).unwrap().unwrap().txdata[0].compute_txid();
@@ -1432,7 +1432,6 @@ fn tip_accept_script_jobs_use_steal_pool() {
     assert_eq!(hub.tip_height(), Some(102));
     let comms = linux_thread_comms();
     if comms.is_empty() {
-        let _ = std::fs::remove_dir_all(dir);
         return;
     }
     assert!(
@@ -1722,7 +1721,7 @@ fn chain_edges_pin_work_headers_and_reopen() {
     let genesis = hub.header_of(&gen).unwrap();
 
     let fresh = rbitcoin_consensus::testutil::regtest_genesis();
-    let (dir0, bare) = tmp_hub();
+    let (_dir0, bare) = tmp_hub();
     let genesis_submit = bare.process_submitted_header(&fresh.header);
     assert!(
         genesis_submit
@@ -1732,7 +1731,6 @@ fn chain_edges_pin_work_headers_and_reopen() {
             .unwrap_or(true),
         "the zero parent is known before genesis is stored: {genesis_submit:?}"
     );
-    let _ = std::fs::remove_dir_all(dir0);
 
     let child = mine(gen, genesis.time.saturating_add(1), 1);
     let equal_work = hub.work_with_header(&child.header).to_be_bytes();
@@ -2141,7 +2139,6 @@ fn reorg_back_reaches_a3(label: &str, prune: bool, restart: bool) -> bool {
     }
     let on_a3 = hub.tip_hash() == Some(a3h);
     drop(hub);
-    let _ = std::fs::remove_dir_all(dir);
     on_a3
 }
 
@@ -2268,7 +2265,6 @@ fn disconnect_to_harvests_blocks_only_when_mempool_attached() {
 /// `fork + 1`, the height a Core wallet stamps after one block: final in its
 /// block and on any later tip, not on the fork point.
 struct ReorgPad {
-    dir: rbitcoin_query::testutil::TempDir,
     hub: Arc<ChainHub>,
     mp: Arc<rbitcoin_net::tx_relay::MempoolHub>,
     fork: u32,
@@ -2276,6 +2272,7 @@ struct ReorgPad {
     fork_time: u32,
     parent: Transaction,
     child: Transaction,
+    dir: rbitcoin_query::testutil::TempDir,
 }
 
 fn spend_out0(prev: bitcoin::Txid, sat: u64, lock_time: LockTime) -> Transaction {
@@ -2416,7 +2413,6 @@ fn branch_reorg_reaccept_tip_event_order_and_double_spend_drop() {
     assert!(pad.mp.contains(&pad.parent.compute_txid()));
     assert!(pad.mp.contains(&child));
     assert_eq!(seen.join().unwrap(), (pad.fork + 1, 1, true));
-    let _ = std::fs::remove_dir_all(pad.dir);
 
     // 2. Double-spending parent on the new branch drops parent + child with 0 orphans.
     let pad = reorg_pad();
@@ -2427,7 +2423,6 @@ fn branch_reorg_reaccept_tip_event_order_and_double_spend_drop() {
     assert!(!pad.mp.contains(&pad.parent.compute_txid()));
     assert!(!pad.mp.contains(&pad.child.compute_txid()));
     assert_eq!(pad.mp.orphan_count(), 0);
-    let _ = std::fs::remove_dir_all(pad.dir);
 }
 
 /// A disconnect whose uncached block read faults or hits a missing confirmed
@@ -2452,7 +2447,6 @@ fn disconnect_fails_atomically_on_block_read_fault_or_missing_header_hole() {
         .rewind_to_height(pad.fork - 20)
         .expect_err("read fault");
     assert_eq!((pad.hub.tip_height(), pad.hub.tip_hash()), (tip, tip_hash));
-    let _ = std::fs::remove_dir_all(pad.dir);
 
     // 2. Zeroed confirmed header row below cache fails before moving tip.
     let pad = reorg_pad();
@@ -2469,7 +2463,6 @@ fn disconnect_fails_atomically_on_block_read_fault_or_missing_header_hole() {
         .rewind_to_height(hole - 1)
         .expect_err("missing block");
     assert_eq!((pad.hub.tip_height(), pad.hub.tip_hash()), (tip, tip_hash));
-    let _ = std::fs::remove_dir_all(pad.dir);
 }
 
 /// Failed branch connects: a failing second block restores the old branch +
@@ -2504,7 +2497,6 @@ fn branch_reorg_failure_restore_prefix_fault_and_first_block_event_rules() {
     assert!(pad.mp.contains(&side.compute_txid()));
     assert!(!pad.mp.contains(&pad.parent.compute_txid()));
     assert!(!pad.mp.contains(&pad.child.compute_txid()));
-    let _ = std::fs::remove_dir_all(pad.dir);
 
     // 2. Tip branch whose second block hits a store fault rolls back with 1 reorg event.
     let pad = reorg_pad();
@@ -2532,7 +2524,6 @@ fn branch_reorg_failure_restore_prefix_fault_and_first_block_event_rules() {
         events.push((ev.height, ev.hash, ev.reorg_branch_len > 0));
     }
     assert_eq!(events, vec![(tip_h, tip, true)]);
-    let _ = std::fs::remove_dir_all(pad.dir);
 
     // 3. Failing first block restores old tip with zero tip events.
     let pad = reorg_pad();
@@ -2544,7 +2535,6 @@ fn branch_reorg_failure_restore_prefix_fault_and_first_block_event_rules() {
         .expect_err("first block fails");
     assert_eq!(pad.hub.tip_hash(), Some(old_tip));
     assert!(tips.try_recv().is_err());
-    let _ = std::fs::remove_dir_all(pad.dir);
 }
 
 #[test]
@@ -4562,7 +4552,7 @@ fn store_fault_on_tip_reorg_and_held_child_never_caches_block_invalid() {
 /// An equal-work loser stays parked.
 #[test]
 fn equal_height_store_fault_drops_only_a_fresh_hold() {
-    let (dir, hub, b1, t2) = hub_with_truncated_body();
+    let (_dir, hub, b1, t2) = hub_with_truncated_body();
     let rival = spend_block(b1.block_hash(), t2.header.time + 1, 2, coinbase_out(&b1));
     let hash = rival.block_hash();
     *hub.precious.write().unwrap() = Some(hash);
@@ -4585,7 +4575,6 @@ fn equal_height_store_fault_drops_only_a_fresh_hold() {
         hub.held_body(&hash).is_some(),
         "a hold from an earlier call stays across the store fault"
     );
-    let _ = std::fs::remove_dir_all(dir);
 
     let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
@@ -6756,7 +6745,7 @@ fn bip54_spend(funding: &Transaction, vout: u32, script_pubkey: ScriptBuf) -> Tr
 fn bip54_block_rejects_too_many_sigops_and_a_64_byte_tx() {
     let mut params = ChainParams::regtest();
     params.enforce_bip54 = true;
-    let (dir, hub) = open_generate_commit_hub_with("bip54-block-txs", params);
+    let (_dir, hub) = open_generate_commit_hub_with("bip54-block-txs", params);
     let op_true = || rbitcoin_consensus::testutil::op_true_script();
     let mut funding = mature_spend_tx(&hub, 1);
     let each = Amount::from_sat(10_0000_0000);
@@ -6805,7 +6794,6 @@ fn bip54_block_rejects_too_many_sigops_and_a_64_byte_tx() {
     assert_eq!(padded.base_size(), 63);
     accepts(padded);
     assert_eq!(hub.tip_height(), Some(105));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// BIP94 on header sync: the off-tip retarget scales the period's first
@@ -6817,7 +6805,7 @@ fn bip54_block_rejects_too_many_sigops_and_a_64_byte_tx() {
 #[test]
 fn bip94_off_tip_retarget_scales_the_period_first_bits() {
     let expected = |enforce_bip94: bool| {
-        let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("bip94-retarget");
+        let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("bip94-retarget");
         let mut params = ChainParams::testnet4();
         params.enforce_bip94 = enforce_bip94;
         params.btc.pow_target_timespan = 4 * params.btc.pow_target_spacing;
@@ -6850,7 +6838,6 @@ fn bip94_off_tip_retarget_scales_the_period_first_bits() {
         next.time = parent.time + 1;
         let first = hub.period_first_off_tip(&parent, 7, &batch);
         let bits = hub.expected_bits_off_tip(&next, &parent, 7, first, &batch);
-        let _ = std::fs::remove_dir_all(dir);
         bits.unwrap().to_consensus()
     };
     assert_eq!(expected(true), 0x1c0f_fff0);

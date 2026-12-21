@@ -1303,7 +1303,6 @@ async fn large_block_submit_and_proposal_clear_http_413() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1471,7 +1470,6 @@ async fn waitforblock_positional_hash_returns_current_tip() {
     }
     published_tip_wakes_waitfornewblock(&handle, &hub).await;
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A short deadline still returns the JSON-RPC tip, not an empty 408.
@@ -1568,7 +1566,6 @@ async fn long_poll_deadline_returns_the_tip() {
     assert!(reply["error"].is_null(), "{reply}");
     published_tip_wakes_waitfornewblock(&handle, &hub).await;
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The tip, not the deadline, ends the wait: the deadline is a minute out.
@@ -1784,7 +1781,6 @@ async fn unauthorized_reply_closes_the_connection() {
     let reply = String::from_utf8_lossy(&reply);
     assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A client that stops reading a large reply loses the connection after the
@@ -1968,7 +1964,6 @@ async fn stalled_rpc_connections_expire_and_free_capacity() {
         assert_eq!(read, 0);
     }
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2042,7 +2037,6 @@ fn waitfor_does_not_hold_the_blocking_pool() {
         );
         waiter.abort();
         handle.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
     });
 }
 
@@ -2578,7 +2572,6 @@ async fn long_poll_does_not_hold_the_work_queue() {
     .expect("stalled body still expires during shutdown")
     .unwrap();
     assert!(response.starts_with("HTTP/1.1 408"), "{response}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Work queue occupancy: one batch POST counts as one occupancy, and an empty
@@ -2898,7 +2891,7 @@ async fn rest_and_rpc_wait_at_their_store_budget_ceilings() {
 /// store permit is held, including a batch of calls that also skip the store.
 #[tokio::test]
 async fn getblockcount_finishes_while_the_store_permit_is_held() {
-    let (ctx, dir) = http_wait_ctx();
+    let (ctx, _dir) = http_wait_ctx();
     ctx.query.set_api_read_budget(1);
     let budget = ctx.query.api_read_budget();
     let hold = budget.acquire(rbitcoin_query::ApiSurface::Electrum).await;
@@ -2952,7 +2945,6 @@ async fn getblockcount_finishes_while_the_store_permit_is_held() {
         .expect("join");
     assert_eq!(mixed_response.status(), StatusCode::OK);
     assert_eq!(budget.available(), 1);
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// One store permit: the second read waits on the async task. A parked
@@ -2967,7 +2959,7 @@ fn store_budget_wait_does_not_need_a_pool_thread() {
         .build()
         .expect("runtime");
     rt.block_on(async {
-        let (ctx, dir) = http_wait_ctx();
+        let (ctx, _dir) = http_wait_ctx();
         ctx.query.set_api_read_budget(1);
         let budget = ctx.query.api_read_budget();
         let hold = budget.acquire(rbitcoin_query::ApiSurface::Electrum).await;
@@ -3018,7 +3010,6 @@ fn store_budget_wait_does_not_need_a_pool_thread() {
             .expect("join");
         assert_eq!(response.status(), StatusCode::OK);
         let _ = parked.await;
-        let _ = std::fs::remove_dir_all(dir.path());
     });
 }
 
@@ -3233,7 +3224,7 @@ fn template_selection_does_not_hold_the_store_permit() {
     // the blocking thread can leave.
     let _clear = Clear(Arc::clone(&gate));
     rt.block_on(async {
-        let (ctx, dir, _mp) = gbt_prev_ctx();
+        let (ctx, _dir, _mp) = gbt_prev_ctx();
         ctx.query.set_api_read_budget(1);
         let gbt_state = gbt_app(Arc::clone(&ctx));
         let body = serde_json::json!({
@@ -3276,7 +3267,6 @@ fn template_selection_does_not_hold_the_store_permit() {
             .expect("template finishes after selection")
             .expect("join");
         assert_eq!(response.status(), StatusCode::OK);
-        let _ = std::fs::remove_dir_all(dir.path());
     });
 }
 
@@ -3291,7 +3281,7 @@ fn plain_getblocktemplate_samples_template_prev_off_the_pool() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let (ctx, dir, mp) = gbt_prev_ctx();
+        let (ctx, _dir, mp) = gbt_prev_ctx();
         ctx.query.set_api_read_budget(1);
         let (holder, release) = hold_template_prev(Arc::clone(&mp));
         let gbt_state = gbt_app(Arc::clone(&ctx));
@@ -3340,7 +3330,6 @@ fn plain_getblocktemplate_samples_template_prev_off_the_pool() {
             .expect("join");
         assert_eq!(response.status(), StatusCode::OK);
         holder.join().unwrap();
-        let _ = std::fs::remove_dir_all(dir.path());
     });
 }
 
@@ -3355,7 +3344,7 @@ fn gbt_longpoll_poll_does_not_hold_pool_or_budget() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let (ctx, dir, mp) = gbt_prev_ctx();
+        let (ctx, _dir, mp) = gbt_prev_ctx();
         ctx.query.set_api_read_budget(1);
         let tip = rbitcoin_rpc::methods::tip_hash_height(&ctx).unwrap().0;
         let updates = mp.template_updates();
@@ -3415,7 +3404,6 @@ fn gbt_longpoll_poll_does_not_hold_pool_or_budget() {
         let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(v["error"]["message"], "Shutting down", "{v}");
         holder.join().unwrap();
-        let _ = std::fs::remove_dir_all(dir.path());
     });
 }
 
@@ -3430,7 +3418,7 @@ fn getblocktemplate_rebuilds_when_the_tip_moves_during_the_permit_wait() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let (ctx, dir, mp) = gbt_prev_ctx();
+        let (ctx, _dir, mp) = gbt_prev_ctx();
         let hub = Arc::clone(&ctx.chain);
         assert!(
             hub.attach_mempool(Arc::clone(&mp)).is_ok(),
@@ -3493,7 +3481,6 @@ fn getblocktemplate_rebuilds_when_the_tip_moves_during_the_permit_wait() {
             Some(new_hash.to_string().as_str()),
             "{v}"
         );
-        let _ = std::fs::remove_dir_all(dir.path());
     });
 }
 
@@ -3595,7 +3582,6 @@ async fn jsonrpc_envelope_junk_and_auth() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 async fn http_verb(
