@@ -185,89 +185,10 @@ async fn sync_ibd(node: &P2PNode, peer: SocketAddr) -> u32 {
     .expect("ibd sync")
 }
 
-fn any_port() -> SocketAddr {
-    "127.0.0.1:0".parse().unwrap()
-}
-
-/// The address `run_p2p` bound for `name`, from `{datadir}/run/{name}.addr`.
-/// A bind-then-drop reserve races another test onto the same port.
-async fn published_listener(datadir: &std::path::Path, name: &str) -> SocketAddr {
-    rbitcoin_node::run::wait_published_listener(datadir, name, Duration::from_secs(20)).await
-}
-
-async fn wait_listeners(addrs: &[SocketAddr]) {
-    use tokio::net::TcpStream;
-    // Reserved ports are not published. Retry until the process accepts.
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        let mut missing = None;
-        for addr in addrs {
-            if TcpStream::connect(*addr).await.is_err() {
-                missing = Some(*addr);
-                break;
-            }
-        }
-        if missing.is_none() {
-            return;
-        }
-        let addr = missing.expect("missing");
-        if std::time::Instant::now() >= deadline {
-            panic!("connect {addr} after publish");
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-async fn jsonrpc(addr: SocketAddr, method: &str, params: serde_json::Value) -> serde_json::Value {
-    rbitcoin_test::jsonrpc::jsonrpc(addr, method, params).await
-}
-
-async fn electrum_rpc(
-    addr: SocketAddr,
-    method: &str,
-    params: serde_json::Value,
-) -> serde_json::Value {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpStream;
-    let mut stream = TcpStream::connect(addr).await.expect("electrum connect");
-    let req = serde_json::json!({"id":1,"jsonrpc":"2.0","method":method,"params":params})
-        .to_string()
-        + "\n";
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut line = String::new();
-    BufReader::new(stream)
-        .read_line(&mut line)
-        .await
-        .expect("electrum read");
-    serde_json::from_str(line.trim())
-        .unwrap_or_else(|e| panic!("electrum {method} json: {e} body={line}"))
-}
-
-async fn http_post(addr: SocketAddr, path: &str, body: &str) -> (u16, String) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let mut stream = TcpStream::connect(addr).await.expect("esplora connect");
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await.unwrap();
-    let text = String::from_utf8_lossy(&buf);
-    let status = text
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let body = text
-        .split("\r\n\r\n")
-        .nth(1)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    (status, body)
-}
+use rbitcoin_test::electrum::electrum_rpc_once as electrum_rpc;
+use rbitcoin_test::http::http_post;
+use rbitcoin_test::jsonrpc::jsonrpc;
+use rbitcoin_test::listeners::{any_port, published_listener, wait_listeners};
 
 /// Two nodes, seed has genesis+1, peer IBD-syncs the short path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

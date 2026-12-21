@@ -45,120 +45,10 @@ fn ephemeral_addr() -> SocketAddr {
 
 // Kernel-assigned port. A bind-then-drop reserve races another test onto the
 // same port, and wait_listeners then talks to that other listener.
-async fn published_listener(datadir: &std::path::Path, name: &str) -> SocketAddr {
-    rbitcoin_node::run::wait_published_listener(datadir, name, Duration::from_secs(20)).await
-}
-
-async fn wait_listeners(addrs: &[SocketAddr]) {
-    // Reserved ports are not published. Retry until the process accepts.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let mut missing = None;
-        for addr in addrs {
-            if TcpStream::connect(addr).await.is_err() {
-                missing = Some(*addr);
-                break;
-            }
-        }
-        if missing.is_none() {
-            return;
-        }
-        let addr = missing.expect("missing");
-        if Instant::now() >= deadline {
-            panic!("connect {addr} after publish");
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-async fn http_exchange(addr: SocketAddr, req: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).await.expect("http connect");
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await.unwrap();
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    let status = text
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let body = text
-        .split("\r\n\r\n")
-        .nth(1)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    (status, body)
-}
-
-async fn http_get_raw(addr: SocketAddr, path: &str) -> (u16, Vec<u8>) {
-    let mut stream = TcpStream::connect(addr).await.expect("http connect");
-    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await.unwrap();
-    let status = buf
-        .split(|&b| b == b'\n')
-        .next()
-        .and_then(|l| std::str::from_utf8(l).ok())
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let sep = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("http headers");
-    (status, buf[sep + 4..].to_vec())
-}
-
-async fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
-    http_exchange(
-        addr,
-        &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
-    )
-    .await
-}
-
-/// TCP accept is not a routed response. Retry until `want` or the deadline.
-async fn http_get_status(addr: SocketAddr, path: &str, want: u16) -> (u16, String) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let got = http_get(addr, path).await;
-        if got.0 == want {
-            return got;
-        }
-        if Instant::now() >= deadline {
-            panic!(
-                "GET {path} wanted {want}, last status {} body {}",
-                got.0, got.1
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-async fn http_post(addr: SocketAddr, path: &str, body: &str) -> (u16, String) {
-    http_exchange(
-        addr,
-        &format!(
-            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        ),
-    )
-    .await
-}
-
-async fn http_post_json(addr: SocketAddr, path: &str, body: &str) -> (u16, String) {
-    http_exchange(
-        addr,
-        &format!(
-            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        ),
-    )
-    .await
-}
+use rbitcoin_test::electrum::electrum_rpc;
+use rbitcoin_test::http::{http_get, http_get_raw, http_get_status, http_post, http_post_json};
+use rbitcoin_test::jsonrpc::jsonrpc;
+use rbitcoin_test::listeners::{published_listener, wait_listeners};
 
 #[cfg(unix)]
 async fn wait_unix_socket(path: &std::path::Path) {
@@ -417,10 +307,6 @@ async fn pin_internal_block_txs_and_outspends(esplora_addr: SocketAddr, block_ha
     )
     .await;
     assert_eq!(st, 404, "TCP POST /internal/txs/outspends/by-txid: {body}");
-}
-
-async fn jsonrpc(addr: SocketAddr, method: &str, params: Value) -> Value {
-    rbitcoin_test::jsonrpc::jsonrpc(addr, method, params).await
 }
 
 /// After the catch-up block, the tip loop purges the pool and turns relay on.
@@ -1515,20 +1401,6 @@ async fn pin_broadcast_reject_matches_sendraw(
     let sent = jsonrpc(rpc_addr, "sendrawtransaction", json!([tx_hex])).await;
     assert_eq!(sent["error"]["code"], code, "{sent}");
     assert_eq!(sent["error"]["message"], reason, "{sent}");
-}
-
-async fn electrum_rpc(stream: &mut TcpStream, id: u64, method: &str, params: Value) -> Value {
-    let req = json!({"jsonrpc":"2.0","id": id, "method": method, "params": params});
-    let mut line = serde_json::to_string(&req).unwrap();
-    line.push('\n');
-    stream.write_all(line.as_bytes()).await.unwrap();
-    let mut reader = BufReader::new(&mut *stream);
-    let mut resp_line = String::new();
-    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut resp_line))
-        .await
-        .unwrap_or_else(|_| panic!("electrum {method}: read_line timed out"))
-        .unwrap_or_else(|e| panic!("electrum {method}: io {e}"));
-    serde_json::from_str(&resp_line).unwrap()
 }
 
 /// True when `height` is a snapshot row, a snapshot hash, or a journal record.
