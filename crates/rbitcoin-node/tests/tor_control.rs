@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 const P2P_ID: &str = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd";
@@ -35,8 +34,7 @@ impl FakeTor {
         std::fs::create_dir_all(dir).unwrap();
         let cookie = dir.join("control_auth_cookie");
         std::fs::write(&cookie, [1u8; 32]).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
         let sessions = Arc::new(Mutex::new(Vec::new()));
         let restart = Arc::new(Notify::new());
         let up = Arc::new(AtomicBool::new(true));

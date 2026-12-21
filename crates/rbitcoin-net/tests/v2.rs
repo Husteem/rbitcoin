@@ -294,12 +294,11 @@ async fn bip324_duplex_ping_ibd_buf_and_v1_reject() {
 /// (network magic + `"version\x00\x00\x00\x00\x00"`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inbound_holds_ellswift_until_v1_prefix_mismatch() {
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::TcpStream;
     use tokio::time::{timeout, Duration};
 
     let magic = Magic::from(Network::Regtest);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         open_v2(
@@ -410,14 +409,13 @@ fn assert_garbage_lengths_vary(direction: &str, mut samples: Vec<usize>) {
 /// peer reads that garbage from us whether we dial out or it dials in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_peer_reads_random_length_garbage_from_us() {
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::TcpStream;
 
     let magic = Magic::from(Network::Regtest);
     let mut outbound = Vec::new();
     let mut inbound = Vec::new();
     for _ in 0..4 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
         let dial_out = tokio::spawn(async move {
             let stream = TcpStream::connect(addr).await.unwrap();
             open_v2(
@@ -433,8 +431,7 @@ async fn v2_peer_reads_random_length_garbage_from_us() {
         outbound.push(garbage_read_by_v2_peer(&mut peer, Role::Responder, magic).await);
         dial_out.await.unwrap().unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
         let dial_in = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             open_v2(

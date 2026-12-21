@@ -2145,7 +2145,6 @@ fn wire_pad() -> &'static WirePad {
 
 impl WireRig {
     fn new(label: &str, peers: usize) -> Self {
-        use rbitcoin_consensus::ChainParams;
         let pad = wire_pad();
         let dir = rbitcoin_query::testutil::TempDir::labeled(label).expect("wire copy");
         rbitcoin_store::testutil::copy_store_tree(pad._dir.path(), dir.path());
@@ -2153,11 +2152,7 @@ impl WireRig {
         // IndexMode lives on the open Query and defaults to Tip. The pad was
         // connected in Direct; re-enter so later confirms stay on that path.
         q.enter_direct_index_mode().unwrap();
-        let hub = std::sync::Arc::new(rbitcoin_net::chain::ChainHub::new(
-            q,
-            ChainParams::regtest(),
-            rbitcoin_consensus::Milestone::NONE,
-        ));
+        let hub = std::sync::Arc::new(rbitcoin_net::testutil::regtest_hub(q));
         assert_eq!(hub.tip_hash(), Some(pad.tip));
         assert_eq!(hub.tip_height(), Some(pad.t));
         assert!(hub.query.index_mode().expect("index mode cell").is_direct());
@@ -2233,7 +2228,6 @@ impl WireRig {
     /// again, as a process restart does. `tip` and `tip_time` must name the
     /// store tip. Call before the engine starts.
     fn restart(self, edit: impl FnOnce(&std::path::Path)) -> Self {
-        use rbitcoin_consensus::{ChainParams, Milestone};
         assert!(self.engine.is_none(), "restart before the engine starts");
         self.hub.query.flush().unwrap();
         let peers = self.st.slots.len();
@@ -2248,7 +2242,7 @@ impl WireRig {
         drop(std::sync::Arc::into_inner(hub).expect("the rig holds the only hub"));
         edit(dir.path());
         let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).unwrap();
-        let hub = rbitcoin_net::chain::ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+        let hub = rbitcoin_net::testutil::regtest_hub(q);
         hub.query.enter_direct_index_mode().unwrap();
         Self::over(dir, std::sync::Arc::new(hub), peers, (tip, tip_time, cbs))
     }

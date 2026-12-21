@@ -7450,8 +7450,7 @@ fn review_trust_recent_reject_does_not_drop_session_tx() {
     use bitcoin::p2p::message_network::VersionMessage;
     use bitcoin::p2p::ServiceFlags;
     use bitcoin::WPubkeyHash;
-    use rbitcoin_consensus::{ChainParams, Milestone};
-    use rbitcoin_net::chain::ChainHub;
+
     use rbitcoin_net::peer::{on_tx, PeerFollowState};
     use rbitcoin_net::peers::{PeerConnType, PeerHub};
     use rbitcoin_net::NetAddr;
@@ -7462,7 +7461,7 @@ fn review_trust_recent_reject_does_not_drop_session_tx() {
         Ok(q) => q,
         Err(_) => panic!("pad query is not shared"),
     };
-    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
     hub.finished_ibd.store(true, Ordering::Release);
     let mp_dir = tmp();
     let mp =
@@ -8871,8 +8870,7 @@ fn relay_node_with_peer() -> RelayNode {
     use bitcoin::p2p::address::Address;
     use bitcoin::p2p::message_network::VersionMessage;
     use bitcoin::p2p::ServiceFlags;
-    use rbitcoin_consensus::{ChainParams, Milestone};
-    use rbitcoin_net::chain::ChainHub;
+
     use rbitcoin_net::peers::{PeerConnType, PeerHub};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -8881,7 +8879,7 @@ fn relay_node_with_peer() -> RelayNode {
         Ok(q) => q,
         Err(_) => panic!("pad query is not shared"),
     };
-    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
     hub.finished_ibd.store(true, Ordering::Release);
     let mp_dir = tmp();
     let mp = MempoolHub::open(&mp_dir, Arc::clone(&hub.query)).unwrap();

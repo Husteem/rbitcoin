@@ -3507,7 +3507,7 @@ fn bad_pow_cmpct_on_tip(hub: &rbitcoin_net::chain::ChainHub) -> bitcoin::bip152:
 #[tokio::test]
 async fn below_floor_headers_are_not_stored_or_fetched() {
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("below-floor");
-    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
     hub.ensure_genesis().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
     let (_src_dir, src) = rbitcoin_net::chain::tiny_regtest_hub_labeled("below-floor-src");
@@ -3570,7 +3570,7 @@ async fn below_floor_headers_are_not_stored_or_fetched() {
 #[tokio::test]
 async fn below_floor_header_answers_getheaders_only_on_our_chain() {
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("below-floor-disc");
-    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     hub.mine(2, op_true(), vec![]).unwrap();
@@ -3618,7 +3618,7 @@ async fn below_floor_header_answers_getheaders_only_on_our_chain() {
 #[tokio::test]
 async fn full_pending_below_floor_batch_answers_getheaders() {
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("below-floor-cap");
-    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
     hub.ensure_genesis().unwrap();
     hub.set_minimum_chain_work(Some([0xff; 32]));
     let peers = rbitcoin_net::peers::PeerHub::new();
@@ -3676,7 +3676,7 @@ fn regtest_header_chain(prev: BlockHash, n: u32) -> Vec<bitcoin::block::Header> 
 #[tokio::test]
 async fn below_floor_full_batch_does_not_page() {
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("below-floor-full");
-    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
     hub.ensure_genesis().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
     let n = MAX_HEADERS_RESULTS as u32;
@@ -5712,7 +5712,7 @@ async fn block_inv_flood_bounds_header_store_lookups() {
 #[tokio::test]
 async fn below_floor_stored_root_clears_no_base_in_pending_walk() {
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("below-floor-stored-root");
-    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE).into_arc();
+    let hub = rbitcoin_net::testutil::regtest_hub(q).into_arc();
     hub.ensure_genesis().unwrap();
     let genesis = hub.tip_hash().unwrap();
     let chain = regtest_header_chain(genesis, 4);

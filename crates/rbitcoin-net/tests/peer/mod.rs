@@ -2125,12 +2125,10 @@ async fn open_decode_session_with(
     tip_rx: Option<broadcast::Receiver<rbitcoin_net::chain::TipEvent>>,
 ) -> DecodeSession {
     use rbitcoin_net::v2::open_v2;
-    use tokio::net::TcpListener;
 
     let live = outbound_test_peer(peers, port);
     let magic = Magic::from(Network::Regtest);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     let client_magic = magic;
     let client = tokio::spawn(async move {
         let stream = TcpStream::connect(addr).await.unwrap();
@@ -6595,15 +6593,14 @@ async fn paused_getdata_tail_is_served_before_the_next_getdata() {
 #[tokio::test(flavor = "current_thread")]
 async fn handshake_timeout_after_silence() {
     use std::net::SocketAddr;
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::TcpStream;
 
     assert_eq!(HANDSHAKE_TIMEOUT, Duration::from_secs(60));
     // The bound is `tokio::time::timeout`. Pause so the clock, not a sleep, is the wait.
     tokio::time::pause();
 
     async fn bind_pair() -> (TcpStream, TcpStream, SocketAddr, SocketAddr) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
         let client = TcpStream::connect(addr).await.unwrap();
         let (server, peer) = listener.accept().await.unwrap();
         (client, server, addr, peer)
@@ -7573,7 +7570,7 @@ fn snapshot_omits_peer_after_tcp_fin() {
     use bitcoin::p2p::message_network::VersionMessage;
     use bitcoin::p2p::ServiceFlags;
     use rbitcoin_net::peers::{PeerConnType, PeerHub};
-    use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+    use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream};
     use std::time::Duration;
 
     let hub = PeerHub::new();
@@ -7590,8 +7587,7 @@ fn snapshot_omits_peer_after_tcp_fin() {
         relay: true,
     };
     let peer = hub.register(addr, addr, &ver, true, PeerConnType::Inbound);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let la = listener.local_addr().unwrap();
+    let (listener, la) = rbitcoin_net::testutil::bind_std_loopback();
     let mut client = TcpStream::connect(la).unwrap();
     let (server, _) = listener.accept().unwrap();
     peer.attach_tcp_shutdown(server.try_clone().unwrap());

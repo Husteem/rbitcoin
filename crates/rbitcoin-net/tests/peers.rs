@@ -77,10 +77,7 @@ fn peer_service_sendcmpct_and_trying_log_helpers() {
 
 #[test]
 fn snapshot_hides_fin_completed_keeps_connecting() {
-    use std::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_std_loopback();
     let local = std::net::TcpStream::connect(addr).unwrap();
     let (far, _) = listener.accept().unwrap();
     drop(far);
@@ -337,12 +334,11 @@ fn net_totals_disconnected_sweep_and_two_threads() {
 #[test]
 fn disconnect_id_shuts_down_tcp_so_far_side_sees_eof() {
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+
     use std::time::{Duration, Instant};
 
     for disconnect_first in [false, true] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = rbitcoin_net::testutil::bind_std_loopback();
         let mut local = std::net::TcpStream::connect(addr).unwrap();
         let (mut far, _) = listener.accept().unwrap();
         far.set_read_timeout(Some(Duration::from_millis(200)))

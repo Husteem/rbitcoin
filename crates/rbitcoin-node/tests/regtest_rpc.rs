@@ -28,10 +28,8 @@ fn regtest_generate_one() {
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("rbitcoin-node-gen-{n}"));
     std::fs::create_dir_all(&dir).unwrap();
-    let hub = Arc::new(ChainHub::new(
+    let hub = Arc::new(rbitcoin_net::testutil::regtest_hub(
         Query::open_or_create_tiny(dir.join("store")).unwrap(),
-        ChainParams::regtest(),
-        Milestone::NONE,
     ));
     let hashes = generate_one(&hub);
     assert_eq!(hashes.len(), 1);

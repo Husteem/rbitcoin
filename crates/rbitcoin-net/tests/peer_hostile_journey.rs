@@ -2052,8 +2052,7 @@ async fn version_user_agent_cap_journey() {
     );
     wait_no_peers(Arc::clone(&node.peers)).await;
 
-    let fake_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let fake_addr = fake_listener.local_addr().unwrap();
+    let (fake_listener, fake_addr) = rbitcoin_net::testutil::bind_loopback().await;
     let fake_payload = raw_v2_version(&make_ver(
         fake_addr,
         ua_of(MAX_SUBVERSION_LENGTH + 1, 'e'),
