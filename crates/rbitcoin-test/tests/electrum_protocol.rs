@@ -255,23 +255,7 @@ async fn pin_silentpayments_1_6(stream: &mut TcpStream) {
     assert!(bad.get("error").is_some(), "{bad}");
 }
 
-/// One JSON line, read a byte at a time. A `BufReader` that lives for one
-/// call takes every line already in the socket and drops all but the first.
-async fn read_json_line<R: tokio::io::AsyncRead + Unpin>(stream: &mut R, label: &str) -> Value {
-    let mut line = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            match stream.read_u8().await? {
-                b'\n' => return Ok::<_, std::io::Error>(()),
-                b => line.push(b),
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("electrum {label}: read_line timed out"))
-    .unwrap_or_else(|e| panic!("electrum {label}: io {e}"));
-    serde_json::from_slice(&line).unwrap_or_else(|e| panic!("electrum {label}: {e}"))
-}
+use rbitcoin_test::electrum::{electrum_rpc as rpc, read_json_line, send_rpc};
 
 /// A subscribe answer and its notification can both be in the socket before
 /// the client reads. The second read must still return the second line.
@@ -291,18 +275,6 @@ async fn read_json_line_keeps_the_line_already_behind_it() {
         read_json_line(&mut client, "notification").await,
         json!({"method": "note"})
     );
-}
-
-async fn send_rpc(stream: &mut TcpStream, id: u64, method: &str, params: Value) {
-    let req = json!({"jsonrpc":"2.0","id": id, "method": method, "params": params});
-    let mut line = serde_json::to_string(&req).unwrap();
-    line.push('\n');
-    stream.write_all(line.as_bytes()).await.unwrap();
-}
-
-async fn rpc(stream: &mut TcpStream, id: u64, method: &str, params: Value) -> Value {
-    send_rpc(stream, id, method, params).await;
-    read_json_line(stream, &format!("rpc {method}")).await
 }
 
 fn dotted_at_least(version: &str, min: &[u64]) -> bool {
@@ -404,27 +376,7 @@ fn http_header_value(text: &str, name: &str) -> Option<String> {
         .map(|(_, v)| v.trim().to_string())
 }
 
-async fn http_get_raw(addr: SocketAddr, path: &str) -> (u16, String, String) {
-    let mut stream = TcpStream::connect(addr).await.expect("esplora connect");
-    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await.unwrap();
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    let status = text
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let body = text
-        .split("\r\n\r\n")
-        .nth(1)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    (status, text, body)
-}
+use rbitcoin_test::http::http_get_full as http_get_raw;
 
 async fn assert_esplora_asof_hides_later_spend(
     addr: SocketAddr,

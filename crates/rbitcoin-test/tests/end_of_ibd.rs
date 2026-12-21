@@ -29,9 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
-fn any_port() -> SocketAddr {
-    "127.0.0.1:0".parse().unwrap()
-}
+use rbitcoin_test::listeners::any_port;
 
 fn spend_to(prev: Txid, value: Amount, script: Vec<u8>) -> Transaction {
     Transaction {
@@ -161,14 +159,7 @@ fn spawn_run_p2p(cfg: NodeConfig) -> tokio::task::JoinHandle<Result<(), rbitcoin
     })
 }
 
-async fn jsonrpc(addr: SocketAddr, method: &str, params: Value) -> Value {
-    rbitcoin_test::jsonrpc::jsonrpc(addr, method, params).await
-}
-
-/// `Err` only when the TCP connect fails, so a poll can retry it.
-async fn try_jsonrpc(addr: SocketAddr, method: &str, params: Value) -> std::io::Result<Value> {
-    rbitcoin_test::jsonrpc::try_jsonrpc(addr, method, params).await
-}
+use rbitcoin_test::jsonrpc::{jsonrpc, try_jsonrpc};
 
 async fn read_history_txids(
     electrum: SocketAddr,
