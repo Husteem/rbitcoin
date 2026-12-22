@@ -1587,7 +1587,7 @@ pub fn resolve_address_sh(addr_s: &str, network: Network) -> Result<[u8; 32], ()
 /// `:2175-2180`). The network check is Bitcoin Core's: a `tb1` address is
 /// refused on regtest, where mempool/electrs accepts any test network.
 #[allow(clippy::result_large_err)] // axum Response, same as the other handlers
-pub fn address_sh_or_400(addr_s: &str, network: Network) -> Result<[u8; 32], Response> {
+fn address_sh_or_400(addr_s: &str, network: Network) -> Result<[u8; 32], Response> {
     let Ok(addr) = Address::from_str(addr_s) else {
         return Err(bad_request("Invalid Bitcoin address"));
     };

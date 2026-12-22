@@ -1574,6 +1574,11 @@ async fn malformed_and_unknown_segments_answer_as_electrs() {
         cases.push(expect(format!("/scripthash/zz{suffix}"), 400, "Invalid hex string"));
         cases.push(expect(format!("/scripthash/abc{suffix}"), 400, "Invalid hex string"));
         cases.push(expect(format!("/scripthash/abcd{suffix}"), 400, "Invalid scripthash"));
+        cases.push(expect(
+            format!("/scripthash/0x{}{suffix}", "cd".repeat(32)),
+            400,
+            "Invalid hex string",
+        ));
     }
     let short = "ab".repeat(31);
     let prefixed = format!("0x{}", "ab".repeat(32));

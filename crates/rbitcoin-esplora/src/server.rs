@@ -2130,24 +2130,24 @@ pub const STALE_RETRY_AFTER_SECS: &str = "1";
 
 /// 400 with a plain-text body, as mempool/electrs `e55bd2a` answers an
 /// `HttpError::from(String)` (`src/rest.rs:2153-2157`).
-pub fn bad_request(msg: &'static str) -> Response {
+pub(crate) fn bad_request(msg: &'static str) -> Response {
     (StatusCode::BAD_REQUEST, msg).into_response()
 }
 
 /// 404 `Transaction not found`, mempool/electrs `e55bd2a`'s answer for a
 /// txid it does not have (`src/rest.rs:1375`, `:1419`, `:1493`).
-pub fn tx_not_found() -> Response {
+pub(crate) fn tx_not_found() -> Response {
     (StatusCode::NOT_FOUND, "Transaction not found").into_response()
 }
 
 /// 404 `Block not found`, mempool/electrs `e55bd2a`'s answer for a block
 /// hash it does not have (`src/rest.rs:837-916`).
-pub fn block_not_found() -> Response {
+pub(crate) fn block_not_found() -> Response {
     (StatusCode::NOT_FOUND, "Block not found").into_response()
 }
 
 /// [`store_err`], with a missing row answered as [`tx_not_found`].
-pub fn tx_store_err(e: rbitcoin_query::QueryError) -> Response {
+pub(crate) fn tx_store_err(e: rbitcoin_query::QueryError) -> Response {
     match e {
         StoreError::NotFound => tx_not_found(),
         e => store_err(e),
@@ -2157,7 +2157,7 @@ pub fn tx_store_err(e: rbitcoin_query::QueryError) -> Response {
 /// 404 `Transaction not found or is unconfirmed`, mempool/electrs
 /// `e55bd2a`'s answer on `/merkle-proof` and `/merkleblock-proof`
 /// (`src/rest.rs:1445`, `:1461`).
-pub fn tx_unconfirmed_not_found() -> Response {
+pub(crate) fn tx_unconfirmed_not_found() -> Response {
     (
         StatusCode::NOT_FOUND,
         "Transaction not found or is unconfirmed",
@@ -2166,7 +2166,7 @@ pub fn tx_unconfirmed_not_found() -> Response {
 }
 
 /// [`store_err`], with a missing row answered as [`tx_unconfirmed_not_found`].
-pub fn tx_unconfirmed_store_err(e: rbitcoin_query::QueryError) -> Response {
+pub(crate) fn tx_unconfirmed_store_err(e: rbitcoin_query::QueryError) -> Response {
     match e {
         StoreError::NotFound => tx_unconfirmed_not_found(),
         e => store_err(e),
@@ -2174,7 +2174,7 @@ pub fn tx_unconfirmed_store_err(e: rbitcoin_query::QueryError) -> Response {
 }
 
 /// [`store_err`], with a missing row answered as [`block_not_found`].
-pub fn block_store_err(e: rbitcoin_query::QueryError) -> Response {
+pub(crate) fn block_store_err(e: rbitcoin_query::QueryError) -> Response {
     match e {
         StoreError::NotFound => block_not_found(),
         e => store_err(e),
@@ -2187,14 +2187,14 @@ pub fn block_store_err(e: rbitcoin_query::QueryError) -> Response {
 /// mempool/electrs `e55bd2a` `src/rest.rs:2170-2174`). A `0x` prefix is
 /// refused as mempool/electrs refuses it.
 #[allow(clippy::result_large_err)] // axum Response, same as the other handlers
-pub fn hash_or_400(s: &str) -> Result<[u8; 32], Response> {
+pub(crate) fn hash_or_400(s: &str) -> Result<[u8; 32], Response> {
     parse_path_hash32(s).map_err(|()| bad_request("Invalid hex hash"))
 }
 
 /// [`parse_hash32`] for a path segment, cursors included: a `0x` prefix is
 /// refused, as mempool/electrs refuses it.
 #[allow(clippy::result_unit_err)] // the caller picks the status and text
-pub fn parse_path_hash32(s: &str) -> Result<[u8; 32], ()> {
+pub(crate) fn parse_path_hash32(s: &str) -> Result<[u8; 32], ()> {
     if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(());
     }
@@ -2203,7 +2203,8 @@ pub fn parse_path_hash32(s: &str) -> Result<[u8; 32], ()> {
 
 /// [`parse_scripthash`] for a path segment: a `0x` prefix is refused.
 #[allow(clippy::result_unit_err)] // the caller picks the status and text
-pub fn parse_path_scripthash(s: &str) -> Result<[u8; 32], ()> {
+#[cfg(unix)]
+pub(crate) fn parse_path_scripthash(s: &str) -> Result<[u8; 32], ()> {
     if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(());
     }
@@ -2215,7 +2216,7 @@ pub fn parse_path_scripthash(s: &str) -> Result<[u8; 32], ()> {
 /// not 32 bytes (mempool/electrs `e55bd2a` `parse_scripthash`,
 /// `src/rest.rs:2126-2133`, and `From<FromHexError>`, `:2164-2169`).
 #[allow(clippy::result_large_err)] // axum Response, same as the other handlers
-pub fn scripthash_or_400(s: &str) -> Result<[u8; 32], Response> {
+pub(crate) fn scripthash_or_400(s: &str) -> Result<[u8; 32], Response> {
     if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(bad_request("Invalid hex string"));
     }

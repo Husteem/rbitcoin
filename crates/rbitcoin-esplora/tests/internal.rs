@@ -1112,8 +1112,9 @@ async fn capped_but_internal(
 }
 
 /// Capability probe: an unused scripthash is a light 200 of zeros here and
-/// 404 on a node without the route. A malformed one is 404 like the public route.
-async fn internal_route_probe(sock: &std::path::Path) {
+/// 404 on a node without the route. A malformed one is 404, and so is the
+/// `0x` form of a hash the route answers; the mempool cursor is 400.
+async fn internal_route_probe(sock: &std::path::Path, q: &Query) {
     let zeros = "00".repeat(32);
     let (st, body) = http_get_unix(sock, &format!("/internal/scripthash/{zeros}")).await;
     assert_eq!(st, 200, "{body}");
@@ -1123,6 +1124,22 @@ async fn internal_route_probe(sock: &std::path::Path) {
         let (st, body) = http_get_unix(sock, bad).await;
         assert_eq!((st, body.as_str()), (404, "Not Found"), "{bad}");
     }
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let hash = rbitcoin_primitives::display_hash_hex(view.hash);
+    for (route, id, suffix) in [
+        ("scripthash", &zeros, ""),
+        ("scripthash", &zeros, "/history"),
+        ("block", &hash, "/txs"),
+    ] {
+        let (st, body) = http_get_unix(sock, &format!("/internal/{route}/{id}{suffix}")).await;
+        assert_eq!(st, 200, "/internal/{route}/{id}{suffix}: {body}");
+        let bad = format!("/internal/{route}/0x{id}{suffix}");
+        let (st, body) = http_get_unix(sock, &bad).await;
+        assert_eq!((st, body.as_str()), (404, "Not Found"), "{bad}");
+    }
+    let bad = format!("/internal/mempool/txs/0x{zeros}");
+    let (st, body) = http_get_unix(sock, &bad).await;
+    assert_eq!((st, body.as_str()), (400, "unparseable txid"), "{bad}");
 }
 
 /// An error after some rows, or a channel that closes before the closing
@@ -1303,7 +1320,7 @@ async fn internal_totals_lift_the_cap(sock: &std::path::Path, pad: &Pad) {
     let at50: Value = serde_json::from_str(&uncapped[3].1).unwrap();
     assert_eq!(at50["chain_stats"]["tx_count"], 0, "{at50}");
 
-    internal_route_probe(sock).await;
+    internal_route_probe(sock, q).await;
     internal_totals_take_heavy_turns(q, sock, &h51, &asof50).await;
     internal_history_lifts_the_cap(sock, tcp.local_addr, pad, &p2wsh).await;
     q.set_max_sh_creates(0);
