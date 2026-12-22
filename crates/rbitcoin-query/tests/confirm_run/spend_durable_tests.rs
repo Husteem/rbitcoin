@@ -1089,7 +1089,7 @@ fn open_drops_a_delta_spend_above_the_recovered_tip() {
     );
     q.store()
         .confirmed
-        .disconnect_tip(&rbitcoin_store::ClassCWrite::for_test(), Height(h_spend))
+        .disconnect_tip(&rbitcoin_store::ClassCWrite::new(), Height(h_spend))
         .unwrap();
     q.store().flush_confirmed_only().unwrap();
     let store = q.store().path().to_path_buf();
@@ -1122,7 +1122,7 @@ fn open_drops_delta_spends_when_no_block_is_left() {
     for h in (0..=h_spend).rev() {
         q.store()
             .confirmed
-            .disconnect_tip(&rbitcoin_store::ClassCWrite::for_test(), Height(h))
+            .disconnect_tip(&rbitcoin_store::ClassCWrite::new(), Height(h))
             .unwrap();
     }
     q.store().flush_confirmed_only().unwrap();

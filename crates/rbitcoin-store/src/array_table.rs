@@ -138,13 +138,6 @@ impl ClassCWrite {
     pub fn new() -> Self {
         Self(PhantomData)
     }
-
-    /// Same as [`Self::new`]. Tests are not the confirm-write thread.
-    #[cfg(feature = "testutil")]
-    #[doc(hidden)]
-    pub fn for_test() -> Self {
-        Self::new()
-    }
 }
 
 #[doc(hidden)]

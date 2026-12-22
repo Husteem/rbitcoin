@@ -2212,7 +2212,7 @@ fn uncover_parent_fence(hub: &ChainHub) {
     store
         .header_txs
         .put_range(
-            &rbitcoin_store::ClassCWrite::for_test(),
+            &rbitcoin_store::ClassCWrite::new(),
             header_fk,
             rbitcoin_primitives::Fk(first),
             1,

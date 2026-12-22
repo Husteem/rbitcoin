@@ -355,10 +355,10 @@ fn coinbase_fk_at_heights_matches_first_tx() {
     let fks = [cb_fks[0], non_fks[0]];
     assert_eq!(fks.len(), 2);
     s.header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), hfk, fks[0], 2)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), hfk, fks[0], 2)
         .unwrap();
     s.confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), hfk)
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(0), hfk)
         .unwrap();
     s.rebuild_height_fence().unwrap();
 
@@ -566,21 +566,21 @@ fn store_create_open_archive_spend_and_meta_errors() {
     // Class C: confirm spenders + heights. Body list must include spend_fk
     // (membership is part of is_confirmed_strong).
     s.confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), hfk)
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(0), hfk)
         .unwrap();
     // Contiguous body covering create..spend (sequential put order).
     let body_first = create_fk.0.min(spend_fk.0);
     let body_last = create_fk.0.max(spend_fk.0);
     s.header_txs
         .put_range(
-            &rbitcoin_store::ClassCWrite::for_test(),
+            &rbitcoin_store::ClassCWrite::new(),
             hfk,
             Fk(body_first),
             (body_last - body_first + 1) as u32,
         )
         .unwrap();
     s.strong_tx
-        .set_strong(&rbitcoin_store::ClassCWrite::for_test(), spend_fk, hfk)
+        .set_strong(&rbitcoin_store::ClassCWrite::new(), spend_fk, hfk)
         .unwrap();
     s.rebuild_height_fence().unwrap();
     assert!(s.is_confirmed_strong(spend_fk).unwrap());
@@ -626,7 +626,7 @@ fn store_create_open_archive_spend_and_meta_errors() {
 
     // repair: strong not on the fence
     s.strong_tx
-        .set_strong(&rbitcoin_store::ClassCWrite::for_test(), spend2_fk, hfk)
+        .set_strong(&rbitcoin_store::ClassCWrite::new(), spend2_fk, hfk)
         .unwrap();
     let cleared = s.repair_class_c_above_tip().unwrap();
     assert!(cleared >= 1);
@@ -1356,13 +1356,13 @@ fn class_c_barrier_pre_tip_only_does_not_advance_tip() {
         let s = Store::create_tiny(&dir).unwrap();
         // Genesis tip: height 0 → header fk 1, one strong tx.
         s.confirmed
-            .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), Fk(1))
+            .set(&rbitcoin_store::ClassCWrite::new(), Height(0), Fk(1))
             .unwrap();
         s.header_txs
-            .put_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), Fk(1), 1)
+            .put_range(&rbitcoin_store::ClassCWrite::new(), Fk(1), Fk(1), 1)
             .unwrap();
         s.strong_tx
-            .set_strong(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), Fk(1))
+            .set_strong(&rbitcoin_store::ClassCWrite::new(), Fk(1), Fk(1))
             .unwrap();
         s.rebuild_height_fence().unwrap();
         s.flush_class_c_tip().unwrap();
@@ -1370,13 +1370,13 @@ fn class_c_barrier_pre_tip_only_does_not_advance_tip() {
 
         // In-RAM tip extension (height 1) + strong for new txs — no full barrier.
         s.strong_tx
-            .set_strong_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(2), 3, Fk(2))
+            .set_strong_range(&rbitcoin_store::ClassCWrite::new(), Fk(2), 3, Fk(2))
             .unwrap();
         s.header_txs
-            .put_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(2), Fk(2), 3)
+            .put_range(&rbitcoin_store::ClassCWrite::new(), Fk(2), Fk(2), 3)
             .unwrap();
         s.confirmed
-            .set(&rbitcoin_store::ClassCWrite::for_test(), Height(1), Fk(2))
+            .set(&rbitcoin_store::ClassCWrite::new(), Height(1), Fk(2))
             .unwrap();
         // Mid-barrier: strong/height durable, confirmed still unflushed.
         s.flush_class_c_pre_tip().unwrap();
@@ -1403,7 +1403,7 @@ fn class_c_barrier_pre_tip_only_does_not_advance_tip() {
 }
 
 fn seed_class_c_tip(s: &Store, height: u32, header_fk: Fk, first_tx: Fk, count: u32, strong: bool) {
-    let w = rbitcoin_store::ClassCWrite::for_test();
+    let w = rbitcoin_store::ClassCWrite::new();
     s.confirmed.set(&w, Height(height), header_fk).unwrap();
     s.header_txs
         .put_range(&w, header_fk, first_tx, count)
@@ -1418,7 +1418,7 @@ fn seed_class_c_tip(s: &Store, height: u32, header_fk: Fk, first_tx: Fk, count: 
 /// Connect barrier, pending-head TipOnly lookup, fence lag, and missing `header_txs` refusal.
 #[test]
 fn class_c_connect_barrier_fence_and_pending_tip() {
-    let w = rbitcoin_store::ClassCWrite::for_test();
+    let w = rbitcoin_store::ClassCWrite::new();
 
     // Full barrier: tip + strong both durable; reopen matches.
     let dir = tmp();
@@ -1647,7 +1647,7 @@ fn tiponly_same_page_foreigner_records_probe_diag() {
 }
 
 fn check_class_c_disconnect_cases() {
-    let w = rbitcoin_store::ClassCWrite::for_test();
+    let w = rbitcoin_store::ClassCWrite::new();
 
     // Kill after tip shrink, before unstrong, is repairable.
     let dir = tmp();
@@ -1702,7 +1702,7 @@ fn check_class_c_disconnect_cases() {
 #[test]
 fn class_c_disconnect_and_orphan_repair_contracts() {
     check_class_c_disconnect_cases();
-    let w = rbitcoin_store::ClassCWrite::for_test();
+    let w = rbitcoin_store::ClassCWrite::new();
 
     // Orphan at tip height is not confirmed-strong and is repairable.
     let dir = tmp();
@@ -1874,10 +1874,10 @@ fn resolve_txid_prefers_connected_over_newer_unconnected() {
     assert_eq!(s.get_fk_by_txid(&txid).unwrap(), Some(new));
     assert_eq!(s.get_fk_by_txid_tip(&txid).unwrap(), None);
     s.header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), old, 1)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), Fk(1), old, 1)
         .unwrap();
     s.confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), Fk(1))
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(0), Fk(1))
         .unwrap();
     s.rebuild_height_fence().unwrap();
     assert_eq!(
@@ -1921,13 +1921,13 @@ fn resolve_txid_prefers_connected_over_newer_unconnected() {
         )
         .unwrap()[0];
     s.header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(2), spender, 1)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), Fk(2), spender, 1)
         .unwrap();
     s.confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(1), Fk(2))
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(1), Fk(2))
         .unwrap();
     s.strong_tx
-        .set_strong(&rbitcoin_store::ClassCWrite::for_test(), spender, Fk(2))
+        .set_strong(&rbitcoin_store::ClassCWrite::new(), spender, Fk(2))
         .unwrap();
     s.rebuild_height_fence().unwrap();
     s.put_spend_create(old, 0, spender, 0).unwrap();
@@ -2036,10 +2036,10 @@ fn tip_then_any_connected_in_cold_beats_unconnected_hot() {
     );
 
     s.header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), old, 1)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), Fk(1), old, 1)
         .unwrap();
     s.confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), Fk(1))
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(0), Fk(1))
         .unwrap();
     s.rebuild_height_fence().unwrap();
 
@@ -2105,7 +2105,7 @@ fn tip_then_any_connected_in_cold_beats_unconnected_hot() {
 
     // Connect all three rows. A hit in either the open tail or the newer
     // sealed segment must skip the oldest pack, which is unreadable.
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     s.header_txs.put_range(&write, Fk(2), sealed, 1).unwrap();
     s.header_txs.put_range(&write, Fk(3), new, 1).unwrap();
     s.confirmed
@@ -2190,20 +2190,20 @@ fn create_does_not_write_tx_height_and_fence_has_reorg_holes() {
         "live create must not write tx_height.body"
     );
     s.header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), Fk(1), 2)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), Fk(1), Fk(1), 2)
         .unwrap();
     s.confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), Fk(1))
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(0), Fk(1))
         .unwrap();
     // Discarded block used fks 3..=5 under header 2 (not confirmed).
     s.header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(2), Fk(3), 3)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), Fk(2), Fk(3), 3)
         .unwrap();
     s.header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(3), Fk(6), 2)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), Fk(3), Fk(6), 2)
         .unwrap();
     s.confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(1), Fk(3))
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(1), Fk(3))
         .unwrap();
     s.rebuild_height_fence().unwrap();
     assert_eq!(s.tx_height_get(Fk(1)).unwrap(), Some(0));
@@ -2854,7 +2854,7 @@ fn store_fence_and_seqsigwit_cells() {
     };
     let hfk = s.put_header(&hdr).unwrap();
     s.header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), hfk, fks[0], 2)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), hfk, fks[0], 2)
         .unwrap();
     s.height_fence_extend(Height(0), hfk).unwrap();
     assert_eq!(s.height_fence_run_count(), 1);
@@ -2884,7 +2884,7 @@ fn shutdown_flush_and_tip_trim_release_slab_prealloc() {
         weight: 0,
     };
     let hfk = s.put_header(&hdr).unwrap();
-    let w = rbitcoin_store::ClassCWrite::for_test();
+    let w = rbitcoin_store::ClassCWrite::new();
     s.header_txs.put_range(&w, hfk, fks[0], 1).unwrap();
     s.confirmed.set(&w, Height(0), hfk).unwrap();
     s.strong_tx.set_strong(&w, fks[0], hfk).unwrap();
@@ -3038,7 +3038,7 @@ fn trim_prealloc_serializes_with_concurrent_txstat_overflow_stamps() {
         weight: 0,
     };
     let hfk = s.put_header(&hdr).unwrap();
-    let w = rbitcoin_store::ClassCWrite::for_test();
+    let w = rbitcoin_store::ClassCWrite::new();
     s.header_txs
         .put_range(&w, hfk, fks[0], n_tx as u32)
         .unwrap();

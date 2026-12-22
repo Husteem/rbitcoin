@@ -495,11 +495,11 @@ fn plant_coinbase_with_outputs(
         .unwrap()[0];
     q.store()
         .header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), fk, 1)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), Fk(1), fk, 1)
         .unwrap();
     q.store()
         .confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), Fk(1))
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(0), Fk(1))
         .unwrap();
     q.store().rebuild_height_fence().unwrap();
     (path, q, first, fk)
@@ -522,7 +522,7 @@ fn plant_bip34_ancestor(q: &rbitcoin_query::Query, hash: [u8; 32]) {
         .collect();
     q.store()
         .confirmed
-        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &pairs)
+        .set_many(&rbitcoin_store::ClassCWrite::new(), &pairs)
         .unwrap();
     q.clear_bip34_ancestor();
 }
@@ -1298,15 +1298,15 @@ fn check_assemble_pending_creates_and_same_height_meta() {
     let store = query.store();
     store
         .confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), Fk(1))
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(0), Fk(1))
         .unwrap();
     store
         .header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), Fk(1), 1)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), Fk(1), Fk(1), 1)
         .unwrap();
     store
         .strong_tx
-        .set_strong(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), Fk(1))
+        .set_strong(&rbitcoin_store::ClassCWrite::new(), Fk(1), Fk(1))
         .unwrap();
     store.rebuild_height_fence().unwrap();
     let mut scratch = StructuralScratch::default();
@@ -2324,16 +2324,16 @@ fn plant_confirmed_spend(
         .unwrap()[0];
     q.store()
         .header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(2), spender, 1)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), Fk(2), spender, 1)
         .unwrap();
     q.store()
         .confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(1), Fk(2))
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(1), Fk(2))
         .unwrap();
     q.store().rebuild_height_fence().unwrap();
     q.store()
         .strong_tx
-        .set_strong(&rbitcoin_store::ClassCWrite::for_test(), spender, Fk(2))
+        .set_strong(&rbitcoin_store::ClassCWrite::new(), spender, Fk(2))
         .unwrap();
     q.store()
         .put_spend_create(create_fk, 0, spender, 0)

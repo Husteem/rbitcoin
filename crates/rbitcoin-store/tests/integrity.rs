@@ -19,7 +19,7 @@ fn int_store_w() -> (
     rbitcoin_store::ClassCWrite,
 ) {
     let (dir, s) = int_store();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     (dir, s, write)
 }
 
@@ -117,7 +117,7 @@ fn clean_header_chain_revalidate_no_shrink() {
         let fk = s.put_header(&rec).unwrap();
         prev = fk;
         s.confirmed
-            .set(&rbitcoin_store::ClassCWrite::for_test(), Height(h), fk)
+            .set(&rbitcoin_store::ClassCWrite::new(), Height(h), fk)
             .unwrap();
     }
     s.flush_class_c_tip().unwrap();
@@ -150,21 +150,21 @@ fn poison_prev_edge_shrinks_tip() {
     let g = hdr(Fk::NULL, [0u8; 32], 0);
     let g_fk = s.put_header(&g).unwrap();
     s.confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), g_fk)
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(0), g_fk)
         .unwrap();
     let a = hdr(g_fk, g.hash, 1);
     let a_fk = s.put_header(&a).unwrap();
     s.confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(1), a_fk)
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(1), a_fk)
         .unwrap();
     let b = hdr(a_fk, a.hash, 2);
     let b_fk = s.put_header(&b).unwrap();
     s.confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(2), b_fk)
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(2), b_fk)
         .unwrap();
     // Steal tip height 2 to point at G (false conf edge).
     s.confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(2), g_fk)
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(2), g_fk)
         .unwrap();
     s.flush_class_c_tip().unwrap();
     rbitcoin_store::spend_durable::SpendDurable::new(5, 5)
@@ -189,7 +189,7 @@ fn poison_prev_edge_shrinks_tip() {
 
 #[test]
 fn tip_seal_roundtrip_unsealed_clamp_and_hash_mismatch() {
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
 
     // Roundtrip keeps all fields.
     let d1 = tmp("integrity");
@@ -260,13 +260,13 @@ fn merkle_mismatch_clears_body_and_shrinks() {
     let g = hdr(Fk::NULL, [0u8; 32], 0);
     let g_fk = s.put_header(&g).unwrap();
     s.confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), g_fk)
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(0), g_fk)
         .unwrap();
     let tx_fk = put_coinbase(&s, 9);
     let txid = s.txs.body_txid(tx_fk).unwrap();
     // Header merkle is salt-based, not txid → S3 fail.
     s.header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), g_fk, tx_fk, 1)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), g_fk, tx_fk, 1)
         .unwrap();
     // Ensure genesis hash still consistent with its merkle field (no rewrite).
     let _ = txid;
@@ -301,7 +301,7 @@ fn open_restores_strong_bits_from_fence() {
     let first_tx;
     {
         let s = Store::create_tiny(&dir).unwrap();
-        let write = rbitcoin_store::ClassCWrite::for_test();
+        let write = rbitcoin_store::ClassCWrite::new();
         let mut parent_hash = [0u8; 32];
         let mut prev = Fk::NULL;
         let mut txs = Vec::new();
@@ -349,7 +349,7 @@ fn trailing_null_confirmed_slots_trimmed_in_one_open() {
         let fk = s.put_header(&rec).unwrap();
         prev = fk;
         s.confirmed
-            .set(&rbitcoin_store::ClassCWrite::for_test(), Height(h), fk)
+            .set(&rbitcoin_store::ClassCWrite::new(), Height(h), fk)
             .unwrap();
     }
     s.headers.flush().unwrap();
@@ -465,7 +465,7 @@ fn seal_clamp_to_a_different_block_at_the_sealed_height_drops_it() {
 /// flushed, with the spend marker three below the tip.
 fn sealed_chain_with_hole(dir: &std::path::Path, len: u32, holes: &[u32]) {
     let s = Store::create_tiny(dir).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     let mut parent_hash = [0u8; 32];
     let mut prev = Fk::NULL;
     for h in 0..len {
@@ -533,7 +533,7 @@ fn revalidate_empty_zero_window_clean_report_and_body_clear_persist() {
             .is_clean()
     );
 
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     let (_dir, s) = int_store();
     let r = s.revalidate_tip_window_n(6).unwrap();
     assert!(!r.tip_shrunk && r.tip_after.is_none() && s.confirmed.tip_height().is_none());
@@ -573,7 +573,7 @@ fn genesis_nonzero_prev_fk_and_header_txs_oob_shrink() {
     let g = hdr(dummy_fk, dummy.hash, 0);
     let g_fk = s.put_header(&g).unwrap();
     s.confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), g_fk)
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(0), g_fk)
         .unwrap();
     s.flush_class_c_tip().unwrap();
     s.headers.flush().unwrap();
@@ -585,15 +585,10 @@ fn genesis_nonzero_prev_fk_and_header_txs_oob_shrink() {
     let g = hdr(Fk::NULL, [0u8; 32], 0);
     let g_fk = s.put_header(&g).unwrap();
     s.confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), g_fk)
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(0), g_fk)
         .unwrap();
     s.header_txs
-        .put_range(
-            &rbitcoin_store::ClassCWrite::for_test(),
-            g_fk,
-            Fk(1_000_000),
-            1,
-        )
+        .put_range(&rbitcoin_store::ClassCWrite::new(), g_fk, Fk(1_000_000), 1)
         .unwrap();
     s.flush_class_c_tip().unwrap();
     s.headers.flush().unwrap();
@@ -610,7 +605,7 @@ fn genesis_nonzero_prev_fk_and_header_txs_oob_shrink() {
 fn revalidate_window_bounds_checkblocks_zero_and_spend_marker_widening() {
     let build_poisoned = |dir: &std::path::Path, poison_h: u32, marker: Option<u32>| -> Store {
         let s = Store::create_tiny(dir).unwrap();
-        let write = rbitcoin_store::ClassCWrite::for_test();
+        let write = rbitcoin_store::ClassCWrite::new();
         let (mut parent_hash, mut prev, mut genesis_fk) = ([0u8; 32], Fk::NULL, Fk::NULL);
         for h in 0u32..10 {
             let rec = hdr(prev, parent_hash, h as u8);
@@ -878,7 +873,7 @@ fn failed_header_writes_stop_class_a_across_stems() {
 fn spend_commit_does_not_name_an_unfinished_append() {
     let dir = tmp("integrity");
     let s = std::sync::Arc::new(Store::create_tiny(&dir).unwrap());
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     let (genesis, _) = connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
     s.height_fence_extend(Height(0), genesis).unwrap();
     assert_eq!(s.flush_class_c_tip().unwrap(), Some(Height(0)));
@@ -1026,7 +1021,7 @@ fn shorten_creates(s: &Store, n: u64) {
 /// tip shrink itself did not land.
 #[test]
 fn cleared_tail_and_anchor_ranges_drop_tip_on_reopen() {
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     for clear_genesis in [false, true] {
         let (dir, s) = int_store();
         let (genesis, parent) = connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
