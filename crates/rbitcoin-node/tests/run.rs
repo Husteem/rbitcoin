@@ -415,19 +415,19 @@ fn deferred_wallet_cfg(dir: &Path, shindex: bool) -> NodeConfig {
     cfg
 }
 
-async fn electrum_call(stream: &mut tokio::net::TcpStream, req: &str) -> serde_json::Value {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+async fn electrum_call(
+    reader: &mut tokio::io::BufReader<tokio::net::TcpStream>,
+    req: &str,
+) -> serde_json::Value {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-    stream.write_all(req.as_bytes()).await.unwrap();
-    stream.write_all(b"\n").await.unwrap();
+    reader.get_mut().write_all(req.as_bytes()).await.unwrap();
+    reader.get_mut().write_all(b"\n").await.unwrap();
     let mut line = String::new();
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        BufReader::new(stream).read_line(&mut line),
-    )
-    .await
-    .expect("electrum reply timed out")
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+        .await
+        .expect("electrum reply timed out")
+        .unwrap();
     serde_json::from_str(&line).unwrap()
 }
 
@@ -2411,8 +2411,8 @@ async fn max_run_deadline_wakes_without_the_perf_tick() {
 }
 
 /// Paused-clock `await_seed_book` journeys: proxy seed wait ignores a
-/// self-announce and ends on a learned reply or shutdown, while seed node
-/// retry continues even when another addr-fetch session is live.
+/// self-announce and ends on a learned reply, shutdown, or deadline, while seed
+/// node retry continues even when another addr-fetch session is live.
 #[tokio::test(start_paused = true)]
 async fn await_seed_book_reply_retry_shutdown_and_deadline() {
     use std::sync::atomic::AtomicU64;
@@ -3840,10 +3840,12 @@ async fn run_p2p_defers_wallet_listeners_until_tip_meets_min_chain_work() {
             wait_published_listener(dir.path(), "electrum", Duration::from_secs(15)).await;
         let esplora = wait_published_listener(dir.path(), "esplora", Duration::from_secs(15)).await;
 
-        let mut el = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(electrum))
-            .await
-            .expect("electrum connect timed out")
-            .unwrap();
+        let mut el = tokio::io::BufReader::new(
+            tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(electrum))
+                .await
+                .expect("electrum connect timed out")
+                .unwrap(),
+        );
         let el_reply = electrum_call(
             &mut el,
             r#"{"id":1,"method":"server.version","params":["wallet-gate","1.4"]}"#,

@@ -1907,11 +1907,11 @@ fn check_regtest_pow_bip94_and_version(dir: &Path) {
         "--network=mainnet",
         "--network=testnet4",
     ] {
-        assert!(ready(&[network, "--test=bip94"])
+        let err = ready(&[network, "--test=bip94"])
             .chain_params()
             .unwrap_err()
-            .to_string()
-            .contains("regtest only"));
+            .to_string();
+        assert!(err.contains("regtest only"), "{network}: {err}");
     }
     assert_cli_exit2(&["--network=regtest", "--test=addrman"]);
     assert_kv_err(&mut NodeConfig::default(), &[("test", "addrman", "bip94")]);
@@ -1954,7 +1954,8 @@ fn check_regtest_retarget_bounds(dir: &Path) {
         argv.extend_from_slice(args);
         let params = ready(&argv).chain_params().unwrap();
         assert!(params.regtest_retarget.is_some());
-        assert!(!params.no_pow_retargeting() && !params.allow_min_difficulty_blocks());
+        assert!(!params.no_pow_retargeting());
+        assert!(!params.allow_min_difficulty_blocks());
         assert_eq!(params.btc.pow_target_spacing, spacing);
         assert_eq!(params.difficulty_adjustment_interval(), interval);
     }
