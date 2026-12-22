@@ -60,9 +60,10 @@ libc = "0.2"
 name = "suite"
 path = "tests/suite.rs"
 
+# Own tiny binary so Windows ci-os-smoke skips compiling the full net suite.
 [[test]]
-name = "finish_join"
-path = "tests/finish_join.rs"
+name = "listen"
+path = "tests/listen.rs"
 
 [[test]]
 name = "listener_fd"
@@ -71,10 +72,6 @@ path = "tests/listener_fd.rs"
 [[test]]
 name = "sh_rebuild_read_errors"
 path = "tests/sh_rebuild_read_errors.rs"
-
-[[test]]
-name = "source_cap"
-path = "tests/source_cap.rs"
 
 [lints]
 workspace = true
