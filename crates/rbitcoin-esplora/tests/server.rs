@@ -46,195 +46,6 @@ async fn wait_until(msg: &str, mut pred: impl FnMut() -> bool) {
     }
 }
 
-/// A client that stops reading a response cannot hold the connection. The
-/// write deadline cancels the response once it makes no progress. A duplex
-/// stream with a small buffer stalls the write without a large body.
-#[tokio::test]
-async fn stalled_response_write_is_cancelled() {
-    let (server, mut client) = tokio::io::duplex(64);
-    client
-        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
-    let app = Router::new().route("/", get(|| async { "ok" }));
-    let task = tokio::spawn(serve_http_connection(
-        server,
-        app,
-        Duration::from_secs(30),
-        Duration::from_millis(50),
-        1 << 20,
-    ));
-    let joined = tokio::time::timeout(Duration::from_secs(2), task).await;
-    assert!(
-        joined.is_ok(),
-        "a response write that made no progress held the connection"
-    );
-}
-
-async fn spawn_duplex_http(
-    buf_cap: usize,
-    body_len: usize,
-    stall: Duration,
-    min_drain_rate: u64,
-) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
-    let (server, client) = tokio::io::duplex(buf_cap);
-    let app = Router::new().route("/", get(move || async move { vec![0u8; body_len] }));
-    let task = tokio::spawn(async move {
-        let _ = serve_http_connection(server, app, Duration::from_secs(30), stall, min_drain_rate)
-            .await;
-    });
-    (client, task)
-}
-
-/// Response write budget behavior under paused Tokio timers: deadline resets
-/// after write progress, trickle below `min_drain_rate` is cut while a lower
-/// floor survives, and keep-alive restarts the stall budget on each response.
-#[tokio::test(start_paused = true)]
-async fn response_write_reset_trickle_and_keep_alive() {
-    // 1. Stall followed by reading resets the write deadline.
-    const RESET_BODY: usize = 64 * 1024;
-    let (mut client, server_task) =
-        spawn_duplex_http(128, RESET_BODY, Duration::from_millis(500), 16 * 1024).await;
-    client
-        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
-    let reader = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let mut total = 0usize;
-        let mut buf = [0u8; 1024];
-        loop {
-            match client.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    total += n;
-                    if total > RESET_BODY {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            }
-        }
-        total
-    });
-    let total = tokio::time::timeout(Duration::from_secs(5), reader)
-        .await
-        .expect("reader")
-        .expect("read task");
-    assert!(
-        tokio::time::timeout(Duration::from_secs(5), server_task)
-            .await
-            .is_ok(),
-        "a write that made progress still hit the first stall's deadline"
-    );
-    assert!(
-        total > RESET_BODY,
-        "the response was cut after a stall: {total} bytes"
-    );
-
-    // 2. Reader draining below `min_drain_rate` is cut; slower floor survives.
-    const TRICKLE_BODY: usize = 16 * 1024;
-    async fn run_trickle(min_drain_rate: u64, reader_timeout_secs: u64) -> usize {
-        let (mut client, server_task) = spawn_duplex_http(
-            128,
-            TRICKLE_BODY,
-            Duration::from_millis(200),
-            min_drain_rate,
-        )
-        .await;
-        client
-            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
-        let reader = tokio::spawn(async move {
-            let mut total = 0usize;
-            let mut buf = [0u8; 64];
-            loop {
-                match client.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        total += n;
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                }
-            }
-            total
-        });
-        let total = tokio::time::timeout(Duration::from_secs(reader_timeout_secs), reader)
-            .await
-            .expect("reader")
-            .expect("read task");
-        assert!(
-            tokio::time::timeout(Duration::from_secs(5), server_task)
-                .await
-                .is_ok(),
-            "server task hung for min_drain_rate={min_drain_rate}"
-        );
-        total
-    }
-    let cut = run_trickle(64 * 1024, 5).await;
-    assert!(
-        cut < TRICKLE_BODY,
-        "the trickled response was not cut: {cut} bytes"
-    );
-    let full = run_trickle(4 * 1024, 10).await;
-    assert!(full > TRICKLE_BODY, "the response was cut: {full} bytes");
-
-    // 3. Keep-alive restarts the stall budget on each response.
-    const KA_BODY: usize = 128 * 1024;
-    let (mut client, server_task) =
-        spawn_duplex_http(64, KA_BODY, Duration::from_millis(500), 1 << 30).await;
-    for _ in 0..3 {
-        client
-            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(read_http_response(&mut client, KA_BODY).await, KA_BODY);
-    }
-    client.shutdown().await.unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_secs(5), server_task)
-            .await
-            .is_ok(),
-        "a keep-alive connection was cut by an earlier response's stall"
-    );
-}
-
-/// Read one HTTP/1.1 response and return its body length, asserting it is
-/// `body` bytes.
-async fn read_http_response<S: tokio::io::AsyncRead + Unpin>(stream: &mut S, body: usize) -> usize {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let head_end = loop {
-        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk))
-            .await
-            .expect("response headers")
-            .unwrap();
-        assert!(n > 0, "connection closed before the response headers");
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-    };
-    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-    let len: usize = header_value(&head, "content-length")
-        .expect("content-length")
-        .parse()
-        .expect("content-length number");
-    assert_eq!(len, body, "unexpected content-length");
-    while buf.len() < head_end + len {
-        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk))
-            .await
-            .expect("response body")
-            .unwrap();
-        assert!(n > 0, "connection closed before the whole body");
-        buf.extend_from_slice(&chunk[..n]);
-    }
-    assert_eq!(buf.len(), head_end + len, "extra bytes after the body");
-    len
-}
-
 /// One unix-listener block of 50 txs with 4 KB scripts, and a connected
 /// client that has already asked for the block's tx list. The response is
 /// larger than the socket buffers, so a reader decides how fast it drains.
@@ -287,45 +98,6 @@ fn response_head_and_body(buf: &[u8]) -> (String, &[u8]) {
     let text = std::str::from_utf8(buf).expect("utf8 response");
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text, ""));
     (head.to_string(), body.as_bytes())
-}
-
-/// The real listener cancels a stalled response write. A client asks for a
-/// body larger than the socket buffers and never reads; after the request
-/// timeout the connection is closed with only part of the body sent. Without
-/// the deadline the client drains the whole response once it starts reading.
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stalled_response_write_closes_the_esplora_listener() {
-    let (handle, mut stream, dir, short) =
-        block_txs_listener("write-stall", Duration::from_secs(1), 1 << 20).await;
-
-    tokio::time::sleep(Duration::from_millis(2000)).await;
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let _ = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match stream.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            }
-        }
-    })
-    .await;
-    handle.shutdown().await;
-
-    let (head, body) = response_head_and_body(&buf);
-    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-    let len: usize = header_value(&head, "content-length")
-        .expect("content-length")
-        .parse()
-        .expect("content-length number");
-    assert!(
-        body.len() < len,
-        "stalled response sent {body_len} of {len} bytes",
-        body_len = body.len()
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&short);
 }
 
 /// The configured minimum drain rate reaches the real listener: a client that
@@ -512,6 +284,13 @@ async fn unix_listen_creates_a_missing_parent_dir() {
         .await
         .expect("nested socket parent is created");
     assert!(sock.exists(), "bind did not create {}", sock.display());
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777,
+            0o660
+        );
+    }
     handle.shutdown.store(true);
     tokio::time::timeout(Duration::from_secs(2), &mut handle.task)
         .await
@@ -1064,65 +843,6 @@ fn late_waiter_keeps_a_newer_last_sh() {
         cache.lock().unwrap().last_sh_key("c1"),
         Some(sh_new),
         "a late waiter must not put the old scripthash back over a newer last-1"
-    );
-}
-
-#[cfg(unix)]
-#[cfg(unix)]
-#[tokio::test]
-async fn bind_unix_socket_does_not_strip_dir_search() {
-    use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    extern "C" {
-        fn umask(mask: u32) -> u32;
-    }
-    // SAFETY: `umask` is process-global. This test restores `old` before return.
-    let old = unsafe { umask(0o022) };
-    let stop = Arc::new(AtomicBool::new(false));
-    let bare = Arc::new(AtomicBool::new(false));
-    let worker = {
-        let stop = Arc::clone(&stop);
-        let bare = Arc::clone(&bare);
-        std::thread::spawn(move || {
-            let mut n = 0u64;
-            while !stop.load(Ordering::Relaxed) {
-                let path = std::env::temp_dir().join(format!(
-                    "rbitcoin-umask-probe-esplora-{}-{}",
-                    std::process::id(),
-                    n
-                ));
-                n += 1;
-                if std::fs::create_dir(&path).is_err() {
-                    continue;
-                }
-                let mode = std::fs::metadata(&path).map(|m| m.permissions().mode() & 0o111);
-                let _ = std::fs::remove_dir(&path);
-                if mode.is_ok_and(|m| m == 0) {
-                    bare.store(true, Ordering::Relaxed);
-                    break;
-                }
-            }
-        })
-    };
-    let dir = rbitcoin_query::testutil::TempDir::for_socket().expect("temp dir");
-    for i in 0..200 {
-        let sock = dir.path().join(format!("s{i}.sock"));
-        let listener = rbitcoin_esplora::server::bind_unix_mode(&sock, 0o660).expect("bind");
-        let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o660, "socket mode");
-        drop(listener);
-        let _ = std::fs::remove_file(&sock);
-        if bare.load(Ordering::Relaxed) {
-            break;
-        }
-    }
-    stop.store(true, Ordering::Relaxed);
-    let _ = worker.join();
-    // SAFETY: restores the umask saved at the start of this test.
-    unsafe { umask(old) };
-    assert!(
-        !bare.load(Ordering::Relaxed),
-        "unix bind changed umask and a temp dir lost search permission"
     );
 }
 
@@ -2980,8 +2700,6 @@ async fn mempool_txids_singleflight_and_budget_scenarios(
     mempool_txids_singleflight_coalesces(q, hub, two_len).await;
     mempool_txids_timeout_broadcasts_503(q, hub).await;
     mempool_txids_newer_seq_follower_retries_after_refusal(q, hub, &tx1).await;
-    #[cfg(debug_assertions)]
-    mempool_txids_follower_recovers_after_leader_abort(q, hub).await;
     mempool_txids_growth_past_permit_checks_budget_before_collect(q, hub, &tx2).await;
     reply_bytes_unpins_idle_caches_and_keeps_weak_sharing(q, hub).await;
     mempool_txids_slow_reader_caps_churn_and_shares_oversized(q, hub, &tx0, &tx1, &tx2).await;
@@ -3015,7 +2733,7 @@ async fn reply_bytes_unpins_idle_caches_and_keeps_weak_sharing(
     assert_eq!(active_txids.status(), StatusCode::OK);
     assert_eq!(st.reply_bytes.available(), BUDGET - 135);
     #[cfg(debug_assertions)]
-    let builds_before = st.mempool_txids_flight.builds();
+    let collects_before = hub.meter_live_txids_collect.load(Ordering::Relaxed);
 
     // /block-template unpins /mempool/txids's strong pin, then waits because
     // `active_txids` still owns the bytes.
@@ -3038,7 +2756,10 @@ async fn reply_bytes_unpins_idle_caches_and_keeps_weak_sharing(
     .expect("weak cache hit must not wait");
     assert_eq!(weak_hit.status(), StatusCode::OK);
     #[cfg(debug_assertions)]
-    assert_eq!(st.mempool_txids_flight.builds(), builds_before);
+    assert_eq!(
+        hub.meter_live_txids_collect.load(Ordering::Relaxed),
+        collects_before
+    );
 
     drop(active_txids);
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3089,18 +2810,11 @@ async fn mempool_txids_singleflight_coalesces(
     })
     .await;
     #[cfg(debug_assertions)]
-    {
-        assert_eq!(
-            hub.meter_live_txids_collect.load(Ordering::Relaxed),
-            0,
-            "no txid collection before reply budget is granted"
-        );
-        assert_eq!(
-            st.mempool_txids_flight.builds(),
-            0,
-            "no mempool scan before reply budget is granted"
-        );
-    }
+    assert_eq!(
+        hub.meter_live_txids_collect.load(Ordering::Relaxed),
+        0,
+        "no txid collection before reply budget is granted"
+    );
     drop(blocker);
     let mut responses = Vec::new();
     for t in tasks {
@@ -3113,7 +2827,7 @@ async fn mempool_txids_singleflight_coalesces(
     }
     #[cfg(debug_assertions)]
     assert_eq!(
-        st.mempool_txids_flight.builds(),
+        hub.meter_live_txids_collect.load(Ordering::Relaxed),
         1,
         "concurrent misses share one build"
     );
@@ -3127,6 +2841,37 @@ async fn mempool_txids_singleflight_coalesces(
             .await
             .unwrap();
         assert_eq!(bytes.len(), two_len);
+    }
+
+    // Leader abort releases the flight slot so a joined follower retries and returns 200.
+    #[cfg(debug_assertions)]
+    {
+        let st_cancel = mempool_txids_state(q, hub, BUDGET, Duration::from_secs(5));
+        let blocker = st_cancel.reply_bytes.try_take(100).expect("hold budget");
+        let leader = tokio::spawn({
+            let st = st_cancel.clone();
+            async move { handlers::mempool_txids(State(st)).await }
+        });
+        wait_until("leader never queued", || {
+            !(st_cancel.reply_bytes.available() > 0)
+        })
+        .await;
+        let follower = tokio::spawn({
+            let st = st_cancel.clone();
+            async move { handlers::mempool_txids(State(st)).await }
+        });
+        wait_until("follower never joined flight", || {
+            !(st_cancel.mempool_txids_flight.followers_joined() < 1)
+        })
+        .await;
+        leader.abort();
+        let _ = leader.await;
+        drop(blocker);
+        let resp = tokio::time::timeout(Duration::from_secs(5), follower)
+            .await
+            .expect("follower recovers after leader abort")
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }
 
@@ -3144,6 +2889,8 @@ async fn mempool_txids_timeout_broadcasts_503(q: &Arc<Query>, hub: &Arc<rbitcoin
     tokio::time::pause();
     let _resume = ResumeTime;
     let st_timeout = mempool_txids_state(q, hub, BUDGET, WAIT);
+    #[cfg(debug_assertions)]
+    let collects_before = hub.meter_live_txids_collect.load(Ordering::Relaxed);
     let blocker = st_timeout.reply_bytes.try_take(100).expect("hold budget");
     let started = tokio::time::Instant::now();
     let waiters: Vec<_> = (0..3)
@@ -3188,7 +2935,10 @@ async fn mempool_txids_timeout_broadcasts_503(q: &Arc<Query>, hub: &Arc<rbitcoin
     {
         assert_eq!(st_timeout.reply_bytes.wait_count(), 1);
         assert_eq!(st_timeout.mempool_txids_flight.followers_joined(), 2);
-        assert_eq!(st_timeout.mempool_txids_flight.builds(), 0);
+        assert_eq!(
+            hub.meter_live_txids_collect.load(Ordering::Relaxed),
+            collects_before
+        );
     }
     drop(blocker);
     assert_eq!(st_timeout.reply_bytes.available(), BUDGET);
@@ -3264,41 +3014,6 @@ async fn mempool_txids_newer_seq_follower_retries_after_refusal(
     hub.admit(tx1).expect("restore tx1");
 }
 
-#[cfg(debug_assertions)]
-async fn mempool_txids_follower_recovers_after_leader_abort(
-    q: &Arc<Query>,
-    hub: &Arc<rbitcoin_net::MempoolHub>,
-) {
-    const BUDGET: usize = 200;
-    let st_cancel = mempool_txids_state(q, hub, BUDGET, Duration::from_secs(5));
-    let blocker = st_cancel.reply_bytes.try_take(100).expect("hold budget");
-    let leader = {
-        let st = st_cancel.clone();
-        tokio::spawn(async move { handlers::mempool_txids(State(st)).await })
-    };
-    wait_until("leader never queued", || {
-        !(st_cancel.reply_bytes.available() > 0)
-    })
-    .await;
-    let follower = {
-        let st = st_cancel.clone();
-        tokio::spawn(async move { handlers::mempool_txids(State(st)).await })
-    };
-    wait_until("follower never joined flight", || {
-        !(st_cancel.mempool_txids_flight.followers_joined() < 1)
-    })
-    .await;
-    leader.abort();
-    let _ = leader.await;
-    drop(blocker);
-    let resp = tokio::time::timeout(Duration::from_secs(5), follower)
-        .await
-        .expect("follower recovers after leader abort")
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    drop(resp);
-}
-
 async fn mempool_txids_growth_refusal_waits_for_second_acquisition(
     q: &Arc<Query>,
     hub: &Arc<rbitcoin_net::MempoolHub>,
@@ -3372,7 +3087,6 @@ async fn mempool_txids_growth_refusal_waits_for_second_acquisition(
             0,
             "growth refusal must not collect txid vector before budget adjustment"
         );
-        assert_eq!(st.mempool_txids_flight.builds(), 0);
     }
     drop(blocker_keep);
     assert_eq!(st.reply_bytes.available(), TIGHT);
@@ -3431,6 +3145,8 @@ async fn mempool_txids_slow_reader_caps_churn_and_shares_oversized(
 ) {
     const BUDGET: usize = 200;
     let two_len = handlers::encoded_txids_len(2);
+    #[cfg(debug_assertions)]
+    hub.meter_live_txids_collect.store(0, Ordering::Relaxed);
     let st_slow = mempool_txids_state(q, hub, BUDGET, Duration::from_millis(120));
     let app = Router::new()
         .route("/mempool/txids", get(handlers::mempool_txids))
@@ -3467,7 +3183,7 @@ async fn mempool_txids_slow_reader_caps_churn_and_shares_oversized(
     assert_eq!(status, 200, "same-seq hit shares slow reader's snapshot");
     assert_eq!(same_seq_body.len(), two_len);
     #[cfg(debug_assertions)]
-    assert_eq!(st_slow.mempool_txids_flight.builds(), 1);
+    assert_eq!(hub.meter_live_txids_collect.load(Ordering::Relaxed), 1);
 
     // Advance mempool_sequence while the slow reader still holds the old snapshot.
     hub.admit(tx2).expect("admit tx2 for churn");
@@ -3485,18 +3201,11 @@ async fn mempool_txids_slow_reader_caps_churn_and_shares_oversized(
         "churn must not stack a second snapshot past ReplyBytes: {churn_body}"
     );
     #[cfg(debug_assertions)]
-    {
-        assert_eq!(
-            hub.meter_live_txids_collect.load(Ordering::Relaxed),
-            collects_before,
-            "refused churn request must not collect txid vector"
-        );
-        assert_eq!(
-            st_slow.mempool_txids_flight.builds(),
-            1,
-            "refused churn request must not scan or allocate"
-        );
-    }
+    assert_eq!(
+        hub.meter_live_txids_collect.load(Ordering::Relaxed),
+        collects_before,
+        "refused churn request must not collect txid vector"
+    );
 
     // Closing the stalled reader returns its snapshot's share to ReplyBytes.
     drop(slow_client);
@@ -3651,6 +3360,8 @@ async fn mempool_txids_heavy_encode_uses_script_workers_once(
         "fixture must exceed JSON_CPU_MIN"
     );
 
+    #[cfg(debug_assertions)]
+    hub.meter_live_txids_collect.store(0, Ordering::Relaxed);
     let st = mempool_txids_state(q, hub, ESPLORA_REPLY_BYTES, Duration::from_secs(5));
     let hold = ScriptHold::all();
     let build = {
@@ -3687,7 +3398,7 @@ async fn mempool_txids_heavy_encode_uses_script_workers_once(
     assert_eq!(hit_body, body);
     drop(hold_again);
     #[cfg(debug_assertions)]
-    assert_eq!(st.mempool_txids_flight.builds(), 1);
+    assert_eq!(hub.meter_live_txids_collect.load(Ordering::Relaxed), 1);
 
     let heavy_len = handlers::encoded_txids_len(N);
     #[cfg(debug_assertions)]
@@ -3703,6 +3414,8 @@ async fn mempool_txids_empty_pool_blocks_stale_leader_repin(
     remaining: &[bitcoin::Txid],
 ) {
     let budget = handlers::encoded_txids_len(remaining.len()) * 2;
+    #[cfg(debug_assertions)]
+    hub.meter_live_txids_collect.store(0, Ordering::Relaxed);
     let st = mempool_txids_state(q, hub, budget, Duration::from_secs(5));
     let hold = ScriptHold::all();
     let leader = tokio::spawn({
@@ -3712,7 +3425,7 @@ async fn mempool_txids_empty_pool_blocks_stale_leader_repin(
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         #[cfg(debug_assertions)]
-        let scanned = st.mempool_txids_flight.builds() == 1;
+        let scanned = hub.meter_live_txids_collect.load(Ordering::Relaxed) == 1;
         #[cfg(not(debug_assertions))]
         let scanned = st.reply_bytes.available() < budget;
         if scanned {
@@ -3759,6 +3472,8 @@ async fn mempool_txids_cancel_during_run_cpu_keeps_holds(
     heavy_len: usize,
 ) {
     let budget = heavy_len * 2;
+    #[cfg(debug_assertions)]
+    hub.meter_live_txids_collect.store(0, Ordering::Relaxed);
     let st = mempool_txids_state(q, hub, budget, Duration::from_secs(5));
     let hold = ScriptHold::all();
     let leader = tokio::spawn({
@@ -3766,7 +3481,7 @@ async fn mempool_txids_cancel_during_run_cpu_keeps_holds(
         async move { handlers::mempool_txids(State(st)).await }
     });
     wait_until("leader never reached run_cpu", || {
-        !(st.mempool_txids_flight.builds() < 1)
+        !(hub.meter_live_txids_collect.load(Ordering::Relaxed) < 1)
     })
     .await;
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3845,6 +3560,8 @@ async fn mempool_txids_follower_rejects_stale_leader_sequence(
     drop_txid: bitcoin::Txid,
 ) {
     let budget = heavy_len * 4;
+    #[cfg(debug_assertions)]
+    hub.meter_live_txids_collect.store(0, Ordering::Relaxed);
     let st = mempool_txids_state(q, hub, budget, Duration::from_secs(5));
     let hold = ScriptHold::all();
     let leader = tokio::spawn({
@@ -3854,7 +3571,7 @@ async fn mempool_txids_follower_rejects_stale_leader_sequence(
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         #[cfg(debug_assertions)]
-        let scanning_done = st.mempool_txids_flight.builds() == 1;
+        let scanning_done = hub.meter_live_txids_collect.load(Ordering::Relaxed) == 1;
         #[cfg(not(debug_assertions))]
         let scanning_done = st.reply_bytes.available() == budget - heavy_len;
         if scanning_done {
@@ -3905,97 +3622,38 @@ async fn mempool_txids_follower_rejects_stale_leader_sequence(
     assert_eq!(follower_bytes.len(), handlers::encoded_txids_len(63));
 }
 
-/// Hyper drops the body once it has queued the last slice, while that slice can
-/// still sit in its write queue on a slow connection. The budget covers the
-/// reply's memory, so it comes back only when the body and every slice drop.
+/// Coalescing, post-finish re-entry, and drop-on-abort release on
+/// `Singleflight<T>`.
 #[tokio::test]
-async fn esplora_multi_slice_reply_keeps_its_bytes_while_any_slice_lives() {
-    use hyper::body::Body as _;
-    let len = 2 * ESPLORA_REPLY_CHUNK + 137;
-    let budget = ReplyBytes::new(4 * ESPLORA_REPLY_CHUNK);
-    let total = budget.available();
-    let reply: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
-    let mut body = budget.body(reply.clone()).await.expect("budget free");
-    assert_eq!(total - budget.available(), len);
-    assert_eq!(body.size_hint().exact(), Some(len as u64));
-    let mut slices = Vec::new();
-    while let Some(frame) =
-        std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await
-    {
-        let chunk = frame.expect("infallible").into_data().expect("data frame");
-        assert!(chunk.len() <= ESPLORA_REPLY_CHUNK);
-        slices.push(chunk);
-    }
-    assert!(slices.len() >= 3);
-    assert!(body.is_end_stream());
-    drop(body);
-    assert_eq!(
-        total - budget.available(),
-        len,
-        "dropping the body returned bytes while slices still live"
-    );
-    let last = slices.pop().expect("last slice");
-    let mut assembled = Vec::with_capacity(len);
-    for slice in slices {
-        assembled.extend_from_slice(&slice);
-    }
-    assert_eq!(
-        total - budget.available(),
-        len,
-        "dropping earlier slices returned bytes while the last slice still lives"
-    );
-    assembled.extend_from_slice(&last);
-    assert_eq!(assembled, reply);
-    drop(last);
-    assert_eq!(budget.available(), total);
-}
+async fn singleflight_coalesces_retries_and_releases_on_abort() {
+    let sf: Arc<Singleflight<u32>> = Arc::new(Singleflight::default());
+    let FlightSlot::Lead(g1) = sf.enter() else {
+        panic!("first caller must lead");
+    };
+    let FlightSlot::Wait(w1) = sf.enter() else {
+        panic!("second caller must wait");
+    };
+    let waiter = tokio::spawn(w1.wait());
+    g1.finish(7);
+    assert_eq!(waiter.await.unwrap(), Some(7));
+    #[cfg(debug_assertions)]
+    assert!(!sf.in_flight());
 
-/// A reply whose share stays held past the wait is dropped and returns any
-/// partial permits it had reserved.
-#[tokio::test(start_paused = true)]
-async fn esplora_reply_bytes_timeout_and_adjust_neighborhood() {
-    let budget = ReplyBytes::with_wait(16, Duration::from_secs(30));
-    let held = budget.body(vec![0; 4]).await.expect("budget free");
-    assert!(budget.body(vec![0; 32]).await.is_none(), "waited forever");
-    assert_eq!(budget.available(), 12);
-    drop(held);
-    assert_eq!(budget.available(), 16);
-
-    // Equal, shrink, immediate grow, and drop-before-wait grow.
-    let p = budget.try_take(8).expect("8");
-    let p = budget.adjust(p, 8, || {}).await.expect("equal");
-    assert_eq!(budget.available(), 8);
-    let p = budget.adjust(p, 5, || {}).await.expect("shrink");
-    assert_eq!(budget.available(), 11);
-    let p = budget.adjust(p, 10, || {}).await.expect("grow immediate");
-    assert_eq!(budget.available(), 6);
-    // Drop-before-wait: hold 10 of 16, another waiter holds 6 -> wanting 14
-    // must drop the 10 before waiting so it does not hold-and-wait deadlock.
-    let other = budget.try_take(6).expect("6");
-    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
-    let budget_c = budget.clone();
-    let grow = tokio::spawn(async move {
-        let rb = budget_c.clone();
-        budget_c
-            .adjust(p, 14, move || {
-                let _ = seen_tx.send(rb.available());
-            })
-            .await
-    });
-    let seen_free = seen_rx.await.expect("on_pressure ran");
-    assert!(
-        !grow.is_finished(),
-        "grow must stay pending while other holds 6 permits"
-    );
-    assert_eq!(
-        seen_free, 10,
-        "adjust must drop its original 10 permits before calling on_pressure and waiting"
-    );
-    drop(other);
-    let p = grow.await.unwrap().expect("grow after other drops");
-    assert_eq!(budget.available(), 2);
-    drop(p);
-    assert_eq!(budget.available(), 16);
+    // Dropping the leader guard without finish clears the slot and wakes waiters with None.
+    let FlightSlot::Lead(g2) = sf.enter() else {
+        panic!("caller after finish must lead");
+    };
+    let FlightSlot::Wait(w2) = sf.enter() else {
+        panic!("second caller must wait");
+    };
+    let waiter2 = tokio::spawn(w2.wait());
+    drop(g2);
+    assert_eq!(waiter2.await.unwrap(), None);
+    #[cfg(debug_assertions)]
+    assert!(!sf.in_flight());
+    let FlightSlot::Lead(_) = sf.enter() else {
+        panic!("caller after abort must lead");
+    };
 }
 
 include!("esplora_sh_journey.rs");

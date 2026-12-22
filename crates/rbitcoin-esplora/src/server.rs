@@ -5,7 +5,6 @@ use crate::tx_json::{
     build_tx_json, build_tx_json_from_tx, pool_settle, require_settled, tx_listing,
     tx_status_json_in, Listing,
 };
-use axum::body::Bytes;
 use axum::extract::{FromRequestParts, Path, Query as AxumQuery, Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderValue, StatusCode};
@@ -15,16 +14,24 @@ use axum::routing::{get, post};
 use axum::Router;
 use bitcoin::consensus::Encodable;
 use bitcoin::Network;
-use hyper::body::{Body as HttpBody, Frame, SizeHint};
-use hyper::server::conn::http1;
-use hyper_util::rt::{TokioIo, TokioTimer};
-use hyper_util::service::TowerToHyperService;
 use rbitcoin_electrum::ServeLimits;
-use rbitcoin_net::write_deadline::{ResponseBudget, WriteDeadline};
 use rbitcoin_net::MempoolHub;
 use rbitcoin_net::RequestMeter;
 use rbitcoin_primitives::Height;
 use rbitcoin_query::{ChainView, ChainViewKind, Query, ShJoinSlot};
+#[cfg(unix)]
+#[doc(hidden)]
+pub use rbitcoin_rpc::http::bind_unix_mode;
+/// A response write may stall for the request timeout, and its total stall
+/// time may not exceed that plus `written / DEFAULT_MIN_DRAIN_RATE`. 16 KiB/s
+/// is a 128 kbit/s link, the slowest client a large history is expected to
+/// serve. [`EsploraConfig::min_drain_rate`] replaces it.
+pub use rbitcoin_rpc::http::DEFAULT_MIN_DRAIN_RATE;
+#[doc(hidden)]
+pub use rbitcoin_rpc::http::{
+    CachedReply, ReplyBytes, SharedReply, DEFAULT_REPLY_BYTES as ESPLORA_REPLY_BYTES,
+    DEFAULT_REPLY_CHUNK as ESPLORA_REPLY_CHUNK,
+};
 use rbitcoin_store::StoreError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -32,8 +39,10 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+#[cfg(debug_assertions)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, Semaphore};
@@ -509,119 +518,6 @@ pub struct GbtCache {
     pub body: CachedReply,
 }
 
-/// Built bulk reply bytes still held by caches or waiting to be written, across
-/// the listener. Matches `rbitcoin-rpc`'s `REST_REPLY_BYTES`. A reply holds its
-/// share until the cache, every response body, and every queued write slice are
-/// dropped. A single reply larger than this takes the whole budget, so one
-/// still goes out at a time.
-#[doc(hidden)]
-pub const ESPLORA_REPLY_BYTES: usize = 64 * 1024 * 1024;
-
-/// How long a build waits for its share of [`ESPLORA_REPLY_BYTES`] before
-/// answering 503. Matches `rbitcoin-rpc`'s `REST_REPLY_WAIT`.
-const ESPLORA_REPLY_WAIT: Duration = Duration::from_secs(30);
-
-/// Largest slice of a budgeted reply handed to hyper at once. Hyper polls for
-/// the next slice only once its write buffer has room.
-#[doc(hidden)]
-pub const ESPLORA_REPLY_CHUNK: usize = 64 * 1024;
-
-/// A built reply's bytes and their share of [`ESPLORA_REPLY_BYTES`]. Every
-/// slice handed to hyper shares this allocation through `Arc`, so the share
-/// goes back only when the cache, every response body, and every queued write
-/// slice are dropped.
-struct BudgetedReply {
-    body: Vec<u8>,
-    _bytes: tokio::sync::OwnedSemaphorePermit,
-}
-
-/// Shared, zero-copy reply bytes holding one [`ReplyBytes`] share for the
-/// backing buffer. Cloning bumps the `Arc` count without copying or taking
-/// another share.
-#[derive(Clone)]
-#[doc(hidden)]
-pub struct SharedReply {
-    inner: Arc<BudgetedReply>,
-}
-
-impl AsRef<[u8]> for SharedReply {
-    fn as_ref(&self) -> &[u8] {
-        &self.inner.body
-    }
-}
-
-impl SharedReply {
-    fn downgrade(&self) -> Weak<BudgetedReply> {
-        Arc::downgrade(&self.inner)
-    }
-
-    pub(crate) fn into_body(self) -> axum::body::Body {
-        axum::body::Body::new(ChunkedBytesBody {
-            rest: Bytes::from_owner(self),
-        })
-    }
-}
-
-/// The unsent rest of a [`SharedReply`].
-struct ChunkedBytesBody {
-    rest: Bytes,
-}
-
-impl HttpBody for ChunkedBytesBody {
-    type Data = Bytes;
-    type Error = std::convert::Infallible;
-
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        if self.rest.is_empty() {
-            return std::task::Poll::Ready(None);
-        }
-        let n = self.rest.len().min(ESPLORA_REPLY_CHUNK);
-        let chunk = self.rest.split_to(n);
-        std::task::Poll::Ready(Some(Ok(Frame::data(chunk))))
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.rest.is_empty()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.rest.len() as u64)
-    }
-}
-
-/// A cached [`SharedReply`]: strong-pinned for sequential reuse while budget
-/// allows, with a `Weak` fallback so concurrent readers keep sharing an active
-/// allocation even after budget pressure unpins it.
-#[doc(hidden)]
-pub struct CachedReply {
-    pinned: Option<SharedReply>,
-    live: Weak<BudgetedReply>,
-}
-
-impl CachedReply {
-    pub(crate) fn for_budget(reply: SharedReply, pin: bool) -> Self {
-        let live = reply.downgrade();
-        Self {
-            pinned: pin.then_some(reply),
-            live,
-        }
-    }
-
-    pub(crate) fn get(&self) -> Option<SharedReply> {
-        if let Some(reply) = &self.pinned {
-            return Some(reply.clone());
-        }
-        self.live.upgrade().map(|inner| SharedReply { inner })
-    }
-
-    pub(crate) fn unpin(&mut self) -> Option<SharedReply> {
-        self.pinned.take()
-    }
-}
-
 /// Cached `GET /mempool/txids` JSON body keyed by Core's `mempool_sequence`.
 /// `body: None` records a newer empty-pool observation so an older in-flight
 /// build cannot repin a stale snapshot after the pool emptied.
@@ -631,121 +527,35 @@ pub struct MempoolTxidsCache {
     pub body: Option<CachedReply>,
 }
 
-pub(crate) type TxidsBuildResult = Result<(u64, SharedReply), (u64, StatusCode)>;
-
-pub(crate) enum TxidsFlight {
-    Lead(TxidsFlightGuard),
-    Wait(tokio::sync::watch::Receiver<Option<TxidsBuildResult>>),
-}
-
-pub(crate) struct TxidsFlightGuard {
-    flight: Arc<MempoolTxidsFlight>,
-    tx: Option<tokio::sync::watch::Sender<Option<TxidsBuildResult>>>,
-}
-
-impl TxidsFlightGuard {
-    pub(crate) fn finish(mut self, res: TxidsBuildResult) {
-        if let Some(tx) = self.tx.take() {
-            {
-                let mut g = self
-                    .flight
-                    .inflight
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                *g = None;
-            }
-            let _ = tx.send(Some(res));
-        }
-    }
-}
-
-impl Drop for TxidsFlightGuard {
-    fn drop(&mut self) {
-        if self.tx.is_some() {
-            let mut g = self
-                .flight
-                .inflight
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            *g = None;
-        }
-    }
-}
-
-/// Singleflight coordinator for `GET /mempool/txids` builds. Concurrent misses
-/// join the leader's result instead of building or timing out in parallel.
-#[derive(Default)]
 #[doc(hidden)]
-pub struct MempoolTxidsFlight {
-    inflight: Mutex<Option<tokio::sync::watch::Receiver<Option<TxidsBuildResult>>>>,
-    #[cfg(debug_assertions)]
-    builds: AtomicUsize,
-    #[cfg(debug_assertions)]
-    followers: AtomicUsize,
+pub enum FlightSlot<T> {
+    Lead(FlightGuard<T>),
+    Wait(FlightWaiter<T>),
 }
 
-impl MempoolTxidsFlight {
-    pub(crate) fn enter(self: &Arc<Self>) -> TxidsFlight {
-        let mut g = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(rx) = g.as_ref() {
-            #[cfg(debug_assertions)]
-            self.followers.fetch_add(1, Ordering::SeqCst);
-            return TxidsFlight::Wait(rx.clone());
-        }
-        let (tx, rx) = tokio::sync::watch::channel(None);
-        *g = Some(rx);
-        TxidsFlight::Lead(TxidsFlightGuard {
-            flight: Arc::clone(self),
-            tx: Some(tx),
-        })
-    }
+#[doc(hidden)]
+pub struct FlightWaiter<T> {
+    rx: tokio::sync::watch::Receiver<Option<T>>,
+}
 
-    #[cfg(debug_assertions)]
-    pub(crate) fn note_build(&self) {
-        self.builds.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn builds(&self) -> usize {
-        self.builds.load(Ordering::Relaxed)
-    }
-
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn followers_joined(&self) -> usize {
-        self.followers.load(Ordering::SeqCst)
-    }
-
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn in_flight(&self) -> bool {
-        self.inflight
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_some()
+impl<T: Clone> FlightWaiter<T> {
+    pub async fn wait(mut self) -> Option<T> {
+        self.rx
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|outcome| outcome.clone())
     }
 }
 
-#[derive(Clone)]
-pub(crate) enum GbtFlightOutcome {
-    Reply(SharedReply),
-    Retry,
-    BudgetExceeded,
+#[doc(hidden)]
+pub struct FlightGuard<T> {
+    flight: Arc<Singleflight<T>>,
+    tx: Option<tokio::sync::watch::Sender<Option<T>>>,
 }
 
-pub(crate) enum GbtFlightSlot {
-    Lead(GbtFlightGuard),
-    Wait(tokio::sync::watch::Receiver<Option<GbtFlightOutcome>>),
-}
-
-pub(crate) struct GbtFlightGuard {
-    flight: Arc<GbtFlight>,
-    tx: Option<tokio::sync::watch::Sender<Option<GbtFlightOutcome>>>,
-}
-
-impl GbtFlightGuard {
-    pub(crate) fn finish(mut self, outcome: GbtFlightOutcome) {
+impl<T> FlightGuard<T> {
+    pub fn finish(mut self, outcome: T) {
         if let Some(tx) = self.tx.take() {
             {
                 let mut g = self
@@ -760,7 +570,7 @@ impl GbtFlightGuard {
     }
 }
 
-impl Drop for GbtFlightGuard {
+impl<T> Drop for FlightGuard<T> {
     fn drop(&mut self) {
         if self.tx.is_some() {
             let mut g = self
@@ -773,28 +583,36 @@ impl Drop for GbtFlightGuard {
     }
 }
 
-/// Singleflight coordinator for `GET /block-template` builds. Concurrent misses
-/// wait with no store permit, read the newly published cache on success, and
-/// share a `ReplyBytes` budget refusal without stacking serial waits.
-#[derive(Default)]
+/// Singleflight coordinator: concurrent callers join the leader's result
+/// instead of running duplicate builds or stacking serial waits.
 #[doc(hidden)]
-pub struct GbtFlight {
-    inflight: Mutex<Option<tokio::sync::watch::Receiver<Option<GbtFlightOutcome>>>>,
+pub struct Singleflight<T> {
+    inflight: Mutex<Option<tokio::sync::watch::Receiver<Option<T>>>>,
     #[cfg(debug_assertions)]
     followers: AtomicUsize,
 }
 
-impl GbtFlight {
-    pub(crate) fn enter(self: &Arc<Self>) -> GbtFlightSlot {
+impl<T> Default for Singleflight<T> {
+    fn default() -> Self {
+        Self {
+            inflight: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            followers: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl<T> Singleflight<T> {
+    pub fn enter(self: &Arc<Self>) -> FlightSlot<T> {
         let mut g = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(rx) = g.as_ref() {
             #[cfg(debug_assertions)]
             self.followers.fetch_add(1, Ordering::SeqCst);
-            return GbtFlightSlot::Wait(rx.clone());
+            return FlightSlot::Wait(FlightWaiter { rx: rx.clone() });
         }
         let (tx, rx) = tokio::sync::watch::channel(None);
         *g = Some(rx);
-        GbtFlightSlot::Lead(GbtFlightGuard {
+        FlightSlot::Lead(FlightGuard {
             flight: Arc::clone(self),
             tx: Some(tx),
         })
@@ -816,181 +634,24 @@ impl GbtFlight {
     }
 }
 
-struct BudgetWaiter(Arc<AtomicUsize>);
+#[doc(hidden)]
+pub type TxidsBuildResult = Result<(u64, SharedReply), (u64, StatusCode)>;
 
-impl Drop for BudgetWaiter {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
+/// Singleflight coordinator for `GET /mempool/txids` builds.
+#[doc(hidden)]
+pub type MempoolTxidsFlight = Singleflight<TxidsBuildResult>;
 
-/// A byte budget shared by cached bulk Esplora replies. One permit is one byte.
 #[derive(Clone)]
 #[doc(hidden)]
-pub struct ReplyBytes {
-    permits: Arc<Semaphore>,
-    waiters: Arc<AtomicUsize>,
-    #[cfg(debug_assertions)]
-    wait_count: Arc<AtomicUsize>,
-    total: u32,
-    wait: Duration,
+pub enum GbtFlightOutcome {
+    Reply(SharedReply),
+    Retry,
+    BudgetExceeded,
 }
 
-impl ReplyBytes {
-    pub fn new(total: usize) -> Self {
-        Self::with_wait(total, ESPLORA_REPLY_WAIT)
-    }
-
-    pub fn with_wait(total: usize, wait: Duration) -> Self {
-        let total = u32::try_from(total).unwrap_or(u32::MAX);
-        Self {
-            permits: Arc::new(Semaphore::new(total as usize)),
-            waiters: Arc::new(AtomicUsize::new(0)),
-            #[cfg(debug_assertions)]
-            wait_count: Arc::new(AtomicUsize::new(0)),
-            total,
-            wait,
-        }
-    }
-
-    pub fn available(&self) -> usize {
-        self.permits.available_permits()
-    }
-
-    pub(crate) fn total(&self) -> usize {
-        self.total as usize
-    }
-
-    pub(crate) fn has_waiters(&self) -> bool {
-        self.waiters.load(Ordering::SeqCst) > 0
-    }
-
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn wait_count(&self) -> usize {
-        self.wait_count.load(Ordering::SeqCst)
-    }
-
-    fn want(&self, len: usize) -> u32 {
-        u32::try_from(len).map_or(self.total, |n| n.min(self.total))
-    }
-
-    pub fn try_take(&self, len: usize) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        Arc::clone(&self.permits)
-            .try_acquire_many_owned(self.want(len))
-            .ok()
-    }
-
-    pub(crate) fn deadline(&self) -> tokio::time::Instant {
-        tokio::time::Instant::now() + self.wait
-    }
-
-    /// Take `len` bytes (or the whole budget when `len` is larger), waiting up
-    /// to `self.wait`. Before waiting, increments `waiters` and runs
-    /// `on_pressure` so idle cached snapshots unpin immediately and concurrent
-    /// publications see the queued waiter and publish unpinned.
-    pub(crate) async fn take_or_unpin(
-        &self,
-        len: usize,
-        on_pressure: impl FnOnce(),
-    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.take_or_unpin_until(len, self.deadline(), on_pressure)
-            .await
-    }
-
-    /// Take `len` bytes waiting at most until `deadline`.
-    pub(crate) async fn take_or_unpin_until(
-        &self,
-        len: usize,
-        deadline: tokio::time::Instant,
-        on_pressure: impl FnOnce(),
-    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        if let Some(permit) = self.try_take(len) {
-            return Some(permit);
-        }
-        self.waiters.fetch_add(1, Ordering::SeqCst);
-        let _waiter = BudgetWaiter(Arc::clone(&self.waiters));
-        on_pressure();
-        if let Some(permit) = self.try_take(len) {
-            return Some(permit);
-        }
-        #[cfg(debug_assertions)]
-        self.wait_count.fetch_add(1, Ordering::SeqCst);
-        let want = self.want(len);
-        let bytes = Arc::clone(&self.permits).acquire_many_owned(want);
-        tokio::time::timeout_at(deadline, bytes).await.ok()?.ok()
-    }
-
-    /// Return any excess permits when the actual built length is below `permit`.
-    pub(crate) fn shrink(&self, permit: &mut tokio::sync::OwnedSemaphorePermit, actual_len: usize) {
-        let want = self.want(actual_len) as usize;
-        let held = permit.num_permits();
-        if want < held {
-            drop(permit.split(held - want));
-        }
-    }
-
-    /// Adjust a pre-reserved permit to the actual built byte length without
-    /// holding a partial share across a blocking wait, reusing one `deadline`.
-    pub(crate) async fn adjust_until(
-        &self,
-        mut permit: tokio::sync::OwnedSemaphorePermit,
-        actual_len: usize,
-        deadline: tokio::time::Instant,
-        on_pressure: impl FnOnce(),
-    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        let want = self.want(actual_len) as usize;
-        let held = permit.num_permits();
-        if want == held {
-            return Some(permit);
-        }
-        if want < held {
-            self.shrink(&mut permit, actual_len);
-            return Some(permit);
-        }
-        if let Some(more) = self.try_take(want - held) {
-            permit.merge(more);
-            return Some(permit);
-        }
-        drop(permit);
-        self.take_or_unpin_until(actual_len, deadline, on_pressure)
-            .await
-    }
-
-    /// Adjust a pre-reserved permit to the actual built byte length without
-    /// holding a partial share across a blocking wait.
-    #[doc(hidden)]
-    pub async fn adjust(
-        &self,
-        permit: tokio::sync::OwnedSemaphorePermit,
-        actual_len: usize,
-        on_pressure: impl FnOnce(),
-    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.adjust_until(permit, actual_len, self.deadline(), on_pressure)
-            .await
-    }
-
-    pub(crate) fn share(
-        &self,
-        body: Vec<u8>,
-        bytes: tokio::sync::OwnedSemaphorePermit,
-    ) -> SharedReply {
-        SharedReply {
-            inner: Arc::new(BudgetedReply {
-                body,
-                _bytes: bytes,
-            }),
-        }
-    }
-
-    /// Wrap `reply` in a chunked body holding its share of this budget until
-    /// dropped. `None` when the share is not free within `self.wait`.
-    #[doc(hidden)]
-    pub async fn body(&self, reply: Vec<u8>) -> Option<axum::body::Body> {
-        let bytes = self.take_or_unpin(reply.len(), || {}).await?;
-        Some(self.share(reply, bytes).into_body())
-    }
-}
+/// Singleflight coordinator for `GET /block-template` builds.
+#[doc(hidden)]
+pub type GbtFlight = Singleflight<GbtFlightOutcome>;
 
 /// A JSON response backed by a zero-copy [`SharedReply`] delivered in
 /// [`ESPLORA_REPLY_CHUNK`] frames.
@@ -1042,12 +703,6 @@ impl EsploraListen {
         }
     }
 }
-
-/// A response write may stall for the request timeout, and its total stall
-/// time may not exceed that plus `written / DEFAULT_MIN_DRAIN_RATE`. 16 KiB/s
-/// is a 128 kbit/s link, the slowest client a large history is expected to
-/// serve. [`EsploraConfig::min_drain_rate`] replaces it.
-pub const DEFAULT_MIN_DRAIN_RATE: u64 = 16 * 1024;
 
 /// Esplora HTTP server config (listen + shared DoS floor).
 #[derive(Clone, Debug)]
@@ -1835,18 +1490,6 @@ pub fn internal_routes() -> Router<AppState> {
         )
 }
 
-#[cfg(unix)]
-#[doc(hidden)]
-pub fn bind_unix_mode(
-    path: &std::path::Path,
-    mode: u32,
-) -> std::io::Result<tokio::net::UnixListener> {
-    use std::os::unix::fs::PermissionsExt;
-    let listener = tokio::net::UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
-    Ok(listener)
-}
-
 trait CappedAccept: Send + 'static {
     type Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static;
     type Addr: std::fmt::Debug + Send + 'static;
@@ -1897,33 +1540,14 @@ pub fn serve_http_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let budget = Arc::new(ResponseBudget::default());
-    let starts = Arc::clone(&budget);
-    let app = app.layer(middleware::from_fn(move |req: Request, next: Next| {
-        let starts = Arc::clone(&starts);
-        async move {
-            let response = next.run(req).await;
-            starts.start();
-            response
-        }
-    }));
-    let service = TowerToHyperService::new(app);
-    async move {
-        let mut http = http1::Builder::new();
-        http.timer(TokioTimer::new())
-            .header_read_timeout(header_timeout);
-        let _ = http
-            .serve_connection(
-                TokioIo::new(WriteDeadline::new(
-                    io,
-                    write_timeout,
-                    min_drain_rate,
-                    budget,
-                )),
-                service,
-            )
-            .await;
-    }
+    rbitcoin_rpc::http::serve_http1_connection(
+        io,
+        app,
+        header_timeout,
+        write_timeout,
+        min_drain_rate,
+        None,
+    )
 }
 
 /// Accepted sockets include requests waiting on the in-flight gate, so this

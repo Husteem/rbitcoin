@@ -968,7 +968,6 @@ dependencies = [
  "bitcoin",
  "http",
  "hyper",
- "hyper-util",
  "mutants",
  "rbitcoin-consensus",
  "rbitcoin-electrum",

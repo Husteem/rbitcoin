@@ -1783,76 +1783,215 @@ async fn unauthorized_reply_closes_the_connection() {
     handle.shutdown().await;
 }
 
-/// A client that stops reading a large reply loses the connection after the
-/// write deadline instead of holding it and the buffered reply. A client
-/// that trickles below the minimum rate is cut too.
-#[tokio::test]
-async fn unread_rpc_reply_hits_the_write_deadline() {
-    const BODY: usize = 64 * 1024;
-    let app = axum::Router::new().route("/", axum::routing::get(|| async { vec![0u8; BODY] }));
-    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(());
+fn spawn_duplex_http(
+    buf_cap: usize,
+    body_len: usize,
+    stall: Duration,
+    min_drain_rate: u64,
+) -> (
+    tokio::io::DuplexStream,
+    tokio::task::JoinHandle<()>,
+    tokio::sync::watch::Sender<()>,
+) {
+    let (server, client) = tokio::io::duplex(buf_cap);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(());
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::get(move || async move { vec![0u8; body_len] }),
+    );
+    let task = tokio::spawn(serve_rpc_connection(
+        server,
+        app,
+        stall,
+        min_drain_rate,
+        stop_rx,
+    ));
+    (client, task, stop_tx)
+}
 
-    // Reads the start of the reply, then nothing.
-    let (server, mut client) = tokio::io::duplex(128);
+async fn read_http_response<S: tokio::io::AsyncRead + Unpin>(stream: &mut S, body: usize) -> usize {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let head_end = loop {
+        let n = timeout(Duration::from_secs(2), stream.read(&mut chunk))
+            .await
+            .expect("response headers")
+            .unwrap();
+        assert!(n > 0, "connection closed before the response headers");
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]);
+    let len: usize = head
+        .lines()
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| val.trim().parse().expect("content-length number"))
+        })
+        .expect("content-length");
+    assert_eq!(len, body, "unexpected content-length");
+    while buf.len() < head_end + len {
+        let n = timeout(Duration::from_secs(2), stream.read(&mut chunk))
+            .await
+            .expect("response body")
+            .unwrap();
+        assert!(n > 0, "connection closed before the whole body");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(buf.len(), head_end + len, "extra bytes after the body");
+    len
+}
+
+/// Shared HTTP/1 response write budget behavior under paused Tokio timers:
+/// an unread reply hits the write deadline, a stall followed by reading
+/// resets it, trickle below `min_drain_rate` is cut while a lower floor
+/// survives, and keep-alive restarts the stall budget on each response.
+#[tokio::test(start_paused = true)]
+async fn response_write_reset_trickle_and_keep_alive() {
+    // 0. A write that makes no progress starts answering 200 and hits the stall deadline.
+    let stall = Duration::from_millis(50);
+    let (mut client, server_task, _stop_tx) = spawn_duplex_http(64, 64 * 1024, stall, 1 << 20);
     client
         .write_all(b"GET / HTTP/1.1\r\nHost: rpc\r\nConnection: close\r\n\r\n")
         .await
         .unwrap();
-    let served = tokio::spawn(serve_rpc_connection(
-        server,
-        app.clone(),
-        Duration::from_millis(200),
-        64 * 1024,
-        stop_rx.clone(),
-    ));
     let mut head = [0u8; 12];
     client.read_exact(&mut head).await.unwrap();
     assert_eq!(&head, b"HTTP/1.1 200", "the reply started");
-    timeout(Duration::from_secs(5), served)
+    let started = tokio::time::Instant::now();
+    timeout(Duration::from_secs(2), server_task)
         .await
-        .expect("an unread reply held the connection")
+        .expect("a response write that made no progress held the connection")
         .expect("the server task did not panic");
-    drop(client);
+    assert!(
+        started.elapsed() >= stall,
+        "unread reply closed before the stall deadline: {:?}",
+        started.elapsed()
+    );
+    drop((client, _stop_tx));
 
-    // Reads 64 bytes every 5 ms, far below the minimum rate.
-    let (server, mut client) = tokio::io::duplex(128);
+    // 1. Stall followed by reading resets the write deadline and delivers the full body.
+    const RESET_BODY: usize = 64 * 1024;
+    let (mut client, server_task, _stop_tx) =
+        spawn_duplex_http(128, RESET_BODY, Duration::from_millis(500), 16 * 1024);
     client
         .write_all(b"GET / HTTP/1.1\r\nHost: rpc\r\nConnection: close\r\n\r\n")
         .await
         .unwrap();
-    let served = tokio::spawn(serve_rpc_connection(
-        server,
-        app,
-        Duration::from_millis(200),
-        1024 * 1024,
-        stop_rx,
-    ));
     let reader = tokio::spawn(async move {
-        let mut total = 0usize;
-        let mut buf = [0u8; 64];
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
         loop {
-            match client.read(&mut buf).await {
+            match client.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    total += n;
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    buf.extend_from_slice(&chunk[..n]);
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             }
         }
-        total
+        buf
     });
-    let total = timeout(Duration::from_secs(10), reader)
+    let buf = timeout(Duration::from_secs(5), reader)
         .await
         .expect("reader")
         .expect("read task");
-    timeout(Duration::from_secs(5), served)
+    timeout(Duration::from_secs(5), server_task)
         .await
-        .expect("a trickled reply held the connection")
+        .expect("a write that made progress still hit the first stall's deadline")
         .expect("the server task did not panic");
-    assert!(
-        total > 0 && total < BODY,
-        "the trickled reply was not cut mid-way: {total} bytes"
+    let head_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("response headers")
+        + 4;
+    assert_eq!(
+        buf.len() - head_end,
+        RESET_BODY,
+        "the response body was truncated after a stall"
     );
+
+    // 2. Reader draining below `min_drain_rate` is cut; slower floor delivers the full body.
+    const TRICKLE_BODY: usize = 16 * 1024;
+    async fn run_trickle(min_drain_rate: u64) -> Vec<u8> {
+        let (mut client, server_task, _stop_tx) = spawn_duplex_http(
+            128,
+            TRICKLE_BODY,
+            Duration::from_millis(200),
+            min_drain_rate,
+        );
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: rpc\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let reader = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 64];
+            loop {
+                match client.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+            }
+            buf
+        });
+        let buf = timeout(Duration::from_secs(10), reader)
+            .await
+            .expect("reader")
+            .expect("read task");
+        timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server task hung for min_drain_rate")
+            .expect("the server task did not panic");
+        buf
+    }
+    let cut = run_trickle(64 * 1024).await;
+    let cut_head_end = cut
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("cut response headers")
+        + 4;
+    let cut_body = cut.len() - cut_head_end;
+    assert!(
+        cut_body > 0 && cut_body < TRICKLE_BODY,
+        "the trickled response was not cut mid-way: {cut_body} bytes"
+    );
+    let full = run_trickle(4 * 1024).await;
+    let full_head_end = full
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("full response headers")
+        + 4;
+    assert_eq!(
+        full.len() - full_head_end,
+        TRICKLE_BODY,
+        "the slower-floor response was truncated"
+    );
+
+    // 3. Keep-alive restarts the stall budget on each response.
+    const KA_BODY: usize = 128 * 1024;
+    let (mut client, server_task, _stop_tx) =
+        spawn_duplex_http(64, KA_BODY, Duration::from_millis(500), 1 << 30);
+    for _ in 0..3 {
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: rpc\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(read_http_response(&mut client, KA_BODY).await, KA_BODY);
+    }
+    client.shutdown().await.unwrap();
+    timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("a keep-alive connection was cut by an earlier response's stall")
+        .expect("the server task did not panic");
 }
 
 #[tokio::test]
@@ -2765,6 +2904,49 @@ async fn a_reply_that_waits_too_long_is_dropped() {
     assert!(budget.body(vec![0; 32]).await.is_none(), "waited forever");
     assert_eq!(budget.available(), 12);
     drop(unwritten);
+    assert_eq!(budget.available(), 16);
+
+    // Equal, shrink, immediate grow, and drop-before-wait grow.
+    let p = budget.try_take(8).expect("8");
+    let p = budget.adjust(p, 8, || {}).await.expect("equal");
+    assert_eq!(budget.available(), 8);
+    let p = budget.adjust(p, 5, || {}).await.expect("shrink");
+    assert_eq!(budget.available(), 11);
+    let p = budget.adjust(p, 10, || {}).await.expect("grow immediate");
+    assert_eq!(budget.available(), 6);
+    // Drop-before-wait: hold 10 of 16, another waiter holds 6 -> wanting 14
+    // must drop the 10 before waiting so it does not hold-and-wait deadlock.
+    let other = budget.try_take(6).expect("6");
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    let budget_c = budget.clone();
+    let grow = tokio::spawn(async move {
+        let rb = budget_c.clone();
+        budget_c
+            .adjust(p, 14, move || {
+                let _ = seen_tx.send(rb.available());
+            })
+            .await
+    });
+    let seen_free = timeout(Duration::from_secs(5), seen_rx)
+        .await
+        .expect("on_pressure timeout")
+        .expect("on_pressure ran");
+    assert!(
+        !grow.is_finished(),
+        "grow must stay pending while other holds 6 permits"
+    );
+    assert_eq!(
+        seen_free, 10,
+        "adjust must drop its original 10 permits before calling on_pressure and waiting"
+    );
+    drop(other);
+    let p = timeout(Duration::from_secs(5), grow)
+        .await
+        .expect("grow timeout")
+        .unwrap()
+        .expect("grow after other drops");
+    assert_eq!(budget.available(), 2);
+    drop(p);
     assert_eq!(budget.available(), 16);
 }
 

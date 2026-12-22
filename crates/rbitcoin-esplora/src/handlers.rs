@@ -3,9 +3,8 @@
 use crate::server::{
     attach_chain_view, block_hash_hex, json_bytes_reply, json_reply_here, maybe_attach_view,
     not_found, parse_hash32, parse_scripthash, pin_or_reject, plain_ok, shared_json_response,
-    store_err, stored_tx_listing, tx_body_source, AppState, AsOf, GbtCache, GbtFlightGuard,
-    GbtFlightOutcome, GbtFlightSlot, JoinClient, SharedReply, TxBody, TxidsBuildResult,
-    TxidsFlight, TxidsFlightGuard,
+    store_err, stored_tx_listing, tx_body_source, AppState, AsOf, FlightGuard, FlightSlot,
+    GbtCache, GbtFlightOutcome, JoinClient, SharedReply, TxBody, TxidsBuildResult,
 };
 use crate::tx_json::{
     build_tx_json, build_tx_json_from_tx, confirmed_status_json_in, history_items_to_tx_json,
@@ -1126,22 +1125,15 @@ pub async fn block_template(State(st): State<AppState>) -> Response {
             return r;
         }
         match st.gbt_build.enter() {
-            GbtFlightSlot::Wait(mut rx) => {
-                let done = rx
-                    .wait_for(Option::is_some)
-                    .await
-                    .ok()
-                    .and_then(|outcome| outcome.clone());
-                match done {
-                    Some(GbtFlightOutcome::Reply(reply)) => return gbt_bytes_response(reply),
-                    Some(GbtFlightOutcome::BudgetExceeded) => {
-                        return (StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded")
-                            .into_response();
-                    }
-                    Some(GbtFlightOutcome::Retry) | None => {}
+            FlightSlot::Wait(waiter) => match waiter.wait().await {
+                Some(GbtFlightOutcome::Reply(reply)) => return gbt_bytes_response(reply),
+                Some(GbtFlightOutcome::BudgetExceeded) => {
+                    return (StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded")
+                        .into_response();
                 }
-            }
-            GbtFlightSlot::Lead(guard) => {
+                Some(GbtFlightOutcome::Retry) | None => {}
+            },
+            FlightSlot::Lead(guard) => {
                 return block_template_step(&st, Some(guard))
                     .await
                     .expect("a build step answers");
@@ -1229,12 +1221,12 @@ async fn encode_value_with_holds(
     value: Value,
     bound: usize,
     permit: tokio::sync::OwnedSemaphorePermit,
-    build: Option<GbtFlightGuard>,
+    build: Option<FlightGuard<GbtFlightOutcome>>,
 ) -> Result<
     (
         Vec<u8>,
         tokio::sync::OwnedSemaphorePermit,
-        Option<GbtFlightGuard>,
+        Option<FlightGuard<GbtFlightOutcome>>,
     ),
     (),
 > {
@@ -1257,7 +1249,10 @@ async fn encode_value_with_holds(
 /// `ReplyBytes` permit, so a dropped request still holds both until the
 /// detached job finishes and concurrent waiters share the encoded cache entry
 /// or a reply-budget refusal.
-async fn block_template_step(st: &AppState, build: Option<GbtFlightGuard>) -> Option<Response> {
+async fn block_template_step(
+    st: &AppState,
+    build: Option<FlightGuard<GbtFlightOutcome>>,
+) -> Option<Response> {
     let sample =
         rbitcoin_net::sample_template_prev_for_build(st.mempool.as_ref().map(Arc::clone)).await;
     let st_blocking = st.clone();
@@ -2708,8 +2703,15 @@ fn max_txids_for_bytes(bytes: usize) -> usize {
 async fn encode_txids_body_with_holds(
     txids: Vec<Txid>,
     permit: tokio::sync::OwnedSemaphorePermit,
-    guard: TxidsFlightGuard,
-) -> Result<(Vec<u8>, tokio::sync::OwnedSemaphorePermit, TxidsFlightGuard), ()> {
+    guard: FlightGuard<TxidsBuildResult>,
+) -> Result<
+    (
+        Vec<u8>,
+        tokio::sync::OwnedSemaphorePermit,
+        FlightGuard<TxidsBuildResult>,
+    ),
+    (),
+> {
     if encoded_txids_len(txids.len()) < rbitcoin_electrum::JSON_CPU_MIN {
         return Ok((encode_txid_array_json(&txids), permit, guard));
     }
@@ -2726,7 +2728,7 @@ async fn scan_txids_within_permit(
     st: &AppState,
     mp: &Arc<MempoolHub>,
     mut permit: tokio::sync::OwnedSemaphorePermit,
-    mut guard: TxidsFlightGuard,
+    mut guard: FlightGuard<TxidsBuildResult>,
     mut seq: u64,
     deadline: tokio::time::Instant,
 ) -> Result<
@@ -2734,9 +2736,9 @@ async fn scan_txids_within_permit(
         Vec<Txid>,
         u64,
         tokio::sync::OwnedSemaphorePermit,
-        TxidsFlightGuard,
+        FlightGuard<TxidsBuildResult>,
     ),
-    (u64, StatusCode, Option<TxidsFlightGuard>),
+    (u64, StatusCode, Option<FlightGuard<TxidsBuildResult>>),
 > {
     loop {
         let max_txs = if permit.num_permits() >= st.reply_bytes.total() {
@@ -2780,7 +2782,7 @@ async fn build_mempool_txids(
     mp: &Arc<MempoolHub>,
     count: usize,
     seq: u64,
-    guard: TxidsFlightGuard,
+    guard: FlightGuard<TxidsBuildResult>,
 ) -> TxidsBuildResult {
     if let Some(hit) = cached_mempool_txids(st, seq) {
         let res = Ok((seq, hit));
@@ -2811,8 +2813,6 @@ async fn build_mempool_txids(
         };
     st.reply_bytes
         .shrink(&mut permit, encoded_txids_len(txids.len()));
-    #[cfg(debug_assertions)]
-    st.mempool_txids_flight.note_build();
     let Ok((body, permit, guard)) = encode_txids_body_with_holds(txids, permit, guard).await else {
         return Err((actual_seq, StatusCode::INTERNAL_SERVER_ERROR));
     };
@@ -2854,25 +2854,18 @@ pub async fn mempool_txids(State(st): State<AppState>) -> Response {
             return shared_json_response(hit);
         }
         match st.mempool_txids_flight.enter() {
-            TxidsFlight::Wait(mut rx) => {
-                let res = rx
-                    .wait_for(Option::is_some)
-                    .await
-                    .ok()
-                    .and_then(|done| done.clone());
-                match res {
-                    Some(Ok((built_seq, reply))) if built_seq >= seq => {
-                        return shared_json_response(reply);
-                    }
-                    Some(Err((refused_seq, status)))
-                        if status != StatusCode::SERVICE_UNAVAILABLE || refused_seq >= seq =>
-                    {
-                        return txids_flight_response(Err((refused_seq, status)));
-                    }
-                    Some(Ok(_)) | Some(Err(_)) | None => continue,
+            FlightSlot::Wait(waiter) => match waiter.wait().await {
+                Some(Ok((built_seq, reply))) if built_seq >= seq => {
+                    return shared_json_response(reply);
                 }
-            }
-            TxidsFlight::Lead(guard) => {
+                Some(Err((refused_seq, status)))
+                    if status != StatusCode::SERVICE_UNAVAILABLE || refused_seq >= seq =>
+                {
+                    return txids_flight_response(Err((refused_seq, status)));
+                }
+                Some(Ok(_)) | Some(Err(_)) | None => continue,
+            },
+            FlightSlot::Lead(guard) => {
                 let res = build_mempool_txids(&st, mp, count, seq, guard).await;
                 return txids_flight_response(res);
             }

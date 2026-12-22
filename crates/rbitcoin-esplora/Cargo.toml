@@ -35,8 +35,7 @@ bitcoin = { workspace = true }
 # Attribute only. cargo-mutants reads it; it does not change compiled code.
 mutants = { version = "0.0.4", optional = true }
 axum = { workspace = true }
-hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio", "service"] }
+hyper = { version = "1" }
 tower = { workspace = true }
 tower-http = { workspace = true }
 tokio = { workspace = true }
