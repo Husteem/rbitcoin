@@ -1,7 +1,7 @@
 //! Minimal HTTP/1.1 helpers for Esplora/health/metrics journeys.
 
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -74,20 +74,22 @@ pub async fn http_get_full(addr: SocketAddr, path: &str) -> (u16, String, String
 
 /// Poll HTTP GET until `status_code == want` or 5s elapse.
 pub async fn http_get_status(addr: SocketAddr, path: &str, want: u16) -> (u16, String) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let got = http_get(addr, path).await;
-        if got.0 == want {
-            return got;
-        }
-        if Instant::now() >= deadline {
-            panic!(
-                "GET {path} wanted {want}, last status {} body {}",
-                got.0, got.1
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    crate::poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(50),
+        || async {
+            let got = http_get(addr, path).await;
+            if got.0 == want {
+                Ok(got)
+            } else {
+                Err(format!(
+                    "GET {path} wanted {want}, last status {} body {}",
+                    got.0, got.1
+                ))
+            }
+        },
+    )
+    .await
 }
 
 /// HTTP POST with `Content-Type: text/plain`.
@@ -105,6 +107,22 @@ pub async fn http_post(addr: SocketAddr, path: &str, body: &str) -> (u16, String
 /// HTTP POST with `Content-Type: application/json`.
 pub async fn http_post_json(addr: SocketAddr, path: &str, body: &str) -> (u16, String) {
     http_exchange(
+        addr,
+        &format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await
+}
+
+/// HTTP POST with `Content-Type: application/json`, returning `(status, full_text, trimmed_body)`.
+pub async fn http_post_json_full(
+    addr: SocketAddr,
+    path: &str,
+    body: &str,
+) -> (u16, String, String) {
+    http_exchange_full(
         addr,
         &format!(
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

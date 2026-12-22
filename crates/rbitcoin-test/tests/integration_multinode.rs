@@ -55,64 +55,12 @@ fn tip_hash_of(q: &Query) -> BlockHash {
     BlockHash::from_byte_array(rec.hash)
 }
 
-struct PaddedQueryPad {
-    keep: TempDir,
-}
-
-/// Mature regtest with basic filters sealed through height 1, once per process.
-fn padded_query_pad() -> &'static PaddedQueryPad {
-    use std::sync::OnceLock;
-    static PAD: OnceLock<PaddedQueryPad> = OnceLock::new();
-    PAD.get_or_init(|| {
-        use rbitcoin_query::accept_and_connect_block;
-        use rbitcoin_test::pad_empty_from;
-
-        let keep = TempDir::labeled("padded-query").expect("padded query pad");
-        let store = keep.path().join("store");
-        std::fs::create_dir_all(&store).unwrap();
-        let q = Query::open_or_create_tiny(&store).unwrap();
-        let params = ChainParams::regtest();
-        let genesis = regtest_genesis();
-        accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-        pad_empty_from(
-            &q,
-            &params,
-            genesis.block_hash(),
-            genesis.header.time,
-            1,
-            params.coinbase_maturity() + 1,
-        );
-        q.set_block_filter_index(true).unwrap();
-        let heights = q.index_heights(0, 1, None).unwrap();
-        let window = q.read_index_window(&heights).unwrap();
-        let built: Vec<_> = (0..heights.len())
-            .map(|i| {
-                (
-                    q.basic_filter_from_window(&window, i).unwrap(),
-                    heights[i].header_fk,
-                )
-            })
-            .collect();
-        assert_eq!(q.commit_window_filters(0, &built).unwrap(), 2);
-        assert_eq!(q.basic_filter_hwm().unwrap(), Some(1));
-        q.flush().expect("flush padded query");
-        drop(q);
-        PaddedQueryPad { keep }
-    })
-}
-
 /// Mature regtest pad with basic filters sealed through height 1 only.
 ///
-/// The chain is a private copy of the process pad. Re-open the filter index
-/// so the sealed watermark stays height 1. Live append stays off, so a later
-/// connect does not seal the rest.
+/// The chain is a private copy of the unified process pad. Live append stays
+/// off, so a later connect does not seal the rest.
 fn open_padded_query(dir: &TempDir) -> Query {
-    let dest = dir.path().join("store");
-    std::fs::create_dir_all(&dest).unwrap();
-    rbitcoin_store::testutil::copy_store_tree(&padded_query_pad().keep.path().join("store"), &dest);
-    let q = Query::open_or_create_tiny(&dest).unwrap();
-    q.set_block_filter_index(true).unwrap();
-    assert_eq!(q.basic_filter_hwm().unwrap(), Some(1));
+    let (q, _) = rbitcoin_test::open_padded_regtest_with_filters1(dir.path().join("store"));
     q
 }
 
@@ -610,50 +558,54 @@ async fn p2p_timeout_getaddr_and_keepalive_ping() {
         {
             peer.peers.disconnect_id(id);
         }
-        let drop_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let follow_in = seed
-                .peers
-                .snapshot()
-                .into_iter()
-                .any(|p| p.inbound && !p.subver.is_empty());
-            if !follow_in {
-                break;
-            }
-            if tokio::time::Instant::now() >= drop_deadline {
-                panic!("follow inbound must drop before AddrFetch");
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        rbitcoin_test::poll_until(
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+            || async {
+                let follow_in = seed
+                    .peers
+                    .snapshot()
+                    .into_iter()
+                    .any(|p| p.inbound && !p.subver.is_empty());
+                if !follow_in {
+                    Ok(())
+                } else {
+                    Err("follow inbound must drop before AddrFetch")
+                }
+            },
+        )
+        .await;
 
         let t = seed.peers.now_secs();
         seed.peers.set_mock_now(t + 24 * 60 * 60 + 1);
         peer.peers
             .addconnection(seed.local_addr, PeerConnType::AddrFetch)
             .expect("addrfetch dial");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let seed_got_getaddr = seed
-                .peers
-                .snapshot()
-                .into_iter()
-                .any(|p| p.bytesrecv_per_msg.get("getaddr").copied().unwrap_or(0) > 0);
-            let fetch_got_addr = peer.peers.snapshot().into_iter().any(|p| {
-                p.conn_type == PeerConnType::AddrFetch
-                    && (p.bytesrecv_per_msg.get("addrv2").copied().unwrap_or(0) > 0
-                        || p.bytesrecv_per_msg.get("addr").copied().unwrap_or(0) > 0)
-            });
-            if seed_got_getaddr && fetch_got_addr {
-                break;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                panic!(
-                    "AddrFetch must GetAddr and receive addr/addrv2 \
+        rbitcoin_test::poll_until(
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            || async {
+                let seed_got_getaddr = seed
+                    .peers
+                    .snapshot()
+                    .into_iter()
+                    .any(|p| p.bytesrecv_per_msg.get("getaddr").copied().unwrap_or(0) > 0);
+                let fetch_got_addr = peer.peers.snapshot().into_iter().any(|p| {
+                    p.conn_type == PeerConnType::AddrFetch
+                        && (p.bytesrecv_per_msg.get("addrv2").copied().unwrap_or(0) > 0
+                            || p.bytesrecv_per_msg.get("addr").copied().unwrap_or(0) > 0)
+                });
+                if seed_got_getaddr && fetch_got_addr {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "AddrFetch must GetAddr and receive addr/addrv2 \
                      (seed_getaddr={seed_got_getaddr})"
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+                    ))
+                }
+            },
+        )
+        .await;
         let laps = peer.peers.heartbeat_laps();
         wait_ms_until(
             2_000,
@@ -858,33 +810,74 @@ fn mine_on(node: &P2PNode, height: u32) -> BlockHash {
     h
 }
 
+/// Copy isolation across the unified plain-regtest pad snapshots (`H99`, `H100`,
+/// `H101_filters1`, `H102_spend`): extending one copy leaves sibling tips and
+/// the sealed `basic_filter_hwm == Some(1)` watermark untouched.
 #[test]
-fn padded_query_copy_keeps_the_other_tip_and_filter_hwm() {
+fn shared_regtest_pad_copy_isolation_and_filter_hwm() {
     use rbitcoin_query::accept_and_connect_block;
+    use rbitcoin_test::{open_empty_regtest_snap, open_mature_regtest_with_spend, EmptySnap};
 
-    let a = TempDir::new().unwrap();
-    let b = TempDir::new().unwrap();
-    let qa = open_padded_query(&a);
-    let qb = open_padded_query(&b);
-    assert_eq!(qa.tip_height(), qb.tip_height());
-    let tip_b = tip_hash_of(&qb);
-    assert_eq!(tip_hash_of(&qa), tip_b);
-    assert_eq!(qa.basic_filter_hwm().unwrap(), Some(1));
-    assert_eq!(qb.basic_filter_hwm().unwrap(), Some(1));
-    let h = qa.tip_height().unwrap().0;
-    let time = qa.header_at_height(Height(h)).unwrap().unwrap().1.timestamp;
-    let block = mine_regtest_block(tip_hash_of(&qa), time + 600, h + 1, vec![]);
+    let d99 = TempDir::new().unwrap();
+    let d100a = TempDir::new().unwrap();
+    let d100b = TempDir::new().unwrap();
+    let df1 = TempDir::new().unwrap();
+    let ds = TempDir::new().unwrap();
+    let (q99, _) = open_empty_regtest_snap(d99.path().join("store"), EmptySnap::H99);
+    let (q100a, _) = open_empty_regtest_snap(d100a.path().join("store"), EmptySnap::H100);
+    let (q100b, _) = open_empty_regtest_snap(d100b.path().join("store"), EmptySnap::H100);
+    let qf1 = open_padded_query(&df1);
+    let (qs, chain) =
+        open_mature_regtest_with_spend(ds.path().join("store"), &ChainParams::regtest());
+
+    let tip_100 = tip_hash_of(&q100b);
+    let tip_f1 = tip_hash_of(&qf1);
+    assert_eq!(
+        (
+            q99.tip_height(),
+            q100a.tip_height(),
+            qf1.tip_height(),
+            qs.tip_height()
+        ),
+        (
+            Some(Height(99)),
+            Some(Height(100)),
+            Some(Height(101)),
+            Some(Height(chain.tip_height()))
+        )
+    );
+    assert_eq!(tip_hash_of(&q100a), tip_100);
+    assert_eq!(qf1.basic_filter_hwm().unwrap(), Some(1));
+    assert_eq!(
+        q99.reconstruct_block_at_height(Height(99))
+            .unwrap()
+            .block_hash(),
+        q100a
+            .reconstruct_block_at_height(Height(99))
+            .unwrap()
+            .block_hash()
+    );
+
+    let time = qf1
+        .header_at_height(Height(101))
+        .unwrap()
+        .unwrap()
+        .1
+        .timestamp;
+    let next = mine_regtest_block(tip_f1, time + 600, 102, vec![]);
     accept_and_connect_block(
-        &qa,
+        &qf1,
         &ChainParams::regtest(),
-        Height(h + 1),
-        &block,
+        Height(102),
+        &next,
         Milestone::NONE,
     )
     .unwrap();
-    assert_eq!(tip_hash_of(&qb), tip_b);
-    assert_eq!(qb.basic_filter_hwm().unwrap(), Some(1));
-    assert_ne!(tip_hash_of(&qa), tip_b);
+    assert_ne!(tip_hash_of(&qf1), tip_f1);
+    assert_eq!(qf1.basic_filter_hwm().unwrap(), Some(1));
+    assert_eq!(tip_hash_of(&q100b), tip_100);
+    assert_eq!(q99.tip_height(), Some(Height(99)));
+    assert_eq!(tip_hash_of(&qs), chain.tip_hash());
 }
 
 /// Mature-pad follow: HB coinbase compact, 2-tx compact → getblocktxn, same-peer
@@ -1487,26 +1480,34 @@ async fn p2p_feeler_completes_and_closes() {
             .addconnection(dummy.local_addr, PeerConnType::Feeler)
             .expect("feeler dial");
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if rbitcoin_log::take_logs()
-                .iter()
-                .any(|(_, m)| m.contains("feeler connection completed"))
-            {
-                break;
-            }
-            if tokio::time::Instant::now() >= deadline {
+        struct LogGuard;
+        impl Drop for LogGuard {
+            fn drop(&mut self) {
                 rbitcoin_log::capture_logs(false);
-                panic!(
-                    "feeler must complete VERSION then close \
-                     (seed_live={} dummy={:?})",
-                    seed.follow_live_count(),
-                    dummy.peers.snapshot()
-                );
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        rbitcoin_log::capture_logs(false);
+        let log_guard = LogGuard;
+        rbitcoin_test::poll_until(
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            || async {
+                if rbitcoin_log::take_logs()
+                    .iter()
+                    .any(|(_, m)| m.contains("feeler connection completed"))
+                {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "feeler must complete VERSION then close \
+                     (seed_live={} dummy={:?})",
+                        seed.follow_live_count(),
+                        dummy.peers.snapshot()
+                    ))
+                }
+            },
+        )
+        .await;
+        drop(log_guard);
         assert_eq!(
             seed.follow_live_count(),
             0,
@@ -1546,15 +1547,19 @@ async fn wait_completed_inbound(
     what: &str,
     done: impl Fn(&[(SocketAddr, bool)]) -> bool,
 ) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let rows = completed_inbound(node);
-        if done(&rows) {
-            return;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "{what}: {rows:?}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    rbitcoin_test::poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        || async {
+            let rows = completed_inbound(node);
+            if done(&rows) {
+                Ok(())
+            } else {
+                Err(format!("{what}: {rows:?}"))
+            }
+        },
+    )
+    .await;
 }
 
 /// An inbound session whose VERSION carried a chosen `relay` flag.
@@ -2758,19 +2763,15 @@ fn pin_held_sixteen_vs_seventeen(
 fn reorg_same_height_then_multi_block_branch() {
     use rbitcoin_consensus::{ChainParams, Milestone};
     use rbitcoin_net::{AcceptOutcome, ChainHub};
-    use rbitcoin_query::accept_and_connect_block;
-    use rbitcoin_test::pad_empty_from;
 
     let dir = TempDir::new().unwrap();
-    let q = Query::open_or_create_tiny(dir.path().join("store")).unwrap();
     let params = ChainParams::regtest();
-    let genesis = regtest_genesis();
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let b1 = mine_regtest_block(genesis.block_hash(), genesis.header.time + 600, 1, vec![]);
-    let cb1 = b1.txdata[0].compute_txid();
-    accept_and_connect_block(&q, &params, Height(1), &b1, Milestone::NONE).unwrap();
     let last_pad = params.coinbase_maturity() + 1;
-    pad_empty_from(&q, &params, b1.block_hash(), b1.header.time, 2, last_pad);
+    let (q, blocks) = rbitcoin_test::open_empty_regtest_snap(
+        dir.path().join("store"),
+        rbitcoin_test::EmptySnap::H101,
+    );
+    let cb1 = blocks[1].txdata[0].compute_txid();
     let hub = ChainHub::new(q, params, Milestone::NONE);
     assert_eq!(hub.tip_height(), Some(last_pad));
 
@@ -2927,19 +2928,20 @@ fn pin_fake_work_side_does_not_rewind(hub: &rbitcoin_net::ChainHub) {
 /// RPC `sendrawtransaction` is not the serving-only refuse.
 async fn pin_blocksonly_relay_off_after_ibd(rpc_addr: SocketAddr) {
     use serde_json::json;
-    use std::time::Instant;
 
-    let deadline = Instant::now() + Duration::from_secs(8);
-    loop {
-        let bc = jsonrpc(rpc_addr, "getblockchaininfo", json!([])).await;
-        if bc["result"]["initialblockdownload"] == false {
-            break;
-        }
-        if Instant::now() >= deadline {
-            panic!("IBD never cleared after height 3: {bc}");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    rbitcoin_test::poll_until(
+        Duration::from_secs(8),
+        Duration::from_millis(50),
+        || async {
+            let bc = jsonrpc(rpc_addr, "getblockchaininfo", json!([])).await;
+            if bc["result"]["initialblockdownload"] == false {
+                Ok(())
+            } else {
+                Err(format!("IBD never cleared after height 3: {bc}"))
+            }
+        },
+    )
+    .await;
     let net = jsonrpc(rpc_addr, "getnetworkinfo", json!([])).await;
     assert_eq!(net["result"]["localrelay"], false, "{net}");
     let mem = jsonrpc(rpc_addr, "getmempoolinfo", json!([])).await;
@@ -3022,7 +3024,6 @@ async fn pin_blocksonly_seeder_tx_disconnects(
 
     use bitcoin::OutPoint;
     use serde_json::json;
-    use std::time::Instant;
 
     let dummy = rbitcoin_consensus::testutil::tx_v2(
         vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
@@ -3055,20 +3056,24 @@ async fn pin_blocksonly_seeder_tx_disconnects(
         },
     )
     .await;
-    let gone_deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let peers = jsonrpc(rpc_addr, "getpeerinfo", json!([])).await;
-        if peers["result"].as_array().is_some_and(|a| {
-            a.iter()
-                .all(|p| p["id"].as_u64().is_none_or(|id| !ids.contains(&id)))
-        }) {
-            break;
-        }
-        if Instant::now() >= gone_deadline {
-            panic!("blocksonly node still connected after unsolicited tx: {peers}");
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    rbitcoin_test::poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        || async {
+            let peers = jsonrpc(rpc_addr, "getpeerinfo", json!([])).await;
+            if peers["result"].as_array().is_some_and(|a| {
+                a.iter()
+                    .all(|p| p["id"].as_u64().is_none_or(|id| !ids.contains(&id)))
+            }) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "blocksonly node still connected after unsolicited tx: {peers}"
+                ))
+            }
+        },
+    )
+    .await;
 }
 
 /// Product `run_p2p --blocksonly`: `--connect` to a live seeder; process RPC
@@ -3080,10 +3085,8 @@ async fn node_run_p2p_short() {
     // tip inv yet. A fast run still ends on `stop`.
     let wall = llvm_cov_wall(120, 180);
     let fut = async {
-        use rbitcoin_node::{run_p2p, NodeConfig};
-        use rbitcoin_primitives::Network;
+        use rbitcoin_node::run_p2p;
         use serde_json::json;
-        use std::time::Instant;
 
         let seed_dir = TempDir::new().unwrap();
         let node_dir = TempDir::new().unwrap();
@@ -3093,27 +3096,13 @@ async fn node_run_p2p_short() {
         let seed_addr = seed.local_addr;
         let node_path = node_dir.path().to_path_buf();
 
-        let mut cfg = NodeConfig::default()
-            .with_datadir(node_dir.path())
-            .with_network(Network::Regtest)
-            .with_p2p_listen(any_port())
-            .with_tiny_heads();
+        let mut cfg = rbitcoin_test::node::regtest_node_cfg(node_dir.path());
         cfg.listen.connect = vec![NetAddr::Ip(seed_addr)];
-        cfg.listen.use_seeds = false;
         cfg.listen.electrum = Some(any_port());
         cfg.listen.esplora = Some(rbitcoin_esplora::EsploraListen::Tcp(any_port()));
         cfg.shindex = true;
         cfg.rpc.listen = Some(any_port());
-        std::fs::write(node_dir.path().join("rpc.token"), "pass").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                node_dir.path().join("rpc.token"),
-                std::fs::Permissions::from_mode(0o600),
-            )
-            .unwrap();
-        }
+        rbitcoin_test::jsonrpc::write_rpc_token(node_dir.path());
         cfg.max_run_secs = Some(wall.as_secs().saturating_add(30));
         cfg.connect_redial = rbitcoin_net::REDIAL_INTERVAL_TEST;
         cfg.mempool.blocksonly = true;
@@ -3126,15 +3115,19 @@ async fn node_run_p2p_short() {
             let esplora_addr = published_listener(&node_path, "esplora").await;
             wait_listeners(&[rpc_addr, electrum_addr, esplora_addr]).await;
 
-            let deadline = Instant::now() + Duration::from_secs(20);
-            let mut count = jsonrpc(rpc_addr, "getblockcount", json!([])).await;
-            while count["result"] != 3 {
-                if Instant::now() >= deadline {
-                    panic!("getblockcount never reached 3: {count}");
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                count = jsonrpc(rpc_addr, "getblockcount", json!([])).await;
-            }
+            rbitcoin_test::poll_until(
+                Duration::from_secs(20),
+                Duration::from_millis(50),
+                || async {
+                    let count = jsonrpc(rpc_addr, "getblockcount", json!([])).await;
+                    if count["result"] == 3 {
+                        Ok(())
+                    } else {
+                        Err(format!("getblockcount never reached 3: {count}"))
+                    }
+                },
+            )
+            .await;
 
             let peers = jsonrpc(rpc_addr, "getpeerinfo", json!([])).await;
             let rows = peers["result"].as_array().expect("getpeerinfo array");
@@ -3259,25 +3252,29 @@ async fn node_run_p2p_short() {
             // Core keeps reconnecting a `-connect` address that drops.
             // The suite passes a 250ms redial. A 2s operator tick must fail
             // this, not merely slow it down.
-            let re_deadline = Instant::now() + Duration::from_secs(1);
-            loop {
-                let peers = jsonrpc(rpc_addr, "getpeerinfo", json!([])).await;
-                let back = peers["result"].as_array().is_some_and(|rows| {
-                    rows.iter().any(|p| {
-                        p["addr"] == addr.as_str()
-                            && p["inbound"] == false
-                            && p["connection_type"] == "manual"
-                            && p["id"].as_u64() != Some(id)
-                    })
-                });
-                if back {
-                    break;
-                }
-                if Instant::now() >= re_deadline {
-                    panic!("--connect peer was not redialled after disconnectnode: {peers}");
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+            rbitcoin_test::poll_until(
+                Duration::from_secs(1),
+                Duration::from_millis(50),
+                || async {
+                    let peers = jsonrpc(rpc_addr, "getpeerinfo", json!([])).await;
+                    let back = peers["result"].as_array().is_some_and(|rows| {
+                        rows.iter().any(|p| {
+                            p["addr"] == addr.as_str()
+                                && p["inbound"] == false
+                                && p["connection_type"] == "manual"
+                                && p["id"].as_u64() != Some(id)
+                        })
+                    });
+                    if back {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "--connect peer was not redialled after disconnectnode: {peers}"
+                        ))
+                    }
+                },
+            )
+            .await;
             wait_ms_until(
                 3_000,
                 || {
@@ -3301,8 +3298,8 @@ async fn node_run_p2p_short() {
                 let r = jsonrpc(rpc_addr, "addnode", json!([addr.clone(), cmd])).await;
                 assert!(r["error"].is_null(), "addnode {cmd}: {r}");
             }
-            let quiet = Instant::now() + Duration::from_millis(500);
-            while Instant::now() < quiet {
+            let quiet = std::time::Instant::now() + Duration::from_millis(500);
+            while std::time::Instant::now() < quiet {
                 let peers = jsonrpc(rpc_addr, "getpeerinfo", json!([])).await;
                 let n = peers["result"].as_array().map_or(0, |rows| {
                     rows.iter().filter(|p| p["addr"] == addr.as_str()).count()

@@ -10,18 +10,44 @@ pub mod journey_node;
 pub mod jsonrpc;
 pub mod listeners;
 pub mod mine;
+pub mod node;
 #[cfg(feature = "overlay")]
 pub mod overlay;
 
 pub use i2p_dest::i2p_b32_from_dest;
 
 pub use chain_fixture::{
-    assert_reconstruct_eq, build_mature_regtest_with_spend, open_mature_regtest_with_spend,
-    pad_empty_from, MatureRegtestChain,
+    assert_reconstruct_eq, open_empty_regtest_snap, open_mature_regtest_with_spend,
+    open_padded_regtest_with_filters1, pad_empty_from, EmptySnap, MatureRegtestChain,
 };
 
 use std::path::PathBuf;
 use std::time::Duration;
+
+/// Poll `step` every `interval` until it returns `Ok(T)` or `timeout` elapses.
+///
+/// Uses `tokio::time::Instant` so it also works under paused clocks.
+pub async fn poll_until<T, E: std::fmt::Display, Fut>(
+    timeout: Duration,
+    interval: Duration,
+    mut step: impl FnMut() -> Fut,
+) -> T
+where
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match step().await {
+            Ok(v) => return v,
+            Err(e) => {
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("{e}");
+                }
+                tokio::time::sleep(interval).await;
+            }
+        }
+    }
+}
 
 /// `default_secs`, or `llvm_secs` when `CARGO_LLVM_COV` is set.
 pub fn llvm_cov_wall(default_secs: u64, llvm_secs: u64) -> Duration {
