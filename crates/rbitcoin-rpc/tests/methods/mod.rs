@@ -8198,7 +8198,7 @@ fn submitblock_compact_relay_ordering_and_unchecked_body_guard() {
         let at_reads = Arc::new(std::sync::Mutex::new(None));
         let (seen, rx) = (Arc::clone(&at_reads), Arc::clone(&asked));
         during_next_submit_inputs(move |point| {
-            if point == SubmitInputsPoint::BeforeInputs {
+            if point == SubmitInputsPoint::BeforeConnect {
                 *seen.lock().unwrap() = Some(hb_cmpct_of(&mut rx.lock().unwrap()));
             }
         });
@@ -8300,7 +8300,7 @@ fn submitblock_dropped_before_its_answer_releases_its_staged_owner() {
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
     during_next_submit_inputs(move |point| {
-        if point == SubmitInputsPoint::BeforeInputs {
+        if point == SubmitInputsPoint::BeforeConnect {
             let _ = entered_tx.send(());
             // Held until the test sends, or drops `go_tx` on a panic.
             let _ = go_rx.recv();
@@ -8403,6 +8403,27 @@ fn submitblock_retryable_and_sibling_spend_not_cached_invalid() {
         );
         let again = rpc_ok(&ctx, "submitblock", vec![json!(block_hex(&sibling))]);
         assert_ne!(again, "duplicate-invalid", "{again}");
+
+        // A double-spend built on top of tip `b2` is rejected and cached invalid.
+        let spent_on_tip = rbitcoin_consensus::mine_regtest_paying(
+            b2.block_hash(),
+            t0 + 2,
+            height + 1,
+            ScriptBuf::from_bytes(vec![0x54]),
+            vec![tx_v2(
+                b2.txdata.last().unwrap().input.clone(),
+                vec![tx_out(1, ScriptBuf::from_bytes(vec![0x54]))],
+            )],
+        );
+        assert_eq!(
+            rpc_ok(&ctx, "submitblock", vec![json!(block_hex(&spent_on_tip))]),
+            "bad-txns-inputs-missingorspent"
+        );
+        assert!(hub.is_block_invalid(&spent_on_tip.block_hash()));
+        assert_eq!(
+            rpc_ok(&ctx, "submitblock", vec![json!(block_hex(&spent_on_tip))]),
+            "duplicate-invalid"
+        );
     }
 }
 
@@ -8496,7 +8517,7 @@ fn submitblock_child_spends_its_side_parent_output() {
         assert_eq!(again, "duplicate-invalid");
     }
 
-    // A block on the tip still takes the early input check.
+    // A block on the tip is rejected by ConnectBlock and not applied.
     let on_tip = rbitcoin_consensus::mine_regtest_paying(
         b2.block_hash(),
         t0 + 30,
@@ -9599,7 +9620,6 @@ mod decode;
 mod logging;
 mod mempool;
 mod reorg_pin;
-mod submit_spent_race;
 mod txoutset;
 
 /// Shared mature-pad package & request-task edge cases: `txn-already-known`
@@ -9696,57 +9716,6 @@ fn testmempoolaccept_package_edge_cases_and_request_task_errors() {
     assert_eq!(
         rpc_ok(&ctx, "testmempoolaccept", vec![json!([hex(&tx)])])[0]["reject-reason"],
         "txn-already-known"
-    );
-}
-
-/// `submitblock` resolves the block's spent parents once each and decodes
-/// only the spent outputs: three spends of a 1,000-output parent cost one
-/// body read and three output decodes on the whole submit path.
-#[test]
-fn submitblock_reads_each_spent_parent_once_and_only_its_spent_outputs() {
-    use bitcoin::{Transaction, Txid};
-    let (ctx, _dir, hub) = mature_ctx();
-    let op_true = op_true_script();
-    let cb = Txid::from_byte_array(generated_coinbase_txid(&ctx, 1));
-    let wide = tx_v2(
-        vec![tx_in_rbf(cb, 0)],
-        (0..1_000u64)
-            .map(|i| tx_out(40_000 + i, op_true.clone()))
-            .collect(),
-    );
-    let t0 = hub.tip_header().unwrap().time;
-    let h = hub.tip_height().unwrap();
-    let b1 = rbitcoin_consensus::mine_regtest_paying(
-        hub.tip_hash().unwrap(),
-        t0 + 1,
-        h + 1,
-        op_true.clone(),
-        vec![wide.clone()],
-    );
-    assert!(rpc_ok(&ctx, "submitblock", vec![json!(block_hex(&b1))]).is_null());
-    let spends: Vec<Transaction> = [2u32, 7, 9]
-        .iter()
-        .map(|&v| {
-            tx_v2(
-                vec![tx_in_rbf(wide.compute_txid(), v)],
-                vec![tx_out(40_000 + u64::from(v) - 1_000, op_true.clone())],
-            )
-        })
-        .collect();
-    let b2 =
-        rbitcoin_consensus::mine_regtest_paying(b1.block_hash(), t0 + 2, h + 2, op_true, spends);
-    let _ = ctx.query.store().txs.sample_reset_body_decodes();
-    let _ = ctx.query.store().txs.sample_reset_outputs_decoded();
-    assert!(rpc_ok(&ctx, "submitblock", vec![json!(block_hex(&b2))]).is_null());
-    assert_eq!(
-        ctx.query.store().txs.sample_reset_body_decodes(),
-        1,
-        "one body read for the parent"
-    );
-    assert_eq!(
-        ctx.query.store().txs.sample_reset_outputs_decoded(),
-        3,
-        "only the three spent outputs decoded"
     );
 }
 

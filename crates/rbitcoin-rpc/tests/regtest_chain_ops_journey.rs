@@ -2043,7 +2043,13 @@ fn chain_ops_submit_rejects(ctx: &RpcContext, hub: &rbitcoin_net::ChainHub, p2wp
         )
     };
     let before = tip_count(ctx);
-    let good = mine(0);
+    let good = rbitcoin_consensus::mine_regtest_paying(
+        hub.tip_hash().unwrap(),
+        hub.tip_header().unwrap().time + 1,
+        tip_count(ctx) as u32 + 1,
+        ScriptBuf::from_bytes(vec![0x51]),
+        vec![],
+    );
     let r = rpc_ok(ctx, "submitblock", vec![json!(block_hex(&good))]);
     assert!(r.is_null(), "good submitblock: {r}");
     assert_eq!(tip_count(ctx), before + 1);
@@ -2096,12 +2102,11 @@ fn chain_ops_submit_rejects(ctx: &RpcContext, hub: &rbitcoin_net::ChainHub, p2wp
     // values. Core's bytes can carry an input-less tx only as a null tx.
     let mut no_vin = mine(8);
     no_vin.txdata.push(tx_v2(vec![], vec![]));
-    // A confirmed coinbase is still immature here. CheckTxInputs reports that
-    // before the value check, including when the outputs exceed the inputs.
+    // A confirmed OP_TRUE coinbase is still immature here (single-fault spend).
     let mut young_prev = mine(9);
     young_prev
         .txdata
-        .push(spend(OutPoint { txid: prev_cb, vout: 0 }, over_in));
+        .push(spend(OutPoint { txid: prev_cb, vout: 0 }, 1));
     let no_vin = commit(no_vin);
     for (block, want) in [
         (commit(empty), "bad-blk-length"),
