@@ -8,5 +8,5 @@ Changed
   404 `Block not found`, an unknown txid 404 `Transaction not found`
   (`Transaction not found or is unconfirmed` on the merkle proofs), a block
   tx index past the end 404 `tx index out of range`. A `0x` prefix on a path
-  hash is refused. The address or scripthash is read before a path cursor.
+  hash or path cursor is refused. The address or scripthash is read before a path cursor.
   `/internal/*`, `?asof=` and a malformed path cursor keep 404 `Not Found`.

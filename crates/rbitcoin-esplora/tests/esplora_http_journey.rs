@@ -1596,6 +1596,31 @@ async fn malformed_and_unknown_segments_answer_as_electrs() {
     ] {
         cases.push(expect(format!("/block/{unknown}{suffix}"), 404, "Block not found"));
     }
+    // A path cursor and the rbitcoin-only routes keep 404 `Not Found`. The
+    // coinbase of block 1 is a real txid, so its `0x` form fails only on
+    // the prefix.
+    let coinbase_txid = block_hash_hex(&q.block_txids(Height(1)).unwrap()[0]);
+    let real_prefixed = format!("0x{coinbase_txid}");
+    let sh = "cd".repeat(32);
+    let regtest = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+    for cursor in ["zz", short.as_str(), real_prefixed.as_str()] {
+        for owner in [format!("/address/{regtest}"), format!("/scripthash/{sh}")] {
+            for list in ["chain", "summary"] {
+                cases.push(expect(format!("{owner}/txs/{list}/{cursor}"), 404, "Not Found"));
+            }
+        }
+        cases.push(expect(format!("/tx/{cursor}/out/0"), 404, "Not Found"));
+        cases.push(expect(
+            format!("/mempool/txids/page/{cursor}"),
+            400,
+            "unparseable txid",
+        ));
+    }
+    cases.push(expect(
+        format!("/block/0x{}/txs/summary", block_hash_hex(&hashes[1])),
+        404,
+        "Not Found",
+    ));
     let known = block_hash_hex(&hashes[1]);
     cases.push(expect(
         format!("/block/{known}/txid/1"),

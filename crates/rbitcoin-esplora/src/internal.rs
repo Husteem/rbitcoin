@@ -4,11 +4,11 @@ use crate::handlers::{confirmed_output_count, spawn_join, write_outspends};
 #[cfg(unix)]
 use crate::handlers::{outspend_json, resolve_address_sh, sh_info_reply};
 use crate::server::{
-    block_hash_hex, json_bytes_reply, json_reply_here, maybe_attach_view, parse_hash32,
+    block_hash_hex, json_bytes_reply, json_reply_here, maybe_attach_view, parse_path_hash32,
     pin_or_reject, store_err, stored_tx_listing, AppState,
 };
 #[cfg(unix)]
-use crate::server::{not_found, parse_scripthash, AsOf};
+use crate::server::{not_found, parse_hash32, parse_path_scripthash, AsOf};
 #[cfg(unix)]
 use crate::tx_json::{
     build_tx_json, build_tx_json_from_tx, build_tx_json_from_tx_with_status, tx_status_json,
@@ -244,7 +244,7 @@ pub async fn get_internal_mempool_txs_cursor(
     Path(last): Path<String>,
     AxumQuery(q): AxumQuery<MaxTxs>,
 ) -> Response {
-    let Ok(id) = parse_hash32(&last) else {
+    let Ok(id) = parse_path_hash32(&last) else {
         return bad_request("unparseable txid");
     };
     let last = Txid::from_byte_array(id);
@@ -277,7 +277,7 @@ pub async fn get_mempool_txids_page_cursor(
     Path(last): Path<String>,
     AxumQuery(q): AxumQuery<MaxTxs>,
 ) -> Response {
-    let Ok(id) = parse_hash32(&last) else {
+    let Ok(id) = parse_path_hash32(&last) else {
         return bad_request("unparseable txid");
     };
     let last = Txid::from_byte_array(id);
@@ -291,7 +291,7 @@ pub async fn get_internal_block_txs(
     Path(hash_hex): Path<String>,
 ) -> Response {
     spawn_join(move || {
-        let Ok(hash) = parse_hash32(&hash_hex) else {
+        let Ok(hash) = parse_path_hash32(&hash_hex) else {
             return not_found();
         };
         let Some((header_fk, rec)) = (match st.query.get_header_by_hash(&hash) {
@@ -362,7 +362,7 @@ pub async fn get_internal_scripthash(
     Path(sh_hex): Path<String>,
     AsOf(asof): AsOf,
 ) -> Response {
-    let Ok(sh) = parse_scripthash(&sh_hex) else {
+    let Ok(sh) = parse_path_scripthash(&sh_hex) else {
         return not_found();
     };
     spawn_join(move || {
@@ -397,7 +397,7 @@ pub async fn get_internal_scripthash_history(
     Path(sh_hex): Path<String>,
     AsOf(asof): AsOf,
 ) -> Response {
-    let Ok(sh) = parse_scripthash(&sh_hex) else {
+    let Ok(sh) = parse_path_scripthash(&sh_hex) else {
         return not_found();
     };
     sh_history_stream(st, sh, asof).await

@@ -23,8 +23,11 @@ info:
     txid is **404** `Transaction not found` (`Transaction not found or is
     unconfirmed` on the merkle proofs), an unknown block **404** `Block not
     found`. `/internal/*`, `/block/{hash}/txs/summary`,
-    `/tx/{txid}/out/{vout}`, `?asof=` and a path cursor keep **404** `Not
-    Found` for a malformed hash.
+    `/tx/{txid}/out/{vout}`, `?asof=` and the `/txs/chain` and
+    `/txs/summary` path cursors keep **404** `Not Found` for a malformed
+    hash; the `/mempool/txids/page` cursor is **400** `unparseable txid`. No
+    path hash or cursor takes a `0x` prefix; `?asof=`, `?after_txid=` and
+    hashes in a request body do.
 
     ## Stored block reads
     Hash-addressed block routes admit active blocks and blocks disconnected
@@ -317,8 +320,8 @@ paths:
       summary: Txid, fee, weight, and value of every tx in the block (rbitcoin dialect)
       description: |
         Not in Blockstream Esplora API.md. One array row per tx in block order,
-        coinbase first (fee 0). Same 404s as `/txids`; this static segment wins
-        over `/txs/{start_index}`. No `--sh-index`. A pruned block whose
+        coinbase first (fee 0). A malformed or unknown hash is 404
+        `Not Found`; this static segment wins over `/txs/{start_index}`. No `--sh-index`. A pruned block whose
         `txstat` rows predate schema 25 is 404 `pruned` on the active chain.
         An unstamped stale block is 404 without reconstruction.
       parameters: [{ $ref: "#/components/parameters/BlockHash" }]
@@ -708,7 +711,8 @@ paths:
       tags: [addresses]
       summary: Mempool txs for the scripthash (up to 50)
       description: |
-        Does **not** accept `?asof=` (404). Bad hex is 404 `Not Found`.
+        Does **not** accept `?asof=` (404). A malformed scripthash is 400
+        (`Invalid hex string` or `Invalid scripthash`).
         A valid scripthash with nothing in the mempool is 200 `[]`.
         These responses are not chain-tip stamped.
       parameters: [{ $ref: "#/components/parameters/Scripthash" }]
@@ -1414,11 +1418,11 @@ components:
   schemas:
     Hash:
       type: string
-      description: Display-order hex. Uppercase and an optional `0x` / `0X` prefix are accepted.
+      description: Display-order hex. Uppercase is accepted. An optional `0x` / `0X` prefix is accepted in a query or body, not in a path.
       pattern: "^(?:0[xX])?[0-9a-fA-F]{64}$"
     Scripthash:
       type: string
-      description: SHA256 of the scriptPubKey, hex in digest order (not reversed). Uppercase and an optional `0x` / `0X` prefix are accepted.
+      description: SHA256 of the scriptPubKey, hex in digest order (not reversed). Uppercase is accepted. An optional `0x` / `0X` prefix is accepted in a query or body, not in a path.
       pattern: "^(?:0[xX])?[0-9a-fA-F]{64}$"
     Block:
       type: object

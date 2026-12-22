@@ -3,10 +3,10 @@
 use crate::server::{
     attach_chain_view, bad_request, block_hash_hex, block_not_found, block_store_err, hash_or_400,
     json_bytes_reply, json_reply_here, maybe_attach_view, not_found, parse_hash32,
-    parse_scripthash, pin_or_reject, plain_ok, scripthash_or_400, shared_json_response, store_err,
-    stored_tx_listing, tx_body_source, tx_not_found, tx_store_err, tx_unconfirmed_not_found,
-    tx_unconfirmed_store_err, AppState, AsOf, FlightGuard, FlightSlot, GbtCache, GbtFlightOutcome,
-    JoinClient, SharedReply, TxBody, TxidsBuildResult,
+    parse_path_hash32, parse_scripthash, pin_or_reject, plain_ok, scripthash_or_400,
+    shared_json_response, store_err, stored_tx_listing, tx_body_source, tx_not_found, tx_store_err,
+    tx_unconfirmed_not_found, tx_unconfirmed_store_err, AppState, AsOf, FlightGuard, FlightSlot,
+    GbtCache, GbtFlightOutcome, JoinClient, SharedReply, TxBody, TxidsBuildResult,
 };
 use crate::tx_json::{
     build_tx_json, build_tx_json_from_tx, confirmed_status_json_in, history_items_to_tx_json,
@@ -388,7 +388,7 @@ pub async fn block_txs_summary(
     Path(hash_hex): Path<String>,
 ) -> Response {
     spawn_join(move || {
-        let Ok(hash) = parse_hash32(&hash_hex) else {
+        let Ok(hash) = parse_path_hash32(&hash_hex) else {
             return not_found();
         };
         match st.query.block_tx_summary(&hash) {
@@ -759,7 +759,7 @@ pub async fn tx_out(
     AsOf(asof): AsOf,
 ) -> Response {
     spawn_join(move || {
-        let Ok(txid) = parse_hash32(&txid_hex) else {
+        let Ok(txid) = parse_path_hash32(&txid_hex) else {
             return not_found();
         };
         let fk = match st.query.tx_fk_by_txid(&txid) {
@@ -1686,7 +1686,7 @@ pub async fn scripthash_txs_chain_cursor(
         Ok(sh) => sh,
         Err(r) => return r,
     };
-    let Ok(after) = parse_hash32(&last) else {
+    let Ok(after) = parse_path_hash32(&last) else {
         return not_found();
     };
     spawn_join(move || chain_page_sh(&st, &sh, Some(after), asof, client.as_deref())).await
@@ -1714,7 +1714,7 @@ pub async fn address_txs_chain_cursor(
         Ok(sh) => sh,
         Err(r) => return r,
     };
-    let Ok(after) = parse_hash32(&last) else {
+    let Ok(after) = parse_path_hash32(&last) else {
         return not_found();
     };
     spawn_join(move || chain_page_sh(&st, &sh, Some(after), asof, client.as_deref())).await
@@ -1795,7 +1795,7 @@ pub async fn scripthash_txs_summary_cursor(
         Ok(sh) => sh,
         Err(r) => return r,
     };
-    let Ok(after) = parse_hash32(&last) else {
+    let Ok(after) = parse_path_hash32(&last) else {
         return not_found();
     };
     spawn_join(move || summary_page_sh(&st, &sh, Some(after), asof, client.as_deref())).await
@@ -1830,7 +1830,7 @@ pub async fn address_txs_summary_cursor(
         Ok(sh) => sh,
         Err(r) => return r,
     };
-    let Ok(after) = parse_hash32(&last) else {
+    let Ok(after) = parse_path_hash32(&last) else {
         return not_found();
     };
     spawn_join(move || summary_page_sh(&st, &sh, Some(after), asof, client.as_deref())).await

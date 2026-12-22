@@ -2188,11 +2188,26 @@ pub fn block_store_err(e: rbitcoin_query::QueryError) -> Response {
 /// refused as mempool/electrs refuses it.
 #[allow(clippy::result_large_err)] // axum Response, same as the other handlers
 pub fn hash_or_400(s: &str) -> Result<[u8; 32], Response> {
-    // `parse_hash32` takes a `0x` prefix; mempool/electrs does not.
+    parse_path_hash32(s).map_err(|()| bad_request("Invalid hex hash"))
+}
+
+/// [`parse_hash32`] for a path segment, cursors included: a `0x` prefix is
+/// refused, as mempool/electrs refuses it.
+#[allow(clippy::result_unit_err)] // the caller picks the status and text
+pub fn parse_path_hash32(s: &str) -> Result<[u8; 32], ()> {
     if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(bad_request("Invalid hex hash"));
+        return Err(());
     }
-    parse_hash32(s).map_err(|()| bad_request("Invalid hex hash"))
+    parse_hash32(s)
+}
+
+/// [`parse_scripthash`] for a path segment: a `0x` prefix is refused.
+#[allow(clippy::result_unit_err)] // the caller picks the status and text
+pub fn parse_path_scripthash(s: &str) -> Result<[u8; 32], ()> {
+    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(());
+    }
+    parse_scripthash(s)
 }
 
 /// A `:hash` scripthash path segment, or mempool/electrs' 400: `Invalid hex
