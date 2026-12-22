@@ -1453,25 +1453,23 @@ pub fn fill_witness_reserved_value(hub: &rbitcoin_net::ChainHub, block: &mut Blo
     }
 }
 
-#[doc(hidden)]
-pub enum SubmitPrep {
+enum SubmitPrep {
     Done(SubmitBlockOutcome),
-    /// Core `AcceptBlock` checks passed. The input reads are next.
+    /// Core `AcceptBlock` checks passed. Ready to relay and connect.
     Ready {
         block: Block,
         already_held: bool,
         /// False when the parent was not found, so no body rule ran (not
         /// even the merkle root). Only the connect checks such a body: it is
-        /// not relayed and its inputs are not read early.
+        /// not relayed.
         body_checked: bool,
     },
 }
 
-/// Cheap `submitblock` checks, up to Core `AcceptBlock`. The input reads
-/// ([`submit_input_reads`]) and the connect are separate so HTTP can relay
-/// the block first and await the connect off the blocking pool.
-#[doc(hidden)]
-pub fn prepare_submit(hub: &rbitcoin_net::ChainHub, mut block: Block) -> SubmitPrep {
+/// Cheap `submitblock` checks, up to Core `AcceptBlock`. Separate from the
+/// connect so HTTP can relay the block first and await connect off the
+/// blocking pool.
+fn prepare_submit(hub: &rbitcoin_net::ChainHub, mut block: Block) -> SubmitPrep {
     use bitcoin::Target;
     let hash = block.block_hash();
     if hub.is_block_invalid(&hash) {
@@ -1520,21 +1518,6 @@ pub fn prepare_submit(hub: &rbitcoin_net::ChainHub, mut block: Block) -> SubmitP
     }
 }
 
-/// Cheap input reads for a block [`prepare_submit`] passed. `None` goes on
-/// to connect. Core reads inputs only in `ConnectBlock`, after
-/// `NewPoWValidBlock`.
-#[doc(hidden)]
-pub fn submit_input_reads(
-    hub: &rbitcoin_net::ChainHub,
-    block: &Block,
-) -> Option<SubmitBlockOutcome> {
-    match cheap_submit_tx_reject(hub.query.as_ref(), block, hub.params.coinbase_maturity()) {
-        Err(e) => Some(SubmitBlockOutcome::Error(format!("store: {e}"))),
-        Ok(Some(reason)) => Some(reject_submit(hub, block, reason)),
-        Ok(None) => None,
-    }
-}
-
 fn reject_submit(
     hub: &rbitcoin_net::ChainHub,
     block: &Block,
@@ -1552,8 +1535,7 @@ fn reject_submit(
     SubmitBlockOutcome::Rejected(reason)
 }
 
-#[doc(hidden)]
-pub fn finish_submit(
+fn finish_submit(
     hub: &rbitcoin_net::ChainHub,
     already_held: bool,
     block: &Block,
@@ -1597,111 +1579,6 @@ fn submit_outcome_json(outcome: SubmitBlockOutcome) -> Result<Value, Value> {
     }
 }
 
-/// The active tip as one read: its height and header fk.
-fn tip_at(
-    query: &rbitcoin_query::Query,
-) -> Result<Option<(u32, rbitcoin_primitives::Fk)>, rbitcoin_store::StoreError> {
-    let Some(h) = query.tip_height() else {
-        return Ok(None);
-    };
-    Ok(query.store().confirmed.get(h)?.map(|fk| (h.0, fk)))
-}
-
-/// Spend height of `block` when its parent is confirmed, and whether that
-/// parent is `tip`. The tip parent is a header-fk compare. Any other parent
-/// uses the best-chain hash index.
-fn cheap_spend_height(
-    query: &rbitcoin_query::Query,
-    block: &Block,
-    tip: Option<(u32, rbitcoin_primitives::Fk)>,
-) -> Result<Option<(u32, bool)>, rbitcoin_store::StoreError> {
-    use rbitcoin_store::StoreError;
-    let prev = block.header.prev_blockhash.to_byte_array();
-    let parent_fk = match query.get_header_by_hash(&prev) {
-        Ok(Some((fk, _))) => fk,
-        Ok(None) | Err(StoreError::NotFound) => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if let Some((h, fk)) = tip {
-        if fk == parent_fk {
-            return Ok(Some((h.saturating_add(1), true)));
-        }
-    }
-    Ok(query
-        .height_of_hash(&prev)?
-        .map(|h| (h.0.saturating_add(1), false)))
-}
-
-/// Core `CheckTxInputs`: a coinbase spend inside the maturity window is
-/// `bad-txns-premature-spend-of-coinbase` before the value check.
-#[doc(hidden)]
-pub fn cheap_immature_coinbase(
-    query: &rbitcoin_query::Query,
-    create_fk: rbitcoin_primitives::Fk,
-    spend_height: u32,
-    maturity: u32,
-) -> Result<bool, rbitcoin_store::StoreError> {
-    use rbitcoin_store::StoreError;
-    let created_h = match query.store().tx_height_get(create_fk) {
-        Ok(Some(h)) => h,
-        Ok(None) | Err(StoreError::NotFound) => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    if spend_height >= created_h.saturating_add(maturity) {
-        return Ok(false);
-    }
-    let coinbases = query.store().coinbase_fk_at_heights(&[created_h])?;
-    Ok(coinbases.get(&created_h).copied() == Some(create_fk))
-}
-
-/// A block's spent parents by txid: the parent's create fk and its spent
-/// outputs by vout.
-pub type BlockParents = std::collections::HashMap<
-    Txid,
-    (
-        rbitcoin_primitives::Fk,
-        std::collections::HashMap<u32, rbitcoin_store::OutputRecord>,
-    ),
->;
-
-/// The outputs a block spends from the archive, keyed by parent txid: one
-/// txid resolve and one body read per parent, decoding only the spent
-/// vouts. A parent with no row, and a vout past its output count, are
-/// absent. Outputs created inside the block are the caller's.
-pub fn confirmed_parents_of(
-    query: &rbitcoin_query::Query,
-    block: &Block,
-    txids: &[Txid],
-) -> Result<BlockParents, rbitcoin_store::StoreError> {
-    use rbitcoin_store::StoreError;
-    let in_block: std::collections::HashSet<&Txid> = txids.iter().collect();
-    let mut vouts_by_parent: std::collections::HashMap<Txid, Vec<u32>> =
-        std::collections::HashMap::new();
-    for inp in block.txdata.iter().skip(1).flat_map(|tx| &tx.input) {
-        let op = inp.previous_output;
-        if !in_block.contains(&op.txid) {
-            vouts_by_parent.entry(op.txid).or_default().push(op.vout);
-        }
-    }
-    let mut parents = std::collections::HashMap::with_capacity(vouts_by_parent.len());
-    for (txid, mut vouts) in vouts_by_parent {
-        vouts.sort_unstable();
-        vouts.dedup();
-        let fk = match query.tx_fk_by_txid(&txid.to_byte_array()) {
-            Ok(Some(fk)) => fk,
-            Ok(None) | Err(StoreError::NotFound) => continue,
-            Err(e) => return Err(e),
-        };
-        let outs = match query.tx_outputs_at_fk(fk, &vouts) {
-            Ok(outs) => outs,
-            Err(StoreError::NotFound) => continue,
-            Err(e) => return Err(e),
-        };
-        parents.insert(txid, (fk, outs.into_iter().collect()));
-    }
-    Ok(parents)
-}
-
 /// Hard consensus rejects stick. A mutated body, a missing or invalid parent,
 /// a block that is only too far in the future, and a block older than median
 /// time stay retryable. A warn-and-apply fault stays retryable while
@@ -1739,10 +1616,8 @@ pub fn submit_reason_is_mutated(block: &Block, reason: &str) -> bool {
 pub enum SubmitInputsPoint {
     /// After the block checks, before the relay pick.
     AfterBlockChecks,
-    /// After the tip read, before the input reads.
-    BeforeInputs,
-    /// After the input reads, before the tip is read again.
-    BeforeRecheck,
+    /// After compact-block relay, before `accept_received_block_async`.
+    BeforeConnect,
 }
 
 #[cfg(debug_assertions)]
@@ -1797,138 +1672,6 @@ fn put_submit_hook(hook: SubmitHookCarry) {
 
 #[cfg(not(debug_assertions))]
 fn put_submit_hook(_: SubmitHookCarry) {}
-
-/// Input reads for a block that `ChainHub::check_block_on_parent` checked
-/// (`Ok(true)`), so its merkle root and structure hold.
-#[doc(hidden)]
-pub fn cheap_submit_tx_reject(
-    query: &rbitcoin_query::Query,
-    block: &Block,
-    maturity: u32,
-) -> Result<Option<String>, rbitcoin_store::StoreError> {
-    // Core checks inputs only in ConnectBlock, serialized with every other
-    // connect. A reject read while the chain moved is left to that accept.
-    #[cfg(debug_assertions)]
-    let mut hook = SUBMIT_INPUTS_HOOK.with(|h| h.borrow_mut().take());
-    #[cfg(debug_assertions)]
-    let mut at = |point| {
-        if let Some(f) = hook.as_mut() {
-            f(point);
-        }
-    };
-    let disconnects = || query.disconnect_gen.load(Ordering::Acquire);
-    let gen = disconnects();
-    let tip = tip_at(query)?;
-    #[cfg(debug_assertions)]
-    at(SubmitInputsPoint::BeforeInputs);
-    let reason = tx_reject_on_tip(query, block, maturity, tip)?;
-    #[cfg(debug_assertions)]
-    at(SubmitInputsPoint::BeforeRecheck);
-    if reason.is_none() {
-        return Ok(None);
-    }
-    // A reject stands only if the chain did not move while it was read. A
-    // connect can resolve a parent txid to a newer instance, and a disconnect
-    // that was undone leaves the tip as it was. The generation moves after
-    // the slot is popped, so read the tip first.
-    if tip_at(query)? != tip || disconnects() != gen {
-        return Ok(None);
-    }
-    Ok(reason)
-}
-
-fn tx_reject_on_tip(
-    query: &rbitcoin_query::Query,
-    block: &Block,
-    maturity: u32,
-    tip: Option<(u32, rbitcoin_primitives::Fk)>,
-) -> Result<Option<String>, rbitcoin_store::StoreError> {
-    use bitcoin::{OutPoint, TxOut};
-    // A parent off the best chain can create the coins this block spends.
-    // Only the branch connect sees them (Core checks inputs in ConnectBlock).
-    let Some((spend_height, parent_is_tip)) = cheap_spend_height(query, block, tip)? else {
-        return Ok(None);
-    };
-    let txids: Vec<Txid> = block.txdata.iter().map(Transaction::compute_txid).collect();
-    let parents = confirmed_parents_of(query, block, &txids)?;
-    let mut spent = std::collections::HashSet::new();
-    let mut created: std::collections::HashMap<OutPoint, TxOut> = std::collections::HashMap::new();
-    for (i, (tx, &tid)) in block.txdata.iter().zip(&txids).enumerate() {
-        if i == 0 {
-            for (v, o) in tx.output.iter().enumerate() {
-                created.insert(
-                    OutPoint {
-                        txid: tid,
-                        vout: v as u32,
-                    },
-                    o.clone(),
-                );
-            }
-            continue;
-        }
-        // CheckTransaction rejects an empty vin or vout before ConnectBlock
-        // compares values or coinbase maturity.
-        if tx.input.is_empty() {
-            return Ok(Some("bad-txns-vin-empty".into()));
-        }
-        if tx.output.is_empty() {
-            return Ok(Some("bad-txns-vout-empty".into()));
-        }
-        let mut in_val = 0u64;
-        for inp in &tx.input {
-            let op = inp.previous_output;
-            if !spent.insert(op) {
-                return Ok(Some("bad-txns-inputs-missingorspent".into()));
-            }
-            // Same-block coinbase is immature. Core reports that before
-            // `bad-txns-in-belowout`.
-            if op.txid == txids[0] && created.contains_key(&op) {
-                return Ok(Some("bad-txns-premature-spend-of-coinbase".into()));
-            }
-            let txout = if let Some(o) = created.get(&op) {
-                o.clone()
-            } else {
-                let Some((fk, out)) = parents
-                    .get(&op.txid)
-                    .and_then(|(fk, outs)| outs.get(&op.vout).map(|o| (*fk, o)))
-                else {
-                    return Ok(Some("bad-txns-inputs-missingorspent".into()));
-                };
-                if parent_is_tip
-                    && query.is_outpoint_spent_at(
-                        &op.txid.to_byte_array(),
-                        op.vout,
-                        tip.map(|(h, _)| h),
-                    )?
-                {
-                    return Ok(Some("bad-txns-inputs-missingorspent".into()));
-                }
-                if cheap_immature_coinbase(query, fk, spend_height, maturity)? {
-                    return Ok(Some("bad-txns-premature-spend-of-coinbase".into()));
-                }
-                TxOut {
-                    value: bitcoin::Amount::from_sat(out.value),
-                    script_pubkey: bitcoin::ScriptBuf::from_bytes(out.script.clone()),
-                }
-            };
-            in_val = in_val.saturating_add(txout.value.to_sat());
-        }
-        let out_val: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
-        if out_val > in_val {
-            return Ok(Some("bad-txns-in-belowout".into()));
-        }
-        for (v, o) in tx.output.iter().enumerate() {
-            created.insert(
-                OutPoint {
-                    txid: tid,
-                    vout: v as u32,
-                },
-                o.clone(),
-            );
-        }
-    }
-    Ok(None)
-}
 
 #[doc(hidden)]
 pub fn submit_reject_reason(e: &rbitcoin_net::NetError) -> String {
@@ -2010,7 +1753,7 @@ pub async fn submitblock_async(ctx: &RpcContext, params: &RpcParams) -> Result<V
         SubmitPrep::Ready {
             block,
             already_held,
-            body_checked,
+            ..
         } => {
             // Core `AcceptBlock` fires `NewPoWValidBlock` here, before
             // `ConnectBlock` reads the inputs.
@@ -2020,52 +1763,32 @@ pub async fn submitblock_async(ctx: &RpcContext, params: &RpcParams) -> Result<V
                 }
                 None => None,
             };
-            let chain_reads = std::sync::Arc::clone(&chain);
-            let (block, early, staged) = rbitcoin_net::off_pool_budgeted(move || {
-                // The reads trust the merkle root, so an unchecked body
-                // waits for the connect.
-                let early = if body_checked {
-                    put_submit_hook(hook);
-                    submit_input_reads(&chain_reads, &block)
-                } else {
-                    None
-                };
-                // No accept runs, so this submit's owner goes with the answer.
-                let staged = match (&early, staged) {
-                    (Some(_), Some(staged)) => {
-                        staged.release();
-                        None
-                    }
-                    (_, staged) => staged,
-                };
-                (block, early, staged)
-            })
-            .await;
-            match early {
-                Some(outcome) => outcome,
-                None => {
-                    let result = chain.accept_received_block_async(block.clone()).await;
-                    let chain_fin = std::sync::Arc::clone(&chain);
-                    rbitcoin_net::off_pool_budgeted(move || {
-                        if let Some(staged) = staged {
-                            // The P2P rule decides for every owner of this
-                            // staging. Nothing retries a submit, so its own
-                            // owner goes either way.
-                            if rbitcoin_net::peer::drop_servable_after_accept(
-                                &chain_fin,
-                                staged.hash(),
-                                &result,
-                            ) {
-                                staged.drop_staging();
-                            } else {
-                                staged.release();
-                            }
-                        }
-                        finish_submit(&chain_fin, already_held, &block, result)
-                    })
-                    .await
-                }
+            #[cfg(debug_assertions)]
+            if let Some(mut f) = hook {
+                rbitcoin_net::off_pool(move || f(SubmitInputsPoint::BeforeConnect)).await;
             }
+            #[cfg(not(debug_assertions))]
+            let _ = hook;
+            let result = chain.accept_received_block_async(block.clone()).await;
+            let chain_fin = std::sync::Arc::clone(&chain);
+            rbitcoin_net::off_pool_budgeted(move || {
+                if let Some(staged) = staged {
+                    // The P2P rule decides for every owner of this
+                    // staging. Nothing retries a submit, so its own
+                    // owner goes either way.
+                    if rbitcoin_net::peer::drop_servable_after_accept(
+                        &chain_fin,
+                        staged.hash(),
+                        &result,
+                    ) {
+                        staged.drop_staging();
+                    } else {
+                        staged.release();
+                    }
+                }
+                finish_submit(&chain_fin, already_held, &block, result)
+            })
+            .await
         }
     };
     submit_outcome_json(outcome)
