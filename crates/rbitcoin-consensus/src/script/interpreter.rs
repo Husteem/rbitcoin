@@ -18,14 +18,13 @@ use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
-use bitcoin::hashes::Hash;
 use bitcoin::script::{Instruction, Script};
 use bitcoin::sighash::SighashCache;
 use bitcoin::{Amount, Sequence, Transaction};
 use rbitcoin_p521::P521_PUBKEY_LEN;
 
 use super::crypto;
-use super::stack_item::StackItem;
+use super::stack_item::{HashOp, StackItem};
 use crate::error::ConsensusError;
 use rbitcoin_primitives::script_opcode::{
     OP_1NEGATE, OP_2DIV, OP_2MUL, OP_AND, OP_CAT, OP_CODESEPARATOR, OP_DIV, OP_INVERT, OP_LEFT,
@@ -689,7 +688,7 @@ pub fn require_clean_true(stack: &[StackItem<'_>]) -> Result<(), ConsensusError>
     if stack.len() != 1 {
         return Err(ConsensusError::Script("cleanstack".into()));
     }
-    if !bitcoin::script::read_scriptbool(&stack[0]) {
+    if !stack[0].is_true() {
         return Err(ConsensusError::Script("script false".into()));
     }
     Ok(())
@@ -701,7 +700,7 @@ pub fn require_clean_true(stack: &[StackItem<'_>]) -> Result<(), ConsensusError>
 /// consensus. Requiring `len==1` falsely rejected valid P2SH (signet 219477).
 pub fn require_true_top(stack: &[StackItem<'_>]) -> Result<(), ConsensusError> {
     match stack.last() {
-        Some(top) if bitcoin::script::read_scriptbool(top) => Ok(()),
+        Some(top) if top.is_true() => Ok(()),
         _ => Err(ConsensusError::Script("script false".into())),
     }
 }
@@ -877,7 +876,7 @@ pub fn eval_script<'a>(
                             if minimal_if && !is_minimal_if_arg(&v) {
                                 return Err(ConsensusError::Script("MINIMALIF".into()));
                             }
-                            cond = bitcoin::script::read_scriptbool(&v);
+                            cond = v.is_true();
                         }
                         cond_stack.push(executing && cond);
                         continue;
@@ -889,7 +888,7 @@ pub fn eval_script<'a>(
                             if minimal_if && !is_minimal_if_arg(&v) {
                                 return Err(ConsensusError::Script("MINIMALIF".into()));
                             }
-                            cond = !bitcoin::script::read_scriptbool(&v);
+                            cond = !v.is_true();
                         }
                         cond_stack.push(executing && cond);
                         continue;
@@ -953,7 +952,7 @@ pub fn eval_script<'a>(
                     0x61 => {}
                     0x69 => {
                         let v = pop(stack)?;
-                        if !bitcoin::script::read_scriptbool(&v) {
+                        if !v.is_true() {
                             return Err(ConsensusError::Script("OP_VERIFY".into()));
                         }
                     }
@@ -1008,7 +1007,7 @@ pub fn eval_script<'a>(
                     }
                     0x73 => {
                         let top = stack_top(stack)?;
-                        if bitcoin::script::read_scriptbool(top) {
+                        if top.is_true() {
                             let v = top.clone();
                             push(stack, altstack.len(), v)?;
                         }
@@ -1163,37 +1162,11 @@ pub fn eval_script<'a>(
                             StackItem::boolean(x >= min && x < max),
                         )?;
                     }
-                    0xa6 => {
-                        let v = pop(stack)?;
-                        use bitcoin::hashes::ripemd160;
-                        let digest = ripemd160::Hash::hash(&v).to_byte_array();
-                        push(stack, altstack.len(), StackItem::digest20(digest))?;
-                    }
-                    0xa7 => {
-                        let v = pop(stack)?;
-                        push(stack, altstack.len(), StackItem::digest20(crypto::sha1(&v)))?;
-                    }
-                    0xa8 => {
-                        let v = pop(stack)?;
-                        push(
-                            stack,
-                            altstack.len(),
-                            StackItem::digest32(crypto::sha256(&v)),
-                        )?;
-                    }
-                    0xa9 => {
-                        let v = pop(stack)?;
-                        push(
-                            stack,
-                            altstack.len(),
-                            StackItem::digest20(crypto::hash160(&v)),
-                        )?;
-                    }
-                    0xaa => {
-                        let v = pop(stack)?;
-                        let digest = rbitcoin_primitives::sha256::sha256d(&v);
-                        push(stack, altstack.len(), StackItem::digest32(digest))?;
-                    }
+                    0xa6 => op_hash(stack, altstack.len(), HashOp::Ripemd160)?,
+                    0xa7 => op_hash(stack, altstack.len(), HashOp::Sha1)?,
+                    0xa8 => op_hash(stack, altstack.len(), HashOp::Sha256)?,
+                    0xa9 => op_hash(stack, altstack.len(), HashOp::Hash160)?,
+                    0xaa => op_hash(stack, altstack.len(), HashOp::Hash256)?,
                     0xab => {
                         // Tapscript: instruction index. Base/v0: scriptCode after this opcode.
                         // CONST_SCRIPTCODE already returned above, including unexecuted.
@@ -2126,6 +2099,15 @@ pub fn check_minimal_push(data: ScriptElem<'_>, opcode: u8) -> bool {
     }
     // 256..=6000. PUSHDATA4 cannot be minimal: the element type stops at 6000.
     opcode == OP_PUSHDATA2
+}
+
+fn op_hash(
+    stack: &mut Vec<StackItem<'_>>,
+    alt_len: usize,
+    op: HashOp,
+) -> Result<(), ConsensusError> {
+    let digest = pop(stack)?.hash(op);
+    push(stack, alt_len, digest)
 }
 
 #[doc(hidden)]
