@@ -2167,7 +2167,7 @@ fn getblock_tip_reorg_and_read_error_neighborhood() {
     let tip_hash = rpc_ok0(&ctx, "getbestblockhash");
     let tip_h = rpc_ok0(&ctx, "getblockcount").as_u64().unwrap();
     for (n, verbosity) in [1, 2].into_iter().enumerate() {
-        before_next_getblock_finish(|ctx: &RpcContext| {
+        on_next_chain_view(ChainViewHookPoint::BeforeRecheck, |ctx: &RpcContext| {
             gen_one(ctx);
         });
         let blk = rpc_ok(&ctx, "getblock", vec![tip_hash.clone(), json!(verbosity)]);
@@ -2182,7 +2182,9 @@ fn getblock_tip_reorg_and_read_error_neighborhood() {
 
     let h1 = rpc_ok(&ctx, "getblockhash", vec![json!(1)]);
     for verbosity in [1, 2] {
-        before_next_getblock_finish(|ctx: &RpcContext| ctx.query.fail_next_header_read_cancelled());
+        on_next_chain_view(ChainViewHookPoint::BeforeRecheck, |ctx: &RpcContext| {
+            ctx.query.fail_next_header_read_cancelled()
+        });
         let e = dispatch(&ctx, "getblock", vec![h1.clone(), json!(verbosity)])
             .expect_err("a failed tip read must fail the call");
         assert_eq!(e["code"], ERR_INTERNAL, "verbosity {verbosity}: {e}");
@@ -7190,14 +7192,14 @@ fn getmininginfo_reorg_mid_sample_and_away_and_back() {
         let b3_hash = b3.block_hash().to_string();
         let b3_hex = block_hex(&b3);
         let mut step = 0;
-        during_next_mininginfo(move |ctx: &RpcContext, point| match (step, point) {
-            (0, MininginfoPoint::BeforeNext) => {
+        during_next_chain_view(move |ctx: &RpcContext, point| match (step, point) {
+            (0, ChainViewHookPoint::BeforeRead) => {
                 step = 1;
                 rpc_ok(ctx, "invalidateblock", vec![json!(a3.to_string())]);
                 let r = rpc_ok(ctx, "submitblock", vec![json!(b3_hex.clone())]);
                 assert!(r.is_null(), "{r}");
             }
-            (1, MininginfoPoint::BeforeRecheck) if away_and_back => {
+            (1, ChainViewHookPoint::BeforeRecheck) if away_and_back => {
                 step = 2;
                 rpc_ok(ctx, "reconsiderblock", vec![json!(a3.to_string())]);
                 rpc_ok(ctx, "invalidateblock", vec![json!(b3_hash.clone())]);
@@ -7225,8 +7227,8 @@ fn getmininginfo_tip_changes_during_sample() {
     // Connect above the sampled tip keeps the first sample.
     let samples = Arc::new(AtomicU64::new(0));
     let seen = Arc::clone(&samples);
-    during_next_mininginfo(move |ctx: &RpcContext, point| {
-        if point == MininginfoPoint::BeforeNext {
+    during_next_chain_view(move |ctx: &RpcContext, point| {
+        if point == ChainViewHookPoint::BeforeRead {
             assert!(seen.fetch_add(1, Ordering::Relaxed) < 16, "sampled forever");
             gen_one(ctx);
         }
@@ -7239,8 +7241,8 @@ fn getmininginfo_tip_changes_during_sample() {
     // Disconnect below the sampled height restarts onto the new tip.
     let block10 = hashes[9].clone();
     let mut done = false;
-    during_next_mininginfo(move |ctx: &RpcContext, point| {
-        if !done && point == MininginfoPoint::BeforeNext {
+    during_next_chain_view(move |ctx: &RpcContext, point| {
+        if !done && point == ChainViewHookPoint::BeforeRead {
             done = true;
             rpc_ok(ctx, "invalidateblock", vec![block10.clone()]);
         }
@@ -7252,8 +7254,8 @@ fn getmininginfo_tip_changes_during_sample() {
     // Repeated disconnects exhaust the 8-sample retry cap.
     let samples = Arc::new(AtomicU64::new(0));
     let seen = Arc::clone(&samples);
-    during_next_mininginfo(move |ctx: &RpcContext, point| {
-        if point == MininginfoPoint::BeforeNext {
+    during_next_chain_view(move |ctx: &RpcContext, point| {
+        if point == ChainViewHookPoint::BeforeRead {
             assert!(seen.fetch_add(1, Ordering::Relaxed) < 16, "sampled forever");
             let tip = rpc_ok0(ctx, "getbestblockhash");
             rpc_ok(ctx, "invalidateblock", vec![tip]);

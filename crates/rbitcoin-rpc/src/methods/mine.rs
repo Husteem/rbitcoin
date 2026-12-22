@@ -1215,100 +1215,15 @@ pub fn gbt_check_proposal(ctx: &RpcContext, block: &Block) -> Result<(), String>
     ctx.chain.check_block_proposal(block).map(|_fees| ())
 }
 
-/// Where a [`during_next_mininginfo`] hook runs in each sample.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MininginfoPoint {
-    /// After the tip read, before the reads by height.
-    BeforeNext,
-    /// After the reads by height, before the sample is checked.
-    BeforeRecheck,
-}
-
-#[cfg(debug_assertions)]
-type MininginfoHook = Box<dyn FnMut(&RpcContext, MininginfoPoint)>;
-
-#[cfg(debug_assertions)]
-thread_local! {
-    static MININGINFO_HOOK: std::cell::RefCell<Option<MininginfoHook>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Run `f` at each [`MininginfoPoint`] of the next `getmininginfo` on this
-/// thread.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn during_next_mininginfo(f: impl FnMut(&RpcContext, MininginfoPoint) + 'static) {
-    MININGINFO_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(f)));
-}
-
-fn tip_header(ctx: &RpcContext) -> Result<(Height, rbitcoin_store::HeaderRecord), Value> {
-    let tip = ctx
-        .query
-        .tip_height()
-        .ok_or_else(|| rpc_error(ERR_MISC, "no tip"))?;
-    let (_, rec) = ctx
-        .query
-        .header_at_height(tip)
-        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-        .ok_or_else(|| rpc_error(ERR_MISC, "tip header missing"))?;
-    Ok((tip, rec))
-}
-
-/// Samples before `getmininginfo` gives up on a chain that keeps reorging.
-const MININGINFO_SAMPLES: u32 = 8;
-
 /// Core `getmininginfo`. `blocks`, `bestblockhash`, `bits`, `next`, and
 /// `networkhashps` describe one tip, as Core's under `cs_main`.
 pub fn getmininginfo(ctx: &RpcContext) -> Result<Value, Value> {
-    #[cfg(debug_assertions)]
-    let mut hook = MININGINFO_HOOK.with(|h| h.borrow_mut().take());
-    #[cfg(debug_assertions)]
-    let mut at = |point| {
-        if let Some(f) = hook.as_mut() {
-            f(ctx, point);
-        }
-    };
-    #[cfg_attr(not(debug_assertions), allow(unused_mut))]
-    let mut sample = || -> Result<_, Value> {
-        let (tip, rec) = tip_header(ctx)?;
-        #[cfg(debug_assertions)]
-        at(MininginfoPoint::BeforeNext);
-        let next = next_block(ctx, &super::ctx_params(ctx), tip.0, rec.bits)?;
-        let hashps = network_hash_ps(ctx, 120, i64::from(tip.0)).unwrap_or(0.0);
-        #[cfg(debug_assertions)]
-        at(MininginfoPoint::BeforeRecheck);
-        Ok((tip, rec, next, hashps))
-    };
-    let disconnects = || ctx.query.disconnect_gen.load(Ordering::Acquire);
-    let mut samples = 0;
-    let (tip, rec, next, hashps) = loop {
-        let gen = disconnects();
-        let sampled = sample();
-        // Every read is at or below the sampled tip, so a connect above it
-        // changes none of them and a syncing node keeps its first sample. A
-        // disconnect can change them, and one that was undone leaves the slot as
-        // it was. The generation moves after the slot is popped, so read the
-        // slot first.
-        let held = sampled.as_ref().is_ok_and(|(tip, rec, ..)| {
-            matches!(ctx.query.header_at_height(*tip), Ok(Some((_, now))) if now.hash == rec.hash)
-                && disconnects() == gen
-        });
-        samples += 1;
-        match sampled {
-            Ok(sampled) if held => break sampled,
-            Err(e) if samples == MININGINFO_SAMPLES => return Err(e),
-            Ok(_) if samples == MININGINFO_SAMPLES => {
-                return Err(rpc_error(ERR_MISC, "the chain kept reorging"));
-            }
-            // A failed read is what a disconnect below the sample looks like.
-            _ => {}
-        }
-        // Every disconnect runs as a tip job, so this paces the samples. An
-        // idle lane means nothing is reorging, and the next sample can start.
-        wait_chain_tip(ctx);
-    };
+    let (view, rec, (next, hashps)) = ctx.pinned_chain_read(|view, rec| {
+        let next = next_block(ctx, &super::ctx_params(ctx), view.height.0, rec.bits)?;
+        let hashps = network_hash_ps(ctx, 120, i64::from(view.height.0)).unwrap_or(0.0);
+        Ok((next, hashps))
+    })?;
+    let tip = view.height;
     let pooledtx = ctx.mempool.live_count();
     let work = |bits: u32| {
         let target = bitcoin::Target::from_compact(bitcoin::CompactTarget::from_consensus(bits));
