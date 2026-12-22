@@ -157,7 +157,7 @@ Clean smoke:
 | `--block-reserved-sigops N` | `block_reserved_sigops=` | 400 — sigop budget held for coinbase/template overhead; admission and template selection allow a running cost of exactly 80_000 and reject one that would pass it; range 0–80000 |
 | `--alert-notify CMD` | `alert_notify=` | unset — `%s` = warning; fires once |
 | `--startup-notify CMD` | `startup_notify=` | unset |
-| `--test-activation-height name@HEIGHT` | `test_activation_height=` | empty — buried deployment overlay: `segwit`, `bip34`, `dersig`, `cltv`, `csv`, `p2mr`, `p521`. `HEIGHT` is 0 to 2147483646, as in Core. Refused on mainnet; other networks accept it, so a node using it may split from its peers. The mempool applies the `p2mr` and `p521` rules at every height, unlike Core's, which waits for the deployment: below `HEIGHT` it refuses spends that blocks still accept. [SHRINCSnet](#shrincsnet) uses `p2mr@1850` |
+| `--test-activation-height name@HEIGHT` | `test_activation_height=` | empty — buried deployment overlay: `segwit`, `bip34`, `dersig`, `cltv`, `csv`, `hashstone`. `HEIGHT` is 0 to 2147483646, as in Core. Refused on mainnet; other networks accept it, so a node using it may split from its peers. `hashstone` is the P2MR and leaf version 0xc2 drafts. The mempool applies their rules at every height, unlike Core's, which waits for the deployment: below `HEIGHT` it refuses spends that blocks still accept |
 | `--version-bits-params deployment:start:end[:min_activation_height]` | `version_bits_params=` | empty — Core `-vbparams`. Sets a BIP9 deployment's start time, timeout and `min_activation_height` (0 when omitted). A start of `-1` is always active and `-2` never active. The last value for a deployment wins. Refused on mainnet, as in Core; other networks accept it, so a node using it may split from its peers. States are cached in memory only, so the first template or `getdeploymentinfo` after start walks back to the first period at or after the start time. It reads 11 headers per period end, and every header of each period the deployment spent `STARTED`. Malformed values fail start with Core's errors |
 | `--test bip94` | `test=bip94` | unset — regtest only. Enforces BIP94 as Core's `-test=bip94` does: a difficulty period's first block is at most 600 seconds before its parent, and a retarget starts from the period's first `nBits`. Another network or another option fails start |
 | `--regtest-pow-bits BITS` | `regtest_pow_bits=` | unset — regtest only. Compact bits in hex (`0x1f7fffff`, `0x` optional). Without retargeting, a block at height >= 1 must carry them in place of `0x207fffff`, except a retarget height (a multiple of 144, as in Core), which keeps the parent's bits (including the pow limit), and a block more than 2 × spacing after its parent (block 1 on a real clock), which may still use the pow-limit bits. That sets the difficulty of a chain still at the pow limit: a chain already carrying harder bits keeps them, with or without the flag and whatever its value, so a new value needs a fresh chain. With `--regtest-block-time` or `--regtest-retarget-interval`, heights 1 through the first retarget height must carry them, on a new chain or an existing one, and later heights retarget. None of those exceptions applies. `generatetoaddress` returns an error when the target does not fit one nonce span. Refused on other networks, and for zero, negative or overflowing bits and bits not harder than the limit |
@@ -180,17 +180,21 @@ mempool_size_mb=100
 ### SHRINCSnet
 
 [SHRINCSnet](https://shrincsnet.com/) is a custom signet for post-quantum
-proposals. From height 1850 it runs HashCover: P2MR with `OP_CHECKSHRINCS*` in
-tapscript, which this node checks. From height 1 it also runs the Delving
-design's P2MR leaf versions 0xc2 and 0xc4 and its Tripwire. This node does not
-check those. To it they are unknown leaf versions, valid as in Taproot, and its
-mempool relays them.
+proposals. This node follows its chain and checks everything but those
+proposals, which it treats as the unknown witness and leaf versions they are to
+an unupgraded node.
+
+SHRINCSnet runs an earlier HashCover draft, with `OP_CHECKSHRINCS*` in 0xc0
+leaves, and gives leaf version 0xc2 other rules than this node's `hashstone`
+drafts. Do not set `hashstone@H` there: this node would reject blocks that
+SHRINCSnet accepts, and stop following it. The mempool applies the `hashstone`
+rules on every network, so it can refuse a SHRINCSnet transaction that spends a
+P2MR output or a 0xc2 leaf. Its blocks still connect.
 
 ```
 network=signet
 signet_challenge=512103e315631984f5d5cbe7e95fe0cf05e9807e90a951c63fa4c01935e59286fb612551ae
 signet_block_time=150
-test_activation_height=p2mr@1850
 connect=shrincsnet.com:38333
 ```
 
@@ -200,12 +204,7 @@ for addresses before catch-up picks its peers, and catch-up waits up to 180 s
 for its first row. SHRINCSnet has one public node, so `connect=` is the
 direct route to it.
 
-Use `p2mr@1850`, not the `p2mr@1` of SHRINCSnet's own `bitcoin.conf`. Here one
-height turns on both P2MR and `OP_CHECKSHRINCS*`. SHRINCSnet's node turns on
-HashCover at a second, built-in height, 1850. Before it, that node leaves 0xc0
-leaves and Taproot `OP_SUCCESS210`–`212` unchecked. This node leaves all witness
-v2 spends unchecked before 1850, which only loosens what it accepts. The message
-start is `2dae4e98`.
+The message start is `2dae4e98`.
 
 ### P2P via system Tor SOCKS
 
