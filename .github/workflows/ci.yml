@@ -423,17 +423,14 @@ jobs:
           workspaces: ". -> target/dev"
       - name: cargo test store and query
         run: cargo test -p rbitcoin-store -p rbitcoin-query
-      # The suites behind --features skip-flushes (TESTING.md): the switch
-      # builds and its before-main hook turns flushes off. The `test` job's
-      # suite still flushes. This job finishes well before coverage, so the
-      # extra build stays off the path coverage waits on. RBITCOIN_IO is
-      # unset so the flush the switch test counts goes through io_uring.
+      # Representative --features skip-flushes switch check on already-built
+      # rbitcoin-query (macos-test runs the full 9-crate workspace under
+      # --features skip-flushes). RBITCOIN_IO is unset so the flush the switch
+      # test counts goes through io_uring.
       - name: skip-flushes switch
         run: >-
           env -u RBITCOIN_IO
-          cargo test -p rbitcoin-query -p rbitcoin-net -p rbitcoin-rpc
-          -p rbitcoin-ibd -p rbitcoin-test -p rbitcoin-electrum
-          -p rbitcoin-esplora -p rbitcoin-sv2 -p rbitcoin-node
+          cargo test -p rbitcoin-query
           --features skip-flushes --test suite
           -- --quiet flushes_skipped_matches_the_skip_flushes_feature
       # Moved from qc, which must stay shorter than test. This job has the same
