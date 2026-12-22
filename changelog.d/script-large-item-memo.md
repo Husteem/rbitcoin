@@ -1,7 +1,7 @@
 Fixed
 
-- **Hashing a large tapscript item again costs nothing.** A tapscript with
-  `OP_CHECKSHRINCS*` (regtest only) may hold 6,000-byte items, and neither
+- **A large stack item is hashed once.** A leaf of version 0xc2
+  (regtest only) may hold 6,000-byte items, and neither
   hashing nor `OP_VERIFY` and `OP_IFDUP` count against the validation weight,
   so a block could hash one item over and over for tens of seconds. An item
   over 520 bytes now keeps its truth value and its SHA-256, RIPEMD-160 and

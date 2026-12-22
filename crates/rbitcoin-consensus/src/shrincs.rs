@@ -1,9 +1,8 @@
 //! SHRINCS signature verification, as specified by BIP 363
-//! (bitcoin/bips#2407 at `0e04c85`, built from `SHRINCS/shrincs-bip` at
-//! `c0cccc6`). Commit `c2072dd` of that pull request caps the stateful
-//! leaf index at 32 bits, so a leaf deeper than 32 carries a four-byte
-//! index where the submitted draft (`7bfbd44`, the pin of the
-//! OP_CHECKSHRINCS draft) carried up to eight. Hash inputs are unchanged.
+//! (bitcoin/bips#2407 at `19e39029`). Commit `c2072dd` of that pull request
+//! caps the stateful leaf index at 32 bits: a leaf deeper than 32 carries a
+//! four-byte index, where the first submission (`7bfbd44`) carried up to
+//! eight. Hash inputs are unchanged.
 //!
 //! A 48-byte public key `pk_seed ‖ sl_root ‖ sf_root` commits to two signers.
 //! `sf_root` is a stateful FXMSS tree of WOTS+C leaves. `sl_root` is a
@@ -23,7 +22,7 @@ use rbitcoin_primitives::sha256::Sha256Engine;
 type Node = [u8; 16];
 
 const N: usize = 16;
-const PUBKEY_SIZE: usize = 3 * N;
+pub(crate) const PUBKEY_SIZE: usize = 3 * N;
 const CHAIN_LAST: u32 = 15;
 const CONTEXT_MAX: usize = 255;
 
@@ -84,7 +83,7 @@ pub enum Reject {
 
 /// The length of a signature whose first byte is `indicator`: 255 is a
 /// stateless signature, any other value the height of the stateful leaf
-/// that signed. OP_CHECKSHRINCS uses it to tell a hash type byte from the
+/// that signed. OP_CHECKSIG* use it to tell a hash type byte from the
 /// signature.
 pub const fn signature_size(indicator: u8) -> usize {
     if indicator == STATELESS_INDICATOR {

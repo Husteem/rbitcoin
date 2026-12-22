@@ -1,13 +1,13 @@
 # rbitcoin-p521
 
-P-521 Schnorr verification for the bip-p521-tapscript draft. It wraps the
+P-521 Schnorr verification for the bip-tapscript-c2 draft. It wraps the
 libsecp521r1 C library, as `secp256k1-sys` wraps libsecp256k1.
 
 - `libsecp521r1/` is a copy of the files the units in `c/` include, taken
   from [rbitcoin-org/libsecp521r1](https://github.com/rbitcoin-org/libsecp521r1)
   `master` at `0b8f672835bba6899b8737aa1b6bd9d625a1a6f0`. That is the commit
-  the reference branch of Bitcoin Core (rbitcoin-org/bitcoin
-  `p521-tapscript`, `src/secp521r1`) carries. Nothing in it is edited. Most
+  the reference branch of Bitcoin Core (bitcoin-hashcover/bitcoin
+  `hashstone-c2-p521`, `src/secp521r1`) carries. Nothing in it is edited. Most
   of its size is the two generated `precomputed_ecmult*.c` tables.
 - `c/` matches Core's `src/crypto/p521/`: the library and its two
   precomputed tables, portable C, no assembly.

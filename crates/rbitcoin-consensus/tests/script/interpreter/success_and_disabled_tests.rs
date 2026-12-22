@@ -79,9 +79,9 @@ fn tapscript_op_success_disabled_and_checksig_contracts() {
     let leaf = hex_literal(
         "60947600a2697601409f697601407c94b2750200006b760120a2636c04000000007e6b012094687660a2636c0200007e6b6094687658a2636c01007e",
     );
-    assert!(tapscript_scan(Script::from_bytes(&leaf), false) == TapscriptScan::OpSuccess);
+    assert!(tapscript_has_op_success(Script::from_bytes(&leaf)));
     assert!(!eval(&leaf, SigVersion::TapScript).expect("tapscript success"));
-    assert!(tapscript_scan(Script::from_bytes(&[0x51]), false) != TapscriptScan::OpSuccess);
+    assert!(!tapscript_has_op_success(Script::from_bytes(&[0x51])));
     assert!(eval(&[0x7e], SigVersion::Base).is_err());
 
     for (script, sigv, needles) in [
@@ -567,42 +567,37 @@ fn strip_codeseparator_keeps_pushdata() {
 }
 
 #[test]
-fn tapscript_scan_pushdata_scan() {
+fn tapscript_op_success_scan_skips_pushes() {
     // OP_SUCCESS via direct byte after PUSHDATA1 skip
     let leaf = vec![0x4c, 0x02, 0x00, 0x00, 0x7e]; // push 2 then OP_SUCCESS126
-    assert!(tapscript_scan(Script::from_bytes(&leaf), false) == TapscriptScan::OpSuccess);
+    assert!(tapscript_has_op_success(Script::from_bytes(&leaf)));
     let leaf2 = vec![0x4d, 0x01, 0x00, 0xff, 0x7e];
-    assert!(tapscript_scan(Script::from_bytes(&leaf2), false) == TapscriptScan::OpSuccess);
+    assert!(tapscript_has_op_success(Script::from_bytes(&leaf2)));
     let leaf3 = vec![0x4e, 0x01, 0x00, 0x00, 0x00, 0xaa, 0x7e];
-    assert!(tapscript_scan(Script::from_bytes(&leaf3), false) == TapscriptScan::OpSuccess);
+    assert!(tapscript_has_op_success(Script::from_bytes(&leaf3)));
     // Truncated pushdata — no success past end
-    assert!(tapscript_scan(Script::from_bytes(&[0x4c]), false) != TapscriptScan::OpSuccess);
-    assert!(tapscript_scan(Script::from_bytes(&[0x4d, 0x01]), false) != TapscriptScan::OpSuccess);
-    assert!(
-        tapscript_scan(Script::from_bytes(&[0x4e, 0x01, 0x00]), false) != TapscriptScan::OpSuccess
-    );
+    assert!(!tapscript_has_op_success(Script::from_bytes(&[0x4c])));
+    assert!(!tapscript_has_op_success(Script::from_bytes(&[0x4d, 0x01])));
+    assert!(!tapscript_has_op_success(Script::from_bytes(&[
+        0x4e, 0x01, 0x00
+    ])));
     // OP_SUCCESS inside a push is data. The same byte after the push is success.
-    assert!(
-        tapscript_scan(Script::from_bytes(&[0x4c, 0x01, 0x7e]), false) != TapscriptScan::OpSuccess
-    );
-    assert!(
-        tapscript_scan(Script::from_bytes(&[0x4d, 0x01, 0x00, 0x7e]), false)
-            != TapscriptScan::OpSuccess
-    );
-    assert!(
-        tapscript_scan(
-            Script::from_bytes(&[0x4e, 0x01, 0x00, 0x00, 0x00, 0x7e]),
-            false
-        ) != TapscriptScan::OpSuccess
-    );
-    assert!(
-        tapscript_scan(Script::from_bytes(&[0x4c, 0x01, 0x00, 0x7e]), false)
-            == TapscriptScan::OpSuccess
-    );
+    assert!(!tapscript_has_op_success(Script::from_bytes(&[
+        0x4c, 0x01, 0x7e
+    ])));
+    assert!(!tapscript_has_op_success(Script::from_bytes(&[
+        0x4d, 0x01, 0x00, 0x7e
+    ])));
+    assert!(!tapscript_has_op_success(Script::from_bytes(&[
+        0x4e, 0x01, 0x00, 0x00, 0x00, 0x7e
+    ])));
+    assert!(tapscript_has_op_success(Script::from_bytes(&[
+        0x4c, 0x01, 0x00, 0x7e
+    ])));
     // OP_SUCCESS as the PUSHDATA1 length is a length, not an opcode.
-    assert!(
-        tapscript_scan(Script::from_bytes(&[0x4c, 0x7e, 0x00]), false) != TapscriptScan::OpSuccess
-    );
+    assert!(!tapscript_has_op_success(Script::from_bytes(&[
+        0x4c, 0x7e, 0x00
+    ])));
     let _ = (leaf, leaf2, leaf3);
 }
 
@@ -816,30 +811,42 @@ fn find_and_delete_clean_script_matches_the_input() {
     assert_eq!(ours, theirs);
 }
 
-/// bip-checkshrincs: with the deployment, OP_CHECKSHRINCS* (0xd2..=0xd4) are
-/// opcodes whose presence raises the push and witness item cap to 6000 bytes;
-/// before it they are OP_SUCCESSx. An OP_SUCCESSx after one still succeeds.
+/// The element cap belongs to the leaf version: 6000 bytes in 0xc2 and 520 in
+/// 0xc0, for witness items and for pushes, in a script with no signature opcode.
+/// An OP_SUCCESSx still wins over the cap in both.
 #[test]
-fn tapscript_scan_checkshrincs_opcodes() {
-    for op in 0xd2..=0xd4u8 {
-        let leaf = [op];
-        let script = Script::from_bytes(&leaf);
-        assert_eq!(tapscript_scan(script, false), TapscriptScan::OpSuccess);
-        assert_eq!(
-            tapscript_scan(script, true),
-            TapscriptScan::Run {
-                max_element: MAX_SHRINCS_SCRIPT_ELEMENT_SIZE
-            }
+fn tapscript_element_cap_follows_the_leaf_version() {
+    let tx = dummy_tx(
+        bitcoin::transaction::Version::TWO,
+        LockTime::ZERO,
+        Sequence::MAX,
+    );
+    let run = |version, script: &[u8], item: &[u8]| {
+        let script = Script::from_bytes(script);
+        let ctx = EvalContext::new(&tx, 0, Amount::from_sat(1), script, version);
+        eval_script(script, &mut vec![StackItem::borrowed(item)], &ctx)
+    };
+    let push = |len: usize| {
+        let mut script = vec![0x4d];
+        script.extend((len as u16).to_le_bytes());
+        script.resize(3 + len, 1);
+        script
+    };
+    for (version, cap) in [
+        (SigVersion::TapScript, 520usize),
+        (SigVersion::TapScriptC2, 6000),
+    ] {
+        let (fits, over) = (vec![1u8; cap], vec![1u8; cap + 1]);
+        assert!(run(version, &[0x51], &fits).is_ok(), "{version:?} item");
+        let err = run(version, &[0x51], &over).unwrap_err();
+        assert!(err.to_string().contains("PUSH_SIZE"), "{version:?}: {err}");
+        assert!(run(version, &push(cap), &[]).is_ok(), "{version:?} push");
+        let err = run(version, &push(cap + 1), &[]).unwrap_err();
+        assert!(
+            err.to_string().contains("push too large"),
+            "{version:?}: {err}"
         );
+        // OP_SUCCESS210 is where an earlier draft had OP_CHECKSHRINCS.
+        assert!(!run(version, &[0xd2], &over).unwrap(), "{version:?}");
     }
-    assert_eq!(
-        tapscript_scan(Script::from_bytes(&[0x51]), true),
-        TapscriptScan::Run {
-            max_element: MAX_SCRIPT_ELEMENT_SIZE
-        }
-    );
-    assert_eq!(
-        tapscript_scan(Script::from_bytes(&[0xd2, 0xd5]), true),
-        TapscriptScan::OpSuccess
-    );
 }

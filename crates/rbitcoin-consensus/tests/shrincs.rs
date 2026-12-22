@@ -238,28 +238,25 @@ fn shrincs_signature_size_follows_the_indicator() {
 
 /// The vectors that Bitcoin Core's reference branch checks its verifier
 /// with (`src/test/data/shrincs_vectors.json`): valid and invalid
-/// signatures at shrincs-bip `f6ec72b`. That pin predates the four-byte
-/// leaf index of BIP 363, so its five valid signatures from leaves deeper
-/// than 32 carry eight index bytes and are refused on length.
+/// signatures, with the four-byte leaf index of BIP 363.
 #[test]
 fn shrincs_matches_the_core_reference_vectors() {
     let vectors: Vec<serde_json::Value> =
         serde_json::from_str(include_str!("fixtures/shrincs/core_vectors.json")).expect("json");
     assert_eq!(vectors.len(), 41);
-    let mut eight_byte_index = 0;
     for v in &vectors {
         let field = |name: &str| hex(v[name].as_str().expect("hex field"));
-        let signature = field("sig");
-        let got = verify(&field("pubkey"), &field("msg"), &field("ctx"), &signature);
+        let got = verify(
+            &field("pubkey"),
+            &field("msg"),
+            &field("ctx"),
+            &field("sig"),
+        );
         let comment = v["comment"].as_str().expect("comment");
-        let valid = v["valid"].as_bool().expect("valid");
-        let deep = signature.first().is_some_and(|&h| h != 255 && h < 223);
-        if valid && deep {
-            assert_eq!(got, Err(Reject::SignatureLength), "{comment}");
-            eight_byte_index += 1;
-            continue;
-        }
-        assert_eq!(got.is_ok(), valid, "{comment}: {got:?}");
+        assert_eq!(
+            got.is_ok(),
+            v["valid"].as_bool().expect("valid"),
+            "{comment}: {got:?}"
+        );
     }
-    assert_eq!(eight_byte_index, 5);
 }

@@ -161,17 +161,14 @@ pub enum CompareOne {
     Harness(&'static str),
 }
 
-/// Turn the P2MR and OP_CHECKSHRINCS drafts (p2mr) and P-521 tapscript keys
-/// (p521) off on regtest. The oracle is a released bitcoind, where a witness
-/// v2 program, 0xd2..=0xd4 in a tapscript and a 66-byte tapscript key are
-/// still unencumbered; our regtest enforces p2mr from height 1 and p521 from
-/// height 0. `i32::MAX - 1` is the highest height the overlay takes.
+/// Turn the P2MR and leaf version 0xc2 drafts (hashstone) off on regtest. The
+/// oracle is a released bitcoind, where a witness v2 program and a 0xc2 leaf
+/// are still unencumbered; our regtest enforces both from height 1.
+/// `i32::MAX - 1` is the highest height the overlay takes.
 pub(crate) fn drafts_off(params: &mut ChainParams) {
-    for name in ["p2mr", "p521"] {
-        params
-            .apply_test_activation_height(name, i32::MAX as u32 - 1)
-            .expect("regtest overlay");
-    }
+    params
+        .apply_test_activation_height("hashstone", i32::MAX as u32 - 1)
+        .expect("regtest overlay");
 }
 
 pub fn diff_regtest_params() -> ChainParams {
@@ -2236,11 +2233,9 @@ mod tests {
     fn diff_regtest_params_turn_the_drafts_off() {
         let params = diff_regtest_params();
         for height in [0, 1, 1_000, i32::MAX as u32 - 2] {
-            assert!(!params.p2mr_active_at(height), "p2mr at {height}");
-            assert!(!params.p521_active_at(height), "p521 at {height}");
+            assert!(!params.hashstone_active_at(height), "hashstone at {height}");
         }
-        let regtest = ChainParams::regtest();
-        assert!(regtest.p2mr_active_at(1) && regtest.p521_active_at(1));
+        assert!(ChainParams::regtest().hashstone_active_at(1));
     }
 
     #[test]

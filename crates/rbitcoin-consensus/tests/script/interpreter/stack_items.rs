@@ -79,12 +79,9 @@ fn repeated_reads_of_a_large_item_do_no_new_work() {
         ("VERIFY", &[0x76, 0x69], &last_scanned),
     ];
     for (name, round, item) in cases {
-        // A dead OP_CHECKSHRINCS raises the element cap to 6000 bytes.
-        let mut bytes = vec![0x00, 0x63, OP_CHECKSHRINCS, 0x68];
-        bytes.extend(round.repeat(ROUNDS));
+        let bytes = round.repeat(ROUNDS);
         let script = Script::from_bytes(&bytes);
-        let mut ctx = EvalContext::new(&tx, 0, Amount::from_sat(1), script, SigVersion::TapScript);
-        ctx.checkshrincs = true;
+        let ctx = EvalContext::new(&tx, 0, Amount::from_sat(1), script, SigVersion::TapScriptC2);
         let before = item_bytes_read();
         let mut stack = vec![StackItem::borrowed(item)];
         eval_script(script, &mut stack, &ctx).expect(name);
@@ -123,7 +120,7 @@ fn large_item_hashes_match_their_digests() {
     for len in [520usize, 521, 6000] {
         let items = [vec![1u8; len], vec![2u8; len]];
         // Hash both items with every opcode, twice, onto the altstack.
-        let mut bytes = vec![0x00, 0x63, OP_CHECKSHRINCS, 0x68];
+        let mut bytes = Vec::new();
         let mut expected = Vec::new();
         for _ in 0..2 {
             for (op, digest) in ops {
@@ -136,8 +133,7 @@ fn large_item_hashes_match_their_digests() {
         bytes.extend([0x6c; 20]);
         expected.reverse();
         let script = Script::from_bytes(&bytes);
-        let mut ctx = EvalContext::new(&tx, 0, Amount::from_sat(1), script, SigVersion::TapScript);
-        ctx.checkshrincs = true;
+        let ctx = EvalContext::new(&tx, 0, Amount::from_sat(1), script, SigVersion::TapScriptC2);
         let mut stack = items.iter().map(|i| StackItem::borrowed(i)).collect();
         eval_script(script, &mut stack, &ctx).expect("hashes");
         let got: Vec<Vec<u8>> = stack.iter().map(|item| item.to_vec()).collect();
