@@ -30,6 +30,12 @@ pub(super) fn block_on_test<T>(fut: impl std::future::Future<Output = T>) -> T {
     block_on(fut)
 }
 
+/// Held by a test that captures the log of `rbtc-off-pool`. The capture is
+/// per thread and that thread is shared by every test in the process, so two
+/// captures at once would drain each other's lines. A test that does not
+/// capture still logs there: look for lines that name the test's own tx.
+static OFF_POOL_LOG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn block_on<T>(fut: impl std::future::Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -6871,6 +6877,7 @@ fn review_trust_orphan_keeps_session_waiver() {
 fn trust_peer_admit_from_peer_only() {
     use bitcoin::WPubkeyHash;
 
+    let _log = OFF_POOL_LOG.blocking_lock();
     let (_store, q, cbs) = copy_maturity_pad(3);
     let (_mp, hub) = open_relay_hub(Arc::clone(&q));
     q.set_trust_peer(true);
@@ -6941,6 +6948,7 @@ fn trust_peer_admit_from_peer_only() {
 fn trust_peer_admit_staged_script() {
     use bitcoin::WPubkeyHash;
 
+    let _log = OFF_POOL_LOG.blocking_lock();
     let (_store, q, cbs) = copy_maturity_pad(3);
     let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
     let wpkh = WPubkeyHash::from_byte_array([0x44; 20]);
@@ -6959,8 +6967,14 @@ fn trust_peer_admit_staged_script() {
         .map(|(_, line)| line)
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(!off_log.contains("trust-peer:"), "{off_log}");
-    assert!(!hub.try_contains(&tx.compute_txid()));
+    let txid = tx.compute_txid();
+    assert!(
+        !off_log
+            .lines()
+            .any(|line| line.contains("trust-peer:") && line.contains(&txid.to_string())),
+        "{off_log}"
+    );
+    assert!(!hub.try_contains(&txid));
 
     q.set_trust_peer(true);
     let session = 4u64;
@@ -6972,18 +6986,19 @@ fn trust_peer_admit_staged_script() {
         .admit_from(&tx, TxOrigin::Relay(Some(session)))
         .expect("peer admit");
     assert_eq!(got.fee_sat, fund.output[0].value.to_sat() - 99_000);
-    let txid = tx.compute_txid();
     assert!(hub.try_contains(&txid));
     let on = block_on_test(rbitcoin_net::reactor::off_pool(rbitcoin_log::take_logs))
         .into_iter()
         .map(|(_, line)| line)
         .collect::<Vec<_>>()
         .join("\n");
+    let applied = on
+        .lines()
+        .find(|line| line.contains(&format!("trust-peer: applied tx {txid}:")));
     assert!(
-        on.contains(&format!("trust-peer: applied tx {txid}:")),
+        applied.is_some_and(|line| line.contains("script verification")),
         "{on}"
     );
-    assert!(on.contains("script verification"), "{on}");
     block_on_test(rbitcoin_net::reactor::off_pool(|| {
         rbitcoin_log::capture_logs(false)
     }));
@@ -8210,6 +8225,7 @@ fn txrelay_debug(logs: &[(rbitcoin_log::Level, String)], needle: &str) -> Vec<St
 /// recently rejected parent, each leave a DEBUG line with the reason.
 #[tokio::test]
 async fn dropped_orphans_leave_a_debug_line() {
+    let _log = OFF_POOL_LOG.lock().await;
     let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
     let peer = TxOrigin::Relay(Some(4));
     let parent = spend_true(cbs[11], 10_000, op_true_script());
@@ -8258,7 +8274,7 @@ async fn dropped_orphans_leave_a_debug_line() {
     })
     .await;
     assert_eq!(
-        txrelay_debug(&logs, "recently rejected"),
+        txrelay_debug(&logs, &format!("drop {} ", orphan.compute_txid())),
         vec![format!(
             "txrelay: drop {} (wtxid={}): parent {rejected} was recently rejected",
             orphan.compute_txid(),
@@ -8443,6 +8459,7 @@ fn an_announced_recent_reject_leaves_a_debug_line() {
 /// rejected-parent DEBUG line on the async admit path (`rbtc-off-pool`).
 #[tokio::test]
 async fn invalid_parent_child_logs_rejected_parent_sync_and_async() {
+    let _log = OFF_POOL_LOG.lock().await;
     let (_store, _mp_dir, _q, _cbs, hub) = pad_relay_hub(2);
 
     // Failure tail runs on `rbtc-off-pool`.
@@ -8471,7 +8488,7 @@ async fn invalid_parent_child_logs_rejected_parent_sync_and_async() {
         child.compute_wtxid()
     );
     assert_eq!(
-        txrelay_debug(&logs, "recently rejected")
+        txrelay_debug(&logs, &format!("drop {} ", child.compute_txid()))
             .into_iter()
             .filter(|l| *l == drop_line)
             .count(),

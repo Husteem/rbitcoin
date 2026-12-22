@@ -1217,11 +1217,14 @@ async fn p2p_compact_hb_getblocktxn_and_orphan() {
         )
         .await;
         // The parent request waits TXID_RELAY_DELAY_SECS (2 s) on the peer
-        // clock. Move that clock past it rather than wait wall seconds.
-        peer.peers.set_mock_now(peer.peers.now_secs() + 3);
+        // clock. Move that clock past it rather than wait wall seconds. The
+        // child is parked before its parent is scheduled, so the clock moves
+        // on every poll: a single step can land between the two, and a mocked
+        // clock does not run on by itself.
         wait_ms_until(
             5_000,
             || {
+                peer.peers.set_mock_now(peer.peers.now_secs() + 3);
                 let parked = peer.hub.mempool().map(|m| m.orphan_count()).unwrap_or(0);
                 let getdata = seed
                     .peers
