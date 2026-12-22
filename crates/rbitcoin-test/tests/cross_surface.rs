@@ -307,7 +307,7 @@ async fn pin_internal_block_txs_and_outspends(esplora_addr: SocketAddr, block_ha
     assert_eq!(st, 404, "TCP POST /internal/txs/outspends/by-txid: {body}");
 }
 
-/// After the catch-up block, the tip loop purges the pool and turns relay on.
+/// Wait until mempool relay is enabled on `rpc_addr`.
 async fn wait_relay_enabled(rpc_addr: SocketAddr) {
     rbitcoin_test::poll_until(
         Duration::from_secs(10),
@@ -317,9 +317,7 @@ async fn wait_relay_enabled(rpc_addr: SocketAddr) {
             if info["result"]["relay_enabled"] == true {
                 Ok(())
             } else {
-                Err(format!(
-                    "relay never enabled after the catch-up block: {info}"
-                ))
+                Err(format!("relay never enabled: {info}"))
             }
         },
     )

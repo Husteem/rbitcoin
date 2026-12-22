@@ -28,25 +28,12 @@ pub async fn published_listener_or_exit<T: std::fmt::Debug>(
     wait: Duration,
     join: &mut JoinHandle<T>,
 ) -> SocketAddr {
-    let path = datadir.join("run").join(format!("{name}.addr"));
-    let deadline = tokio::time::Instant::now() + wait;
-    loop {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(addr) = text.trim().parse() {
-                return addr;
-            }
-        }
-        if join.is_finished() {
-            let outcome = join.await;
+    tokio::select! {
+        biased;
+        outcome = &mut *join => {
             panic!("node exited before publishing {name}: {outcome:?}");
         }
-        if tokio::time::Instant::now() >= deadline {
-            panic!(
-                "timed out waiting for published listener {name} at {}",
-                path.display()
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        addr = published_listener_within(datadir, name, wait) => addr,
     }
 }
 

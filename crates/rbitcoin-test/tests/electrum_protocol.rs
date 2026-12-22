@@ -2409,6 +2409,8 @@ async fn electrum_and_esplora_asof_hides_later_spend() {
         .await
         .expect("esplora listen");
     let (handle, tip_tx, mut plain) = start_electrum(Arc::clone(&q), &params, None, |_| {}).await;
+    // The trailing tag is the opt-in: a standard 1.6 connection gets the
+    // as-of answer and keeps its 1.6 `headers` array.
     let ver = rpc(&mut plain, 1, "server.version", json!(["test", "1.6"])).await;
     assert_eq!(ver["result"][1], "1.6", "{ver}");
     let bal = rpc(

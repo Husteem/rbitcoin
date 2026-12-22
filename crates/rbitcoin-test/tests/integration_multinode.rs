@@ -811,33 +811,52 @@ fn mine_on(node: &P2PNode, height: u32) -> BlockHash {
 }
 
 /// Copy isolation across the unified plain-regtest pad snapshots (`H99`, `H100`,
-/// `H101_filters1`, `H102_spend`): extending one copy leaves sibling tips and
+/// `H101_filters1`, `H102_spend`): mutating one copy leaves sibling tips and
 /// the sealed `basic_filter_hwm == Some(1)` watermark untouched.
 #[test]
 fn shared_regtest_pad_copy_isolation_and_filter_hwm() {
     use rbitcoin_query::accept_and_connect_block;
     use rbitcoin_test::{open_empty_regtest_snap, open_mature_regtest_with_spend, EmptySnap};
 
+    let extend_one = |q: &Query| {
+        let h = q.tip_height().unwrap().0;
+        let time = q.header_at_height(Height(h)).unwrap().unwrap().1.timestamp;
+        let next = mine_regtest_block(tip_hash_of(q), time + 600, h + 1, vec![]);
+        accept_and_connect_block(
+            q,
+            &ChainParams::regtest(),
+            Height(h + 1),
+            &next,
+            Milestone::NONE,
+        )
+        .unwrap();
+    };
+
     let d99 = TempDir::new().unwrap();
     let d100a = TempDir::new().unwrap();
     let d100b = TempDir::new().unwrap();
     let df1 = TempDir::new().unwrap();
-    let ds = TempDir::new().unwrap();
+    let df2 = TempDir::new().unwrap();
+    let ds1 = TempDir::new().unwrap();
+    let ds2 = TempDir::new().unwrap();
     let (q99, _) = open_empty_regtest_snap(d99.path().join("store"), EmptySnap::H99);
     let (q100a, _) = open_empty_regtest_snap(d100a.path().join("store"), EmptySnap::H100);
     let (q100b, _) = open_empty_regtest_snap(d100b.path().join("store"), EmptySnap::H100);
     let qf1 = open_padded_query(&df1);
-    let (qs, chain) =
-        open_mature_regtest_with_spend(ds.path().join("store"), &ChainParams::regtest());
+    let qf2 = open_padded_query(&df2);
+    let (qs1, chain) =
+        open_mature_regtest_with_spend(ds1.path().join("store"), &ChainParams::regtest());
+    let (qs2, _) =
+        open_mature_regtest_with_spend(ds2.path().join("store"), &ChainParams::regtest());
 
     let tip_100 = tip_hash_of(&q100b);
-    let tip_f1 = tip_hash_of(&qf1);
+    let tip_f1 = tip_hash_of(&qf2);
     assert_eq!(
         (
             q99.tip_height(),
             q100a.tip_height(),
             qf1.tip_height(),
-            qs.tip_height()
+            qs1.tip_height()
         ),
         (
             Some(Height(99)),
@@ -847,7 +866,11 @@ fn shared_regtest_pad_copy_isolation_and_filter_hwm() {
         )
     );
     assert_eq!(tip_hash_of(&q100a), tip_100);
+    assert_eq!(tip_hash_of(&qf1), tip_f1);
+    assert_eq!(tip_hash_of(&qs1), chain.tip_hash());
+    assert_eq!(tip_hash_of(&qs2), chain.tip_hash());
     assert_eq!(qf1.basic_filter_hwm().unwrap(), Some(1));
+    assert_eq!(qf2.basic_filter_hwm().unwrap(), Some(1));
     assert_eq!(
         q99.reconstruct_block_at_height(Height(99))
             .unwrap()
@@ -858,26 +881,20 @@ fn shared_regtest_pad_copy_isolation_and_filter_hwm() {
             .block_hash()
     );
 
-    let time = qf1
-        .header_at_height(Height(101))
-        .unwrap()
-        .unwrap()
-        .1
-        .timestamp;
-    let next = mine_regtest_block(tip_f1, time + 600, 102, vec![]);
-    accept_and_connect_block(
-        &qf1,
-        &ChainParams::regtest(),
-        Height(102),
-        &next,
-        Milestone::NONE,
-    )
-    .unwrap();
+    extend_one(&q100a);
+    extend_one(&qf1);
+    extend_one(&qs1);
+    assert_ne!(tip_hash_of(&q100a), tip_100);
     assert_ne!(tip_hash_of(&qf1), tip_f1);
-    assert_eq!(qf1.basic_filter_hwm().unwrap(), Some(1));
+    assert_ne!(tip_hash_of(&qs1), chain.tip_hash());
     assert_eq!(tip_hash_of(&q100b), tip_100);
+    assert_eq!(q100b.tip_height(), Some(Height(100)));
+    assert_eq!(tip_hash_of(&qf2), tip_f1);
+    assert_eq!(qf2.basic_filter_hwm().unwrap(), Some(1));
+    assert_eq!(qf1.basic_filter_hwm().unwrap(), Some(1));
     assert_eq!(q99.tip_height(), Some(Height(99)));
-    assert_eq!(tip_hash_of(&qs), chain.tip_hash());
+    assert_eq!(tip_hash_of(&qs2), chain.tip_hash());
+    assert_eq!(qs2.tip_height(), Some(Height(chain.tip_height())));
 }
 
 /// Mature-pad follow: HB coinbase compact, 2-tx compact → getblocktxn, same-peer

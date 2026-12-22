@@ -37,14 +37,16 @@ where
 {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        match step().await {
-            Ok(v) => return v,
-            Err(e) => {
-                if tokio::time::Instant::now() >= deadline {
-                    panic!("{e}");
+        match tokio::time::timeout_at(deadline, step()).await {
+            Ok(Ok(v)) => return v,
+            Ok(Err(e)) => {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    panic!("timed out after {timeout:?}: {e}");
                 }
-                tokio::time::sleep(interval).await;
+                tokio::time::sleep(interval.min(deadline - now)).await;
             }
+            Err(_) => panic!("timed out after {timeout:?} while waiting on poll step"),
         }
     }
 }
