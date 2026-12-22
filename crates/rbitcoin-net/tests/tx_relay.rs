@@ -6262,33 +6262,37 @@ fn parent_and_two_parent_orphan(cb: Txid) -> (Transaction, Transaction) {
     (parent, child)
 }
 
-/// A promoted orphan still missing another parent is re-parked under its
-/// announcer on both sync and async admit paths.
+/// A promoted orphan still missing another parent stays parked in place under
+/// its announcer, with `missing` updated and its claim cleared, on both sync
+/// and async admit paths.
 #[tokio::test]
 async fn promoted_orphan_missing_another_parent_sync_and_async() {
     let (_store, q, cbs) = pad_cbs(12);
     let (mp_sync, mp_async) = (tmp(), tmp());
+    let other_parent = BTreeSet::from([Txid::from_byte_array([0x31; 32])]);
 
     // 1. Sync path.
     let hub = MempoolHub::open(&mp_sync, Arc::clone(&q)).unwrap();
     hub.set_relay_enabled(true);
     let (parent, child) = parent_and_two_parent_orphan(cbs[0]);
+    let child_wtxid = child.compute_wtxid();
     assert!(matches!(
         hub.admit_from(&child, TxOrigin::Relay(Some(4))),
         Err(AcceptError::Orphaned { .. })
     ));
     hub.admit(&parent).expect("parent");
-    assert_eq!(
-        hub.lock_read()
-            .orphanage
-            .announcers_of(&child.compute_wtxid()),
-        vec![4]
-    );
+    {
+        let g = hub.lock_read();
+        assert_eq!(g.orphanage.announcers_of(&child_wtxid), vec![4]);
+        assert_eq!(g.orphanage.missing_of(&child_wtxid), Some(&other_parent));
+        assert!(!g.orphanage.is_in_flight(&child_wtxid));
+    }
 
     // 2. Async path.
     let hub = MempoolHub::open(&mp_async, Arc::clone(&q)).unwrap();
     hub.set_relay_enabled(true);
     let (parent, child) = parent_and_two_parent_orphan(cbs[1]);
+    let child_wtxid = child.compute_wtxid();
     assert!(matches!(
         hub.accept_tx_from_async(child.clone(), TxOrigin::Relay(Some(4)))
             .await,
@@ -6297,12 +6301,12 @@ async fn promoted_orphan_missing_another_parent_sync_and_async() {
     hub.accept_tx_from_async(parent, TxOrigin::Relay(None))
         .await
         .expect("parent");
-    assert_eq!(
-        hub.lock_read()
-            .orphanage
-            .announcers_of(&child.compute_wtxid()),
-        vec![4]
-    );
+    {
+        let g = hub.lock_read();
+        assert_eq!(g.orphanage.announcers_of(&child_wtxid), vec![4]);
+        assert_eq!(g.orphanage.missing_of(&child_wtxid), Some(&other_parent));
+        assert!(!g.orphanage.is_in_flight(&child_wtxid));
+    }
 }
 
 pub(crate) fn parked_orphan_tx() -> Transaction {
@@ -9291,7 +9295,7 @@ fn dropped_call_after_the_lone_parent_promotes_the_parked_copy() {
     drop(send);
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !hub.contains(&child.compute_txid()) {
+    while !hub.contains(&child.compute_txid()) || hub.orphan_count() != 0 {
         assert!(
             Instant::now() < deadline,
             "the parked copy was not promoted"
@@ -9355,7 +9359,7 @@ fn promotion_after_a_dropped_call_keeps_its_store_budget() {
     }
     assert!(!hub.contains(&child.compute_txid()));
     drop(permit);
-    while !hub.contains(&child.compute_txid()) {
+    while !hub.contains(&child.compute_txid()) || hub.orphan_count() != 0 {
         assert!(
             Instant::now() < deadline,
             "the parked copy was not promoted"
@@ -9587,7 +9591,7 @@ fn unwinding_and_dropped_lone_parent_calls_promote_parked_children() {
     drop(send);
     assert!(!hub.contains(&pid));
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !hub.contains(&child.compute_txid()) {
+    while !hub.contains(&child.compute_txid()) || hub.orphan_count() != 0 {
         assert!(
             Instant::now() < deadline,
             "the parked copy was not promoted"
