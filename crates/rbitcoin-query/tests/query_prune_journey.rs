@@ -68,8 +68,86 @@ fn resume(q: &Query, hashes: &mut Vec<[u8; 32]>) -> (Fk, [u8; 32]) {
     (prev, hashes[tip as usize])
 }
 
+const SEED_WITNESS: &[u8] = &[0x55; 72];
+
+struct PruneChainSeed {
+    _dir: rbitcoin_query::testutil::TempDir,
+    hashes: Vec<[u8; 32]>,
+}
+
+fn open_seed(
+    seed: &PruneChainSeed,
+    label: &str,
+) -> (rbitcoin_query::testutil::TempDir, Query, Vec<[u8; 32]>) {
+    let dir = rbitcoin_query::testutil::TempDir::labeled(label).unwrap();
+    rbitcoin_store::testutil::copy_store_tree(seed._dir.path(), dir.path());
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    (dir, q, seed.hashes.clone())
+}
+
+fn flush_seed(q: Query) {
+    let tip = q.tip_height().unwrap().0;
+    q.store().sync_spend_durable(tip).unwrap();
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+}
+
+fn unpruned_288_seed() -> &'static PruneChainSeed {
+    static SEED: std::sync::OnceLock<PruneChainSeed> = std::sync::OnceLock::new();
+    SEED.get_or_init(|| {
+        let (dir, q) = temp_query("prune-seed-unpruned-288");
+        let mut hashes = Vec::new();
+        connect_range(
+            &q,
+            Fk::NULL,
+            None,
+            Query::SEQSIGWIT_KEEP_HEIGHTS,
+            SEED_WITNESS,
+            &mut hashes,
+        );
+        flush_seed(q);
+        PruneChainSeed { _dir: dir, hashes }
+    })
+}
+
+fn unpruned_300_seed() -> &'static PruneChainSeed {
+    static SEED: std::sync::OnceLock<PruneChainSeed> = std::sync::OnceLock::new();
+    SEED.get_or_init(|| {
+        let (dir, q, mut hashes) = open_seed(unpruned_288_seed(), "prune-seed-unpruned-300");
+        let (prev, parent) = resume(&q, &mut hashes);
+        connect_range(
+            &q,
+            prev,
+            Some(parent),
+            300 - Query::SEQSIGWIT_KEEP_HEIGHTS,
+            SEED_WITNESS,
+            &mut hashes,
+        );
+        flush_seed(q);
+        PruneChainSeed { _dir: dir, hashes }
+    })
+}
+
+fn pruned_288_seed() -> &'static PruneChainSeed {
+    static SEED: std::sync::OnceLock<PruneChainSeed> = std::sync::OnceLock::new();
+    SEED.get_or_init(|| {
+        let (dir, q) = temp_query("prune-seed-pruned-288");
+        q.set_prune_seqsigwit(true).unwrap();
+        let mut hashes = Vec::new();
+        connect_range(
+            &q,
+            Fk::NULL,
+            None,
+            Query::SEQSIGWIT_KEEP_HEIGHTS,
+            SEED_WITNESS,
+            &mut hashes,
+        );
+        flush_seed(q);
+        PruneChainSeed { _dir: dir, hashes }
+    })
+}
+
 fn prune_life_window(q: Query, dir: &rbitcoin_query::testutil::TempDir, hashes: &mut Vec<[u8; 32]>) -> Query {
-    connect_range(&q, Fk::NULL, None, 300, &[0x55; 72], hashes);
     let tip_fk = q.block_tx_fks(Height(299)).unwrap()[0];
     q.set_prune_seqsigwit(true).unwrap();
     q.apply_prune_seqsigwit_tip().unwrap();
@@ -246,12 +324,9 @@ fn assert_witness_stem_cut(q: &Query) {
 
 fn connect_300_persist_and_reopen(
     label: &str,
-    witness: u8,
     persisted_ph: u32,
 ) -> (rbitcoin_query::testutil::TempDir, Query, u32, u64) {
-    let (dir, q) = temp_query(label);
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 300, &[witness], &mut hashes);
+    let (dir, q, _hashes) = open_seed(unpruned_300_seed(), label);
     let tip = q.tip_height().unwrap().0;
     let body_before = std::fs::metadata(q.store().path().join("seqsigwit.body"))
         .unwrap()
@@ -305,8 +380,7 @@ fn persist_prune_spill_range(q: &Query, lo: u32, hi: u32, skip: Option<u32>) {
 #[test]
 fn interrupted_keep_watermark_reopen_contracts() {
     // 1. Unset watermark + wider keep (400) keeps genesis and waits for set_prune_seqsigwit.
-    let (_dir, q, tip, body_before) =
-        connect_300_persist_and_reopen("prune-keep-reopen", 0x51, u32::MAX);
+    let (_dir, q, tip, body_before) = connect_300_persist_and_reopen("prune-keep-reopen", u32::MAX);
     assert!((Query::SEQSIGWIT_KEEP_HEIGHTS..400).contains(&tip), "{tip}");
     assert!(q.prune_seqsigwit() && q.pruneheight().is_none());
     q.set_seqsigwit_keep_heights(400).unwrap();
@@ -319,10 +393,10 @@ fn interrupted_keep_watermark_reopen_contracts() {
     assert_witness_stem_cut(&q);
     assert_eq!(q.pruneheight(), None);
     let genesis = q.block_tx_fks(Height(0)).unwrap()[0];
-    assert_eq!(witness_of(&q, genesis), vec![vec![0x51]]);
+    assert_eq!(witness_of(&q, genesis), vec![SEED_WITNESS.to_vec()]);
 
     // 2. Wide watermark (0) restarted with default smaller keep finishes the cut.
-    let (_dir, q, tip, _) = connect_300_persist_and_reopen("prune-interrupted-wide", 0x52, 0);
+    let (_dir, q, tip, _) = connect_300_persist_and_reopen("prune-interrupted-wide", 0);
     assert!(tip > Query::SEQSIGWIT_KEEP_HEIGHTS, "{tip}");
     q.set_seqsigwit_keep_heights(Query::SEQSIGWIT_KEEP_HEIGHTS).unwrap();
     q.set_prune_seqsigwit(true).unwrap();
@@ -335,13 +409,12 @@ fn interrupted_keep_watermark_reopen_contracts() {
         StoreError::Pruned { height } if height == ph
     ));
     let kept = q.reconstruct_block_at_height(Height(ph + 1)).unwrap();
-    assert_eq!(kept.txdata[0].input[0].witness.to_vec(), vec![vec![0x52]]);
+    assert_eq!(kept.txdata[0].input[0].witness.to_vec(), vec![SEED_WITNESS.to_vec()]);
 
     // 3. Narrow persisted watermark is not lowered when a later start widens keep.
     let narrow_ph = 299 - Query::SEQSIGWIT_KEEP_HEIGHTS;
     let wider = Query::SEQSIGWIT_KEEP_HEIGHTS + 2;
-    let (_dir, q, tip, _) =
-        connect_300_persist_and_reopen("prune-interrupted-narrow", 0x53, narrow_ph);
+    let (_dir, q, tip, _) = connect_300_persist_and_reopen("prune-interrupted-narrow", narrow_ph);
     assert!(tip >= wider, "{tip}");
     q.set_seqsigwit_keep_heights(wider).unwrap();
     q.set_prune_seqsigwit(true).unwrap();
@@ -355,7 +428,7 @@ fn interrupted_keep_watermark_reopen_contracts() {
         StoreError::Pruned { height } if height == narrow_ph
     ));
     let kept = q.reconstruct_block_at_height(Height(narrow_ph + 1)).unwrap();
-    assert_eq!(kept.txdata[0].input[0].witness.to_vec(), vec![vec![0x53]]);
+    assert_eq!(kept.txdata[0].input[0].witness.to_vec(), vec![SEED_WITNESS.to_vec()]);
 }
 
 /// Wider-keep refusal with tweaks respects an already-higher on-disk watermark
@@ -363,9 +436,9 @@ fn interrupted_keep_watermark_reopen_contracts() {
 #[test]
 fn wider_keep_refusal_watermark_and_caller_origin() {
     // 1. On-disk watermark above wider keep's prediction refuses without cutting stem.
-    let (dir, q) = temp_query("prune-wider-tweak-floor");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, Query::SEQSIGWIT_KEEP_HEIGHTS + 3, &[0x54], &mut hashes);
+    let (dir, q, mut hashes) = open_seed(unpruned_288_seed(), "prune-wider-tweak-floor");
+    let (prev, parent) = resume(&q, &mut hashes);
+    connect_range(&q, prev, Some(parent), 3, SEED_WITNESS, &mut hashes);
     let tip = q.tip_height().unwrap().0;
     let disk_ph = tip - Query::SEQSIGWIT_KEEP_HEIGHTS;
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
@@ -398,13 +471,13 @@ fn wider_keep_refusal_watermark_and_caller_origin() {
     let genesis = q.block_tx_fks(Height(0)).unwrap()[0];
     assert_eq!(
         q.store().txs.seqsigwit_inputs_from_stem(genesis).unwrap()[0].witness,
-        vec![vec![0x54]]
+        vec![SEED_WITNESS.to_vec()]
     );
 
     // 2. Caller's origin (not stored default) picks the "wider" refusal message.
-    let (dir, q) = temp_query("prune-wider-origin");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, Query::SEQSIGWIT_KEEP_HEIGHTS + 2, &[0x61], &mut hashes);
+    let (dir, q, mut hashes) = open_seed(unpruned_288_seed(), "prune-wider-origin");
+    let (prev, parent) = resume(&q, &mut hashes);
+    connect_range(&q, prev, Some(parent), 2, SEED_WITNESS, &mut hashes);
     let tip = q.tip_height().unwrap().0;
     assert!(0 < tip - Query::SEQSIGWIT_KEEP_HEIGHTS);
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
@@ -496,12 +569,11 @@ fn flush_tip_stats_sealed_batch_across_normal_and_reorg() {
 #[test]
 fn a_shorter_keep_seals_through_the_new_drop_before_it_advances() {
     let _gate = rbitcoin_consensus::script_pool::steal_test_gate();
-    let (_dir, q) = temp_query("prune-short-keep-repair");
+    let (_dir, q, mut hashes) = open_seed(pruned_288_seed(), "prune-short-keep-repair");
     let wide = Query::SEQSIGWIT_KEEP_HEIGHTS + 3;
     q.set_seqsigwit_keep_heights(wide).unwrap();
-    q.set_prune_seqsigwit(true).unwrap();
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, wide, &[0x41], &mut hashes);
+    let (prev, parent) = resume(&q, &mut hashes);
+    connect_range(&q, prev, Some(parent), 3, &[0x41], &mut hashes);
     let tip = q.tip_height().unwrap().0;
     assert_eq!(tip, wide - 1);
     assert!(tip < wide);
@@ -557,13 +629,15 @@ fn enabling_prune_keep_depth_stem_cut_and_cut_log() {
     };
     assert!(err.contains("below 288"), "{err}");
 
-    let (_dir, q) = temp_query("prune-keep-wider");
+    let (_dir, q, mut hashes) = open_seed(pruned_288_seed(), "prune-keep-wider");
     q.set_seqsigwit_keep_heights(289).unwrap();
-    q.set_prune_seqsigwit(true).unwrap();
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 289, &[0x11], &mut hashes);
+    let (prev, parent) = resume(&q, &mut hashes);
+    connect_range(&q, prev, Some(parent), 1, SEED_WITNESS, &mut hashes);
     assert_eq!((q.tip_height(), q.pruneheight()), (Some(Height(288)), None));
-    assert_eq!(witness_of(&q, q.block_tx_fks(Height(0)).unwrap()[0]), vec![vec![0x11]]);
+    assert_eq!(
+        witness_of(&q, q.block_tx_fks(Height(0)).unwrap()[0]),
+        vec![SEED_WITNESS.to_vec()]
+    );
     q.set_seqsigwit_keep_heights(288).unwrap();
     q.apply_prune_seqsigwit_tip().unwrap();
     assert_eq!(q.pruneheight(), Some(Height(0)));
@@ -580,9 +654,7 @@ fn enabling_prune_keep_depth_stem_cut_and_cut_log() {
     ));
 
     // 2. Enabling prune on an archived chain cuts the stem and persists across reopen + connect.
-    let (dir, q) = temp_query("prune-cut-on-enable");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 300, &[0x42], &mut hashes);
+    let (dir, q, mut hashes) = open_seed(unpruned_300_seed(), "prune-cut-on-enable");
     let (n_tx, n_in, n_id) = (
         q.store().txs.count(),
         q.store().txs.input.count(),
@@ -600,7 +672,7 @@ fn enabling_prune_keep_depth_stem_cut_and_cut_log() {
     assert_witness_stem_cut(&q);
     assert_eq!(
         q.reconstruct_block_at_height(Height(tip)).unwrap().txdata[0].input[0].witness.to_vec(),
-        vec![vec![0x42]]
+        vec![SEED_WITNESS.to_vec()]
     );
     assert!(matches!(
         q.reconstruct_block_at_height(Height(ph)).unwrap_err(),
@@ -644,9 +716,7 @@ fn enabling_prune_keep_depth_stem_cut_and_cut_log() {
 #[test]
 fn interrupted_stem_refill_zero_locator_and_cut_log() {
     // 1. Fat stem with one missing keep file: open leaves stem; set_prune refills then cuts.
-    let (dir, q) = temp_query("prune-refill-cut");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 300, &[0x44], &mut hashes);
+    let (dir, q, _hashes) = open_seed(unpruned_300_seed(), "prune-refill-cut");
     let n_tx = q.store().txs.count();
     let tip = q.tip_height().unwrap().0;
     let ph = tip - Query::SEQSIGWIT_KEEP_HEIGHTS;
@@ -667,13 +737,11 @@ fn interrupted_stem_refill_zero_locator_and_cut_log() {
     assert_eq!(q.store().txs.count(), n_tx);
     assert_eq!(
         q.reconstruct_block_at_height(Height(missing)).unwrap().txdata[0].input[0].witness.to_vec(),
-        vec![vec![0x44]]
+        vec![SEED_WITNESS.to_vec()]
     );
 
     // 2. Zero-locator body cut finishes on open and logs the watermark window size (tip).
-    let (dir, q) = temp_query("prune-open-cut-log");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 300, &[0x49], &mut hashes);
+    let (dir, q, _hashes) = open_seed(unpruned_300_seed(), "prune-open-cut-log");
     let tip = q.tip_height().unwrap().0;
     persist_prune_spill_range(&q, 1, tip, None);
     q.persist_pruneheight(0).unwrap();
@@ -692,9 +760,7 @@ fn interrupted_stem_refill_zero_locator_and_cut_log() {
     );
 
     // 3. Zero-locator with default-window watermark finishes cut on open and serves tip/prunes ph.
-    let (dir, q) = temp_query("prune-loc-already-zero");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 300, &[0x46], &mut hashes);
+    let (dir, q, _hashes) = open_seed(unpruned_300_seed(), "prune-loc-already-zero");
     let n_tx = q.store().txs.count();
     let tip = q.tip_height().unwrap().0;
     let ph = tip - Query::SEQSIGWIT_KEEP_HEIGHTS;
@@ -712,7 +778,7 @@ fn interrupted_stem_refill_zero_locator_and_cut_log() {
     assert_eq!(q.store().txs.count(), n_tx);
     assert_eq!(
         q.reconstruct_block_at_height(Height(tip)).unwrap().txdata[0].input[0].witness.to_vec(),
-        vec![vec![0x46]]
+        vec![SEED_WITNESS.to_vec()]
     );
     assert!(matches!(
         q.reconstruct_block_at_height(Height(ph)).unwrap_err(),
@@ -726,9 +792,7 @@ fn interrupted_stem_refill_zero_locator_and_cut_log() {
 #[test]
 fn lost_sidecar_file_floor_and_unreadable_window_guards() {
     // 1. Lost sidecar + stray files + wider keep keeps the existing file floor.
-    let (dir, q) = temp_query("prune-file-floor");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 300, &[0x4a], &mut hashes);
+    let (dir, q, _hashes) = open_seed(unpruned_300_seed(), "prune-file-floor");
     let tip = q.tip_height().unwrap().0;
     q.set_prune_seqsigwit(true).unwrap();
     q.apply_prune_seqsigwit_tip().unwrap();
@@ -748,9 +812,7 @@ fn lost_sidecar_file_floor_and_unreadable_window_guards() {
     assert!(msg.contains("does not cover") || msg.contains("taproot"), "{msg}");
 
     // 2. Missing tip file + strays below gap still preserves the high-run floor.
-    let (dir, q) = temp_query("prune-missing-tip-floor");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 300, &[0x4d], &mut hashes);
+    let (dir, q, _hashes) = open_seed(unpruned_300_seed(), "prune-missing-tip-floor");
     let tip = q.tip_height().unwrap().0;
     q.set_prune_seqsigwit(true).unwrap();
     q.apply_prune_seqsigwit_tip().unwrap();
@@ -770,9 +832,7 @@ fn lost_sidecar_file_floor_and_unreadable_window_guards() {
     assert_eq!(q.pruneheight(), Some(Height(ph)));
 
     // 3. Lost sidecar restarted with smaller keep leaves repair copy intact for tweaks.
-    let (dir, q) = temp_query("prune-lost-sidecar-narrower");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 300, &[0x4c], &mut hashes);
+    let (dir, q, _hashes) = open_seed(unpruned_300_seed(), "prune-lost-sidecar-narrower");
     let tip = q.tip_height().unwrap().0;
     let wider = Query::SEQSIGWIT_KEEP_HEIGHTS + 2;
     let old_ph = tip - wider;
@@ -940,11 +1000,10 @@ fn tweaks_hold_seal_and_reopen_keep_window() {
     let n = Query::SEQSIGWIT_KEEP_HEIGHTS + 1;
 
     // 1. Lagging tweaks hold height 0 until sealed, then prune advances to 0.
-    let (_dir, q) = temp_query("prune-tweak-hold");
+    let (_dir, q, mut hashes) = open_seed(pruned_288_seed(), "prune-tweak-hold");
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
-    q.set_prune_seqsigwit(true).unwrap();
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, n, &[0x71], &mut hashes);
+    let (prev, parent) = resume(&q, &mut hashes);
+    connect_range(&q, prev, Some(parent), 1, &[0x71], &mut hashes);
     assert_eq!((q.tip_height(), q.tweak_index_next(), q.pruneheight()), (Some(Height(n - 1)), Some(0), None));
     assert!(q.store().path().join("seqsigwit.keep/0.ssw").is_file());
     let header0 = q.header_at_height(Height(0)).unwrap().unwrap().0;
@@ -956,11 +1015,10 @@ fn tweaks_hold_seal_and_reopen_keep_window() {
     assert!(q.store().path().join("seqsigwit.keep/1.ssw").is_file());
 
     // 2. Restarting with a held prune keeps 0.ssw and still allows enabling tweaks.
-    let (dir, q) = temp_query("prune-hold-reopen");
+    let (dir, q, mut hashes) = open_seed(pruned_288_seed(), "prune-hold-reopen");
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
-    q.set_prune_seqsigwit(true).unwrap();
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, n, &[0x71], &mut hashes);
+    let (prev, parent) = resume(&q, &mut hashes);
+    connect_range(&q, prev, Some(parent), 1, &[0x71], &mut hashes);
     assert_eq!(q.tip_height(), Some(Height(n - 1)));
     let spill = q.store().path().join("seqsigwit.keep/0.ssw");
     assert!(spill.is_file() && q.pruneheight().is_none() && q.tweak_index_next() == Some(0));
@@ -981,11 +1039,8 @@ fn direct_tweak_seal_and_cut_without_watermark_guards() {
     let keep = Query::SEQSIGWIT_KEEP_HEIGHTS;
 
     // 1. Direct mode publishes RAM tip before flush; tweak seal waits for join_tip_flush.
-    let (_dir, q) = temp_query("prune-tweak-seal-direct");
+    let (_dir, q, mut hashes) = open_seed(pruned_288_seed(), "prune-tweak-seal-direct");
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
-    q.set_prune_seqsigwit(true).unwrap();
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, keep, &[0x73], &mut hashes);
     assert_eq!((q.tip_height(), q.sealed_tip.get()), (Some(Height(keep - 1)), Some(Height(keep - 1))));
     q.enter_direct_index_mode_sh(false).unwrap();
     let (prev, parent) = resume(&q, &mut hashes);
@@ -1004,10 +1059,10 @@ fn direct_tweak_seal_and_cut_without_watermark_guards() {
     assert!(!q.store().path().join("seqsigwit.keep/0.ssw").exists());
 
     // 2. Cut stem with unset watermark refuses tweaks without creating SpTweaks files.
-    let (dir, q) = temp_query("prune-cut-no-watermark");
-    let mut hashes = Vec::new();
+    let (dir, q, mut hashes) = open_seed(unpruned_288_seed(), "prune-cut-no-watermark");
     let n = keep + 1;
-    connect_range(&q, Fk::NULL, None, n, &[0x72], &mut hashes);
+    let (prev, parent) = resume(&q, &mut hashes);
+    connect_range(&q, prev, Some(parent), 1, &[0x72], &mut hashes);
     q.set_prune_seqsigwit(true).unwrap();
     assert_eq!(q.pruneheight(), Some(Height(0)));
     q.store().sync_spend_durable(q.tip_height().unwrap().0).unwrap();
@@ -1105,8 +1160,7 @@ fn pruned_retry_seals_a_missing_keep_file() {
 
 #[test]
 fn pruned_seqsigwit_life() {
-    let (dir, q) = temp_query("pruned-seqsigwit-life");
-    let mut hashes = Vec::new();
+    let (dir, q, mut hashes) = open_seed(unpruned_300_seed(), "pruned-seqsigwit-life");
     let q = prune_life_window(q, &dir, &mut hashes);
     prune_life_thresholds(&q, &dir, &mut hashes);
     prune_life_watermark(q, &dir, &mut hashes);
@@ -1119,9 +1173,7 @@ fn enabling_prune_at_keep_window_boundaries() {
     let keep = Query::SEQSIGWIT_KEEP_HEIGHTS;
 
     // 1. Tip 287 (288 blocks): genesis stays, no watermark written.
-    let (_dir, q) = temp_query("prune-at-287");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, keep, &[0x47], &mut hashes);
+    let (_dir, q, _hashes) = open_seed(unpruned_288_seed(), "prune-at-287");
     assert_eq!(q.tip_height(), Some(Height(keep - 1)));
     q.set_prune_seqsigwit(true).unwrap();
     q.apply_prune_seqsigwit_tip().unwrap();
@@ -1129,14 +1181,14 @@ fn enabling_prune_at_keep_window_boundaries() {
     assert_witness_stem_cut(&q);
     q.clear_seqsigwit_ram_window();
     let genesis = q.block_tx_fks(Height(0)).unwrap()[0];
-    assert_eq!(witness_of(&q, genesis), vec![vec![0x47]]);
+    assert_eq!(witness_of(&q, genesis), vec![SEED_WITNESS.to_vec()]);
     assert!(q.store().path().join("seqsigwit.keep/0.ssw").is_file());
     q.require_seqsigwit_at(Height(0)).unwrap();
 
     // 2. Tip 288 (289 blocks): watermark 0 written before stem cut returns, genesis pruned.
-    let (_dir, q) = temp_query("prune-at-288");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, keep + 1, &[0x48], &mut hashes);
+    let (_dir, q, mut hashes) = open_seed(unpruned_288_seed(), "prune-at-288");
+    let (prev, parent) = resume(&q, &mut hashes);
+    connect_range(&q, prev, Some(parent), 1, SEED_WITNESS, &mut hashes);
     assert_eq!(q.tip_height(), Some(Height(keep)));
     q.set_prune_seqsigwit(true).unwrap();
     assert_eq!(q.pruneheight(), Some(Height(0)));
@@ -1152,7 +1204,7 @@ fn enabling_prune_at_keep_window_boundaries() {
     q.require_seqsigwit_at(Height(1)).unwrap();
     assert_eq!(
         q.reconstruct_block_at_height(Height(1)).unwrap().txdata[0].input[0].witness.to_vec(),
-        vec![vec![0x48]]
+        vec![SEED_WITNESS.to_vec()]
     );
     assert!(!q.store().path().join("seqsigwit.keep/0.ssw").exists());
     assert!(q.store().path().join("seqsigwit.keep/1.ssw").is_file());
@@ -1245,9 +1297,7 @@ fn spill_failure_does_not_publish_or_persist_tip() {
 #[test]
 fn reorg_watermark_and_archived_witness_restore() {
     // 1. Shorter fork keeps pruneheight at 11 and preserves height 12 + new tip witness.
-    let (_dir, q) = temp_query("prune-reorg-watermark");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 300, &[0x55; 8], &mut hashes);
+    let (_dir, q, mut hashes) = open_seed(unpruned_300_seed(), "prune-reorg-watermark");
     q.set_prune_seqsigwit(true).unwrap();
     q.apply_prune_seqsigwit_tip().unwrap();
     assert_eq!(q.pruneheight(), Some(Height(11)));
@@ -1264,7 +1314,7 @@ fn reorg_watermark_and_archived_witness_restore() {
     connect_range(&q, prev, Some(parent), 1, &[0x77; 8], &mut hashes);
     assert_eq!((q.tip_height(), q.pruneheight()), (Some(Height(299)), Some(Height(11))));
     q.clear_seqsigwit_ram_window();
-    assert_eq!(witness_of(&q, q.block_tx_fks(Height(12)).unwrap()[0]), vec![vec![0x55; 8]]);
+    assert_eq!(witness_of(&q, q.block_tx_fks(Height(12)).unwrap()[0]), vec![SEED_WITNESS.to_vec()]);
     assert_eq!(witness_of(&q, q.block_tx_fks(Height(299)).unwrap()[0]), vec![vec![0x77; 8]]);
 
     // 2. Connect A -> disconnect -> connect B -> disconnect -> reconnect archived A restores A.

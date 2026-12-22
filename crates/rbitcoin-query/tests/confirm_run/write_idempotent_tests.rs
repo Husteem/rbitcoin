@@ -1597,17 +1597,32 @@ fn post_commit_spend_index_off_leaves_slots_unwritten() {
     );
 }
 
-/// Mainnet 496: lookup TipOnly already covers the child; note stamps
-/// `keep_until = started_hi` and intervening writes must not drop loc.
-#[test]
-fn fill_just_written_survives_until_last_started_write() {
+fn single_spend_plan(
+    spend_b: u8,
+    planned_fk: Fk,
+    prev_txid: [u8; 32],
+    parent_fk: Fk,
+    vout: u32,
+    ident: Option<rbitcoin_query::ParentIdent>,
+) -> ArchiveWritePlan {
+    let mut plan = ArchiveWritePlan::empty();
+    plan.packed = vec![(
+        pin_one(spend_b, 1),
+        vec![prevout_in(prev_txid, parent_fk, vout)],
+    )];
+    plan.planned_fks = vec![planned_fk];
+    if let (Some(id), Some(ident)) = (parent_fk.get(), ident) {
+        plan.external_parents.insert(id, ident);
+    }
+    plan
+}
+
+fn assert_fill_tls_last_started(q: &rbitcoin_query::Query) {
     use rbitcoin_query::confirm_run::{
         ensure_spend_abs_layouts, fill_planned_create_layout_after_commit,
     };
 
-    let (_path, q) = tiny_query();
-    let parent_pin = pin_one(0x32, 1);
-
+    let parent_pin = pin_one(0x31, 1);
     let (fks, loc) = q
         .store()
         .put_tx_full_batch_from_pins(&[(Arc::clone(&parent_pin), cb_in(0x01))], false)
@@ -1619,28 +1634,18 @@ fn fill_just_written_survives_until_last_started_write() {
         q.write_create_loc(fks[0]).is_some(),
         "keep_until is 496 (last started); write 432 must not drop"
     );
-
     let mut bp = BatchParents::new();
-    bp.insert_create_pin(
-        fks[0],
-        Arc::clone(&parent_pin),
-        vec![0],
-        None,
-        None,
-        Vec::new(),
-    );
+    bp.insert_create_pin(fks[0], parent_pin, vec![0], None, None, Vec::new());
     let child = [prep_one(
         496,
-        Fk(2),
-        vec![Fk(3)],
-        vec![([0x32u8; 32], 0, Fk(3), fks[0], 0)],
+        Fk(10),
+        vec![Fk(11)],
+        vec![([0x31u8; 32], 0, Fk(11), fks[0], 0)],
         9u8,
     )];
-
-    fill_planned_create_layout_after_commit(&q, &mut bp, &[], &[], &[], &child)
+    fill_planned_create_layout_after_commit(q, &mut bp, &[], &[], &[], &child)
         .expect("child fill from write loc until last-started write");
     ensure_spend_abs_layouts(&bp, &child).expect("abs until last-started write");
-
     q.prune_write_create_loc(496);
     assert!(
         q.write_create_loc(fks[0]).is_none(),
@@ -1648,21 +1653,16 @@ fn fill_just_written_survives_until_last_started_write() {
     );
 }
 
-/// Mainnet 133433 unit: IBD stamp left spent unset (TipOnly miss, pin loc
-/// unset). Write TLS fills abs. No `create.loc` pread.
-#[test]
-fn fill_stamp_spent_hole_from_write_tls() {
+fn assert_fill_stamp_spent_hole_from_tls(q: &rbitcoin_query::Query) {
     use rbitcoin_query::confirm_run::{
         ensure_spend_abs_layouts, fill_planned_create_layout_after_commit,
     };
     use rbitcoin_query::{stamp_external_parents, BatchParentIds, InFlight};
 
-    let (_path, q) = tiny_query();
     let parent_pin = pin_one(0x32, 1);
-
     let (fks, loc) = q
         .store()
-        .put_tx_full_batch_from_pins(&[(Arc::clone(&parent_pin), cb_in(0x01))], false)
+        .put_tx_full_batch_from_pins(&[(Arc::clone(&parent_pin), cb_in(0x02))], false)
         .unwrap();
     let mut inflight = InFlight::new();
     inflight.note_pins([(fks[0], &parent_pin)], Some(360));
@@ -1674,46 +1674,33 @@ fn fill_stamp_spent_hole_from_write_tls() {
         q.confirm_stats(),
     )
     .expect("inflight identity with empty skeleton");
-    let id = fks[0].get().expect("fk");
-    let ident = st.idents.get(&id).expect("ident");
+    let ident = st.idents.get(&fks[0].get().expect("fk")).expect("ident");
     assert_eq!(ident.spent, None, "IBD stamp must not loc-by-fk");
 
     q.set_lookup_started_hi(q.lookup_taken_gen(), Some(133_433));
     q.note_write_create_loc(&fks, &loc, 360);
     let mut bp = BatchParents::new();
-    bp.insert_create_pin(
-        fks[0],
-        Arc::clone(&parent_pin),
-        vec![0],
-        None,
-        None,
-        Vec::new(),
-    );
+    bp.insert_create_pin(fks[0], parent_pin, vec![0], None, None, Vec::new());
     let child = [prep_one(
         133_433,
-        Fk(2),
-        vec![Fk(3)],
-        vec![([0x32u8; 32], 0, Fk(3), fks[0], 0)],
+        Fk(20),
+        vec![Fk(21)],
+        vec![([0x32u8; 32], 0, Fk(21), fks[0], 0)],
         9u8,
     )];
-
-    fill_planned_create_layout_after_commit(&q, &mut bp, &[], &[], &[], &child)
+    fill_planned_create_layout_after_commit(q, &mut bp, &[], &[], &[], &child)
         .expect("child fill from write TLS after stamp spent hole");
     ensure_spend_abs_layouts(&bp, &child).expect("abs from write TLS");
 }
 
-/// Write already finished: `CreatePin::set_loc` is the spent source after TLS
-/// prune and disk loc truncate. Pin copies stamp range; ensure needs no TLS.
-#[test]
-fn pin_and_ensure_from_pin_loc_without_tls() {
+fn assert_pin_and_ensure_from_pin_loc(q: &rbitcoin_query::Query) {
     use rbitcoin_query::confirm_run::ensure_spend_abs_layouts;
-    use rbitcoin_query::{stamp_external_parents, InFlight};
+    use rbitcoin_query::{stamp_external_parents, BatchParentIds, InFlight};
 
-    let (_path, q) = tiny_query();
     let parent_pin = pin_one(0x41, 1);
     let (fks, loc) = q
         .store()
-        .put_tx_full_batch_from_pins(&[(Arc::clone(&parent_pin), cb_in(0x01))], false)
+        .put_tx_full_batch_from_pins(&[(Arc::clone(&parent_pin), cb_in(0x03))], false)
         .unwrap();
     parent_pin.set_loc(loc[0]);
     q.store().txs.create_loc_truncate_to_count(0).unwrap();
@@ -1728,88 +1715,51 @@ fn pin_and_ensure_from_pin_loc_without_tls() {
         q.store(),
         &[parent_pin.tx().txid],
         &inflight,
-        Some(&rbitcoin_query::BatchParentIds::default()),
+        Some(&BatchParentIds::default()),
         q.confirm_stats(),
     )
     .expect("pin loc without disk");
-    let id = fks[0].get().expect("fk");
-    let ident = st.idents.get(&id).expect("ident");
+    let ident = st.idents.get(&fks[0].get().expect("fk")).expect("ident");
     assert_eq!(ident.spent, Some(loc[0].spent));
 
-    let spend_ins = vec![prevout_in(parent_pin.tx().txid, fks[0], 0)];
-    let mut plan = ArchiveWritePlan::empty();
-    plan.packed = vec![(pin_one(0x42, 1), spend_ins)];
-    plan.planned_fks = vec![Fk(2)];
+    let mut plan = single_spend_plan(0x42, Fk(31), parent_pin.tx().txid, fks[0], 0, None);
     plan.external_parents = st.idents;
     fill_edges_from_packed(&mut plan);
     let mut stamp = ParentPinStamp::take_from_plan(&mut plan);
-
-    let (parents, _) = pin_for_wire_batch(&q, Some(&plan), &mut stamp, &[], &[], Some(&inflight))
+    let (parents, _) = pin_for_wire_batch(q, Some(&plan), &mut stamp, &[], &[], Some(&inflight))
         .expect("pin from CreatePin outs + stamp loc");
     let child = [prep_one(
         2,
-        Fk(2),
-        vec![Fk(2)],
-        vec![(parent_pin.tx().txid, 0, Fk(2), fks[0], 0)],
+        Fk(30),
+        vec![Fk(31)],
+        vec![(parent_pin.tx().txid, 0, Fk(31), fks[0], 0)],
         8u8,
     )];
     ensure_spend_abs_layouts(&parents, &child).expect("abs from pin loc");
 }
 
-/// IBD skeleton miss + creates-only InFlight (no pin): identity without range
-/// is a lookup miss, not a load loc rescue.
+/// Write-TLS retention until last started write, stamp spent-hole fill from
+/// TLS, and `CreatePin::set_loc` fallback after TLS prune and loc truncate.
 #[test]
-fn pin_creates_only_ibd_skeleton_miss_is_lookup_stage_miss() {
-    use rbitcoin_query::{ArchiveWritePlan, ParentIdent};
-
+fn fill_write_tls_and_pin_loc_journey() {
     let (_path, q) = tiny_query();
-    let parent_tx = rec_tx(0x51, 1);
-    q.store()
-        .put_tx_full_batch_indexed(
-            &[(parent_tx.clone(), cb_in(0x01), vec![op_true_out(1)])],
-            true,
-        )
-        .unwrap();
-    let mut plan = ArchiveWritePlan::empty();
-    plan.packed = vec![(pin_one(0x52, 1), vec![prevout_in(parent_tx.txid, Fk(1), 0)])];
-    plan.planned_fks = vec![Fk(2)];
-    plan.external_parents
-        .insert(1, ParentIdent::new(parent_tx.txid));
-    fill_edges_from_packed(&mut plan);
-    let mut stamp = ParentPinStamp::take_from_plan(&mut plan);
-
-    let err = pin_for_wire_batch(&q, Some(&plan), &mut stamp, &[], &[], None)
-        .expect_err("creates-only without range is lookup miss");
-    let msg = format!("{err}");
-    assert!(msg.contains("lookup stage miss"), "unexpected err: {msg}");
+    assert_fill_tls_last_started(&q);
+    assert_fill_stamp_spent_hole_from_tls(&q);
+    assert_pin_and_ensure_from_pin_loc(&q);
 }
 
-/// Wire pin: in-flight outs shorter than need → cold miss → hard invariant.
-#[test]
-fn pin_for_wire_incomplete_outs_is_invariant_error() {
-    let (_path, q) = tmp_query();
-    q.enter_direct_index_mode().unwrap();
+fn assert_pin_wire_synthetic_cases(q: &rbitcoin_query::Query) {
+    use rbitcoin_query::{CreatePin, InFlight, ParentIdent, SpendEdge, U64Map};
 
-    let parent_id = 77u64;
-    let parent_fk = Fk(parent_id);
-    let spend_tx = rec_tx(0xCCu8, 1);
-    let spend_ins = vec![prevout_in([0xDDu8; 32], parent_fk, 0)];
-    let mut plan = ArchiveWritePlan::empty();
-    plan.packed = vec![(
-        CreatePinInner::records(spend_tx, vec![op_true_out(1)]),
-        spend_ins,
-    )];
-    plan.planned_fks = vec![Fk(2)];
-    // In-flight "parent" with **empty** outs → live.len() != need → cold path;
-    // no Class A body either → end pin contract fails.
-    let parent_tx = rec_tx(0xDDu8, 0);
-    let pin = CreatePinInner::records(parent_tx, Vec::new());
-    let mut inflight = rbitcoin_query::InFlight::new();
-    inflight.note_pins([(Fk(parent_id), &pin)], None);
-
-    let mut parent_pin = ParentPinStamp::take_from_plan(&mut plan);
+    // In-flight parent with empty outs → cold miss → hard invariant.
+    let parent_fk = Fk(77);
+    let mut plan = single_spend_plan(0xCC, Fk(2), [0xDD; 32], parent_fk, 0, None);
+    let empty_pin = CreatePinInner::records(rec_tx(0xDD, 0), Vec::new());
+    let mut inflight = InFlight::new();
+    inflight.note_pins([(parent_fk, &empty_pin)], None);
+    let mut stamp = ParentPinStamp::take_from_plan(&mut plan);
     fill_edges_from_packed(&mut plan);
-    let err = pin_for_wire_batch(&q, Some(&plan), &mut parent_pin, &[], &[], Some(&inflight))
+    let err = pin_for_wire_batch(q, Some(&plan), &mut stamp, &[], &[], Some(&inflight))
         .expect_err("incomplete outs must hard-fail pin");
     let msg = format!("{err}");
     assert!(
@@ -1817,18 +1767,13 @@ fn pin_for_wire_incomplete_outs_is_invariant_error() {
             && (msg.contains("wire pin") || msg.contains("lookup stage miss")),
         "unexpected err: {msg}"
     );
-}
 
-/// After wire pin, freeze drops ranges+txids; BatchParents keep sparse outs.
-#[test]
-fn parent_pin_stamp_take_from_plan_moves_maps() {
-    use rbitcoin_query::{ArchiveWritePlan, ParentIdent, U64Map};
-
+    // take_from_plan moves external_parents map out of plan without resolving.
     let mut idents = U64Map::default();
     idents.insert(
         7,
         ParentIdent {
-            txid: [0xABu8; 32],
+            txid: [0xAB; 32],
             body: Some((8, 16)),
             spent: Some((32, 8)),
             n_out: Some(1),
@@ -1841,68 +1786,23 @@ fn parent_pin_stamp_take_from_plan_moves_maps() {
     assert!(plan.external_parents.is_empty());
     assert_eq!(stamp.body_range(7), Some((8, 16)));
     assert_eq!(stamp.spent_range(7), Some((32, 8)));
-    assert_eq!(stamp.create_txid(7), Some([0xABu8; 32]));
+    assert_eq!(stamp.create_txid(7), Some([0xAB; 32]));
     assert!(
         stamp.resolved.is_empty(),
         "plan path pins from packed create_fk; SipHash invert is plan=None only"
     );
-}
 
-/// Pin moves stamp parent_vouts (no clone); stamp is empty after.
-#[test]
-fn pin_takes_stamp_parent_vouts() {
-    let (_path, q) = tmp_query();
-    let parent_tx = rec_tx(0x11u8, 1);
-    let parent = (parent_tx.clone(), cb_in(0x11), vec![op_true_out(50)]);
-    let fks = q
-        .store()
-        .txs
-        .put_full_batch_indexed(&[parent], true)
-        .unwrap();
-    let pfk = fks[0];
-    let parent_id = pfk.get().unwrap();
-    let range = q.store().txs.body_range(pfk).unwrap();
-    let mut plan = ArchiveWritePlan::empty();
-    plan.packed = vec![(pin_one(0x22u8, 1), vec![prevout_in(parent_tx.txid, pfk, 0)])];
-    plan.planned_fks = vec![Fk(2)];
-    let spent = q.store().tx_spent_range(pfk).unwrap();
-    plan.external_parents.insert(
-        parent_id,
-        rbitcoin_query::ParentIdent::with_loc(parent_tx.txid, range, spent, 1),
+    // Cross-height same-pack CreatePin shares script bytes without cloning.
+    let parent_tx = rec_tx(0x41, 1);
+    let pin: CreatePin = CreatePinInner::records(
+        parent_tx.clone(),
+        vec![OutputRecord::unspent(50, vec![0x51; 4096])],
     );
-    plan.external_parent_vouts.insert(parent_id, vec![0]);
-    let mut stamp = ParentPinStamp::take_from_plan(&mut plan);
-    assert_eq!(
-        stamp.parent_vouts.get(&parent_id).map(|v| v.as_slice()),
-        Some(&[0u32][..])
-    );
-    fill_edges_from_packed(&mut plan);
-    let (parents, _) = pin_for_wire_batch(&q, Some(&plan), &mut stamp, &[], &[], None)
-        .expect("pin via taken vouts");
-    assert!(stamp.parent_vouts.is_empty(), "pin must take stamp vouts");
-    assert!(parents.contains(pfk));
-    assert!(parents.get_parent_out(pfk, 0).is_some());
-}
-
-/// Cross-height same-pack CreatePin must pin without cloning parent scripts.
-#[test]
-fn pin_for_wire_create_pin_shares_script_bytes() {
-    use rbitcoin_query::{ArchiveWritePlan, CreatePin};
-
-    let (_path, q) = tmp_query();
-    let script = vec![0x51u8; 4096];
-    let parent_tx = rec_tx(0x41u8, 1);
-    let pin: CreatePin =
-        CreatePinInner::records(parent_tx.clone(), vec![OutputRecord::unspent(50, script)]);
-    let expect = pin.out_parts(0).expect("vout 0").1.as_ptr();
-    let child_tx = rec_tx(0x42u8, 1);
+    let expect_ptr = pin.out_parts(0).expect("vout 0").1.as_ptr();
     let mut plan = ArchiveWritePlan::empty();
     plan.packed = vec![
         (Arc::clone(&pin), cb_in(0x01)),
-        (
-            CreatePinInner::records(child_tx, vec![op_true_out(1)]),
-            vec![prevout_in(parent_tx.txid, Fk(1), 0)],
-        ),
+        (pin_one(0x42, 1), vec![prevout_in(parent_tx.txid, Fk(1), 0)]),
     ];
     plan.planned_fks = vec![Fk(1), Fk(2)];
     plan.batch_pin = vec![Arc::clone(&pin), Arc::clone(&plan.packed[1].0)];
@@ -1910,22 +1810,167 @@ fn pin_for_wire_create_pin_shares_script_bytes() {
     plan.external_parent_vouts.insert(1, vec![0]);
     let mut stamp = ParentPinStamp::take_from_plan(&mut plan);
     fill_edges_from_packed(&mut plan);
-    let (parents, edges) = pin_for_wire_batch(&q, Some(&plan), &mut stamp, &[], &[], None)
+    let (parents, edges) = pin_for_wire_batch(q, Some(&plan), &mut stamp, &[], &[], None)
         .expect("cross-height CreatePin pin");
-    let child_edges = edges.get(&2).expect("child spend edges");
-    assert_eq!(child_edges.len(), 1);
-    assert_eq!(child_edges[0].create_fk, Fk(1));
-    assert_eq!(child_edges[0].vout, 0);
-    let got = parents
+    assert_eq!(edges.get(&2).expect("child spend edges").len(), 1);
+    assert_eq!(edges[&2][0].create_fk, Fk(1));
+    assert_eq!(edges[&2][0].vout, 0);
+    let got_ptr = parents
         .get_parent_txout_parts(Fk(1), 0, |v, sc, _| {
             assert_eq!(v, 50);
             sc.as_ptr()
         })
         .expect("pinned parent");
     assert_eq!(
-        got, expect,
+        got_ptr, expect_ptr,
         "plan CreatePin pin must not clone OutputRecord scripts"
     );
+
+    // C1: pin reads plan.edges; packed ins may be empty.
+    let edge_parent = rec_tx(0x11, 1);
+    let edge_pin: CreatePin = CreatePinInner::records(edge_parent.clone(), vec![op_true_out(50)]);
+    let mut plan = ArchiveWritePlan::empty();
+    plan.packed = vec![(Arc::clone(&edge_pin), vec![]), (pin_one(0x42, 1), vec![])];
+    plan.planned_fks = vec![Fk(1), Fk(2)];
+    plan.batch_pin = vec![Arc::clone(&edge_pin), Arc::clone(&plan.packed[1].0)];
+    plan.per_header_ranges = vec![(Fk(10), Fk(1), 1), (Fk(11), Fk(2), 1)];
+    plan.external_parent_vouts.insert(1, vec![0]);
+    plan.edges.insert(
+        2,
+        vec![SpendEdge {
+            prev_txid: edge_parent.txid,
+            vout: 0,
+            spend_fk: Fk(2),
+            create_fk: Fk(1),
+            vin: 0,
+        }],
+    );
+    let mut stamp = ParentPinStamp::take_from_plan(&mut plan);
+    fill_edges_from_packed(&mut plan);
+    let (parents, edges) = pin_for_wire_batch(q, Some(&plan), &mut stamp, &[], &[], None)
+        .expect("pin from plan.edges with empty packed ins");
+    assert_eq!(edges.get(&2).expect("child spend edges").len(), 1);
+    assert_eq!(edges[&2][0].create_fk, Fk(1));
+    assert!(parents.get_parent_out(Fk(1), 0).is_some());
+
+    // Empty edges with planned fks must fail invariant.
+    let pin = pin_one(0x11, 50);
+    let mut plan = ArchiveWritePlan::empty();
+    plan.packed = vec![(Arc::clone(&pin), vec![])];
+    plan.planned_fks = vec![Fk(1)];
+    plan.batch_pin = vec![pin];
+    let mut stamp = ParentPinStamp::take_from_plan(&mut plan);
+    let err = pin_for_wire_batch(q, Some(&plan), &mut stamp, &[], &[], None)
+        .expect_err("empty edges with planned fks must not skip spends");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("invariant") && msg.contains("spend edges empty"),
+        "unexpected err: {msg}"
+    );
+}
+
+fn assert_pin_wire_store_cases(q: &rbitcoin_query::Query) {
+    use rbitcoin_query::ParentIdent;
+
+    // Creates-only skeleton miss without range is a lookup stage miss.
+    let miss_tx = rec_tx(0x51, 1);
+    let miss_fk = q
+        .store()
+        .put_tx_full_batch_indexed(
+            &[(miss_tx.clone(), cb_in(0x01), vec![op_true_out(1)])],
+            true,
+        )
+        .unwrap()[0];
+    let mut plan = single_spend_plan(
+        0x52,
+        Fk(10),
+        miss_tx.txid,
+        miss_fk,
+        0,
+        Some(ParentIdent::new(miss_tx.txid)),
+    );
+    fill_edges_from_packed(&mut plan);
+    let mut stamp = ParentPinStamp::take_from_plan(&mut plan);
+    let err = pin_for_wire_batch(q, Some(&plan), &mut stamp, &[], &[], None)
+        .expect_err("creates-only without range is lookup miss");
+    let msg = format!("{err}");
+    assert!(msg.contains("lookup stage miss"), "unexpected err: {msg}");
+
+    // Pin takes stamp.parent_vouts without cloning.
+    let vout_tx = rec_tx(0x11, 1);
+    let pfk = q
+        .store()
+        .txs
+        .put_full_batch_indexed(
+            &[(vout_tx.clone(), cb_in(0x11), vec![op_true_out(50)])],
+            true,
+        )
+        .unwrap()[0];
+    let pid = pfk.get().unwrap();
+    let ident = ParentIdent::with_loc(
+        vout_tx.txid,
+        q.store().txs.body_range(pfk).unwrap(),
+        q.store().tx_spent_range(pfk).unwrap(),
+        1,
+    );
+    let mut plan = single_spend_plan(0x22, Fk(11), vout_tx.txid, pfk, 0, Some(ident));
+    plan.external_parent_vouts.insert(pid, vec![0]);
+    let mut stamp = ParentPinStamp::take_from_plan(&mut plan);
+    assert_eq!(
+        stamp.parent_vouts.get(&pid).map(|v| v.as_slice()),
+        Some(&[0u32][..])
+    );
+    fill_edges_from_packed(&mut plan);
+    let (parents, _) = pin_for_wire_batch(q, Some(&plan), &mut stamp, &[], &[], None)
+        .expect("pin via taken vouts");
+    assert!(stamp.parent_vouts.is_empty(), "pin must take stamp vouts");
+    assert!(parents.contains(pfk));
+    assert!(parents.get_parent_out(pfk, 0).is_some());
+
+    // Sparse need pins only requested high vout from a multi-out parent.
+    let sparse_tx = rec_tx(0x33, 4);
+    let sparse_outs = vec![
+        OutputRecord::unspent(1, vec![0x00]),
+        OutputRecord::unspent(2, vec![0x01]),
+        OutputRecord::unspent(3, vec![0x02]),
+        OutputRecord::unspent(4, vec![0xaa]),
+    ];
+    let sfk = q
+        .store()
+        .txs
+        .put_full_batch_indexed(&[(sparse_tx.clone(), cb_in(0x01), sparse_outs)], true)
+        .unwrap()[0];
+    let s_ident = ParentIdent::with_loc(
+        sparse_tx.txid,
+        q.store().tx_body_range(sfk).unwrap(),
+        q.store().tx_spent_range(sfk).unwrap(),
+        4,
+    );
+    let mut plan = single_spend_plan(0x44, Fk(12), sparse_tx.txid, sfk, 3, Some(s_ident));
+    plan.batch_pin = vec![Arc::clone(&plan.packed[0].0)];
+    let mut stamp = ParentPinStamp::take_from_plan(&mut plan);
+    fill_edges_from_packed(&mut plan);
+    let (parents, _) =
+        pin_for_wire_batch(q, Some(&plan), &mut stamp, &[], &[], None).expect("pin high vout");
+    assert_eq!(
+        parents.get_parent_out(sfk, 3).expect("need-vout 3").1.value,
+        4,
+        "need-vout 3 only"
+    );
+    assert!(
+        parents.get_parent_out(sfk, 1).is_none(),
+        "must not pin unneeded vouts"
+    );
+}
+
+/// Wire pin contract journey: incomplete outs, stamp map transfer, shared
+/// script bytes, `plan.edges` without packed inputs, empty edges, lookup miss,
+/// taken `parent_vouts`, and sparse high-vout pinning.
+#[test]
+fn pin_for_wire_stamp_edges_and_sparse_journey() {
+    let (_path, q) = tiny_query();
+    assert_pin_wire_synthetic_cases(&q);
+    assert_pin_wire_store_cases(&q);
 }
 
 #[test]
@@ -1971,160 +2016,28 @@ fn write_encodes_seqsigwit_from_wire() {
     assert_eq!(ins[0].script_sig, script);
 }
 
-/// C1: pin reads plan.edges; packed ins may be empty.
-#[test]
-fn pin_plan_edges_without_packed_ins() {
-    use rbitcoin_query::{ArchiveWritePlan, CreatePin, SpendEdge};
-    let (_path, q) = tmp_query();
-    q.enter_direct_index_mode().unwrap();
+fn assert_pin_range_fill_stats(q: &rbitcoin_query::Query) {
+    use rbitcoin_query::ParentIdent;
 
-    let parent_tx = rec_tx(0x11u8, 1);
-    let pin: CreatePin = CreatePinInner::records(parent_tx.clone(), vec![op_true_out(50)]);
-    let child_tx = rec_tx(0x42u8, 1);
-    let mut plan = ArchiveWritePlan::empty();
-    plan.packed = vec![
-        (Arc::clone(&pin), vec![]),
-        (
-            CreatePinInner::records(child_tx, vec![op_true_out(1)]),
-            vec![],
-        ),
-    ];
-    plan.planned_fks = vec![Fk(1), Fk(2)];
-    plan.batch_pin = vec![Arc::clone(&pin), Arc::clone(&plan.packed[1].0)];
-    plan.per_header_ranges = vec![(Fk(10), Fk(1), 1), (Fk(11), Fk(2), 1)];
-    plan.external_parent_vouts.insert(1, vec![0]);
-    plan.edges.insert(
-        2,
-        vec![SpendEdge {
-            prev_txid: parent_tx.txid,
-            vout: 0,
-            spend_fk: Fk(2),
-            create_fk: Fk(1),
-            vin: 0,
-        }],
-    );
-    let mut stamp = ParentPinStamp::take_from_plan(&mut plan);
-    fill_edges_from_packed(&mut plan);
-    let (parents, edges) = pin_for_wire_batch(&q, Some(&plan), &mut stamp, &[], &[], None)
-        .expect("pin from plan.edges with empty packed ins");
-    let child_edges = edges.get(&2).expect("child spend edges");
-    assert_eq!(child_edges.len(), 1);
-    assert_eq!(child_edges[0].create_fk, Fk(1));
-    assert!(parents.get_parent_out(Fk(1), 0).is_some());
-}
-
-#[test]
-fn pin_plan_empty_edges_is_invariant() {
-    let (_path, q) = tmp_query();
-    q.enter_direct_index_mode().unwrap();
-    let pin = pin_one(0x11u8, 50);
-    let mut plan = ArchiveWritePlan::empty();
-    plan.packed = vec![(Arc::clone(&pin), vec![])];
-    plan.planned_fks = vec![Fk(1)];
-    plan.batch_pin = vec![Arc::clone(&pin)];
-    let mut stamp = ParentPinStamp::take_from_plan(&mut plan);
-    let err = pin_for_wire_batch(&q, Some(&plan), &mut stamp, &[], &[], None)
-        .expect_err("empty edges with planned fks must not skip spends");
-    let msg = format!("{err}");
-    assert!(
-        msg.contains("invariant") && msg.contains("spend edges empty"),
-        "unexpected err: {msg}"
-    );
-}
-
-/// Need a high vout from a multi-out parent (need-vouts only, not full n_out).
-#[test]
-fn pin_sparse_need_high_vout_only() {
-    use rbitcoin_query::{ArchiveWritePlan, CreatePin};
-
-    let (_path, q) = tmp_query();
-    q.enter_direct_index_mode().unwrap();
-
-    let parent_tx = rec_tx(0x33u8, 4);
-    let parent_outs = vec![
-        OutputRecord::unspent(1, vec![0x00]),
-        OutputRecord::unspent(2, vec![0x01]),
-        OutputRecord::unspent(3, vec![0x02]),
-        OutputRecord::unspent(4, vec![0xaa]),
-    ];
-    let parent_ins = cb_in(0x01);
-    let pfk = q
-        .store()
-        .txs
-        .put_full_batch_indexed(&[(parent_tx.clone(), parent_ins, parent_outs)], true)
-        .unwrap()[0];
-    let range = q.store().tx_body_range(pfk).unwrap();
-    let parent_id = pfk.get().unwrap();
-
-    let spend_tx = rec_tx(0x44u8, 1);
-    let spend_ins = vec![prevout_in(parent_tx.txid, pfk, 3)];
-    let spend_pin: CreatePin = CreatePinInner::records(spend_tx, vec![op_true_out(1)]);
-    let mut plan = ArchiveWritePlan::empty();
-    plan.packed = vec![(Arc::clone(&spend_pin), spend_ins)];
-    plan.planned_fks = vec![Fk(2)];
-    plan.external_parents.insert(
-        parent_id,
-        rbitcoin_query::ParentIdent::with_loc(
-            parent_tx.txid,
-            range,
-            q.store().tx_spent_range(pfk).unwrap(),
-            4,
-        ),
-    );
-    plan.batch_pin = vec![Arc::clone(&spend_pin)];
-    let mut parent_pin = ParentPinStamp::take_from_plan(&mut plan);
-    fill_edges_from_packed(&mut plan);
-    let (parents, _) = pin_for_wire_batch(&q, Some(&plan), &mut parent_pin, &[], &[], None)
-        .expect("pin high vout");
-    assert!(parents.get_parent_out(pfk, 3).is_some());
-    assert_eq!(
-        parents.get_parent_out(pfk, 3).unwrap().1.value,
-        4,
-        "need-vout 3 only"
-    );
-    assert!(
-        parents.get_parent_out(pfk, 1).is_none(),
-        "must not pin unneeded vouts"
-    );
-}
-
-/// Range-fill this window is `PIN_NEW`, not `PIN_CACHE_BODY` / `warm.already`.
-#[test]
-fn pin_range_fill_does_not_count_as_cache_hit() {
-    let (_path, q) = tmp_query();
-    q.enter_direct_index_mode().unwrap();
-
-    let mk_parent = |tag: u8| {
-        let mut tid = [0u8; 32];
-        tid[0] = tag;
-        tid[1] = 0xee;
-        (
-            TxRecord {
-                txid: tid,
-                version: 1,
-                locktime: 0,
-                input_count: 1,
-                output_count: 1,
-            },
-            cb_in(tag),
-            vec![OutputRecord::unspent(1000 + tag as u64, vec![0x51, tag])],
-        )
-    };
-    let items = [mk_parent(1), mk_parent(2), mk_parent(3)];
+    let items: Vec<_> = (1u8..=3)
+        .map(|tag| {
+            let mut tx = rec_tx(tag, 1);
+            tx.txid = [0u8; 32];
+            tx.txid[0] = tag;
+            tx.txid[1] = 0xee;
+            (
+                tx,
+                cb_in(tag),
+                vec![OutputRecord::unspent(
+                    1000 + u64::from(tag),
+                    vec![0x51, tag],
+                )],
+            )
+        })
+        .collect();
     let fks = q.store().txs.put_full_batch_indexed(&items, true).unwrap();
-    assert_eq!(fks.len(), 3);
-    let mut ranges = Vec::new();
-    for fk in &fks {
-        ranges.push(q.store().tx_body_range(*fk).unwrap());
-    }
-
-    let spend_tx = TxRecord {
-        txid: [0x5cu8; 32],
-        version: 1,
-        locktime: 0,
-        input_count: 3,
-        output_count: 1,
-    };
+    let mut spend_tx = rec_tx(0x5c, 1);
+    spend_tx.input_count = 3;
     let spend_ins: Vec<InputRecord> = (0..3)
         .map(|i| prevout_in(items[i].0.txid, fks[i], 0))
         .collect();
@@ -2138,21 +2051,20 @@ fn pin_range_fill_does_not_count_as_cache_hit() {
         if let Some(id) = fks[i].get() {
             plan.external_parents.insert(
                 id,
-                rbitcoin_query::ParentIdent::with_loc(
+                ParentIdent::with_loc(
                     items[i].0.txid,
-                    ranges[i],
+                    q.store().tx_body_range(fks[i]).unwrap(),
                     q.store().tx_spent_range(fks[i]).unwrap(),
                     1,
                 ),
             );
         }
     }
-
-    let mut parent_pin = ParentPinStamp::take_from_plan(&mut plan);
+    let mut stamp = ParentPinStamp::take_from_plan(&mut plan);
     fill_edges_from_packed(&mut plan);
     let _ = q.confirm_stats().take_window();
     let (_parents, _) =
-        pin_for_wire_batch(&q, Some(&plan), &mut parent_pin, &[], &[], None).expect("range-fill 3");
+        pin_for_wire_batch(q, Some(&plan), &mut stamp, &[], &[], None).expect("range-fill 3");
     let w = q.confirm_stats().take_window();
     assert_eq!(w.pin_new, 3);
     assert_eq!(
@@ -2161,54 +2073,30 @@ fn pin_range_fill_does_not_count_as_cache_hit() {
     );
 }
 
-/// Stamp-carried CreatePin outs cover a later spend. That is `PIN_CACHE_BODY`
-/// / `warm.already`, not `PIN_NEW` / range-fill.
-#[test]
-fn pin_stamp_outs_is_cache_not_new() {
-    use rbitcoin_query::{ArchiveWritePlan, CreatePin};
+fn assert_pin_stamp_outs_is_cache(q: &rbitcoin_query::Query) {
+    use rbitcoin_query::{CreatePin, ParentIdent};
 
-    let (_path, q) = tmp_query();
-
-    let mut tid = [0u8; 32];
-    tid[0] = 0x41;
-    let parent_tx = TxRecord {
-        txid: tid,
-        version: 1,
-        locktime: 0,
-        input_count: 1,
-        output_count: 1,
-    };
-    let parent_out = OutputRecord::unspent(50, vec![0x51, 0xaa]);
-    let pin: CreatePin = CreatePinInner::records(parent_tx.clone(), vec![parent_out.clone()]);
-    let pfk = Fk(7);
-
-    let spend_tx = rec_tx(0x5cu8, 1);
-    let spend_ins = vec![prevout_in(tid, pfk, 0)];
-    let mut plan = ArchiveWritePlan::empty();
-    plan.packed = vec![(
-        CreatePinInner::records(spend_tx, vec![op_true_out(1)]),
-        spend_ins,
-    )];
-    plan.planned_fks = vec![Fk(100)];
-    plan.external_parents.insert(
-        7,
-        rbitcoin_query::ParentIdent {
-            txid: tid,
-            body: Some((99, 1)),
-            spent: None,
-            n_out: Some(1),
-            pin: Some(Arc::clone(&pin)),
-        },
+    let parent_tx = rec_tx(0x41, 1);
+    let pin: CreatePin = CreatePinInner::records(
+        parent_tx.clone(),
+        vec![OutputRecord::unspent(50, vec![0x51, 0xaa])],
     );
-
-    let mut parent_pin = ParentPinStamp::take_from_plan(&mut plan);
+    let ident = ParentIdent {
+        txid: parent_tx.txid,
+        body: Some((99, 1)),
+        spent: None,
+        n_out: Some(1),
+        pin: Some(Arc::clone(&pin)),
+    };
+    let mut plan = single_spend_plan(0x5c, Fk(100), parent_tx.txid, Fk(7), 0, Some(ident));
+    let mut stamp = ParentPinStamp::take_from_plan(&mut plan);
     assert!(
-        Arc::ptr_eq(parent_pin.create_pin(7).expect("stamp pin"), &pin),
+        Arc::ptr_eq(stamp.create_pin(7).expect("stamp pin"), &pin),
         "pin must use stamp-carried CreatePin"
     );
     fill_edges_from_packed(&mut plan);
     let _ = q.confirm_stats().take_window();
-    let (_parents, _) = pin_for_wire_batch(&q, Some(&plan), &mut parent_pin, &[], &[], None)
+    let (_parents, _) = pin_for_wire_batch(q, Some(&plan), &mut stamp, &[], &[], None)
         .expect("stamp-carried outs must cover");
     let w = q.confirm_stats().take_window();
     assert_eq!(w.pin_cache_body, 1);
@@ -2218,56 +2106,33 @@ fn pin_stamp_outs_is_cache_not_new() {
     );
 }
 
-/// Identity-only stamp (no outs) still cold-fills by stamped range.
-#[test]
-fn pin_recent_identity_without_outs_still_range_fills() {
-    let (_path, q) = tmp_query();
-    q.enter_direct_index_mode().unwrap();
+fn assert_pin_recent_identity_range_fills(q: &rbitcoin_query::Query) {
+    use rbitcoin_query::ParentIdent;
 
-    let mut tid = [0u8; 32];
-    tid[0] = 0x42;
-    let parent = (
-        TxRecord {
-            txid: tid,
-            version: 1,
-            locktime: 0,
-            input_count: 1,
-            output_count: 1,
-        },
-        cb_in(0x42),
-        vec![OutputRecord::unspent(50, vec![0x51, 0x42])],
-    );
+    let parent_tx = rec_tx(0x42, 1);
     let fks = q
         .store()
         .txs
-        .put_full_batch_indexed(std::slice::from_ref(&parent), true)
+        .put_full_batch_indexed(
+            &[(
+                parent_tx.clone(),
+                cb_in(0x42),
+                vec![OutputRecord::unspent(50, vec![0x51, 0x42])],
+            )],
+            true,
+        )
         .unwrap();
-    let range = q.store().tx_body_range(fks[0]).unwrap();
-
-    let spend_tx = rec_tx(0x5du8, 1);
-    let spend_ins = vec![prevout_in(tid, fks[0], 0)];
-    let mut plan = ArchiveWritePlan::empty();
-    plan.packed = vec![(
-        CreatePinInner::records(spend_tx, vec![op_true_out(1)]),
-        spend_ins,
-    )];
-    plan.planned_fks = vec![Fk(100)];
-    if let Some(id) = fks[0].get() {
-        plan.external_parents.insert(
-            id,
-            rbitcoin_query::ParentIdent::with_loc(
-                tid,
-                range,
-                q.store().tx_spent_range(fks[0]).unwrap(),
-                1,
-            ),
-        );
-    }
-
-    let mut parent_pin = ParentPinStamp::take_from_plan(&mut plan);
+    let ident = ParentIdent::with_loc(
+        parent_tx.txid,
+        q.store().tx_body_range(fks[0]).unwrap(),
+        q.store().tx_spent_range(fks[0]).unwrap(),
+        1,
+    );
+    let mut plan = single_spend_plan(0x5d, Fk(100), parent_tx.txid, fks[0], 0, Some(ident));
+    let mut stamp = ParentPinStamp::take_from_plan(&mut plan);
     fill_edges_from_packed(&mut plan);
     let _ = q.confirm_stats().take_window();
-    let (_parents, _) = pin_for_wire_batch(&q, Some(&plan), &mut parent_pin, &[], &[], None)
+    let (_parents, _) = pin_for_wire_batch(q, Some(&plan), &mut stamp, &[], &[], None)
         .expect("identity-only stamp still range-fills");
     let w = q.confirm_stats().take_window();
     assert_eq!(w.pin_new, 1);
@@ -2275,6 +2140,17 @@ fn pin_recent_identity_without_outs_still_range_fills() {
         w.pin_cache_body, 0,
         "identity without outs must not count as PIN_CACHE"
     );
+}
+
+/// Pin stats accounting: range-fills increment `PIN_NEW`, stamp-carried
+/// `CreatePin` outs increment `PIN_CACHE_BODY`, and identity-only stamps still
+/// range-fill as `PIN_NEW`.
+#[test]
+fn pin_for_wire_stats_accounting_journey() {
+    let (_path, q) = tiny_query();
+    assert_pin_range_fill_stats(&q);
+    assert_pin_stamp_outs_is_cache(&q);
+    assert_pin_recent_identity_range_fills(&q);
 }
 
 /// Store start states: S0 new Class A and S1 already-archived both confirm
@@ -2585,7 +2461,7 @@ fn one_shot_load_matches_stamp_then_load_from_plan() {
 /// collapses to one job. A null create fk is skipped.
 #[test]
 fn collect_spend_abs_after_fill_is_one_walk() {
-    use rbitcoin_query::confirm_run::{collect_spend_abs_after_fill, Prepared};
+    use rbitcoin_query::confirm_run::collect_spend_abs_after_fill;
 
     let mut bp = BatchParents::new();
     bp.insert_owned(
@@ -2600,25 +2476,17 @@ fn collect_spend_abs_after_fill_is_one_walk() {
     // One spent slot: vout 0 is in range, vout 1 is not.
     bp.set_spent_range_only(Fk(1), (1000, OutputRecord::SPENT_SLOT_LEN as u64));
 
-    let bits = CompactTarget::from_consensus(0x207f_ffff);
-    let prepared_ok = [Prepared {
-        height: Height(1),
-        header_fk: Fk(1),
-        tx_fks: vec![Fk(9)],
-        jobs: vec![],
-        spends: vec![
+    let prepared_ok = [prep_one(
+        1,
+        Fk(1),
+        vec![Fk(9)],
+        vec![
             ([0x11; 32], 0, Fk(9), Fk(1), 0),
             ([0x11; 32], 0, Fk(9), Fk(1), 1),
             ([0; 32], 0, Fk(9), Fk::NULL, 0),
         ],
-        fees: 0,
-        check_scripts: false,
-        time: 1,
-        bits,
-        hash: [1u8; 32],
-        txids: Vec::new(),
-        prev_mtp: 0,
-    }];
+        1,
+    )];
     let jobs = collect_spend_abs_after_fill(&bp, &prepared_ok).expect("in-range vout 0");
     assert_eq!(
         jobs,
@@ -2631,20 +2499,13 @@ fn collect_spend_abs_after_fill_is_one_walk() {
         )]]
     );
 
-    let prepared_miss = [Prepared {
-        height: Height(1),
-        header_fk: Fk(1),
-        tx_fks: vec![Fk(9)],
-        jobs: vec![],
-        spends: vec![([0x11; 32], 1, Fk(9), Fk(1), 0)],
-        fees: 0,
-        check_scripts: false,
-        time: 1,
-        bits,
-        hash: [1u8; 32],
-        txids: Vec::new(),
-        prev_mtp: 0,
-    }];
+    let prepared_miss = [prep_one(
+        1,
+        Fk(1),
+        vec![Fk(9)],
+        vec![([0x11; 32], 1, Fk(9), Fk(1), 0)],
+        1,
+    )];
     let err =
         collect_spend_abs_after_fill(&bp, &prepared_miss).expect_err("vout past the spent range");
     let msg = format!("{err}");
@@ -3061,7 +2922,7 @@ fn assert_annotate_pending_spends_requires_active_header_txs(
 /// length off planned is corrupt.
 #[test]
 fn fill_planned_layout_skips_null_fks_and_refuses_length_mismatch() {
-    use rbitcoin_query::confirm_run::{fill_planned_create_layout_after_commit, Prepared};
+    use rbitcoin_query::confirm_run::fill_planned_create_layout_after_commit;
 
     let (_path, q) = tiny_query();
     let parent_pin = pin_one(0x32, 1);
@@ -3078,20 +2939,7 @@ fn fill_planned_layout_skips_null_fks_and_refuses_length_mismatch() {
         .unwrap();
     let packed = [Arc::clone(&parent_pin), child_pin];
     let loc_ok = loc.clone();
-    let prep = |spends| Prepared {
-        height: Height(1),
-        header_fk: Fk(1),
-        tx_fks: fks.clone(),
-        jobs: vec![],
-        spends,
-        fees: 0,
-        check_scripts: false,
-        time: 1,
-        bits: CompactTarget::from_consensus(0x207f_ffff),
-        hash: [7u8; 32],
-        txids: Vec::new(),
-        prev_mtp: 0,
-    };
+    let prep = |spends| prep_one(1, Fk(1), fks.clone(), spends, 7);
 
     let null_sfk = [prep(vec![([0x32u8; 32], 0, Fk::NULL, fks[0], 0)])];
     let mut bp = BatchParents::new();
