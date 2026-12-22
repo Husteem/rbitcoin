@@ -36,11 +36,11 @@ pub fn verify(
         ));
     }
     let annex = bip341_annex(witness);
-    let mut stack: Vec<Vec<u8>> = witness.iter().map(<[u8]>::to_vec).collect();
+    let mut items: Vec<&[u8]> = witness.iter().collect();
     if annex.is_some() {
-        stack.pop();
+        items.pop();
     }
-    let (Some(control), Some(script)) = (stack.pop(), stack.pop()) else {
+    let (Some(control), Some(script)) = (items.pop(), items.pop()) else {
         return Err(ConsensusError::Script("WITNESS_PROGRAM_MISMATCH".into()));
     };
     let path_len = control.len().wrapping_sub(CONTROL_BASE);
@@ -54,7 +54,7 @@ pub fn verify(
         return Err(ConsensusError::Script("P2MR_CONTROL_BIT".into()));
     }
     let leaf = control[0] & 0xfe;
-    let script = Script::from_bytes(&script);
+    let script = Script::from_bytes(script);
     let tapleaf_hash = tapleaf_hash(leaf, script);
     if merkle_root(tapleaf_hash, &control[CONTROL_BASE..]).as_byte_array() != root {
         return Err(ConsensusError::Script("WITNESS_PROGRAM_MISMATCH".into()));
@@ -72,7 +72,7 @@ pub fn verify(
         amount,
         spk,
         script,
-        stack,
+        &items,
         tapleaf_hash,
         annex,
     )

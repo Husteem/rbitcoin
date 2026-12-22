@@ -156,7 +156,7 @@ fn parse_witness_and_amount(first: &Value) -> Result<(Witness, Amount, Option<[u
         return Ok((Witness::new(), Amount::ZERO, None));
     }
     let mut amount = Amount::ZERO;
-    let mut stack: Vec<Vec<u8>> = Vec::new();
+    let mut stack = Vec::new();
     let mut taproot_output: Option<[u8; 32]> = None;
 
     for (i, cell) in arr.iter().enumerate() {
@@ -336,7 +336,8 @@ fn eval_bare_pair(
     flags: &CoreFlags,
     cleanstack: bool,
 ) -> Result<(), String> {
-    let mut stack: Vec<Vec<u8>> = Vec::new();
+    let redeem;
+    let mut stack = Vec::new();
     let ss = Script::from_bytes(script_sig);
     if !script_sig.is_empty() {
         let mut ctx = EvalContext::new_with_flags(
@@ -381,7 +382,7 @@ fn eval_bare_pair(
         if stack.is_empty() {
             return Err("P2SH empty stack".into());
         }
-        let redeem = stack.pop().unwrap();
+        redeem = stack.pop().unwrap();
         if flags.discourage_upgradable_nops && has_discouraged_nop_outside_if(&redeem) {
             return Err("DISCOURAGE_UPGRADABLE_NOPS".into());
         }

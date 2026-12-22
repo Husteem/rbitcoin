@@ -90,6 +90,7 @@ fn stack_for(ss: ScriptBuf) -> Result<Vec<Vec<u8>>, ConsensusError> {
         let i = job.inputs().next().unwrap();
         let amount = job.prevout_amount(i).expect("amount");
         p2sh_script_sig_stack(&job, i, &job.tx, amount)
+            .map(|stack| stack.iter().map(|item| item.to_vec()).collect())
     }
 }
 
