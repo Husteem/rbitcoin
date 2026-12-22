@@ -684,7 +684,6 @@ If no peer, client, or operator can cause those lines, delete the production bra
 | `electrum_empty_chain_headers_subscribe_and_empty_scripthash` | Electrum | Empty store: `headers.subscribe` errors; scripthash history/balance/unspent/mempool empty |
 | `electrum_tweaks_subscribe_streams_then_done` | Electrum | `electrum_tweaks_subscribe_streams_then_done`. Details follow. |
 | `electrum_max_connections_rejects_extra_client` | Electrum | TCP cap drops the extra client |
-| `electrum_idle_timeout_disconnects_quiet_client` | Electrum | Idle timeout closes a quiet socket |
 | `esplora_broadcast_visible_in_rpc_and_electrum` | Node + Electrum + Esplora + RPC | `esplora_broadcast_visible_in_rpc_and_electrum`. Details follow. |
 | `listing_diff_finds_each_removal_reason_on_esplora` | Node + Esplora + RPC | `listing_diff_finds_each_removal_reason_on_esplora`. Details follow. |
 | `fee_history_backfills_from_the_chain_when_relay_starts` | Node + RPC | `run_p2p` on a mature regtest datadir, started twice; `generate` leaves IBD and turns relay on; the preload writes the fee history file and the restart extends it; with flow cold and too little history, `estimatesmartfee` answers Core's insufficient-data shape. Rates from a ready history are the hub's `far_horizon_follows_block_history_not_pool_tail`; the success object is `smart_fee_json` |

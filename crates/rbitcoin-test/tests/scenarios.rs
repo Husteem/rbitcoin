@@ -17,7 +17,8 @@ use rbitcoin_query::{stamp_external_parents, InFlight, Query};
 use rbitcoin_store::{HeaderRecord, Store, StoreError, TxRecord};
 use rbitcoin_test::mine::{mine_regtest_block, regtest_genesis, spend_anyone_can_spend};
 use rbitcoin_test::{
-    assert_reconstruct_eq, build_mature_regtest_with_spend, pad_empty_from, TestDatadir,
+    assert_reconstruct_eq, open_empty_regtest_snap, open_mature_regtest_with_spend, pad_empty_from,
+    EmptySnap, TestDatadir,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -1352,36 +1353,19 @@ fn failed_ibd_tip_flush_stops_commits_until_restart() {
 #[test]
 fn confirm_survives_partial_class_c_without_tip_advance() {
     use rbitcoin_consensus::{ChainParams, Milestone};
+    use rbitcoin_query::confirm_wire_run;
     use rbitcoin_query::testutil::commit_class_a_block;
-    use rbitcoin_query::{accept_and_connect_block, confirm_wire_run};
-    use rbitcoin_test::mine::{mine_regtest_block, regtest_genesis, spend_anyone_can_spend};
+    use rbitcoin_test::mine::{mine_regtest_block, spend_anyone_can_spend};
 
     let td = TestDatadir::new().unwrap();
-    let q = Query::open_or_create_tiny(td.store_path()).unwrap();
-    q.set_spend_index(true);
-    q.set_tx_index(true);
     let ms = Milestone::NONE;
     let params = ChainParams::regtest();
-    let maturity = params.coinbase_maturity();
-
-    let genesis = regtest_genesis();
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, ms).unwrap();
-    let mut tip = genesis.block_hash();
-    let mut tip_time = genesis.header.time;
-
-    let b1 = mine_regtest_block(tip, tip_time + 600, 1, vec![]);
-    let cb1 = b1.txdata[0].compute_txid();
-    accept_and_connect_block(&q, &params, Height(1), &b1, ms).unwrap();
-    tip = b1.block_hash();
-    tip_time = b1.header.time;
-
-    let last_pad = maturity + 1;
-    for h in 2..=last_pad {
-        let b = mine_regtest_block(tip, tip_time + 600, h, vec![]);
-        accept_and_connect_block(&q, &params, Height(h), &b, ms).unwrap();
-        tip = b.block_hash();
-        tip_time = b.header.time;
-    }
+    let last_pad = params.coinbase_maturity() + 1;
+    let (q, blocks) = open_empty_regtest_snap(td.store_path(), EmptySnap::H101);
+    let cb1 = blocks[1].txdata[0].compute_txid();
+    let tip_blk = blocks.last().unwrap();
+    let tip = tip_blk.block_hash();
+    let tip_time = tip_blk.header.time;
     let tip_before = q.tip_height().unwrap();
     assert_eq!(tip_before, Height(last_pad));
 
@@ -1770,10 +1754,9 @@ fn consensus_mature_chain_spend_reconstruct_and_scripthash() {
     use rbitcoin_store::script_hash;
 
     let td = TestDatadir::new().unwrap();
-    let q = Query::open_or_create_tiny(td.store_path()).unwrap();
     let params = ChainParams::regtest();
 
-    let chain = build_mature_regtest_with_spend(&q, &params);
+    let (q, chain) = open_mature_regtest_with_spend(td.store_path(), &params);
     let tip_h = chain.tip_height();
     assert_eq!(q.tip_height(), Some(Height(tip_h)));
     assert_eq!(chain.tip_hash(), chain.blocks.last().unwrap().block_hash());
