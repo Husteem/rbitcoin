@@ -98,6 +98,53 @@ fn repeated_reads_of_a_large_item_do_no_new_work() {
     }
 }
 
+/// `OP_EQUAL` and `OP_EQUALVERIFY` on large items give the equality of their
+/// bytes, wherever the items differ. Copies of one item are equal unread.
+#[test]
+fn large_items_compare_by_their_bytes() {
+    // The opcode's verdict, and the item bytes it read.
+    fn run<'a>(script: &'a Script, a: StackItem<'a>, b: StackItem<'a>) -> (bool, u64) {
+        let tx = rbitcoin_consensus::testutil::tx_v2(
+            vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+            vec![rbitcoin_consensus::testutil::op_true_out(1)],
+        );
+        let ctx = EvalContext::new(&tx, 0, Amount::from_sat(1), script, SigVersion::TapScriptC2);
+        let mut stack = vec![a, b];
+        let before = item_bytes_read();
+        let ran = eval_script(script, &mut stack, &ctx).is_ok();
+        // OP_EQUALVERIFY leaves nothing, OP_EQUAL its result.
+        let equal = ran && stack.pop().is_none_or(|top| !top.is_empty());
+        (equal, item_bytes_read() - before)
+    }
+    for op in [0x87u8, 0x88] {
+        let script = [op];
+        let script = Script::from_bytes(&script);
+        for len in [521usize, 576, 6000] {
+            let what = format!("op {op:#x}, {len} bytes");
+            let item: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let first = StackItem::borrowed(&item);
+            let copy = run(script, first.clone(), first.clone());
+            assert_eq!(copy, (true, 0), "{what}: a copy");
+            let twin = item.clone();
+            let (equal, _) = run(script, first.clone(), StackItem::borrowed(&twin));
+            assert!(equal, "{what}: equal bytes");
+            for at in 0..len {
+                let mut other = item.clone();
+                other[at] ^= 1 << (at % 8);
+                let (equal, _) = run(script, first.clone(), StackItem::borrowed(&other));
+                assert!(!equal, "{what}: byte {at} differs");
+            }
+            for shorter in [&item[1..], &item[..len - 1], &item[..520]] {
+                let shorter = StackItem::borrowed(shorter);
+                let (equal, _) = run(script, first.clone(), shorter.clone());
+                assert!(!equal, "{what}: a shorter item on top");
+                let (equal, _) = run(script, shorter, first.clone());
+                assert!(!equal, "{what}: a shorter item below");
+            }
+        }
+    }
+}
+
 /// A shared result is the opcode's result: each hash of a large item, first
 /// and repeated, equals the digest of its bytes, and distinct items keep
 /// distinct digests.

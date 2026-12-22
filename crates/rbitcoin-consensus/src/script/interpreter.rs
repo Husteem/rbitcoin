@@ -1055,12 +1055,12 @@ pub fn eval_script<'a>(
                     0x87 => {
                         let a = pop(stack)?;
                         let b = pop(stack)?;
-                        push(stack, altstack.len(), StackItem::boolean(*a == *b))?;
+                        push(stack, altstack.len(), StackItem::boolean(a == b))?;
                     }
                     0x88 => {
                         let a = pop(stack)?;
                         let b = pop(stack)?;
-                        if *a != *b {
+                        if a != b {
                             return Err(ConsensusError::Script("OP_EQUALVERIFY".into()));
                         }
                     }

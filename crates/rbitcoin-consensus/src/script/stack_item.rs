@@ -57,7 +57,8 @@ pub(crate) enum HashOp {
 
 #[cfg(debug_assertions)]
 thread_local! {
-    /// Bytes this thread hashed for an opcode or scanned for truth.
+    /// Bytes this thread hashed for an opcode or scanned for truth, and bytes
+    /// of large items it compared.
     static ITEM_BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -195,6 +196,33 @@ impl<'a> StackItem<'a> {
             bytes,
         })
     }
+}
+
+impl PartialEq for StackItem<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Repr::Large(a), Repr::Large(b)) => Rc::ptr_eq(a, b) || bytes_eq(a.bytes, b.bytes),
+            // Of different lengths if one of them is large.
+            _ => **self == **other,
+        }
+    }
+}
+
+/// `a == b`, many bytes at a time. A script can repeat this on two large
+/// items, 12 GB in a block, and slice equality calls `memcmp`, which in the
+/// musl release binaries goes byte by byte.
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    note_read(a);
+    let (a_chunks, a_tail) = a.as_chunks::<64>();
+    let (b_chunks, b_tail) = b.as_chunks::<64>();
+    let chunk_eq = |(x, y): (&[u8; 64], &[u8; 64])| {
+        x.iter().zip(y).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
+    };
+    a_chunks.iter().zip(b_chunks).all(chunk_eq) && a_tail == b_tail
 }
 
 impl Deref for StackItem<'_> {
