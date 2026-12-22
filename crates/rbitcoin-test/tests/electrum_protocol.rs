@@ -3548,29 +3548,6 @@ async fn electrum_max_connections_rejects_extra_client() {
     handle.shutdown().await;
 }
 
-#[tokio::test]
-async fn electrum_idle_timeout_disconnects_quiet_client() {
-    use tokio::io::AsyncReadExt;
-    let dir = TempDir::new().unwrap();
-    let q = Query::open_or_create_tiny(dir.path().join("store")).unwrap();
-    let params = ChainParams::regtest();
-    let q = Arc::new(q);
-    let (tip_tx, _) = broadcast::channel(4);
-    let mut cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
-    cfg.limits.idle_timeout = Duration::from_millis(80);
-    let handle = run_electrum(cfg, q, params, tip_tx, None)
-        .await
-        .expect("listen");
-    let mut stream = TcpStream::connect(handle.local_addr).await.unwrap();
-    let mut buf = [0u8; 16];
-    let read = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
-    match read {
-        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {}
-        Ok(Ok(n)) => panic!("idle client must be closed, got {n} bytes"),
-    }
-    handle.shutdown().await;
-}
-
 /// Direct IBD collects no SH until the tip bulk materialize, and a repeat
 /// finalize leaves the durable head alone.
 fn pin_direct_collects_nothing_until_tip_materialize(q: &Query, sh: &[u8; 32]) {

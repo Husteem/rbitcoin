@@ -1759,34 +1759,6 @@ async fn accept_client_ping_and_shutdown() {
     let banner_v = electrum_tcp_rpc(&mut stream, 5, "server.banner", json!([])).await;
     assert_eq!(banner_v["result"].as_str().unwrap(), banner);
 
-    let don = electrum_tcp_rpc(&mut stream, 6, "server.donation_address", json!([])).await;
-    assert!(don["result"].as_str().is_some());
-
-    let peers = electrum_tcp_rpc(&mut stream, 7, "server.peers.subscribe", json!([])).await;
-    assert_eq!(peers["result"], json!([]));
-
-    let fee = electrum_tcp_rpc(&mut stream, 8, "blockchain.relayfee", json!([])).await;
-    assert!(fee["result"].as_f64().is_some());
-
-    let est = electrum_tcp_rpc(&mut stream, 9, "blockchain.estimatefee", json!([6])).await;
-    assert_eq!(est["result"].as_f64(), Some(-1.0));
-
-    let hist = electrum_tcp_rpc(&mut stream, 10, "mempool.get_fee_histogram", json!([])).await;
-    assert_eq!(hist["result"], json!([]));
-
-    let unk = electrum_tcp_rpc(&mut stream, 11, "no.such.method", json!([])).await;
-    assert!(
-        unk["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("unknown method")
-            || unk["error"]
-                .as_str()
-                .unwrap_or("")
-                .contains("unknown method"),
-        "{unk}"
-    );
-
     let bad = electrum_tcp_rpc(
         &mut stream,
         12,

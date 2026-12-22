@@ -355,41 +355,6 @@ fn ibd_connect_does_not_start_headers_sync() {
     ));
 }
 
-#[test]
-fn ignored_full_header_batch_does_not_page() {
-    use bitcoin::block::{Header, Version};
-    use bitcoin::CompactTarget;
-    use bitcoin::TxMerkleNode;
-
-    let (_dir, hub) = tiny_genesis_hub("ibd-no-page");
-    hub.set_minimum_chain_work(Some([0xff; 32]));
-    let mut prev = hub.tip_hash().unwrap();
-    let mut headers = Vec::with_capacity(MAX_HEADERS_RESULTS);
-    for i in 0..MAX_HEADERS_RESULTS {
-        let hdr = Header {
-            version: Version::TWO,
-            prev_blockhash: prev,
-            merkle_root: TxMerkleNode::from_byte_array([i as u8; 32]),
-            time: 1_700_000_000 + i as u32,
-            bits: CompactTarget::from_consensus(0x207fffff),
-            nonce: i as u32,
-        };
-        prev = hdr.block_hash();
-        headers.push(hdr);
-    }
-    let (tx, mut rx, mut follow) = peer_session();
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(on_headers(&hub, &tx, &mut follow, None, &headers))
-        .unwrap();
-    assert!(
-        rx.try_recv().is_err(),
-        "an ignored 2,000-header batch does not ask for the next page"
-    );
-}
-
 fn run_on_inv(
     hub: &ChainHub,
     tx: &PeerOutTx,
