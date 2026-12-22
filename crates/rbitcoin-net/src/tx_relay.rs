@@ -2,7 +2,7 @@
 //!
 //! Heavy relay is **gated** on [`MempoolHub::set_relay_enabled`] (false during IBD).
 //! Package admit is RPC `submitpackage` / Esplora `POST /txs/package` /
-//! [`MempoolHub::accept_package`]. There is no P2P package command (BIP331
+//! [`MempoolHub::accept_package_async`]. There is no P2P package command (BIP331
 //! is not in rust-bitcoin 0.32 `NetworkMessage`).
 
 use crate::broadcast_reject::BroadcastReject;
@@ -34,10 +34,35 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
-#[cfg(debug_assertions)]
-thread_local! {
-    static PROMOTE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static PROMOTE_DEPTH_MAX: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+/// Bridge used only when a sync production caller (`remove_for_block*`,
+/// `reorg_reaccept`, `load_core_mempool_dat`/`import_tx`) must promote orphans
+/// or restore replaced conflicts via the async admission engine.
+///
+/// Runs directly on a `current_thread` runtime when the caller has no Tokio
+/// runtime, or on a one-shot OS thread when called from inside one (e.g.
+/// `spawn_blocking` or `#[tokio::test]`), so it avoids nesting runtimes and
+/// never starves a shared worker pool. Panics in `fut` propagate on both paths.
+fn run_mempool_sync<F>(fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let run = move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("mempool bridge runtime")
+            .block_on(fut);
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::Builder::new()
+            .name("rbtc-mempool-bridge".into())
+            .spawn(run)
+            .expect("mempool bridge thread")
+            .join()
+            .unwrap_or_else(|p| std::panic::resume_unwind(p));
+    } else {
+        run();
+    }
 }
 
 thread_local! {
@@ -125,107 +150,11 @@ pub async fn sample_template_prev_for_build(mp: Option<Arc<MempoolHub>>) -> Temp
     }
 }
 
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub struct PromoteDepth;
-
-#[cfg(debug_assertions)]
-impl PromoteDepth {
-    #[doc(hidden)]
-    pub fn enter() -> Self {
-        PROMOTE_DEPTH.with(|d| {
-            let n = d.get().saturating_add(1);
-            d.set(n);
-            PROMOTE_DEPTH_MAX.with(|m| m.set(m.get().max(n)));
-        });
-        Self
-    }
-}
-
-#[cfg(debug_assertions)]
-impl Drop for PromoteDepth {
-    fn drop(&mut self) {
-        PROMOTE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
-    }
-}
-
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn reset_promote_depth() {
-    PROMOTE_DEPTH.with(|d| d.set(0));
-    PROMOTE_DEPTH_MAX.with(|d| d.set(0));
-}
-
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn promote_depth_max() -> u32 {
-    PROMOTE_DEPTH_MAX.with(|d| d.get())
-}
-
-thread_local! {
-    /// Txids admitted while one promote walk is running on this thread.
-    /// `None` means no walk is active.
-    static PROMOTE_NOTES: std::cell::RefCell<Option<Vec<Txid>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
 tokio::task_local! {
-    /// Same walk as `PROMOTE_NOTES`, on the async admit task. An `off_pool`
-    /// thread cannot see it, so publish records txids only after that join.
-    /// A mutex keeps the admit future `Send`: a `RefCell` guard is not.
+    /// Walk queue on the async admit task. An `off_pool` thread cannot see it,
+    /// so publish records txids only after that join. A mutex keeps the admit
+    /// future `Send`: a `RefCell` guard is not.
     static ASYNC_PROMOTE_NOTES: std::sync::Mutex<Option<Vec<Txid>>>;
-}
-
-/// Record `txid` when a walk is already running. Returns false when this
-/// thread should start the walk.
-#[doc(hidden)]
-pub fn promote_note(txid: Txid) -> bool {
-    PROMOTE_NOTES.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let Some(notes) = slot.as_mut() else {
-            return false;
-        };
-        notes.push(txid);
-        true
-    })
-}
-
-#[doc(hidden)]
-pub fn promote_take_notes() -> Vec<Txid> {
-    PROMOTE_NOTES.with(|slot| {
-        slot.borrow_mut()
-            .as_mut()
-            .map(std::mem::take)
-            .unwrap_or_default()
-    })
-}
-
-/// One promote walk on this thread. Drop ends it, including after a panic.
-#[doc(hidden)]
-pub struct PromoteWalk {
-    #[cfg(debug_assertions)]
-    pub _depth: PromoteDepth,
-}
-
-impl PromoteWalk {
-    #[doc(hidden)]
-    pub fn enter() -> Self {
-        PROMOTE_NOTES.with(|slot| {
-            *slot.borrow_mut() = Some(Vec::new());
-        });
-        Self {
-            #[cfg(debug_assertions)]
-            _depth: PromoteDepth::enter(),
-        }
-    }
-}
-
-impl Drop for PromoteWalk {
-    fn drop(&mut self) {
-        PROMOTE_NOTES.with(|slot| {
-            *slot.borrow_mut() = None;
-        });
-    }
 }
 
 #[path = "parent_req.rs"]
@@ -844,7 +773,7 @@ pub fn package_hash(parent: &Transaction, child: &Transaction) -> Wtxid {
     Wtxid::from_byte_array(sha256::Hash::from_engine(engine).to_byte_array())
 }
 
-/// What [`MempoolHub::admit_1p1c`] found for a child.
+/// What 1p1c lookup found for a child.
 enum PairLookup {
     /// Try this parent with the child, both admitted with these
     /// `prioritisetransaction` deltas (parent, child). A failed peer pair is
@@ -980,7 +909,7 @@ pub struct RecentAccept {
 /// it, so with isolated broadcast on no session can see the tx live, in the
 /// relay maps, or on the announce channel before
 /// [`MempoolHub::skip_standing_inv`] is true. A package
-/// ([`MempoolHub::accept_package`], `submitpackage`) is always `Local`: there
+/// ([`MempoolHub::accept_package_async`], `submitpackage`) is always `Local`: there
 /// is no P2P package command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxOrigin {
@@ -1375,9 +1304,9 @@ async fn promote_if_parent_available(hub: Arc<MempoolHub>, parent: Txid, spends:
     }
 }
 
-/// Who admits through [`MempoolHub::accept_with_utxo`].
+/// Who admits through [`MempoolHub::accept_with_utxo_async`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AcceptPath {
+enum AcceptPath {
     /// Relay or a local submit: trims, pairs an orphan (parks it only when
     /// relayed), records a failure, and may evict a TRUC sibling.
     Relay,
@@ -1459,42 +1388,7 @@ impl Drop for TentativeGuard {
     }
 }
 
-/// [`TentativeGuard`] for a sync admit, which already runs off the reactor.
-struct TentativeGuardRef<'a> {
-    hub: &'a MempoolHub,
-    admit: Tentative,
-    armed: bool,
-}
-
-impl<'a> TentativeGuardRef<'a> {
-    fn new(hub: &'a MempoolHub) -> Self {
-        Self {
-            hub,
-            admit: hub.begin_tentative(),
-            armed: true,
-        }
-    }
-
-    fn admit(&self) -> Tentative {
-        self.admit
-    }
-
-    /// Settle now and disarm the drop fallback.
-    fn settle(mut self) {
-        self.armed = false;
-        self.hub.settle(self.admit);
-    }
-}
-
-impl Drop for TentativeGuardRef<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.hub.settle(self.admit);
-        }
-    }
-}
-
-/// [`MempoolHub::test_accept`] knobs. A dry run parks nothing, so a missing
+/// [`MempoolHub::test_accept_async`] knobs. A dry run parks nothing, so a missing
 /// parent is `missing-inputs` even for a tx already parked. A package member
 /// evicts no TRUC sibling: Core allows no replacement in a package test.
 fn test_accept_spec(fee_delta: i64, package: bool) -> AdmitSpec {
@@ -1695,11 +1589,6 @@ pub struct MempoolHub {
     /// ([`Self::set_before_lone_parent`]). Production leaves it empty.
     #[cfg(debug_assertions)]
     before_lone_parent: Mutex<Option<crate::chain::TestHook>>,
-    /// Test hook. Runs once after that lone parent entered, before the child
-    /// is judged ([`Self::set_after_lone_parent`]). Production leaves it
-    /// empty.
-    #[cfg(debug_assertions)]
-    after_lone_parent: Mutex<Option<crate::chain::TestHook>>,
     /// Test hook. Runs once on the thread that verifies the scripts of the
     /// txid it names, right before that check, sync or async
     /// ([`Self::set_before_scripts`]). Production leaves it empty.
@@ -1946,11 +1835,12 @@ impl SampledCoins {
 }
 
 /// One commit after the script checks, plus what a failure already removed.
-struct CommitOutcome {
-    result: Result<AcceptResult, AcceptError>,
-    failed_evict: Vec<Txid>,
-    undone: Vec<Transaction>,
-    prevouts: Vec<TxOut>,
+#[doc(hidden)]
+pub struct CommitOutcome {
+    pub result: Result<AcceptResult, AcceptError>,
+    pub failed_evict: Vec<Txid>,
+    pub undone: Vec<Transaction>,
+    pub prevouts: Vec<TxOut>,
 }
 
 impl CommitOutcome {
@@ -2336,7 +2226,6 @@ impl MempoolHub {
             #[cfg(debug_assertions)]
             before_lone_parent: Mutex::new(None),
             #[cfg(debug_assertions)]
-            after_lone_parent: Mutex::new(None),
             #[cfg(debug_assertions)]
             before_scripts: Mutex::new(None),
             recent_rejects: Mutex::new(RecentRejects::default()),
@@ -3746,17 +3635,6 @@ impl MempoolHub {
         }
     }
 
-    /// Run `hook` once when a lone parent next entered, before its child is
-    /// judged.
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn set_after_lone_parent(&self, hook: impl FnOnce() + Send + 'static) {
-        *self
-            .after_lone_parent
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
-    }
-
     /// Run `hook` once on the thread that next verifies `txid`'s scripts,
     /// right before that check.
     #[cfg(debug_assertions)]
@@ -3791,21 +3669,6 @@ impl MempoolHub {
         }
         #[cfg(not(debug_assertions))]
         let _ = txid;
-    }
-
-    /// Runs the hook [`Self::set_after_lone_parent`] installed, once.
-    fn run_after_lone_parent(&self) {
-        #[cfg(debug_assertions)]
-        {
-            let hook = self
-                .after_lone_parent
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
     }
 
     /// Runs the hook [`Self::set_before_lone_parent`] installed, once.
@@ -4028,26 +3891,6 @@ impl MempoolHub {
         id != u64::MAX && id == self.trusted_session.load(Ordering::Relaxed)
     }
 
-    /// Admit one `submitpackage` member, local origin, without trimming and
-    /// without parking.
-    ///
-    /// The package trims once at the end. A missing-input child stays a
-    /// reconsiderable error so the parent can be retried with it.
-    #[doc(hidden)]
-    pub fn accept_tx_defer_trim(
-        &self,
-        tx: &Transaction,
-        admit: Tentative,
-    ) -> Result<AcceptResult, AcceptError> {
-        self.accept_with_utxo(
-            tx,
-            &self.utxo_provider(),
-            TxOrigin::Local,
-            AcceptPath::PackageMember(admit),
-            0,
-        )
-    }
-
     /// Hand each local tx still in the pool to the isolated broadcast loop.
     ///
     /// Runs once per submit, after its last trim: a member that trim drops
@@ -4156,10 +3999,10 @@ impl MempoolHub {
 
     /// Prepare under read lock; scripts off-lock. Parking is the caller's job.
     ///
-    /// Sync callers block in [`rbitcoin_consensus::verify_tx_scripts_unconfirmed`].
+    /// Sync callers (`import_tx`, `staged_reorg_admit`) block in
+    /// [`rbitcoin_consensus::verify_tx_scripts_unconfirmed`].
     /// The async admit awaits [`rbitcoin_consensus::verify_tx_scripts_unconfirmed_cpu`].
-    #[doc(hidden)]
-    pub fn admit_staged(
+    fn admit_staged(
         &self,
         tx: &Transaction,
         utxo: &impl rbitcoin_mempool::UtxoProvider,
@@ -4354,156 +4197,10 @@ impl MempoolHub {
         }
     }
 
-    /// Accept a peer (or local) transaction when relay is enabled.
-    ///
-    /// **Staged:** prepare takes a read lock and commit a write lock. Consensus
-    /// script verify runs on the shared `rbtc-scripts` path between them,
-    /// **outside** the mempool mutex, so interpreter CPU does not block
-    /// concurrent readers.
-    #[doc(hidden)]
-    pub fn accept_with_utxo(
-        &self,
-        tx: &Transaction,
-        utxo: &impl rbitcoin_mempool::UtxoProvider,
-        origin: TxOrigin,
-        path: AcceptPath,
-        taken_gen: u64,
-    ) -> Result<AcceptResult, AcceptError> {
-        let from = origin.peer();
-        let t0 = Instant::now();
-
-        let mut stages = rbitcoin_mempool::AcceptStageUs::default();
-        let mut lock_us = 0u64;
-        let delta = self.fee_delta(&tx.compute_txid());
-        let waive = self.tx_from_trusted(from);
-        let spec = AdmitSpec {
-            report_orphans: true,
-            fee_delta: delta,
-            time_prepare_lock: false,
-            min_relay: None,
-            waive,
-            sibling_eviction: rbitcoin_mempool::SiblingEviction::On,
-        };
-        let prep = match self.admit_staged(tx, utxo, spec, None, &mut stages, &mut lock_us) {
-            Ok(p) => p,
-            Err(e) => {
-                if path.returns_failure(&e) {
-                    let us = t0.elapsed().as_micros() as u64;
-                    self.meter_accept_stages(lock_us, stages);
-                    return self.finish_accept_err(us, e);
-                }
-                if let AcceptError::Orphaned { missing, .. } = &e {
-                    if let Some(parent) = missing.iter().find(|p| self.try_recent_reject_txid(p)) {
-                        log_rejected_parent_drop(tx, parent);
-                        self.note_recent_reject(tx.compute_wtxid());
-                        self.note_recent_reject_txid(tx.compute_txid());
-                        let us = t0.elapsed().as_micros() as u64;
-                        self.meter_accept_stages(lock_us, stages);
-                        return self.finish_accept_err(
-                            us,
-                            AcceptError::Orphaned {
-                                txid: tx.compute_txid(),
-                                missing: BTreeSet::new(),
-                                fresh: false,
-                            },
-                        );
-                    }
-                    match self.admit_1p1c(tx, utxo, missing, origin) {
-                        PairAdmit::Admitted(r) => {
-                            let us = t0.elapsed().as_micros() as u64;
-                            self.meter_accept_wall(us, true);
-                            return Ok(*r);
-                        }
-                        // The parent enters alone, then this call judges the
-                        // child alone. The child's wtxid is held for the
-                        // whole call, so neither the parent's promotion nor a
-                        // pairing takes a parked copy of it on another
-                        // origin; a copy keeps its entry and is promoted once
-                        // this call has its verdict. A parent that is not in
-                        // the pool after its attempt leaves the child to wait
-                        // in the orphanage.
-                        PairAdmit::ParentAlone(parent) => {
-                            let pid = parent.compute_txid();
-                            let hold = self.lock_read().orphanage.hold(tx.compute_wtxid());
-                            // Caught so that an unwind still releases the
-                            // hold and promotes before it goes on.
-                            let run =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    self.run_before_lone_parent();
-                                    let alone = self.accept_with_utxo(
-                                        &parent,
-                                        utxo,
-                                        origin.pair_parent(),
-                                        AcceptPath::Alone,
-                                        0,
-                                    );
-                                    // Another admit may have put the parent
-                                    // in first: the child is judged then too.
-                                    (alone.is_ok() || self.contains(&pid)).then(|| {
-                                        self.run_after_lone_parent();
-                                        self.meter_accept_stages(lock_us, stages);
-                                        self.accept_with_utxo(tx, utxo, origin, path, taken_gen)
-                                    })
-                                }));
-                            drop(hold);
-                            // A block that confirmed the parent meanwhile
-                            // left the held child parked: promote then too.
-                            let confirmed = || {
-                                spends_of(tx, pid)
-                                    .iter()
-                                    .any(|op| utxo.get_coin(op).is_some())
-                            };
-                            if self.contains(&pid) || confirmed() {
-                                self.promote_orphans_staged(pid, utxo);
-                            }
-                            match run {
-                                Ok(Some(result)) => return result,
-                                Ok(None) => {}
-                                Err(payload) => std::panic::resume_unwind(payload),
-                            }
-                        }
-                        PairAdmit::Not => {}
-                    }
-                    if matches!(origin, TxOrigin::Local) {
-                        let us = t0.elapsed().as_micros() as u64;
-                        self.meter_accept_stages(lock_us, stages);
-                        return self.finish_accept_err(us, e);
-                    }
-                    let parked = {
-                        let mut g = self.lock_write();
-                        if taken_gen == 0 {
-                            g.park_orphan_from(tx, missing.clone(), from)
-                        } else {
-                            g.park_announced(tx, missing.clone(), taken_gen)
-                        }
-                    };
-                    let us = t0.elapsed().as_micros() as u64;
-                    self.meter_accept_stages(lock_us, stages);
-                    return self.finish_accept_err(us, parked);
-                }
-                log_invalid_parent_drop(&self.lock_read(), tx, &e);
-                self.note_if_accept_failure(tx, &e);
-                self.erase_pooled_orphans_of_resent_parent(tx, &e, origin);
-                let waiting = (path != AcceptPath::Alone)
-                    .then(|| self.admit_with_waiting_spender(tx, &e, utxo, origin))
-                    .flatten();
-                if let Some(r) = waiting {
-                    let us = t0.elapsed().as_micros() as u64;
-                    self.meter_accept_wall(us, true);
-                    return Ok(r);
-                }
-                let us = t0.elapsed().as_micros() as u64;
-                self.meter_accept_stages(lock_us, stages);
-                return self.finish_accept_err(us, e);
-            }
-        };
-        self.commit_admitted(tx, prep, utxo, origin, path, stages, lock_us, t0)
-    }
-
     /// Core `LoadMempool` admit of one `mempool.dat` entry: the relay admit,
     /// with no orphan parking or 1p1c, stamped at `accept_secs`.
     pub fn import_tx(
-        &self,
+        self: &Arc<Self>,
         tx: &Transaction,
         accept_secs: u64,
     ) -> Result<AcceptResult, AcceptError> {
@@ -4529,28 +4226,45 @@ impl MempoolHub {
             }
         };
         prep.keep_accept_secs = Some(accept_secs);
-        self.commit_admitted(
+        let (committed, us) = self.commit_sampled(
             tx,
             prep,
             &utxo,
             TxOrigin::Relay(None),
-            AcceptPath::Relay,
+            None,
             stages,
             lock_us,
             t0,
-        )
+        );
+        match committed.result {
+            Ok(r) => {
+                self.meter_accept_wall(us, true);
+                self.publish_indexed(tx, &r, &committed.prevouts);
+                self.promote_orphans_blocking(&[r.txid]);
+                let _ = self.expire_stale();
+                self.publish_fee_floor();
+                Ok(r)
+            }
+            Err(e) => {
+                self.unindex_evicted(&committed.failed_evict);
+                self.restore_replaced_blocking(committed.undone);
+                self.publish_fee_floor();
+                self.finish_accept_err(us, e)
+            }
+        }
     }
 
     /// Recheck coins and commit. Does not publish, restore, or promote.
     /// The caller already ran scripts for `tx`.
+    #[doc(hidden)]
     #[allow(clippy::too_many_arguments)] // stage inputs stay unbundled
-    fn commit_sampled(
+    pub fn commit_sampled(
         &self,
         tx: &Transaction,
         prep: rbitcoin_mempool::PreparedAdmit,
         utxo: &impl rbitcoin_mempool::UtxoProvider,
         origin: TxOrigin,
-        path: AcceptPath,
+        admit: Option<Tentative>,
         mut stages: rbitcoin_mempool::AcceptStageUs,
         mut lock_us: u64,
         t0: Instant,
@@ -4561,10 +4275,9 @@ impl MempoolHub {
             let t_lock = Instant::now();
             let mut g = self.lock_write();
             g.last_accept_stages = stages;
-            let committed =
-                self.commit_rechecked(&mut g, body, prep, utxo, path.tentative(), &sample);
+            let committed = self.commit_rechecked(&mut g, body, prep, utxo, admit, &sample);
             self.note_committed(&mut g, tx, origin, &committed.result);
-            if let Some(admit) = path.tentative() {
+            if let Some(admit) = admit {
                 Self::hold_committed(&mut g, admit, &committed.result);
             }
             stages = g.last_accept_stages;
@@ -4576,72 +4289,27 @@ impl MempoolHub {
         (committed, us)
     }
 
-    /// Recheck coins, commit, and publish. The caller already ran scripts.
-    /// Local origin is marked under the commit write, before publish.
-    #[allow(clippy::too_many_arguments)] // stage inputs stay unbundled
-    fn commit_admitted(
-        &self,
-        tx: &Transaction,
-        prep: rbitcoin_mempool::PreparedAdmit,
-        utxo: &impl rbitcoin_mempool::UtxoProvider,
-        origin: TxOrigin,
-        path: AcceptPath,
-        stages: rbitcoin_mempool::AcceptStageUs,
-        lock_us: u64,
-        t0: Instant,
-    ) -> Result<AcceptResult, AcceptError> {
-        let (committed, us) =
-            self.commit_sampled(tx, prep, utxo, origin, path, stages, lock_us, t0);
-        match committed.result {
-            Ok(r) => {
-                self.meter_accept_wall(us, true);
-                self.publish_admitted(tx, &r, &committed.prevouts, utxo);
-                let _ = self.expire_stale();
-                self.publish_fee_floor();
-                Ok(r)
-            }
-            Err(e) => {
-                // Eviction inside the commit may have raised the rolling floor
-                // before the error returned. The write guard is already gone.
-                self.unindex_evicted(&committed.failed_evict);
-                self.restore_replaced(&committed.undone);
-                self.publish_fee_floor();
-                self.finish_accept_err(us, e)
-            }
+    fn promote_orphans_blocking(self: &Arc<Self>, parents: &[Txid]) {
+        if parents.is_empty() || self.orphan_count() == 0 {
+            return;
         }
+        let hub = Arc::clone(self);
+        let ids = parents.to_vec();
+        run_mempool_sync(async move {
+            for id in ids {
+                hub.promote_orphans_async(id).await;
+            }
+        });
     }
 
-    #[doc(hidden)]
-    pub fn admit_1p1c(
-        &self,
-        child: &Transaction,
-        utxo: &impl rbitcoin_mempool::UtxoProvider,
-        missing: &std::collections::BTreeSet<Txid>,
-        origin: TxOrigin,
-    ) -> PairAdmit {
-        let deltas = self.pair_fee_deltas(child, missing);
-        let lookup = {
-            let g = self.lock_read();
-            self.untried_pair_parent(&g, child, missing, utxo, origin, deltas)
-        };
-        let (parent, key, deltas) = match lookup {
-            PairLookup::Try(parent, key, deltas) => (parent, key, deltas),
-            PairLookup::Alone(parent) => return PairAdmit::ParentAlone(parent),
-            PairLookup::Remember(key) => {
-                self.note_recent_reject(key);
-                return PairAdmit::Not;
-            }
-            PairLookup::Skip => return PairAdmit::Not,
-        };
-        match self.admit_pair(&parent, child, utxo, origin, deltas) {
-            Some(r) => PairAdmit::Admitted(Box::new(r)),
-            None => {
-                if let Some(key) = key {
-                    self.note_recent_reject(key);
-                }
-                PairAdmit::Not
-            }
+    fn restore_replaced_blocking(self: &Arc<Self>, undone: Vec<Transaction>) {
+        if undone.is_empty() {
+            return;
         }
+        let hub = Arc::clone(self);
+        run_mempool_sync(async move {
+            hub.restore_replaced_async(undone).await;
+        });
     }
 
     /// One snapshot of the `prioritisetransaction` deltas of a 1p1c pair,
@@ -4704,33 +4372,6 @@ impl MempoolHub {
         match g.try_one_parent_package(child, missing, utxo, fee_deltas) {
             Some(parent) => PairLookup::Try(parent, Some(key), fee_deltas),
             None => PairLookup::Remember(key),
-        }
-    }
-
-    /// A peer's low-fee parent whose child arrived first and waits in the
-    /// orphanage: admit both as 1p1c, through the same path as when the
-    /// child arrives second. Returns the parent's result.
-    fn admit_with_waiting_spender(
-        &self,
-        parent: &Transaction,
-        e: &AcceptError,
-        utxo: &impl rbitcoin_mempool::UtxoProvider,
-        origin: TxOrigin,
-    ) -> Option<AcceptResult> {
-        let child = self.waiting_spender(parent, e, origin)?;
-        let pid = parent.compute_txid();
-        match self.admit_1p1c(&child, utxo, &BTreeSet::from([pid]), origin) {
-            PairAdmit::Admitted(_) => self.live_accept_result(&pid),
-            // A parent that clears the floor on its own since its fee check
-            // (a delta, or a floor that fell): it enters alone, and its
-            // promotion judges the waiting child.
-            PairAdmit::ParentAlone(parent) => self
-                .accept_with_utxo(&parent, utxo, origin, AcceptPath::Alone, 0)
-                .ok(),
-            PairAdmit::Not => {
-                self.drop_rejected_orphan(&child);
-                None
-            }
         }
     }
 
@@ -4808,144 +4449,17 @@ impl MempoolHub {
         }
     }
 
-    /// Admit `parent` with the fee floor waived, then `child`, rolling the
-    /// parent back when the child does not commit.
-    fn admit_pair(
-        &self,
-        parent: &Transaction,
-        child: &Transaction,
-        utxo: &impl rbitcoin_mempool::UtxoProvider,
-        origin: TxOrigin,
-        fee_deltas: (i64, i64),
-    ) -> Option<AcceptResult> {
-        let guard = TentativeGuardRef::new(self);
-        let admitted = self.admit_pair_held(parent, child, utxo, origin, fee_deltas, guard.admit());
-        guard.settle();
-        admitted
-    }
-
-    fn admit_pair_held(
-        &self,
-        parent: &Transaction,
-        child: &Transaction,
-        utxo: &impl rbitcoin_mempool::UtxoProvider,
-        origin: TxOrigin,
-        fee_deltas: (i64, i64),
-        admit: Tentative,
-    ) -> Option<AcceptResult> {
-        let mut stages = rbitcoin_mempool::AcceptStageUs::default();
-        let mut lock_us = 0u64;
-        let spec_p = AdmitSpec {
-            report_orphans: false,
-            fee_delta: fee_deltas.0,
-            time_prepare_lock: false,
-            min_relay: Some(0),
-            waive: false,
-            sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
-        };
-        let prep_p = match self.admit_staged(parent, utxo, spec_p, None, &mut stages, &mut lock_us)
-        {
-            Ok(p) => p,
-            Err(e) => {
-                self.note_if_accept_failure(parent, &e);
-                return None;
-            }
-        };
-        // Parent is live until the child commits (or we roll it back). A
-        // concurrent spender of the parent that lands in this window keeps
-        // the parent in if the child then fails.
-        let sample_p = self.sample_chain_coins(parent, utxo);
-        let body_p = Arc::new(parent.clone());
-        let (parent_commit, floor) = {
-            let mut g = self.lock_write();
-            let floor = g.mempool_min_fee_sat_kvb();
-            let committed =
-                self.commit_rechecked(&mut g, body_p, prep_p, utxo, Some(admit), &sample_p);
-            self.note_committed(&mut g, parent, origin.pair_parent(), &committed.result);
-            Self::hold_committed(&mut g, admit, &committed.result);
-            (committed, floor)
-        };
-        let (parent_res, prevouts_p) = match parent_commit.result {
-            Ok(r) => (r, parent_commit.prevouts),
-            Err(e) => {
-                self.note_if_accept_failure(parent, &e);
-                self.unindex_evicted(&parent_commit.failed_evict);
-                self.restore_replaced(&parent_commit.undone);
-                self.publish_fee_floor();
-                return None;
-            }
-        };
-        // The floor the pool had before this pair's parent went in: the
-        // parent's own weight must not raise its child's fee requirement.
-        let spec_c = AdmitSpec {
-            report_orphans: false,
-            fee_delta: fee_deltas.1,
-            time_prepare_lock: false,
-            min_relay: Some(floor),
-            waive: false,
-            sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
-        };
-        let prep_c = match self.admit_staged(child, utxo, spec_c, None, &mut stages, &mut lock_us) {
-            Ok(p) => p,
-            Err(e) => {
-                self.note_if_accept_failure(child, &e);
-                self.meter_accept_stages(lock_us, stages);
-                self.rollback_1p1c_parent(&parent_res);
-                return None;
-            }
-        };
-        let sample_c = self.sample_chain_coins(child, utxo);
-        let body_c = Arc::new(child.clone());
-        let child_commit = {
-            let mut g = self.lock_write();
-            let committed =
-                self.commit_rechecked(&mut g, body_c, prep_c, utxo, Some(admit), &sample_c);
-            self.note_committed(&mut g, child, origin, &committed.result);
-            Self::hold_committed(&mut g, admit, &committed.result);
-            committed
-        };
-        self.meter_accept_stages(lock_us, stages);
-        match child_commit.result {
-            Ok(r) => {
-                self.trim_over_budget();
-                if !self.try_contains(&parent_res.txid) || !self.try_contains(&r.txid) {
-                    self.rollback_package_accepted(&[parent_res, r]);
-                    self.publish_fee_floor();
-                    return None;
-                }
-                self.index_for_relay(parent, &parent_res, &prevouts_p);
-                self.index_for_relay(child, &r, &child_commit.prevouts);
-                self.note_published_chunk_fees(&[parent_res.txid, r.txid]);
-                self.promote_orphans_staged(parent_res.txid, utxo);
-                self.promote_orphans_staged(r.txid, utxo);
-                let _ = self.expire_stale();
-                self.publish_fee_floor();
-                Some(r)
-            }
-            Err(e) => {
-                self.note_if_accept_failure(child, &e);
-                self.unindex_evicted(&child_commit.failed_evict);
-                self.restore_replaced(&child_commit.undone);
-                self.rollback_1p1c_parent(&parent_res);
-                self.publish_fee_floor();
-                None
-            }
-        }
-    }
-
     /// Take back a 1p1c parent whose child did not commit. A spender of the
     /// parent that another admit committed meanwhile keeps the parent in.
     ///
-    /// The conflicts that parent unlinked are admitted again. When the
-    /// parent leaves, the trust marks it took are put back first, and the
-    /// replacement rows it wrote are marked so they go as each conflict
-    /// returns. A parent that stays replaced what it replaced. A victim
-    /// that cannot re-enter loses its relay and scripthash rows. One that
-    /// re-enters keeps the rows it already had, including a local-origin mark.
+    /// The conflicts that parent unlinked are admitted again with scripts
+    /// awaited off the store permit.
     #[doc(hidden)]
-    pub fn rollback_1p1c_parent(&self, parent: &AcceptResult) {
-        self.unlink_1p1c_parent(parent);
-        self.restore_replaced(&parent.replaced_txs);
+    pub async fn rollback_1p1c_parent_async(self: &Arc<Self>, mut parent: AcceptResult) {
+        let victims = std::mem::take(&mut parent.replaced_txs);
+        let hub = Arc::clone(self);
+        crate::reactor::off_pool(move || hub.unlink_1p1c_parent(&parent)).await;
+        self.restore_replaced_async(victims).await;
     }
 
     /// Drop the 1p1c parent. Does not put its conflicts back. Callers that
@@ -4972,18 +4486,10 @@ impl MempoolHub {
         self.unindex_evicted(&gone);
     }
 
-    /// Roll the package back. A parked member was never taken out, so
-    /// nothing is put back in the orphanage.
+    /// Roll the package back, restoring replaced conflicts with scripts
+    /// awaited. Each takes a store permit only around its coin read.
     #[doc(hidden)]
-    pub fn abandon_package(&self, accepted: &[AcceptResult]) {
-        if !accepted.is_empty() {
-            self.rollback_package_accepted(accepted);
-        }
-    }
-
-    /// [`Self::abandon_package`] that restores replaced conflicts with
-    /// scripts awaited. Each takes a store permit only around its coin read.
-    async fn abandon_package_async(self: &Arc<Self>, accepted: Vec<AcceptResult>) {
+    pub async fn abandon_package_async(self: &Arc<Self>, accepted: Vec<AcceptResult>) {
         if accepted.is_empty() {
             return;
         }
@@ -5021,51 +4527,14 @@ impl MempoolHub {
         victims
     }
 
-    #[doc(hidden)]
-    pub fn rollback_package_accepted(&self, accepted: &[AcceptResult]) {
-        let victims = self.unlink_package_accepted(accepted);
-        self.restore_replaced(&victims);
-    }
-
-    /// Put conflicts removed by a failed replacement back. They were already
-    /// admitted, so the fee floor is not applied again and a descendant is
-    /// not parked ahead of its parent. A victim that still cannot re-enter
-    /// leaves the relay maps. The floor is published after they are back:
-    /// the caller may already have published it for the empty pool.
-    #[doc(hidden)]
-    pub fn restore_replaced(&self, victims: &[Transaction]) {
-        if victims.is_empty() {
-            return;
-        }
-        let utxo = self.utxo_provider();
-        for i in rbitcoin_mempool::ActiveMempool::ancestor_first_order(victims) {
-            let tx = &victims[i];
-            match self.reaccept_waived(tx, &utxo) {
-                Ok((result, prevouts)) => {
-                    if self.relay_indexed(&result.txid) {
-                        self.unindex_evicted(&result.evicted);
-                        for old in &result.replaced {
-                            self.unindex_txid(old);
-                        }
-                    } else {
-                        self.publish_admitted(tx, &result, &prevouts, &utxo);
-                    }
-                }
-                Err(_) => {
-                    self.unindex_if_absent(tx);
-                    self.drop_trust_unless_live(&tx.compute_txid());
-                }
-            }
-        }
-        self.publish_fee_floor();
-    }
-
-    /// [`Self::restore_replaced`] with scripts off the store permit. Each
-    /// conflict's coin read takes a permit and drops it before script verify.
+    /// Put conflicts removed by a failed replacement back, with scripts off
+    /// the store permit. Each conflict's coin read takes a permit and drops
+    /// it before script verify.
     ///
     /// Boxed because a failed re-admit calls this again. An `async fn` would
     /// be an infinitely sized future.
-    fn restore_replaced_async<'a>(
+    #[doc(hidden)]
+    pub fn restore_replaced_async<'a>(
         self: &'a Arc<Self>,
         victims: Vec<Transaction>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
@@ -5117,7 +4586,7 @@ impl MempoolHub {
         })
     }
 
-    /// [`Self::reaccept_waived`] without holding a store permit across scripts.
+    /// Re-insert one already-admitted conflict without holding a store permit across scripts.
     async fn reaccept_waived_async(
         self: &Arc<Self>,
         tx: &Transaction,
@@ -5165,46 +4634,6 @@ impl MempoolHub {
                 self.restore_replaced_async(undone).await;
                 let hub = Arc::clone(self);
                 crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
-                Err(e)
-            }
-        }
-    }
-
-    /// Re-insert one already-admitted conflict without recording a reject.
-    #[doc(hidden)]
-    pub fn reaccept_waived(
-        &self,
-        tx: &Transaction,
-        utxo: &impl rbitcoin_mempool::UtxoProvider,
-    ) -> Result<(AcceptResult, Vec<TxOut>), AcceptError> {
-        let mut stages = rbitcoin_mempool::AcceptStageUs::default();
-        let mut lock_us = 0u64;
-        let txid = tx.compute_txid();
-        let waive = self.lock_read().trust_kept.contains(&txid);
-        let spec = AdmitSpec {
-            report_orphans: false,
-            fee_delta: self.fee_delta(&txid),
-            time_prepare_lock: false,
-            min_relay: Some(0),
-            waive,
-            sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
-        };
-        let mut prep = self.admit_staged(tx, utxo, spec, None, &mut stages, &mut lock_us)?;
-        prep.keep_mark = waive;
-        // Keep the time the hub already holds, so disk and RAM agree.
-        prep.keep_accept_secs = self.accept_time_txid(&prep.txid);
-        let sample = self.sample_chain_coins(tx, utxo);
-        let body = Arc::new(tx.clone());
-        let committed = {
-            let mut g = self.lock_write();
-            self.commit_rechecked(&mut g, body, prep, utxo, None, &sample)
-        };
-        match committed.result {
-            Ok(r) => Ok((r, committed.prevouts)),
-            Err(e) => {
-                self.unindex_evicted(&committed.failed_evict);
-                self.restore_replaced(&committed.undone);
-                self.publish_fee_floor();
                 Err(e)
             }
         }
@@ -5322,25 +4751,13 @@ impl MempoolHub {
         self.note_template_update();
     }
 
-    /// Index and announce, then promote orphans on this thread.
-    #[doc(hidden)]
-    pub fn publish_admitted(
-        &self,
-        tx: &Transaction,
-        r: &AcceptResult,
-        prevouts: &[TxOut],
-        utxo: &impl rbitcoin_mempool::UtxoProvider,
-    ) {
-        self.publish_indexed(tx, r, prevouts);
-        self.promote_orphans_staged(r.txid, utxo);
-    }
-
     /// One frame for every orphan of `parent`. Nested admits only record
     /// their txid; script verify stays on `rbtc-scripts-*` and takes a store
     /// permit only around its coin reads.
     ///
     /// Boxed because the orphan admit calls this again.
-    fn promote_orphans_async<'a>(
+    #[doc(hidden)]
+    pub fn promote_orphans_async<'a>(
         self: &'a Arc<Self>,
         parent: Txid,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
@@ -5407,61 +4824,6 @@ impl MempoolHub {
                 })
                 .await;
         })
-    }
-
-    /// One frame for every orphan of every tx admitted on this thread.
-    ///
-    /// A publish that happens while the walk is running, including a 1p1c
-    /// parent and a conflict put back after a failed admit, appends that
-    /// txid here. It does not start another walk.
-    #[doc(hidden)]
-    pub fn promote_orphans_staged(&self, parent: Txid, utxo: &impl rbitcoin_mempool::UtxoProvider) {
-        if promote_note(parent) {
-            return;
-        }
-        let _walk = PromoteWalk::enter();
-        let mut queue = VecDeque::new();
-        promote_note(parent);
-        self.enqueue_noted_orphans(&mut queue);
-        while let Some(child) = queue.pop_front() {
-            let wtxid = child.tx.compute_wtxid();
-            let from = child
-                .announcers
-                .iter()
-                .copied()
-                .find(|&id| self.tx_from_trusted(Some(id)));
-            let result = self.accept_with_utxo(
-                &child.tx,
-                utxo,
-                TxOrigin::Relay(from),
-                AcceptPath::Relay,
-                child.taken_gen,
-            );
-            log_promote_failure(&child.tx.compute_txid(), &wtxid, &result);
-            self.forget_taken_orphan(child.taken_gen);
-            self.enqueue_noted_orphans(&mut queue);
-        }
-    }
-
-    /// Move orphans of every tx noted since the last drain onto `queue`.
-    /// Earlier notes stay ahead of later ones. A second take of the same
-    /// txid is empty.
-    #[doc(hidden)]
-    pub fn enqueue_noted_orphans(&self, queue: &mut VecDeque<rbitcoin_mempool::OrphanSnapshot>) {
-        let notes = promote_take_notes();
-        if notes.is_empty() {
-            return;
-        }
-        let mut kids = Vec::new();
-        {
-            let mut g = self.lock_write();
-            for txid in notes {
-                kids.extend(g.take_orphan_children(txid));
-            }
-        }
-        for child in kids.into_iter().rev() {
-            queue.push_front(child);
-        }
     }
 
     /// Accept without holding a Tokio blocking thread across script verify.
@@ -5612,7 +4974,8 @@ impl MempoolHub {
             .map_err(|e| BroadcastReject::of(&e))
     }
 
-    /// [`Self::accept_tx_defer_trim`] without a blocking thread across scripts.
+    /// Admit one `submitpackage` member, local origin, without trimming and
+    /// without parking or holding a blocking thread across scripts.
     pub async fn accept_tx_defer_trim_async(
         self: &Arc<Self>,
         tx: Transaction,
@@ -5699,8 +5062,16 @@ impl MempoolHub {
         // drops, so an orphan's scripts do not hold the store budget.
         let (committed, us, tx_c) = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
-            let (committed, us) =
-                hub.commit_sampled(&tx_c, prep, &utxo, origin, path, stages, lock_us, t0);
+            let (committed, us) = hub.commit_sampled(
+                &tx_c,
+                prep,
+                &utxo,
+                origin,
+                path.tentative(),
+                stages,
+                lock_us,
+                t0,
+            );
             (committed, us, tx_c)
         })
         .await;
@@ -5880,7 +5251,6 @@ impl MempoolHub {
                         crate::reactor::off_pool(move || probe.contains(&pid)).await
                     };
                     if pooled {
-                        self.run_after_lone_parent();
                         self.park_lone_parent(true).await;
                         let hub = Arc::clone(self);
                         crate::reactor::off_pool(move || hub.meter_accept_stages(lock_us, stages))
@@ -6105,7 +5475,8 @@ impl MempoolHub {
         })
     }
 
-    /// [`Self::admit_pair`] with scripts awaited on the caller.
+    /// Admit `parent` with the fee floor waived, then `child`, rolling the
+    /// parent back when the child does not commit.
     async fn admit_pair_work(
         self: &Arc<Self>,
         parent: Transaction,
@@ -6535,40 +5906,6 @@ impl MempoolHub {
         .await
     }
 
-    /// Prepare + scripts + RBF/cluster checks with no mempool mutation.
-    pub fn test_accept(&self, tx: &Transaction) -> Result<AcceptResult, AcceptError> {
-        let t0 = Instant::now();
-        let utxo = self.utxo_provider();
-
-        let mut stages = rbitcoin_mempool::AcceptStageUs::default();
-        let mut lock_us = 0u64;
-        let delta = self.fee_delta(&tx.compute_txid());
-        let spec = test_accept_spec(delta, false);
-        let prep = match self.admit_staged(tx, &utxo, spec, None, &mut stages, &mut lock_us) {
-            Ok(p) => p,
-            Err(e) => {
-                let us = t0.elapsed().as_micros() as u64;
-                self.meter_accept_stages(lock_us, stages);
-                return self.finish_accept_err(us, e);
-            }
-        };
-
-        let result = {
-            let t_lock = Instant::now();
-            let g = self.lock_read();
-            let r = g.evaluate_after_script(tx, prep);
-            lock_us = lock_us.saturating_add(t_lock.elapsed().as_micros() as u64);
-            r
-        };
-
-        let us = t0.elapsed().as_micros() as u64;
-        self.meter_accept_stages(lock_us, stages);
-        match result {
-            Ok(r) => Ok(r),
-            Err(e) => self.finish_accept_err(us, e),
-        }
-    }
-
     #[doc(hidden)]
     pub fn note_fee_flow_admit(&self, weight: u64, fee_sat: u64) {
         let rate = rbitcoin_consensus::policy::fee_rate_sat_per_kvb(fee_sat, weight);
@@ -6861,99 +6198,6 @@ impl MempoolHub {
         MAX_PACKAGE_COUNT
     }
 
-    /// Accept an ancestor package. Every member is [`TxOrigin::Local`]: this is
-    /// the RPC, Esplora, and Electrum path (BIP331 wire later).
-    pub fn accept_package(&self, txs: &[Transaction]) -> Result<Vec<AcceptResult>, AcceptError> {
-        let guard = TentativeGuardRef::new(self);
-        let accepted = self.admit_package(txs, guard.admit());
-        guard.settle();
-        let accepted = accepted?;
-        let txids: Vec<Txid> = accepted.iter().map(|r| r.txid).collect();
-        self.kick_isolated_if_live(&txids);
-        Ok(accepted)
-    }
-
-    /// [`Self::accept_package`] without the isolated kick, for a caller that
-    /// trims again afterwards.
-    fn admit_package(
-        &self,
-        txs: &[Transaction],
-        admit: Tentative,
-    ) -> Result<Vec<AcceptResult>, AcceptError> {
-        crate::reactor::assert_not_reactor("mempool accept");
-        Self::check_package_shape(txs)?;
-        let t0 = Instant::now();
-        let utxo = self.utxo_provider();
-        let sat_kvb = self.min_relay_sat_kvb();
-        let member_min = {
-            let g = self.lock_read();
-            let bps = g.graph.bytes_per_sigop();
-            if g.package_meets_min_relay(txs, &utxo, sat_kvb, bps) {
-                Some(0)
-            } else {
-                None
-            }
-        };
-        let mut stages = rbitcoin_mempool::AcceptStageUs::default();
-        let mut lock_us = 0u64;
-        let mut accepted: Vec<AcceptResult> = Vec::with_capacity(txs.len());
-        let mut prevouts: Vec<Vec<TxOut>> = Vec::with_capacity(txs.len());
-        // A parked member stays parked, as Core's package admit leaves the
-        // orphanage alone.
-        for tx in txs {
-            let delta = self.fee_delta(&tx.compute_txid());
-            let spec = AdmitSpec {
-                report_orphans: true,
-                fee_delta: delta,
-                time_prepare_lock: true,
-                min_relay: member_min,
-                waive: false,
-                sibling_eviction: rbitcoin_mempool::SiblingEviction::for_package(txs.len()),
-            };
-            let prep = match self.admit_staged(tx, &utxo, spec, None, &mut stages, &mut lock_us) {
-                Ok(p) => p,
-                Err(e) => {
-                    self.abandon_package(&accepted);
-                    let us = t0.elapsed().as_micros() as u64;
-                    self.meter_accept_stages(lock_us, stages);
-                    return Err(self.finish_accept_err(us, e).unwrap_err());
-                }
-            };
-            let sample = self.sample_chain_coins(tx, &utxo);
-            let body = Arc::new(tx.clone());
-            let t_lock = Instant::now();
-            let committed = {
-                let mut g = self.lock_write();
-                g.last_accept_stages = stages;
-                let committed =
-                    self.commit_rechecked(&mut g, body, prep, &utxo, Some(admit), &sample);
-                self.note_committed(&mut g, tx, TxOrigin::Local, &committed.result);
-                Self::hold_committed(&mut g, admit, &committed.result);
-                stages = g.last_accept_stages;
-                committed
-            };
-            lock_us = lock_us.saturating_add(t_lock.elapsed().as_micros() as u64);
-            match committed.result {
-                Ok(r) => {
-                    prevouts.push(committed.prevouts);
-                    accepted.push(r);
-                }
-                Err(e) => {
-                    self.unindex_evicted(&committed.failed_evict);
-                    self.restore_replaced(&committed.undone);
-                    self.abandon_package(&accepted);
-                    // The first member can evict and fail with nothing to roll
-                    // back, so the rollback publish does not run.
-                    self.publish_fee_floor();
-                    let us = t0.elapsed().as_micros() as u64;
-                    self.meter_accept_stages(lock_us, stages);
-                    return Err(self.finish_accept_err(us, e).unwrap_err());
-                }
-            }
-        }
-        self.finish_accepted_package(txs, accepted, prevouts, stages, lock_us, t0)
-    }
-
     /// Trim and index. Does not promote.
     /// `Err` means trim dropped a member; the caller rolls the package back.
     fn index_accepted_package(
@@ -6969,9 +6213,7 @@ impl MempoolHub {
         if accepted.iter().any(|r| !self.try_contains(&r.txid)) {
             let us = t0.elapsed().as_micros() as u64;
             self.meter_accept_stages(lock_us, stages);
-            return Err(self
-                .finish_accept_err(us, AcceptError::Policy("mempool full"))
-                .unwrap_err());
+            return Err(self.note_accept_failure(us, AcceptError::Policy("mempool full")));
         }
         let us = t0.elapsed().as_micros() as u64;
         self.meter_accept_stages(lock_us, stages);
@@ -7008,34 +6250,6 @@ impl MempoolHub {
         self.note_template_update();
         self.publish_fee_floor();
         Ok(ids)
-    }
-
-    /// Trim, index, and promote after every member committed.
-    #[allow(clippy::too_many_arguments)] // one call site; stage inputs stay unbundled
-    fn finish_accepted_package(
-        &self,
-        txs: &[Transaction],
-        accepted: Vec<AcceptResult>,
-        prevouts: Vec<Vec<TxOut>>,
-        stages: rbitcoin_mempool::AcceptStageUs,
-        lock_us: u64,
-        t0: Instant,
-    ) -> Result<Vec<AcceptResult>, AcceptError> {
-        match self.index_accepted_package(txs, &accepted, &prevouts, stages, lock_us, t0) {
-            Err(e) => {
-                // Trim dropped a member that had already replaced its conflicts.
-                self.abandon_package(&accepted);
-                self.publish_fee_floor();
-                Err(e)
-            }
-            Ok(ids) => {
-                let utxo = self.utxo_provider();
-                for id in ids {
-                    self.promote_orphans_staged(id, &utxo);
-                }
-                Ok(accepted)
-            }
-        }
     }
 
     /// Pool transactions one `generate` may put in the first block.
@@ -7096,16 +6310,13 @@ impl MempoolHub {
     /// start maintenance, so catch-up is not paced by a large pool. Mined
     /// prioritisation deltas still drop, including a tx that already left
     /// the mempool and a block that removes nothing live.
-    pub fn remove_for_block(&self, txids: &[Txid]) -> usize {
+    pub fn remove_for_block(self: &Arc<Self>, txids: &[Txid]) -> usize {
         if !self.pool_maintained() {
             self.drop_mined_fee_deltas(txids);
             return 0;
         }
-        let utxo = self.utxo_provider();
         let n = self.unlink_block_txids(txids);
-        for tid in txids {
-            self.promote_orphans_staged(*tid, &utxo);
-        }
+        self.promote_orphans_blocking(txids);
         self.finish_block_removal(txids, n);
         n
     }
@@ -7143,7 +6354,7 @@ impl MempoolHub {
 
     /// Remove confirmed txids, then evict mempool txs that spend `spent`
     /// (block inputs that conflicted with the live set).
-    pub fn remove_for_block_spent(&self, txids: &[Txid], spent: &[OutPoint]) -> usize {
+    pub fn remove_for_block_spent(self: &Arc<Self>, txids: &[Txid], spent: &[OutPoint]) -> usize {
         if !self.pool_maintained() {
             self.drop_mined_fee_deltas(txids);
             return 0;
@@ -7151,7 +6362,6 @@ impl MempoolHub {
         if spent.is_empty() {
             return self.remove_for_block(txids);
         }
-        let utxo = self.utxo_provider();
         let (n, gone) = {
             let mut g = self.lock_write();
             let bps = g.graph.bytes_per_sigop();
@@ -7167,9 +6377,7 @@ impl MempoolHub {
             g.remove_block_txids(txids, spent)
                 .unwrap_or((0, Vec::new()))
         };
-        for tid in txids {
-            self.promote_orphans_staged(*tid, &utxo);
-        }
+        self.promote_orphans_blocking(txids);
         {
             let mut g = self.lock_write();
             g.erase_orphans_for_block(txids);
@@ -7542,7 +6750,7 @@ impl MempoolHub {
     }
 
     /// Re-admit txs after reorg disconnect (best-effort), parents first.
-    pub fn reorg_reaccept(&self, txs: &[Transaction]) -> usize {
+    pub fn reorg_reaccept(self: &Arc<Self>, txs: &[Transaction]) -> usize {
         let utxo = self.utxo_provider();
         let mut admitted: Vec<(&Transaction, Vec<TxOut>)> = Vec::new();
         for tx in txs.iter().filter(|t| !t.is_coinbase()) {
@@ -7561,9 +6769,8 @@ impl MempoolHub {
         admitted.len()
     }
 
-    #[doc(hidden)]
-    pub fn staged_reorg_admit(
-        &self,
+    fn staged_reorg_admit(
+        self: &Arc<Self>,
         tx: &Transaction,
         utxo: &impl rbitcoin_mempool::UtxoProvider,
     ) -> Result<Vec<TxOut>, AcceptError> {
@@ -7593,11 +6800,11 @@ impl MempoolHub {
             }
             Err(e) => {
                 self.unindex_evicted(&committed.failed_evict);
-                self.restore_replaced(&committed.undone);
+                self.restore_replaced_blocking(committed.undone);
                 return Err(e);
             }
         };
-        self.promote_orphans_staged(tx.compute_txid(), utxo);
+        self.promote_orphans_blocking(&[tx.compute_txid()]);
         Ok(prevouts)
     }
 
@@ -8577,52 +7784,11 @@ impl MempoolHub {
         }
     }
 
-    /// Sequential submitpackage: keep successes, then package-evaluate
-    /// min-relay / missing-input remainders (Core `AcceptPackage`).
-    ///
-    /// Trim runs once at the end. A tx admitted on its own reports `fee_with =
-    /// None`. A tx that only cleared the fee floor inside the remainder reports
-    /// that remainder, in package order.
-    pub fn submit_package_rpc(&self, txs: &[Transaction]) -> SubmitPackage {
-        self.submit_package_rpc_eval(txs, true)
-    }
-
-    /// Same as [`Self::submit_package_rpc`]. `package_eval` false keeps each
-    /// individual result: an RPC `maxfeerate` miss must not be waived by the
-    /// child-with-parents feerate (`rpc_packages.py`).
-    pub fn submit_package_rpc_eval(
-        &self,
-        txs: &[Transaction],
-        package_eval: bool,
-    ) -> SubmitPackage {
-        let guard = TentativeGuardRef::new(self);
-        let admit = guard.admit();
-        let mut out: Vec<Result<AcceptResult, AcceptError>> = txs
-            .iter()
-            .map(|tx| self.accept_tx_defer_trim(tx, admit))
-            .collect();
-        let rest: Vec<Transaction> = txs
-            .iter()
-            .zip(out.iter())
-            .filter(|(tx, r)| {
-                r.as_ref().err().is_some_and(package_rpc_retry)
-                    && !self.contains(&tx.compute_txid())
-            })
-            .map(|(tx, _)| tx.clone())
-            .collect();
-        let mut reason = None;
-        if package_eval && rest.len() >= 2 {
-            // `accept_package` kicks. This path trims once more below, so use
-            // the admit that does not kick and kick after that trim.
-            let admitted = self.admit_package(&rest, admit);
-            reason = Self::note_package_eval(txs, &rest, &mut out, admitted);
-        }
-        let rows = self.package_rows_after_eval(txs, out, rest, reason);
-        guard.settle();
-        rows
-    }
-
-    /// [`Self::submit_package_rpc_eval`] with scripts awaited on the caller.
+    /// Async sequential `submitpackage`: keeps individual accepts, then
+    /// package-evaluates min-relay and missing-input remainders (Core `AcceptPackage`).
+    /// `package_eval` false keeps each individual result: an RPC `maxfeerate`
+    /// miss must not be waived by the child-with-parents feerate
+    /// (`rpc_packages.py`).
     ///
     /// Does not detach. HTTP `submitpackage` runs this on the admit task so
     /// trim still happens after the request drops.
@@ -8856,7 +8022,7 @@ impl MempoolHub {
     /// Core `LoadMempool` over a decoded `mempool.dat`. Each entry goes
     /// through [`Self::import_tx`]; one older than `-mempoolexpiry` is skipped.
     pub fn load_core_mempool_dat(
-        &self,
+        self: &Arc<Self>,
         dat: rbitcoin_mempool::CoreMempoolDat,
         opts: CoreDatImport,
     ) {

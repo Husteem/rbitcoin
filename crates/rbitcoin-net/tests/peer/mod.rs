@@ -4096,7 +4096,7 @@ fn inv_of_a_pooled_tx_that_is_also_parked_is_not_requested() {
             "{err:?}"
         );
     }
-    mp.accept_package(&[parent, child.clone()])
+    super::tx_relay::block_on_test(mp.accept_package_async(vec![parent, child.clone()]))
         .expect("the package admits the parked child");
     let parked = mp
         .lock_read()
@@ -13423,14 +13423,7 @@ mod peer_session_pins {
         let older_tx = spend_height(&hub, 1);
         let older = older_tx.compute_txid();
         let older_w = older_tx.compute_wtxid();
-        mp.accept_with_utxo(
-            &older_tx,
-            &mp.utxo_provider(),
-            rbitcoin_net::tx_relay::TxOrigin::Relay(None),
-            rbitcoin_net::tx_relay::AcceptPath::Relay,
-            0,
-        )
-        .expect("older");
+        mp.admit(&older_tx).expect("older");
         mp.note_unbroadcast(older);
         let (out_tx, mut out_rx) = peer_out_channel();
         let (_peers, local) = peer(PeerConnType::OutboundFullRelay);
@@ -13460,14 +13453,7 @@ mod peer_session_pins {
 
         let newer_tx = spend_height(&hub, 2);
         let newer_w = newer_tx.compute_wtxid();
-        mp.accept_with_utxo(
-            &newer_tx,
-            &mp.utxo_provider(),
-            rbitcoin_net::tx_relay::TxOrigin::Relay(None),
-            rbitcoin_net::tx_relay::AcceptPath::Relay,
-            0,
-        )
-        .expect("newer");
+        mp.admit(&newer_tx).expect("newer");
         let mut from = rbitcoin_net::peers::CappedSet::new();
         from.insert(older, 8);
         let (_peers, live) = peer(PeerConnType::OutboundFullRelay);

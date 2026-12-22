@@ -131,13 +131,28 @@ fn handshake_swap_leaves_no_orphan_erase_queued() {
     let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
     let connecting =
         hub.register_connecting_net(addr, net, bind, false, PeerConnType::OutboundFullRelay);
+    let connecting_id = connecting.id;
     let counters = connecting.open_socket().counters();
+    // Park the orphan before holding `rbtc-off-pool`: `admit_from` runs on the
+    // async admit path and dispatches through `off_pool`. `register_handshaken_net`
+    // preserves `connecting.id`, so the queued erase targets the same peer id.
+    let err = mp
+        .admit_from(
+            &crate::tx_relay::parked_orphan_tx(),
+            TxOrigin::Relay(Some(connecting.id)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, rbitcoin_net::AcceptError::Orphaned { .. }),
+        "{err}"
+    );
+    assert_eq!(mp.orphan_count(), 1);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .build()
         .unwrap();
 
-    // Hold `rbtc-off-pool` so a queued erase cannot run before the orphan parks.
+    // Hold `rbtc-off-pool` so a queued erase cannot run before the assertion.
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let held = rt.spawn(rbitcoin_net::reactor::off_pool(move || {
@@ -164,17 +179,8 @@ fn handshake_swap_leaves_no_orphan_erase_queued() {
         }))
         .expect("handshake task")
         .expect("endpoint is not banned");
+    assert_eq!(peer.id, connecting_id);
     drop(writing);
-    let err = mp
-        .admit_from(
-            &crate::tx_relay::parked_orphan_tx(),
-            TxOrigin::Relay(Some(peer.id)),
-        )
-        .unwrap_err();
-    assert!(
-        matches!(err, rbitcoin_net::AcceptError::Orphaned { .. }),
-        "{err}"
-    );
     release_tx.send(()).unwrap();
     rt.block_on(held).expect("off-pool hold");
     rt.block_on(rbitcoin_net::reactor::off_pool(|| ()));

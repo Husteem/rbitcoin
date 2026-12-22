@@ -548,13 +548,7 @@ fn getorphantxs_is_hidden_and_lists_parked() {
         vec![op_true_out(1_000)],
     );
     let err = mp
-        .accept_with_utxo(
-            &tx,
-            &mp.utxo_provider(),
-            rbitcoin_net::TxOrigin::Relay(Some(3)),
-            rbitcoin_net::tx_relay::AcceptPath::Relay,
-            0,
-        )
+        .admit_from(&tx, rbitcoin_net::TxOrigin::Relay(Some(3)))
         .unwrap_err();
     assert!(
         matches!(err, rbitcoin_net::AcceptError::Orphaned { .. }),
@@ -1490,7 +1484,7 @@ fn op_true_spend(prev: Txid, sequence: bitcoin::Sequence, value: u64) -> Transac
 /// A signaling parent and an opt-out child. Graph fields follow the cluster,
 /// and the child inherits `bip125-replaceable` from its in-mempool parent.
 /// Returns `(parent txid, child txid hex)`.
-fn cluster_entries_beat(ctx: &RpcContext, mp: &MempoolHub, coinbase: Txid) -> (Txid, String) {
+fn cluster_entries_beat(ctx: &RpcContext, mp: &Arc<MempoolHub>, coinbase: Txid) -> (Txid, String) {
     use bitcoin::Sequence;
     let parent = op_true_spend(
         coinbase,
@@ -4291,13 +4285,7 @@ fn testmempoolaccept_package_dry_run_isolation_and_state_preservation() {
         let mp = &ctx.mempool;
         assert!(
             matches!(
-                mp.accept_with_utxo(
-                    &orphan,
-                    &mp.utxo_provider(),
-                    rbitcoin_net::TxOrigin::Relay(Some(3)),
-                    rbitcoin_net::tx_relay::AcceptPath::Relay,
-                    0,
-                ),
+                mp.admit_from(&orphan, rbitcoin_net::TxOrigin::Relay(Some(3))),
                 Err(rbitcoin_net::AcceptError::Orphaned { .. })
             ),
             "the orphan parks"
