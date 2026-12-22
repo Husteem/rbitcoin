@@ -20,6 +20,8 @@ pub mod p2tr;
 pub mod p2wpkh;
 #[doc(hidden)]
 pub mod p2wsh;
+#[doc(hidden)]
+pub mod stack_item;
 
 #[cfg(feature = "corpus")]
 pub mod core_script;
@@ -357,7 +359,7 @@ pub fn verify_bare(
     // `OP_CODESEPARATOR` + `OP_CHECKMULTISIG` (sig left of codesep; pubkey script
     // after), then a pre-BIP65 `OP_NOP2`/`CLTV`+`DROP` scriptPubKey.
     let input = &tx.input[input_index.get()];
-    let mut stack: Vec<Vec<u8>> = Vec::new();
+    let mut stack = Vec::new();
     let ss = input.script_sig.as_script();
     if !ss.as_bytes().is_empty() {
         let ctx_sig = interpreter::EvalContext::from_job(

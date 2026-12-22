@@ -5,6 +5,7 @@ use bitcoin::{Amount, Sequence, Transaction};
 use bitcoin::{OutPoint, TxIn, Witness};
 use rbitcoin_consensus::error::ConsensusError;
 use rbitcoin_consensus::script::interpreter::*;
+use rbitcoin_consensus::script::stack_item::StackItem;
 
 fn fad(script: &[u8], data: &[u8]) -> Vec<u8> {
     find_and_delete(script, ScriptElem::new(data).unwrap()).into_owned()
@@ -42,7 +43,7 @@ fn eval_stack(
     let ctx = EvalContext::new(&tx, 0, Amount::from_sat(50_000), script, sig_version);
     let mut stack = Vec::new();
     eval_script(script, &mut stack, &ctx)?;
-    Ok(stack)
+    Ok(stack.iter().map(|item| item.to_vec()).collect())
 }
 
 fn num(n: u8) -> Vec<u8> {
@@ -203,14 +204,14 @@ fn tapscript_allows_scripts_over_10k() {
     );
     let nop = Script::from_bytes(&[0x61]);
     let ctx = EvalContext::new(&tx, 0, Amount::from_sat(1), nop, SigVersion::TapScript);
-    let mut at_limit = vec![vec![1u8]; MAX_STACK_SIZE];
+    let mut at_limit = vec![StackItem::borrowed(&[1]); MAX_STACK_SIZE];
     eval_script(nop, &mut at_limit, &ctx).expect("1000 stack items");
-    let mut over_stack = vec![vec![1u8]; MAX_STACK_SIZE + 1];
+    let mut over_stack = vec![StackItem::borrowed(&[1]); MAX_STACK_SIZE + 1];
     let err = eval_script(nop, &mut over_stack, &ctx).unwrap_err();
     assert!(format!("{err}").contains("stack size"), "{err}");
-    let mut at_elem = vec![vec![0u8; MAX_SCRIPT_ELEMENT_SIZE]];
+    let mut at_elem = vec![StackItem::borrowed(&[0; MAX_SCRIPT_ELEMENT_SIZE])];
     eval_script(nop, &mut at_elem, &ctx).expect("520-byte element");
-    let mut over_elem = vec![vec![0u8; MAX_SCRIPT_ELEMENT_SIZE + 1]];
+    let mut over_elem = vec![StackItem::borrowed(&[0; MAX_SCRIPT_ELEMENT_SIZE + 1])];
     let err = eval_script(nop, &mut over_elem, &ctx).unwrap_err();
     assert!(format!("{err}").contains("PUSH_SIZE"), "{err}");
 }
@@ -440,11 +441,8 @@ fn script_sig_pushes_op_n_and_1negate() {
     // OP_0, OP_1NEGATE, OP_1, push bytes
     let ss = Script::from_bytes(&[0x00, 0x4f, 0x51, 0x01, 0xaa]);
     eval_script_sig_pushes(ss, &mut stack).unwrap();
-    assert_eq!(stack.len(), 4);
-    assert_eq!(stack[0], Vec::<u8>::new());
-    assert_eq!(stack[1], vec![0x81]);
-    assert_eq!(stack[2], vec![0x01]);
-    assert_eq!(stack[3], vec![0xaa]);
+    let stack: Vec<&[u8]> = stack.iter().map(|item| &**item).collect();
+    assert_eq!(stack, [&[][..], &[0x81], &[0x01], &[0xaa]]);
     // Non-push opcode fails.
     let mut s2 = Vec::new();
     assert!(eval_script_sig_pushes(Script::from_bytes(&[0xac]), &mut s2).is_err());

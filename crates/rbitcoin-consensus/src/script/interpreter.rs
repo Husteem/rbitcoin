@@ -25,13 +25,14 @@ use bitcoin::{Amount, Sequence, Transaction};
 use rbitcoin_p521::P521_PUBKEY_LEN;
 
 use super::crypto;
+use super::stack_item::StackItem;
 use crate::error::ConsensusError;
 use rbitcoin_primitives::script_opcode::{
     OP_1NEGATE, OP_2DIV, OP_2MUL, OP_AND, OP_CAT, OP_CODESEPARATOR, OP_DIV, OP_INVERT, OP_LEFT,
     OP_LSHIFT, OP_MOD, OP_MUL, OP_OR, OP_PUSHBYTES_75, OP_PUSHDATA1, OP_PUSHDATA2, OP_PUSHDATA4,
     OP_RESERVED, OP_RIGHT, OP_RSHIFT, OP_SUBSTR, OP_VERIF, OP_VERNOTIF, OP_XOR,
 };
-use rbitcoin_primitives::{scriptnum_decode_locktime, scriptnum_encode};
+use rbitcoin_primitives::scriptnum_decode_locktime;
 
 /// Stack element cap (main + alt).
 pub const MAX_STACK_SIZE: usize = 1000;
@@ -684,7 +685,7 @@ impl<'a> EvalContext<'a> {
 }
 
 /// BIP141 / BIP342: exactly one true value on the stack (witness / tapscript).
-pub fn require_clean_true(stack: &[Vec<u8>]) -> Result<(), ConsensusError> {
+pub fn require_clean_true(stack: &[StackItem<'_>]) -> Result<(), ConsensusError> {
     if stack.len() != 1 {
         return Err(ConsensusError::Script("cleanstack".into()));
     }
@@ -698,7 +699,7 @@ pub fn require_clean_true(stack: &[Vec<u8>]) -> Result<(), ConsensusError> {
 ///
 /// **Not** cleanstack — BIP62 CLEANSTACK was never activated for non-witness
 /// consensus. Requiring `len==1` falsely rejected valid P2SH (signet 219477).
-pub fn require_true_top(stack: &[Vec<u8>]) -> Result<(), ConsensusError> {
+pub fn require_true_top(stack: &[StackItem<'_>]) -> Result<(), ConsensusError> {
     match stack.last() {
         Some(top) if bitcoin::script::read_scriptbool(top) => Ok(()),
         _ => Err(ConsensusError::Script("script false".into())),
@@ -712,23 +713,23 @@ pub fn require_true_top(stack: &[Vec<u8>]) -> Result<(), ConsensusError> {
 /// mainnet height 163685). Callers that need BIP16 push-only must use this
 /// helper; bare paths use full [`eval_script`] on scriptSig.
 #[cfg(debug_assertions)]
-pub fn eval_script_sig_pushes(
-    script: &Script,
-    stack: &mut Vec<Vec<u8>>,
+pub fn eval_script_sig_pushes<'a>(
+    script: &'a Script,
+    stack: &mut Vec<StackItem<'a>>,
 ) -> Result<(), ConsensusError> {
     for ins in script.instructions() {
         match ins.map_err(|_| ConsensusError::Script("scriptSig parse".into()))? {
             Instruction::PushBytes(b) => {
-                push(stack, 0, b.as_bytes().to_vec())?;
+                push(stack, 0, StackItem::borrowed(b.as_bytes()))?;
             }
             Instruction::Op(op) => {
                 let n = op.to_u8();
                 if n == 0x00 {
-                    push(stack, 0, vec![])?;
+                    push(stack, 0, StackItem::EMPTY)?;
                 } else if n == 0x4f {
-                    push(stack, 0, vec![0x81])?;
+                    push(stack, 0, StackItem::number(-1))?;
                 } else if (0x51..=0x60).contains(&n) {
-                    push(stack, 0, vec![n - 0x50])?;
+                    push(stack, 0, StackItem::number(i64::from(n - 0x50)))?;
                 } else {
                     return Err(ConsensusError::Script("scriptSig non-push".into()));
                 }
@@ -793,9 +794,9 @@ impl ConditionStack {
 
 /// Evaluate `script`. On success returns `true` if cleanstack must still be
 /// checked; `false` if the script already fully succeeded (e.g. OP_SUCCESS).
-pub fn eval_script(
-    script: &Script,
-    stack: &mut Vec<Vec<u8>>,
+pub fn eval_script<'a>(
+    script: &'a Script,
+    stack: &mut Vec<StackItem<'a>>,
     ctx: &EvalContext<'_>,
 ) -> Result<bool, ConsensusError> {
     let bytes = script.as_bytes();
@@ -819,7 +820,7 @@ pub fn eval_script(
         return Err(ConsensusError::Script("script too large".into()));
     }
 
-    let mut altstack: Vec<Vec<u8>> = Vec::new();
+    let mut altstack: Vec<StackItem<'a>> = Vec::new();
     let mut cond_stack = ConditionStack::default();
     let mut op_count = 0usize;
     let enforce_op_limit = ctx.sig_version != SigVersion::TapScript;
@@ -852,7 +853,7 @@ pub fn eval_script(
                             return Err(ConsensusError::Script("MINIMALDATA".into()));
                         }
                     }
-                    push(stack, altstack.len(), data.to_vec())?;
+                    push(stack, altstack.len(), StackItem::borrowed(data))?;
                 }
             }
             Instruction::Op(op) => {
@@ -941,8 +942,14 @@ pub fn eval_script(
                     // OP_0 is PushBytes, not an opcode. OP_RESERVED, OP_VER,
                     // OP_VERIF, and OP_RETURN fail from the unknown-opcode arm
                     // (OP_VERIF already returned above, including unexecuted).
-                    0x4f => push(stack, altstack.len(), vec![0x81])?,
-                    n if (0x51..=0x60).contains(&n) => push(stack, altstack.len(), vec![n - 0x50])?,
+                    0x4f => push(stack, altstack.len(), StackItem::number(-1))?,
+                    n if (0x51..=0x60).contains(&n) => {
+                        push(
+                            stack,
+                            altstack.len(),
+                            StackItem::number(i64::from(n - 0x50)),
+                        )?;
+                    }
                     0x61 => {}
                     0x69 => {
                         let v = pop(stack)?;
@@ -991,13 +998,7 @@ pub fn eval_script(
                     0x71 => {
                         require_n(stack, 6)?;
                         let n = stack.len();
-                        let x1 = stack[n - 6].clone();
-                        let x2 = stack[n - 5].clone();
-                        for i in 0..4 {
-                            stack[n - 6 + i] = stack[n - 4 + i].clone();
-                        }
-                        stack[n - 2] = x1;
-                        stack[n - 1] = x2;
+                        stack[n - 6..].rotate_left(2);
                     }
                     0x72 => {
                         require_n(stack, 4)?;
@@ -1014,7 +1015,7 @@ pub fn eval_script(
                     }
                     0x74 => {
                         let d = stack.len() as i64;
-                        push(stack, altstack.len(), scriptnum_encode(d))?;
+                        push(stack, altstack.len(), StackItem::number(d))?;
                     }
                     0x75 => {
                         pop(stack)?;
@@ -1071,55 +1072,63 @@ pub fn eval_script(
                     }
                     0x82 => {
                         let sz = stack_top(stack)?.len() as i64;
-                        push(stack, altstack.len(), scriptnum_encode(sz))?;
+                        push(stack, altstack.len(), StackItem::number(sz))?;
                     }
                     0x87 => {
                         let a = pop(stack)?;
                         let b = pop(stack)?;
-                        push(stack, altstack.len(), bool_encode(a == b))?;
+                        push(stack, altstack.len(), StackItem::boolean(*a == *b))?;
                     }
                     0x88 => {
                         let a = pop(stack)?;
                         let b = pop(stack)?;
-                        if a != b {
+                        if *a != *b {
                             return Err(ConsensusError::Script("OP_EQUALVERIFY".into()));
                         }
                     }
                     0x8b => {
                         let v = decode_i64(&pop(stack)?, rm)?;
-                        push(stack, altstack.len(), scriptnum_encode(v.saturating_add(1)))?;
+                        push(
+                            stack,
+                            altstack.len(),
+                            StackItem::number(v.saturating_add(1)),
+                        )?;
                     }
                     0x8c => {
                         let v = decode_i64(&pop(stack)?, rm)?;
-                        push(stack, altstack.len(), scriptnum_encode(v.saturating_sub(1)))?;
+                        push(
+                            stack,
+                            altstack.len(),
+                            StackItem::number(v.saturating_sub(1)),
+                        )?;
                     }
                     0x8f => {
                         let v = decode_i64(&pop(stack)?, rm)?;
-                        push(stack, altstack.len(), scriptnum_encode(-v))?;
+                        push(stack, altstack.len(), StackItem::number(-v))?;
                     }
                     0x90 => {
                         let v = decode_i64(&pop(stack)?, rm)?;
-                        push(stack, altstack.len(), scriptnum_encode(v.abs()))?;
+                        push(stack, altstack.len(), StackItem::number(v.abs()))?;
                     }
                     0x91 => {
                         let v = decode_i64(&pop(stack)?, rm)?;
-                        push(stack, altstack.len(), bool_encode(v == 0))?;
+                        push(stack, altstack.len(), StackItem::boolean(v == 0))?;
                     }
                     0x92 => {
                         let v = decode_i64(&pop(stack)?, rm)?;
-                        push(stack, altstack.len(), bool_encode(v != 0))?;
+                        push(stack, altstack.len(), StackItem::boolean(v != 0))?;
                     }
                     0x93 => bin_arith(stack, altstack.len(), rm, |a, b| a + b)?,
                     0x94 => bin_arith(stack, altstack.len(), rm, |a, b| a - b)?,
                     0x9a => {
                         let b = decode_i64(&pop(stack)?, rm)?;
                         let a = decode_i64(&pop(stack)?, rm)?;
-                        push(stack, altstack.len(), bool_encode(a != 0 && b != 0))?;
+                        push(stack, altstack.len(), StackItem::boolean(a != 0 && b != 0))?;
                     }
                     0x9b => {
                         let b = decode_i64(&pop(stack)?, rm)?;
                         let a = decode_i64(&pop(stack)?, rm)?;
-                        push(stack, altstack.len(), bool_encode(a != 0 || b != 0))?;
+                        push(stack, altstack.len(), StackItem::boolean(a != 0 || b != 0))?;
                     }
                     0x9c => bin_cmp(stack, altstack.len(), rm, |a, b| a == b)?,
                     0x9d => {
@@ -1137,41 +1146,53 @@ pub fn eval_script(
                     0xa3 => {
                         let b = decode_i64(&pop(stack)?, rm)?;
                         let a = decode_i64(&pop(stack)?, rm)?;
-                        push(stack, altstack.len(), scriptnum_encode(a.min(b)))?;
+                        push(stack, altstack.len(), StackItem::number(a.min(b)))?;
                     }
                     0xa4 => {
                         let b = decode_i64(&pop(stack)?, rm)?;
                         let a = decode_i64(&pop(stack)?, rm)?;
-                        push(stack, altstack.len(), scriptnum_encode(a.max(b)))?;
+                        push(stack, altstack.len(), StackItem::number(a.max(b)))?;
                     }
                     0xa5 => {
                         let max = decode_i64(&pop(stack)?, rm)?;
                         let min = decode_i64(&pop(stack)?, rm)?;
                         let x = decode_i64(&pop(stack)?, rm)?;
-                        push(stack, altstack.len(), bool_encode(x >= min && x < max))?;
+                        push(
+                            stack,
+                            altstack.len(),
+                            StackItem::boolean(x >= min && x < max),
+                        )?;
                     }
                     0xa6 => {
                         let v = pop(stack)?;
                         use bitcoin::hashes::ripemd160;
                         let digest = ripemd160::Hash::hash(&v).to_byte_array();
-                        push(stack, altstack.len(), digest.to_vec())?;
+                        push(stack, altstack.len(), StackItem::digest20(digest))?;
                     }
                     0xa7 => {
                         let v = pop(stack)?;
-                        push(stack, altstack.len(), crypto::sha1(&v).to_vec())?;
+                        push(stack, altstack.len(), StackItem::digest20(crypto::sha1(&v)))?;
                     }
                     0xa8 => {
                         let v = pop(stack)?;
-                        push(stack, altstack.len(), crypto::sha256(&v).to_vec())?;
+                        push(
+                            stack,
+                            altstack.len(),
+                            StackItem::digest32(crypto::sha256(&v)),
+                        )?;
                     }
                     0xa9 => {
                         let v = pop(stack)?;
-                        push(stack, altstack.len(), crypto::hash160(&v).to_vec())?;
+                        push(
+                            stack,
+                            altstack.len(),
+                            StackItem::digest20(crypto::hash160(&v)),
+                        )?;
                     }
                     0xaa => {
                         let v = pop(stack)?;
                         let digest = rbitcoin_primitives::sha256::sha256d(&v);
-                        push(stack, altstack.len(), digest.to_vec())?;
+                        push(stack, altstack.len(), StackItem::digest32(digest))?;
                     }
                     0xab => {
                         // Tapscript: instruction index. Base/v0: scriptCode after this opcode.
@@ -1312,7 +1333,7 @@ pub fn sequence_csv_ok(seq: Sequence, csv: u32) -> bool {
 
 #[doc(hidden)]
 pub fn op_checksig(
-    stack: &mut Vec<Vec<u8>>,
+    stack: &mut Vec<StackItem<'_>>,
     alt_len: usize,
     ctx: &EvalContext<'_>,
     verify: bool,
@@ -1328,7 +1349,7 @@ pub fn op_checksig(
             return Err(ConsensusError::Script("CHECKSIGVERIFY".into()));
         }
     } else {
-        push(stack, alt_len, bool_encode(ok))?;
+        push(stack, alt_len, StackItem::boolean(ok))?;
     }
     Ok(())
 }
@@ -1340,7 +1361,7 @@ type SigCheck = fn(&[u8], &[u8], &EvalContext<'_>) -> Result<TapSigResult, Conse
 /// one: stack is `… sig n pubkey` → `… n` or `… n+1`.
 #[doc(hidden)]
 pub fn op_sigadd(
-    stack: &mut Vec<Vec<u8>>,
+    stack: &mut Vec<StackItem<'_>>,
     alt_len: usize,
     ctx: &EvalContext<'_>,
     check: SigCheck,
@@ -1352,10 +1373,10 @@ pub fn op_sigadd(
     let n = decode_i64(&n_raw, ctx.minimal_data)?;
     match check(&sig, &pubkey, ctx)? {
         TapSigResult::EmptySig => {
-            push(stack, alt_len, scriptnum_encode(n))?;
+            push(stack, alt_len, StackItem::number(n))?;
         }
         TapSigResult::Valid => {
-            push(stack, alt_len, scriptnum_encode(n.saturating_add(1)))?;
+            push(stack, alt_len, StackItem::number(n.saturating_add(1)))?;
         }
     }
     Ok(())
@@ -1372,7 +1393,7 @@ pub enum TapSigResult {
 
 #[doc(hidden)]
 pub fn op_checksig_tapscript(
-    stack: &mut Vec<Vec<u8>>,
+    stack: &mut Vec<StackItem<'_>>,
     alt_len: usize,
     sig: &[u8],
     pubkey: &[u8],
@@ -1391,7 +1412,7 @@ pub fn op_checksig_tapscript(
 /// The stack effect of a BIP342-style signature opcode. `verify` is the
 /// error of the VERIFY form on an empty signature; `None` pushes the result.
 fn push_sig_result(
-    stack: &mut Vec<Vec<u8>>,
+    stack: &mut Vec<StackItem<'_>>,
     alt_len: usize,
     result: TapSigResult,
     verify: Option<&str>,
@@ -1399,9 +1420,9 @@ fn push_sig_result(
     match (result, verify) {
         (TapSigResult::EmptySig, Some(err)) => Err(ConsensusError::Script(err.into())),
         // BIP342: push empty vector (not 0x00 byte).
-        (TapSigResult::EmptySig, None) => push(stack, alt_len, vec![]),
+        (TapSigResult::EmptySig, None) => push(stack, alt_len, StackItem::EMPTY),
         (TapSigResult::Valid, Some(_)) => Ok(()),
-        (TapSigResult::Valid, None) => push(stack, alt_len, vec![0x01]),
+        (TapSigResult::Valid, None) => push(stack, alt_len, StackItem::ONE),
     }
 }
 
@@ -1568,7 +1589,7 @@ pub fn tapscript_sig_result(
 
 #[doc(hidden)]
 pub fn op_checkmultisig(
-    stack: &mut Vec<Vec<u8>>,
+    stack: &mut Vec<StackItem<'_>>,
     alt_len: usize,
     ctx: &EvalContext<'_>,
     verify: bool,
@@ -1609,7 +1630,7 @@ pub fn op_checkmultisig(
     // before the key walk. One pass. A script with neither borrows.
     let original = script_code_bytes(ctx);
     let script_code: Cow<'_, [u8]> = if ver == PreTapscript::Base {
-        let refs: Vec<&[u8]> = sigs.iter().map(|sig| sig.as_slice()).collect();
+        let refs: Vec<&[u8]> = sigs.iter().map(|sig| &**sig).collect();
         let (code, deleted) = legacy_script_code(original, &refs)?;
         if ctx.const_scriptcode && deleted {
             return Err(ConsensusError::Script("SIG_FINDANDDELETE".into()));
@@ -1630,15 +1651,15 @@ pub fn op_checkmultisig(
             return Err(ConsensusError::Script("CHECKMULTISIGVERIFY".into()));
         }
     } else {
-        push(stack, alt_len, bool_encode(f_success))?;
+        push(stack, alt_len, StackItem::boolean(f_success))?;
     }
     Ok(())
 }
 
 #[doc(hidden)]
 pub fn checkmultisig_pairs(
-    sigs: &[Vec<u8>],
-    pubkeys: &[Vec<u8>],
+    sigs: &[StackItem<'_>],
+    pubkeys: &[StackItem<'_>],
     ctx: &EvalContext<'_>,
     script_code: &[u8],
     ver: PreTapscript,
@@ -2032,7 +2053,12 @@ pub fn sighash_for_script(
 }
 
 #[doc(hidden)]
-pub fn push(stack: &mut Vec<Vec<u8>>, alt_len: usize, v: Vec<u8>) -> Result<(), ConsensusError> {
+#[inline]
+pub fn push<'a>(
+    stack: &mut Vec<StackItem<'a>>,
+    alt_len: usize,
+    v: StackItem<'a>,
+) -> Result<(), ConsensusError> {
     if stack.len().saturating_add(alt_len).saturating_add(1) > MAX_STACK_SIZE {
         return Err(ConsensusError::Script("stack size".into()));
     }
@@ -2041,14 +2067,15 @@ pub fn push(stack: &mut Vec<Vec<u8>>, alt_len: usize, v: Vec<u8>) -> Result<(), 
 }
 
 #[doc(hidden)]
-pub fn pop(stack: &mut Vec<Vec<u8>>) -> Result<Vec<u8>, ConsensusError> {
+#[inline]
+pub fn pop<'a>(stack: &mut Vec<StackItem<'a>>) -> Result<StackItem<'a>, ConsensusError> {
     stack
         .pop()
         .ok_or_else(|| ConsensusError::Script("stack empty".into()))
 }
 
 #[doc(hidden)]
-pub fn require_n(stack: &[Vec<u8>], n: usize) -> Result<(), ConsensusError> {
+pub fn require_n(stack: &[StackItem<'_>], n: usize) -> Result<(), ConsensusError> {
     if stack.len() < n {
         return Err(ConsensusError::Script("stack empty".into()));
     }
@@ -2057,7 +2084,7 @@ pub fn require_n(stack: &[Vec<u8>], n: usize) -> Result<(), ConsensusError> {
 
 /// Top element. An empty stack is the same script error as [`require_n`] of one.
 #[doc(hidden)]
-pub fn stack_top(stack: &[Vec<u8>]) -> Result<&Vec<u8>, ConsensusError> {
+pub fn stack_top<'s, 'a>(stack: &'s [StackItem<'a>]) -> Result<&'s StackItem<'a>, ConsensusError> {
     match stack.last() {
         Some(top) => Ok(top),
         None => Err(ConsensusError::Script("stack empty".into())),
@@ -2076,15 +2103,6 @@ pub fn decode_i64(
 #[doc(hidden)]
 pub fn is_minimal_if_arg(v: &[u8]) -> bool {
     v.is_empty() || v == [0x01]
-}
-
-#[doc(hidden)]
-pub fn bool_encode(b: bool) -> Vec<u8> {
-    if b {
-        vec![1]
-    } else {
-        vec![]
-    }
 }
 
 /// Data must use the shortest opcode form.
@@ -2112,24 +2130,24 @@ pub fn check_minimal_push(data: ScriptElem<'_>, opcode: u8) -> bool {
 
 #[doc(hidden)]
 pub fn bin_arith(
-    stack: &mut Vec<Vec<u8>>,
+    stack: &mut Vec<StackItem<'_>>,
     alt_len: usize,
     require_minimal: bool,
     f: impl Fn(i64, i64) -> i64,
 ) -> Result<(), ConsensusError> {
     let b = decode_i64(&pop(stack)?, require_minimal)?;
     let a = decode_i64(&pop(stack)?, require_minimal)?;
-    push(stack, alt_len, scriptnum_encode(f(a, b)))
+    push(stack, alt_len, StackItem::number(f(a, b)))
 }
 
 #[doc(hidden)]
 pub fn bin_cmp(
-    stack: &mut Vec<Vec<u8>>,
+    stack: &mut Vec<StackItem<'_>>,
     alt_len: usize,
     require_minimal: bool,
     f: impl Fn(i64, i64) -> bool,
 ) -> Result<(), ConsensusError> {
     let b = decode_i64(&pop(stack)?, require_minimal)?;
     let a = decode_i64(&pop(stack)?, require_minimal)?;
-    push(stack, alt_len, bool_encode(f(a, b)))
+    push(stack, alt_len, StackItem::boolean(f(a, b)))
 }

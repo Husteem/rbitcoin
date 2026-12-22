@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 
 use super::crypto;
 use super::interpreter::{self, EvalContext, SigVersion};
+use super::stack_item::StackItem;
 use crate::block::ScriptCheckJob;
 use crate::error::ConsensusError;
 
@@ -226,9 +227,7 @@ pub fn verify_script_path(
     spent_script: &[u8],
 ) -> Result<(), ConsensusError> {
     let input = &tx.input[input_index.get()];
-    let mut items: Vec<Vec<u8>> = (0..input.witness.len())
-        .filter_map(|i| input.witness.nth(i).map(|b| b.to_vec()))
-        .collect();
+    let mut items: Vec<&[u8]> = input.witness.iter().collect();
 
     // Strip annex from the initial stack (still included in CHECKSIG sighash).
     let annex = bip341_annex(&input.witness);
@@ -238,12 +237,11 @@ pub fn verify_script_path(
     let (Some(control_bytes), Some(script_bytes)) = (items.pop(), items.pop()) else {
         return Err(ConsensusError::Script("p2tr script path short".into()));
     };
-    let stack = items;
 
-    let script = Script::from_bytes(&script_bytes);
+    let script = Script::from_bytes(script_bytes);
     // Leaf byte is raw consensus (`c[0] & 0xfe`). `LeafVersion::from_consensus`
     // rejects 0x50, which Core accepts as a future leaf.
-    let (leaf, tapleaf_hash) = verify_control_commitment(&control_bytes, output_key_bytes, script)?;
+    let (leaf, tapleaf_hash) = verify_control_commitment(control_bytes, output_key_bytes, script)?;
 
     // Unknown leaf versions are valid consensus spends. The script is not run.
     // DISCOURAGE_UPGRADABLE_TAPROOT_VERSION is standardness. Confirm never sets it.
@@ -258,13 +256,13 @@ pub fn verify_script_path(
         amount,
         spent_script,
         script,
-        stack,
+        &items,
         tapleaf_hash,
         annex,
     )
 }
 
-/// BIP342: run the tapscript `script` of a leaf on `stack`, the witness
+/// BIP342: run the tapscript `script` of a leaf on `items`, the witness
 /// without the script, the control block and the annex.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)] // spent output is passed in; verify does not resolve it again
@@ -276,7 +274,7 @@ pub fn run_tapscript(
     amount: Amount,
     spent_script: &[u8],
     script: &Script,
-    mut stack: Vec<Vec<u8>>,
+    items: &[&[u8]],
     tapleaf_hash: TapLeafHash,
     annex: Option<&[u8]>,
 ) -> Result<(), ConsensusError> {
@@ -291,6 +289,7 @@ pub fn run_tapscript(
     );
     let ctx = EvalContext::from_job(job, tx, input_index, amount, script, SigVersion::TapScript)?
         .with_tapscript(exec);
+    let mut stack = items.iter().copied().map(StackItem::borrowed).collect();
     if interpreter::eval_script(script, &mut stack, &ctx)? {
         interpreter::require_clean_true(&stack)?;
     }
