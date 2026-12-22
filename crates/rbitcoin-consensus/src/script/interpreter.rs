@@ -73,9 +73,10 @@ pub const TAPSCRIPT_VALIDATION_WEIGHT_OFFSET: i64 = 50;
 #[doc(hidden)]
 pub const TAPSCRIPT_VALIDATION_WEIGHT_PER_SIGOP: i64 = 50;
 /// bip-tapscript-c2: validation weight of one non-empty signature on a
-/// SHRINCS key whose indicator byte names a stateful signature.
+/// SHRINCS key whose indicator byte names a stateful signature. It covers
+/// the greatest depth, 255, on a processor without SHA-256 extensions.
 #[doc(hidden)]
-pub const SHRINCS_STATEFUL_VALIDATION_WEIGHT: i64 = 75;
+pub const SHRINCS_STATEFUL_VALIDATION_WEIGHT: i64 = 160;
 /// bip-tapscript-c2: validation weight of one non-empty signature on a
 /// SHRINCS key whose indicator byte is 255, a stateless signature.
 #[doc(hidden)]

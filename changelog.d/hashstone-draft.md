@@ -14,7 +14,7 @@ Added
     more key types in `OP_CHECKSIG`, `OP_CHECKSIGVERIFY` and `OP_CHECKSIGADD`,
     chosen by the length of the key: 32 bytes for BIP340, 48 for SHRINCS
     (BIP 363) and 66 for P-521 Schnorr (bip-p521-schnorr). A non-empty
-    signature costs 50, 75 (750 when stateless) and 201 of the validation
+    signature costs 50, 160 (750 when stateless) and 201 of the validation
     weight. Other key lengths stay unknown types, as in BIP342.
   - Leaf version 0xc0 is unchanged.
 - P-521 verification is the libsecp521r1 C library, vendored in the new

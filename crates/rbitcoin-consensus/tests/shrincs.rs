@@ -243,7 +243,7 @@ fn shrincs_signature_size_follows_the_indicator() {
 fn shrincs_matches_the_core_reference_vectors() {
     let vectors: Vec<serde_json::Value> =
         serde_json::from_str(include_str!("fixtures/shrincs/core_vectors.json")).expect("json");
-    assert_eq!(vectors.len(), 41);
+    assert_eq!(vectors.len(), 44);
     for v in &vectors {
         let field = |name: &str| hex(v[name].as_str().expect("hex field"));
         let got = verify(
