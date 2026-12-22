@@ -1278,37 +1278,58 @@ fn replay_restores_in_block_and_recent_spends_after_a_crash() {
 /// one.
 #[test]
 fn checkpoint_folds_old_delta_segments_into_spent_body() {
-    let (_dir, q) = chain_at_height("spend-delta-fold", 1);
+    use rbitcoin_primitives::Fk;
+    use rbitcoin_query::testutil::{header_with_merkle_marker, TempDir};
+    use rbitcoin_store::spend_delta::Policy;
+    use rbitcoin_store::ClassCWrite;
+
+    let dir = TempDir::labeled("spend-delta-fold").unwrap();
+    let store = rbitcoin_store::testutil::create_tiny_with_spend_policy(
+        dir.path(),
+        Policy {
+            segment_cap: 16 * 1024,
+            ..Policy::DEFAULT
+        },
+    );
+    let mut prev_fk = Fk::NULL;
+    let mut prev_hash = None;
+    for h in 0..=1u32 {
+        let hdr = header_with_merkle_marker(h, prev_fk, prev_hash, h as u8);
+        prev_hash = Some(hdr.hash);
+        prev_fk = store.put_header(&hdr).unwrap();
+        store
+            .confirmed
+            .set(&ClassCWrite::new(), Height(h), prev_fk)
+            .unwrap();
+    }
     let slot = [0u8, 0, 0, 0, 0, 0, 1, 0];
-    // Three 16 MiB segments of full-page records.
-    let pages = 6_700u64;
+    // Three 16 KiB segments of full-page records.
+    let pages = 8u64;
     let end = (pages + 1) * 4096;
-    let count = q.store().txs.spent.count();
-    q.store().txs.spent.truncate_body_to(count, end).unwrap();
+    let count = store.txs.spent.count();
+    store.txs.spent.truncate_body_to(count, end).unwrap();
     let mut batch = Vec::with_capacity(512);
     for page in 1..=pages {
         for rel in 0..512u64 {
             batch.push((page * 4096 + rel * 8, slot));
         }
-        q.store().note_open_spend_slots(&batch).unwrap();
+        store.note_open_spend_slots(&batch).unwrap();
         batch.clear();
     }
-    q.store().checkpoint_spend_through(1).unwrap();
-    assert_eq!(q.store().txs.spend_delta_stats().fold_records, 0);
-    assert!(q.store().spend_annotated_through().unwrap().is_some());
-    q.store()
-        .note_open_spend_slots(&[(4096 + 8, slot)])
-        .unwrap();
-    q.store().checkpoint_spend_through(1).unwrap();
-    let stats = q.store().txs.spend_delta_stats();
+    store.checkpoint_spend_through(1).unwrap();
+    assert_eq!(store.txs.spend_delta_stats().fold_records, 0);
+    assert!(store.spend_annotated_through().unwrap().is_some());
+    store.note_open_spend_slots(&[(4096 + 8, slot)]).unwrap();
+    store.checkpoint_spend_through(1).unwrap();
+    let stats = store.txs.spend_delta_stats();
     assert!(stats.fold_records > 0, "{stats:?}");
     let folded = (2..=pages)
         .map(|p| p * 4096)
-        .find(|&abs| q.store().txs.spend_log_slot(abs).unwrap().is_none())
+        .find(|&abs| store.txs.spend_log_slot(abs).unwrap().is_none())
         .expect("a folded page reads spent.body");
-    let published = q.store().txs.spent.body_published_len();
+    let published = store.txs.spent.body_published_len();
     let mut got = [0u8; 8];
-    q.store()
+    store
         .txs
         .spent
         .read_prefix_at_published(published, folded, 8, &mut got)
