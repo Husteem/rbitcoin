@@ -3092,7 +3092,13 @@ fn block_cache_and_mempool_hub_surface() {
     assert_eq!(hub.remove_for_block(&[r.txid]), 1);
     assert_eq!(hub.live_count(), 0);
     assert!(hub.reorg_reaccept(std::slice::from_ref(&spend)) >= 1);
-    let _ = hub.accept_package(std::slice::from_ref(&spend));
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("scenario rt");
+        let _ = rt.block_on(hub.accept_package_async(vec![spend]));
+    }
     // Confirmed UTXO still readable via query (provider path used by accept).
     let b2 = q_arc.reconstruct_block_at_height(Height(2)).unwrap();
     let cb2 = b2.txdata[0].compute_txid().to_byte_array();

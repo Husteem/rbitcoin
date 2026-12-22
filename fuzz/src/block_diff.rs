@@ -971,6 +971,28 @@ pub fn parse_testmempoolaccept_json(body: &str) -> Result<OracleReply, &'static 
     Err("malformed")
 }
 
+fn fuzz_test_accept(
+    mp: &std::sync::Arc<rbitcoin_net::MempoolHub>,
+    tx: &Transaction,
+) -> Result<rbitcoin_net::AcceptResult, rbitcoin_net::AcceptError> {
+    let mp = std::sync::Arc::clone(mp);
+    let tx = tx.clone();
+    let run = move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("fuzz mempool runtime")
+            .block_on(mp.test_accept_async(tx, None))
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(run)
+            .join()
+            .unwrap_or_else(|p| std::panic::resume_unwind(p))
+    } else {
+        run()
+    }
+}
+
 /// One raw transaction: consensus-class only. Core standardness, fee, RBF,
 /// and dust are skips.
 pub fn compare_tx_bytes(hub: &ChainHub, oracle: &dyn BlockOracle, raw: &[u8]) -> CompareOne {
@@ -980,7 +1002,7 @@ pub fn compare_tx_bytes(hub: &ChainHub, oracle: &dyn BlockOracle, raw: &[u8]) ->
     let Some(mp) = hub.mempool() else {
         return CompareOne::Skipped;
     };
-    let ours = match mempool_ours_consensus(mp.test_accept(&tx)) {
+    let ours = match mempool_ours_consensus(fuzz_test_accept(&mp, &tx)) {
         Ok(v) => v,
         Err(msg) => return CompareOne::Harness(msg),
     };
@@ -1026,7 +1048,7 @@ pub fn compare_mempool_one(
     let Some(tx) = block.txdata.get(1).cloned() else {
         return CompareOne::NotABlock;
     };
-    let ours = match mempool_ours_consensus(mp.test_accept(&tx)) {
+    let ours = match mempool_ours_consensus(fuzz_test_accept(&mp, &tx)) {
         Ok(v) => v,
         Err(msg) => return CompareOne::Harness(msg),
     };

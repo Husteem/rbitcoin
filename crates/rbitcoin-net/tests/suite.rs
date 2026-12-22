@@ -67,10 +67,10 @@ mod v2;
 mod versionbits_warn;
 mod write_deadline;
 
-/// Admit through [`rbitcoin_net::MempoolHub::accept_with_utxo`], the sync core
-/// that peer relay and orphan promotion ship. A `Local` admit here does not
-/// wake the isolated broadcast loop; a test that turns that loop on admits
-/// with `accept_tx_from_async`.
+/// Admit through [`rbitcoin_net::MempoolHub::accept_tx_from_async`], the async
+/// path that peer relay and local submits ship. The task runs on a suite
+/// runtime and the caller blocks until it returns, so plain tests and
+/// `#[tokio::test]` tasks can both call it.
 pub(crate) trait Admit {
     fn admit_from(
         &self,
@@ -86,19 +86,26 @@ pub(crate) trait Admit {
     }
 }
 
-impl Admit for rbitcoin_net::MempoolHub {
+impl Admit for std::sync::Arc<rbitcoin_net::MempoolHub> {
     fn admit_from(
         &self,
         tx: &bitcoin::Transaction,
         origin: rbitcoin_net::TxOrigin,
     ) -> Result<rbitcoin_net::AcceptResult, rbitcoin_net::AcceptError> {
-        self.accept_with_utxo(
-            tx,
-            &self.utxo_provider(),
-            origin,
-            rbitcoin_net::tx_relay::AcceptPath::Relay,
-            0,
-        )
+        let hub = std::sync::Arc::clone(self);
+        let tx = tx.clone();
+        let run = move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("admit runtime")
+                .block_on(hub.accept_tx_from_async(tx, origin))
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::spawn(run).join().expect("admit thread")
+        } else {
+            run()
+        }
     }
 }
 

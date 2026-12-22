@@ -456,7 +456,7 @@ async fn assert_esplora_asof_dead(addr: SocketAddr, path: &str) {
 
 async fn mempool_status_matches_history_row_order(
     stream: &mut TcpStream,
-    hub: &rbitcoin_net::MempoolHub,
+    hub: &Arc<rbitcoin_net::MempoolHub>,
     chain: &rbitcoin_test::MatureRegtestChain,
 ) {
     use bitcoin::hashes::{sha256, Hash as _};
@@ -1279,11 +1279,11 @@ fn electrum_mempool_lag_reconciles_scripthash_and_outpoint_subs() {
 async fn park_and_lag_mempool(
     stream: &mut TcpStream,
     budget: &Arc<rbitcoin_query::ApiReadBudget>,
-    mp: &rbitcoin_net::MempoolHub,
+    mp: &Arc<rbitcoin_net::MempoolHub>,
     park_id: u64,
     ping_id: u64,
     tail_extra: Option<rbitcoin_net::MempoolAnnounce>,
-    mutate: impl FnOnce(&rbitcoin_net::MempoolHub),
+    mutate: impl FnOnce(&Arc<rbitcoin_net::MempoolHub>),
 ) -> Vec<Value> {
     use rbitcoin_net::MempoolAnnounce;
     use rbitcoin_query::ApiSurface;
@@ -1629,7 +1629,7 @@ async fn electrum_tip_restatuses_spent_and_freed_outpoints_on() {
     for tx in &silent {
         mp.insert_relay_maps(tx.compute_txid(), tx.compute_wtxid(), 0, 0);
     }
-    mp.restore_replaced(&silent);
+    mp.restore_replaced_async(silent.to_vec()).await;
 
     let confirmed = spend(coin(1), 1);
     let confirmed_txid = confirmed.compute_txid().to_string();
