@@ -68,7 +68,10 @@ jobs:
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
       - name: Cargo.lock matches the manifests
-        run: cargo metadata --locked --format-version 1 > /dev/null
+        run: |
+          cargo metadata --locked --format-version 1 > /dev/null
+          cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 > /dev/null
+          cargo metadata --manifest-path script-oracle/Cargo.toml --locked --format-version 1 > /dev/null
       # Not in taiki-e TOOLS.md; install-action falls back to cargo-binstall
       # (GitHub Release prebuilt). Do not cargo install.
       - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
@@ -123,6 +126,10 @@ jobs:
           tool: cargo-deny@0.20.2
       - name: cargo deny check
         run: cargo deny check
+      - name: nested lockfile advisories
+        run: |
+          cargo deny --manifest-path fuzz/Cargo.toml check advisories
+          cargo deny --manifest-path script-oracle/Cargo.toml check advisories
       - name: contract-assert self-test
         run: ./scripts/contract-assert.test.sh
       - name: lightning script contracts
