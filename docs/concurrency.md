@@ -284,15 +284,14 @@ cap stays there while block decode still occupies that pool. A private pool
 would be a second pool. RPC can delay a reconstruct until one replacement
 lane exists.
 
-**Fixed.** Each failed async `try_send` on a full tip-accept queue
-increments `FULL_QUEUE_SPINS`, then the sender parks on `Notify`. A yield
-loop keeps moving that counter. `full_lane_parks_instead_of_spinning`
-requires the count to settle in the single digits and stay there for
-40ms. `notify_one` stores one permit when no waiter is registered, so
-each sender that already saw a full queue tries again before it sleeps,
-and a successful async enqueue wakes one more waiter.
-`two_full_senders_both_enqueue` holds the lane inside a job with two
-free slots and requires both senders to enqueue.
+**Fixed.** Each failed async `try_enqueue` on a full `TipAcceptLane`
+increments the lane's `full_queue_spins()` counter (under `feature = "testutil"`),
+then the sender parks on `has_space_async` (`Notify::notified()` enabled before
+`try_enqueue`). When the worker pops a job while holding the queue lock, it
+calls `has_space_async.notify_waiters()`, so every parked sender wakes with no
+lost permit. `full_lane_parks_instead_of_spinning` verifies the spin count stays
+at 1 across 20ms, and `two_full_senders_both_enqueue` holds a lane inside a job
+with two free slots and requires both senders to enqueue.
 
 **Deferred.** Stack hubs that are not in an `Arc` still use the sync
 wait. The node uses `ChainHub::into_arc`.

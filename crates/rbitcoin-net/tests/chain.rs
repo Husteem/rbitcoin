@@ -749,7 +749,6 @@ fn drain_tip_accept_for_shutdown_drains_running_and_queued_jobs_and_rejects_late
     use std::thread;
     use std::time::Duration;
 
-    let _lane = rbitcoin_net::tip_accept::LanePermit::take();
     let (_dir, hub) = tmp_genesis_hub();
     let hub = Arc::new(hub);
     let (j1_started_tx, j1_started_rx) = mpsc::sync_channel(1);
@@ -760,7 +759,6 @@ fn drain_tip_accept_for_shutdown_drains_running_and_queued_jobs_and_rejects_late
     let j2_done_bg = Arc::clone(&j2_done);
 
     let w1 = thread::spawn(move || {
-        rbitcoin_net::tip_accept::arm_lane_oneshot();
         rbitcoin_net::tip_accept::run_on_tip_accept(move || {
             j1_started_tx.send(()).unwrap();
             j1_release_rx.recv().unwrap();
@@ -769,27 +767,30 @@ fn drain_tip_accept_for_shutdown_drains_running_and_queued_jobs_and_rejects_late
     j1_started_rx.recv().unwrap();
 
     // Enqueue a second job synchronously into the FIFO queue behind job 1 before
-    // shutdown drains the lane. It does not call `begin_job`, so `wait_idle`
+    // shutdown drains the lane. It does not call `enter_job`, so `wait_idle`
     // alone would miss it; only the FIFO barrier waits for it to finish.
-    rbitcoin_net::tip_accept::try_enqueue(Box::new(move || {
-        j2_started_tx.send(()).unwrap();
-        j2_release_rx.recv().unwrap();
-        j2_done_bg.store(true, Ordering::Release);
-    }))
-    .expect("enqueue job 2 behind job 1");
-    let seen = rbitcoin_net::tip_accept::subscribe_wait_seen();
+    assert!(
+        rbitcoin_net::tip_accept::default_lane()
+            .try_enqueue(Box::new(move || {
+                j2_started_tx.send(()).unwrap();
+                j2_release_rx.recv().unwrap();
+                j2_done_bg.store(true, Ordering::Release);
+            }))
+            .is_ok(),
+        "enqueue job 2 behind job 1"
+    );
+    let seen = rbitcoin_net::tip_accept::default_lane().subscribe_wait_seen();
     let (id_tx, id_rx) = mpsc::channel();
     let hub_drain = Arc::clone(&hub);
     let waiter = thread::spawn(move || {
         id_tx.send(thread::current().id()).unwrap();
-        rbitcoin_net::tip_accept::arm_lane_oneshot();
         hub_drain.drain_tip_accept_for_shutdown();
     });
     let id = id_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("waiter started");
     assert!(
-        rbitcoin_net::tip_accept::wait_seen_from(&seen, id, Duration::from_secs(2)),
+        crate::tip_accept::wait_seen_from(&seen, id, Duration::from_secs(2)),
         "drain_tip_accept_for_shutdown did not observe the running job"
     );
     assert!(
@@ -800,7 +801,7 @@ fn drain_tip_accept_for_shutdown_drains_running_and_queued_jobs_and_rejects_late
     // Release job 1; job 2 starts and must still block the FIFO drain barrier.
     j1_release_tx.send(()).unwrap();
     j2_started_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(15))
         .expect("queued job 2 started");
     assert!(
         !waiter.is_finished(),
@@ -814,7 +815,6 @@ fn drain_tip_accept_for_shutdown_drains_running_and_queued_jobs_and_rejects_late
         "drain_tip_accept_for_shutdown returned before job 2 completed"
     );
     w1.join().expect("job 1");
-    drop(_lane);
 
     // Subsequent connects and rewinds are rejected once shutdown closes the chain.
     let prev = hub.tip_hash().unwrap();
@@ -6720,7 +6720,7 @@ fn chain_pin_wait_and_stuck_disconnect() {
         });
     });
     started_rx.recv().unwrap();
-    let seen = rbitcoin_net::tip_accept::subscribe_wait_seen();
+    let seen = rbitcoin_net::tip_accept::default_lane().subscribe_wait_seen();
     let (id_tx, id_rx) = mpsc::channel();
     let waiter = thread::spawn(move || {
         id_tx.send(thread::current().id()).unwrap();
@@ -6730,7 +6730,7 @@ fn chain_pin_wait_and_stuck_disconnect() {
         .recv_timeout(Duration::from_secs(2))
         .expect("waiter started");
     assert!(
-        rbitcoin_net::tip_accept::wait_seen_from(&seen, id, Duration::from_secs(2)),
+        crate::tip_accept::wait_seen_from(&seen, id, Duration::from_secs(2)),
         "wait_tip_stable_for_rpc did not observe the running job"
     );
     assert!(

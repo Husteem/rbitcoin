@@ -3,7 +3,6 @@ crates/rbitcoin-esplora/src/internal.rs	1
 crates/rbitcoin-ibd/src/ibd/mod.rs	4
 crates/rbitcoin-ibd/src/ibd/reorg.rs	2
 crates/rbitcoin-net/src/chain.rs	1
-crates/rbitcoin-net/src/tip_accept.rs	2
 crates/rbitcoin-query/src/catchup.rs	2
 crates/rbitcoin-query/src/chain_view.rs	1
 crates/rbitcoin-query/src/connect.rs	1
