@@ -20,12 +20,10 @@ rbitcoin-log = { workspace = true }
 tokio = { workspace = true }
 bitcoin = { workspace = true }
 arc-swap = { workspace = true }
-# Attribute only. cargo-mutants reads it; it does not change compiled code.
-mutants = { version = "0.0.4", optional = true }
 
 [features]
 # Nightly cargo-mutants only. Off for the node build.
-mutants = ["dep:mutants"]
+mutants = []
 # Skip file flushes in `suite` (`cargo test --workspace --features
 # skip-flushes`, TESTING.md).
 skip-flushes = []

@@ -32,7 +32,6 @@ write-probe = []
 testutil = []
 
 [dev-dependencies]
-bitcoin_hashes = { workspace = true }
 rbitcoin-store = { path = ".", features = ["testutil"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
