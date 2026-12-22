@@ -14,7 +14,7 @@ doctest = false
 
 [features]
 # Nightly cargo-mutants only. Off for the node build.
-mutants = ["dep:mutants"]
+mutants = []
 # Skip file flushes in `suite` (`cargo test --workspace --features
 # skip-flushes`, TESTING.md).
 skip-flushes = []
@@ -32,24 +32,21 @@ rbitcoin-net = { workspace = true }
 rbitcoin-rpc = { workspace = true }
 rbitcoin-consensus = { workspace = true }
 bitcoin = { workspace = true }
-# Attribute only. cargo-mutants reads it; it does not change compiled code.
-mutants = { version = "0.0.4", optional = true }
 axum = { workspace = true }
 hyper = { version = "1" }
-tower = { workspace = true }
 tower-http = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-http = "1"
 rbitcoin-consensus = { workspace = true, features = ["testutil"] }
 rbitcoin-esplora = { path = ".", features = ["testutil"] }
 rbitcoin-net = { workspace = true, features = ["testutil"] }
 rbitcoin-query = { workspace = true, features = ["testutil"] }
 rbitcoin-store = { workspace = true, features = ["testutil"] }
 tokio = { workspace = true, features = ["test-util"] }
+tower = { workspace = true, features = ["util"] }
 
 [[test]]
 name = "suite"
