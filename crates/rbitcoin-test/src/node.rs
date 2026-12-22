@@ -40,15 +40,16 @@ fn clear_run_dir(datadir: &Path) {
 
 /// Spawn `run_p2p` on a blocking worker thread inside a [`rbitcoin_net::BlockingRegion`].
 pub fn spawn_run_p2p(cfg: NodeConfig) -> JoinHandle<Result<(), NodeError>> {
+    clear_run_dir(cfg.datadir.path());
     tokio::task::spawn_blocking(move || {
         let _block = rbitcoin_net::BlockingRegion::enter();
-        clear_run_dir(cfg.datadir.path());
         tokio::runtime::Handle::current().block_on(rbitcoin_node::run_p2p(cfg))
     })
 }
 
 /// Like [`spawn_run_p2p`], also capturing process log lines for the run.
 pub fn spawn_run_p2p_logs(cfg: NodeConfig) -> JoinHandle<(Result<(), NodeError>, RunLogs)> {
+    clear_run_dir(cfg.datadir.path());
     tokio::task::spawn_blocking(move || {
         struct LogGuard;
         impl Drop for LogGuard {
@@ -58,7 +59,6 @@ pub fn spawn_run_p2p_logs(cfg: NodeConfig) -> JoinHandle<(Result<(), NodeError>,
             }
         }
         let _block = rbitcoin_net::BlockingRegion::enter();
-        clear_run_dir(cfg.datadir.path());
         rbitcoin_log::capture_logs(true);
         let _guard = LogGuard;
         let out = tokio::runtime::Handle::current().block_on(rbitcoin_node::run_p2p(cfg));
