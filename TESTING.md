@@ -212,12 +212,12 @@ cargo test --workspace
 ```
 
 On Windows and macOS, every PR runs `./scripts/ci-os-smoke.sh` (store
-IO/RAM/mmap fuse, a few-block query confirm, `--smoke`). macOS also runs the
-optional `macos-test` job:
+IO/RAM/mmap fuse, a few-block query confirm, `--smoke`). The required
+`macos` job then points `TMPDIR` at a ram disk and runs
 `cargo test --workspace --exclude rbitcoin-bench --features skip-flushes`
-(see Skip flushes below). See CONTRIBUTING (What works on each OS). No
-`libbitcoinconsensus` in the graph: `cargo tree -i bitcoinconsensus` must fail
-to resolve.
+on the same runner (see Skip flushes below). See CONTRIBUTING (What works on
+each OS). No `libbitcoinconsensus` in the graph: `cargo tree -i
+bitcoinconsensus` must fail to resolve.
 
 ### Artifact silos (do not mix)
 
@@ -287,7 +287,7 @@ The `test` job runs on a 1 GiB tmpfs with `REQUIRED` set, so a test that needs m
 The same wrapper sets the child's address space to `RBTC_TEST_AS_MB` (6144, 6 GiB) so a mutant that allocates without bound dies in the test process.
 `RBTC_TEST_AS_MB=0` leaves the caller's limit.
 
-`windows` and the required `macos` smoke job stay on real disk.
+`windows` and the required `macos` smoke step stay on real disk.
 Local opt-in: export the same variable with an absolute path.
 Keep default-tier fixtures small: on tmpfs, test bytes are RAM.
 
@@ -306,10 +306,11 @@ To see what moved, compare medians of a few runs per side: `gh run download <run
 The times are wall per test while four run at once, under coverage instrumentation, and move with the runner's CPU model (the job logs it).
 Self-test: `./scripts/test-times.test.sh` (in `qc`).
 
-`macos-test` points `TMPDIR` at a ram disk
+The required `macos` job points `TMPDIR` at a ram disk
 ([`scripts/macos-test-ramdisk.sh`](scripts/macos-test-ramdisk.sh)) before
-the suite. Store tests still flush. `F_FULLFSYNC` on that disk returns
-instead of waiting on the machine's drive, which is the same idea as tmpfs.
+the workspace suite. The smoke step stays on real disk. Store tests still
+flush. `F_FULLFSYNC` on that disk returns instead of waiting on the
+machine's drive, which is the same idea as tmpfs.
 
 **Skip flushes (opt-in):** every `sync_all` / `sync_data` goes through `rbitcoin_store::durability`.
 On macOS a flush is `F_FULLFSYNC`, which waits on the whole drive.
@@ -318,7 +319,7 @@ So suites that run many stores at once queue behind each other and miss their wa
 `cargo test --workspace --features skip-flushes` turns flushes off before any test runs in the query, net, rpc, ibd, `rbitcoin-test`, electrum, esplora, sv2, and node suites (`-p <crate> --features skip-flushes` for one).
 On one Mac the first five took 1962 s with 24 failures, and 272 s with one failure that does not involve flushes.
 
-In the `macos-test` job, electrum, esplora, and sv2 took 17–42 s, 18–37 s, and 16–18 s with flushes, against about 3 s each on Linux.
+In the `macos` job's workspace suite, electrum, esplora, and sv2 took 17–42 s, 18–37 s, and 16–18 s with flushes, against about 3 s each on Linux.
 Node's `restart_seals_a_pruned_tweak_gap_before_the_prune_height_advances` (290 connects) took 19.6 s against 0.6 s.
 
 A suite opts in with `skip-flushes = []` in its `Cargo.toml` and `rbitcoin_store::skip_flushes_before_main!();` at the top of `tests/suite.rs`.
@@ -333,7 +334,7 @@ A test that needs a real flush belongs in a suite that does not call the macro, 
 The `skip-flushes-call` and `skip-flushes-macro` ast-grep rules refuse the switch anywhere else.
 CI's `pread-release` job runs each suite's switch test with the flag.
 
-The `macos-test` job runs the whole workspace with the flag, but only the nine suites above skip flushes.
+The `macos` workspace suite runs the whole workspace with the flag, but only the nine suites above skip flushes.
 The rest, such as store and mempool, still flush.
 The workspace `cargo test` step in the required `test` job and `ci-os-smoke.sh` do not pass the flag, so every suite they run flushes.
 
