@@ -1399,7 +1399,7 @@ fn confirm_survives_partial_class_c_without_tip_advance() {
     q.store()
         .strong_tx
         .set_strong_range(
-            &rbitcoin_store::ClassCWrite::for_test(),
+            &rbitcoin_store::ClassCWrite::new(),
             first,
             tx_fks.len() as u32,
             header_fk,
@@ -1448,7 +1448,7 @@ fn confirm_survives_partial_class_c_without_tip_advance() {
     q.store()
         .strong_tx
         .set_strong_range(
-            &rbitcoin_store::ClassCWrite::for_test(),
+            &rbitcoin_store::ClassCWrite::new(),
             fks2[0],
             fks2.len() as u32,
             hfk2,
@@ -1647,7 +1647,7 @@ fn pin_plan_none_stamp_of_archived_spend(
     let n = fks.len() as u32;
     q.store()
         .header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), hfk, fks[0], n + 1)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), hfk, fks[0], n + 1)
         .unwrap();
     match confirm_wire_lookup_stamp(q, params, ms, &items, None) {
         Err(rbitcoin_query::ConfirmError::Store(StoreError::Corrupt(m))) => {
@@ -1658,7 +1658,7 @@ fn pin_plan_none_stamp_of_archived_spend(
     }
     q.store()
         .header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), hfk, fks[0], n)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), hfk, fks[0], n)
         .unwrap();
 }
 

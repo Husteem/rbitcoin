@@ -1154,7 +1154,7 @@ fn stamp_uses_inflight_across_unconfirmed_and_torn_fence() {
     q.store()
         .confirmed
         .set(
-            &rbitcoin_store::ClassCWrite::for_test(),
+            &rbitcoin_store::ClassCWrite::new(),
             Height(1),
             rbitcoin_primitives::Fk(2),
         )
@@ -1171,7 +1171,7 @@ fn stamp_uses_inflight_across_unconfirmed_and_torn_fence() {
     assert!(log.get_create_fk(&txid2).is_some());
     q.store()
         .confirmed
-        .disconnect_tip(&rbitcoin_store::ClassCWrite::for_test(), Height(1))
+        .disconnect_tip(&rbitcoin_store::ClassCWrite::new(), Height(1))
         .unwrap();
     assert_eq!(q.tip_height(), Some(Height(0)));
     assert_inflight_stamps_parent(&q, &params, &genesis, txid2, fk, &log);

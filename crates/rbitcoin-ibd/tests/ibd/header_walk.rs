@@ -168,7 +168,7 @@ fn walk_sums_saturate_past_a_zero_target_confirmed_header() {
         .store()
         .confirmed
         .set(
-            &rbitcoin_store::ClassCWrite::for_test(),
+            &rbitcoin_store::ClassCWrite::new(),
             rbitcoin_primitives::Height(2),
             bad_fk,
         )

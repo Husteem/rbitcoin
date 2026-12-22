@@ -93,7 +93,7 @@ fn past_1024_rewind_caps_for_proved_unproved_and_floor_boundary() {
         .store()
         .confirmed
         .set(
-            &rbitcoin_store::ClassCWrite::for_test(),
+            &rbitcoin_store::ClassCWrite::new(),
             rbitcoin_primitives::Height(1),
             rbitcoin_primitives::Fk(9_000),
         )

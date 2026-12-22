@@ -1449,7 +1449,7 @@ fn seed_structural_parent(
         Vec::new(),
     );
     bp.set_spent_range_only(fks[0], loc[0].spent);
-    let w = rbitcoin_store::ClassCWrite::for_test();
+    let w = rbitcoin_store::ClassCWrite::new();
     q.store()
         .header_txs
         .put_range(&w, Fk(100), fks[0], 1)
@@ -3028,7 +3028,7 @@ fn assert_annotate_pending_spends_requires_active_header_txs(
     let hfk2 = q
         .ensure_header(&hdr2)
         .expect("insert header without header_txs");
-    let write = ClassCWrite::for_test();
+    let write = ClassCWrite::new();
     q.store()
         .confirmed
         .set_many(&write, &[(Height(2), hfk2)])

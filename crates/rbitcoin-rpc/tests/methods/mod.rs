@@ -2109,7 +2109,7 @@ fn getblock_mid_reorg_and_header_parent_preservation() {
         ctx.query
             .store()
             .confirmed
-            .set(&rbitcoin_store::ClassCWrite::for_test(), height, other_fk)
+            .set(&rbitcoin_store::ClassCWrite::new(), height, other_fk)
             .unwrap();
         let spend_txid = hash_hex_display(&spend.compute_txid().to_byte_array());
         for verbosity in [1, 3] {
@@ -2149,7 +2149,7 @@ fn getblock_mid_reorg_and_header_parent_preservation() {
             .store()
             .confirmed
             .set(
-                &rbitcoin_store::ClassCWrite::for_test(),
+                &rbitcoin_store::ClassCWrite::new(),
                 Height(height.0 - 1),
                 other_fk,
             )
@@ -2198,7 +2198,7 @@ fn getblock_tip_reorg_and_read_error_neighborhood() {
     ctx.query
         .store()
         .confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(2), foreign)
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(2), foreign)
         .unwrap();
     for verbosity in [1, 2] {
         let blk = rpc_ok(&ctx, "getblock", vec![h1.clone(), json!(verbosity)]);
@@ -2577,7 +2577,7 @@ fn corrupt_header_chainwork_saturates() {
     ctx.query
         .store()
         .confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(2), bad_fk)
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(2), bad_fk)
         .unwrap();
     hub.test_clear_chain_work_prefix();
     let start = mined[0].as_str().unwrap();
@@ -2953,7 +2953,7 @@ fn disconnected_tx_gettxout_and_verbose_getrawtransaction() {
         ctx.query
             .store()
             .confirmed
-            .disconnect_tip(&rbitcoin_store::ClassCWrite::for_test(), height)
+            .disconnect_tip(&rbitcoin_store::ClassCWrite::new(), height)
             .unwrap();
         let mid = dispatch(
             &ctx,
@@ -2973,7 +2973,7 @@ fn disconnected_tx_gettxout_and_verbose_getrawtransaction() {
         ctx.query
             .store()
             .confirmed
-            .set(&rbitcoin_store::ClassCWrite::for_test(), height, other_fk)
+            .set(&rbitcoin_store::ClassCWrite::new(), height, other_fk)
             .unwrap();
         let replaced = dispatch(
             &ctx,

@@ -92,6 +92,15 @@ jobs:
         run: ./scripts/page-write-ratchet.test.sh
       - name: page-write ratchet
         run: ./scripts/page-write-ratchet.sh
+      - name: for-test ratchet self-test
+        run: ./scripts/for-test-ratchet.test.sh
+      - name: for-test ratchet
+        run: ./scripts/for-test-ratchet.sh
+      - name: pr-test-budget self-test
+        run: ./scripts/pr-test-budget.test.sh
+      - name: pr-test-budget
+        if: github.event_name == 'pull_request'
+        run: ./scripts/pr-test-budget.sh --base HEAD^1 --summary "$GITHUB_STEP_SUMMARY"
       - name: src test modules self-test
         run: ./scripts/src-test-modules.test.sh
       - name: src test modules
@@ -261,7 +270,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: >-
           python3 scripts/test-times.py summarize "${{ runner.temp }}/test-times"
-          --tsv test-times.tsv --summary "$GITHUB_STEP_SUMMARY"
+          --tsv test-times.tsv --summary "$GITHUB_STEP_SUMMARY" --warn-over 2.0
       # Kept 90 days so `scripts/test-times.py diff` can compare master runs.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}

@@ -36,7 +36,7 @@ fn bip68_height_zero_time_lock_uses_the_median() {
         .store()
         .confirmed
         .set(
-            &rbitcoin_store::ClassCWrite::for_test(),
+            &rbitcoin_store::ClassCWrite::new(),
             rbitcoin_primitives::Height(0),
             header_fk,
         )

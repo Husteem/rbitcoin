@@ -715,7 +715,7 @@ fn sealed_chain_with_tip_block_hole(s: &rbitcoin_store::Store) {
     use rbitcoin_primitives::{Fk, Height};
     use rbitcoin_store::header_table::{block_header_hash, HeaderRecord};
 
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     let mut parent = [0u8; 32];
     let mut prev = Fk::NULL;
     for h in 0..20u32 {

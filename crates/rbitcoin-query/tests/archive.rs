@@ -313,7 +313,7 @@ fn check_plan_from_overlap_and_header_plan_gc() {
         q_gc.confirm_parent_cache().get_header_plan(1).is_some(),
         "store tip below the plan — do not GC height 1"
     );
-    let w = rbitcoin_store::ClassCWrite::for_test();
+    let w = rbitcoin_store::ClassCWrite::new();
     q_gc.store()
         .confirmed
         .set(&w, rbitcoin_primitives::Height(0), Fk(1))
@@ -1016,7 +1016,7 @@ fn check_pruned_wire_seqsigwit_and_refuse_empty_ins() {
             ..rbitcoin_store::HeaderRecord::default()
         })
         .unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     q.store().confirmed.set(&write, Height(0), hfk).unwrap();
     q.store().confirmed.set(&write, Height(1), hfk).unwrap();
     q.note_seqsigwit_ram_for_confirmed(Height(1), &fks)

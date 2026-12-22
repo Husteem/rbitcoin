@@ -40,7 +40,7 @@ fn eight_notes_do_not_publish_and_checkpoint_keeps_the_snapshot() {
         .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
         .collect();
     s.confirmed
-        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &pairs)
+        .set_many(&rbitcoin_store::ClassCWrite::new(), &pairs)
         .unwrap();
     for _ in 0..8 {
         s.note_spend_snapshot(4);
@@ -80,7 +80,7 @@ fn clamp_drops_a_stale_height() {
     let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
     s.confirmed
         .set(
-            &rbitcoin_store::ClassCWrite::for_test(),
+            &rbitcoin_store::ClassCWrite::new(),
             rbitcoin_primitives::Height(0),
             rbitcoin_primitives::Fk(1),
         )
@@ -128,7 +128,7 @@ fn clamp_lowers_the_marker_and_leaves_the_delta_commit() {
     for h in 0..=4u32 {
         s.confirmed
             .set(
-                &rbitcoin_store::ClassCWrite::for_test(),
+                &rbitcoin_store::ClassCWrite::new(),
                 Height(h),
                 Fk(u64::from(h) + 1),
             )
@@ -142,7 +142,7 @@ fn clamp_lowers_the_marker_and_leaves_the_delta_commit() {
     assert!(commit.is_file(), "the checkpoint must leave a commit file");
     for h in (1..=4u32).rev() {
         s.confirmed
-            .disconnect_tip(&rbitcoin_store::ClassCWrite::for_test(), Height(h))
+            .disconnect_tip(&rbitcoin_store::ClassCWrite::new(), Height(h))
             .unwrap();
     }
     assert_eq!(s.tip_height().map(|h| h.0), Some(0));
@@ -169,7 +169,7 @@ fn stale_snapshot_note_after_disconnect_stays_at_the_tip() {
     for h in 0..=7u32 {
         s.confirmed
             .set(
-                &rbitcoin_store::ClassCWrite::for_test(),
+                &rbitcoin_store::ClassCWrite::new(),
                 rbitcoin_primitives::Height(h),
                 rbitcoin_primitives::Fk(u64::from(h) + 1),
             )
@@ -180,7 +180,7 @@ fn stale_snapshot_note_after_disconnect_stays_at_the_tip() {
     for h in (5..=7u32).rev() {
         s.confirmed
             .disconnect_tip(
-                &rbitcoin_store::ClassCWrite::for_test(),
+                &rbitcoin_store::ClassCWrite::new(),
                 rbitcoin_primitives::Height(h),
             )
             .unwrap();
@@ -207,7 +207,7 @@ fn checkpoint_stops_below_a_pending_annotate() {
         .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
         .collect();
     s.confirmed
-        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &pairs)
+        .set_many(&rbitcoin_store::ClassCWrite::new(), &pairs)
         .unwrap();
     s.note_spend_snapshot(7);
     s.note_spend_annotate_pending(5);
@@ -242,7 +242,7 @@ fn empty_checkpoint_does_not_seal_a_pending_height() {
         .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
         .collect();
     s.confirmed
-        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &pairs)
+        .set_many(&rbitcoin_store::ClassCWrite::new(), &pairs)
         .unwrap();
     s.note_open_spend_slots(&[(16, [1, 0, 0, 0, 0, 0, 0, 1])])
         .unwrap();
@@ -252,7 +252,7 @@ fn empty_checkpoint_does_not_seal_a_pending_height() {
         .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
         .collect();
     s.confirmed
-        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &more)
+        .set_many(&rbitcoin_store::ClassCWrite::new(), &more)
         .unwrap();
     s.note_spend_annotate_pending(6);
     s.checkpoint_spend_through(7).unwrap();
@@ -279,7 +279,7 @@ fn a_checkpoint_through_a_height_does_not_seal_the_later_tip() {
         .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
         .collect();
     s.confirmed
-        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &pairs)
+        .set_many(&rbitcoin_store::ClassCWrite::new(), &pairs)
         .unwrap();
     s.note_open_spend_slots(&[(16, [1, 0, 0, 0, 0, 0, 0, 1])])
         .unwrap();
@@ -288,7 +288,7 @@ fn a_checkpoint_through_a_height_does_not_seal_the_later_tip() {
         .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
         .collect();
     s.confirmed
-        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &later)
+        .set_many(&rbitcoin_store::ClassCWrite::new(), &later)
         .unwrap();
     s.checkpoint_spend_through(5).unwrap();
     assert_eq!(
@@ -312,7 +312,7 @@ fn a_lagging_snapshot_seals_open_notes_at_the_chain_tip() {
         .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
         .collect();
     s.confirmed
-        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &pairs)
+        .set_many(&rbitcoin_store::ClassCWrite::new(), &pairs)
         .unwrap();
     s.note_open_spend_slots(&[(16, [1, 0, 0, 0, 0, 0, 0, 1])])
         .unwrap();
@@ -321,7 +321,7 @@ fn a_lagging_snapshot_seals_open_notes_at_the_chain_tip() {
         .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
         .collect();
     s.confirmed
-        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &later)
+        .set_many(&rbitcoin_store::ClassCWrite::new(), &later)
         .unwrap();
     s.note_open_spend_slots(&[(24, [2, 0, 0, 0, 0, 0, 0, 1])])
         .unwrap();
@@ -348,7 +348,7 @@ fn open_notes_are_not_sealed_below_a_pending_height() {
         .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
         .collect();
     s.confirmed
-        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &pairs)
+        .set_many(&rbitcoin_store::ClassCWrite::new(), &pairs)
         .unwrap();
     s.note_open_spend_slots(&[(16, [1, 0, 0, 0, 0, 0, 0, 1])])
         .unwrap();
@@ -375,7 +375,7 @@ fn freeze_reads_a_pending_annotate_noted_as_it_starts() {
         .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
         .collect();
     s.confirmed
-        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &pairs)
+        .set_many(&rbitcoin_store::ClassCWrite::new(), &pairs)
         .unwrap();
     s.note_open_spend_slots(&[(16, [1, 0, 0, 0, 0, 0, 0, 1])])
         .unwrap();
@@ -385,7 +385,7 @@ fn freeze_reads_a_pending_annotate_noted_as_it_starts() {
         .map(|h| (rbitcoin_primitives::Height(h), rbitcoin_primitives::Fk(1)))
         .collect();
     s.confirmed
-        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &more)
+        .set_many(&rbitcoin_store::ClassCWrite::new(), &more)
         .unwrap();
     rbitcoin_store::store::note_pending_at_next_spend_freeze(6);
     s.checkpoint_spend_through(7).unwrap();
@@ -413,7 +413,7 @@ fn clean_replay_does_not_publish_the_marker_before_the_barrier() {
     let s = rbitcoin_store::Store::create_tiny(&dir).unwrap();
     s.confirmed
         .set(
-            &rbitcoin_store::ClassCWrite::for_test(),
+            &rbitcoin_store::ClassCWrite::new(),
             rbitcoin_primitives::Height(0),
             rbitcoin_primitives::Fk(1),
         )
