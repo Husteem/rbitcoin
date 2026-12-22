@@ -625,7 +625,6 @@ async fn control_gate_holds_a_new_connection_until_release() {
 async fn uploaded_watch_returns_only_after_the_subscription_drops() {
     use rbitcoin_node::tor_control::{hmac_sha256, SAFECOOKIE_CLIENT_KEY, SAFECOOKIE_SERVER_KEY};
     use tokio::io::{AsyncBufReadExt, BufReader};
-    use tokio::net::TcpListener;
 
     let dir = TempDir::new().unwrap();
     let cookie_path = dir.path().join("cookie");
