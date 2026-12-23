@@ -327,7 +327,10 @@ So suites that run many stores at once queue behind each other and miss their wa
 `cargo test --workspace --features skip-flushes` turns flushes off before any test runs in the query, net, rpc, ibd, `rbitcoin-test`, electrum, esplora, sv2, and node suites (`-p <crate> --features skip-flushes` for one).
 On one Mac the first five took 1962 s with 24 failures, and 272 s with one failure that does not involve flushes.
 
-In the `macos` job's workspace suite, electrum, esplora, and sv2 took 17–42 s, 18–37 s, and 16–18 s with flushes, against about 3 s each on Linux.
+The `macos` job needs the flag even on its ram disk.
+In December 2026 its workspace `cargo test` step took 234 s with the flag (one run) and 580 s and 577 s without it (two runs, no failures).
+The extra time was spread over the suites: net, query, `rbitcoin-test`, esplora, ibd, and electrum each took 20 s to 85 s longer.
+On the runner's real disk, before the ram disk, electrum, esplora, and sv2 took 17–42 s, 18–37 s, and 16–18 s with flushes, against about 3 s each on Linux.
 Node's `restart_seals_a_pruned_tweak_gap_before_the_prune_height_advances` (290 connects) took 19.6 s against 0.6 s.
 
 A suite opts in with `skip-flushes = []` in its `Cargo.toml` and `rbitcoin_store::skip_flushes_before_main!();` at the top of `tests/suite.rs`.
