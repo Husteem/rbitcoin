@@ -2,7 +2,7 @@ use rbitcoin_node::process_main;
 use std::process::ExitCode;
 
 #[global_allocator]
-static GLOBAL: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[doc(hidden)]
 pub fn main() -> ExitCode {

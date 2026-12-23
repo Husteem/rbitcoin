@@ -26,7 +26,6 @@ pkgs.mkShell {
     cargo-llvm-cov
     ast-grep
     pkg-config
-    cmake
     # used in coverage.sh
     python3
   ];
