@@ -407,7 +407,7 @@ See [`mempool-fee-estimation.md`](./mempool-fee-estimation.md).
 
 Core `GetNetworkHashPS`: `chainwork(end) − chainwork(start)` over `(maxTime − minTime)` in the lookup window. Default `nblocks` 120. `nblocks` `-1` uses `height % difficulty_adjustment_interval + 1`, or every block when that interval is 0 (a custom signet with a block time over two weeks). A window longer than the chain is capped to `height`. `height` `-1` (the default) is the tip. Genesis / zero dt → `0.0`.
 
-As in Core, `nblocks` 0 or below `-1` is `-8` `Invalid nblocks. Must be a positive number or -1.`, and a `height` below `-1` or past the tip is `-8` `Block does not exist at specified height`. A number that is not an `int` is `-1` `JSON integer out of range`, and another JSON type is `-3` `Wrong type passed`.
+As in Core, `nblocks` 0 or below `-1` is `-8` `Invalid nblocks. Must be a positive number or -1.`, and a `height` below `-1` or past the tip is `-8` `Block does not exist at specified height`. A number that is not an `int` is `-1` `JSON integer out of range`, and another JSON type is `-3` `Wrong type passed`; null or omitted is the default.
 
 ### `generatetoaddress` / `generatetodescriptor` / `generateblock` / `generate`
 
@@ -423,7 +423,7 @@ A nonempty pool before maintenance returns `-10`. `-blocksonly` returns a perman
 
 `-blockmintxfee` skips whole chunks under the floor (Core chunk feerate). `rules` must include `segwit`, `signet` on signet, and `consensuscleanup` on testnet5 (`-8` `Support for 'consensuscleanup' rule requires explicit client support`: BIP 54 changes the coinbase a miner must build). A rule that is not a string is `-3`.
 
-A `template_request` that is not an object is `-3` `Wrong type passed`, whatever the pool state. A proposal needs no rules. One without string `data` is `-3`. A mode other than `template` or `proposal` is `-8` `Invalid mode`.
+A `template_request` that is not an object is `-3` `Wrong type passed`, whatever the pool state; null counts as omitted. A proposal needs no rules. One without string `data` is `-3`. A mode other than `template` or `proposal` is `-8` `Invalid mode`.
 
 The template has Core's `rules` (`csv`, `!segwit` and `taproot` once segwit is active, `!signet`, `!consensuscleanup` on testnet5, `testdummy` once active), `vbavailable`, `vbrequired` `0`, `coinbaseaux` `{}`, and `signet_challenge` on signet. Before segwit it has the legacy sigop and size limits and no `weightlimit`. `default_witness_commitment` is always present, as in Core 32.
 
