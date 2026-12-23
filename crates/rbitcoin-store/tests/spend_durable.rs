@@ -439,7 +439,7 @@ fn clean_replay_does_not_publish_the_marker_before_the_barrier() {
 
     let spent = s.txs.spent.body.io_handle();
     rbitcoin_store::io_handle::arm_fail_sync(spent, 1);
-    let arm = SyncArm(spent);
+    let arm = rbitcoin_store::io_handle::FaultGuard::handle(spent);
     let err = s.sync_spend_durable(0).unwrap_err();
     assert_eq!(
         std::fs::read(&marker).unwrap(),
@@ -450,7 +450,7 @@ fn clean_replay_does_not_publish_the_marker_before_the_barrier() {
 
     let spenders = s.spenders.body.io_handle();
     rbitcoin_store::io_handle::arm_fail_sync(spenders, 1);
-    let arm = SyncArm(spenders);
+    let arm = rbitcoin_store::io_handle::FaultGuard::handle(spenders);
     let err = s.sync_spend_durable(0).unwrap_err();
     assert_eq!(
         std::fs::read(&marker).unwrap(),
@@ -462,14 +462,6 @@ fn clean_replay_does_not_publish_the_marker_before_the_barrier() {
     // The failed Class A sync latched: a retry that succeeds proves nothing.
     assert!(s.sync_spend_durable(0).is_err());
     assert_eq!(std::fs::read(&marker).unwrap(), before);
-}
-
-struct SyncArm(rbitcoin_store::io_handle::IoHandle);
-
-impl Drop for SyncArm {
-    fn drop(&mut self) {
-        rbitcoin_store::io_handle::disarm_sync(self.0);
-    }
 }
 
 /// A replacement notes the same height after the write that is about to

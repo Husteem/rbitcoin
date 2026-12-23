@@ -637,7 +637,7 @@ fn trim_of_a_grown_body_reads_at_most_one_record() {
     let off = end - 35;
     rbitcoin_store::io_handle::arm_fail_pread_len((grown - off) as usize, 1);
     let trimmed = t.trim_last_record(2);
-    rbitcoin_store::io_handle::disarm_fail_pread_len();
+    rbitcoin_store::io_handle::disarm_thread();
     assert_eq!(trimmed.unwrap(), TrimLast::Cut);
     assert_eq!(t.body_logical_len(), end);
     assert!(t.get_block(Height(1), 2).unwrap().is_some());

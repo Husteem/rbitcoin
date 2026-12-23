@@ -464,7 +464,7 @@ fn seal_syncs_the_directory_after_the_fuse_exists() {
         let expected_dir = head_root(&dir);
         rbitcoin_store::io_handle::arm_fail_dir_sync_after(skip, 1);
         let r = build_seal_publish(&dir, 0, 1, 16, pairs.clone());
-        rbitcoin_store::io_handle::disarm_thread_writes();
+        rbitcoin_store::io_handle::disarm_thread();
         let fuse = segment_fuse_path(&dir, 0).is_file();
         match r {
             Ok(_) => break,

@@ -6344,7 +6344,7 @@ fn setban_ban_file_sync_retry_and_write_failure() {
         rpc_ok(&ctx, "setban", vec![json!("10.4.0.9"), json!("remove")]);
         let gone = rpc_err(&ctx, "setban", vec![json!("10.4.0.9"), json!("remove")]);
         assert_eq!(gone["code"], ERR_INVALID_IP_OR_SUBNET, "{gone}");
-        rbitcoin_store::io_handle::disarm_thread_writes();
+        rbitcoin_store::io_handle::disarm_thread();
     }
 
     // 2. Ban file write failure rejects add/clear without mutating the active banlist.

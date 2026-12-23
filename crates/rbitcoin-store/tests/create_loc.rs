@@ -3,17 +3,10 @@ use rbitcoin_store::create_loc::*;
 use rbitcoin_store::delta_loc::IDX_STRIDE;
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::file::FILE_HEADER_LEN;
-use rbitcoin_store::io_handle::IoHandle;
+use rbitcoin_store::io_handle::FaultGuard;
 use rbitcoin_store::testutil::TempDir;
 use rbitcoin_store::IoCtx;
 use std::path::Path;
-
-struct DisarmPwrite(IoHandle);
-impl Drop for DisarmPwrite {
-    fn drop(&mut self) {
-        rbitcoin_store::io_handle::disarm_pwrite(self.0);
-    }
-}
 
 fn rec(txout_start: u64, txout_len: u64, spent_start: u64, n_out: u32) -> CreateLocAppend {
     CreateLocAppend {
@@ -80,7 +73,7 @@ fn create_loc_checkpoint_enospc_drops_the_ovf_row() {
     let batch = chain(&n_out, &vec![8u64; 1024]);
     let off = loc.off.io_handle();
     rbitcoin_store::io_handle::arm_short_pwrite(off);
-    let disarm = DisarmPwrite(off);
+    let disarm = FaultGuard::handle(off);
     let err = loc.append(&batch).expect_err("create.off disk full");
     assert!(matches!(err, StoreError::Io { .. }), "{err}");
     drop(disarm);
@@ -113,7 +106,7 @@ fn create_loc_truncate_keeps_count_with_loc_when_ovf_rewrite_is_full() {
     loc.append(&chain(&n_out, &vec![8u64; 2048])).unwrap();
     let ovf = loc.ovf.io_handle();
     rbitcoin_store::io_handle::arm_short_pwrite(ovf);
-    let disarm = DisarmPwrite(ovf);
+    let disarm = FaultGuard::handle(ovf);
     loc.truncate_to_count(1024)
         .expect("suffix trim does not rewrite the kept overflow row");
     drop(disarm);
@@ -204,14 +197,8 @@ fn create_loc_unreadable_slot_for_a_row_past_the_header_does_not_open() {
 
     std::fs::write(&ovf, &saved).unwrap();
     write_loc_hwm(&ovf, FILE_HEADER_LEN as u64);
-    struct Disarm;
-    impl Drop for Disarm {
-        fn drop(&mut self) {
-            rbitcoin_store::io_handle::disarm_fail_pread_len();
-        }
-    }
     rbitcoin_store::io_handle::arm_fail_pread_len(2, 1);
-    let disarm = Disarm;
+    let disarm = FaultGuard::thread();
     assert!(matches!(CreateLoc::open(&path), Err(StoreError::Io { .. })));
     drop(disarm);
     let logical = u64::from_le_bytes(

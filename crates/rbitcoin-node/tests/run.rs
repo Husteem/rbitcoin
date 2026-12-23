@@ -3218,7 +3218,7 @@ async fn class_a_sync_failure_stops_the_node() {
     let spent = q.store().txs.spent.body.io_handle();
     rbitcoin_store::io_handle::arm_fail_sync(spent, 1);
     assert!(q.store().txs.sync_class_a_data().is_err());
-    rbitcoin_store::io_handle::disarm_sync(spent);
+    rbitcoin_store::io_handle::disarm_handle(spent);
     assert!(
         shutdown.requested(),
         "a failed Class A sync left the node running"

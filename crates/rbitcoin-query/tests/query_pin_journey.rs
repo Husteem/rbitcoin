@@ -1031,7 +1031,7 @@ fn seqsigwit_pin_unpin_sync_rollback_and_spill_read_race() {
     struct ClearHooks;
     impl Drop for ClearHooks {
         fn drop(&mut self) {
-            rbitcoin_store::io_handle::disarm_thread_writes();
+            rbitcoin_store::io_handle::disarm_thread();
             rbitcoin_query::set_seqsigwit_pin_rollback_hook_for_test(None);
             rbitcoin_query::set_seqsigwit_spill_read_hook_for_test(None);
         }
@@ -1049,7 +1049,7 @@ fn seqsigwit_pin_unpin_sync_rollback_and_spill_read_race() {
     let saved = std::fs::read(&pins).unwrap();
     rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(1);
     let err = q.unpin_seqsigwit_height(0).unwrap_err();
-    rbitcoin_store::io_handle::disarm_thread_writes();
+    rbitcoin_store::io_handle::disarm_thread();
     assert!(matches!(err, StoreError::Io { .. }), "{err}");
     assert!(q.seqsigwit_pin_contains(0));
     assert_ne!(std::fs::read(&pins).unwrap(), saved);

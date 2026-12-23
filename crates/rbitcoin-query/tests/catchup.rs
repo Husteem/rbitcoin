@@ -668,7 +668,7 @@ fn materialize_returns_after_a_failed_append() {
         )],
         true,
     );
-    rbitcoin_store::io_handle::disarm_pwrite(txids);
+    rbitcoin_store::io_handle::disarm_handle(txids);
     assert!(failed.is_err());
     assert_eq!(q.store.txs.count(), finished + 1);
     let q2 = Arc::clone(&q);

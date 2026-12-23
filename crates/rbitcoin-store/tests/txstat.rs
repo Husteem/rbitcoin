@@ -303,8 +303,8 @@ fn overflow_sync_batch_and_slot_ordering() {
     rbitcoin_store::io_handle::arm_fail_sync_after(ovf, 1, 1);
     rbitcoin_store::io_handle::arm_fail_sync(blk, 1);
     let put = t.put_overflows_for_headers(&ranges, &tails);
-    rbitcoin_store::io_handle::disarm_pwrite(ovf);
-    rbitcoin_store::io_handle::disarm_pwrite(blk);
+    rbitcoin_store::io_handle::disarm_handle(ovf);
+    rbitcoin_store::io_handle::disarm_handle(blk);
     put.expect("one overflow sync and no slot sync for the batch");
     for fk in 1..=3u64 {
         let want = encode_ovf_blob(&[(0, vec![fk as u8; 4])]).unwrap();

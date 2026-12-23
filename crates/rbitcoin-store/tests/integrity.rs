@@ -664,14 +664,6 @@ fn revalidate_window_bounds_checkblocks_zero_and_spend_marker_widening() {
     }
 }
 
-struct Disarm(rbitcoin_store::io_handle::IoHandle);
-
-impl Drop for Disarm {
-    fn drop(&mut self) {
-        rbitcoin_store::io_handle::disarm_pwrite(self.0);
-    }
-}
-
 fn coinbase(salt: u8) -> (TxRecord, Vec<InputRecord>, Vec<OutputRecord>) {
     (
         TxRecord {
@@ -809,7 +801,7 @@ fn failed_header_write_stops_class_a(
 
     let fd = file(&s);
     rbitcoin_store::io_handle::arm_fail_hwm_pwrites(fd, 8);
-    let disarm = Disarm(fd);
+    let disarm = rbitcoin_store::io_handle::FaultGuard::handle(fd);
     assert!(
         s.put_tx_full_batch_indexed(&[tx], false).is_err(),
         "an append whose header write failed returned Ok"
@@ -914,7 +906,7 @@ fn pruned_short_input_skips_the_witness_locator() {
     s.txs.seqsigwit_loc.truncate_to_count(2).unwrap();
     let fd = s.txs.seqsigwit_loc.loc.read_fd();
     rbitcoin_store::io_handle::arm_fail_preads(fd, 8);
-    let disarm = Disarm(fd);
+    let disarm = rbitcoin_store::io_handle::FaultGuard::handle(fd);
     let stems = rbitcoin_store::tx_table::ClassASkewStems {
         create_loc: &s.txs.create_loc,
         seqsigwit_loc: &s.txs.seqsigwit_loc,
@@ -1363,7 +1355,7 @@ fn class_a_sync_failure_latches_fold_flush_and_watcher() {
     let spent = s.txs.spent.body.io_handle();
     rbitcoin_store::io_handle::arm_fail_sync(spent, 1);
     assert!(s.txs.sync_folded_spent().is_err());
-    rbitcoin_store::io_handle::disarm_sync(spent);
+    rbitcoin_store::io_handle::disarm_handle(spent);
     assert!(
         s.txs.sync_class_a_data().is_err(),
         "a Class A sync passed after the fold's sync of the same fd failed"
@@ -1374,7 +1366,7 @@ fn class_a_sync_failure_latches_fold_flush_and_watcher() {
     let spent = s.txs.spent.body.io_handle();
     rbitcoin_store::io_handle::arm_fail_sync(spent, 1);
     assert!(s.txs.sync_class_a_data().is_err());
-    rbitcoin_store::io_handle::disarm_sync(spent);
+    rbitcoin_store::io_handle::disarm_handle(spent);
     assert!(
         s.txs.flush().is_err(),
         "the table flush synced Class A after a failed sync"
@@ -1391,7 +1383,7 @@ fn class_a_sync_failure_latches_fold_flush_and_watcher() {
     let spent = s.txs.spent.body.io_handle();
     rbitcoin_store::io_handle::arm_fail_sync(spent, 1);
     assert!(s.txs.sync_class_a_data().is_err());
-    rbitcoin_store::io_handle::disarm_sync(spent);
+    rbitcoin_store::io_handle::disarm_handle(spent);
     assert!(s.txs.sync_class_a_data().is_err());
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

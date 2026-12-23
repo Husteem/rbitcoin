@@ -838,15 +838,9 @@ fn flush_and_flush_async_run_the_table_persists() {
     let mut key = [0u8; 32];
     key[0] = 0x44;
     h.insert(&key, Fk(4)).unwrap();
-    struct Disarm(rbitcoin_store::io_handle::IoHandle);
-    impl Drop for Disarm {
-        fn drop(&mut self) {
-            rbitcoin_store::io_handle::disarm_pwrite(self.0);
-        }
-    }
     let handle = h.file.io_handle();
     rbitcoin_store::io_handle::arm_fail_flush(handle, 1);
-    let _d = Disarm(handle);
+    let _d = rbitcoin_store::io_handle::FaultGuard::handle(handle);
     assert!(
         h.flush().is_err(),
         "HashHead::flush must hit the table flush"
@@ -855,7 +849,7 @@ fn flush_and_flush_async_run_the_table_persists() {
 
     let handle = h.file.io_handle();
     rbitcoin_store::io_handle::arm_fail_hwm_pwrites(handle, 1);
-    let _d = Disarm(handle);
+    let _d = rbitcoin_store::io_handle::FaultGuard::handle(handle);
     assert!(
         h.flush_async().is_err(),
         "HashHead::flush_async must persist the header"
@@ -864,7 +858,7 @@ fn flush_and_flush_async_run_the_table_persists() {
 
     let handle = h.multi.file.io_handle();
     rbitcoin_store::io_handle::arm_fail_hwm_pwrites(handle, 1);
-    let _d = Disarm(handle);
+    let _d = rbitcoin_store::io_handle::FaultGuard::handle(handle);
     assert!(
         h.multi.flush_async().is_err(),
         "MultiList::flush_async must persist the header"

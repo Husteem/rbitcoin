@@ -889,7 +889,7 @@ fn prune_release_class_a_latch_short_locator_and_missing_keep_guards() {
     let spent = q.store().txs.spent.body.io_handle();
     rbitcoin_store::io_handle::arm_fail_sync(spent, 1);
     assert!(q.store().txs.sync_class_a_data().is_err());
-    rbitcoin_store::io_handle::disarm_sync(spent);
+    rbitcoin_store::io_handle::disarm_handle(spent);
     assert!(q.set_prune_seqsigwit(true).is_err());
 
     // 2. Short witness locator below tip refuses open and asks for reindex.

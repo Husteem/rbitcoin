@@ -52,12 +52,12 @@ fn file_hub(
     (dir, path, hub)
 }
 
-/// Disarms thread write fault injection even if a test panics.
+/// Disarms thread fault injection even if a test panics.
 struct DisarmWritesOnDrop;
 
 impl Drop for DisarmWritesOnDrop {
     fn drop(&mut self) {
-        rbitcoin_store::io_handle::disarm_thread_writes();
+        rbitcoin_store::io_handle::disarm_thread();
     }
 }
 
@@ -662,7 +662,7 @@ fn ban_file_dir_sync_retry_add_clear_and_reload() {
         ban_err(h2.ban_add(net_tgt, 9_000, false)),
         BanUpdateError::Unsynced(_)
     ));
-    rbitcoin_store::io_handle::disarm_thread_writes();
+    rbitcoin_store::io_handle::disarm_thread();
     h2.set_ban_file(p2);
     assert!(matches!(
         ban_err(h2.ban_add(net_tgt, 9_500, false)),
@@ -718,7 +718,7 @@ fn ban_file_dir_sync_retry_remove_and_cross_target_isolation() {
         ban_err(h3.ban_add(target, 9_000, false)),
         BanUpdateError::Unsynced(_)
     ));
-    rbitcoin_store::io_handle::disarm_thread_writes();
+    rbitcoin_store::io_handle::disarm_thread();
     assert!(matches!(
         h3.ban_remove(other).unwrap(),
         RemovedBan::NotBanned
