@@ -701,6 +701,9 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
         let mut waves = 0usize;
         let mut dark = 0u32;
         while self.slots.is_empty() {
+            if (self.cancelled)() {
+                return Ok(None);
+            }
             waves += 1;
             self.peer_sess.pull_shared();
             let wave = self.dials.start_wave(
@@ -1406,7 +1409,9 @@ pub async fn ibd_outcome_cancellable(
                 let want = redial_want(alive_n, target);
                 let mut already = dial_blocked_addrs(&st.slots, &st.addr_cooldown, Instant::now());
                 let occupied = alive_dial_addrs(&st.slots, st.perms.as_deref());
-                let live: HashSet<_> = st.slots.iter().map(|s| s.net).collect();
+                let withheld = dials.withheld(peer_sess.book());
+                already.extend(&withheld);
+                let live: HashSet<_> = st.slots.iter().map(|s| s.net).chain(withheld).collect();
                 let represented: Vec<_> =
                     st.slots.iter().filter(|s| s.alive).map(|s| s.net).collect();
                 if let Some(addr) = admit_cooldown_fallback(

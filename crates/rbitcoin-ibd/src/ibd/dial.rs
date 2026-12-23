@@ -262,7 +262,7 @@ fn ibd_conn_type(connect: &[NetAddr], addr: NetAddr) -> PeerConnType {
     }
 }
 
-/// With this many I2P dials in flight a wave picks no more I2P book rows.
+/// Most I2P dials in flight at once. Each may hold a SAM socket for minutes.
 const MAX_I2P_DIALS: usize = 8;
 
 fn is_i2p(addr: &NetAddr) -> bool {
@@ -292,6 +292,8 @@ pub struct Dials {
     env: DialEnv,
     tasks: JoinSet<DialEnd>,
     pending: HashMap<tokio::task::Id, NetAddr>,
+    /// The newest wave's part of `pending`.
+    wave: HashSet<tokio::task::Id>,
     /// `None` once the newest wave settled.
     settles_at: Option<Instant>,
 }
@@ -302,12 +304,13 @@ impl Dials {
             env,
             tasks: JoinSet::new(),
             pending: HashMap::new(),
+            wave: HashSet::new(),
             settles_at: None,
         }
     }
 
     /// Dial up to `count` candidates and return them. `already` is exclude
-    /// (slots + cooldown); dials still in flight are excluded here.
+    /// (slots + cooldown); [`Self::withheld`] is excluded here.
     /// `connect` targets come first and are dialled as [`PeerConnType::Manual`]:
     /// Core holds manual connections to no netgroup rule. The rest are ranked
     /// book picks, at most one per netgroup, never in the group of an
@@ -324,10 +327,11 @@ impl Dials {
     ) -> Vec<NetAddr> {
         let started = Instant::now();
         self.settles_at = Some(started);
+        self.wave.clear();
         if count == 0 || book.is_empty() {
             return Vec::new();
         }
-        already.extend(self.pending.values().copied());
+        already.extend(self.withheld(book));
         let mut represented = represented.to_vec();
         represented.extend(self.pending.values().copied());
 
@@ -365,17 +369,20 @@ impl Dials {
                 );
             }
         }
-        if self.i2p_full() {
-            book_ex.extend(book.dial_order().iter().copied().filter(is_i2p));
-        }
         let mut taken = occupied.to_vec();
-        taken.extend(candidates.iter().filter_map(|a| a.socket_addr()));
+        let dialing = self.pending.values().chain(&candidates);
+        taken.extend(dialing.filter_map(|a| a.socket_addr()));
         candidates.extend(book.take_dial_candidates_net(
             count - candidates.len(),
             &book_ex,
             &taken,
             &represented,
         ));
+        let mut i2p = self.i2p_in_flight();
+        candidates.retain(|a| {
+            i2p += usize::from(is_i2p(a));
+            !is_i2p(a) || i2p <= MAX_I2P_DIALS
+        });
         for &addr in &candidates {
             if already.insert(addr) {
                 self.spawn(addr, tip_h);
@@ -423,6 +430,7 @@ impl Dials {
             }
         });
         self.pending.insert(task.id(), addr);
+        self.wave.insert(task.id());
     }
 
     /// True once for each wave, when it settles.
@@ -430,7 +438,7 @@ impl Dials {
         let Some(at) = self.settles_at else {
             return false;
         };
-        if !self.tasks.is_empty() && Instant::now() < at {
+        if !self.wave.is_empty() && Instant::now() < at {
             return false;
         }
         self.settles_at = None;
@@ -442,9 +450,21 @@ impl Dials {
         self.settles_at.is_none()
     }
 
-    /// Waves pick no I2P book row until an I2P dial ends.
+    fn i2p_in_flight(&self) -> usize {
+        self.pending.values().filter(|a| is_i2p(a)).count()
+    }
+
+    /// Waves pick no I2P address until an I2P dial ends.
     pub fn i2p_full(&self) -> bool {
-        self.pending.values().filter(|a| is_i2p(a)).count() >= MAX_I2P_DIALS
+        self.i2p_in_flight() >= MAX_I2P_DIALS
+    }
+
+    /// Addresses a wave would not pick now: the ones being dialled and, at
+    /// the I2P limit, every I2P row.
+    pub fn withheld(&self, book: &AddrMan) -> HashSet<NetAddr> {
+        let full = self.i2p_full();
+        let i2p = book.dial_order().iter().filter(|a| full && is_i2p(a));
+        self.pending.values().chain(i2p).copied().collect()
     }
 
     /// A dial, or a wave no one has settled yet, may still bring a peer.
@@ -487,6 +507,7 @@ impl Dials {
             Err(e) => e.id(),
         };
         out.attempted.extend(self.pending.remove(&task));
+        self.wave.remove(&task);
         match joined {
             Ok((_, Ok(slot))) => out.slots.push(slot),
             Ok((_, Err((id, addr, kind, reason)))) => {
@@ -501,6 +522,9 @@ impl Dials {
     /// which ends its session.
     pub async fn shutdown(&mut self) {
         self.tasks.shutdown().await;
+        self.pending.clear();
+        self.wave.clear();
+        self.settles_at = None;
     }
 }
 

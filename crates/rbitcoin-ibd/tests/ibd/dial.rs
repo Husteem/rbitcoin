@@ -1070,9 +1070,10 @@ fn replacement_and_cooldown_fallback_require_a_free_netgroup() {
     );
 }
 
-/// I2P dials that outlast their waves hold back more I2P picks, never a wave:
-/// an address that answers in seconds is still dialled. The runtime never
-/// runs, so no dial ends.
+/// At most eight I2P dials run. They hold back more I2P picks, never a wave:
+/// an address that answers in seconds is still dialled, a cooling one is
+/// retried once nothing else is left, and a wave with nothing to dial settles
+/// at once. The runtime never runs, so no dial ends.
 #[test]
 fn carried_i2p_dials_do_not_hold_back_other_networks() {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1085,19 +1086,38 @@ fn carried_i2p_dials_do_not_hold_back_other_networks() {
     };
     let mut book = AddrMan::new();
     book.set_i2p_reachable(true);
-    for n in 1..=8 {
+    for n in 1..=9 {
         book.add_addr(i2p(n));
     }
     let mut dials = dials_to(&[], None);
-    let first = dials.start_wave(&book, 8, HashSet::new(), &[], &[], Some(0));
+    let first = dials.start_wave(&book, 12, HashSet::new(), &[], &[], Some(0));
     assert_eq!(first.len(), 8);
     std::thread::sleep(Duration::from_millis(60));
     assert!(dials.settle() && dials.can_start_wave());
 
-    book.add_addr(i2p(9));
     book.add_addr(routable(45, 1, 1));
     let next = dials.start_wave(&book, 8, HashSet::new(), &[], &[], Some(0));
     assert_eq!(next, vec![routable(45, 1, 1)]);
+    assert!(!dials.settle(), "its own dial is still running");
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(dials.settle());
+
+    let none = dials.start_wave(&book, 8, HashSet::new(), &[], &[], Some(0));
+    assert!(none.is_empty() && dials.settle());
+
+    let cooling = routable(45, 2, 1);
+    book.add_addr(cooling);
+    let now = Instant::now();
+    let cooldown = HashMap::from([(cooling, now + Duration::from_secs(600))]);
+    let live = dials.withheld(&book);
+    let mut already = live.clone();
+    already.insert(cooling);
+    assert_eq!(
+        admit_cooldown_fallback(&book, &mut already, &[], &cooldown, now, &live),
+        Some(cooling)
+    );
+    let retry = dials.start_wave(&book, 8, already, &[], &[], Some(0));
+    assert_eq!(retry, vec![cooling]);
 }
 
 #[test]
