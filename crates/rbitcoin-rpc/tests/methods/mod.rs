@@ -1304,6 +1304,11 @@ fn relay_off_and_blocksonly_pool_lifecycle() {
         gbt["message"].as_str().unwrap_or("").contains("blocksonly"),
         "{gbt}"
     );
+    // Core refuses the arguments before the method runs.
+    let unknown = named(json!({"request": {}}));
+    assert_err_code(&ctx, "getblocktemplate", unknown, ERR_INVALID_PARAMETER);
+    let string = vec![json!("segwit")];
+    assert_err_code(&ctx, "getblocktemplate", string, ERR_TYPE_ERROR);
     let hashes = gen_one(&ctx);
     let block = rpc_ok(&ctx, "getblock", vec![hashes[0].clone()]);
     assert_eq!(block["nTx"].as_u64(), Some(2), "{block}");
@@ -9947,6 +9952,19 @@ fn submit_reject_reason_hashps_signet_gate_and_catch_up_warmup() {
         assert_ne!(network_hash_ps(&ctx, 1, tip).unwrap(), 0.0);
         let empty = ctx_empty();
         assert_eq!(network_hash_ps(&empty.0, 120, -1).unwrap(), 0.0);
+
+        // Blocks slower than the retarget timespan never retarget.
+        let mut params = rbitcoin_consensus::ChainParams::regtest();
+        params.btc.pow_target_spacing = params.btc.pow_target_timespan + 1;
+        assert_eq!(params.difficulty_adjustment_interval(), 0);
+        let (ctx, _dir, _hub) = ctx_regtest_hub_on(params, 300_000_000);
+        for time in [1_700_000_000, 1_700_000_100] {
+            rpc_ok(&ctx, "setmocktime", vec![json!(time)]);
+            gen_one(&ctx);
+        }
+        let from_genesis = network_hash_ps(&ctx, 2, -1).unwrap();
+        assert_ne!(from_genesis, 0.0);
+        assert_eq!(network_hash_ps(&ctx, -1, -1).unwrap(), from_genesis);
     }
 
     // 3. Signet local-miner gate requires OP_TRUE challenge and Signet network.

@@ -621,9 +621,9 @@ pub enum GbtRequest<'a> {
 }
 
 pub fn gbt_request<'a>(ctx: &RpcContext, params: &'a RpcParams) -> Result<GbtRequest<'a>, Value> {
-    refuse_unmaintained_template(ctx.blocksonly, &ctx.mempool)?;
     params.reject_unknown(&["template_request"])?;
     core_arg_types(params, &[("template_request", Some("object"))])?;
+    refuse_unmaintained_template(ctx.blocksonly, &ctx.mempool)?;
     let req = params.get(0, "template_request").and_then(Value::as_object);
     let invalid_mode = || rpc_error(ERR_INVALID_PARAMETER, "Invalid mode");
     let mode = match req.and_then(|o| o.get("mode")) {
@@ -1315,7 +1315,9 @@ pub fn network_hash_ps(ctx: &RpcContext, nblocks: i32, height: i32) -> Result<f6
         return Ok(0.0);
     }
     let interval = ctx.chain.params.difficulty_adjustment_interval();
-    let start = end.saturating_sub(window.unwrap_or(end % interval + 1));
+    // The interval is 0 when a signet block time exceeds the retarget timespan.
+    let since_change = || end.checked_rem(interval).unwrap_or(end) + 1;
+    let start = end.saturating_sub(window.unwrap_or_else(since_change));
     let mut min_time = u32::MAX;
     let mut max_time = 0u32;
     for h in start..=end {
