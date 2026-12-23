@@ -58,7 +58,7 @@ fn accept_with_custom_utxo(
     let mut lock_us = 0u64;
     let spec = AdmitSpec {
         report_orphans: true,
-        fee_delta: hub.fee_delta(&tx.compute_txid()),
+        fee_delta: rbitcoin_mempool::IncomingDelta::FromSnapshot,
         time_prepare_lock: false,
         min_relay: None,
         waive: matches!(origin, TxOrigin::Relay(Some(_))),
@@ -6523,7 +6523,7 @@ fn contains_wtxid_during_slow_utxo_prepare() {
         let mut lock_us = 0u64;
         let spec = AdmitSpec {
             report_orphans: true,
-            fee_delta: 0,
+            fee_delta: rbitcoin_mempool::IncomingDelta::Fixed(0),
             time_prepare_lock: false,
             min_relay: None,
             waive: false,
