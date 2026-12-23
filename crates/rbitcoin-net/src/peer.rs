@@ -5169,8 +5169,8 @@ pub async fn serve_getdata_tail(
             {
                 break;
             }
-            Inventory::Transaction(txid) | Inventory::WitnessTransaction(txid) => {
-                let tx = hub.mempool().and_then(|mp| mp.try_get_tx(txid));
+            Inventory::Transaction(_) | Inventory::WitnessTransaction(_) => {
+                let tx = pool_tx_for_getdata(hub, &item).await?;
                 let served = serve_mempool_getdata(hub, out_tx, session, &item, tx)?
                     || serve_announced_tip_tx(hub, out_tx, session, &item).await?;
                 if !served && hub.mempool().is_some() {
@@ -5394,6 +5394,31 @@ pub async fn serve_getdata_compact(
     Ok(outcome)
 }
 
+/// The pool tx a `getdata` item names. A pool write in progress is waited
+/// out on the blocking pool. Answering `notfound` for a tx we hold makes Core
+/// drop our announcement and ask only its other announcers, if it has any.
+async fn pool_tx_for_getdata(
+    hub: &ChainHub,
+    item: &Inventory,
+) -> Result<Option<Transaction>, NetError> {
+    let Some(mp) = hub.mempool() else {
+        return Ok(None);
+    };
+    if let Some(found) = mp.pool_tx_or_busy(item) {
+        return Ok(found);
+    }
+    let mp = Arc::clone(mp);
+    let item = *item;
+    tokio::task::spawn_blocking(move || {
+        let _region = crate::reactor::BlockingRegion::enter();
+        let found = mp.pool_tx_or_busy(&item);
+        debug_assert!(found.is_some(), "blocking getdata lookup cannot be busy");
+        found.flatten()
+    })
+    .await
+    .map_err(|_| NetError::Protocol("getdata mempool read join failed"))
+}
+
 #[doc(hidden)]
 pub async fn serve_getdata_wtx(
     hub: &ChainHub,
@@ -5406,7 +5431,7 @@ pub async fn serve_getdata_wtx(
     if let Some(s) = session {
         rbitcoin_log::trace!(Txrelay, "{}", received_getdata_wtx_log(wtxid, s.id));
     }
-    let tx = hub.mempool().and_then(|mp| mp.try_get_tx_by_wtxid(wtxid));
+    let tx = pool_tx_for_getdata(hub, &item).await?;
     if serve_mempool_getdata(hub, out_tx, session, &item, tx)?
         || serve_announced_tip_tx(hub, out_tx, session, &item).await?
     {

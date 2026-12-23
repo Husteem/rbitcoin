@@ -12,6 +12,7 @@ use crate::inv_bucket::{InvBuckets, InvDirection};
 use crate::perf_meter::PerfCounter;
 use arc_swap::ArcSwap;
 use bitcoin::hashes::Hash;
+use bitcoin::p2p::message_blockdata::Inventory;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut, Txid, Wtxid};
 use rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB;
 use rbitcoin_mempool::{
@@ -3750,7 +3751,8 @@ impl MempoolHub {
             .map_err(|e| format!("mempool flush: {e}"))
     }
 
-    /// Time-based sidecar persist (5 s, no fsync). No-op when clean or too soon.
+    /// Time-based sidecar persist (5 s), which fsyncs under the write lock.
+    /// No-op when clean or too soon.
     pub fn persist_due(&self) -> Result<(), String> {
         self.lock_write()
             .persist_due()
@@ -3890,7 +3892,9 @@ impl MempoolHub {
         IsolatedTake::Send(tx)
     }
 
-    /// Session getdata: never parks. Busy write → `None` (notfound this round).
+    /// Never parks. `None` is an absent tx or a pool write in progress, so
+    /// only a best-effort caller may use it. A `getdata` asks
+    /// `pool_tx_or_busy`.
     pub fn try_get_tx(&self, txid: &Txid) -> Option<Transaction> {
         self.inner
             .try_read()
@@ -3905,10 +3909,17 @@ impl MempoolHub {
         g.get_tx(&txid).cloned()
     }
 
-    pub fn try_get_tx_by_wtxid(&self, wtxid: &Wtxid) -> Option<Transaction> {
-        let g = self.inner.try_read().ok()?;
-        let txid = g.graph.txid_for_wtxid(wtxid)?;
-        g.get_tx(&txid).cloned()
+    /// The live tx a `getdata` item names. `None` is a pool write in progress
+    /// on a Tokio worker: ask again from the blocking pool. `Some(None)` is a
+    /// tx the pool does not hold.
+    pub(crate) fn pool_tx_or_busy(&self, item: &Inventory) -> Option<Option<Transaction>> {
+        let g = self.read_or_contended()?;
+        let txid = match item {
+            Inventory::WTx(wtxid) => g.graph.txid_for_wtxid(wtxid),
+            Inventory::Transaction(txid) | Inventory::WitnessTransaction(txid) => Some(*txid),
+            _ => None,
+        };
+        Some(txid.and_then(|txid| g.get_tx(&txid).cloned()))
     }
 
     /// True if a live mempool entry has this wtxid (BIP339 inv filter).

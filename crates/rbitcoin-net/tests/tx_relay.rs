@@ -9110,6 +9110,7 @@ fn cpfp_pair(coin: Txid, fee_p: u64, fee_c: u64, v3: bool) -> (Transaction, Tran
 /// Contended `WTx` inv classification must offload off `tokio-rt-worker`
 /// instead of blocking or failing open into `NeedFetch`:
 /// 1. `inner` write lock -> live graph tx offloads and emits no getdata.
+///    A `getdata` for it waits for the write: it is served, not `notfound`.
 /// 2. `parent_req` -> parked orphan (`NewOrphanAnnouncer`) offloads, emits no getdata, records announcer.
 /// 3. `recent_rejects` -> rejected tx offloads and returns `Have` (no getdata).
 /// 4. `recent_confirmed` -> confirmed tx (`Miss` arm) offloads and returns `Have` (no getdata).
@@ -9129,7 +9130,7 @@ fn wtxid_inv_offloads_on_contention_without_blocking_tokio_worker() {
     use bitcoin::p2p::message::NetworkMessage;
     use bitcoin::p2p::message_blockdata::Inventory;
     use bitcoin::BlockHash;
-    use rbitcoin_net::peer::{on_inv, PeerFollowState};
+    use rbitcoin_net::peer::{handle_peer_frame, on_inv, PeerFollowState};
     use std::time::{Duration, Instant};
 
     let RelayNode {
@@ -9154,7 +9155,7 @@ fn wtxid_inv_offloads_on_contention_without_blocking_tokio_worker() {
                              lock_fn: Box<
         dyn FnOnce(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) + Send,
     >,
-                             items: Vec<Inventory>,
+                             msg: NetworkMessage,
                              label: &str| {
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -9173,7 +9174,8 @@ fn wtxid_inv_offloads_on_contention_without_blocking_tokio_worker() {
                 let (out_tx, mut out_rx) = peer_out_channel();
                 let mut follow = PeerFollowState::new();
                 let _ = entered_tx.send(());
-                on_inv(&hub_inv, &out_tx, &mut follow, Some(&peer_inv), &items)
+                let frame = crate::peer::frame_for(msg);
+                handle_peer_frame(frame, &hub_inv, &out_tx, &mut follow, Some(&peer_inv))
                     .await
                     .unwrap();
                 let mut msgs = Vec::new();
@@ -9197,12 +9199,13 @@ fn wtxid_inv_offloads_on_contention_without_blocking_tokio_worker() {
         holder.join().unwrap();
         msgs
     };
-    let run_contended =
-        |lock_fn: Box<
-            dyn FnOnce(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) + Send,
-        >,
-         items: Vec<Inventory>,
-         label: &str| { run_contended_for(&peer, lock_fn, items, label) };
+    let run_contended = |lock_fn: Box<
+        dyn FnOnce(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) + Send,
+    >,
+                         items: Vec<Inventory>,
+                         label: &str| {
+        run_contended_for(&peer, lock_fn, NetworkMessage::Inv(items), label)
+    };
     let getdata_wtxids = |msgs: &[NetworkMessage]| -> Vec<Wtxid> {
         msgs.iter()
             .filter_map(|m| match m {
@@ -9235,6 +9238,35 @@ fn wtxid_inv_offloads_on_contention_without_blocking_tokio_worker() {
         getdata_wtxids(&msgs1).is_empty(),
         "live tx must not be fetched on inner contention"
     );
+
+    // 1b. The peer asks for that announced tx, by each hash, while the pool is
+    //     being written. Core drops our announcement on `notfound`. Only the
+    //     first item meets the write: the probe that runs on its yield ends it.
+    peer.note_announced_tx(live_tx.compute_txid(), live_w);
+    let absent = Inventory::WTx(Wtxid::from_byte_array([0xde; 32]));
+    for item in [
+        Inventory::WitnessTransaction(live_tx.compute_txid()),
+        Inventory::WTx(live_w),
+    ] {
+        let mp1b = Arc::clone(&mp);
+        let msgs1b = run_contended_for(
+            &peer,
+            Box::new(move |tx, rx| {
+                let _g = mp1b.lock_write();
+                tx.send(()).unwrap();
+                let _ = rx.recv_timeout(Duration::from_secs(3));
+            }),
+            NetworkMessage::GetData(vec![item, absent]),
+            "getdata under the inner write lock",
+        );
+        match msgs1b.as_slice() {
+            [NetworkMessage::Tx(tx), NetworkMessage::NotFound(gone)] => {
+                assert_eq!(tx, &live_tx, "{item:?}: the pool's tx");
+                assert_eq!(gone, &[absent], "{item:?}: only the absent tx");
+            }
+            other => panic!("{item:?}: a tx in the pool was not served: {other:?}"),
+        }
+    }
 
     // 2. Parked orphan (`NewOrphanAnnouncer`) while `parent_req` is held.
     let parent = spend_true(cbs[1], 0, op_true_script());
@@ -9443,7 +9475,7 @@ fn wtxid_inv_offloads_on_contention_without_blocking_tokio_worker() {
             tx.send(()).unwrap();
             let _ = rx.recv_timeout(Duration::from_secs(3));
         }),
-        vec![Inventory::WTx(unknown2)],
+        NetworkMessage::Inv(vec![Inventory::WTx(unknown2)]),
         "mempool_sync backlog",
     );
     assert_eq!(
@@ -9466,7 +9498,10 @@ fn wtxid_inv_offloads_on_contention_without_blocking_tokio_worker() {
             tx.send(()).unwrap();
             let _ = rx.recv_timeout(Duration::from_secs(3));
         }),
-        vec![Inventory::Block(unknown_block2), Inventory::WTx(unknown3)],
+        NetworkMessage::Inv(vec![
+            Inventory::Block(unknown_block2),
+            Inventory::WTx(unknown3),
+        ]),
         "closing-session mempool_sync backlog",
     );
     assert!(
