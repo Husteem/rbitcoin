@@ -944,8 +944,8 @@ status = "run"
 [[test]]
 name = "rpc_getblockfrompeer.py"
 status = "skip"
-reason = "rpc-missing"
-analog = "official: Method not found: getblockfrompeer (rpc_getblockfrompeer.py:69); headers-only competing tip shipped; prune fetch later"
+reason = "rpc-dialect"
+analog = "getblockfrompeer shipped for a known header with no body; the script's pruned-node part fetches a pruned block, which is `Block already downloaded` here until --prune-seqsigwit pin restore; native: operator_block_fetch_* (rbitcoin-net), getblockfrompeer_* (rbitcoin-rpc)"
 
 [[test]]
 name = "rpc_getblockstats.py"

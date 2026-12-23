@@ -115,9 +115,10 @@ pub fn outbound_queued_bytes(out: &PeerOut) -> usize {
 /// `getblockfrompeer` asks one session holds before its heartbeat drains them.
 pub const MAX_BLOCK_FETCHES: usize = 16;
 
-/// Moved-ask marks one session keeps. The heartbeat drains them, so this is
-/// only a bound. A mark lost to the clear leaves the hash in flight here until
-/// the body or the stall timeout settles it.
+/// Moved-ask marks one session keeps. A reply for the hash, or this session
+/// asking for it again, spends a mark; this is only a bound. A mark lost to
+/// the clear leaves the hash in flight here until the body or the stall
+/// timeout settles it, and a late reply is then unrequested.
 const MAX_MOVED_BLOCK_ASKS: usize = 1024;
 
 /// Why [`PeerHub::fetch_block_from`] did not queue a block ask.
@@ -684,8 +685,8 @@ pub struct LivePeer {
     /// Block hashes this session already asked other high-bandwidth peers to send.
     hb_body_fanned: Mutex<HashSet<BlockHash>>,
     /// Asks this session made that `getblockfrompeer` moved to another
-    /// session. The session drops them from its blocks in flight even once
-    /// the hub no longer lists the ask.
+    /// session. The heartbeat drops them from its blocks in flight; the mark
+    /// stays so a late reply from this peer is ignored, not penalized.
     moved_block_asks: Mutex<HashSet<BlockHash>>,
     /// `getblockfrompeer` hashes the session has not asked for yet. The
     /// session heartbeat drains them through its own getdata path.
@@ -1676,13 +1677,22 @@ impl LivePeer {
         std::mem::take(&mut *self.block_fetches.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    /// Put back asks a heartbeat took but had no room to send, ahead of any
-    /// queued since. A hash queued again meanwhile is kept once.
-    pub fn requeue_block_fetches(&self, mut hashes: Vec<BlockHash>) {
+    /// The oldest operator ask still waiting. It stays queued, and counts
+    /// toward [`MAX_BLOCK_FETCHES`], until [`Self::finish_block_fetch`].
+    pub fn next_block_fetch(&self) -> Option<BlockHash> {
+        self.block_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .first()
+            .copied()
+    }
+
+    /// The heartbeat sent or skipped `hash`: it leaves the queue.
+    pub fn finish_block_fetch(&self, hash: &BlockHash) {
         let mut g = self.block_fetches.lock().unwrap_or_else(|e| e.into_inner());
-        g.retain(|h| !hashes.contains(h));
-        hashes.append(&mut g);
-        *g = hashes;
+        if let Some(i) = g.iter().position(|h| h == hash) {
+            g.remove(i);
+        }
     }
 
     /// CIDR/bind table plus operator `--trusted`.

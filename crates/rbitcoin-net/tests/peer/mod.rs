@@ -14622,6 +14622,121 @@ async fn operator_block_fetch_move_ends_the_old_download_window() {
     let _ = std::fs::remove_dir_all(dir.path());
 }
 
+/// Waiting asks stay queued, and counted, until the heartbeat sends them:
+/// with no room in flight the queue holds at the cap and a further ask is
+/// refused.
+#[tokio::test]
+async fn operator_block_fetch_unsent_asks_keep_the_queue_cap() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("getblockfrompeer-cap");
+    hub.ensure_genesis().unwrap();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (peer, out_tx, _out_rx) = fetch_session(&peers, 18480);
+    let mut follow = PeerFollowState::new();
+    for i in 0..MAX_SERVE_BLOCKS {
+        follow
+            .requested_blocks
+            .ask(&hub, BlockHash::from_byte_array([0x90 + i as u8; 32]));
+    }
+    let queued: Vec<BlockHash> = (0..rbitcoin_net::MAX_BLOCK_FETCHES)
+        .map(|i| BlockHash::from_byte_array([0xb0 + i as u8; 32]))
+        .collect();
+    for h in &queued {
+        peers.fetch_block_from(peer.id, *h).unwrap();
+    }
+
+    heartbeat_once(&hub, &out_tx, &mut follow, &peer).await;
+    assert_eq!(
+        peers.fetch_block_from(peer.id, BlockHash::from_byte_array([0xef; 32])),
+        Err(rbitcoin_net::FetchBlockError::QueueFull),
+        "asks the heartbeat could not send still count"
+    );
+    assert_eq!(peer.take_block_fetches(), queued, "order kept, none lost");
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// While catch-up owns the chain the send helper reports that nothing went
+/// out and leaves no ask, so the operator path keeps its ask queued.
+#[tokio::test]
+async fn send_block_getdata_reports_nothing_sent_during_catch_up() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("send-getdata-catch-up");
+    hub.ensure_genesis().unwrap();
+    let hash = BlockHash::from_byte_array([0x7f; 32]);
+    let (out_tx, mut out_rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    let lease = hub.begin_catch_up();
+    let sent = send_block_getdata(
+        &hub,
+        &out_tx,
+        None,
+        &mut follow.requested_blocks,
+        &[hash],
+        false,
+    )
+    .unwrap();
+    assert!(!sent);
+    assert!(!follow.requested_blocks.contains(&hash));
+    assert!(!hub.already_have_or_asked_block(&hash));
+    assert!(sent_is_empty(&mut out_rx));
+    drop(lease);
+    let sent = send_block_getdata(
+        &hub,
+        &out_tx,
+        None,
+        &mut follow.requested_blocks,
+        &[hash],
+        false,
+    )
+    .unwrap();
+    assert!(sent);
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+fn sent_is_empty(out_rx: &mut PeerOutRx) -> bool {
+    sent(out_rx).is_empty()
+}
+
+/// A `blocktxn` A sends after its heartbeat already released the moved ask
+/// is still known as moved: no penalty, and the mark is spent.
+#[tokio::test]
+async fn operator_block_fetch_late_blocktxn_after_the_heartbeat_is_ignored() {
+    let hash = BlockHash::from_byte_array([0x7e; 32]);
+    let MovedAsk {
+        dir,
+        hub,
+        a,
+        a_tx,
+        mut a_follow,
+        b_follow,
+        ..
+    } = moved_ask("getblockfrompeer-late-blocktxn", (18481, 18482), hash).await;
+
+    heartbeat_once(&hub, &a_tx, &mut a_follow, &a).await;
+    assert!(
+        !a_follow.block_in_flight(&hash),
+        "the heartbeat released it"
+    );
+    assert!(a.block_ask_moved(&hash), "the mark outlives the release");
+    on_blocktxn(
+        &hub,
+        &a_tx,
+        &mut a_follow,
+        Some(a.as_ref()),
+        &BlockTransactions {
+            block_hash: hash,
+            transactions: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        a_follow.ban_score, 0,
+        "a late moved reply is not misbehavior"
+    );
+    assert!(!a.block_ask_moved(&hash), "the reply spends the mark");
+    assert!(b_follow.requested_blocks.contains(&hash));
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
 #[test]
 fn operator_block_fetch_queue_is_bounded() {
     let peers = rbitcoin_net::peers::PeerHub::new();

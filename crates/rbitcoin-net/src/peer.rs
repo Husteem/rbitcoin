@@ -3552,7 +3552,9 @@ pub fn maybe_expire_pending_cmpct(
 /// from this session, is not asked again. While catch-up owns the chain the
 /// asks stay queued: the send helper would drop them, and the heartbeat after
 /// catch-up sends them. Asks share the session's [`MAX_SERVE_BLOCKS`]
-/// in-flight budget; the rest wait for a later heartbeat.
+/// in-flight budget; the rest wait for a later heartbeat. An ask leaves the
+/// queue only once it is sent or skipped, so waiting asks stay under
+/// [`crate::peers::MAX_BLOCK_FETCHES`].
 ///
 /// An ask another session holds is moved here, as Core's `FetchBlock` calls
 /// `RemoveBlockRequest(hash, std::nullopt)`: once this session's `getdata` is
@@ -3574,19 +3576,17 @@ pub fn queue_operator_block_fetches(
     }
     let peers = session.peer_hub();
     let mut room = MAX_SERVE_BLOCKS.saturating_sub(follow.requested_blocks.len());
-    let mut pending = session.take_block_fetches().into_iter();
-    while let Some(hash) = pending.next() {
+    while let Some(hash) = session.next_block_fetch() {
         if hub.already_have(hash) || hub.held_body(&hash).is_some() || follow.block_in_flight(&hash)
         {
+            session.finish_block_fetch(&hash);
             continue;
         }
         if room == 0 {
-            session.requeue_block_fetches(std::iter::once(hash).chain(pending).collect());
             break;
         }
-        rbitcoin_log::info!("p2p: getblockfrompeer {hash} from peer={}", session.id);
         let _moving = peers.as_ref().map(|ph| ph.operator_fetch_guard());
-        queue_block_getdata(
+        let sent = send_block_getdata(
             hub,
             out,
             Some(session),
@@ -3594,6 +3594,13 @@ pub fn queue_operator_block_fetches(
             &[hash],
             false,
         )?;
+        if !sent {
+            // Catch-up took the chain after the check above. The ask stays
+            // queued and nothing is taken off another session.
+            break;
+        }
+        rbitcoin_log::info!("p2p: getblockfrompeer {hash} from peer={}", session.id);
+        session.finish_block_fetch(&hash);
         room -= 1;
         for p in peers.iter().flat_map(|ph| ph.live_peers()) {
             if p.id != session.id && p.block_download_owns(&hash) {
@@ -3618,14 +3625,28 @@ pub fn queue_block_getdata(
     want: &[BlockHash],
     compact: bool,
 ) -> Result<(), NetError> {
+    send_block_getdata(hub, out, session, requested_blocks, want, compact).map(|_| ())
+}
+
+/// [`queue_block_getdata`], reporting whether a `getdata` went out: `false`
+/// while catch-up owns the chain or when `want` is empty.
+#[doc(hidden)]
+pub fn send_block_getdata(
+    hub: &ChainHub,
+    out: &PeerOutTx,
+    session: Option<&crate::peers::LivePeer>,
+    requested_blocks: &mut RequestedBlocks,
+    want: &[BlockHash],
+    compact: bool,
+) -> Result<bool, NetError> {
     if hub.catch_up_owns_chain() {
         for hash in want {
             requested_blocks.remove(hash);
         }
-        return Ok(());
+        return Ok(false);
     }
     if want.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let inv: Vec<Inventory> = want
         .iter()
@@ -3649,7 +3670,7 @@ pub fn queue_block_getdata(
     for chunk in inv.chunks(MAX_INV_SIZE.min(500)) {
         out.send(NetworkMessage::GetData(chunk.to_vec()))?;
     }
-    Ok(())
+    Ok(true)
 }
 
 #[doc(hidden)]
@@ -4013,9 +4034,10 @@ pub struct PeerFollowState {
 /// Core `RemoveBlockRequest(hash, std::nullopt)` as the session that lost
 /// the ask sees it: another session took `hash` over, so it leaves this
 /// session's blocks in flight and download window. A body this session
-/// receives afterwards is unrequested. The session's own mark decides.
-/// Dropping this session's ask leaves the new owner's in place. `true` when
-/// `hash` was released.
+/// receives afterwards is unrequested. The session's own mark decides, and
+/// it stays set so a late reply is still known as moved (see
+/// [`consume_moved_block_ask`]). Dropping this session's ask leaves the new
+/// owner's in place. `true` when `hash` is marked moved.
 #[doc(hidden)]
 pub fn release_moved_block_ask(
     follow: &mut PeerFollowState,
@@ -4025,16 +4047,30 @@ pub fn release_moved_block_ask(
     let Some(s) = session.filter(|s| s.block_ask_moved(&hash)) else {
         return false;
     };
-    s.clear_block_ask_moved(&hash);
-    if !follow.block_in_flight(&hash) {
-        return false;
+    if follow.block_in_flight(&hash) {
+        drop(follow.requested_blocks.remove(&hash));
+        if follow.pending_cmpct.contains_key(&hash) {
+            drop_pending_cmpct(follow, session, hash);
+        }
+        s.drop_block_request(&hash);
     }
-    drop(follow.requested_blocks.remove(&hash));
-    if follow.pending_cmpct.contains_key(&hash) {
-        drop_pending_cmpct(follow, session, hash);
-    }
-    s.drop_block_request(&hash);
     true
+}
+
+/// A reply for `hash` arrived: [`release_moved_block_ask`], then spend the
+/// mark. `true` when the ask had moved off this session, before or after its
+/// heartbeat released it.
+#[doc(hidden)]
+pub fn consume_moved_block_ask(
+    follow: &mut PeerFollowState,
+    session: Option<&crate::peers::LivePeer>,
+    hash: BlockHash,
+) -> bool {
+    let moved = release_moved_block_ask(follow, session, hash);
+    if moved {
+        session.inspect(|s| s.clear_block_ask_moved(&hash));
+    }
+    moved
 }
 
 /// [`release_moved_block_ask`] for every block this session has in flight.
@@ -7724,7 +7760,7 @@ pub async fn on_block(
     block: &Block,
 ) -> Result<(), NetError> {
     let hash = block.block_hash();
-    release_moved_block_ask(follow, session, hash);
+    consume_moved_block_ask(follow, session, hash);
     let merkle = crate::compact::block_txid_merkle(&block.txdata);
     let mutated = if merkle.is_none_or(|(root, _)| root != block.header.merkle_root.to_byte_array())
     {
@@ -7997,7 +8033,7 @@ pub async fn on_cmpctblock(
     let hash = hsi.header.block_hash();
     // The early rejects can move the peer's best block to this one.
     let best_before = session.and_then(|s| s.best_known());
-    release_moved_block_ask(follow, session, hash);
+    consume_moved_block_ask(follow, session, hash);
     if on_cmpctblock_reject_early(hub, follow, session, &hsi, hash)? {
         return Ok(());
     }
@@ -8414,7 +8450,7 @@ pub async fn on_blocktxn(
     let hash = bt.block_hash;
     // The ask moved to another session: this reply is not ours to use, and
     // the peer did nothing wrong by sending it.
-    if release_moved_block_ask(follow, session, hash) {
+    if consume_moved_block_ask(follow, session, hash) {
         return Ok(());
     }
     if let Some(mp) = hub.mempool() {
