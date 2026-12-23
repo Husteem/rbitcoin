@@ -25,6 +25,7 @@ mod i2p_sam_wire;
 mod inv_bucket;
 mod log_burst;
 mod mempool_removed;
+mod mempool_reply;
 mod mempool_sync;
 mod most_work;
 mod msg_decode;

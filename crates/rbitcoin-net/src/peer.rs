@@ -2258,6 +2258,7 @@ pub async fn on_heartbeat(
         maybe_expire_pending_cmpct(hub, follow, session, out_tx, std::time::Instant::now())?;
     }
     queue_due_tx_invs(hub, s, &follow.from_this_peer, out_tx);
+    crate::mempool_reply::queue_reply(hub, out_tx, follow, s).await?;
     crate::mempool_sync::queue_backlog_getdata(hub, s, out_tx).await?;
     queue_due_parent_getdata(hub, s, out_tx);
     let _ = maybe_queue_local_addr(hub, s, out_tx);
@@ -3925,6 +3926,9 @@ pub struct PeerFollowState {
     /// earlier lets it leave before the rest of that reply. A later ping
     /// replaces this nonce.
     pub parked_pong: Option<u64>,
+    /// The peer's BIP35 `mempool` request and the part of its reply not yet
+    /// queued.
+    pub mempool_reply: crate::mempool_reply::MempoolReply,
     /// Last hash of a full 500-entry `getblocks` page (Core
     /// `m_continuation_block`). Serving that block queues one `MSG_BLOCK` inv
     /// of the tip, which makes the peer send the next `getblocks`.
@@ -3982,11 +3986,37 @@ impl PeerFollowState {
             cfilter_tail: VecDeque::new(),
             cfilter_requests: VecDeque::new(),
             parked_pong: None,
+            mempool_reply: Default::default(),
             continuation_block: None,
             pending_no_base: Arc::new(NoBaseMap::new()),
             pending_no_base_kids: HashMap::new(),
         }
     }
+}
+
+/// The live tx a `getdata` item names. A pool that is busy is read on the
+/// blocking pool: `notfound` would make the peer give up on a tx this node
+/// announced.
+async fn getdata_pool_tx<F>(
+    hub: &ChainHub,
+    find: F,
+) -> Result<Option<bitcoin::Transaction>, NetError>
+where
+    F: Fn(&rbitcoin_mempool::ActiveMempool) -> Option<bitcoin::Transaction> + Send + 'static,
+{
+    let Some(mp) = hub.mempool() else {
+        return Ok(None);
+    };
+    if let Some(tx) = mp.try_read_pool(&find) {
+        return Ok(tx);
+    }
+    let mp = std::sync::Arc::clone(mp);
+    tokio::task::spawn_blocking(move || {
+        let _region = crate::reactor::BlockingRegion::enter();
+        find(&mp.lock_read())
+    })
+    .await
+    .map_err(|_| NetError::Protocol("getdata pool read join failed"))
 }
 
 #[doc(hidden)]
@@ -4570,6 +4600,10 @@ pub fn handle_peer_inventory_msg(
     follow: &mut PeerFollowState,
     session: Option<&crate::peers::LivePeer>,
 ) -> Result<(), NetError> {
+    // Only noted here, so the send budget does not drop it.
+    if matches!(payload, NetworkMessage::MemPool) {
+        return on_mempool(follow, session);
+    }
     // The reply that crossed the budget is already queued. Do not serve
     // another request until the writer drains.
     if session.is_some_and(|s| s.send_over_budget()) {
@@ -4584,8 +4618,7 @@ pub fn handle_peer_inventory_msg(
             ));
         }
         NetworkMessage::NotFound(items) => on_notfound(hub, session, items),
-        NetworkMessage::MemPool
-        | NetworkMessage::FilterLoad(_)
+        NetworkMessage::FilterLoad(_)
         | NetworkMessage::FilterAdd(_)
         | NetworkMessage::FilterClear => on_bloom_forbidden(follow, session)?,
         NetworkMessage::GetAddr => on_getaddr(hub, out_tx, session)?,
@@ -8724,6 +8757,16 @@ pub fn on_bloom_forbidden(
 ) -> Result<(), NetError> {
     punish_disconnect(&mut follow.ban_score, session);
     Ok(())
+}
+
+fn on_mempool(
+    follow: &mut PeerFollowState,
+    session: Option<&crate::peers::LivePeer>,
+) -> Result<(), NetError> {
+    if crate::mempool_reply::note_request(follow, session) {
+        return Ok(());
+    }
+    on_bloom_forbidden(follow, session)
 }
 
 #[doc(hidden)]

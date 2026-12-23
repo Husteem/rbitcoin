@@ -464,6 +464,14 @@ impl FeeSnapshot {
     }
 }
 
+/// One live tx in [`MempoolHub::relay_rows_in_mining_order`].
+pub(crate) struct RelayRow {
+    pub(crate) txid: Txid,
+    pub(crate) wtxid: Wtxid,
+    /// Modified fee over sigop-adjusted size, as `feefilter` compares it.
+    pub(crate) rate_sat_kvb: u64,
+}
+
 /// Published live-mempool txs (txid-sorted). Lazy: unix `/internal` mempool-tx
 /// pages Arc-load; admit only sets dirty. Esplora fills [`MempoolTxSnapEntry::json`]
 /// once per entry. `GET /mempool` uses the fee snapshot, not this.
@@ -3236,6 +3244,43 @@ impl MempoolHub {
         g.graph.iter().map(|(txid, e)| (*txid, e.wtxid)).collect()
     }
 
+    /// Every published live tx with its modified fee rate, best chunk first and
+    /// parents before children, and the highest relay sequence among them. A tx
+    /// whose admit has not published it yet is left out: its own announcement
+    /// follows.
+    pub(crate) fn relay_rows_in_mining_order(&self) -> (Vec<RelayRow>, u64) {
+        let deltas = self.prioritised_txs();
+        let delta = |id: Txid| deltas.get(&id).copied().unwrap_or(0);
+        let mut rows: Vec<RelayRow> = {
+            let g = self.lock_read();
+            let bytes_per_sigop = g.graph.bytes_per_sigop();
+            g.graph
+                .mining_order(&delta)
+                .into_iter()
+                .filter_map(|txid| {
+                    let e = g.graph.get(&txid)?;
+                    let fee = rbitcoin_consensus::policy::modified_fee_sat(e.fee_sat, delta(txid));
+                    Some(RelayRow {
+                        txid,
+                        wtxid: e.wtxid,
+                        rate_sat_kvb: rbitcoin_consensus::policy::fee_rate_sat_per_kvb(
+                            fee,
+                            e.adjusted_weight(bytes_per_sigop),
+                        ),
+                    })
+                })
+                .collect()
+        };
+        let mut last_seq = 0;
+        let ix = self.relay_index.lock().unwrap();
+        rows.retain(|row| {
+            let seq = ix.relay_seq.get(&row.wtxid);
+            last_seq = last_seq.max(seq.copied().unwrap_or(0));
+            seq.is_some()
+        });
+        (rows, last_seq)
+    }
+
     /// Queue one wtxid for both direction buckets. One accept or rebroadcast
     /// calls this once, so the backlog is global rather than per peer.
     pub fn enqueue_inv(&self, wtxid: Wtxid, size: u32) {
@@ -3900,6 +3945,11 @@ impl MempoolHub {
             .try_read()
             .ok()
             .and_then(|g| g.get_tx(txid).cloned())
+    }
+
+    /// `read` over the pool, or `None` when a writer holds it.
+    pub(crate) fn try_read_pool<T>(&self, read: impl Fn(&ActiveMempool) -> T) -> Option<T> {
+        Some(read(&*self.inner.try_read().ok()?))
     }
 
     /// Look up a live mempool tx by wtxid (BIP339 / compact v2).
