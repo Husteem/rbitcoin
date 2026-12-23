@@ -81,7 +81,7 @@ fn served_block(q: Queued) -> bitcoin::Block {
     }
 }
 
-fn frame_for(msg: NetworkMessage) -> FramedMessage {
+pub(crate) fn frame_for(msg: NetworkMessage) -> FramedMessage {
     let magic = Magic::from(Network::Regtest);
     let raw = RawNetworkMessage::new(magic, msg);
     let full = serialize(&raw);
