@@ -662,7 +662,9 @@ async fn pong_after(raw: &mut V2PlainSession, nonce: u64) -> bool {
 /// A relay peer sends transactions whose scripts fail. Nine of them and a
 /// policy reject leave the session up. A draft-only-breaking spend is admitted
 /// where hashstone has no height, and the tenth script failure closes it.
-/// Where hashstone has a height, the same spend is a script failure.
+/// Reopening on a network where hashstone has a height rechecks the saved
+/// pool asynchronously, drops the draft-invalid entry, and keeps the valid
+/// one usable in templates and block connect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn script_failures_disconnect_a_relay_peer_and_policy_rejects_do_not() {
     let mut params = ChainParams::regtest();
@@ -719,9 +721,14 @@ async fn script_failures_disconnect_a_relay_peer_and_policy_rejects_do_not() {
         "the tenth script failure disconnects the peer"
     );
 
-    // Reopen on a network where hashstone has a height with the saved pool
-    // and store: the unchecked saved entry is dropped, the same spend is a
-    // script failure, and the tenth failure closes the peer.
+    // Save a valid spend next to the draft-only-breaking one, then reopen
+    // on a network where hashstone has a height. Both reload unchecked: they
+    // are listed, absent from the template, and never skip block scripts,
+    // until the asynchronous startup recheck drops the bad entry, marks the
+    // valid one checked, and makes it template-eligible.
+    let valid = spend(&hub, 12, -20_000);
+    let valid_id = valid.compute_txid();
+    mp.admit(&valid).expect("valid saved spend");
     mp.flush().expect("persist the no-height store and pool");
     hub.query.flush().expect("flush store for active-draft copy");
     let active_store = t.dir.path().join("store");
@@ -741,8 +748,27 @@ async fn script_failures_disconnect_a_relay_peer_and_policy_rejects_do_not() {
     )
     .unwrap();
     assert!(
-        active_mp.contains(&draft_id),
-        "the saved draft spend reloads before attach"
+        active_mp.contains(&draft_id) && active_mp.contains(&valid_id),
+        "the saved entries reload before attach"
+    );
+    assert!(
+        !active_mp.mempool_loaded(),
+        "loaded rows carry no script evidence before the recheck"
+    );
+    let active_draft = spend(&active_hub, 1, -20_000);
+    let active_draft_id = active_draft.compute_txid();
+    let (_, skip_before) = active_mp.tip_script_pres(&[
+        active_draft.clone(),
+        valid.clone(),
+    ]);
+    assert!(
+        skip_before.is_empty(),
+        "unchecked loaded rows must not skip block scripts"
+    );
+    let picked_before = active_mp.select_block_template(active_mp.template_budget(0));
+    assert!(
+        picked_before.is_empty(),
+        "unchecked loaded rows must not enter a template"
     );
     active_mp.set_relay_enabled(true);
     let attach_hub = Arc::clone(&active_hub);
@@ -753,13 +779,29 @@ async fn script_failures_disconnect_a_relay_peer_and_policy_rejects_do_not() {
     })
     .await
     .expect("attach on a blocking worker");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !active_mp.mempool_loaded() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the startup recheck did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(
-        !active_mp.contains(&draft_id) && active_mp.live_count() == 0,
-        "enabling hashstone drafts drops the saved unchecked pool"
+        !active_mp.contains(&draft_id),
+        "the recheck drops the draft-invalid saved entry"
+    );
+    assert!(
+        active_mp.contains(&valid_id),
+        "the recheck keeps the valid saved entry"
+    );
+    let picked = active_mp.select_block_template(active_mp.template_budget(0));
+    assert!(
+        picked.iter().any(|(tx, _)| tx.compute_txid() == valid_id)
+            && picked.iter().all(|(tx, _)| tx.compute_txid() != draft_id),
+        "only the rechecked valid entry enters the template"
     );
     let (active_raw, _) = &mut active.clients[0];
-    let active_draft = spend(&active_hub, 1, -20_000);
-    let active_draft_id = active_draft.compute_txid();
     write_peer_msg(active_raw, NetworkMessage::Tx(active_draft.clone())).await;
     for height in 2..=10 {
         write_peer_msg(
@@ -790,6 +832,21 @@ async fn script_failures_disconnect_a_relay_peer_and_policy_rejects_do_not() {
         active_hub.accept_block(block).is_err(),
         "a block carrying the draft-invalid saved spend is rejected"
     );
+    let (_, skip_after) = active_mp.tip_script_pres(std::slice::from_ref(&valid));
+    assert!(
+        skip_after.contains(&valid_id.to_byte_array()),
+        "a rechecked valid saved spend is eligible for the block-connect script skip"
+    );
+    let valid_block = rbitcoin_consensus::mine_regtest_paying(
+        prev,
+        time.saturating_add(1),
+        height,
+        op_true.clone(),
+        vec![valid],
+    );
+    active_hub
+        .accept_block(valid_block)
+        .expect("the rechecked valid saved spend connects");
 }
 
 

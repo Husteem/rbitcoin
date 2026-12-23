@@ -27,7 +27,7 @@ pub fn getmempoolinfo(ctx: &RpcContext) -> Result<Value, Value> {
     let (size, bytes, total_fee) = mp.live_adjusted_totals();
     let (orphan_size, orphan_wu) = mp.orphan_stats();
     Ok(json!({
-        "loaded": true,
+        "loaded": mp.mempool_loaded(),
         "size": size,
         "bytes": bytes,
         "usage": bytes,

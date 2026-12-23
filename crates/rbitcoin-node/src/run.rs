@@ -804,7 +804,6 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     table.onion_bind_is_implicit = implicit_onion_bind.is_some();
     let immediate_relay = config.trusted;
     let hub = Arc::clone(&node.hub);
-    let enforce_bip54 = hub.params.enforce_bip54;
     let (mempool, mp_gen, mp_live) = tokio::task::spawn_blocking(move || {
         let _g = BlockingRegion::enter();
         let mp = MempoolHub::open_with_weight_persist_and_sigop_reserve(
@@ -815,7 +814,6 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             block_reserved_sigops,
         )?;
         mp.set_cluster_limits(cluster_count, cluster_kvb);
-        mp.set_enforce_bip54(enforce_bip54);
         if let Some(b) = bytes_per_sigop {
             mp.set_bytes_per_sigop(b);
         }
@@ -837,6 +835,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     .await
     .map_err(|e| NodeError::Config(format!("mempool open join: {e}")))?
     .map_err(NodeError::Config)?;
+    mempool.start_recheck_loaded();
     node.peers.attach_mempool(&mempool);
     // Before inbound opens at `publish_local_endpoints`, so no session is
     // stamped on the wall clock.
@@ -3326,6 +3325,9 @@ pub async fn sync_tx_relay(
     let Some(backfill) = edge else {
         return Ok(());
     };
+    if want {
+        mempool.start_recheck_loaded();
+    }
     node.peers
         .queue_feefilter_all(node.hub.feefilter_sat_kvb() as i64);
     if want {

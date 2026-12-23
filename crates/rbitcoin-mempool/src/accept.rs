@@ -13,7 +13,7 @@ use bitcoin::{OutPoint, Transaction, TxOut, Txid, Wtxid};
 use rbitcoin_consensus::policy::{self, PolicyResult};
 use rbitcoin_primitives::{bytes, Fk};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -614,12 +614,12 @@ pub fn first_missing_outpoint(
 pub fn verify_tx_scripts(
     tx: &Transaction,
     prevouts: Vec<TxOut>,
-    hashstone_drafts: bool,
+    rules: rbitcoin_consensus::TxRules,
 ) -> Result<(), AcceptError> {
     if prevouts.len() != tx.input.len() {
         return Err(AcceptError::Script("prevout count mismatch".into()));
     }
-    rbitcoin_consensus::verify_tx_scripts_unconfirmed(prevouts, tx.clone(), hashstone_drafts)
+    rbitcoin_consensus::verify_tx_scripts_rules(prevouts, tx.clone(), rules)
         .map_err(|e| AcceptError::Script(e.to_string()))
 }
 
@@ -713,6 +713,9 @@ pub struct PreparedAdmit {
     /// Tip height of the latest structural check. The commit stores it on
     /// the graph entry, so the entry reports the tip its admit checked.
     entry_height: u32,
+    /// Rules this admit was prepared and script-verified under. Stored on the
+    /// graph entry as its verification evidence at commit.
+    pub rules: rbitcoin_consensus::TxRules,
 }
 
 impl PreparedAdmit {
@@ -968,12 +971,8 @@ pub struct ActiveMempool {
     /// A flag-off open removes those transactions and their descendants. A
     /// removal that does not finish leaves the mark.
     pub trust_kept: HashSet<Txid>,
-    /// The chain enforces BIP 54 ([`Self::set_enforce_bip54`]).
-    pub enforce_bip54: bool,
-    /// The network gives hashstone a height.
-    pub hashstone_drafts: Arc<AtomicBool>,
-    /// Sidecar has entries admitted with hashstone drafts off.
-    pub hashstone_unchecked: Arc<AtomicBool>,
+    /// Rules admission and recheck apply, set from the chain's parameters.
+    rules: rbitcoin_consensus::TxRules,
     /// Live members an admit committed and may still take back, with the
     /// admits that hold each one. See [`Self::is_tentative`].
     tentative: std::collections::HashMap<Txid, Vec<u64>>,
@@ -1099,7 +1098,19 @@ impl ActiveMempool {
     /// whose inputs carry more than 2,500 signature operations
     /// (`bad-txns-legacy-sigops`). Off, both are ordinary admits.
     pub fn set_enforce_bip54(&mut self, enforce_bip54: bool) {
-        self.enforce_bip54 = enforce_bip54;
+        self.rules.bip54 = enforce_bip54;
+    }
+
+    /// Rules this pool currently applies.
+    pub fn rules(&self) -> rbitcoin_consensus::TxRules {
+        self.rules
+    }
+
+    /// Replace the pool's rules. Existing entries keep the evidence they were
+    /// verified with; stale evidence is excluded from templates and connect
+    /// skip until the recheck marks or drops it.
+    pub fn set_rules(&mut self, rules: rbitcoin_consensus::TxRules) {
+        self.rules = rules;
     }
 
     /// Overlay Core `-bytespersigop` (`0` disables sigop-adjusted size).
@@ -1170,10 +1181,8 @@ impl ActiveMempool {
             store.abandon_live()?;
         }
         let loaded = store.load_live_txs()?;
-        let ingested = Self::ingest_loaded(loaded, |_| (0, 0), TxGraph::new());
+        let ingested = Self::ingest_loaded(loaded, |_, _| (0, 0, None), TxGraph::new());
         store.set_live_count(ingested.graph.len() as u32);
-        let hashstone_drafts = Arc::new(AtomicBool::new(true));
-        let hashstone_unchecked = Arc::new(AtomicBool::new(store.drafts_unchecked));
         Ok(Self {
             store,
             graph: ingested.graph,
@@ -1195,9 +1204,7 @@ impl ActiveMempool {
             node_clock: Arc::new(AtomicU64::new(0)),
             loaded_accept: ingested.accept_secs,
             trust_kept: ingested.trust_kept,
-            enforce_bip54: false,
-            hashstone_drafts,
-            hashstone_unchecked,
+            rules: rbitcoin_consensus::TxRules::unconfirmed(true, false),
             tentative: std::collections::HashMap::new(),
             sequence: PoolSequence::default(),
             compact_stats: CompactStats::default(),
@@ -1430,8 +1437,14 @@ impl ActiveMempool {
         let live = loaded.len() as u32;
         let rows: Vec<(u32, Txid)> = loaded.iter().map(|l| (l.slot, l.packed.txid)).collect();
         // The same entries in new slots: each keeps the sequence its insert
-        // took and its height.
-        let kept = |txid: &Txid| self.graph.get(txid).map_or((0, 0), |e| (e.seq, e.height));
+        // took, its height, and the rules it was verified against. A duplicate
+        // txid with another witness supplies no evidence for this row.
+        let kept = |txid: &Txid, wtxid: &Wtxid| {
+            self.graph
+                .get(txid)
+                .filter(|e| e.wtxid == *wtxid)
+                .map_or((0, 0, None), |e| (e.seq, e.height, e.checked))
+        };
         let mut ingested = Self::ingest_loaded(loaded, kept, self.graph.empty_like());
         // A rollback puts a dead victim's mark back, then restores victims one
         // at a time. A compact between two restores cannot see that DEAD slot,
@@ -1477,7 +1490,7 @@ impl ActiveMempool {
     /// already carries the cluster limits and sigop knobs the index ranks on.
     pub fn ingest_loaded(
         loaded: Vec<crate::store::LiveTx>,
-        kept: impl Fn(&Txid) -> (u64, u32),
+        kept: impl Fn(&Txid, &Wtxid) -> (u64, u32, Option<rbitcoin_consensus::TxRules>),
         mut graph: TxGraph,
     ) -> IngestedLive {
         let mut bodies = std::collections::HashMap::new();
@@ -1491,7 +1504,7 @@ impl ActiveMempool {
                 trust_kept.insert(p.txid);
             }
             accept_secs.push((p.txid, p.wtxid, p.accept_secs));
-            let (seq, height) = kept(&p.txid);
+            let (seq, height, checked) = kept(&p.txid, &p.wtxid);
             let tx = Arc::new(p.tx);
             let entry = TxEntry {
                 txid: p.txid,
@@ -1504,6 +1517,7 @@ impl ActiveMempool {
                 slot: live.slot,
                 seq,
                 height,
+                checked,
                 parents: BTreeSet::new(),
                 children: BTreeSet::new(),
             };
@@ -1622,11 +1636,7 @@ impl ActiveMempool {
         };
         self.last_accept_stages.utxo_us = prep.utxo_us;
         let t_script = Instant::now();
-        let script_res = verify_tx_scripts(
-            tx,
-            prep.prevouts.clone(),
-            self.hashstone_drafts.load(Ordering::Acquire),
-        );
+        let script_res = verify_tx_scripts(tx, prep.prevouts.clone(), prep.rules);
         self.last_accept_stages.script_us = self
             .last_accept_stages
             .script_us
@@ -1788,6 +1798,7 @@ impl ActiveMempool {
             sibling_eviction,
             tested,
         } = opts;
+        let rules = self.rules;
         check_transaction(tx, waive)?;
         let check_tx = |r: Result<(), rbitcoin_consensus::ConsensusError>| {
             r.map_err(|e| {
@@ -1799,9 +1810,7 @@ impl ActiveMempool {
         }
         // A 64-byte tx has one input, so `check_transaction` cannot refuse it
         // first. A coinbase is `coinbase` before its size (Core `PreChecks`).
-        if self.enforce_bip54
-            && rbitcoin_consensus::block::reject_bip54_tx_size(tx.base_size()).is_err()
-        {
+        if rules.bip54 && rbitcoin_consensus::block::reject_bip54_tx_size(tx.base_size()).is_err() {
             return Err(AcceptError::CheckTransaction("txn-size-64".into()));
         }
         // What needs only the tx and the tip comes before the pool and the
@@ -1851,7 +1860,7 @@ impl ActiveMempool {
             },
         };
 
-        if self.enforce_bip54 {
+        if rules.bip54 {
             let spks: Vec<&[u8]> = prevouts
                 .iter()
                 .map(|o| o.script_pubkey.as_bytes())
@@ -1906,6 +1915,7 @@ impl ActiveMempool {
             tested,
             package,
             entry_height: tip.height,
+            rules,
         };
         // Core checks the cluster limits in PreChecks and runs
         // `ReplacementChecks` right after it, both before scripts. A
@@ -2273,6 +2283,7 @@ impl ActiveMempool {
             slot,
             seq: self.sequence.next(),
             height: self.kept_heights.remove(&txid).unwrap_or(prep.entry_height),
+            checked: (prep.trust_warn.is_none()).then_some(prep.rules),
             parents: BTreeSet::new(),
             children: BTreeSet::new(),
         };
@@ -2330,10 +2341,6 @@ impl ActiveMempool {
         // out, that replaced nothing.
         self.sequence.note_returned(txid);
 
-        if !self.hashstone_drafts.load(Ordering::Acquire) {
-            self.store.drafts_unchecked = true;
-            self.hashstone_unchecked.store(true, Ordering::Release);
-        }
         Ok(AcceptResult {
             txid,
             fee_sat,
@@ -3357,11 +3364,7 @@ impl ActiveMempool {
         prep.keep_mark = waive;
         prep.keep_accept_secs = accept_secs;
         prep.restoring = true;
-        if let Err(e) = verify_tx_scripts(
-            tx,
-            prep.prevouts.clone(),
-            self.hashstone_drafts.load(Ordering::Acquire),
-        ) {
+        if let Err(e) = verify_tx_scripts(tx, prep.prevouts.clone(), prep.rules) {
             match trust_script_reason(waive, &e) {
                 Some(reason) => push_trust_warn(&mut prep.trust_warn, reason),
                 None => return Err(e),
@@ -3529,37 +3532,6 @@ impl ActiveMempool {
             let _ = self.store.persist_if_dirty();
         }
         Ok(n)
-    }
-
-    /// Drop every live entry after entries admitted without hashstone
-    /// drafts were found on disk, and clear the sidecar flag. The in-memory
-    /// pool clears even if the sidecar flush fails, so this run never uses
-    /// the unchecked entries.
-    pub fn drop_unchecked_pool(&mut self) -> Result<(), MempoolError> {
-        let flushed = (|| {
-            self.store.drafts_unchecked = false;
-            let n = self.store.abandon_live()?;
-            if n == 0 {
-                self.store.flush()?;
-            }
-            Ok(())
-        })();
-        self.graph = self.graph.empty_like();
-        self.bodies.clear();
-        self.vin_aux.clear();
-        self.orphanage = Orphanage::new();
-        self.last_accept_stages = AcceptStageUs::default();
-        self.recent_invalid.clear();
-        self.extra_compact.clear();
-        self.extra_compact_bytes = 0;
-        self.last_evicted.clear();
-        self.undone_replacements.clear();
-        self.undone_accept_secs.clear();
-        self.kept_heights.clear();
-        self.loaded_accept.clear();
-        self.trust_kept.clear();
-        self.hashstone_unchecked.store(false, Ordering::Release);
-        flushed
     }
 
     /// `pwrite` DEAD for each live id. Does not sync.
@@ -3948,6 +3920,56 @@ impl ActiveMempool {
         let _ = self.store.sync_deaths();
     }
 
+    /// True when a live non-trust entry has no evidence covering the pool's
+    /// current rules. Those entries are excluded from templates and block
+    /// connect script skips until the startup recheck refreshes them.
+    pub fn has_unchecked_entries(&self) -> bool {
+        let rules = self.rules;
+        self.graph.iter().any(|(id, e)| {
+            !self.trust_kept.contains(id)
+                && !e.checked.is_some_and(|checked| checked.covers(&rules))
+        })
+    }
+
+    /// Mark `txid` checked under `rules` if its witness identity still matches.
+    /// Updates a changed sigop cost in the graph and durable record. Returns
+    /// whether the entry was present and marked.
+    pub fn mark_checked(
+        &mut self,
+        txid: &Txid,
+        wtxid: &Wtxid,
+        rules: rbitcoin_consensus::TxRules,
+        sigop_cost: u64,
+    ) -> bool {
+        let Some(entry) = self.graph.get(txid) else {
+            return false;
+        };
+        if entry.wtxid != *wtxid || self.trust_kept.contains(txid) {
+            return false;
+        }
+        let slot = entry.slot;
+        if entry.sigop_cost != sigop_cost {
+            self.graph.set_sigop_cost(txid, sigop_cost);
+            if let Err(e) = self.store.set_sigop_cost(slot, sigop_cost) {
+                rbitcoin_log::warn!("mempool: sigops write-back {txid}: {e}");
+            }
+        }
+        self.graph.set_checked(txid, Some(rules));
+        true
+    }
+
+    /// Remove a rechecked entry and its descendants if its witness identity
+    /// still matches. Returns every txid that left the graph.
+    pub fn drop_recheck_failure(&mut self, txid: &Txid, wtxid: &Wtxid) -> Vec<Txid> {
+        let Some(entry) = self.graph.get(txid) else {
+            return Vec::new();
+        };
+        if entry.wtxid != *wtxid || self.trust_kept.contains(txid) {
+            return Vec::new();
+        }
+        self.remove_txid_tree(txid, Removal::Committed(RemovalReason::Reorg))
+    }
+
     /// Lookup a live body (for tests / Electrum unconf).
     pub fn get_tx(&self, txid: &Txid) -> Option<&Transaction> {
         self.bodies.get(txid).map(|a| a.as_ref())
@@ -4003,8 +4025,16 @@ impl ActiveMempool {
         budget: SelectBudget,
         delta: impl Fn(Txid) -> i64,
     ) -> Vec<(Arc<Transaction>, Selected)> {
+        let rules = self.rules;
         self.graph
-            .select_block_template(budget, delta, |id| self.trust_kept.contains(id))
+            .select_block_template(budget, delta, |id| {
+                self.trust_kept.contains(id)
+                    || !self
+                        .graph
+                        .get(id)
+                        .and_then(|e| e.checked)
+                        .is_some_and(|checked| checked.covers(&rules))
+            })
             .into_iter()
             .filter_map(|s| self.bodies.get(&s.txid).map(|tx| (Arc::clone(tx), s)))
             .collect()

@@ -1046,6 +1046,99 @@ impl ScriptVerifyFlags {
         let ctx = ValidationContext::at(params, Height(height), Milestone::NONE);
         Self::consensus_at(&ctx, block_hash, bip16)
     }
+
+    /// Passing scripts under `self` implies passing them under `required`.
+    ///
+    /// Every flag is monotone: enabling one only rejects more scripts, so a
+    /// flag `required` turns on must be on in `self`; a flag `self` turns on
+    /// while `required` leaves off is safe. The bit conversion destructures
+    /// exhaustively so a new flag cannot be added until someone classifies it.
+    pub const fn covers(&self, required: &Self) -> bool {
+        let have = self.flag_bits();
+        let need = required.flag_bits();
+        have & need == need
+    }
+
+    const fn flag_bits(self) -> u32 {
+        let Self {
+            bip65_active,
+            bip112_active,
+            bip66_active,
+            bip16_active,
+            taproot_active,
+            p2mr_active,
+            tapscript_c2_active,
+            minimal_if,
+            nullfail,
+            low_s,
+            strictenc,
+            null_dummy,
+            minimal_data,
+            witness_pubkeytype,
+            witness_active,
+            discourage_upgradable_witness,
+            const_scriptcode,
+            cleanstack,
+        } = self;
+        (bip65_active as u32)
+            | ((bip112_active as u32) << 1)
+            | ((bip66_active as u32) << 2)
+            | ((bip16_active as u32) << 3)
+            | ((taproot_active as u32) << 4)
+            | ((p2mr_active as u32) << 5)
+            | ((tapscript_c2_active as u32) << 6)
+            | ((minimal_if as u32) << 7)
+            | ((nullfail as u32) << 8)
+            | ((low_s as u32) << 9)
+            | ((strictenc as u32) << 10)
+            | ((null_dummy as u32) << 11)
+            | ((minimal_data as u32) << 12)
+            | ((witness_pubkeytype as u32) << 13)
+            | ((witness_active as u32) << 14)
+            | ((discourage_upgradable_witness as u32) << 15)
+            | ((const_scriptcode as u32) << 16)
+            | ((cleanstack as u32) << 17)
+    }
+}
+
+/// Transaction rules a mempool entry was actually verified against, and the
+/// subset a block connect may rely on. A new non-script consensus tx rule adds
+/// a field here so stored evidence and every skip gate move together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxRules {
+    pub scripts: ScriptVerifyFlags,
+    pub bip54: bool,
+}
+
+impl TxRules {
+    /// The rules unconfirmed admission and the post-startup recheck apply.
+    pub const fn unconfirmed(hashstone: bool, enforce_bip54: bool) -> Self {
+        Self {
+            scripts: ScriptVerifyFlags::unconfirmed(hashstone),
+            bip54: enforce_bip54,
+        }
+    }
+
+    /// The rules a chain's mempool applies, from its parameters.
+    pub fn from_chain(params: &ChainParams) -> Self {
+        Self::unconfirmed(params.hashstone_height() != u32::MAX, params.enforce_bip54)
+    }
+
+    /// Rules a block connect at `height`/`block_hash` requires. BIP16 is
+    /// assumed active, which over-approximates the exception block and is safe:
+    /// a stricter script check still covers the block's looser one.
+    pub fn for_block(params: &ChainParams, height: u32, block_hash: &[u8; 32]) -> Self {
+        let ctx = ValidationContext::at(params, Height(height), Milestone::NONE);
+        Self {
+            scripts: ScriptVerifyFlags::consensus_at(&ctx, block_hash, true),
+            bip54: params.enforce_bip54,
+        }
+    }
+
+    /// Passing the checks in `self` implies passing `required`.
+    pub const fn covers(&self, required: &Self) -> bool {
+        self.scripts.covers(&required.scripts) && (!required.bip54 || self.bip54)
+    }
 }
 
 /// Bytes of one pinned prevout. The `Arc` is the pin allocation; `parts`

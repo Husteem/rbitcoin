@@ -506,6 +506,182 @@ fn testnet4_defaults_full_scripts_with_core_min_chain_work() {
     );
 }
 
+/// Mempool admission's unconfirmed rule set is a superset of every block's
+/// required rules on each network, so evidence captured once covers scripts at
+/// every height. A flag turned off that a block needs is not covered, and the
+/// same holds for non-script consensus tx rules such as BIP 54.
+#[test]
+fn tx_rules_unconfirmed_covers_block_rules_at_every_activation_boundary() {
+    use rbitcoin_consensus::TxRules;
+
+    let mut networks = vec![
+        ChainParams::mainnet(),
+        ChainParams::testnet(),
+        ChainParams::signet(),
+        ChainParams::testnet4(),
+        ChainParams::regtest(),
+        ChainParams::testnet5(),
+    ];
+    let mut overlay = ChainParams::regtest();
+    overlay
+        .apply_test_activation_height("hashstone", 200)
+        .unwrap();
+    networks.push(overlay);
+
+    let mut heights = vec![0, 1, 2, 64, 65, 66, 110, 111, 112, 113, 140, 141, 142];
+    for p in &networks {
+        heights.extend([
+            170_060,
+            p.btc.bip34_height.saturating_sub(1),
+            p.btc.bip34_height,
+            p.csv_height().saturating_sub(1),
+            p.csv_height(),
+            p.segwit_height().saturating_sub(1),
+            p.segwit_height(),
+            p.taproot_height().saturating_sub(1),
+            p.taproot_height(),
+            p.hashstone_height().saturating_sub(1),
+            p.hashstone_height().min(2_000_000_000),
+            1_000_000_000,
+        ]);
+    }
+    heights.sort_unstable();
+    heights.dedup();
+    for p in &networks {
+        let mempool = TxRules::from_chain(p);
+        for &h in &heights {
+            let block = TxRules::for_block(p, h, &[0x11; 32]);
+            assert!(
+                mempool.covers(&block),
+                "{:?} mempool rules must cover block height {h}",
+                p.network
+            );
+        }
+    }
+
+    let off = TxRules::unconfirmed(false, false);
+    let on = TxRules::unconfirmed(true, false);
+    assert!(on.covers(&off), "drafts-on checks imply drafts-off rules");
+    assert!(
+        !off.covers(&on),
+        "drafts-off evidence cannot cover drafts-on"
+    );
+    let bip54 = TxRules::unconfirmed(true, true);
+    assert!(
+        !on.covers(&bip54),
+        "unchecked BIP 54 evidence is not covered"
+    );
+    assert!(bip54.covers(&on), "BIP 54 checks imply the plain rules");
+}
+
+/// Every script flag is monotone: turning it on can only add checks, so a
+/// checker with any single required flag missing does not cover it.
+#[test]
+fn script_verify_flags_covers_requires_every_flag() {
+    use rbitcoin_consensus::block::ScriptVerifyFlags;
+
+    let none = ScriptVerifyFlags {
+        bip65_active: false,
+        bip112_active: false,
+        bip66_active: false,
+        bip16_active: false,
+        taproot_active: false,
+        p2mr_active: false,
+        tapscript_c2_active: false,
+        minimal_if: false,
+        nullfail: false,
+        low_s: false,
+        strictenc: false,
+        null_dummy: false,
+        minimal_data: false,
+        witness_pubkeytype: false,
+        witness_active: false,
+        discourage_upgradable_witness: false,
+        const_scriptcode: false,
+        cleanstack: false,
+    };
+    let one_of = [
+        ScriptVerifyFlags {
+            bip65_active: true,
+            ..none
+        },
+        ScriptVerifyFlags {
+            bip112_active: true,
+            ..none
+        },
+        ScriptVerifyFlags {
+            bip66_active: true,
+            ..none
+        },
+        ScriptVerifyFlags {
+            bip16_active: true,
+            ..none
+        },
+        ScriptVerifyFlags {
+            taproot_active: true,
+            ..none
+        },
+        ScriptVerifyFlags {
+            p2mr_active: true,
+            ..none
+        },
+        ScriptVerifyFlags {
+            tapscript_c2_active: true,
+            ..none
+        },
+        ScriptVerifyFlags {
+            minimal_if: true,
+            ..none
+        },
+        ScriptVerifyFlags {
+            nullfail: true,
+            ..none
+        },
+        ScriptVerifyFlags {
+            low_s: true,
+            ..none
+        },
+        ScriptVerifyFlags {
+            strictenc: true,
+            ..none
+        },
+        ScriptVerifyFlags {
+            null_dummy: true,
+            ..none
+        },
+        ScriptVerifyFlags {
+            minimal_data: true,
+            ..none
+        },
+        ScriptVerifyFlags {
+            witness_pubkeytype: true,
+            ..none
+        },
+        ScriptVerifyFlags {
+            witness_active: true,
+            ..none
+        },
+        ScriptVerifyFlags {
+            discourage_upgradable_witness: true,
+            ..none
+        },
+        ScriptVerifyFlags {
+            const_scriptcode: true,
+            ..none
+        },
+        ScriptVerifyFlags {
+            cleanstack: true,
+            ..none
+        },
+    ];
+    for (i, req) in one_of.iter().enumerate() {
+        assert!(!none.covers(req), "flag {i} must be covered");
+        assert!(req.covers(&none), "extra flag {i} is monotone");
+        assert!(req.covers(req), "reflexive flag {i}");
+    }
+    assert!(none.covers(&none));
+}
+
 /// The P2MR and leaf version 0xc2 drafts are one deployment, on regtest only,
 /// from height 1 as in the reference branch of Core, and
 /// `-testactivationheight=hashstone@H` moves it. Confirm's script flags follow
