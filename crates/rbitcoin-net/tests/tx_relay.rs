@@ -9241,7 +9241,8 @@ fn wtxid_inv_offloads_on_contention_without_blocking_tokio_worker() {
 
     // 1b. The peer asks for that announced tx, by each hash, while the pool is
     //     being written. Core drops our announcement on `notfound`. Only the
-    //     first item meets the write: the probe that runs on its yield ends it.
+    //     first item meets the write: the harness releases it once the worker
+    //     has run the probe, before the second lookup starts.
     peer.note_announced_tx(live_tx.compute_txid(), live_w);
     let absent = Inventory::WTx(Wtxid::from_byte_array([0xde; 32]));
     for item in [
