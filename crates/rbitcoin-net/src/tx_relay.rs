@@ -4147,16 +4147,25 @@ impl MempoolHub {
         g.get_tx(&txid).cloned()
     }
 
-    /// The live tx a `getdata` item names. `None` is a pool write in progress
+    /// Txid and wtxid of the live tx a `getdata` item names, from the pool
+    /// entry: no body is copied or hashed. `None` is a pool write in progress
     /// on a Tokio worker: ask again from the blocking pool. `Some(None)` is a
     /// tx the pool does not hold.
-    pub(crate) fn pool_tx_or_busy(&self, item: &Inventory) -> Option<Option<Transaction>> {
+    pub(crate) fn pool_ids_or_busy(&self, item: &Inventory) -> Option<Option<(Txid, Wtxid)>> {
         let g = self.read_or_contended()?;
         let txid = match item {
             Inventory::WTx(wtxid) => g.graph.txid_for_wtxid(wtxid),
             Inventory::Transaction(txid) | Inventory::WitnessTransaction(txid) => Some(*txid),
             _ => None,
         };
+        Some(txid.and_then(|txid| Some((txid, g.graph.get(&txid)?.wtxid))))
+    }
+
+    /// A copy of the live tx with this wtxid. `None` and `Some(None)` are as
+    /// for [`Self::pool_ids_or_busy`].
+    pub(crate) fn pool_tx_or_busy(&self, wtxid: &Wtxid) -> Option<Option<Transaction>> {
+        let g = self.read_or_contended()?;
+        let txid = g.graph.txid_for_wtxid(wtxid);
         Some(txid.and_then(|txid| g.get_tx(&txid).cloned()))
     }
 
