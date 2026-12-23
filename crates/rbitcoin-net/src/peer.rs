@@ -3995,10 +3995,12 @@ impl PeerFollowState {
 }
 
 /// The live tx a `getdata` item names. A pool that is busy is read on the
-/// blocking pool: `notfound` would make the peer give up on a tx this node
-/// announced.
+/// blocking pool when this peer may have the tx: `notfound` would make it
+/// give up on a tx this node announced.
 async fn getdata_pool_tx<F>(
     hub: &ChainHub,
+    session: Option<&crate::peers::LivePeer>,
+    item: &Inventory,
     find: F,
 ) -> Result<Option<bitcoin::Transaction>, NetError>
 where
@@ -4009,6 +4011,22 @@ where
     };
     if let Some(tx) = mp.try_read_pool(&find) {
         return Ok(tx);
+    }
+    let may_have = session.is_some_and(|s| {
+        let (wtxid, announced_as) = match item {
+            Inventory::WTx(w) => (*w, *item),
+            Inventory::Transaction(t) | Inventory::WitnessTransaction(t) => {
+                match mp.indexed_wtxid(t) {
+                    Some(w) => (w, s.tx_announcement(*t, w)),
+                    None => return false,
+                }
+            }
+            _ => return false,
+        };
+        s.has_announced(&announced_as) || mp.is_relay_servable(&wtxid, s.last_inv_sequence())
+    });
+    if !may_have {
+        return Ok(None);
     }
     let mp = std::sync::Arc::clone(mp);
     tokio::task::spawn_blocking(move || {
@@ -4037,7 +4055,9 @@ pub fn serve_mempool_getdata(
     let wtxid = tx.compute_wtxid();
     let announced = session.is_some_and(|s| s.has_announced(&s.tx_announcement(txid, wtxid)));
     let last_inv = session.map(|s| s.last_inv_sequence()).unwrap_or(1);
-    if announced || mp.is_relay_servable(&wtxid, last_inv) {
+    // A tx in isolated broadcast is served only to a peer it was announced to.
+    // A later tx moves the sequence past it.
+    if announced || (mp.is_relay_servable(&wtxid, last_inv) && !mp.skip_standing_inv(&txid)) {
         mp.mark_broadcast(&txid);
         out_tx.send(NetworkMessage::Tx(getdata_tx(item, tx)))?;
         return Ok(true);

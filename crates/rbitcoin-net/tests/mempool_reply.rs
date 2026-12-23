@@ -238,14 +238,38 @@ async fn sends_the_pool_best_chunk_first_and_serves_it(
     // make the peer give up on a tx this node announced.
     let want = wtxids.map(Inventory::WTx).to_vec();
     let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (free_tx, free_rx) = std::sync::mpsc::channel::<()>();
     let busy = Arc::clone(mp);
     let admit = std::thread::spawn(move || {
         let _g = busy.lock_write();
         held_tx.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
+        free_rx.recv().unwrap();
     });
     held_rx.recv().unwrap();
-    p.send(hub, NetworkMessage::GetData(want)).await;
+    // A tx the peer was never offered does not wait for the pool.
+    let unknown = Inventory::WTx(bitcoin::hashes::Hash::from_byte_array([7; 32]));
+    {
+        let mut asked = std::pin::pin!(p.send(hub, NetworkMessage::GetData(vec![unknown])));
+        let first = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(asked.as_mut(), cx))
+        })
+        .await;
+        if first.is_pending() {
+            free_tx.send(()).unwrap();
+            panic!("an unknown tx waited for the pool");
+        }
+    }
+    assert!(matches!(p.sent().as_slice(), [NetworkMessage::NotFound(_)]));
+    {
+        let mut asked = std::pin::pin!(p.send(hub, NetworkMessage::GetData(want)));
+        let first = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(asked.as_mut(), cx))
+        })
+        .await;
+        assert!(first.is_pending(), "answered without the pool");
+        free_tx.send(()).unwrap();
+        asked.await;
+    }
     admit.join().unwrap();
     let served: Vec<Txid> = p
         .sent()
@@ -256,6 +280,15 @@ async fn sends_the_pool_best_chunk_first_and_serves_it(
         })
         .collect();
     assert_eq!(served, listed.map(|tx| tx.compute_txid()));
+
+    // The sequence is past the tx in isolated broadcast. A peer that knows
+    // its hash still does not get it.
+    let own = Inventory::WTx(own.compute_wtxid());
+    p.send(hub, NetworkMessage::GetData(vec![own])).await;
+    match p.sent().as_slice() {
+        [NetworkMessage::NotFound(items)] => assert_eq!(items, &[own]),
+        other => panic!("expected notfound, got {other:?}"),
+    }
 }
 
 async fn start_node(label: &str) -> (rbitcoin_query::testutil::TempDir, rbitcoin_net::P2PNode) {

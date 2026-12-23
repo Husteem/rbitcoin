@@ -7616,6 +7616,12 @@ impl MempoolHub {
             .is_some_and(|s| *s < last_inv_seq)
     }
 
+    /// The witness the relay index holds for `txid`.
+    pub(crate) fn indexed_wtxid(&self, txid: &Txid) -> Option<Wtxid> {
+        let ix = self.relay_index.lock().unwrap();
+        ix.wtxid_by_txid.get(txid).copied()
+    }
+
     /// Entry sequence for a live wtxid, if we assigned one.
     pub fn relay_seq_of(&self, wtxid: &Wtxid) -> Option<u64> {
         self.relay_index
