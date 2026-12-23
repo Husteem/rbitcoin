@@ -1085,13 +1085,15 @@ slot/full/schema errors.
   scheduler again.
 
   A catch-up that finishes is unchanged, and a non-zero tip
-  that has not finished catch-up stays in IBD. While IBD has not reached a
-  first peer, `submitblock` and inbound peers can still extend the tip, and
-  IBD ends once that tip is above genesis, recent (`--max-tip-age`), and at
-  `--min-chain-work`, and no heavier header chain is stored. This is for a peer you expect
+  that has not finished catch-up stays in IBD. This is for a peer you expect
   to show up with a short chain. A fresh mainnet or signet datadir pointed at
   a full node stays on this slower path for the rest of the process whenever
   the first dial accepts nothing.
+- **Catch-up with every peer down.** Until IBD reaches a first peer,
+  `submitblock` and inbound peers still extend the tip. IBD ends without a
+  peer once the tip is above genesis, recent (`--max-tip-age`), and at
+  `--min-chain-work`, and no heavier header chain is stored. Tip follow then
+  keeps dialing `--connect`.
 - Tx inv/getdata/tx relay is **off during IBD**; enabled in tip mode after catch-up.
 - **BIP152 compact blocks v2:** `sendcmpct` high-bandwidth. Mempool/orphan/`extra_compact` short-id fill +
   `getblocktxn` / `blocktxn`. Full witness getdata fallback. We also **serve** `getblocktxn`.

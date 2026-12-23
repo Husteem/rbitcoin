@@ -776,7 +776,7 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
                 let current = self.tip_is_current().await;
                 // A dial may have ended while the header scan ran.
                 self.take_ended(Duration::ZERO).await;
-                if current && self.slots.is_empty() {
+                if current && self.slots.is_empty() && !(self.cancelled)() {
                     return Err(NoFirstPeer::TipCurrent);
                 }
             }

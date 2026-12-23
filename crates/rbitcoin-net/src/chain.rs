@@ -1968,13 +1968,18 @@ impl ChainHub {
 
     /// Nothing is known to download: the tip is above genesis, recent, meets
     /// the `--min-chain-work` floor, and no stored header path has more work.
-    /// The header scan reads every stored header, so it runs last.
+    /// The header scan reads every stored header, so it runs last. False when
+    /// the tip moved or a header was stored meanwhile: the checks then did not
+    /// all see one chain.
     pub fn tip_is_current(&self) -> bool {
         crate::reactor::assert_not_reactor("ChainHub::tip_is_current");
+        let seen = || (self.tip_hash(), self.query.store().header_count());
+        let before = seen();
         self.tip_height().is_some_and(|h| h > 0)
             && !self.tip_is_stale_for_ibd()
             && self.meets_minimum_chain_work()
             && !self.stored_header_chain_heavier_than_tip()
+            && seen() == before
     }
 
     /// Hash and height come from one confirmed row. A missing row or a read
