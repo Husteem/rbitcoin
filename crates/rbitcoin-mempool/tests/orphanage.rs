@@ -947,7 +947,7 @@ fn acct_orphan(parents: &[Txid], inputs: usize, pad: usize, n: u32) -> Transacti
 }
 
 /// Recompute every counter of `o` from its parked entries and compare.
-fn assert_orphanage_accounting(o: &Orphanage, max_count: usize, peers: u64, step: usize, op: &str) {
+fn assert_orphanage_accounting(o: &Orphanage, peers: u64, step: usize, op: &str) {
     use std::collections::{BTreeMap, HashMap, HashSet};
     let ctx = format!("step {step} ({op})");
     let mut weight = 0u64;
@@ -996,10 +996,6 @@ fn assert_orphanage_accounting(o: &Orphanage, max_count: usize, peers: u64, step
             peer_weight.contains_key(&p),
             "{ctx}: per-peer index of peer {p}"
         );
-        assert!(
-            o.peer_orphan_weight(p) <= ORPHAN_RESERVED_WEIGHT_PER_PEER,
-            "{ctx}: peer {p} over its reserve"
-        );
         let mut rows = peer_rows.remove(&p).unwrap_or_default();
         rows.sort();
         assert_eq!(o.peer_seq_rows(p), rows, "{ctx}: seq index of peer {p}");
@@ -1038,11 +1034,6 @@ fn assert_orphanage_accounting(o: &Orphanage, max_count: usize, peers: u64, step
         fifo,
         o.by_wtxid.keys().copied().collect::<HashSet<_>>(),
         "{ctx}: fifo"
-    );
-    assert!(o.len() <= max_count, "{ctx}: over the count cap");
-    assert!(
-        o.total_latency_score() <= DEFAULT_ORPHAN_MAX_LATENCY_SCORE,
-        "{ctx}: over the latency cap"
     );
 }
 
@@ -1183,16 +1174,21 @@ fn step_orphanage(
     }
 }
 
-/// Every operation that parks, announces, claims, settles, evicts or removes
-/// an orphan keeps the counters equal to a recount of the parked entries.
+/// The counters equal a recount of the parked entries while operations park,
+/// announce, claim, settle, evict and remove orphans.
 /// Two runs: a small count cap and few peers, so count and per-peer reserve
 /// eviction run often, and the default limits with many peers and wide
 /// orphans, so the latency cap runs.
+///
+/// Both runs check the count, latency and per-peer caps after every step. The
+/// small run also recounts after every step. The wide run holds hundreds of
+/// orphans, so it recounts only every 16th step. The sequence is fixed: set
+/// its `every` to 1 to find the step that broke.
 #[test]
-fn orphanage_counters_match_a_recount_after_every_operation() {
-    for (seed, max_count, peers, wide) in [
-        (0x2750_0001u64, 40usize, 7u64, false),
-        (0x2750_0002u64, DEFAULT_ORPHAN_MAX_COUNT, 60u64, true),
+fn orphanage_counters_match_a_recount() {
+    for (seed, max_count, peers, wide, every) in [
+        (0x2750_0001u64, 40usize, 7u64, false, 1usize),
+        (0x2750_0002u64, DEFAULT_ORPHAN_MAX_COUNT, 60u64, true, 16),
     ] {
         let mut rng = Rng(seed);
         let mut o = Orphanage::with_limits(DEFAULT_ORPHAN_MAX_WEIGHT, max_count);
@@ -1213,7 +1209,20 @@ fn orphanage_counters_match_a_recount_after_every_operation() {
                 wide,
                 step,
             );
-            assert_orphanage_accounting(&o, max_count, peers, step, name);
+            assert!(o.len() <= max_count, "step {step} ({name}): count cap");
+            assert!(
+                o.total_latency_score() <= DEFAULT_ORPHAN_MAX_LATENCY_SCORE,
+                "step {step} ({name}): latency cap"
+            );
+            for p in 0..=peers {
+                assert!(
+                    o.peer_orphan_weight(p) <= ORPHAN_RESERVED_WEIGHT_PER_PEER,
+                    "step {step} ({name}): peer {p} over its reserve"
+                );
+            }
+            if (step + 1) % every == 0 {
+                assert_orphanage_accounting(&o, peers, step, name);
+            }
             latency_capped |= o.total_latency_score() + 4 > DEFAULT_ORPHAN_MAX_LATENCY_SCORE;
         }
         assert_eq!(latency_capped, wide, "seed {seed:#x}: latency cap reached");
