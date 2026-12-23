@@ -267,6 +267,32 @@ async fn addrv2_relay_filters_time_and_own_addresses() {
     );
 }
 
+/// A neighbor's writer task has ended but its session is still listed. The
+/// peer whose addresses are relayed stays connected, and the other neighbor
+/// still gets its share.
+#[test]
+fn addr_relay_past_a_closed_neighbor_keeps_the_sender() {
+    let (peers, _book) = hostile_peer_book(None);
+    let addr = |n: u8| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(5, 6, 7, n)), 8333);
+    let src = reg_v2(&peers, addr(1));
+    let closed = reg_v2(&peers, addr(2));
+    let live = reg_v2(&peers, addr(3));
+    let (_closed_tx, closed_rx) = closed.open_out();
+    let (_live_tx, mut live_rx) = live.open_out();
+    drop(closed_rx);
+    peers.set_mock_now(src.connected_at_secs() + 10_000);
+    let t = peers.now_secs() as u32 - 60;
+    let rows: Vec<AddrV2Message> = (1..=8u8)
+        .map(|n| addrv2_row(t, AddrV2::Ipv4(Ipv4Addr::new(9, 9, 9, n)), 8333))
+        .collect();
+    let mut follow = PeerFollowState::new();
+    on_addrv2(&mut follow, Some(src.as_ref()), &rows)
+        .expect("a closed neighbor does not end the sender's session");
+    let got = drain_addrv2(&mut live_rx);
+    assert!(!got.is_empty(), "the live neighbor gets its share");
+    assert!(got.iter().all(|r| rows.contains(r)), "{got:?}");
+}
+
 /// Self-announcements keep full time across ports, v1 `getaddr` stamps only
 /// returned rows, and a future peers-file timestamp is backdated once.
 #[test]
