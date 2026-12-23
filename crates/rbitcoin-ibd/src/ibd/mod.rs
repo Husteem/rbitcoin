@@ -70,7 +70,7 @@ use assign::bq_pipeline_saturated;
 pub use assign::{assign_work_ordered, AssignDepth};
 use cadence::IbdLoopCadence;
 use dial::{
-    admit_cooldown_fallback, alive_dial_addrs, apply_dial_result, dial_batch, dial_blocked_addrs,
+    admit_cooldown_fallback, alive_dial_addrs, apply_dial_result, dial_blocked_addrs,
     dial_result_banned, disconnect_relative_slow_block_peers, disconnect_stalled_block_peers,
     drop_banned_slots, expire_addr_cooldown, redial_want, release_peer_block_work,
 };
@@ -114,7 +114,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 
 /// Per-second [`IbdWorkState::hygiene`], and [`IbdWorkState::deep_hygiene`]
 /// on its own cadence.
@@ -664,17 +663,195 @@ fn header_path_empty(ordered_empty: bool, headers_done: bool) -> bool {
     ordered_empty && !headers_done
 }
 
-/// Sleep `delay` in short ticks. Returns true as soon as `cancelled` does.
-async fn sleep_unless_cancelled(delay: Duration, cancelled: impl Fn() -> bool) -> bool {
-    let until = Instant::now() + delay;
-    while !cancelled() {
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return false;
+type AddrCooldown = HashMap<rbitcoin_net::NetAddr, Instant>;
+type AddrStrikes = HashMap<rbitcoin_net::NetAddr, u8>;
+
+/// Startup's search for the first peers.
+struct FirstPeers<'a, C> {
+    dials: &'a mut dial::Dials,
+    peer_sess: &'a mut PeerBookSession,
+    perms: Option<&'a rbitcoin_net::peers::PeerHub>,
+    cancelled: &'a C,
+    slots: Vec<peer_io::PeerSlot>,
+    cooldown: AddrCooldown,
+    strikes: AddrStrikes,
+}
+
+impl<C: Fn() -> bool> FirstPeers<'_, C> {
+    /// Dial waves of untried addresses until one settles with a peer. After
+    /// `initial_dial_waves` waves, or with the book used up,
+    /// [`Peerless::GiveUp`] is an error once the last dial ends, and
+    /// [`Peerless::Redial`] waits and sweeps the book again. `None` is a cancel.
+    async fn connect(
+        mut self,
+        cfg: &IbdConfig,
+        named: usize,
+        tip_h: Option<u32>,
+    ) -> Result<Option<(Vec<peer_io::PeerSlot>, AddrCooldown, AddrStrikes)>, NetError> {
+        // Cap to ~2× live target (never the whole book). With DNS/peers
+        // persistence the book can be 300+ addresses; dialing them all at once
+        // saturates FDs and yields 100+ "ready" slots that immediately die.
+        let wave_n = cfg
+            .target_peers
+            .saturating_mul(2)
+            .max(named)
+            .min(self.peer_sess.book().len())
+            .max(1);
+        let mut tried = HashSet::new();
+        let mut waves = 0usize;
+        let mut dark = 0u32;
+        while self.slots.is_empty() {
+            waves += 1;
+            self.peer_sess.pull_shared();
+            let wave = self.dials.start_wave(
+                self.peer_sess.book(),
+                wave_n,
+                tried.clone(),
+                &alive_dial_addrs(&[], self.perms),
+                &[],
+                tip_h,
+            );
+            tried.extend(wave.iter().copied());
+            if !self.gather(|s| s.dials.settle()).await {
+                return Ok(None);
+            }
+            if !self.slots.is_empty() {
+                break;
+            }
+            if !wave.is_empty() && waves < cfg.initial_dial_waves {
+                info!(
+                    "ibd: no peer from {} dial(s) ({} tried) — dialing the next wave",
+                    wave.len(),
+                    tried.len()
+                );
+                continue;
+            }
+            if cfg.peerless == Peerless::GiveUp {
+                if wave.is_empty() && self.dials.i2p_full() {
+                    // The book may hold untried I2P rows this wave left out.
+                    waves -= 1;
+                    if !self.gather(Self::found_or_i2p_room).await {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                if !self.gather(Self::found_or_all_ended).await {
+                    return Ok(None);
+                }
+                if self.slots.is_empty() {
+                    return Err(NetError::Protocol("no peers connected"));
+                }
+                continue;
+            }
+            dark = dark.saturating_add(1);
+            let delay = cfg.peerless.dark_delay(dark);
+            warn!(
+                "ibd: no peer reachable ({} tried this sweep) — dialing again in {delay:?}",
+                tried.len()
+            );
+            if wave.is_empty() {
+                tried.clear();
+            }
+            waves = 0;
+            let until = Instant::now() + delay;
+            if !self
+                .gather(|s| !s.slots.is_empty() || Instant::now() >= until)
+                .await
+            {
+                return Ok(None);
+            }
         }
-        tokio::time::sleep(left.min(Duration::from_millis(50))).await;
+        self.slots.sort_by_key(|s| s.id);
+        Ok(Some((self.slots, self.cooldown, self.strikes)))
     }
-    true
+
+    fn found_or_i2p_room(&mut self) -> bool {
+        !self.slots.is_empty() || !self.dials.i2p_full()
+    }
+
+    fn found_or_all_ended(&mut self) -> bool {
+        !self.slots.is_empty() || !self.dials.in_flight()
+    }
+
+    /// Take dials as they end until `done`. False is a cancel.
+    async fn gather(&mut self, mut done: impl FnMut(&mut Self) -> bool) -> bool {
+        loop {
+            // A ban that landed while a dial was handshaking is not rechecked
+            // by the dial itself. Drop that slot here, so a wave whose only
+            // success is banned dials the next wave instead of starting IBD
+            // with no peers.
+            let perms = self.perms;
+            self.slots.retain(|s| {
+                let banned = dial::dial_result_banned(perms, s.net);
+                if banned {
+                    warn!("ibd: drop banned initial peer[{}] {}", s.id, s.net);
+                }
+                !banned
+            });
+            if (self.cancelled)() {
+                return false;
+            }
+            if done(self) {
+                return true;
+            }
+            let ended = self.dials.wait_finished(Duration::from_millis(50)).await;
+            apply_dial_result(
+                self.peer_sess.book_mut(),
+                &ended,
+                &mut self.cooldown,
+                &mut self.strikes,
+                Instant::now(),
+            );
+            self.slots.extend(ended.slots);
+        }
+    }
+}
+
+/// Note the dials that ended in the book and give each new peer a slot.
+/// Returns how many took one. A peer whose address connected on another path,
+/// is cooling, or was banned while its dial was in flight is dropped here: an
+/// installed slot takes header and block work at once.
+fn take_dialed(
+    st: &mut IbdWorkState,
+    dials: &mut dial::Dials,
+    peer_sess: &mut PeerBookSession,
+    tip_h: Option<u32>,
+) -> usize {
+    let ended = dials.take_finished();
+    if ended.attempted.is_empty() {
+        return 0;
+    }
+    let now = Instant::now();
+    apply_dial_result(
+        peer_sess.book_mut(),
+        &ended,
+        &mut st.addr_cooldown,
+        &mut st.addr_strikes,
+        now,
+    );
+    let blocked = dial_blocked_addrs(&st.slots, &st.addr_cooldown, now);
+    let before = st.slots.len();
+    for s in ended.slots {
+        if blocked.contains(&s.net) || st.slots.iter().any(|x| x.net == s.net) {
+            warn!(
+                "ibd: drop duplicate/cooldown dial peer[{}] {}",
+                s.id, s.addr
+            );
+            continue;
+        }
+        if dial_result_banned(st.perms.as_deref(), s.net) {
+            warn!("ibd: drop banned dial peer[{}] {}", s.id, s.addr);
+            continue;
+        }
+        exit::note_peer_connected(st, s.peer_height, tip_h.unwrap_or(0));
+        info!(
+            "ibd: peer[{}] {} connected (peer_height={})",
+            s.id, s.addr, s.peer_height
+        );
+        st.slots.push(s);
+    }
+    st.slots.sort_by_key(|s| s.id);
+    st.slots.len() - before
 }
 
 /// How IBD ended: the blocks it accepted, and whether it stopped because the
@@ -753,113 +930,34 @@ pub async fn ibd_outcome_cancellable(
     }
     let mut peer_sess = PeerBookSession::new(cfg.peers.clone(), peers);
 
-    // Each initial dial wave — cap to ~2× live target (never the whole book).
-    // With DNS/peers persistence the book can be 300+ addresses; dialing them all
-    // at once saturates FDs and yields 100+ "ready" slots that immediately die.
-    let initial_dial_n = cfg
-        .target_peers
-        .saturating_mul(2)
-        .max(peers.len())
-        .min(peer_sess.book().len())
-        .max(1);
-    // A wave that reaches no one dials the next untried addresses, up to
-    // `initial_dial_waves` waves. After the last wave, `Peerless::GiveUp`
-    // ends catch-up and `Peerless::Redial` waits and sweeps the book again.
-    let mut boot_cooldown = HashMap::new();
-    let mut boot_strikes = HashMap::new();
-    let mut tried = HashSet::new();
-    let mut waves = 0usize;
-    let mut boot_dark = 0u32;
-    let initial_slots = loop {
-        waves += 1;
-        peer_sess.pull_shared();
-        let wave = dial_batch(
-            peer_sess.book(),
-            initial_dial_n,
-            tried.clone(),
-            &alive_dial_addrs(&[], perms.as_deref()),
-            &[],
-            magic,
-            local_addr,
-            hub.tip_height(),
-            sinks.clone(),
-            cfg.connect_timeout,
-            cancel.as_ref().map(Arc::clone),
-            cfg.dialer.clone(),
-            &hub.clock,
-            perms.clone(),
-            &cfg.connect,
-        )
-        .await;
-        apply_dial_result(
-            peer_sess.book_mut(),
-            &wave,
-            &mut boot_cooldown,
-            &mut boot_strikes,
-            Instant::now(),
-        );
-        tried.extend(wave.attempted.iter().copied());
-        let mut slots = wave.slots;
-        if cancelled() {
-            warn!("ibd: cancel during initial dial — stopping");
-            for s in &slots {
-                let _ = s.cmd_tx.send(PeerCmd::Shutdown);
-                s.task.abort();
-            }
-            return Ok(IbdOutcome {
-                accepted: 0,
-                caught_up: false,
-            });
-        }
-        slots.retain(|s| s.alive);
-        // A ban that landed while a dial was handshaking is not
-        // rechecked by the dial itself: drop those slots here, inside
-        // the wave, so a wave whose only success is banned dials the
-        // next wave instead of starting IBD with no peers.
-        if let Some(p) = perms.as_deref() {
-            slots.retain(|s| {
-                if p.net_banned(s.net) {
-                    warn!("ibd: drop banned initial peer[{}] {}", s.id, s.net);
-                    let _ = s.cmd_tx.send(PeerCmd::Shutdown);
-                    s.task.abort();
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        if !slots.is_empty() {
-            break slots;
-        }
-        if wave.attempted.is_empty() || waves >= cfg.initial_dial_waves {
-            if cfg.peerless == Peerless::GiveUp {
-                return Err(NetError::Protocol("no peers connected"));
-            }
-            if wave.attempted.is_empty() {
-                tried.clear();
-            }
-            waves = 0;
-            boot_dark = boot_dark.saturating_add(1);
-            let delay = cfg.peerless.dark_delay(boot_dark);
-            warn!(
-                "ibd: no peer reachable ({} tried this sweep) — dialing again in {delay:?}",
-                tried.len()
-            );
-            if sleep_unless_cancelled(delay, &cancelled).await {
-                warn!("ibd: cancel during initial dial — stopping");
-                return Ok(IbdOutcome {
-                    accepted: 0,
-                    caught_up: false,
-                });
-            }
-            continue;
-        }
-        info!(
-            "ibd: no peer from {} dial(s) ({} tried) — dialing the next wave",
-            wave.attempted.len(),
-            tried.len()
-        );
+    let mut dials = dial::Dials::new(dial::DialEnv {
+        magic,
+        local_addr,
+        sinks: sinks.clone(),
+        connect_timeout: cfg.connect_timeout,
+        dialer: cfg.dialer.clone(),
+        clock: Arc::clone(&hub.clock),
+        perms: perms.clone(),
+        connect: cfg.connect.clone(),
+    });
+    let first = FirstPeers {
+        dials: &mut dials,
+        peer_sess: &mut peer_sess,
+        perms: perms.as_deref(),
+        cancelled: &cancelled,
+        slots: Vec::new(),
+        cooldown: HashMap::new(),
+        strikes: HashMap::new(),
     };
+    let Some(first) = first.connect(&cfg, peers.len(), hub.tip_height()).await? else {
+        warn!("ibd: cancel during initial dial — stopping");
+        dials.shutdown().await;
+        return Ok(IbdOutcome {
+            accepted: 0,
+            caught_up: false,
+        });
+    };
+    let (initial_slots, boot_cooldown, boot_strikes) = first;
     let init_peer_tip = initial_slots
         .iter()
         .map(|s| s.peer_height)
@@ -875,7 +973,6 @@ pub async fn ibd_outcome_cancellable(
     );
     // Background redial — never .await dial on the IBD event loop (that stalled tip).
     let mut last_redial = Instant::now() - Duration::from_secs(15);
-    let mut redial_handle: Option<JoinHandle<dial::DialBatchResult>> = None;
     let mut dark_redial_empty: u32 = 0;
 
     let accepted = Arc::new(AtomicU32::new(0));
@@ -1010,7 +1107,7 @@ pub async fn ibd_outcome_cancellable(
         let refill_starved = |st: &IbdWorkState| {
             assign::refill_starved(st, cfg.window) && hub.query.block_queue_count() < cfg.window
         };
-        let pending_redial = {
+        {
             let mut st_guard = HeldShared::lock(&shared);
             let now_cadence = Instant::now();
             let tip_before_confirm = hub.tip_height();
@@ -1268,74 +1365,22 @@ pub async fn ibd_outcome_cancellable(
             }
             st.slots.retain(|s| s.alive);
             drop_banned_slots(st);
-            if redial_handle
-                .as_ref()
-                .map(|h| h.is_finished())
-                .unwrap_or(false)
-            {
-                redial_handle.take()
-            } else {
-                None
-            }
-        };
-        if let Some(h) = pending_redial {
-            match h.await {
-                Ok(result) => {
-                    let mut st_guard = HeldShared::lock(&shared);
-                    let st = &mut *st_guard;
-                    apply_dial_result(
-                        peer_sess.book_mut(),
-                        &result,
-                        &mut st.addr_cooldown,
-                        &mut st.addr_strikes,
-                        Instant::now(),
-                    );
-                    let blocked = dial_blocked_addrs(&st.slots, &st.addr_cooldown, Instant::now());
-                    let mut n = 0usize;
-                    for s in result.slots {
-                        // Race: same addr may have connected on another path.
-                        if blocked.contains(&s.net) || st.slots.iter().any(|x| x.net == s.net) {
-                            warn!(
-                                "ibd: drop duplicate/cooldown dial peer[{}] {}",
-                                s.id, s.addr
-                            );
-                            continue;
-                        }
-                        // A ban that landed while the dial was in
-                        // flight keeps the slot out now, not at the
-                        // next sweep: an installed slot takes header
-                        // and block work at once.
-                        if dial_result_banned(st.perms.as_deref(), s.net) {
-                            warn!("ibd: drop banned dial peer[{}] {}", s.id, s.addr);
-                            continue;
-                        }
-                        exit::note_peer_connected(st, s.peer_height, hub.tip_height().unwrap_or(0));
-                        info!(
-                            "ibd: peer[{}] {} connected (peer_height={})",
-                            s.id, s.addr, s.peer_height
-                        );
-                        st.slots.push(s);
-                        n += 1;
+            let added = take_dialed(st, &mut dials, &mut peer_sess, hub.tip_height());
+            let settled = dials.settle();
+            if added > 0 || settled {
+                let alive_now = st.slots.iter().filter(|s| s.alive).count();
+                dark_redial_empty = dark_empty_after(dark_redial_empty, added, alive_now > 0);
+                if added > 0 {
+                    info!("ibd: redial added {added} peer(s); live={alive_now}");
+                    if header_path_empty(st.ordered.is_empty(), st.headers_done) {
+                        enqueue_header_cmd(st, HeaderCmd::Ask);
                     }
-                    let alive_now = st.slots.iter().filter(|s| s.alive).count();
-                    dark_redial_empty = dark_empty_after(dark_redial_empty, n, alive_now > 0);
-                    if n > 0 {
-                        st.slots.sort_by_key(|s| s.id);
-                        info!("ibd: redial added {n} peer(s); live={alive_now}");
-                        if header_path_empty(st.ordered.is_empty(), st.headers_done) {
-                            enqueue_header_cmd(st, HeaderCmd::Ask);
-                        }
-                    } else if alive_now == 0 && cfg.peerless != Peerless::GiveUp {
+                } else if alive_now == 0 {
+                    warn!("ibd: redial reached no peer and none is live (empty_rounds={dark_redial_empty})");
+                    if cfg.peerless != Peerless::GiveUp {
                         last_redial = Instant::now();
-                        warn!(
-                            "ibd: redial returned 0 peers (empty_rounds={dark_redial_empty}) — no live peer, dialing again in {:?}",
-                            cfg.peerless.dark_delay(dark_redial_empty)
-                        );
-                    } else {
-                        warn!("ibd: redial returned 0 peers (empty_rounds={dark_redial_empty})");
                     }
                 }
-                Err(e) => warn!("ibd: redial task failed: {e}"),
             }
         }
 
@@ -1351,7 +1396,7 @@ pub async fn ibd_outcome_cancellable(
             } else {
                 Duration::from_secs(15)
             };
-            if redial_handle.is_none()
+            if dials.can_start_wave()
                 && alive_n < target
                 && may_spawn_redial(alive_n, dark_redial_empty, cfg.peerless)
                 && !peer_sess.book().is_empty()
@@ -1379,35 +1424,14 @@ pub async fn ibd_outcome_cancellable(
                 peer_sess.book().len(),
                 already.len()
             );
-                let book = peer_sess.book().clone();
-                let tip_h = hub.tip_height();
-                let sinks_r = sinks.clone();
-                let cto = cfg.connect_timeout;
-                let cancel_c = cancel.as_ref().map(Arc::clone);
-                let dialer_c = cfg.dialer.clone();
-                let clock_c = Arc::clone(&hub.clock);
-                let perms_c = st.perms.clone();
-                let connect_c = cfg.connect.clone();
-                redial_handle = Some(tokio::spawn(async move {
-                    dial_batch(
-                        &book,
-                        want,
-                        already,
-                        &occupied,
-                        &represented,
-                        magic,
-                        local_addr,
-                        tip_h,
-                        sinks_r,
-                        cto,
-                        cancel_c,
-                        dialer_c,
-                        &clock_c,
-                        perms_c,
-                        &connect_c,
-                    )
-                    .await
-                }));
+                dials.start_wave(
+                    peer_sess.book(),
+                    want,
+                    already,
+                    &occupied,
+                    &represented,
+                    hub.tip_height(),
+                );
                 last_redial = Instant::now();
             }
 
@@ -1532,7 +1556,7 @@ pub async fn ibd_outcome_cancellable(
             // All peers dead — never treat mid-chain peer death as catch-up complete.
             if st.slots.iter().all(|s| !s.alive) {
                 let tip_h = hub.tip_height().unwrap_or(0);
-                match all_peers_dead_action(st, tip_h, redial_handle.is_some(), cfg.peerless) {
+                match all_peers_dead_action(st, tip_h, dials.in_flight(), cfg.peerless) {
                     AllPeersDead::CatchupComplete => {
                         info!(
                         "ibd: catch-up complete (no live peers) tip={tip_h} max_peer_height={} max_ready={} — exiting IBD",
@@ -1687,12 +1711,7 @@ pub async fn ibd_outcome_cancellable(
         st.header_cmd = None;
         disconnect_all_peers(&mut st);
     }
-    if let Some(h) = redial_handle.take() {
-        if !cancelled_exit {
-            h.abort();
-        }
-        let _ = h.await;
-    }
+    dials.shutdown().await;
     info!("ibd: peers disconnected in {:?}", t_teardown.elapsed());
     let _ = header_thread.join();
 

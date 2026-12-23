@@ -949,12 +949,31 @@ fn routable(a: u8, b: u8, host: u8) -> rbitcoin_net::NetAddr {
     rbitcoin_net::NetAddr::from_socket(SocketAddr::from(([a, b, 0, host], 8333)))
 }
 
+fn dials_to(connect: &[rbitcoin_net::NetAddr], perms: Option<Arc<PeerHub>>) -> Dials {
+    let (body, _) = tokio::sync::mpsc::unbounded_channel();
+    let (ctrl, _) = tokio::sync::mpsc::unbounded_channel();
+    Dials::new(DialEnv {
+        magic: Magic::REGTEST,
+        local_addr: addr(1),
+        sinks: PeerEventSinks {
+            rpc_id: None,
+            body,
+            ctrl,
+        },
+        connect_timeout: Duration::from_millis(50),
+        dialer: rbitcoin_net::socks::Dialer::Direct,
+        clock: rbitcoin_consensus::NodeClock::new(),
+        perms,
+        connect: connect.to_vec(),
+    })
+}
+
 /// `--connect` targets are manual: Core holds them to no netgroup rule, so
 /// two in one /16 are both dialled. The book's automatic picks still take
-/// one per /16 and skip the /16s those targets hold. The batch is cancelled
-/// before any connect, so nothing is dialled; `attempted` is the pick.
+/// one per /16 and skip the /16s those targets hold. The runtime never runs,
+/// so nothing is dialled.
 #[test]
-fn dial_batch_exempts_connect_targets_from_the_group_rule() {
+fn dial_wave_exempts_connect_targets_from_the_group_rule() {
     let pinned = [routable(45, 1, 1), routable(45, 1, 2)];
     let mut book = AddrMan::new();
     for a in [
@@ -966,44 +985,19 @@ fn dial_batch_exempts_connect_targets_from_the_group_rule() {
     ] {
         book.add_addr(a);
     }
-    let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
-    let sinks = PeerEventSinks {
-        rpc_id: None,
-        body: body_tx,
-        ctrl: ctrl_tx,
-    };
     let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
         .build()
         .unwrap();
-    let r = rt.block_on(dial_batch(
-        &book,
-        8,
-        HashSet::new(),
-        &[],
-        &[],
-        Magic::REGTEST,
-        addr(1),
-        Some(0),
-        sinks,
-        Duration::from_millis(50),
-        Some(Arc::new(std::sync::atomic::AtomicBool::new(true))),
-        rbitcoin_net::socks::Dialer::Direct,
-        &rbitcoin_consensus::NodeClock::new(),
-        None,
-        &pinned,
-    ));
-    assert!(r.slots.is_empty() && r.failed.is_empty());
-    assert_eq!(r.attempted, vec![pinned[0], pinned[1], routable(45, 2, 1)]);
+    let _rt = rt.enter();
+    let wave = dials_to(&pinned, None).start_wave(&book, 8, HashSet::new(), &[], &[], Some(0));
+    assert_eq!(wave, vec![pinned[0], pinned[1], routable(45, 2, 1)]);
 }
 
 /// A banned book row is excluded before selection: refused at dial
-/// time it would still spend its netgroup in every batch while its
-/// rank is unchanged. Cancelled before any connect, like above;
-/// `attempted` is the pick.
+/// time it would still spend its netgroup in every wave while its
+/// rank is unchanged. Nothing is dialled, like above.
 #[test]
-fn dial_batch_skips_banned_book_rows_at_selection() {
+fn dial_wave_skips_banned_book_rows_at_selection() {
     let banned = routable(45, 3, 1);
     let eligible = routable(45, 4, 1);
     let mut book = AddrMan::new();
@@ -1017,36 +1011,12 @@ fn dial_batch_skips_banned_book_rows_at_selection() {
         true,
     )
     .unwrap();
-    let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
-    let sinks = PeerEventSinks {
-        rpc_id: None,
-        body: body_tx,
-        ctrl: ctrl_tx,
-    };
     let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
         .build()
         .unwrap();
-    let r = rt.block_on(dial_batch(
-        &book,
-        2,
-        HashSet::new(),
-        &[],
-        &[],
-        Magic::REGTEST,
-        addr(1),
-        Some(0),
-        sinks,
-        Duration::from_millis(50),
-        Some(Arc::new(std::sync::atomic::AtomicBool::new(true))),
-        rbitcoin_net::socks::Dialer::Direct,
-        &rbitcoin_consensus::NodeClock::new(),
-        Some(hub),
-        &[],
-    ));
-    assert!(r.slots.is_empty() && r.failed.is_empty());
-    assert_eq!(r.attempted, vec![eligible]);
+    let _rt = rt.enter();
+    let wave = dials_to(&[], Some(hub)).start_wave(&book, 2, HashSet::new(), &[], &[], Some(0));
+    assert_eq!(wave, vec![eligible]);
 }
 
 /// Both `replacement_available` and `admit_cooldown_fallback` require an
@@ -1100,56 +1070,47 @@ fn replacement_and_cooldown_fallback_require_a_free_netgroup() {
     );
 }
 
+/// I2P dials that outlast their waves hold back more I2P picks, never a wave:
+/// an address that answers in seconds is still dialled. The runtime never
+/// runs, so no dial ends.
 #[test]
-fn dial_batch_empty_count_or_book() {
-    let book = AddrMan::new();
-    let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
-    let sinks = PeerEventSinks {
-        rpc_id: None,
-        body: body_tx,
-        ctrl: ctrl_tx,
-    };
+fn carried_i2p_dials_do_not_hold_back_other_networks() {
     let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
         .build()
         .unwrap();
-    let r = rt.block_on(dial_batch(
-        &book,
-        0,
-        HashSet::new(),
-        &[],
-        &[],
-        Magic::REGTEST,
-        addr(1),
-        Some(0),
-        sinks.clone(),
-        Duration::from_millis(50),
-        None,
-        rbitcoin_net::socks::Dialer::Direct,
-        &rbitcoin_consensus::NodeClock::new(),
-        None,
-        &[],
-    ));
-    assert!(r.slots.is_empty() && r.failed.is_empty());
-    let r2 = rt.block_on(dial_batch(
-        &book,
-        4,
-        HashSet::new(),
-        &[],
-        &[],
-        Magic::REGTEST,
-        addr(1),
-        None,
-        sinks,
-        Duration::from_millis(50),
-        None,
-        rbitcoin_net::socks::Dialer::Direct,
-        &rbitcoin_consensus::NodeClock::new(),
-        None,
-        &[],
-    ));
-    assert!(r2.slots.is_empty() && r2.failed.is_empty());
+    let _rt = rt.enter();
+    let i2p = |n: u8| rbitcoin_net::NetAddr::I2p {
+        dest: [n; 32],
+        port: 0,
+    };
+    let mut book = AddrMan::new();
+    book.set_i2p_reachable(true);
+    for n in 1..=8 {
+        book.add_addr(i2p(n));
+    }
+    let mut dials = dials_to(&[], None);
+    let first = dials.start_wave(&book, 8, HashSet::new(), &[], &[], Some(0));
+    assert_eq!(first.len(), 8);
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(dials.settle() && dials.can_start_wave());
+
+    book.add_addr(i2p(9));
+    book.add_addr(routable(45, 1, 1));
+    let next = dials.start_wave(&book, 8, HashSet::new(), &[], &[], Some(0));
+    assert_eq!(next, vec![routable(45, 1, 1)]);
+}
+
+#[test]
+fn dial_wave_with_nothing_to_dial_settles_at_once() {
+    let mut dials = dials_to(&[], None);
+    for count in [0, 4] {
+        assert!(dials
+            .start_wave(&AddrMan::new(), count, HashSet::new(), &[], &[], None)
+            .is_empty());
+        assert!(dials.in_flight() && !dials.can_start_wave());
+        assert!(dials.settle() && !dials.settle(), "one settle per wave");
+        assert!(!dials.in_flight() && dials.can_start_wave());
+    }
 }
 
 /// IBD dials refuse both discouraged and manually banned onion targets across

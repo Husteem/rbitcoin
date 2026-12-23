@@ -16,6 +16,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
 
 /// How long to avoid redialing an address after a stall disconnect.
 pub const STALL_ADDR_COOLDOWN: Duration = Duration::from_mins(10);
@@ -233,7 +234,8 @@ pub fn classify_dial_err(e: &NetError) -> DialFailKind {
     }
 }
 
-/// Result of a dial batch: live slots + failures for the peer book.
+/// Dials that ended: live slots + failures for the peer book.
+#[derive(Default)]
 pub struct DialBatchResult {
     pub slots: Vec<PeerSlot>,
     pub failed: Vec<(rbitcoin_net::NetAddr, DialFailKind)>,
@@ -260,108 +262,151 @@ fn ibd_conn_type(connect: &[NetAddr], addr: NetAddr) -> PeerConnType {
     }
 }
 
-#[allow(clippy::too_many_arguments)] // call-site args stay unbundled
-/// Dial up to `count` candidates. `already` is exclude (slots + cooldown).
-/// `connect` targets come first and are dialled as [`PeerConnType::Manual`]:
-/// Core holds manual connections to no netgroup rule. The rest are ranked
-/// book picks, at most one per netgroup, never in the group of an
-/// `occupied` (live) addr or of a `connect` target in this batch.
-/// `represented` carries the live full-relay/manual destination identities.
-pub async fn dial_batch(
-    book: &AddrMan,
-    count: usize,
-    mut already: HashSet<rbitcoin_net::NetAddr>,
-    occupied: &[SocketAddr],
-    represented: &[NetAddr],
-    magic: Magic,
-    local_addr: SocketAddr,
-    tip_h: Option<u32>,
-    sinks: PeerEventSinks,
-    connect_timeout: Duration,
-    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
-    dialer: rbitcoin_net::socks::Dialer,
-    clock: &rbitcoin_consensus::NodeClock,
-    perms: Option<Arc<rbitcoin_net::peers::PeerHub>>,
-    connect: &[NetAddr],
-) -> DialBatchResult {
-    let mut out = DialBatchResult {
-        slots: Vec::new(),
-        failed: Vec::new(),
-        attempted: Vec::new(),
-    };
-    if count == 0 || book.is_empty() {
-        return out;
-    }
-    let cancelled = || {
-        cancel
-            .as_ref()
-            .map(|c| c.load(Ordering::SeqCst))
-            .unwrap_or(false)
-    };
+/// With this many I2P dials in flight a wave picks no more I2P book rows.
+const MAX_I2P_DIALS: usize = 8;
 
-    let mut candidates: Vec<NetAddr> = connect
-        .iter()
-        .copied()
-        .filter(|a| {
-            book.is_dialable(*a)
+fn is_i2p(addr: &NetAddr) -> bool {
+    matches!(addr, NetAddr::I2p { .. })
+}
+
+/// What every dial of one catch-up shares.
+pub struct DialEnv {
+    pub magic: Magic,
+    pub local_addr: SocketAddr,
+    pub sinks: PeerEventSinks,
+    pub connect_timeout: Duration,
+    pub dialer: rbitcoin_net::socks::Dialer,
+    pub clock: Arc<rbitcoin_consensus::NodeClock>,
+    pub perms: Option<Arc<rbitcoin_net::peers::PeerHub>>,
+    /// `--connect` targets.
+    pub connect: Vec<NetAddr>,
+}
+
+type DialEnd = Result<PeerSlot, (usize, NetAddr, DialFailKind, String)>;
+
+/// Every outbound dial catch-up has in flight. A wave settles when its dials
+/// end or its ordinary connect bound passes. An I2P dial may run for minutes,
+/// so it is carried past its wave and reported when it ends. Dropping this
+/// aborts the dials.
+pub struct Dials {
+    env: DialEnv,
+    tasks: JoinSet<DialEnd>,
+    pending: HashMap<tokio::task::Id, NetAddr>,
+    /// `None` once the newest wave settled.
+    settles_at: Option<Instant>,
+}
+
+impl Dials {
+    pub fn new(env: DialEnv) -> Self {
+        Self {
+            env,
+            tasks: JoinSet::new(),
+            pending: HashMap::new(),
+            settles_at: None,
+        }
+    }
+
+    /// Dial up to `count` candidates and return them. `already` is exclude
+    /// (slots + cooldown); dials still in flight are excluded here.
+    /// `connect` targets come first and are dialled as [`PeerConnType::Manual`]:
+    /// Core holds manual connections to no netgroup rule. The rest are ranked
+    /// book picks, at most one per netgroup, never in the group of an
+    /// `occupied` (live) addr or of a `connect` target in this wave.
+    /// `represented` carries the live full-relay/manual destination identities.
+    pub fn start_wave(
+        &mut self,
+        book: &AddrMan,
+        count: usize,
+        mut already: HashSet<NetAddr>,
+        occupied: &[SocketAddr],
+        represented: &[NetAddr],
+        tip_h: Option<u32>,
+    ) -> Vec<NetAddr> {
+        let started = Instant::now();
+        self.settles_at = Some(started);
+        if count == 0 || book.is_empty() {
+            return Vec::new();
+        }
+        already.extend(self.pending.values().copied());
+        let mut represented = represented.to_vec();
+        represented.extend(self.pending.values().copied());
+
+        let mut candidates: Vec<NetAddr> = self
+            .env
+            .connect
+            .iter()
+            .copied()
+            .filter(|a| {
+                book.is_dialable(*a)
                 && !already.contains(a)
                 // A banned `--connect` target would be refused by
                 // `spawn_peer` on every pass and crowd out the book
                 // candidates; skip it here. The dial-time check stays
                 // for bans added after selection.
-                && !perms.as_ref().is_some_and(|p| p.net_banned(*a))
-        })
-        .take(count)
-        .collect();
-    let mut book_ex = already.clone();
-    book_ex.extend(candidates.iter().copied());
-    // Banned book rows are excluded before selection, not refused at
-    // dial time: a refused pick still spends its netgroup — and the
-    // batch's overlay slot — on every pass while its rank is
-    // unchanged, crowding out rows the dial would accept.
-    if let Some(p) = &perms {
-        let mut bans = p.bans.lock().unwrap_or_else(|e| e.into_inner());
-        if !bans.is_empty() {
-            let now = p.now_secs();
-            book_ex.extend(
-                book.dial_order()
-                    .iter()
-                    .copied()
-                    .filter(|a| bans.is_banned_net(*a, now)),
-            );
+                && !self.env.perms.as_ref().is_some_and(|p| p.net_banned(*a))
+            })
+            .take(count)
+            .collect();
+        let mut book_ex = already.clone();
+        book_ex.extend(candidates.iter().copied());
+        // Banned book rows are excluded before selection, not refused at
+        // dial time: a refused pick still spends its netgroup — and the
+        // batch's overlay slot — on every pass while its rank is
+        // unchanged, crowding out rows the dial would accept.
+        if let Some(p) = &self.env.perms {
+            let mut bans = p.bans.lock().unwrap_or_else(|e| e.into_inner());
+            if !bans.is_empty() {
+                let now = p.now_secs();
+                book_ex.extend(
+                    book.dial_order()
+                        .iter()
+                        .copied()
+                        .filter(|a| bans.is_banned_net(*a, now)),
+                );
+            }
         }
+        if self.i2p_full() {
+            book_ex.extend(book.dial_order().iter().copied().filter(is_i2p));
+        }
+        let mut taken = occupied.to_vec();
+        taken.extend(candidates.iter().filter_map(|a| a.socket_addr()));
+        candidates.extend(book.take_dial_candidates_net(
+            count - candidates.len(),
+            &book_ex,
+            &taken,
+            &represented,
+        ));
+        for &addr in &candidates {
+            if already.insert(addr) {
+                self.spawn(addr, tip_h);
+            }
+        }
+        self.settles_at = Some(started + self.settle_bound(&candidates));
+        candidates
     }
-    let mut taken = occupied.to_vec();
-    taken.extend(candidates.iter().filter_map(|a| a.socket_addr()));
-    candidates.extend(book.take_dial_candidates_net(
-        count - candidates.len(),
-        &book_ex,
-        &taken,
-        represented,
-    ));
-    out.attempted = candidates.clone();
-    let mut handles = tokio::task::JoinSet::new();
-    for addr in candidates {
-        if cancelled() {
-            break;
-        }
-        if handles.len() >= count {
-            break;
-        }
-        if !already.insert(addr) {
-            continue;
-        }
+
+    /// The longest dial bound of a wave, I2P aside.
+    fn settle_bound(&self, wave: &[NetAddr]) -> Duration {
+        let env = &self.env;
+        wave.iter()
+            .filter(|a| !is_i2p(a))
+            .map(|a| env.dialer.connect_timeout(*a, env.connect_timeout))
+            .max()
+            .unwrap_or(env.connect_timeout)
+    }
+
+    fn spawn(&mut self, addr: NetAddr, tip_h: Option<u32>) {
+        let env = &self.env;
         let id = next_peer_id();
-        let sinks = sinks.clone();
-        clock.note_connection_attempt();
-        let conn_type = ibd_conn_type(connect, addr);
+        let conn_type = ibd_conn_type(&env.connect, addr);
+        env.clock.note_connection_attempt();
         debug!(P2p, "{}", trying_connection_log(conn_type, addr));
-        let dialer = dialer.clone();
-        let to = dialer.connect_timeout(addr, connect_timeout);
-        let dial_perms = perms.clone();
-        handles.spawn(async move {
+        let to = env.dialer.connect_timeout(addr, env.connect_timeout);
+        let (magic, local_addr) = (env.magic, env.local_addr);
+        let (sinks, dialer, perms) = (env.sinks.clone(), env.dialer.clone(), env.perms.clone());
+        let task = self.tasks.spawn(async move {
             let fut = spawn_peer(
-                id, addr, magic, local_addr, tip_h, sinks, dialer, dial_perms, conn_type,
+                id, addr, magic, local_addr, tip_h, sinks, dialer, perms, conn_type,
             );
             match tokio::time::timeout(to, fut).await {
                 Ok(Ok(slot)) => Ok(slot),
@@ -377,30 +422,86 @@ pub async fn dial_batch(
                 )),
             }
         });
+        self.pending.insert(task.id(), addr);
     }
-    while !handles.is_empty() {
-        if cancelled() {
-            handles.abort_all();
-            while handles.join_next().await.is_some() {}
-            break;
-        }
-        let result = tokio::select! {
-            result = handles.join_next() => result.expect("dial tasks remain"),
-            () = tokio::time::sleep(Duration::from_millis(50)), if cancel.is_some() => continue,
+
+    /// True once for each wave, when it settles.
+    pub fn settle(&mut self) -> bool {
+        let Some(at) = self.settles_at else {
+            return false;
         };
-        match result {
-            Ok(Ok(slot)) => out.slots.push(slot),
-            Ok(Err((id, addr, kind, reason))) => {
+        if !self.tasks.is_empty() && Instant::now() < at {
+            return false;
+        }
+        self.settles_at = None;
+        true
+    }
+
+    /// The newest wave settled.
+    pub fn can_start_wave(&self) -> bool {
+        self.settles_at.is_none()
+    }
+
+    /// Waves pick no I2P book row until an I2P dial ends.
+    pub fn i2p_full(&self) -> bool {
+        self.pending.values().filter(|a| is_i2p(a)).count() >= MAX_I2P_DIALS
+    }
+
+    /// A dial, or a wave no one has settled yet, may still bring a peer.
+    pub fn in_flight(&self) -> bool {
+        self.settles_at.is_some() || !self.tasks.is_empty()
+    }
+
+    /// Dials that ended since the last call, without waiting.
+    pub fn take_finished(&mut self) -> DialBatchResult {
+        let mut out = DialBatchResult::default();
+        while let Some(joined) = self.tasks.try_join_next_with_id() {
+            self.record(joined, &mut out);
+        }
+        out.slots.sort_by_key(|s| s.id);
+        out
+    }
+
+    /// [`Self::take_finished`] after waiting up to `wait` for a dial to end.
+    pub async fn wait_finished(&mut self, wait: Duration) -> DialBatchResult {
+        if self.tasks.is_empty() {
+            tokio::time::sleep(wait).await;
+            return DialBatchResult::default();
+        }
+        let first = tokio::time::timeout(wait, self.tasks.join_next_with_id()).await;
+        let mut out = self.take_finished();
+        if let Ok(Some(joined)) = first {
+            self.record(joined, &mut out);
+            out.slots.sort_by_key(|s| s.id);
+        }
+        out
+    }
+
+    fn record(
+        &mut self,
+        joined: Result<(tokio::task::Id, DialEnd), tokio::task::JoinError>,
+        out: &mut DialBatchResult,
+    ) {
+        let task = match &joined {
+            Ok((task, _)) => *task,
+            Err(e) => e.id(),
+        };
+        out.attempted.extend(self.pending.remove(&task));
+        match joined {
+            Ok((_, Ok(slot))) => out.slots.push(slot),
+            Ok((_, Err((id, addr, kind, reason)))) => {
                 warn!("ibd: peer[{id}] {addr} failed: {reason}");
                 out.failed.push((addr, kind));
             }
-            Err(e) => {
-                error!("ibd: peer connect task panicked: {e}");
-            }
+            Err(e) => error!("ibd: peer connect task panicked: {e}"),
         }
     }
-    out.slots.sort_by_key(|s| s.id);
-    out
+
+    /// Abort every dial. A peer that connected and was not taken is dropped,
+    /// which ends its session.
+    pub async fn shutdown(&mut self) {
+        self.tasks.shutdown().await;
+    }
 }
 
 /// How many new dials to start when below `target` live peers.

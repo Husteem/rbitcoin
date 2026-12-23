@@ -489,8 +489,8 @@ pub fn apply_peer_event(
             mut addrs,
         } => {
             // The sender's netgroup bounds what it may replace. The event
-            // names the sender: a redial installs its slots only after the
-            // whole batch returns, and the peer's reader is already running.
+            // names the sender: its reader runs as soon as the handshake ends,
+            // before the loop gives it a slot.
             let allow = take_addr_tokens(st, peer, rpc_id, addrs.len());
             addrs.truncate(allow);
             if let Some(peers) = st.perms.as_ref() {
