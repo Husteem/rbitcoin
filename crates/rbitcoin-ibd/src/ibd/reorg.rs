@@ -845,6 +845,29 @@ pub fn commit_header_rewind(
     st.quiesce_refund();
 }
 
+/// Finish a prepared header rewind under `tip_commit`.
+///
+/// Callers hold `shared` (either before entering `apply_header_rewind` or
+/// after taking it in `apply_off_lock_rewind`). `apply_header_rewind` must not
+/// take `rewind_exclusion()` while holding `shared`.
+fn finish_prepared_header_rewind(
+    st: &mut super::state::IbdWorkState,
+    hub: &ChainHub,
+    path: &[BlockHash],
+    prep: &RewindPrep,
+    check_refused: bool,
+) -> Result<bool, NetError> {
+    let _commit = hub
+        .query
+        .lock_tip_commit()
+        .map_err(|e| NetError::Store(e.to_string()))?;
+    if (check_refused && path_refused_at_commit(st, path)) || !rewind_tip_still(hub, prep) {
+        return Ok(false);
+    }
+    commit_header_rewind(st, hub, path, prep);
+    Ok(true)
+}
+
 /// Rewind to `path` under the cap its selection used, only while the
 /// confirmed tip is still the `tip_before` its selection measured. Callers
 /// hold `shared` and must not hold the tip commit. A path that reads as a
@@ -870,15 +893,7 @@ pub fn apply_header_rewind(
     // commit.
     #[cfg(all(debug_assertions, feature = "testutil"))]
     fire(&AFTER_PREPARE);
-    let _commit = hub
-        .query
-        .lock_tip_commit()
-        .map_err(|e| NetError::Store(e.to_string()))?;
-    if !rewind_tip_still(hub, &prep) {
-        return Ok(false);
-    }
-    commit_header_rewind(st, hub, path, &prep);
-    Ok(true)
+    finish_prepared_header_rewind(st, hub, path, &prep, false)
 }
 
 /// Off-lock rewinds take this, then `shared`. Reject and explore still
@@ -1009,23 +1024,15 @@ pub fn apply_off_lock_rewind(
     // either committed or is waiting on this gate.
     #[cfg(all(debug_assertions, feature = "testutil"))]
     fire(&AFTER_PREPARE);
-    let mut st = shared.lock().unwrap_or_else(|err| err.into_inner());
     // The prepare has already disconnected, so the state commit cannot be
     // abandoned. Take `shared` before the commit and then wait for it;
-    // confirm does not take `shared`, so this order cannot cycle. Hold the
-    // commit across the recheck and commit so confirm cannot extend from the
-    // LCA in between.
-    let _commit = hub
-        .query
-        .lock_tip_commit()
-        .map_err(|e| NetError::Store(e.to_string()))?;
-    let refused = path_refused_at_commit(&st, &path);
-    if refused || !rewind_tip_still(hub, &prep) {
+    // confirm does not take `shared`, so this order cannot cycle.
+    let mut st = shared.lock().unwrap_or_else(|err| err.into_inner());
+    let committed = finish_prepared_header_rewind(&mut st, hub, &path, &prep, true)?;
+    if !committed {
         st.reorg.defer(cands);
-        return Ok(false);
     }
-    commit_header_rewind(&mut st, hub, &path, &prep);
-    Ok(true)
+    Ok(committed)
 }
 
 /// A path hash the state refused after the off-lock selection snapshot. The

@@ -759,6 +759,28 @@ impl ConfirmFeed {
     }
 }
 
+fn is_stale_store_msg(m: &str) -> bool {
+    matches!(
+        m,
+        "chain view moved"
+            | "invariant: confirm batch mixed archived"
+            | "invariant: write batch spans tip"
+            | "connect height not tip+1"
+            | "tx put_full_batch fk mismatch (plan not committed in order)"
+    )
+}
+
+/// Sub-kind for [`ConfirmRejectClass::SoftWire`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoftWireKind {
+    /// Header prev is not the expected tip / batch parent.
+    BadPrev,
+    /// Body mutated relative to its header (`BLOCK_MUTATED`).
+    Mutated,
+    /// Missing retarget context or undecodable wire bytes.
+    Context,
+}
+
 /// How IBD treats a confirm-engine reject (computed at the sender).
 ///
 /// Only [`Self::ConsensusInvalid`] blacklists a hash. Weaker header chains
@@ -768,7 +790,7 @@ pub enum ConfirmRejectClass {
     /// Block failed a consensus rule against its intended parent.
     ConsensusInvalid,
     /// Wire / reconstruct mismatch: merkle, witness, BadPrev, retarget context.
-    SoftWire,
+    SoftWire(SoftWireKind),
     /// Stale plan after tip moved (`fk mismatch`, height not tip+1).
     Cascade,
     /// Store/pipeline invariant (not a block rule). Requeue once, then halt.
@@ -786,27 +808,29 @@ impl ConfirmRejectClass {
             return Self::Cancelled;
         }
         if super::reorg::is_bad_prev_err(err) {
-            return Self::SoftWire;
+            return Self::SoftWire(SoftWireKind::BadPrev);
         }
         if rbitcoin_net::chain::reject_is_mutated(&s) {
-            return Self::SoftWire;
+            return Self::SoftWire(SoftWireKind::Mutated);
         }
         if s.contains("missing retarget first header") {
-            return Self::SoftWire;
+            return Self::SoftWire(SoftWireKind::Context);
         }
         if s.contains("timestamp too far in future") {
-            return Self::Cascade;
-        }
-        if s.contains("fk mismatch")
-            || s.contains("plan not committed in order")
-            || s.contains("connect height not tip+1")
-        {
             return Self::Cascade;
         }
         if rbitcoin_store::StoreError::is_uring_session_fault_msg(&s) {
             return Self::EngineFault;
         }
-        if s.contains("parent create_fk unresolved")
+        if s.contains("tx put_full_batch fk mismatch")
+            || s.contains("plan not committed in order")
+            || s.contains("connect height not tip+1")
+        {
+            return Self::Cascade;
+        }
+        if s.contains("write encode spend_fk mismatch")
+            || s.contains("class a append")
+            || s.contains("parent create_fk unresolved")
             || s.contains("spend annotate missing pin denserels")
             || s.contains("create.loc hole after count")
             || s.contains("corrupt record")
@@ -832,13 +856,15 @@ impl ConfirmRejectClass {
         use rbitcoin_consensus::ConsensusError;
         match err {
             ConsensusError::Cancelled => Self::Cancelled,
-            ConsensusError::BadPrev => Self::SoftWire,
+            ConsensusError::BadPrev => Self::SoftWire(SoftWireKind::BadPrev),
             ConsensusError::BadBlock(r) if rbitcoin_net::chain::reject_is_mutated(r) => {
-                Self::SoftWire
+                Self::SoftWire(SoftWireKind::Mutated)
             }
-            ConsensusError::BadHeader("missing retarget first header") => Self::SoftWire,
+            ConsensusError::BadHeader("missing retarget first header") => {
+                Self::SoftWire(SoftWireKind::Context)
+            }
             ConsensusError::BadHeader("timestamp too far in future") => Self::Cascade,
-            ConsensusError::Internal(m) => Self::from_err_str(m),
+            ConsensusError::Internal(_) => Self::EngineFault,
             ConsensusError::BadBlock(_)
             | ConsensusError::BadTx(_)
             | ConsensusError::Script(_)
@@ -856,29 +882,39 @@ impl ConfirmRejectClass {
         match err {
             ConfirmError::Rules(e) => Self::from_consensus(e),
             ConfirmError::Store(StoreError::Cancelled(_)) => Self::Cancelled,
-            ConfirmError::Store(StoreError::Io { .. }) => Self::EngineFault,
-            ConfirmError::Store(StoreError::Corrupt(m)) => Self::from_err_str(m),
+            ConfirmError::Store(StoreError::Stale(_)) => Self::Cascade,
             ConfirmError::Store(_) => Self::EngineFault,
         }
     }
 
     pub fn from_net(err: &rbitcoin_net::error::NetError) -> Self {
+        use rbitcoin_net::error::NetError;
         match err {
-            rbitcoin_net::error::NetError::Cancelled => Self::Cancelled,
-            rbitcoin_net::error::NetError::Mutated(_) => Self::SoftWire,
-            rbitcoin_net::error::NetError::BadPrev => Self::SoftWire,
-            rbitcoin_net::error::NetError::Rules(e) => Self::from_consensus(e),
-            rbitcoin_net::error::NetError::ConnectFailed { rules: Some(e), .. } => {
-                Self::from_consensus(e)
+            NetError::Cancelled => Self::Cancelled,
+            NetError::Mutated(_) => Self::SoftWire(SoftWireKind::Mutated),
+            NetError::BadPrev => Self::SoftWire(SoftWireKind::BadPrev),
+            NetError::Rules(e) => Self::from_consensus(e),
+            NetError::ConnectFailed { rules: Some(e), .. } => Self::from_consensus(e),
+            NetError::ConnectFailed { .. } if err.is_mutated() => {
+                Self::SoftWire(SoftWireKind::Mutated)
             }
-            rbitcoin_net::error::NetError::ConnectFailed { msg, .. } => Self::from_err_str(msg),
-            rbitcoin_net::error::NetError::Consensus(s) => Self::from_err_str(s),
+            NetError::ConnectFailed { msg, .. } => Self::from_err_str(msg),
+            NetError::Consensus(s) => Self::from_err_str(s),
+            NetError::Store(m) if is_stale_store_msg(m) => Self::Cascade,
+            NetError::Store(_) => Self::EngineFault,
             other => Self::from_err_str(&other.to_string()),
         }
     }
 
     pub fn is_soft(self) -> bool {
-        matches!(self, Self::SoftWire)
+        matches!(self, Self::SoftWire(_))
+    }
+
+    pub fn soft_kind(self) -> Option<SoftWireKind> {
+        match self {
+            Self::SoftWire(kind) => Some(kind),
+            _ => None,
+        }
     }
 
     /// Consensus verdict is trusted only when the connect ran against the tip
@@ -902,7 +938,7 @@ impl ConfirmRejectClass {
     /// Multi-block waves attribute rejects to the first hash. Do not blacklist
     /// or re-get that hash — isolate by retrying one block at a time.
     pub fn isolate_if_batched(self, batch_len: usize) -> Self {
-        if matches!(self, Self::ConsensusInvalid | Self::SoftWire) && batch_len > 1 {
+        if matches!(self, Self::ConsensusInvalid | Self::SoftWire(_)) && batch_len > 1 {
             Self::Cascade
         } else {
             self
@@ -1352,6 +1388,9 @@ pub enum ConfirmEvent {
         height: u32,
         hash: BlockHash,
         class: ConfirmRejectClass,
+        /// Pre-isolation [`SoftWireKind`] so a batched off-path `BadPrev`
+        /// still evicts its fork suffix after `class` is downgraded to `Cascade`.
+        raw_soft: Option<SoftWireKind>,
         err: String,
         /// Heights in the failing wave. `> 1` means the hash is the batch
         /// first, not necessarily the failing block.
@@ -1411,6 +1450,7 @@ pub fn emit_confirm_reject(
     sender: Option<usize>,
     parent: RejectParent,
 ) -> Result<(), std::sync::mpsc::SendError<ConfirmEvent>> {
+    let raw_soft = class.soft_kind();
     let class = class.isolate_if_batched(batch_len);
     // A clock stepped back can leave a stored header more than 2 hours
     // ahead. Try it again after a pause, not at once.
@@ -1425,6 +1465,7 @@ pub fn emit_confirm_reject(
         height,
         hash,
         class,
+        raw_soft,
         err,
         batch_len,
         sender,
@@ -3596,7 +3637,7 @@ pub fn spawn_confirm_engine(
                                     &feed,
                                     h,
                                     BlockHash::from_byte_array(hash),
-                                    ConfirmRejectClass::SoftWire,
+                                    ConfirmRejectClass::SoftWire(SoftWireKind::Context),
                                     "body queue wire does not decode".into(),
                                     1,
                                     None,

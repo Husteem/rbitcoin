@@ -951,7 +951,7 @@ impl Query {
                             }
                         }
                     }
-                    return Err(StoreError::Corrupt("connect height not tip+1"));
+                    return Err(StoreError::Stale("connect height not tip+1"));
                 }
             }
         }

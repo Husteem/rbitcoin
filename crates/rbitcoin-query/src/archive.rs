@@ -1909,7 +1909,7 @@ impl Query {
             return Err(StoreError::Corrupt("invariant: append loc length"));
         }
         if got_tx_fks != plan.planned_fks {
-            return Err(StoreError::Corrupt(
+            return Err(StoreError::Stale(
                 "tx put_full_batch fk mismatch (plan not committed in order)",
             ));
         }

@@ -1328,7 +1328,7 @@ fn cut_walk_to_parent(st: &mut IbdWorkState, hub: &ChainHub, hash: BlockHash, he
         return false;
     };
     let parent_h = height.saturating_sub(1);
-    drop_dead_path(st, Some(hub.query.as_ref()), parent_h);
+    drop_dead_path(st, hub.query.as_ref(), parent_h);
     if !st.header_walk.origin {
         return false;
     }
@@ -1368,16 +1368,10 @@ fn cut_walk_to_parent(st: &mut IbdWorkState, hub: &ChainHub, hash: BlockHash, he
 /// be asked for headers again. The queue drop runs before the path clear so
 /// a hash popped off the front of `ordered` is still forgotten from
 /// `hash_height`.
-pub(crate) fn drop_dead_path(
-    st: &mut IbdWorkState,
-    query: Option<&rbitcoin_query::Query>,
-    keep: u32,
-) {
+pub(crate) fn drop_dead_path(st: &mut IbdWorkState, query: &rbitcoin_query::Query, keep: u32) {
     drop_queue_above(st, keep, &HashSet::new());
     st.clear_path_above(keep);
-    if let Some(query) = query {
-        let _ = query.block_queue_dequeue_above(keep);
-    }
+    let _ = query.block_queue_dequeue_above(keep);
     st.quiesce_plan();
     st.max_ready_height = st.max_ready_height.min(keep);
     let next = keep.saturating_add(1);

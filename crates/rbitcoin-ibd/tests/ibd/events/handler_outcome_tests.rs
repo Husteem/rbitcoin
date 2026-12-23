@@ -430,10 +430,9 @@ fn tip_child_bad_prev_halts_only_for_the_same_hash() {
             &mut st,
             1,
             hash,
-            ConfirmRejectClass::SoftWire,
+            ConfirmRejectClass::SoftWire(rbitcoin_ibd::ibd::SoftWireKind::BadPrev),
             err,
-            None,
-            Some(&hub),
+            &hub,
             1,
             None,
             None,
@@ -445,10 +444,9 @@ fn tip_child_bad_prev_halts_only_for_the_same_hash() {
         &mut st,
         1,
         hash,
-        ConfirmRejectClass::SoftWire,
+        ConfirmRejectClass::SoftWire(rbitcoin_ibd::ibd::SoftWireKind::BadPrev),
         err,
-        None,
-        Some(&hub),
+        &hub,
         1,
         None,
         None,
@@ -464,10 +462,9 @@ fn tip_child_bad_prev_halts_only_for_the_same_hash() {
             &mut other,
             1,
             hash,
-            ConfirmRejectClass::SoftWire,
+            ConfirmRejectClass::SoftWire(rbitcoin_ibd::ibd::SoftWireKind::BadPrev),
             err,
-            None,
-            Some(&hub),
+            &hub,
             1,
             None,
             None,
@@ -491,10 +488,9 @@ fn a_tip_child_bad_prev_keeps_its_sender() {
         &mut st,
         1,
         hash,
-        ConfirmRejectClass::SoftWire,
+        ConfirmRejectClass::SoftWire(rbitcoin_ibd::ibd::SoftWireKind::BadPrev),
         "unexpected previous merkle root",
-        None,
-        Some(&hub),
+        &hub,
         1,
         None,
         Some(1),
@@ -519,10 +515,9 @@ fn mutated_clear_keeps_a_manual_sender() {
         &mut st,
         4,
         hash_n(82),
-        ConfirmRejectClass::SoftWire,
+        ConfirmRejectClass::SoftWire(rbitcoin_ibd::ibd::SoftWireKind::Mutated),
         "bad-txnmrklroot",
-        None,
-        Some(&hub),
+        &hub,
         1,
         None,
         Some(1),
@@ -535,13 +530,14 @@ fn mutated_clear_keeps_a_manual_sender() {
 
 #[test]
 fn cascade_halts_only_for_the_same_hash_at_the_same_tip() {
+    let (_dir, hub) = open("cascade-halt");
     let hash = hash_n(110);
     let mut st = IbdWorkState::new(Vec::new(), None, None);
     for _ in 0..2 {
-        apply_cascade_reject(&mut st, 4, hash, "fk mismatch", None);
+        apply_cascade_reject(&mut st, 4, hash, "fk mismatch", &hub);
         assert!(st.halt.is_none());
     }
-    apply_cascade_reject(&mut st, 4, hash, "fk mismatch", None);
+    apply_cascade_reject(&mut st, 4, hash, "fk mismatch", &hub);
     assert!(st
         .halt
         .as_deref()
@@ -549,7 +545,7 @@ fn cascade_halts_only_for_the_same_hash_at_the_same_tip() {
 
     let mut st = IbdWorkState::new(Vec::new(), None, None);
     for i in 0..3 {
-        apply_cascade_reject(&mut st, 4, hash_n(120 + i), "fk mismatch", None);
+        apply_cascade_reject(&mut st, 4, hash_n(120 + i), "fk mismatch", &hub);
     }
     assert!(st.halt.is_none());
 }
