@@ -2392,6 +2392,136 @@ impl Query {
             .map_err(|_| StoreError::Cancelled("confirm write stopped"))?
     }
 
+    /// `getblockfrompeer` restore of one pruned best-chain height: `block` is
+    /// the fetched body. It is checked against Class A (block hash, merkle
+    /// root, witness commitment, and each transaction's txid, input and
+    /// output counts, and outputs), then its scriptSig and witness are
+    /// written as `{height}.ssw`, `seqsigwit.keep/` is synced, and the pin is
+    /// published. Nothing else moves: no confirm, no reconnect, no tip,
+    /// spentness, or `pruneheight` change. A mismatch is
+    /// [`StoreError::Rejected`] and writes nothing. An existing pin for this
+    /// hash is a no-op. Runs where pins are published: the tip-accept
+    /// thread, or the confirm-write thread through
+    /// [`Self::request_seqsigwit_restore`].
+    #[doc(hidden)]
+    pub fn restore_seqsigwit_height(&self, height: u32, block: &Block) -> Result<(), QueryError> {
+        const MISMATCH: StoreError = StoreError::Rejected("seqsigwit restore: body mismatch");
+        if !self.prune_seqsigwit() || self.pruneheight().is_none_or(|ph| height > ph.0) {
+            return Err(StoreError::Rejected(
+                "seqsigwit restore: height is not below the keep window",
+            ));
+        }
+        let (first, n_tx, hash) = self.block_span_at(height)?;
+        if block.block_hash().to_byte_array() != hash {
+            return Err(MISMATCH);
+        }
+        if self.pins_lock().hash_of(height) == Some(hash) {
+            return Ok(());
+        }
+        if !block.check_merkle_root()
+            || !block.check_witness_commitment()
+            || block.txdata.len() != n_tx as usize
+        {
+            return Err(MISMATCH);
+        }
+        let first = first.get().ok_or(StoreError::InvalidFk)?;
+        let mut rows: Vec<(Fk, Vec<InputRecord>)> = Vec::with_capacity(block.txdata.len());
+        for (i, tx) in block.txdata.iter().enumerate() {
+            let fk = Fk::new(first + i as u64).ok_or(StoreError::InvalidFk)?;
+            let rec = self.get_tx(fk)?;
+            if rec.txid != tx.compute_txid().to_byte_array()
+                || rec.input_count as usize != tx.input.len()
+                || rec.output_count as usize != tx.output.len()
+            {
+                return Err(MISMATCH);
+            }
+            let vouts: Vec<u32> = (0..rec.output_count).collect();
+            let outs = self.store.get_tx_outputs_at(fk, &vouts)?;
+            if outs.len() != tx.output.len()
+                || outs.iter().zip(&tx.output).any(|((_, o), w)| {
+                    o.value != w.value.to_sat() || o.script != w.script_pubkey.as_bytes()
+                })
+            {
+                return Err(MISMATCH);
+            }
+            let edges = self
+                .store
+                .input_edges(fk)?
+                .ok_or(StoreError::Corrupt("seqsigwit restore: unstamped inputs"))?;
+            if edges.len() != tx.input.len() {
+                return Err(MISMATCH);
+            }
+            let mut ins = Vec::with_capacity(tx.input.len());
+            for (inp, e) in tx.input.iter().zip(&edges) {
+                let sequence = inp.sequence.to_consensus_u32();
+                let script_sig = inp.script_sig.to_bytes();
+                let witness = inp.witness.to_vec();
+                if inp.previous_output.is_null() {
+                    if !e.parent.is_null() {
+                        return Err(MISMATCH);
+                    }
+                    ins.push(InputRecord::coinbase(sequence, script_sig, witness));
+                    continue;
+                }
+                if e.parent.is_null() || e.vout != inp.previous_output.vout {
+                    return Err(MISMATCH);
+                }
+                ins.push(InputRecord {
+                    prev_txid: inp.previous_output.txid.to_byte_array(),
+                    parent: rbitcoin_store::InputParent::Prevout {
+                        create_fk: e.parent,
+                        vout: e.vout,
+                    },
+                    sequence,
+                    script_sig,
+                    witness,
+                });
+            }
+            rows.push((fk, ins));
+        }
+        let refs: Vec<(Fk, &[InputRecord])> =
+            rows.iter().map(|(fk, ins)| (*fk, ins.as_slice())).collect();
+        self.write_retained_height(Height(height), hash, &refs)?;
+        self.sync_spill_dir()?;
+        self.publish_seqsigwit_pin(height, hash)
+    }
+
+    /// The header `hash` has a Class A body: on the active chain or archived.
+    #[doc(hidden)]
+    pub fn has_class_a_body(&self, hash: &[u8; 32]) -> Result<bool, QueryError> {
+        let Some((header_fk, rec)) = self.get_header_by_hash(hash)? else {
+            return Ok(false);
+        };
+        if rec.hash != *hash {
+            return Ok(false);
+        }
+        Ok(self.store.header_txs.get_range(header_fk)?.is_some())
+    }
+
+    /// IBD sends a restore on the confirm-write channel. With no channel the
+    /// caller is not on that thread, so this does not restore. Tip mode runs
+    /// [`Self::restore_seqsigwit_height`] on the tip-accept thread.
+    #[doc(hidden)]
+    pub fn request_seqsigwit_restore(
+        &self,
+        height: u32,
+        block: Arc<Block>,
+    ) -> Result<(), QueryError> {
+        let Some(tx) = self.confirm_write_sender() else {
+            return Err(StoreError::Cancelled("confirm write stopped"));
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        tx.send(crate::ConfirmWriteMsg::Restore {
+            height,
+            block,
+            reply: reply_tx,
+        })
+        .map_err(|_| StoreError::Cancelled("confirm write stopped"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| StoreError::Cancelled("confirm write stopped"))?
+    }
+
     #[doc(hidden)]
     pub fn persist_pruneheight(&self, v: u32) -> Result<(), QueryError> {
         let path = self.store.path().join("seqsigwit.prune");

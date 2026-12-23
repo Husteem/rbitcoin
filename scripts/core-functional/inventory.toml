@@ -945,7 +945,7 @@ status = "run"
 name = "rpc_getblockfrompeer.py"
 status = "skip"
 reason = "rpc-dialect"
-analog = "getblockfrompeer shipped for a known header with no body; the script's pruned-node part fetches a pruned block, which is `Block already downloaded` here until --prune-seqsigwit pin restore; native: operator_block_fetch_* (rbitcoin-net), getblockfrompeer_* (rbitcoin-rpc)"
+analog = "getblockfrompeer shipped; under --prune-seqsigwit a fetched pruned block is pinned until unpinseqsigwit, so the script's check that it is pruned again does not hold; native: operator_block_fetch_* (rbitcoin-net), getblockfrompeer_* (rbitcoin-rpc), seqsigwit_restore_* (rbitcoin-query)"
 
 [[test]]
 name = "rpc_getblockstats.py"

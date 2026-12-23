@@ -1226,6 +1226,10 @@ pub struct ChainHub {
     pub prefill_plan: std::sync::Mutex<Option<crate::compact::PrefillPlan>>,
     /// Block hashes we already issued getdata for (any peer).
     pub asked_blocks: Arc<AskedBlocks>,
+    /// `getblockfrompeer` restores of pruned heights: hash to (height, peer
+    /// id). The body, when it arrives, goes to the seqsigwit restore instead
+    /// of the duplicate path.
+    seqsigwit_restores: std::sync::Mutex<HashMap<BlockHash, (u32, u64)>>,
     /// `prefix[h] = work through height h` on the best chain. Process cache;
     /// rebuilt from wire headers when short, truncated on disconnect.
     pub chain_work_prefix: RwLock<Vec<Work>>,
@@ -1457,6 +1461,7 @@ impl ChainHub {
             script_phase: AtomicBool::new(false),
             prefill_plan: std::sync::Mutex::new(None),
             asked_blocks: Arc::default(),
+            seqsigwit_restores: std::sync::Mutex::new(HashMap::new()),
             chain_work_prefix: RwLock::new(Vec::new()),
             finished_ibd: AtomicBool::new(false),
             blocks_only: AtomicBool::new(false),
@@ -1496,6 +1501,35 @@ impl ChainHub {
     #[doc(hidden)]
     pub fn ask_block(&self, hash: BlockHash) -> BlockAsk {
         self.asked_blocks.ask(hash)
+    }
+
+    /// Restores held at once. Each is one operator ask, so this only bounds
+    /// entries whose body never came.
+    const MAX_SEQSIGWIT_RESTORES: usize = 1024;
+
+    fn seqsigwit_restores(&self) -> std::sync::MutexGuard<'_, HashMap<BlockHash, (u32, u64)>> {
+        self.seqsigwit_restores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `getblockfrompeer` asked `peer` for the pruned body at `height`.
+    pub fn reserve_seqsigwit_restore(&self, hash: BlockHash, height: u32, peer: u64) {
+        let mut g = self.seqsigwit_restores();
+        if g.len() >= Self::MAX_SEQSIGWIT_RESTORES && !g.contains_key(&hash) {
+            g.clear();
+        }
+        g.insert(hash, (height, peer));
+    }
+
+    /// The restore reserved for `hash`: (height, peer id).
+    pub fn seqsigwit_restore_reserved(&self, hash: &BlockHash) -> Option<(u32, u64)> {
+        self.seqsigwit_restores().get(hash).copied()
+    }
+
+    /// The body arrived: the height to restore, once.
+    pub fn take_seqsigwit_restore(&self, hash: &BlockHash) -> Option<u32> {
+        self.seqsigwit_restores().remove(hash).map(|(h, _)| h)
     }
 
     pub fn already_have_or_asked_block(&self, hash: &BlockHash) -> bool {

@@ -1677,6 +1677,16 @@ impl LivePeer {
         std::mem::take(&mut *self.block_fetches.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    /// `hash` is queued here, or this session has it in flight.
+    pub fn block_fetch_pending(&self, hash: &BlockHash) -> bool {
+        self.block_download_owns(hash)
+            || self
+                .block_fetches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(hash)
+    }
+
     /// The oldest operator ask still waiting. It stays queued, and counts
     /// toward [`MAX_BLOCK_FETCHES`], until [`Self::finish_block_fetch`].
     pub fn next_block_fetch(&self) -> Option<BlockHash> {
@@ -5621,6 +5631,17 @@ impl PeerHub {
     /// the ask joins that session's blocks in flight and the body takes the
     /// normal receive path. The caller checks the header and the body.
     pub fn fetch_block_from(&self, id: u64, hash: BlockHash) -> Result<(), FetchBlockError> {
+        let p = self.fetch_peer(id)?;
+        if !p.queue_block_fetch(hash) {
+            return Err(FetchBlockError::QueueFull);
+        }
+        Ok(())
+    }
+
+    /// The session `id` a `getblockfrompeer` ask could go to: live,
+    /// handshaken, `NODE_WITNESS`, with a writer and a tip-follow heartbeat.
+    /// Checked before any pin or fetch.
+    pub fn fetch_peer(&self, id: u64) -> Result<Arc<LivePeer>, FetchBlockError> {
         let Some(p) = self.get(id) else {
             return Err(FetchBlockError::NoPeer);
         };
@@ -5633,10 +5654,7 @@ impl PeerHub {
         if p.writer().is_none() || !p.tip_follow() {
             return Err(FetchBlockError::NotFullyConnected);
         }
-        if !p.queue_block_fetch(hash) {
-            return Err(FetchBlockError::QueueFull);
-        }
-        Ok(())
+        Ok(p)
     }
 
     pub fn disconnect_id(&self, id: u64) -> bool {

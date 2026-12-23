@@ -221,7 +221,7 @@ lists as done, but whose official script still fails on dialect, stay
 | `mempool_ephemeral_dust.py` | `rpc-dialect` | ephemeral dust shipped. Multi-tx `testmempoolaccept` calls the child of a failed parent `missing-inputs`, where Core leaves it unvalidated, so the harness blanks the parent's row; reject text lacks Core's details; a reorg does not put a 0-fee dust parent back |
 | `mempool_persist.py` | `rpc-dialect` | `savemempool` / `importmempool` speak Core `mempool.dat`, but a restart reloads our `{datadir}/mempool/`, not `mempool.dat` |
 
-`rpc_getblockfrompeer.py` is `rpc-dialect`: `getblockfrompeer` is shipped for a known header with no body, but the script's pruned-node part fetches a pruned block, which returns `Block already downloaded` here until `--prune-seqsigwit` pin restore lands.
+`rpc_getblockfrompeer.py` is `rpc-dialect`: `getblockfrompeer` is shipped, but under `--prune-seqsigwit` a fetched pruned block is pinned until `unpinseqsigwit`, so the script's check that it later becomes unavailable again does not hold.
 
 Shim-only scripts that used to be `run` stay skip: `feature_help.py`
 (`harness`), `tool_rpcauth.py` (`no-tool`), `feature_blocksdir.py`

@@ -14818,6 +14818,63 @@ async fn operator_block_fetch_back_to_a_session_with_a_stale_moved_entry() {
     let _ = std::fs::remove_dir_all(dir.path());
 }
 
+/// `getblockfrompeer` restore: a pruned best-chain body that arrives for a
+/// reserved restore is not accepted again. Its witness is checked against
+/// Class A and kept, and the height is pinned. The same body with no
+/// reservation is only a duplicate.
+#[tokio::test]
+async fn operator_block_fetch_restores_and_pins_a_pruned_height() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("getblockfrompeer-restore");
+    hub.ensure_genesis().unwrap();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (peer, out_tx, _out_rx) = fetch_session(&peers, 18486);
+    let mut follow = PeerFollowState::new();
+    let mut blocks = Vec::new();
+    for h in 1..=3u32 {
+        let b = rbitcoin_consensus::mine_regtest_paying(
+            hub.tip_hash().unwrap(),
+            hub.tip_header().unwrap().time + 60,
+            h,
+            ScriptBuf::from_bytes(vec![0x51]),
+            vec![],
+        );
+        on_block(&hub, &out_tx, &mut follow, Some(peer.as_ref()), &b)
+            .await
+            .unwrap();
+        assert_eq!(hub.tip_hash(), Some(b.block_hash()));
+        blocks.push(b);
+    }
+    hub.query.set_pruneheight(Some(Height(2))).unwrap();
+    hub.query.clear_seqsigwit_ram_window();
+    let b1 = &blocks[0];
+
+    on_block(&hub, &out_tx, &mut follow, Some(peer.as_ref()), b1)
+        .await
+        .unwrap();
+    assert!(
+        !hub.query.seqsigwit_pin_contains(1),
+        "no reservation, no pin"
+    );
+
+    hub.reserve_seqsigwit_restore(b1.block_hash(), 1, peer.id);
+    on_block(&hub, &out_tx, &mut follow, Some(peer.as_ref()), b1)
+        .await
+        .unwrap();
+    assert!(hub.query.seqsigwit_pin_contains(1));
+    assert_eq!(hub.seqsigwit_restore_reserved(&b1.block_hash()), None);
+    assert_eq!(
+        hub.tip_hash(),
+        Some(blocks[2].block_hash()),
+        "the tip stays"
+    );
+    assert_eq!(
+        hub.query.pruneheight(),
+        Some(Height(2)),
+        "and so does the prune height"
+    );
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
 #[test]
 fn operator_block_fetch_queue_is_bounded() {
     let peers = rbitcoin_net::peers::PeerHub::new();

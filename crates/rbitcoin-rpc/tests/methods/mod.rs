@@ -10256,6 +10256,111 @@ fn getblockfrompeer_refuses_pre_segwit_and_writerless_peers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A three-block regtest chain under `--prune-seqsigwit` with height 1
+/// pruned and height 2 in the keep window, its keep file on disk.
+fn pruned_pin_chain(ctx: &RpcContext) -> [String; 3] {
+    rpc_ok(ctx, "generate", vec![json!(2)]);
+    let hashes = [0, 1, 2].map(|h| {
+        rpc_ok(ctx, "getblockhash", vec![json!(h)])
+            .as_str()
+            .unwrap()
+            .to_string()
+    });
+    let fk = ctx.query.block_tx_fks(Height(2)).unwrap()[0];
+    let tx = ctx.query.get_tx(fk).unwrap();
+    let ins = vec![ctx.query.tx_input_at_fk(fk, &tx, 0).unwrap()];
+    ctx.query.set_pruneheight(Some(Height(1))).unwrap();
+    ctx.query
+        .persist_seqsigwit_spill_height(Height(2), &[(fk, ins.as_slice())])
+        .unwrap();
+    hashes
+}
+
+/// In the keep window a call pins the height's keep file: `{}`, no
+/// `getdata`, and the next call is `Block already downloaded`. After
+/// `unpinseqsigwit` the height pins again.
+#[test]
+fn getblockfrompeer_pins_an_in_window_height_without_a_fetch() {
+    use bitcoin::p2p::ServiceFlags;
+    let (mut ctx, dir, _chain) = ctx_regtest_hub();
+    let peers = rbitcoin_net::PeerHub::new();
+    let (p, _rx) = fetch_peer(&peers, ServiceFlags::NETWORK | ServiceFlags::WITNESS);
+    ctx.peers = Arc::clone(&peers);
+    let [_, _, h2] = pruned_pin_chain(&ctx);
+    let call = |ctx: &RpcContext| dispatch(ctx, "getblockfrompeer", vec![json!(h2), json!(p.id)]);
+
+    // The peer is still checked first.
+    let e = dispatch(&ctx, "getblockfrompeer", vec![json!(h2), json!(p.id + 9)]).unwrap_err();
+    assert_eq!(rpc_message(&e), "Peer does not exist");
+    assert!(!ctx.query.seqsigwit_pin_contains(2));
+
+    assert_eq!(call(&ctx).unwrap(), json!({}));
+    assert!(ctx.query.seqsigwit_pin_contains(2));
+    assert!(
+        p.take_block_fetches().is_empty(),
+        "an in-window pin fetches nothing"
+    );
+    let again = call(&ctx).unwrap_err();
+    assert_eq!(again["code"], json!(ERR_MISC));
+    assert_eq!(rpc_message(&again), "Block already downloaded");
+    assert_eq!(rpc_ok0(&ctx, "listseqsigwitpins"), json!([h2]));
+
+    rpc_ok(&ctx, "unpinseqsigwit", vec![json!(h2)]);
+    assert!(!ctx.query.seqsigwit_pin_contains(2));
+    assert_eq!(call(&ctx).unwrap(), json!({}), "unpin then pin again");
+    assert!(ctx.query.seqsigwit_pin_contains(2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Below the keep window a call queues one fetch for the restore; 50
+/// repeats while it is pending queue nothing more. Prune off, a stored body
+/// is `Block already downloaded`.
+#[test]
+fn getblockfrompeer_queues_one_restore_fetch_below_the_window() {
+    use bitcoin::hashes::Hash;
+    use bitcoin::p2p::ServiceFlags;
+    let (mut ctx, dir, chain) = ctx_regtest_hub();
+    let peers = rbitcoin_net::PeerHub::new();
+    let (p, _rx) = fetch_peer(&peers, ServiceFlags::NETWORK | ServiceFlags::WITNESS);
+    ctx.peers = Arc::clone(&peers);
+    let [_, h1, _] = pruned_pin_chain(&ctx);
+    let hash = bitcoin::BlockHash::from_byte_array(parse_hash32_display(&h1).unwrap());
+
+    for _ in 0..50 {
+        let r = dispatch(&ctx, "getblockfrompeer", vec![json!(h1), json!(p.id)]).unwrap();
+        assert_eq!(r, json!({}));
+    }
+    assert_eq!(p.take_block_fetches(), vec![hash], "one fetch for 50 calls");
+    assert_eq!(chain.seqsigwit_restore_reserved(&hash), Some((1, p.id)));
+    assert!(
+        !ctx.query.seqsigwit_pin_contains(1),
+        "pinned only once the body checks out"
+    );
+
+    ctx.query.set_pruneheight(None).unwrap();
+    let e = dispatch(&ctx, "getblockfrompeer", vec![json!(h1), json!(p.id)]).unwrap_err();
+    assert_eq!(rpc_message(&e), "Block already downloaded", "prune off");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Under `--prune-seqsigwit`, a block with a Class A body that is no longer
+/// on the active chain is `-8`, and nothing is queued.
+#[test]
+fn getblockfrompeer_refuses_a_block_off_the_active_chain() {
+    use bitcoin::p2p::ServiceFlags;
+    let (mut ctx, dir, _chain) = ctx_regtest_hub();
+    let peers = rbitcoin_net::PeerHub::new();
+    let (p, _rx) = fetch_peer(&peers, ServiceFlags::NETWORK | ServiceFlags::WITNESS);
+    ctx.peers = Arc::clone(&peers);
+    let [_, _, h2] = pruned_pin_chain(&ctx);
+    rpc_ok(&ctx, "invalidateblock", vec![json!(h2)]);
+    let e = dispatch(&ctx, "getblockfrompeer", vec![json!(h2), json!(p.id)]).unwrap_err();
+    assert_eq!(e["code"], json!(ERR_INVALID_PARAMETER), "{e}");
+    assert_eq!(rpc_message(&e), "Block is not on the active chain");
+    assert!(p.take_block_fetches().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn getblockfrompeer_is_listed_and_has_help() {
     assert!(METHOD_LIST.contains(&"getblockfrompeer"));

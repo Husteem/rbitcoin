@@ -3677,6 +3677,55 @@ pub fn send_block_getdata(
     Ok(true)
 }
 
+/// Hand a fetched pruned body to [`rbitcoin_query::Query::restore_seqsigwit_height`]
+/// where pins are published: the confirm-write thread while IBD holds that
+/// channel, else the tip-accept thread. The outcome is logged; a body that
+/// does not match Class A writes nothing.
+async fn restore_seqsigwit_from_peer(
+    hub: &ChainHub,
+    height: u32,
+    block: &Block,
+    session: Option<&crate::peers::LivePeer>,
+) {
+    let hash = block.block_hash();
+    let peer = session.map_or(-1, |s| s.id as i64);
+    let block = Arc::new(block.clone());
+    let query = Arc::clone(&hub.query);
+    let res = if query.confirm_write_attached() {
+        let (q, b) = (Arc::clone(&query), Arc::clone(&block));
+        match tokio::task::spawn_blocking(move || q.request_seqsigwit_restore(height, b)).await {
+            Ok(Err(rbitcoin_store::StoreError::Cancelled(_)))
+                if !query.confirm_write_attached() =>
+            {
+                None
+            }
+            Ok(r) => Some(r),
+            Err(_) => Some(Err(rbitcoin_store::StoreError::Cancelled(
+                "seqsigwit restore task",
+            ))),
+        }
+    } else {
+        None
+    };
+    let res = match res {
+        Some(r) => r,
+        None => {
+            crate::tip_accept::run_on_tip_accept_async(move || {
+                query.restore_seqsigwit_height(height, &block)
+            })
+            .await
+        }
+    };
+    match res {
+        Ok(()) => rbitcoin_log::info!(
+            "seqsigwit: restored and pinned height {height} ({hash}) from peer={peer}"
+        ),
+        Err(e) => rbitcoin_log::warn!(
+            "seqsigwit: restore of height {height} ({hash}) from peer={peer} failed: {e}"
+        ),
+    }
+}
+
 #[doc(hidden)]
 pub fn net_error_needs_parent(e: &NetError) -> bool {
     matches!(e, NetError::UnknownParent)
@@ -7808,6 +7857,11 @@ pub async fn on_block(
         drop_pending_cmpct(follow, session, hash);
         let ask = follow.requested_blocks.remove(&hash);
         hub.drop_held(hash);
+        // A `getblockfrompeer` restore of a pruned height. The body is not
+        // accepted or connected again: only its witness is kept.
+        if let Some(height) = hub.take_seqsigwit_restore(&hash) {
+            restore_seqsigwit_from_peer(hub, height, block, session).await;
+        }
         return drain_after_accept(hub, out_tx, follow, session, hash, ask, false).await;
     }
     let prev = block.header.prev_blockhash;

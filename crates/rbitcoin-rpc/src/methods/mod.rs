@@ -1234,7 +1234,10 @@ pub const NAMED_HELP: &[(&str, &str)] = &[
          Attempt to fetch block from a given peer. The header must already be \
          known (submitheader or headers sync) and the body must be missing. \
          Returns {} once the getdata is queued; the block arrives later and is \
-         validated like any other. Does not restore --prune-seqsigwit data.",
+         validated like any other. Under --prune-seqsigwit, the first call for \
+         an unpinned in-window block pins it and does not fetch; an \
+         already-pinned block returns Block already downloaded; a below-window \
+         best-chain block is fetched and then pinned until unpinseqsigwit.",
     ),
     (
         "getorphantxs",

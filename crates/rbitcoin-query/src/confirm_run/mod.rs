@@ -248,6 +248,15 @@ pub enum ConfirmWriteMsg {
         height: u32,
         reply: std::sync::mpsc::Sender<Result<bool, rbitcoin_store::StoreError>>,
     },
+    /// `getblockfrompeer` restore of a pruned height from a fetched body:
+    /// check against Class A, write the keep file, sync the keep directory,
+    /// then publish the pin (`Query::restore_seqsigwit_height`). Applied like
+    /// `Pin`, out of band from batches.
+    Restore {
+        height: u32,
+        block: std::sync::Arc<bitcoin::Block>,
+        reply: std::sync::mpsc::Sender<Result<(), rbitcoin_store::StoreError>>,
+    },
 }
 
 /// Outcome of load: batch ready for scripts + pure work wall.
