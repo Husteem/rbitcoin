@@ -8509,3 +8509,105 @@ fn a_known_block_inv_above_a_chain_end_reopens_the_record() {
         Instant::now() + Duration::from_secs(10)
     ));
 }
+
+/// Two of six ready blocks are confirmed when a heavier chain that forks at 1
+/// and ends at 3 takes over. The rewind drops the ready bodies, so catch-up
+/// ends at 3 and does not wait for height 6.
+#[test]
+fn catch_up_ends_on_a_heavier_chain_that_ends_below_the_ready_bodies() {
+    use rbitcoin_ibd::ibd::confirm::{offer_confirm_ready, ConfirmEvent, ConfirmFeed};
+    // One block at the overlay bits has the work of sixteen at the pow limit.
+    const LIMIT: u32 = 0x207f_ffff;
+    const OVERLAY: u32 = 0x2007_ffff;
+    let extend = |chain: &mut Vec<bitcoin::Block>, gap: u32, bits: u32| {
+        let prev = chain.last().unwrap().header;
+        chain.push(rbitcoin_consensus::mine_regtest_paying_bits(
+            prev.block_hash(),
+            prev.time + gap,
+            chain.len() as u32,
+            bitcoin::ScriptBuf::from_bytes(vec![rbitcoin_primitives::OP_TRUE]),
+            vec![],
+            CompactTarget::from_consensus(bits),
+        ));
+    };
+    let (_dir, mut hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ready-above-winner");
+    hub.params.apply_regtest_pow_bits(OVERLAY).unwrap();
+    hub.ensure_genesis().unwrap();
+    // A block more than 20 minutes after its parent may use the pow limit.
+    let mut light = vec![rbitcoin_consensus::testutil::regtest_genesis()];
+    for _ in 1..=6 {
+        extend(&mut light, 2_000, LIMIT);
+    }
+    let mut heavy = light[..=1].to_vec();
+    extend(&mut heavy, 2_001, LIMIT);
+    extend(&mut heavy, 600, OVERLAY);
+
+    let slots = (0..2)
+        .map(|id| {
+            let (mut s, rx) = slot(id);
+            std::mem::forget(rx);
+            s.peer_height = 3;
+            s
+        })
+        .collect();
+    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    let headers = |chain: &[bitcoin::Block]| chain.iter().map(|b| b.header).collect();
+    apply(&mut st, &hub, 0, headers(&light[1..]));
+    for (b, height) in light.iter().zip(0u32..).skip(1) {
+        let hash = b.block_hash();
+        let wire = bitcoin::consensus::serialize(b);
+        hub.query
+            .block_queue_offer(height, hash.to_byte_array(), 0, &wire)
+            .unwrap();
+        st.body.mark_pending(hash);
+    }
+    offer_confirm_ready(
+        &ConfirmFeed::new(),
+        &st.height_to_hash,
+        &st.path_prev,
+        &mut st.body,
+        &hub,
+        &mut st.max_ready_height,
+        &AtomicU32::new(0),
+    );
+    assert_eq!(st.max_ready_height, 6);
+    let confirm = |st: &mut IbdWorkState, block: &bitcoin::Block, height: u32| {
+        hub.accept_block(block.clone()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(ConfirmEvent::Accepted {
+            hash: block.block_hash(),
+            height,
+            wire_bytes: 200,
+        })
+        .unwrap();
+        let _ = take_confirm_events(
+            st,
+            &hub,
+            &rx,
+            &AtomicU32::new(0),
+            &AtomicU32::new(0),
+            &mut Instant::now(),
+            None,
+        );
+    };
+    confirm(&mut st, &light[1], 1);
+    confirm(&mut st, &light[2], 2);
+
+    apply(&mut st, &hub, 1, headers(&heavy[2..]));
+    drop(hub.query.lock_tip_commit().expect("tip flush"));
+    let shared = Mutex::new(st);
+    assert!(rbitcoin_ibd::ibd::reorg::consider_disconnected_heavier(&shared, &hub).unwrap());
+    assert_eq!(hub.tip_height(), Some(1), "rewound to the fork");
+    let mut st = shared.into_inner().unwrap();
+    confirm(&mut st, &heavy[2], 2);
+    confirm(&mut st, &heavy[3], 3);
+
+    assert_eq!(hub.tip_hash(), Some(heavy[3].block_hash()));
+    assert!(
+        rbitcoin_ibd::ibd::exit::ibd_caught_up(&st, 3),
+        "ready={} ordered={}",
+        st.max_ready_height,
+        st.max_ordered_height
+    );
+}
