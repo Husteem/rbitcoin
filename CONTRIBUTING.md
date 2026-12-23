@@ -172,8 +172,8 @@ engineering.
    and [`docs/crash-recovery.md`](./docs/crash-recovery.md) over inventing
    new design notes.
 2. Follow the four layers in [`TESTING.md`](./TESTING.md). A journey is the
-   default for a session outcome. A unit owns the neighboring inputs once
-   a journey already reaches that function. A branch no peer, client, or
+   default. A unit is only for the cases in
+   [Units](./TESTING.md#units). A branch no peer, client, or
    operator can trigger is removed rather than covered by a unit. A new
    or expanded default-suite test stays inside the
    [suite speed budget](./TESTING.md#suite-speed-budgets-default-tier).
@@ -225,9 +225,7 @@ engineering.
    unit for the same reject. A `#[test]` that only calls other tests is not
    a journey.
 
-   A unit owns the neighborhood of a shipped function a journey already
-   reaches, and the consensus or schema result a session cannot reach
-   without an absurd chain. Behavior no peer, client, or operator can
+   A unit is only for the cases in [Units](./TESTING.md#units). Behavior no peer, client, or operator can
    trigger is deleted, not unit-tested. Core functional is nightly, not a
    substitute for that journey.
 9. **RAM and CPU are design inputs.** This node indexes chain-scale
@@ -447,9 +445,9 @@ The comment to post:
 
 ## Code review checklist
 
-- [ ] Behavior covered by a true journey, or by a unit that owns a
-      neighborhood that journey already reaches, or by consensus or schema
-      math a session cannot reach without an absurd chain. A behavior no
+- [ ] Behavior covered by a true journey, or by one of the exceptions in
+      [`TESTING.md`](./TESTING.md). For a new `#[test]`, the PR names the
+      closest existing journey and says why it does not fit. A behavior no
       peer, client, or operator can trigger is deleted. No caller-of-tests,
       no twin for the same reject. Core functional is not the PR pin
       ([`TESTING.md`](./TESTING.md#true-journeys)). A new or expanded

@@ -115,10 +115,10 @@ Every other line is one class:
 
 - **Already gone.** The operator text is not in the file. No edit.
 - **Delete.** Removing the expression changes no session result.
-- **Pin.** A catalog journey, or a neighborhood unit of a function
-  that journey already enters, fails while the operator is hand-edited
-  and passes once it is restored. When that test is already on master,
-  record its name and do not add another.
+- **Pin.** A catalog journey, or a unit of one of the two kinds in
+  [`TESTING.md`](../../../TESTING.md#units), fails while the operator is hand-edited
+  and passes once it is restored. When a test already on master
+  does that, of any kind, record its name and do not add another.
 - **Shape.** Step 1 of the kill order. The missed operator is still
   the same word.
 - **Still open.** The suite cannot tell the mutant from the original.
@@ -160,11 +160,12 @@ When the file runs out first, the piece ships at that size.
    applied at every site of that same shape in the file. A private helper
    that only moves the same operator is not this piece. Do not open those
    extracts.
-3. **Compact journey beats and table-driven neighborhood tests.**
+3. **Compact journey steps and table-driven units.**
    Production stays as it is on master. No skip attributes. Before adding
    a new `#[test]`, check whether 1–5 assert lines on an existing catalog
-   journey or a row in an existing table-driven unit kill the mutant.
-   When a new unit is needed, group neighboring mutants in one
+   journey, or a row in a table-driven unit of one of the two kinds, kill
+   the mutant.
+   When a new unit is needed ([`TESTING.md`](../../../TESTING.md#units)), group neighboring mutants in one
    table-driven test with shared setup instead of copying fixture or
    binary-builder boilerplate per mutant. Operators a journey already
    reaches in one function, or in the helpers that function calls, stay
