@@ -2,7 +2,7 @@
 
 use crate::error::MempoolError;
 use crate::graph::{
-    sigops_adjusted_weight, RemovalBatch, SelectBudget, Selected, TxEntry, TxGraph,
+    sigops_adjusted_weight, Chunk, RemovalBatch, SelectBudget, Selected, TxEntry, TxGraph,
     MAX_BLOCK_SIGOPS_COST,
 };
 use crate::orphanage::{OrphanSnapshot, Orphanage, PromoteOutcome};
@@ -678,6 +678,12 @@ pub struct PreparedAdmit {
     /// Accept time to persist instead of now. Set when a failed replacement
     /// puts an already-admitted conflict back, so it keeps its own time.
     pub keep_accept_secs: Option<u64>,
+    /// Set when a failed replacement puts an already-admitted conflict back.
+    /// The weight trim after its insert spares it when its chunk is the
+    /// worst, so a conflict removed for a replacement that did not stay is
+    /// not lost to admissions that ran while it was out (#1923). A new
+    /// admit leaves this off and is trimmed unprotected, as in Core.
+    pub restoring: bool,
     /// Warn-and-apply script faults. Logged only after [`ActiveMempool::finish_commit`]
     /// inserts the tx. Empty on the flag-off path.
     pub trust_warn: Option<Vec<String>>,
@@ -1874,6 +1880,7 @@ impl ActiveMempool {
             chain_coins,
             utxo_us,
             keep_accept_secs: None,
+            restoring: false,
             trust_warn: None,
             trust_structural,
             keep_mark: false,
@@ -2200,8 +2207,11 @@ impl ActiveMempool {
                 .filter(|id| self.graph.contains(id)),
         );
         self.last_evicted.clear();
+        // A spared insert (see the weight trim below) is not refused for a
+        // trim that would not drop it.
+        let spare = prep.restoring || !conflict_set.is_empty();
         let mut evicted = match self.ensure_free_slot(
-            trim_now.then_some((fee_sat, adj_weight, weight)),
+            (trim_now && !spare).then_some((fee_sat, adj_weight, weight)),
             &protected,
         ) {
             Ok(evicted) => evicted,
@@ -2256,8 +2266,16 @@ impl ActiveMempool {
         self.bodies.insert(txid, Arc::clone(body));
         self.vin_aux.insert(txid, aux);
 
+        // Core `TrimToSize` does not spare the new tx: when it is the worst
+        // chunk, it goes and the admit fails as `mempool full` (#1923).
+        // Two are spared when their chunk is the worst: a restored
+        // conflict (see `PreparedAdmit::restoring`), and a replacement. Its
+        // conflicts are already unlinked and their deaths synced, so refusing
+        // it here would leave them to a restore after the lock is released,
+        // which may not get them back. The trim drops other chunks instead,
+        // and drops the spared tx only if it alone is still over the cap.
         if trim_now {
-            match self.evict_to_budget() {
+            match self.evict_to_budget_sparing(spare.then_some(txid)) {
                 Ok(more) => evicted.extend(more),
                 Err(e) => {
                     self.last_evicted = evicted;
@@ -2816,6 +2834,52 @@ impl ActiveMempool {
         self.evict_worst_chunks(EvictUntil::WeightBudget)
     }
 
+    /// [`Self::evict_to_budget`], sparing `spare` (see
+    /// `PreparedAdmit::restoring`). When its chunk is the worst chunk, the
+    /// next worst chunk goes instead, so a spared insert does not stop the
+    /// trim with the pool over its cap. That includes an earlier chunk of
+    /// its own cluster (see [`Self::spared_cluster_victim`]). Only when no
+    /// other chunk is left does `spare` go too.
+    fn evict_to_budget_sparing(&mut self, spare: Option<Txid>) -> Result<Vec<Txid>, AcceptError> {
+        let Some(spare) = spare else {
+            return self.evict_to_budget();
+        };
+        let spared = |ch: &Chunk| ch.txids.contains(&spare);
+        let mut gone = Vec::new();
+        while self.graph.total_weight() > self.max_weight {
+            let other = self
+                .graph
+                .worst_chunks
+                .iter()
+                .find(|(_, ch)| !spared(ch))
+                .map(|(&key, ch)| (key, ch.clone()));
+            let own = self.spared_cluster_victim(&spare);
+            let chunk = match (other, own) {
+                (Some((ok, o)), Some((sk, s))) => {
+                    if sk < ok {
+                        s
+                    } else {
+                        o
+                    }
+                }
+                (Some((_, o)), None) => o,
+                (None, Some((_, s))) => s,
+                (None, None) => match self.graph.worst_chunk() {
+                    Some((_, ch)) => ch,
+                    None => break,
+                },
+            };
+            let n = self.evict_chunk(&chunk);
+            if n.is_empty() {
+                break;
+            }
+            gone.extend(n);
+        }
+        // One death sync for every chunk this pass dropped.
+        let _ = self.store.sync_deaths();
+        Ok(gone)
+    }
+
     #[doc(hidden)]
     pub fn evict_worst_chunks(&mut self, until: EvictUntil) -> Result<Vec<Txid>, AcceptError> {
         self.evict_worst_chunks_avoiding(until, &BTreeSet::new())
@@ -2872,6 +2936,12 @@ impl ActiveMempool {
         let Some((_rep, chunk)) = self.graph.worst_chunk() else {
             return Vec::new();
         };
+        self.evict_chunk(&chunk)
+    }
+
+    /// Drop `chunk` and every descendant of its txs. `pwrite`s DEAD without
+    /// a sync.
+    fn evict_chunk(&mut self, chunk: &Chunk) -> Vec<Txid> {
         let evicted_rate = chunk.fee_rate_sat_per_kvb();
         self.note_evicted_feerate(evicted_rate);
         let mut gone = Vec::new();
@@ -2895,6 +2965,26 @@ impl ActiveMempool {
             spent.extend(tx.input.iter().map(|i| i.previous_output));
         }
         false
+    }
+
+    /// When `spared` is in its cluster's tail chunk, the index holds only
+    /// that tail, so the cluster's earlier chunks (the other child of a fork)
+    /// are never offered. Return the worst of them that holds no ancestor of
+    /// `spared`, so evicting its tree leaves `spared` in, keyed like
+    /// [`TxGraph::worst_chunks`] to compare with the other clusters' tails.
+    fn spared_cluster_victim(&self, spared: &Txid) -> Option<((u64, Txid), Chunk)> {
+        let c = self.graph.cluster_of(spared)?;
+        if !c.chunks.last()?.txids.contains(spared) {
+            return None;
+        }
+        let rep = *c.members.iter().next()?;
+        let ancestors = self.graph.ancestor_set(spared)?;
+        // Exact chunk feerates never rise, so the last eligible one is worst.
+        c.chunks
+            .into_iter()
+            .rev()
+            .find(|ch| ch.txids.iter().all(|t| !ancestors.contains(t)))
+            .map(|ch| ((ch.fee_rate_sat_per_kvb(), rep), ch))
     }
 
     /// Count / weight / topo checks for an ancestor package (no graph lock).
@@ -3246,6 +3336,7 @@ impl ActiveMempool {
         )?;
         prep.keep_mark = waive;
         prep.keep_accept_secs = accept_secs;
+        prep.restoring = true;
         if let Err(e) = verify_tx_scripts(tx, prep.prevouts.clone()) {
             match trust_script_reason(waive, &e) {
                 Some(reason) => push_trust_warn(&mut prep.trust_warn, reason),

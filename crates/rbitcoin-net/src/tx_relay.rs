@@ -2794,6 +2794,7 @@ impl MempoolHub {
             w
         };
         self.inv_sizes.lock().unwrap().remove(&removed);
+        self.reorg_servable.lock().unwrap().remove(&removed);
     }
 
     /// Next accept generation (for peer `inv_gen_floor` at register).
@@ -5074,6 +5075,7 @@ impl MempoolHub {
             .await?;
         prep.keep_mark = waive;
         prep.keep_accept_secs = keep_secs;
+        prep.restoring = true;
         let hub = Arc::clone(self);
         let tx_c = Arc::new(tx.clone());
         let committed = crate::reactor::off_pool_budgeted(move || {
