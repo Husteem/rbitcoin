@@ -4013,6 +4013,11 @@ where
         return Ok(tx);
     }
     let may_have = session.is_some_and(|s| {
+        // Announced by this very hash. The relay index misses a tx that left
+        // and is entering again.
+        if s.has_announced(item) {
+            return true;
+        }
         let (txid, wtxid) = match item {
             Inventory::WTx(w) => (mp.indexed_txid(w), Some(*w)),
             Inventory::Transaction(t) | Inventory::WitnessTransaction(t) => {
