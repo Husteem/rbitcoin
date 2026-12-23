@@ -974,6 +974,54 @@ fn package_member_cannot_replace_a_parent_of_an_earlier_member() {
     );
 }
 
+/// A slot eviction picks a non-member worst chunk, but `unlink_tree` removes
+/// its descendants too. When one descendant is a package member, the slot
+/// allocation fails instead of evicting the tree.
+#[test]
+fn package_slot_eviction_does_not_remove_a_descendant_member() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let parent = spend_tx(ops[0], 99_000);
+    mp.accept_tx(&parent, &utxos, TIP_OK).unwrap();
+    mp.store.testing_pin_full_slot_table();
+    mp.store.testing_set_slot_cap(2);
+    // Equal feerates keep parent and child in separate chunks; the worst
+    // chunk names only the parent, whose descendant is the package member.
+    let first = spend_tx(out_of(&parent, 0), 98_000);
+    let second = spend_tx(out_of(&first, 0), 97_000);
+    let err = mp
+        .accept_package(&[first.clone(), second.clone()], &utxos, TIP_OK)
+        .expect_err("package cannot evict its member through the parent");
+    assert_eq!(err.to_string(), "policy: mempool full");
+    assert_eq!(
+        package_live_set(&mp),
+        BTreeSet::from([parent.compute_txid()])
+    );
+}
+
+/// A package trim reports the transactions it evicted from the resident pool.
+#[test]
+fn package_final_trim_reports_evicted_resident() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let resident = spend_tx(ops[0], 99_000);
+    mp.accept_tx(&resident, &utxos, TIP_OK).unwrap();
+    mp.max_weight = resident.weight().to_wu();
+    let incoming = spend_tx(ops[1], 50_000);
+    let accepted = mp
+        .accept_package(std::slice::from_ref(&incoming), &utxos, TIP_OK)
+        .expect("high-fee package");
+    assert!(mp.graph.contains(&incoming.compute_txid()));
+    assert!(!mp.graph.contains(&resident.compute_txid()));
+    assert_eq!(
+        accepted[0].evicted,
+        vec![resident.compute_txid()],
+        "package trim reports the evicted resident"
+    );
+}
+
 /// `n` bare `OP_CHECKMULTISIG` outputs: legacy cost `n × 20 × 4`.
 fn multisig_outputs_tx(op: OutPoint, n: usize) -> Transaction {
     let mut tx = spend_tx(op, 1);
