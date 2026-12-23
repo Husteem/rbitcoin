@@ -256,7 +256,7 @@ pub(crate) async fn admit_inv_anns(
 
 /// Run `job` on the blocking pool when the hub and the session are shared
 /// (a live node), else on the caller.
-async fn off_reactor<T, F>(hub: &ChainHub, s: &LivePeer, job: F) -> Result<T, NetError>
+pub(crate) async fn off_reactor<T, F>(hub: &ChainHub, s: &LivePeer, job: F) -> Result<T, NetError>
 where
     T: Send + 'static,
     F: FnOnce(&ChainHub, &LivePeer) -> T + Send + 'static,
