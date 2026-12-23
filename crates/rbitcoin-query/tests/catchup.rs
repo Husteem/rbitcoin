@@ -390,10 +390,13 @@ fn backfill_includes_create_that_lands_after_count_sample() {
     assert!(q.sh_is_tip_ready());
     extend_direct_chain(&q, 1);
     assert!(!q.sh_is_tip_ready());
-    set_sh_backfill_after_sample_for_test(Some(extend_one_during_backfill));
-    let result = q.backfill_sh_creates_from_class_a();
-    set_sh_backfill_after_sample_for_test(None);
-    result.expect("backfill");
+    let sample = q.sample_sh_backfill_tail().unwrap();
+    extend_one_during_backfill(&q);
+    assert!(matches!(
+        q.apply_sh_backfill_sample(sample).unwrap(),
+        rbitcoin_query::catchup::ShBackfillStep::Continue(_)
+    ));
+    q.backfill_sh_creates_from_class_a().expect("backfill");
     assert!(
         q.sh_is_tip_ready(),
         "a create confirmed after the count sample stays inside include_hwm"
@@ -463,10 +466,15 @@ fn finalize_chases_a_create_that_lands_after_the_ready_sample() {
     assert!(q.sh_is_tip_ready());
     extend_direct_chain(&q, 1);
     assert!(!q.sh_is_tip_ready());
-    set_sh_backfill_on_ready_for_test(Some(extend_one_during_backfill));
-    let result = q.finalize_sh_unsorted_cancellable(None);
-    set_sh_backfill_on_ready_for_test(None);
-    result.expect("a create after the ready sample is chased");
+    let mut fired = false;
+    q.finalize_sh_unsorted_observed(None, |q| {
+        if !fired {
+            fired = true;
+            extend_one_during_backfill(q);
+        }
+    })
+    .expect("a create after the ready sample is chased");
+    assert!(fired, "finalize ready observer did not fire");
     let sh_late = rbitcoin_store::script_hash(&[0x51, 4]);
     assert!(
         !q.scripthash_history(&sh_late).unwrap().is_empty(),
@@ -499,10 +507,15 @@ fn finalize_indexes_a_block_archived_before_the_final_check() {
     let _ = q.finalize_sh_runs().unwrap();
     extend_direct_chain(&q, 1);
     assert!(!q.sh_is_tip_ready());
-    set_sh_backfill_on_ready_for_test(Some(archive_next_unconfirmed));
-    let result = q.finalize_sh_unsorted_cancellable(None);
-    set_sh_backfill_on_ready_for_test(None);
-    result.expect("finalize");
+    let mut fired = false;
+    q.finalize_sh_unsorted_observed(None, |q| {
+        if !fired {
+            fired = true;
+            archive_next_unconfirmed(q);
+        }
+    })
+    .expect("finalize");
+    assert!(fired, "finalize ready observer did not fire");
     let (h_b, _) = next_coinbase_block(&q);
     assert_eq!(q.tip_height(), Some(Height(3)));
     q.confirm_block(Height(4), &h_b.hash).unwrap();

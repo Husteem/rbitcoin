@@ -303,7 +303,18 @@ impl Query {
         &self,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<u64, QueryError> {
-        let n = self.finalize_sh_runs_inner(cancel)?;
+        self.finalize_sh_runs_observed(cancel, |_| {})
+    }
+
+    /// Like [`Self::finalize_sh_runs_cancellable`], invoking `on_ready` right
+    /// after a tail backfill pass reports tip-ready.
+    #[doc(hidden)]
+    pub fn finalize_sh_runs_observed(
+        &self,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        mut on_ready: impl FnMut(&Self),
+    ) -> Result<u64, QueryError> {
+        let n = self.finalize_sh_runs_inner(cancel, &mut on_ready)?;
         // The index is built. A marker that cannot be settled stays, and the
         // next open wipes a healthy head, which is safe.
         if let Err(e) = self.settle_sh_marker_after_finalize() {
@@ -315,6 +326,7 @@ impl Query {
     fn finalize_sh_runs_inner(
         &self,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        on_ready: &mut dyn FnMut(&Self),
     ) -> Result<u64, QueryError> {
         self.discard_unproven_scripthash_head()?;
         if !self.sh_force_rebuild() && self.sh_use_writebehind() {
@@ -353,6 +365,7 @@ impl Query {
                     );
                     self.backfill_until_sh_tip_ready(
                         "scripthash Class A tail backfill left include_hwm short of tip",
+                        on_ready,
                     )?;
                     self.sync_sh_indexed_through_from_floor()?;
                 } else {
@@ -369,7 +382,7 @@ impl Query {
             );
         }
 
-        self.finalize_sh_unsorted_cancellable(cancel)
+        self.finalize_sh_unsorted_observed(cancel, on_ready)
     }
 
     #[doc(hidden)]
@@ -377,8 +390,19 @@ impl Query {
         &self,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<u64, QueryError> {
+        self.finalize_sh_unsorted_observed(cancel, |_| {})
+    }
+
+    /// Like [`Self::finalize_sh_unsorted_cancellable`], invoking `on_ready`
+    /// right after each tail backfill pass reports tip-ready.
+    #[doc(hidden)]
+    pub fn finalize_sh_unsorted_observed(
+        &self,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        mut on_ready: impl FnMut(&Self),
+    ) -> Result<u64, QueryError> {
         let forced = self.sh_force_rebuild();
-        let n = self.finalize_sh_unsorted_inner(cancel)?;
+        let n = self.finalize_sh_unsorted_inner(cancel, &mut on_ready)?;
         if forced {
             // The rebuild finished; a crash before this wipes and rebuilds again.
             rbitcoin_store::scripthash::clear_sh_rebuild(self.store.path())?;
@@ -389,6 +413,7 @@ impl Query {
     fn finalize_sh_unsorted_inner(
         &self,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        on_ready: &mut dyn FnMut(&Self),
     ) -> Result<u64, QueryError> {
         if self.sh_force_rebuild() {
             rbitcoin_log::info!(
@@ -427,7 +452,7 @@ impl Query {
                 rbitcoin_log::info!(
                     "node: scripthash unsorted-shards post-materialize Class A tail backfill"
                 );
-                n = n.saturating_add(self.backfill_until_sh_tip_ready(GAP)?);
+                n = n.saturating_add(self.backfill_until_sh_tip_ready(GAP, on_ready)?);
             }
             self.sync_sh_indexed_through_from_floor()?;
             return Ok(n);
@@ -435,25 +460,113 @@ impl Query {
         Ok(n)
     }
 
+    /// Run one Class A tail backfill step and report `Done(n)` when the index
+    /// now covers the tip, or `Continue(n)` when another pass is needed.
+    fn sh_tail_backfill_step(&self, gap: &'static str) -> Result<ShBackfillStep, QueryError> {
+        let n = self.backfill_sh_creates_from_class_a()?;
+        if self.sh_covers_tip() {
+            return Ok(ShBackfillStep::Done(n));
+        }
+        if self.store.scripthash.include_hwm() >= self.store.txs.settled_count() {
+            return Err(StoreError::Corrupt(gap));
+        }
+        Ok(ShBackfillStep::Continue(n))
+    }
+
     /// Keep scanning Class A until the inclusion watermark covers the tip.
     ///
     /// A create that lands after one pass is another pass. When the watermark
     /// already covers every create and the tip is still short, `gap` is the
     /// corrupt record.
-    fn backfill_until_sh_tip_ready(&self, gap: &'static str) -> Result<u64, QueryError> {
-        let mut n = 0u64;
+    fn backfill_until_sh_tip_ready(
+        &self,
+        gap: &'static str,
+        on_ready: &mut dyn FnMut(&Self),
+    ) -> Result<u64, QueryError> {
+        let mut total = 0u64;
         loop {
-            n = n.saturating_add(self.backfill_sh_creates_from_class_a()?);
-            if self.sh_covers_tip() {
-                #[cfg(all(debug_assertions, feature = "testutil"))]
-                if let Some(hook) = sh_backfill_on_ready_hook() {
-                    hook(self);
+            match self.sh_tail_backfill_step(gap)? {
+                ShBackfillStep::Done(n) => {
+                    on_ready(self);
+                    return Ok(total.saturating_add(n));
                 }
-                return Ok(n);
+                ShBackfillStep::Continue(n) => total = total.saturating_add(n),
             }
-            if self.store.scripthash.include_hwm() >= self.store.txs.settled_count() {
-                return Err(StoreError::Corrupt(gap));
+        }
+    }
+
+    /// Sample the current disconnect generation and Class A settled count for
+    /// one tail-backfill pass.
+    #[doc(hidden)]
+    pub fn sample_sh_backfill_tail(&self) -> Result<ShBackfillSample, QueryError> {
+        let gen_before = self.disconnect_gen.load(Ordering::Acquire);
+        let last = self.store.txs.settled_count();
+        // `include_hwm` names creates through `last`; they reach the device first.
+        self.store.txs.sync_class_a_named(last)?;
+        Ok(ShBackfillSample { gen_before, last })
+    }
+
+    /// Apply one sampled tail-backfill pass under `sh.appender`.
+    #[doc(hidden)]
+    pub fn apply_sh_backfill_sample(
+        &self,
+        sample: ShBackfillSample,
+    ) -> Result<ShBackfillStep, QueryError> {
+        use crate::sh_builder::durable_sh_inclusion_floor;
+
+        const CHUNK: u64 = 64_000;
+        let ShBackfillSample { gen_before, last } = sample;
+        let mut added = 0u64;
+        // Hold `sh.appender` from floor sample through flush and
+        // watermark publication so a concurrent disconnect cannot
+        // unlink and clamp between append and publish.
+        let _appender = self.sh.appender.lock().unwrap();
+        if self.disconnect_gen.load(Ordering::Acquire) != gen_before {
+            if self.sh_covers_tip() {
+                return Ok(ShBackfillStep::Done(0));
             }
+            return Ok(ShBackfillStep::Continue(0));
+        }
+        self.sh_run.refresh_seal();
+        let floor = durable_sh_inclusion_floor(
+            self.store.scripthash.include_hwm(),
+            self.sh_run.sealed_max_create_fk(),
+        );
+        let first = if floor == 0 {
+            1
+        } else {
+            floor.saturating_add(1)
+        };
+        if last < first {
+            if self.store.txs.settled_count() <= last {
+                return Ok(ShBackfillStep::Done(0));
+            }
+            return Ok(ShBackfillStep::Continue(0));
+        }
+        rbitcoin_log::info!("node: scripthash Class A tail backfill first={first} last={last}");
+        let mut lo = first;
+        while lo <= last {
+            let hi = lo.saturating_add(CHUNK.saturating_sub(1)).min(last);
+            let mut recs = Vec::new();
+            self.store
+                .txs
+                .for_each_script_hashes_in_fk_span(lo, hi, |fk, sh| {
+                    recs.push(ScriptHashRecord::from_fk(sh, fk));
+                    Ok(())
+                })?;
+            if !recs.is_empty() {
+                added = added.saturating_add(recs.len() as u64);
+                self.store.scripthash.put_create_batch_append(&recs)?;
+            }
+            lo = hi.saturating_add(1);
+        }
+        self.store.scripthash.flush()?;
+        self.store.scripthash.note_include_hwm(last)?;
+        self.sh_run.publish_seal_watermark(last)?;
+        if self.store.txs.settled_count() <= last {
+            Ok(ShBackfillStep::Done(added))
+        } else {
+            Ok(ShBackfillStep::Continue(added))
         }
     }
 
@@ -470,71 +583,12 @@ impl Query {
     /// calls on one scripthash corrupt the chain.
     #[doc(hidden)]
     pub fn backfill_sh_creates_from_class_a(&self) -> Result<u64, QueryError> {
-        use crate::sh_builder::durable_sh_inclusion_floor;
-
-        const CHUNK: u64 = 64_000;
         let mut total = 0u64;
         loop {
-            let gen_before = self.disconnect_gen.load(Ordering::Acquire);
-            let last = self.store.txs.settled_count();
-            // `include_hwm` names creates through `last`; they reach the device first.
-            self.store.txs.sync_class_a_named(last)?;
-            #[cfg(all(debug_assertions, feature = "testutil"))]
-            if let Some(hook) = sh_backfill_after_sample_hook() {
-                hook(self);
-            }
-            {
-                // Hold `sh.appender` from floor sample through flush and
-                // watermark publication so a concurrent disconnect cannot
-                // unlink and clamp between append and publish.
-                let _appender = self.sh.appender.lock().unwrap();
-                if self.disconnect_gen.load(Ordering::Acquire) != gen_before {
-                    if self.sh_covers_tip() {
-                        return Ok(total);
-                    }
-                    continue;
-                }
-                self.sh_run.refresh_seal();
-                let floor = durable_sh_inclusion_floor(
-                    self.store.scripthash.include_hwm(),
-                    self.sh_run.sealed_max_create_fk(),
-                );
-                let first = if floor == 0 {
-                    1
-                } else {
-                    floor.saturating_add(1)
-                };
-                if last < first {
-                    if self.store.txs.settled_count() <= last {
-                        return Ok(total);
-                    }
-                    continue;
-                }
-                rbitcoin_log::info!(
-                    "node: scripthash Class A tail backfill first={first} last={last}"
-                );
-                let mut lo = first;
-                while lo <= last {
-                    let hi = lo.saturating_add(CHUNK.saturating_sub(1)).min(last);
-                    let mut recs = Vec::new();
-                    self.store
-                        .txs
-                        .for_each_script_hashes_in_fk_span(lo, hi, |fk, sh| {
-                            recs.push(ScriptHashRecord::from_fk(sh, fk));
-                            Ok(())
-                        })?;
-                    if !recs.is_empty() {
-                        total = total.saturating_add(recs.len() as u64);
-                        self.store.scripthash.put_create_batch_append(&recs)?;
-                    }
-                    lo = hi.saturating_add(1);
-                }
-                self.store.scripthash.flush()?;
-                self.store.scripthash.note_include_hwm(last)?;
-                self.sh_run.publish_seal_watermark(last)?;
-            }
-            if self.store.txs.settled_count() <= last {
-                return Ok(total);
+            let sample = self.sample_sh_backfill_tail()?;
+            match self.apply_sh_backfill_sample(sample)? {
+                ShBackfillStep::Done(n) => return Ok(total.saturating_add(n)),
+                ShBackfillStep::Continue(n) => total = total.saturating_add(n),
             }
         }
     }
@@ -557,40 +611,18 @@ impl Query {
     }
 }
 
-#[cfg(all(debug_assertions, feature = "testutil"))]
-thread_local! {
-    static SH_BACKFILL_AFTER_SAMPLE: std::cell::Cell<Option<fn(&Query)>> =
-        const { std::cell::Cell::new(None) };
-}
-
-#[cfg(all(debug_assertions, feature = "testutil"))]
-thread_local! {
-    static SH_BACKFILL_ON_READY: std::cell::Cell<Option<fn(&Query)>> =
-        const { std::cell::Cell::new(None) };
-}
-
-#[cfg(all(debug_assertions, feature = "testutil"))]
-fn sh_backfill_on_ready_hook() -> Option<fn(&Query)> {
-    SH_BACKFILL_ON_READY.with(|c| c.take())
-}
-
-/// One-shot hook after a Class A tail chase has observed a tip-ready sample.
-/// Tests confirm another create in the gap before the caller checks again.
-#[cfg(all(debug_assertions, feature = "testutil"))]
+/// Snapshot sampled before acquiring `sh.appender` for one tail-backfill pass.
 #[doc(hidden)]
-pub fn set_sh_backfill_on_ready_for_test(hook: Option<fn(&Query)>) {
-    SH_BACKFILL_ON_READY.with(|c| c.set(hook));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShBackfillSample {
+    gen_before: u64,
+    last: u64,
 }
 
-#[cfg(all(debug_assertions, feature = "testutil"))]
-fn sh_backfill_after_sample_hook() -> Option<fn(&Query)> {
-    SH_BACKFILL_AFTER_SAMPLE.with(|c| c.take())
-}
-
-/// One-shot hook invoked after a Class A tail backfill samples `txs.settled_count()`.
-/// Tests use it to confirm another create in that window.
-#[cfg(all(debug_assertions, feature = "testutil"))]
+/// Result of one tail-backfill pass.
 #[doc(hidden)]
-pub fn set_sh_backfill_after_sample_for_test(hook: Option<fn(&Query)>) {
-    SH_BACKFILL_AFTER_SAMPLE.with(|c| c.set(hook));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShBackfillStep {
+    Done(u64),
+    Continue(u64),
 }

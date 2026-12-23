@@ -975,37 +975,22 @@ fn seqsigwit_pin_disconnect_prune_fence_and_stale_sidecar_recovery() {
     assert!(!q.store().path().join(format!("seqsigwit.keep/{}.ssw", lost.0)).exists());
 }
 
-/// Live pin drops immediately when the tip shrinks (before `before_unstrong`),
-/// including when the confirmed tip-shrink flush subsequently fails.
+/// Live pin drops immediately when the tip shrinks, including when the
+/// sidecar write or confirmed tip-shrink flush subsequently fails.
 #[cfg(debug_assertions)]
 #[test]
 fn seqsigwit_pin_disconnect_shrink_and_flush_faults() {
-    struct ClearRebuildHook;
-    impl Drop for ClearRebuildHook {
-        fn drop(&mut self) {
-            rbitcoin_query::set_sh_rebuild_hook_for_test(None);
-        }
-    }
-
-    // 1. Live pin is already dropped at `before_unstrong` even if sidecar write then fails.
+    // 1. Live pin is already dropped even if the sidecar write fails during disconnect.
     let (_dir, q) = temp_query("pin-drop-early");
     q.set_prune_seqsigwit(true).unwrap();
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 2, b"drop-early", &mut hashes);
     let lost = q.tip_height().unwrap().0;
     q.publish_seqsigwit_pin(lost, hashes[lost as usize]).unwrap();
-    let _clear = ClearRebuildHook;
-    rbitcoin_query::set_sh_rebuild_hook_for_test(Some(Box::new(move |stage, q| {
-        if stage == "before_unstrong" {
-            assert!(!q.seqsigwit_pin_contains(lost), "pin still listed after tip moved");
-            let pins = q.store().path().join("seqsigwit.pins");
-            std::fs::remove_file(&pins).unwrap();
-            std::fs::create_dir(&pins).unwrap();
-        }
-        Ok(())
-    })));
+    let pins = q.store().path().join("seqsigwit.pins");
+    std::fs::remove_file(&pins).unwrap();
+    std::fs::create_dir(&pins).unwrap();
     q.disconnect_tip().unwrap();
-    drop(_clear);
     assert!(!q.seqsigwit_pin_contains(lost));
 
     // 2. Tip shrink that lowers chain and then fails confirmed flush still drops the pin.
@@ -1032,7 +1017,6 @@ fn seqsigwit_pin_unpin_sync_rollback_and_spill_read_race() {
     impl Drop for ClearHooks {
         fn drop(&mut self) {
             rbitcoin_store::io_handle::disarm_thread();
-            rbitcoin_query::set_seqsigwit_pin_rollback_hook_for_test(None);
             rbitcoin_query::set_seqsigwit_spill_read_hook_for_test(None);
         }
     }
@@ -1068,14 +1052,16 @@ fn seqsigwit_pin_unpin_sync_rollback_and_spill_read_race() {
     let keep = q.store().path().join("seqsigwit.keep/0.ssw");
     std::fs::remove_file(&keep).unwrap();
     std::fs::create_dir(&keep).unwrap();
-    rbitcoin_query::set_seqsigwit_pin_rollback_hook_for_test(Some(|q| {
-        std::fs::create_dir(q.store().path().join("seqsigwit.pins.tmp")).unwrap();
-    }));
+    let _dir_sync = rbitcoin_store::io_handle::FaultGuard::thread();
+    // Skip the initial unpin sidecar dir sync, then fail the rollback dir sync.
+    rbitcoin_store::io_handle::arm_fail_dir_sync_after(1, 1);
     let err = q.unpin_seqsigwit_height(0).unwrap_err();
-    rbitcoin_query::set_seqsigwit_pin_rollback_hook_for_test(None);
+    drop(_dir_sync);
     assert!(matches!(err, StoreError::Io { .. }), "{err}");
     assert!(q.seqsigwit_pin_contains(0));
-    std::fs::remove_dir_all(q.store().path().join("seqsigwit.pins.tmp")).unwrap();
+    // `write_named_tmp` renames before `fsync_parent_dir`: remove the file so
+    // `flush_for_shutdown` only restores `saved` if `seqsigwit_pins_dirty` stayed true.
+    std::fs::remove_file(&pins).unwrap();
     q.flush_for_shutdown().unwrap();
     assert_eq!(std::fs::read(&pins).unwrap(), saved);
 

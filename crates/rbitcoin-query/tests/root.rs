@@ -2117,16 +2117,12 @@ fn check_sh_torn_slab_and_hwm_fail() {
     q.apply_sh_pending().expect("torn slab degrades");
     assert!(q.sh_degraded() && q.sh_degraded_marker_present());
 
-    struct ClearFail;
-    impl Drop for ClearFail {
-        fn drop(&mut self) {
-            rbitcoin_query::connect::set_sh_include_hwm_fail_for_test(false);
-        }
-    }
     let (_dir2, q2, sh, _, _) = sh_two_blocks("sh-hwm-fail");
     assert_eq!(q2.pending_sh_create_fks(&sh).len(), 1);
-    let _clear = ClearFail;
-    rbitcoin_query::connect::set_sh_include_hwm_fail_for_test(true);
+    let hwm_tmp = rbitcoin_store::file::tmp_sidecar_path(
+        &q2.store().path().join(rbitcoin_store::INCLUDE_HWM_NAME),
+    );
+    std::fs::create_dir(&hwm_tmp).unwrap();
     q2.apply_sh_pending()
         .expect("failed include_hwm advance degrades");
     assert!(q2.sh_degraded() && q2.pending_sh_create_fks(&sh).is_empty());
@@ -2640,12 +2636,12 @@ fn sh_backfill_does_not_undo_disconnect_clamp_or_skip_new_confirm() {
     q.enter_direct_index_mode().unwrap();
     let (h1, t1) = valid_coinbase_paying(1, hfk0, Some(h0.hash), 1, &[&spk_1]);
     q.connect_block(Height(1), &h1, &[t1]).unwrap();
-    rbitcoin_query::catchup::set_sh_backfill_after_sample_for_test(Some(|q| {
-        q.disconnect_tip().unwrap();
-    }));
-    let res = q.backfill_sh_creates_from_class_a();
-    rbitcoin_query::catchup::set_sh_backfill_after_sample_for_test(None);
-    res.unwrap();
+    let sample = q.sample_sh_backfill_tail().unwrap();
+    q.disconnect_tip().unwrap();
+    assert!(matches!(
+        q.apply_sh_backfill_sample(sample).unwrap(),
+        rbitcoin_query::catchup::ShBackfillStep::Done(0)
+    ));
     assert_eq!(
         q.store().scripthash.include_hwm(),
         fk_0.0,
@@ -2662,19 +2658,15 @@ fn sh_backfill_does_not_undo_disconnect_clamp_or_skip_new_confirm() {
         &[&spk_2],
     );
     let txid_2 = t2.tx.txid;
-    thread_local! {
-        static LATE_H2: std::cell::RefCell<Option<(HeaderRecord, TxApply)>> =
-            const { std::cell::RefCell::new(None) };
-    }
-    LATE_H2.with(|c| *c.borrow_mut() = Some((h2, t2)));
-    rbitcoin_query::catchup::set_sh_backfill_on_ready_for_test(Some(|q| {
-        q.enter_tip_index_mode();
-        let (h2, t2) = LATE_H2.with(|c| c.borrow_mut().take()).unwrap();
-        commit_confirm(q, 2, &h2, t2, false);
-    }));
-    let fin = q.finalize_sh_runs();
-    rbitcoin_query::catchup::set_sh_backfill_on_ready_for_test(None);
-    fin.unwrap();
+    let mut late = Some((h2, t2));
+    q.finalize_sh_runs_observed(None, |q| {
+        if let Some((h2, t2)) = late.take() {
+            q.enter_tip_index_mode();
+            commit_confirm(q, 2, &h2, t2, false);
+        }
+    })
+    .unwrap();
+    assert!(late.is_none(), "finalize ready observer did not fire");
 
     assert_eq!(
         q.sh_indexed_through_height(),
