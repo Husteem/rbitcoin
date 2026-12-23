@@ -326,6 +326,8 @@ pub fn disarm_thread() {
 
 /// RAII guard that disarms all fault rules on a handle or the calling thread
 /// when dropped. Drop a `FaultGuard::thread()` on the thread that armed it.
+/// Drop a `FaultGuard::handle()` before the file closes: the OS reuses the
+/// handle value, and the rule would fail another test's file.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 #[must_use = "dropping FaultGuard immediately disarms the fault rule"]

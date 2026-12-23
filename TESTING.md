@@ -220,9 +220,10 @@ cargo test --workspace
 
 On Windows and macOS, every PR runs `./scripts/ci-os-smoke.sh` (store
 IO/RAM/mmap fuse, a few-block query confirm, `--smoke`). The required
-`macos` job then points `TMPDIR` at a ram disk and runs
+`macos` job builds
 `cargo test --workspace --exclude rbitcoin-bench --features skip-flushes`
-on the same runner (see Skip flushes below). See CONTRIBUTING (What works on
+once, runs the smoke from those binaries, then points `TMPDIR` at a ram disk
+and runs the suite (see Skip flushes below). See CONTRIBUTING (What works on
 each OS). No `libbitcoinconsensus` in the graph: `cargo tree -i
 bitcoinconsensus` must fail to resolve.
 
@@ -326,7 +327,10 @@ So suites that run many stores at once queue behind each other and miss their wa
 `cargo test --workspace --features skip-flushes` turns flushes off before any test runs in the query, net, rpc, ibd, `rbitcoin-test`, electrum, esplora, sv2, and node suites (`-p <crate> --features skip-flushes` for one).
 On one Mac the first five took 1962 s with 24 failures, and 272 s with one failure that does not involve flushes.
 
-In the `macos` job's workspace suite, electrum, esplora, and sv2 took 17–42 s, 18–37 s, and 16–18 s with flushes, against about 3 s each on Linux.
+The `macos` job needs the flag even on its ram disk.
+In December 2026 its workspace `cargo test` step took 234 s with the flag (one run) and 580 s and 577 s without it (two runs, no failures).
+The extra time was spread over the suites: net, query, `rbitcoin-test`, esplora, ibd, and electrum each took 20 s to 85 s longer.
+On the runner's real disk, before the ram disk, electrum, esplora, and sv2 took 17–42 s, 18–37 s, and 16–18 s with flushes, against about 3 s each on Linux.
 Node's `restart_seals_a_pruned_tweak_gap_before_the_prune_height_advances` (290 connects) took 19.6 s against 0.6 s.
 
 A suite opts in with `skip-flushes = []` in its `Cargo.toml` and `rbitcoin_store::skip_flushes_before_main!();` at the top of `tests/suite.rs`.
@@ -343,7 +347,8 @@ CI's `pread-release` job runs each suite's switch test with the flag.
 
 The `macos` workspace suite runs the whole workspace with the flag, but only the nine suites above skip flushes.
 The rest, such as store and mempool, still flush.
-The workspace `cargo test` step in the required `test` job and `ci-os-smoke.sh` do not pass the flag, so every suite they run flushes.
+The workspace `cargo test` step in the required `test` job and `ci-os-smoke.sh` on Windows or by hand do not pass the flag, so every suite they run flushes.
+In the `macos` job the smoke runs the suite's binaries, so only its store tests and `--smoke` node flush.
 
 ### Suite speed budgets (default tier)
 
@@ -676,7 +681,7 @@ If no peer, client, or operator can cause those lines, delete the production bra
 | `confirm_load_ahead_of_write_does_not_badprev` | Consensus+query | Pipelined load 11..=20 while 1..=10 is still unwritten; then load 21..=32 after tip-GC (store MTP for confirmed parents) |
 | `wire_prep_parent_layout_and_load_ahead` | Consensus+query | One mature pad: load-ahead fill of parent denserels after commit (plan stamps the head parent's fk, spend edges; write notes the spent slot), already-archived plan=None spend annotate, cold Class A denserels for sequential spends of one create |
 | `resume_tx_head_resolves_external_prev` | Query+consensus | Reopen `tx.head` create_fk spend: the parent TipOnly-heads through the leftover probe and through two BQ waves (skeleton needs no probe); once archived, lookup stamps plan=None with the block's create pairs and refuses a tampered tx list; leftover TipOnly stamp matches the one connected fk; RAM leftover map clobber stays one slot |
-| `buried_rules_and_a_lying_header_path` | Query (crate) | Regtest and signet BIP30 overwrite, mainnet BIP30 only when the BIP34 ancestor matches, and the anchored milestone, in `structure_rule_tests`. A block over the sigop cap or the tx-count cap is rejected. |
+| `buried_rules_and_a_lying_header_path` | Query (crate) | Regtest and signet BIP30 overwrite, mainnet BIP30 only when the BIP34 ancestor matches, and the anchored milestone, in `structure_rule_tests`. |
 | `consensus_rules` (test binary) | Consensus | `consensus_rules`. Details follow. |
 | `core_analogs::analog_milestone_and_mempool_persist` | Consensus | `core_analogs::analog_milestone_and_mempool_persist`. Details follow. |
 | `core_analogs::analog_reconstruct_after_lost_head` | Store+query | `core_analogs::analog_reconstruct_after_lost_head`. Details follow. |

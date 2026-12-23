@@ -322,10 +322,11 @@ jobs:
   # suite. Required, and one runner acquisition for both checks (not a
   # notarized / operator zip). A flush on macOS waits for the whole drive
   # (F_FULLFSYNC), and with flushes on the suites time out. --features
-  # skip-flushes turns flushes off in the suites that support it (TESTING.md);
-  # the smoke step keeps real flushes. The ram disk returns from store's real
-  # flush the way Linux CI uses tmpfs. Starts with the other jobs, not after
-  # qc and test.
+  # skip-flushes turns flushes off in the suites that support it (TESTING.md).
+  # One build feeds the smoke and the suite. The smoke's store tests and node
+  # flush to the real disk; its query, rpc, and esplora tests skip flushes.
+  # The ram disk returns from store's real flush the way Linux CI uses tmpfs.
+  # Starts with the other jobs, not after qc and test.
   macos:
     name: macos
     runs-on: macos-26
@@ -343,11 +344,9 @@ jobs:
         with:
           path: third_party/bitcoin
           key: bitcoin-src-${{ runner.os }}-${{ hashFiles('scripts/core-functional/init-submodule.sh') }}
-      # Workspace crates are about two minutes of this job. Other jobs
-      # leave them out of the cache so a source edit does not thrash it.
-      # v2-ws is a new entry. v1-ws is already full, and a full hit does
-      # not upload again. Do not rewind checkout mtimes onto this cache:
-      # a later source edit still hits it, and the restored binaries
+      # Dependencies only. Checkout gives every source a new mtime, so cargo
+      # rebuilds cached workspace crates anyway. Do not rewind the mtimes: a
+      # later source edit still hits the cache, and the restored binaries
       # would not match that edit.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -356,9 +355,23 @@ jobs:
           shared-key: ci-macos-26
           prefix-key: v2-ws
           workspaces: ". -> target/dev"
-          cache-workspace-crates: "true"
+      # Same package and feature selection as `cargo test` below, so that
+      # step compiles nothing.
+      - name: build
+        run: >-
+          cargo test --workspace --exclude rbitcoin-bench
+          --features skip-flushes --no-run
+          --message-format=json-render-diagnostics
+          > "$RUNNER_TEMP/suite-build.json"
+      # Before the ram disk: real disk, and Darwin's long default TMPDIR for
+      # the unix socket binds.
       - name: store + node smoke
+        env:
+          CI_OS_SMOKE_BUILD_JSON: ${{ runner.temp }}/suite-build.json
         run: ./scripts/ci-os-smoke.sh
+      # The build above turns on test-only features. This is the shipped set.
+      - name: check node + cli
+        run: cargo check -p rbitcoin-node -p rbitcoin-cli
       # Tests run init-submodule.sh when the Core data is missing, and the
       # script takes a flock first. macOS has no flock.
       - name: flock
