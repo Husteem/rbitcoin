@@ -3552,7 +3552,8 @@ pub fn maybe_expire_pending_cmpct(
 /// from this session, is not asked again. While catch-up owns the chain the
 /// asks stay queued: the send helper would drop them, and the heartbeat after
 /// catch-up sends them. Asks share the session's [`MAX_SERVE_BLOCKS`]
-/// in-flight budget; the rest wait for a later heartbeat. An ask leaves the
+/// in-flight budget, compact blocks awaiting `blocktxn` included; the rest
+/// wait for a later heartbeat. An ask leaves the
 /// queue only once it is sent or skipped, so waiting asks stay under
 /// [`crate::peers::MAX_BLOCK_FETCHES`].
 ///
@@ -3575,8 +3576,11 @@ pub fn queue_operator_block_fetches(
         return Ok(());
     }
     let peers = session.peer_hub();
-    let mut room = MAX_SERVE_BLOCKS.saturating_sub(follow.requested_blocks.len());
+    let mut room = MAX_SERVE_BLOCKS.saturating_sub(follow.blocks_in_flight_count());
     while let Some(hash) = session.next_block_fetch() {
+        // A stale entry for an ask moved off this session is not "already
+        // asked here": drop it so this ask goes out.
+        release_moved_block_ask(follow, Some(session), hash);
         if hub.already_have(hash) || hub.held_body(&hash).is_some() || follow.block_in_flight(&hash)
         {
             session.finish_block_fetch(&hash);
@@ -4104,6 +4108,17 @@ impl PeerFollowState {
 
     pub fn block_in_flight(&self, hash: &BlockHash) -> bool {
         self.requested_blocks.contains(hash) || self.pending_cmpct.contains_key(hash)
+    }
+
+    /// Distinct bodies in flight: asked by `getdata`, or a compact block
+    /// waiting on `blocktxn`. A hash in both counts once.
+    pub fn blocks_in_flight_count(&self) -> usize {
+        self.requested_blocks.len()
+            + self
+                .pending_cmpct
+                .keys()
+                .filter(|h| !self.requested_blocks.contains(h))
+                .count()
     }
 
     /// `(marks, roots, kid_links)` currently held in `pending_no_base` and

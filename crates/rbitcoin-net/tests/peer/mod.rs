@@ -14223,6 +14223,8 @@ async fn operator_block_fetch_released_when_the_session_ends() {
 struct MovedAsk {
     dir: rbitcoin_query::testutil::TempDir,
     hub: Arc<ChainHub>,
+    /// Kept alive: sessions reach other sessions through it.
+    peers: Arc<rbitcoin_net::peers::PeerHub>,
     a: Arc<rbitcoin_net::peers::LivePeer>,
     b: Arc<rbitcoin_net::peers::LivePeer>,
     a_tx: PeerOutTx,
@@ -14271,6 +14273,7 @@ async fn moved_ask(label: &str, ports: (u16, u16), hash: BlockHash) -> MovedAsk 
     MovedAsk {
         dir,
         hub,
+        peers,
         a,
         b,
         a_tx,
@@ -14734,6 +14737,81 @@ async fn operator_block_fetch_late_blocktxn_after_the_heartbeat_is_ignored() {
     );
     assert!(!a.block_ask_moved(&hash), "the reply spends the mark");
     assert!(b_follow.requested_blocks.contains(&hash));
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// A compact block waiting on `blocktxn` uses the session's in-flight
+/// budget, so it plus a full `requested_blocks` leaves no room. A hash in
+/// both counts once.
+#[tokio::test]
+async fn operator_block_fetch_counts_pending_compact_blocks() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("getblockfrompeer-cmpct-room");
+    hub.ensure_genesis().unwrap();
+    let hash = BlockHash::from_byte_array([0x7a; 32]);
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (peer, out_tx, mut out_rx) = fetch_session(&peers, 18483);
+    let mut follow = PeerFollowState::new();
+    let cmpct = rbitcoin_consensus::mine_regtest_paying(
+        hub.tip_hash().unwrap(),
+        hub.tip_header().unwrap().time + 60,
+        1,
+        ScriptBuf::from_bytes(vec![0x51]),
+        vec![],
+    );
+    let now = std::time::Instant::now();
+    follow
+        .pending_cmpct
+        .insert(cmpct.block_hash(), pending_cmpct_stub(&cmpct, now));
+    for i in 0..MAX_SERVE_BLOCKS - 1 {
+        follow
+            .requested_blocks
+            .ask(&hub, BlockHash::from_byte_array([0x90 + i as u8; 32]));
+    }
+    assert_eq!(follow.blocks_in_flight_count(), MAX_SERVE_BLOCKS);
+    follow.requested_blocks.ask(&hub, cmpct.block_hash());
+    assert_eq!(
+        follow.blocks_in_flight_count(),
+        MAX_SERVE_BLOCKS,
+        "a hash in both counts once"
+    );
+
+    peers.fetch_block_from(peer.id, hash).unwrap();
+    heartbeat_once(&hub, &out_tx, &mut follow, &peer).await;
+    assert!(!asked_witness(&sent(&mut out_rx), hash));
+    assert_eq!(peer.take_block_fetches(), vec![hash], "still queued");
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// An ask moved off A leaves a stale entry in A's follow state until A
+/// releases it. An operator ask for A in that window is sent, not skipped
+/// as already in flight, and takes the hash back from B.
+#[tokio::test]
+async fn operator_block_fetch_back_to_a_session_with_a_stale_moved_entry() {
+    let hash = BlockHash::from_byte_array([0x6d; 32]);
+    let MovedAsk {
+        dir,
+        hub,
+        peers,
+        a,
+        b,
+        a_tx,
+        mut a_rx,
+        mut a_follow,
+        b_follow,
+    } = moved_ask("getblockfrompeer-stale-entry", (18484, 18485), hash).await;
+    assert!(
+        a_follow.block_in_flight(&hash),
+        "the stale entry is still here"
+    );
+
+    peers.fetch_block_from(a.id, hash).unwrap();
+    queue_operator_block_fetches(&hub, &a_tx, &mut a_follow, &a).unwrap();
+    assert!(asked_witness(&sent(&mut a_rx), hash), "A asks again");
+    assert!(a.block_download_owns(&hash));
+    assert!(!a.block_ask_moved(&hash), "asking again spends the mark");
+    assert!(!b.block_download_owns(&hash));
+    assert!(b.block_ask_moved(&hash), "the ask moved back off B");
+    drop(b_follow);
     let _ = std::fs::remove_dir_all(dir.path());
 }
 
