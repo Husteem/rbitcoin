@@ -4,8 +4,8 @@ Added
   `hashstone`, turns on both. Confirm enforces it from regtest height 1, moved
   by `test_activation_height=hashstone@H`, which other networks but mainnet also
   take. `getdeploymentinfo` lists it as a buried deployment where it has a
-  height. The mempool applies the rules on every network, which only tightens
-  what it admits.
+  height. Where hashstone has a height, the mempool applies the rules at every
+  height, which only tightens what it admits.
   - **P2MR (BIP 360).** A 32-byte witness v2 program is the Merkle root of a
     script tree, spent like a Taproot script path whose control block has no
     internal key.

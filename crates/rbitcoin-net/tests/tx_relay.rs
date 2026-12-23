@@ -66,8 +66,11 @@ fn accept_with_custom_utxo(
     };
     let prep = hub.prepare_admit_only(tx, utxo, spec, None, &mut stages, &mut lock_us)?;
     let t_script = Instant::now();
-    let verified =
-        rbitcoin_consensus::verify_tx_scripts_unconfirmed(prep.prevouts.clone(), tx.clone());
+    let verified = rbitcoin_consensus::verify_tx_scripts_unconfirmed(
+        prep.prevouts.clone(),
+        tx.clone(),
+        hub.hashstone_drafts(),
+    );
     let script_us = t_script.elapsed().as_micros() as u64;
     let prep = MempoolHub::apply_script_admit(prep, verified, script_us, &spec, &mut stages)?;
     let (committed, us) = hub.commit_sampled(tx, prep, utxo, origin, None, stages, lock_us, t0);

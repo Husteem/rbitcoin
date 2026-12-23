@@ -1117,7 +1117,7 @@ A getdata past the byte budget pauses and is served once the writer drains (`get
 The `cap_*` tests fill the header cap with non-connecting `headers` pages, or send one fork sibling through `on_headers` and insert the rest with `fill_pending` (about 8000 messages would be too many).
 They read the result as a store write, a body `getdata`, or whether a block `inv` draws `getheaders`, and still read which pending header was evicted from the map (`dropped` counts, `heavier_tip`, `loser_hash`).
 
-Over a live session, the tenth script failure a relay peer sends disconnects it, and a policy reject scores nothing (`script_failures_disconnect_a_relay_peer_and_policy_rejects_do_not`).
+Over a live session, the tenth script failure a relay peer sends disconnects it, and a policy reject scores nothing (`script_failures_disconnect_a_relay_peer_and_policy_rejects_do_not`). A draft-only-breaking witness v2 spend is admitted and scores nothing where hashstone has no height; reopening the saved pool where hashstone has a height drops that entry, counts a fresh send as a script failure, and rejects a block carrying it.
 `tip_script_pres_skips_only_matching_wtxid` is the mempool-graph result, not this peer session.
 
 ### `peer_blocksonly_and_orphan_tx`

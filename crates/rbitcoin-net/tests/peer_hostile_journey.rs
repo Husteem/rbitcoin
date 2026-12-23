@@ -660,14 +660,26 @@ async fn pong_after(raw: &mut V2PlainSession, nonce: u64) -> bool {
 }
 
 /// A relay peer sends transactions whose scripts fail. Nine of them and a
-/// policy reject leave the session up. The tenth script failure closes it.
+/// policy reject leave the session up. A draft-only-breaking spend is admitted
+/// where hashstone has no height, and the tenth script failure closes it.
+/// Where hashstone has a height, the same spend is a script failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn script_failures_disconnect_a_relay_peer_and_policy_rejects_do_not() {
-    
-
-    let mut t = paused_serve("script-reject-score", 0, &["/rbitcoin:test(script-reject)/"]).await;
+    let mut params = ChainParams::regtest();
+    params.hashstone_height_overlay = Some(u32::MAX);
+    let mut t = paused_serve_params(
+        "script-reject-score",
+        0,
+        &["/rbitcoin:test(script-reject)/"],
+        params,
+    )
+    .await;
     let hub = Arc::clone(&t.node.hub);
     let op_true = rbitcoin_consensus::testutil::op_true_script();
+    let mut v2_script = vec![0x52, 0x20];
+    v2_script.extend_from_slice(&[0x11; 32]);
+    hub.mine(1, ScriptBuf::from_bytes(v2_script), vec![])
+        .unwrap();
     hub.mine(10, ScriptBuf::from_bytes(vec![0x00]), vec![])
         .unwrap();
     hub.mine(100, op_true.clone(), vec![]).unwrap();
@@ -675,7 +687,7 @@ async fn script_failures_disconnect_a_relay_peer_and_policy_rejects_do_not() {
         .unwrap();
     mp.set_relay_enabled(true);
     assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
-    let spend = |height: u32, extra: i64| {
+    let spend = |hub: &rbitcoin_net::chain::ChainHub, height: u32, extra: i64| {
         let coinbase = hub
             .query
             .reconstruct_block_at_height(Height(height))
@@ -686,19 +698,97 @@ async fn script_failures_disconnect_a_relay_peer_and_policy_rejects_do_not() {
         rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_max(coinbase.compute_txid(), 0)], vec![rbitcoin_consensus::testutil::tx_out(value.saturating_add_signed(extra), op_true.clone())])
     };
     let (raw, _) = &mut t.clients[0];
-    for height in 1..=9 {
-        write_peer_msg(raw, NetworkMessage::Tx(spend(height, -20_000))).await;
+    // Empty witness spends a 32-byte witness v2 output: valid when the
+    // hashstone drafts have no height.
+    let draft = spend(&hub, 1, -20_000);
+    let draft_id = draft.compute_txid();
+    write_peer_msg(raw, NetworkMessage::Tx(draft)).await;
+    for height in 2..=10 {
+        write_peer_msg(raw, NetworkMessage::Tx(spend(&hub, height, -20_000))).await;
     }
     // Pays out more than its coin holds: a policy reject.
-    write_peer_msg(raw, NetworkMessage::Tx(spend(11, 1))).await;
+    write_peer_msg(raw, NetworkMessage::Tx(spend(&hub, 12, 1))).await;
     assert!(
         pong_after(raw, 1).await,
-        "nine script failures and a policy reject keep the peer"
+        "the draft spend, nine script failures and a policy reject keep the peer"
     );
-    write_peer_msg(raw, NetworkMessage::Tx(spend(10, -20_000))).await;
+    assert!(mp.contains(&draft_id), "the witness v2 spend was admitted");
+    write_peer_msg(raw, NetworkMessage::Tx(spend(&hub, 11, -20_000))).await;
     assert!(
         !pong_after(raw, 2).await,
         "the tenth script failure disconnects the peer"
+    );
+
+    // Reopen on a network where hashstone has a height with the saved pool
+    // and store: the unchecked saved entry is dropped, the same spend is a
+    // script failure, and the tenth failure closes the peer.
+    mp.flush().expect("persist the no-height store and pool");
+    hub.query.flush().expect("flush store for active-draft copy");
+    let active_store = t.dir.path().join("store");
+    let active_saved_mp = t.dir.path().join("mp");
+    let mut active = paused_serve_reopen(
+        "script-reject-active",
+        &["/rbitcoin:test(script-active)/"],
+        ChainParams::regtest(),
+        &active_store,
+        &active_saved_mp,
+    )
+    .await;
+    let active_hub = Arc::clone(&active.node.hub);
+    let active_mp = rbitcoin_net::tx_relay::MempoolHub::open(
+        active.dir.join("mp"),
+        Arc::clone(&active_hub.query),
+    )
+    .unwrap();
+    assert!(
+        active_mp.contains(&draft_id),
+        "the saved draft spend reloads before attach"
+    );
+    active_mp.set_relay_enabled(true);
+    let attach_hub = Arc::clone(&active_hub);
+    let attach_mp = Arc::clone(&active_mp);
+    tokio::task::spawn_blocking(move || {
+        let _g = rbitcoin_net::BlockingRegion::enter();
+        assert!(attach_hub.attach_mempool(attach_mp).is_ok());
+    })
+    .await
+    .expect("attach on a blocking worker");
+    assert!(
+        !active_mp.contains(&draft_id) && active_mp.live_count() == 0,
+        "enabling hashstone drafts drops the saved unchecked pool"
+    );
+    let (active_raw, _) = &mut active.clients[0];
+    let active_draft = spend(&active_hub, 1, -20_000);
+    let active_draft_id = active_draft.compute_txid();
+    write_peer_msg(active_raw, NetworkMessage::Tx(active_draft.clone())).await;
+    for height in 2..=10 {
+        write_peer_msg(
+            active_raw,
+            NetworkMessage::Tx(spend(&active_hub, height, -20_000)),
+        )
+        .await;
+    }
+    assert!(
+        !pong_after(active_raw, 1).await,
+        "hashstone height scores the empty witness v2 spend and disconnects the peer"
+    );
+    assert!(
+        !active_mp.contains(&active_draft_id),
+        "the draft-active pool refused the witness v2 spend"
+    );
+    let prev = active_hub.tip_hash().unwrap();
+    let time = active_hub.tip_header().unwrap().time.saturating_add(1);
+    let height = active_hub.tip_height().unwrap().saturating_add(1);
+    let block = rbitcoin_consensus::mine_regtest_paying(
+        prev,
+        time,
+        height,
+        op_true.clone(),
+        vec![active_draft],
+    );
+    assert!(
+        active_hub.accept_block(block).is_err(),
+        "a block carrying the draft-invalid saved spend is rejected"
     );
 }
 
