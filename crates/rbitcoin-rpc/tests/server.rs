@@ -124,17 +124,25 @@ async fn wait_for_store_budget(ctx: &rbitcoin_rpc::methods::RpcContext) {
 
 /// Lets a new tip wait through the two store reads that precede its sleep, the
 /// tip it starts from and the check that nothing changed. `hold` is the only
-/// permit, so getting it back means the read is over. A tip that moves earlier
-/// may be the one these reads see.
+/// permit, so getting it back means the read is over. This side queues before
+/// it lets go, or both reads could pass while it holds no place in the queue.
+/// A tip that moves earlier may be the one these reads see.
 pub(crate) async fn pass_first_tip_reads(
     ctx: &rbitcoin_rpc::methods::RpcContext,
     mut hold: rbitcoin_query::StorePermit,
 ) {
+    let surface = rbitcoin_query::ApiSurface::Rpc;
     let budget = ctx.query.api_read_budget();
     for _ in 0..2 {
-        wait_for_store_budget(ctx).await;
-        drop(hold);
-        hold = budget.acquire(rbitcoin_query::ApiSurface::Rpc).await;
+        timeout(Duration::from_secs(10), async {
+            while budget.waiting(surface) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("a tip read queued for the store budget");
+        let (next, ()) = tokio::join!(biased; budget.acquire(surface), async move { drop(hold) });
+        hold = next;
     }
 }
 
