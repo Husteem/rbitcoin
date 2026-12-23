@@ -667,11 +667,9 @@ pub(crate) fn getblocktemplate(ctx: &RpcContext, params: &RpcParams) -> Result<V
         GbtRequest::Proposal(req) => return gbt_proposal(ctx, req),
         GbtRequest::Template { rules, longpoll } => (rules, longpoll),
     };
-    if let Some(want) = longpoll {
-        gbt_longpoll_wait(ctx, &want);
-        if ctx.stop.load(Ordering::Relaxed) {
-            return Err(rpc_error(ERR_CLIENT_NOT_CONNECTED, "Shutting down"));
-        }
+    // Core answers a stop during the longpoll wait, which the HTTP server ran.
+    if longpoll.is_some() && ctx.stop.load(Ordering::Relaxed) {
+        return Err(rpc_error(ERR_CLIENT_NOT_CONNECTED, "Shutting down"));
     }
     let params = super::ctx_params(ctx);
     if params.signet_challenge.is_some() && !rules.contains(&"signet") {
@@ -768,18 +766,6 @@ fn locale_independent_atoi(s: &[u8]) -> i64 {
         };
     }
     v
-}
-
-/// Core GBT longpoll: block while the watched tip and mempool update counter
-/// still hold. Tip change (P2P / generate) wakes within one poll tick. A new
-/// mempool tx or `prioritisetransaction` does too.
-fn gbt_longpoll_wait(ctx: &RpcContext, want: &LongpollWant) {
-    if super::http_wait_satisfied() {
-        return;
-    }
-    super::block_on_rpc_wait(ctx, super::RPC_WAIT_TIMEOUT_MS, || {
-        ctx.stop.load(Ordering::Relaxed) || want.changed(ctx)
-    });
 }
 
 /// Where a template may build. The stripped tip wins. The query tip is only

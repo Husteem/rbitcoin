@@ -155,26 +155,6 @@ impl RpcWake {
     }
 }
 
-/// Blocking long-poll on this thread. HTTP waits on the server runtime
-/// instead; calling this from a worker that already owns a runtime panics.
-pub fn block_on_rpc_wait(ctx: &RpcContext, timeout_ms: u64, ready: impl Fn() -> bool) {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .expect("rpc wait runtime");
-    rt.block_on(async {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-        let mut wake = RpcWake::arm(ctx);
-        loop {
-            if ctx.stop.load(Ordering::SeqCst) || tokio::time::Instant::now() >= deadline || ready()
-            {
-                return;
-            }
-            wake.next(deadline).await;
-        }
-    });
-}
-
 /// The tip read that ended a wait: the display hash and height, or that
 /// read's error.
 pub type TipRead = Result<(String, u32), Value>;

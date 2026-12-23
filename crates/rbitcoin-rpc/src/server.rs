@@ -560,7 +560,6 @@ async fn satisfy_one_http_wait(
     ctx: &Arc<crate::methods::RpcContext>,
     parsed: &serde_json::Value,
 ) -> HttpWaitPrep {
-    use crate::methods::mine::{gbt_request, GbtRequest};
     use crate::methods::{tip_hash_height, wait_timeout_ms, RpcParams};
     let Some(method) = parsed.get("method").and_then(|m| m.as_str()) else {
         return HttpWaitPrep::Skip;
@@ -576,50 +575,7 @@ async fn satisfy_one_http_wait(
         _ => RpcParams::empty(),
     };
     if method == "getblocktemplate" {
-        let prev = sample_template_prev(ctx).await;
-        let want = {
-            let ctx = Arc::clone(ctx);
-            let params = params.clone();
-            rbitcoin_net::off_pool_budgeted(move || {
-                let _prev = rbitcoin_net::arm_template_prev_sample(prev);
-                match gbt_request(&ctx, &params) {
-                    Ok(GbtRequest::Template { longpoll, .. }) => longpoll,
-                    _ => None,
-                }
-            })
-            .await
-        };
-        let Some(want) = want else {
-            return HttpWaitPrep::Skip;
-        };
-        rbitcoin_log::info!("ThreadRPCServer method=getblocktemplate");
-        let _active = crate::methods::ActiveCall::enter(&ctx.active, method);
-        let ctx = Arc::clone(ctx);
-        let deadline = tokio::time::Instant::now()
-            + std::time::Duration::from_millis(crate::methods::RPC_WAIT_TIMEOUT_MS);
-        let mut wake = crate::methods::RpcWake::arm(&ctx);
-        loop {
-            if ctx.stop.load(Ordering::SeqCst) {
-                return HttpWaitPrep::Waited(None);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return HttpWaitPrep::Waited(None);
-            }
-            let prev = sample_template_prev(&ctx).await;
-            let ready = {
-                let ctx = Arc::clone(&ctx);
-                let want = want.clone();
-                rbitcoin_net::off_pool_budgeted(move || {
-                    let _prev = rbitcoin_net::arm_template_prev_sample(prev);
-                    ctx.stop.load(Ordering::SeqCst) || want.changed(&ctx)
-                })
-                .await
-            };
-            if ready || tokio::time::Instant::now() >= deadline {
-                return HttpWaitPrep::Waited(None);
-            }
-            wake.next(deadline).await;
-        }
+        return satisfy_gbt_longpoll(ctx, parsed, params).await;
     }
     let timeout_ms = match method {
         "waitfornewblock" => wait_timeout_ms(&params, 0, "timeout"),
@@ -693,6 +649,85 @@ async fn satisfy_one_http_wait(
         // see a tip that fails the condition after a reorg.
         if met || tokio::time::Instant::now() >= deadline {
             return HttpWaitPrep::Waited(Some(read));
+        }
+        wake.next(deadline).await;
+    }
+}
+
+/// Core's `getblocktemplate` checks once, then the longpoll wait for a new
+/// tip or template. A request that will not wait is `Skip`.
+async fn satisfy_gbt_longpoll(
+    ctx: &Arc<crate::methods::RpcContext>,
+    parsed: &serde_json::Value,
+    params: crate::methods::RpcParams,
+) -> HttpWaitPrep {
+    use crate::methods::mine::{gbt_request, GbtRequest};
+    let method = "getblocktemplate";
+    let t0 = Instant::now();
+    let prev = sample_template_prev(ctx).await;
+    let want = {
+        let ctx = Arc::clone(ctx);
+        let params = params.clone();
+        rbitcoin_net::off_pool_budgeted(move || {
+            let _prev = rbitcoin_net::arm_template_prev_sample(prev);
+            gbt_request(&ctx, &params).map(|req| match req {
+                GbtRequest::Template { longpoll, .. } => longpoll,
+                GbtRequest::Proposal(_) => None,
+            })
+        })
+        .await
+    };
+    let want = match want {
+        Ok(Some(want)) => want,
+        Ok(None) => return HttpWaitPrep::Skip,
+        // Core checks peers and IBD once, before the wait. Dispatch must
+        // not run them again and serve the template after a peer connects.
+        Err(err) => {
+            let env = match parse_envelope(parsed) {
+                Ok(env) if gbt_request_will_wait(parsed) => env,
+                _ => return HttpWaitPrep::Skip,
+            };
+            rbitcoin_log::info!("ThreadRPCServer method=getblocktemplate");
+            let params_s = parsed
+                .get("params")
+                .map(|p| serde_json::to_string(p).unwrap_or_else(|_| "[]".into()))
+                .unwrap_or_else(|| "[]".into());
+            rbitcoin_log::api_call(
+                "rpc",
+                "-",
+                method,
+                &params_s,
+                t0.elapsed().as_millis() as u64,
+                err.get("message").and_then(|m| m.as_str()),
+            );
+            return HttpWaitPrep::Reply(error_reply(&env, err));
+        }
+    };
+    rbitcoin_log::info!("ThreadRPCServer method=getblocktemplate");
+    let _active = crate::methods::ActiveCall::enter(&ctx.active, method);
+    let ctx = Arc::clone(ctx);
+    let deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_millis(crate::methods::RPC_WAIT_TIMEOUT_MS);
+    let mut wake = crate::methods::RpcWake::arm(&ctx);
+    loop {
+        if ctx.stop.load(Ordering::SeqCst) {
+            return HttpWaitPrep::Waited(None);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return HttpWaitPrep::Waited(None);
+        }
+        let prev = sample_template_prev(&ctx).await;
+        let ready = {
+            let ctx = Arc::clone(&ctx);
+            let want = want.clone();
+            rbitcoin_net::off_pool_budgeted(move || {
+                let _prev = rbitcoin_net::arm_template_prev_sample(prev);
+                ctx.stop.load(Ordering::SeqCst) || want.changed(&ctx)
+            })
+            .await
+        };
+        if ready || tokio::time::Instant::now() >= deadline {
+            return HttpWaitPrep::Waited(None);
         }
         wake.next(deadline).await;
     }
