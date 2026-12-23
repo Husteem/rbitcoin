@@ -1070,55 +1070,34 @@ fn replacement_and_cooldown_fallback_require_a_free_netgroup() {
     );
 }
 
-/// At most eight I2P dials run. They hold back more I2P picks, never a wave:
-/// their places in a wave go to other networks, and a cooling address is
-/// retried once nothing else is left. A wave with nothing to dial beside them
-/// is not a round. The runtime never runs, so no dial ends.
+/// Eight I2P dials in flight hold back more I2P picks, never a wave. One with
+/// nothing to dial beside them is not a round, and a cooling address is
+/// retried once nothing else is left. The runtime never runs, so no dial ends.
 #[test]
 fn carried_i2p_dials_do_not_hold_back_other_networks() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
     let _rt = rt.enter();
-    let i2p = |n: u8| rbitcoin_net::NetAddr::I2p {
-        dest: [n; 32],
-        port: 0,
-    };
     let mut book = AddrMan::new();
     book.set_i2p_reachable(true);
-    book.set_onion_reachable(true);
     for n in 1..=9 {
-        book.add_addr(i2p(n));
+        book.add_addr(rbitcoin_net::NetAddr::I2p {
+            dest: [n; 32],
+            port: 0,
+        });
     }
-    let onions = [1, 2].map(|n| rbitcoin_net::NetAddr::Onion {
-        pk: [n; 32],
-        port: 8333,
-    });
-    for a in onions {
-        book.add_addr(a);
-    }
-    let first = dials_to(&[], None).start_wave(&book, 10, HashSet::new(), &[], &[], Some(0));
-    assert_eq!(first.len(), 10);
-    assert!(onions.iter().all(|a| first.contains(a)), "{first:?}");
-
-    book.set_onion_reachable(false);
     let mut dials = dials_to(&[], None);
-    let i2p_only = dials.start_wave(&book, 8, HashSet::new(), &[], &[], Some(0));
-    assert_eq!(i2p_only.len(), 8);
+    let first = dials.start_wave(&book, 8, HashSet::new(), &[], &[], Some(0));
+    assert_eq!(first.len(), 8);
     std::thread::sleep(Duration::from_millis(60));
     assert!(dials.settle() && dials.can_start_wave());
-
-    book.add_addr(routable(45, 1, 1));
-    let next = dials.start_wave(&book, 8, HashSet::new(), &[], &[], Some(0));
-    assert_eq!(next, vec![routable(45, 1, 1)]);
-    std::thread::sleep(Duration::from_millis(60));
-    assert!(!dials.settle(), "only an I2P dial outlasts its wave");
 
     let none = dials.start_wave(&book, 8, HashSet::new(), &[], &[], Some(0));
     assert!(none.is_empty() && dials.can_start_wave());
     assert!(!dials.settle(), "no round spent");
 
-    let cooling = routable(45, 2, 1);
+    let cooling = routable(45, 1, 1);
     book.add_addr(cooling);
     let now = Instant::now();
     let cooldown = HashMap::from([(cooling, now + Duration::from_secs(600))]);
@@ -1131,6 +1110,8 @@ fn carried_i2p_dials_do_not_hold_back_other_networks() {
     );
     let retry = dials.start_wave(&book, 8, already, &[], &[], Some(0));
     assert_eq!(retry, vec![cooling]);
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(!dials.settle(), "a clearnet dial does not outlast its wave");
 }
 
 #[test]

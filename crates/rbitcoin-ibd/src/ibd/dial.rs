@@ -262,7 +262,8 @@ fn ibd_conn_type(connect: &[NetAddr], addr: NetAddr) -> PeerConnType {
     }
 }
 
-/// Most I2P dials in flight at once. Each may hold a SAM socket for minutes.
+/// With this many I2P dials in flight a wave picks no I2P address. Each may
+/// hold a SAM socket for minutes.
 const MAX_I2P_DIALS: usize = 8;
 
 fn is_i2p(addr: &NetAddr) -> bool {
@@ -336,15 +337,6 @@ impl Dials {
         let mut represented = represented.to_vec();
         represented.extend(self.pending.values().copied());
 
-        let mut i2p_room = MAX_I2P_DIALS.saturating_sub(self.i2p_in_flight());
-        let mut has_room = |a: &NetAddr| {
-            if !is_i2p(a) {
-                return true;
-            }
-            let room = i2p_room > 0;
-            i2p_room = i2p_room.saturating_sub(1);
-            room
-        };
         let mut candidates: Vec<NetAddr> = self
             .env
             .connect
@@ -358,7 +350,6 @@ impl Dials {
                 // candidates; skip it here. The dial-time check stays
                 // for bans added after selection.
                 && !self.env.perms.as_ref().is_some_and(|p| p.net_banned(*a))
-                && has_room(a)
             })
             .take(count)
             .collect();
@@ -382,20 +373,12 @@ impl Dials {
         }
         let mut taken = occupied.to_vec();
         taken.extend(candidates.iter().filter_map(|a| a.socket_addr()));
-        loop {
-            let want = count - candidates.len();
-            let picks = book.take_dial_candidates_net(want, &book_ex, &taken, &represented);
-            let picked = picks.len();
-            let kept: Vec<NetAddr> = picks.into_iter().filter(|a| has_room(a)).collect();
-            taken.extend(kept.iter().filter_map(|a| a.socket_addr()));
-            book_ex.extend(&kept);
-            candidates.extend(&kept);
-            if kept.len() == picked {
-                break;
-            }
-            // I2P rows past the limit took places. Offer those to the rest.
-            book_ex.extend(book.dial_order().iter().filter(|a| is_i2p(a)));
-        }
+        candidates.extend(book.take_dial_candidates_net(
+            count - candidates.len(),
+            &book_ex,
+            &taken,
+            &represented,
+        ));
         for &addr in &candidates {
             if already.insert(addr) {
                 self.spawn(addr, tip_h);
@@ -467,13 +450,9 @@ impl Dials {
         self.settles_at.is_none()
     }
 
-    fn i2p_in_flight(&self) -> usize {
-        self.pending.values().filter(|a| is_i2p(a)).count()
-    }
-
-    /// Waves pick no I2P address until an I2P dial ends.
+    /// Waves pick no I2P address until enough I2P dials end.
     pub fn i2p_full(&self) -> bool {
-        self.i2p_in_flight() >= MAX_I2P_DIALS
+        self.pending.values().filter(|a| is_i2p(a)).count() >= MAX_I2P_DIALS
     }
 
     /// Addresses a wave would not pick now: the ones being dialled and, at

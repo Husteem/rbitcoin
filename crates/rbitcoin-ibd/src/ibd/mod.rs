@@ -1377,6 +1377,7 @@ pub async fn ibd_outcome_cancellable(
                 let alive_now = st.slots.iter().filter(|s| s.alive).count();
                 dark_redial_empty = dark_empty_after(dark_redial_empty, added, alive_now > 0);
                 if added > 0 {
+                    book_spent = false;
                     info!("ibd: redial added {added} peer(s); live={alive_now}");
                     if header_path_empty(st.ordered.is_empty(), st.headers_done) {
                         enqueue_header_cmd(st, HeaderCmd::Ask);
