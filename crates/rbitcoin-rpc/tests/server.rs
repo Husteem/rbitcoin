@@ -4290,6 +4290,42 @@ async fn http_wait_active_command_and_stop_flag() {
     }
 }
 
+/// The HTTP server owns the tip wait. `dispatch` without that wait must not
+/// read the store tip itself: mid-reorg that read is the fork point.
+#[test]
+fn tip_wait_outside_the_http_server_is_not_a_method() {
+    let (ctx, _dir) = http_wait_ctx();
+    ctx.chain
+        .mine(1, bitcoin::ScriptBuf::from_bytes(vec![0x51]), vec![])
+        .unwrap();
+    let reorg = rbitcoin_net::tip_accept::default_lane().enter_job();
+    ctx.chain.disconnect_to(0).unwrap();
+    let missing = "00".repeat(32);
+    let answers: Vec<_> = [
+        ("waitfornewblock", serde_json::json!([0])),
+        ("waitforblock", serde_json::json!([missing, 0])),
+        ("waitforblockheight", serde_json::json!([5, 0])),
+    ]
+    .into_iter()
+    .map(|(method, params)| {
+        let params = rbitcoin_rpc::methods::RpcParams::from_json(&params).unwrap();
+        (
+            method,
+            rbitcoin_rpc::methods::dispatch(&ctx, method, params),
+        )
+    })
+    .collect();
+    drop(reorg);
+    for (method, answer) in answers {
+        let err = answer.expect_err(method);
+        assert_eq!(
+            err["code"],
+            rbitcoin_rpc::methods::ERR_METHOD_NOT_FOUND,
+            "{method}: {err}"
+        );
+    }
+}
+
 /// `mining_getblocktemplate_longpoll.py` sees the request line while the
 /// longpoll waits (and only once), and plain `getblocktemplate` logs it once
 /// while other methods do not.

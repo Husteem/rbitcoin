@@ -512,8 +512,8 @@ pub async fn reject_unauthorized(
 
 enum HttpWaitPrep {
     Skip,
-    /// Tip observed by waitfor*, absent for a template.
-    Waited(Option<(String, u32)>),
+    /// Tip read by waitfor*, absent for a template.
+    Waited(Option<crate::methods::TipRead>),
     /// Received-mode reads complete store admission within the same deadline.
     Received {
         snap: Option<(String, u32)>,
@@ -529,10 +529,9 @@ impl HttpWaitPrep {
 
     async fn tip(ctx: &Arc<crate::methods::RpcContext>) -> Self {
         let ctx = Arc::clone(ctx);
-        let snap =
-            rbitcoin_net::off_pool_budgeted(move || crate::methods::tip_hash_height(&ctx).ok())
-                .await;
-        Self::Waited(snap)
+        let read =
+            rbitcoin_net::off_pool_budgeted(move || crate::methods::tip_hash_height(&ctx)).await;
+        Self::Waited(Some(read))
     }
 }
 
@@ -650,12 +649,10 @@ async fn satisfy_one_http_wait(
                 Some(hash) => hash,
                 None => {
                     let ctx_b = Arc::clone(ctx);
-                    let start =
-                        rbitcoin_net::off_pool_budgeted(move || tip_hash_height(&ctx_b).ok()).await;
-                    let Some((hash, _)) = start else {
-                        return HttpWaitPrep::tip(ctx).await;
-                    };
-                    hash
+                    match rbitcoin_net::off_pool_budgeted(move || tip_hash_height(&ctx_b)).await {
+                        Ok((hash, _)) => hash,
+                        Err(err) => return HttpWaitPrep::Waited(Some(Err(err))),
+                    }
                 }
             };
             WaitKind::New(start)
@@ -673,23 +670,29 @@ async fn satisfy_one_http_wait(
         if tokio::time::Instant::now() >= deadline {
             return HttpWaitPrep::tip(&ctx).await;
         }
-        let ready = {
+        let (read, met) = {
             let ctx = Arc::clone(&ctx);
             let kind = kind.clone();
             rbitcoin_net::off_pool_budgeted(move || {
-                let Ok((hash, height)) = tip_hash_height(&ctx) else {
-                    return true;
+                let read = tip_hash_height(&ctx);
+                let met = match &read {
+                    Err(_) => true,
+                    Ok((hash, height)) => match kind {
+                        WaitKind::Block(want) => *hash == want,
+                        WaitKind::Height(want) => {
+                            crate::methods::chain::height_reached(*height, want)
+                        }
+                        WaitKind::New(start) => *hash != start,
+                    },
                 };
-                match kind {
-                    WaitKind::Block(want) => hash == want,
-                    WaitKind::Height(want) => crate::methods::chain::height_reached(height, want),
-                    WaitKind::New(start) => hash != start,
-                }
+                (read, met)
             })
             .await
         };
-        if ready || tokio::time::Instant::now() >= deadline {
-            return HttpWaitPrep::tip(&ctx).await;
+        // The answer is the read that ended the wait. A second read could
+        // see a tip that fails the condition after a reorg.
+        if met || tokio::time::Instant::now() >= deadline {
+            return HttpWaitPrep::Waited(Some(read));
         }
         wake.next(deadline).await;
     }
@@ -1450,7 +1453,7 @@ async fn exec_blocking_method(
     // mutex. Other methods only take the permit.
     let waited = prep.satisfied();
     let (snap, store_permit, template_prev) = match prep {
-        HttpWaitPrep::Received { snap, store_permit } => (snap, store_permit, None),
+        HttpWaitPrep::Received { snap, store_permit } => (snap.map(Ok), store_permit, None),
         HttpWaitPrep::Reply(out) => return out,
         other => {
             let snap = match other {
