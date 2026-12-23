@@ -3963,11 +3963,6 @@ impl MempoolHub {
             .and_then(|g| g.get_tx(txid).cloned())
     }
 
-    /// `read` over the pool, or `None` when a writer holds it.
-    pub(crate) fn try_read_pool<T>(&self, read: impl Fn(&ActiveMempool) -> T) -> Option<T> {
-        Some(read(&*self.inner.try_read().ok()?))
-    }
-
     /// Look up a live mempool tx by wtxid (BIP339 / compact v2).
     pub fn get_tx_by_wtxid(&self, wtxid: &Wtxid) -> Option<Transaction> {
         let g = self.lock_read();
@@ -7637,19 +7632,6 @@ impl MempoolHub {
     /// moves the sequence past one that is.
     pub(crate) fn serves_unannounced(&self, txid: &Txid, wtxid: &Wtxid, last_inv: u64) -> bool {
         self.is_relay_servable(wtxid, last_inv) && !self.skip_standing_inv(txid)
-    }
-
-    /// The txid the relay index holds for `wtxid`.
-    pub(crate) fn indexed_txid(&self, wtxid: &Wtxid) -> Option<Txid> {
-        let ix = self.relay_index.lock().unwrap();
-        let at = *ix.accept_at.get(wtxid)?;
-        ix.expiry_order.get(&(at, *wtxid)).copied()
-    }
-
-    /// The witness the relay index holds for `txid`.
-    pub(crate) fn indexed_wtxid(&self, txid: &Txid) -> Option<Wtxid> {
-        let ix = self.relay_index.lock().unwrap();
-        ix.wtxid_by_txid.get(txid).copied()
     }
 
     /// Entry sequence for a live wtxid, if we assigned one.

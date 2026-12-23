@@ -196,29 +196,6 @@ async fn refuses_a_peer_without_the_permission(hub: &ChainHub) {
     assert_eq!(announced(&msgs), Vec::<Wtxid>::new(), "block-relay-only");
 }
 
-/// Commit a spend of a mature coinbase as an admit does before it publishes.
-fn enter_unpublished(g: &mut rbitcoin_mempool::ActiveMempool, tx: &Transaction) {
-    let coin = rbitcoin_mempool::Coin {
-        txout: tx_out(COINBASE, ScriptBuf::from_bytes(vec![0x51])),
-        create_height: 1,
-        create_mtp: 0,
-        is_coinbase: false,
-        create_fk: None,
-    };
-    g.accept_tx_with(
-        tx,
-        &rbitcoin_mempool::accept::MapUtxoProvider {
-            map: std::collections::HashMap::from([(tx.input[0].previous_output, coin)]),
-        },
-        rbitcoin_mempool::ChainTipCtx::default(),
-        0,
-        true,
-        None,
-        rbitcoin_mempool::SiblingEviction::On,
-    )
-    .expect("it enters again");
-}
-
 /// Three single txs, a parent whose child pays for both, a tx below the
 /// peer's `feefilter`, and a local tx in isolated broadcast.
 async fn sends_the_pool_best_chunk_first_and_serves_it(
@@ -258,57 +235,8 @@ async fn sends_the_pool_best_chunk_first_and_serves_it(
     let last_inv = p.peer.last_inv_sequence();
     assert!(wtxids.iter().all(|w| mp.is_relay_servable(w, last_inv)));
 
-    // One of them left and is entering again: it was announced, and the relay
-    // index does not hold it yet.
-    assert_eq!(mp.remove_for_block(&[high.compute_txid()]), 1);
-
-    // An admit holds the pool when the `getdata` arrives. `notfound` would
-    // make the peer give up on a tx this node announced.
     let want = wtxids.map(Inventory::WTx).to_vec();
-    let (held_tx, held_rx) = std::sync::mpsc::channel();
-    let (free_tx, free_rx) = std::sync::mpsc::channel::<()>();
-    let (busy, again) = (Arc::clone(mp), high.clone());
-    let admit = std::thread::spawn(move || {
-        let mut g = busy.lock_write();
-        held_tx.send(()).unwrap();
-        free_rx.recv().unwrap();
-        enter_unpublished(&mut g, &again);
-    });
-    held_rx.recv().unwrap();
-    // A tx the peer was never offered does not wait for the pool, and neither
-    // does one in isolated broadcast that the sequence is past.
-    let refused = vec![
-        Inventory::WTx(bitcoin::hashes::Hash::from_byte_array([7; 32])),
-        Inventory::WTx(own.compute_wtxid()),
-        Inventory::WitnessTransaction(own.compute_txid()),
-    ];
-    {
-        let ask = NetworkMessage::GetData(refused.clone());
-        let mut asked = std::pin::pin!(p.send(hub, ask));
-        let first = std::future::poll_fn(|cx| {
-            std::task::Poll::Ready(std::future::Future::poll(asked.as_mut(), cx))
-        })
-        .await;
-        if first.is_pending() {
-            free_tx.send(()).unwrap();
-            panic!("a tx the peer does not get waited for the pool");
-        }
-    }
-    match p.sent().as_slice() {
-        [NetworkMessage::NotFound(items)] => assert_eq!(items, &refused),
-        other => panic!("expected notfound, got {other:?}"),
-    }
-    {
-        let mut asked = std::pin::pin!(p.send(hub, NetworkMessage::GetData(want)));
-        let first = std::future::poll_fn(|cx| {
-            std::task::Poll::Ready(std::future::Future::poll(asked.as_mut(), cx))
-        })
-        .await;
-        assert!(first.is_pending(), "answered without the pool");
-        free_tx.send(()).unwrap();
-        asked.await;
-    }
-    admit.join().unwrap();
+    p.send(hub, NetworkMessage::GetData(want)).await;
     let served: Vec<Txid> = p
         .sent()
         .into_iter()
@@ -318,15 +246,16 @@ async fn sends_the_pool_best_chunk_first_and_serves_it(
         })
         .collect();
     assert_eq!(served, listed.map(|tx| tx.compute_txid()));
-    mp.remove_for_block(&[high.compute_txid()]);
-    mp.admit(&high).unwrap();
 
     // The sequence is past the tx in isolated broadcast. A peer that knows
     // its hash still does not get it.
-    let own = Inventory::WTx(own.compute_wtxid());
-    p.send(hub, NetworkMessage::GetData(vec![own])).await;
+    let own = vec![
+        Inventory::WTx(own.compute_wtxid()),
+        Inventory::WitnessTransaction(own.compute_txid()),
+    ];
+    p.send(hub, NetworkMessage::GetData(own.clone())).await;
     match p.sent().as_slice() {
-        [NetworkMessage::NotFound(items)] => assert_eq!(items, &[own]),
+        [NetworkMessage::NotFound(items)] => assert_eq!(items, &own),
         other => panic!("expected notfound, got {other:?}"),
     }
 }

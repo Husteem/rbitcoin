@@ -3994,55 +3994,6 @@ impl PeerFollowState {
     }
 }
 
-/// The live tx a `getdata` item names. A pool that is busy is read on the
-/// blocking pool when this peer may have the tx: `notfound` would make it
-/// give up on a tx this node announced.
-async fn getdata_pool_tx<F>(
-    hub: &ChainHub,
-    session: Option<&crate::peers::LivePeer>,
-    item: &Inventory,
-    find: F,
-) -> Result<Option<bitcoin::Transaction>, NetError>
-where
-    F: Fn(&rbitcoin_mempool::ActiveMempool) -> Option<bitcoin::Transaction> + Send + 'static,
-{
-    let Some(mp) = hub.mempool() else {
-        return Ok(None);
-    };
-    if let Some(tx) = mp.try_read_pool(&find) {
-        return Ok(tx);
-    }
-    let may_have = session.is_some_and(|s| {
-        // Announced by this very hash. The relay index misses a tx that left
-        // and is entering again.
-        if s.has_announced(item) {
-            return true;
-        }
-        let (txid, wtxid) = match item {
-            Inventory::WTx(w) => (mp.indexed_txid(w), Some(*w)),
-            Inventory::Transaction(t) | Inventory::WitnessTransaction(t) => {
-                (Some(*t), mp.indexed_wtxid(t))
-            }
-            _ => return false,
-        };
-        let (Some(txid), Some(wtxid)) = (txid, wtxid) else {
-            return false;
-        };
-        s.has_announced(&s.tx_announcement(txid, wtxid))
-            || mp.serves_unannounced(&txid, &wtxid, s.last_inv_sequence())
-    });
-    if !may_have {
-        return Ok(None);
-    }
-    let mp = std::sync::Arc::clone(mp);
-    tokio::task::spawn_blocking(move || {
-        let _region = crate::reactor::BlockingRegion::enter();
-        find(&mp.lock_read())
-    })
-    .await
-    .map_err(|_| NetError::Protocol("getdata pool read join failed"))
-}
-
 #[doc(hidden)]
 pub fn serve_mempool_getdata(
     hub: &ChainHub,

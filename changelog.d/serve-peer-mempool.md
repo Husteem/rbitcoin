@@ -7,8 +7,6 @@ Added
   its mempool from this one, as it can from Core. A grant without permission
   names (`--net-permission 1.2.3.4`) includes `mempool`, as in Core. Any other
   peer that asks is still disconnected, unless it has `noban`.
-- **A `getdata` for an announced mempool transaction waits for a busy pool.**
-  While an admit held the pool, the node answered `notfound` for it.
 - **A local transaction in isolated broadcast is served only to the peers that
   broadcast picks.** Any other peer that knew its hash could fetch it once a
   later transaction was announced.
