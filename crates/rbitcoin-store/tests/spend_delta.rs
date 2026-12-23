@@ -739,7 +739,7 @@ fn sealed_chain_with_tip_block_hole(s: &rbitcoin_store::Store) {
     }
     s.headers.flush().unwrap();
     s.flush_class_c_tip().unwrap();
-    s.confirmed.set_raw_for_test(&write, Height(16), 0).unwrap();
+    s.confirmed.arr.set(&write, 16, 0).unwrap();
     s.confirmed.flush().unwrap();
     rbitcoin_store::spend_durable::SpendDurable::new(17, 17)
         .store(s.path())
@@ -830,6 +830,7 @@ fn open_filter_checks_pages_sealed_above_the_tip_once() {
 
 /// Checkpoint `keep` runs only over the newly sealed slots, and merging two
 /// prior records across generations issues one batched completion read.
+#[cfg(debug_assertions)]
 #[test]
 fn checkpoint_keep_filter_scope_and_batched_merge_io() {
     use rbitcoin_store::spend_delta::{delta_record_io, reset_delta_record_io};
@@ -3321,6 +3322,7 @@ fn decoded(raw: [u8; 8]) -> rbitcoin_store::tx_table::SpenderSlot {
 /// one completion-session submission. A folded page with no record is not in
 /// that read. A zero-base miss and an explicit zero stay unspent even when
 /// the body bytes would not decode.
+#[cfg(debug_assertions)]
 #[test]
 fn confirm_spend_meta_reads_delta_records_in_one_bulk() {
     use rbitcoin_store::spend_delta::{

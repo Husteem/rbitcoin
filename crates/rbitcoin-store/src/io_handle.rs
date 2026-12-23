@@ -126,9 +126,13 @@ impl IoHandle {
         }
         // A tip-connect test arms one body fd. The prefix is a real pwrite;
         // the error is what a full filesystem returns after that prefix.
-        // Eight-byte HWM updates stay real unless `arm_fail_hwm_pwrites` is set.
-        // An armed one fails before any byte is stored, so a header retry
-        // cannot observe a short length.
+        // Eight-byte HWM updates stay real unless `arm_fail_pwrite` or
+        // `arm_fail_hwm_pwrites` is set. An armed one fails before any byte is
+        // stored, so a header retry cannot observe a short length.
+        #[cfg(debug_assertions)]
+        if take_fail_pwrite(self) {
+            return -disk_full_errno();
+        }
         #[cfg(debug_assertions)]
         if buf.len() == 8 && take_fail_hwm(self) {
             return -disk_full_errno();
@@ -178,6 +182,7 @@ impl IoHandle {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FaultOp {
     Pread,
+    Pwrite,
     ShortPwrite,
     HwmPwrite,
     Sync,
@@ -572,6 +577,19 @@ pub(crate) fn take_fail_flush(handle: IoHandle) -> bool {
 #[cfg(debug_assertions)]
 fn take_fail_pread(handle: IoHandle) -> bool {
     take_fail(handle, FaultOp::Pread)
+}
+
+/// Fail the next `n` pwrites of any length on `handle` before storing a byte.
+/// Re-arming replaces any prior count; `0` disarms.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn arm_fail_pwrite(handle: IoHandle, n: u32) {
+    arm_fail(handle, FaultOp::Pwrite, 0, n);
+}
+
+#[cfg(debug_assertions)]
+fn take_fail_pwrite(handle: IoHandle) -> bool {
+    take_fail(handle, FaultOp::Pwrite)
 }
 
 /// Fail the next `n` eight-byte pwrites on `handle` without storing a byte.

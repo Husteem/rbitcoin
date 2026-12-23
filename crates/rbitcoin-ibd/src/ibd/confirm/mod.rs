@@ -2062,6 +2062,7 @@ pub fn format_stamp_reject_missing_prevout(
 #[doc(hidden)]
 pub const PARENT_CHECK_WAIT: Duration = Duration::from_secs(10);
 
+#[cfg(debug_assertions)]
 thread_local! {
     /// `Some` advances the parent-check deadline without sleeping. Unset uses
     /// [`Instant::now`] and a 2ms sleep, which is the confirm thread.
@@ -2070,7 +2071,14 @@ thread_local! {
 
 #[doc(hidden)]
 pub fn parent_now() -> Instant {
-    PARENT_CHECK_CLOCK.with(|cell| cell.get().unwrap_or_else(Instant::now))
+    #[cfg(debug_assertions)]
+    {
+        PARENT_CHECK_CLOCK.with(|cell| cell.get().unwrap_or_else(Instant::now))
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        Instant::now()
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -2081,16 +2089,19 @@ pub fn set_parent_check_clock(now: Option<Instant>) {
 
 #[doc(hidden)]
 pub fn parent_check_wait_slice() {
-    let advanced = PARENT_CHECK_CLOCK.with(|cell| {
-        if let Some(t) = cell.get() {
-            cell.set(Some(t + Duration::from_millis(500)));
-            true
-        } else {
-            false
+    #[cfg(debug_assertions)]
+    {
+        let advanced = PARENT_CHECK_CLOCK.with(|cell| {
+            if let Some(t) = cell.get() {
+                cell.set(Some(t + Duration::from_millis(500)));
+                true
+            } else {
+                false
+            }
+        });
+        if advanced {
+            return;
         }
-    });
-    if advanced {
-        return;
     }
     std::thread::sleep(Duration::from_millis(2));
 }

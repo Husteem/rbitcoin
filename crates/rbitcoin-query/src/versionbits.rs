@@ -323,8 +323,8 @@ impl Query {
         Ok(cur)
     }
 
-    /// `rec`'s parent, read through `prev_fk` and counted in
-    /// [`crate::header_lookup_count`].
+    /// `rec`'s parent, read through `prev_fk`.
+    /// Debug builds count each lookup in `crate::header_lookup_count`.
     fn parent_header(&self, rec: &HeaderRecord) -> Result<HeaderRecord, QueryError> {
         crate::chain_view::note_header_lookup();
         self.store.get_header(rec.prev_fk)

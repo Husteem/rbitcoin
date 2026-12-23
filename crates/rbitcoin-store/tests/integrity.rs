@@ -404,7 +404,7 @@ fn seal_clamp_exposes_null_run_and_tip_drops_below_it() {
     let seal = TipSeal::load(s.path()).unwrap().expect("seal at 14");
     assert_eq!(seal.tip_height, 14);
     for h in 5u32..=14 {
-        s.confirmed.set_raw_for_test(&write, Height(h), 0).unwrap();
+        s.confirmed.arr.set(&write, u64::from(h), 0).unwrap();
     }
     s.headers.flush().unwrap();
     s.confirmed.flush().unwrap();
@@ -451,7 +451,7 @@ fn seal_clamp_to_a_different_block_at_the_sealed_height_drops_it() {
     let other_fk = s.put_header(&other).unwrap();
     s.confirmed.set(&write, Height(10), other_fk).unwrap();
     for h in 11u32..=13 {
-        s.confirmed.set_raw_for_test(&write, Height(h), 0).unwrap();
+        s.confirmed.arr.set(&write, u64::from(h), 0).unwrap();
     }
     s.headers.flush().unwrap();
     s.confirmed.flush().unwrap();
@@ -478,9 +478,7 @@ fn sealed_chain_with_hole(dir: &std::path::Path, len: u32, holes: &[u32]) {
     s.headers.flush().unwrap();
     s.flush_class_c_tip().unwrap();
     for &hole in holes {
-        s.confirmed
-            .set_raw_for_test(&write, Height(hole), 0)
-            .unwrap();
+        s.confirmed.arr.set(&write, u64::from(hole), 0).unwrap();
     }
     s.confirmed.flush().unwrap();
     rbitcoin_store::spend_durable::SpendDurable::new(len - 3, len - 3)

@@ -90,19 +90,6 @@ impl ConfirmedTable {
         heights.iter().map(|&h| self.get(h)).collect()
     }
 
-    /// Write a raw slot, including 0. For tests that need a tip length with
-    /// no header fk. Production `set` refuses 0.
-    #[cfg(all(debug_assertions, feature = "testutil"))]
-    #[doc(hidden)]
-    pub fn set_raw_for_test(
-        &self,
-        write: &ClassCWrite,
-        height: Height,
-        value: u64,
-    ) -> Result<(), StoreError> {
-        self.arr.set(write, u64::from(height.0), value)
-    }
-
     pub fn set(
         &self,
         write: &ClassCWrite,
@@ -593,94 +580,6 @@ pub struct HeaderTxsTable {
     write: Mutex<()>,
 }
 
-#[cfg(all(debug_assertions, feature = "testutil"))]
-static FAIL_AHEAD: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
-#[cfg(all(debug_assertions, feature = "testutil"))]
-static FAIL_AFTER_FIRST: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
-#[cfg(all(debug_assertions, feature = "testutil"))]
-static FAIL_AFTER_PAYLOAD: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
-
-/// Leave the next Class C group mark for `path` behind and fail before the
-/// payload flush, as a power cut would.
-#[cfg(all(debug_assertions, feature = "testutil"))]
-#[doc(hidden)]
-pub fn fail_next_array_flush_after_ahead(path: &Path) {
-    FAIL_AHEAD
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(path.to_path_buf());
-}
-
-/// Fail after `first` is durable and before `count` is written.
-#[cfg(all(debug_assertions, feature = "testutil"))]
-#[doc(hidden)]
-pub fn fail_next_header_txs_flush_after_first(path: &Path) {
-    FAIL_AFTER_FIRST
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(path.to_path_buf());
-}
-
-#[cfg(all(debug_assertions, feature = "testutil"))]
-static FAIL_FD_BEFORE_LIVE: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
-
-/// Fail the next fd-only write of `path` after its mark is armed and just
-/// before its live bytes, as a power cut would.
-#[cfg(all(debug_assertions, feature = "testutil"))]
-#[doc(hidden)]
-pub fn fail_next_fd_write_before_live(path: &Path) {
-    FAIL_FD_BEFORE_LIVE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(path.to_path_buf());
-}
-
-#[cfg(all(debug_assertions, feature = "testutil"))]
-pub(crate) fn take_fail_fd_before_live(path: &Path) -> bool {
-    FAIL_FD_BEFORE_LIVE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(path)
-}
-
-/// Fail after the payload flush of `path`, before the sidecars are removed.
-#[cfg(all(debug_assertions, feature = "testutil"))]
-#[doc(hidden)]
-pub fn fail_next_array_flush_after_payload(path: &Path) {
-    FAIL_AFTER_PAYLOAD
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(path.to_path_buf());
-}
-
-#[cfg(all(debug_assertions, feature = "testutil"))]
-fn take_fail_ahead(path: &Path) -> bool {
-    FAIL_AHEAD
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(path)
-}
-
-#[cfg(all(debug_assertions, feature = "testutil"))]
-fn take_fail_after_first(path: &Path) -> bool {
-    FAIL_AFTER_FIRST
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(path)
-}
-
-#[cfg(all(debug_assertions, feature = "testutil"))]
-fn take_fail_after_payload(path: &Path) -> bool {
-    FAIL_AFTER_PAYLOAD
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(path)
-}
-
 impl HeaderTxsTable {
     pub fn create(dir: &Path) -> Result<Self, StoreError> {
         Ok(Self {
@@ -1034,35 +933,10 @@ pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<(), StoreEr
         })
         .collect();
     page_guard::arm_store_group(dir, page_guard::CLASS_C_MARK, &refs)?;
-    #[cfg(all(debug_assertions, feature = "testutil"))]
-    {
-        for t in tables {
-            if take_fail_ahead(t.file.path()) {
-                return Err(StoreError::io(
-                    t.file.path(),
-                    std::io::Error::other("injected array ahead failure"),
-                ));
-            }
-        }
-    }
     let mut spans = Vec::with_capacity(dirty.len());
     for (t, _, imaged) in &dirty {
         spans.push((*t, t.persist_dirty(imaged)?));
-        #[cfg(all(debug_assertions, feature = "testutil"))]
-        if take_fail_after_first(t.file.path()) {
-            return Err(StoreError::io(
-                t.file.path(),
-                std::io::Error::other("injected header_txs first-column failure"),
-            ));
-        }
         t.file.flush()?;
-        #[cfg(all(debug_assertions, feature = "testutil"))]
-        if take_fail_after_payload(t.file.path()) {
-            return Err(StoreError::io(
-                t.file.path(),
-                std::io::Error::other("injected array payload failure"),
-            ));
-        }
     }
     let files: Vec<(&File, &Path)> = dirty
         .iter()

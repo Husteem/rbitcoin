@@ -324,17 +324,11 @@ fn spend_index_off_hides_a_range_that_is_already_stored() {
 fn connect_pin_publish_indexes_the_next_height() {
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("pub-next-height");
     let write = rbitcoin_store::ClassCWrite::new();
-    q.store()
-        .confirmed
-        .set_raw_for_test(&write, Height(0), 1)
-        .unwrap();
+    q.store().confirmed.arr.set(&write, 0, 1).unwrap();
     let genesis = [0x11; 32];
     q.publish_confirmed_tip(0, genesis);
     assert_eq!(q.height_of_hash(&genesis).unwrap(), Some(Height(0)));
-    q.store()
-        .confirmed
-        .set_raw_for_test(&write, Height(1), 2)
-        .unwrap();
+    q.store().confirmed.arr.set(&write, 1, 2).unwrap();
     let next = [0x22; 32];
     q.publish_confirmed_rows(&[(next, 1)]);
     assert_eq!(
@@ -370,10 +364,7 @@ fn connect_pin_try_lock_stays_out_while_flush_runs() {
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("try-lock-running");
     q.enter_direct_index_mode_sh(false).unwrap();
     let write = rbitcoin_store::ClassCWrite::new();
-    q.store()
-        .confirmed
-        .set_raw_for_test(&write, Height(0), 1)
-        .unwrap();
+    q.store().confirmed.arr.set(&write, 0, 1).unwrap();
     let hold = q.hold_tip_flushes();
     q.spawn_tip_flush().unwrap();
     assert!(

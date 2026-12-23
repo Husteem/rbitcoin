@@ -1404,13 +1404,16 @@ fn pruned_keep_window_reads_prevouts_secret_and_reopen_replay() {
 
     q.clear_seqsigwit_ram_window();
     let fk0 = q.block_tx_fks(Height(0)).unwrap()[0];
+    #[cfg(debug_assertions)]
     let before = rbitcoin_query::header_lookup_count();
     let ins = q
         .seqsigwit_spill_inputs_with_count(fk0, 1)
         .unwrap()
         .unwrap();
+    #[cfg(debug_assertions)]
     let after = rbitcoin_query::header_lookup_count();
     assert_eq!(ins[0].witness, vec![witness.to_vec()]);
+    #[cfg(debug_assertions)]
     assert_eq!(
         after - before,
         1,

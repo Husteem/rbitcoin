@@ -1,3 +1,4 @@
+#![cfg(debug_assertions)]
 //! Disk-only Class C. An append's length covers that store's slot. A get
 //! that races a truncate reads as absent.
 //!

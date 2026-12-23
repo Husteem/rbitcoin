@@ -4767,8 +4767,10 @@ fn deployment_states_read_nothing_when_nothing_is_timed() {
     params.deployments.get_mut(DeploymentId::TestDummy).start = DeploymentStart::NeverActive;
     let (ctx, _dir, hub) = ctx_regtest_hub_on(params.clone(), 300_000_000);
     let tip = hub.tip_hash().unwrap().to_byte_array();
+    #[cfg(debug_assertions)]
     let lookups = rbitcoin_query::header_lookup_count();
     let states = ctx.query.deployment_states(&params, Height(0), &tip).unwrap();
+    #[cfg(debug_assertions)]
     assert_eq!(rbitcoin_query::header_lookup_count(), lookups);
     assert_eq!(states[0].state, ThresholdState::Failed);
     let info = rpc_ok0(&ctx, "getdeploymentinfo");
@@ -4826,15 +4828,20 @@ fn deployment_states_count_signals_only_while_started() {
     let (ctx, _dir, hub) = ctx_regtest_hub_on(params.clone(), 300_000_000);
     mine_versioned(&ctx, &hub, 0x2000_0000 | 1 << 28, (ENDS * PERIOD - 1) as u32);
     let tip = hub.tip_hash().unwrap().to_byte_array();
+    #[cfg(debug_assertions)]
     let lookups = rbitcoin_query::header_lookup_count();
     let states = ctx
         .query
         .deployment_states(&params, Height((ENDS * PERIOD - 1) as u32), &tip)
         .unwrap();
+    #[cfg(debug_assertions)]
     let read = rbitcoin_query::header_lookup_count() - lookups;
     assert_eq!(states[0].state, ThresholdState::Active);
-    let bound = 1 + ENDS * 10 + (ENDS - 1) + (PERIOD - 1);
-    assert!(read <= bound, "{read} header reads, at most {bound}");
+    #[cfg(debug_assertions)]
+    {
+        let bound = 1 + ENDS * 10 + (ENDS - 1) + (PERIOD - 1);
+        assert!(read <= bound, "{read} header reads, at most {bound}");
+    }
 }
 
 /// Core `GetStateFor` with a start time, a timeout and a minimum activation

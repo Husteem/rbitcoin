@@ -2149,7 +2149,8 @@ fn pinned_rewind_prune_fence_failed_disconnect_cache_trim_and_minwork() {
     hub.query
         .store()
         .confirmed
-        .set_raw_for_test(&rbitcoin_store::ClassCWrite::new(), Height(2), 0)
+        .arr
+        .set(&rbitcoin_store::ClassCWrite::new(), 2, 0)
         .unwrap();
     let err = hub.rewind_to_height(1).unwrap_err();
     assert!(err.to_string().contains("no header"), "{err}");
@@ -2399,7 +2400,8 @@ fn disconnect_fails_atomically_on_block_read_fault_or_missing_header_hole() {
         .query
         .store()
         .confirmed
-        .set_raw_for_test(&rbitcoin_store::ClassCWrite::new(), Height(hole), 0)
+        .arr
+        .set(&rbitcoin_store::ClassCWrite::new(), u64::from(hole), 0)
         .unwrap();
     assert!(pad.hub.block_at_height(hole).unwrap().is_none());
     pad.hub
@@ -4067,6 +4069,7 @@ fn side_branch_with_bad_tip(
     (out, [w2, w3, w4])
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn unrecorded_side_walk_stops_past_the_cap() {
     let (_dir, hub) = tmp_genesis_hub();
@@ -5115,13 +5118,15 @@ fn check_block_proposal_reads_medians_from_confirmed_headers() {
     let missing = "missing confirmed header";
     let confirmed = &hub.query.store().confirmed;
     confirmed
-        .set_raw_for_test(&rbitcoin_store::ClassCWrite::new(), Height(11), 0)
+        .arr
+        .set(&rbitcoin_store::ClassCWrite::new(), 11, 0)
         .unwrap();
     let err = hub.check_block_proposal(&met).unwrap_err();
     assert!(err.contains(missing), "coin median: {err}");
     assert_eq!(hub.check_block_proposal(&empty), Ok(0));
     confirmed
-        .set_raw_for_test(&rbitcoin_store::ClassCWrite::new(), Height(110), 0)
+        .arr
+        .set(&rbitcoin_store::ClassCWrite::new(), 110, 0)
         .unwrap();
     hub.query.store().rebuild_height_fence().unwrap();
     let err = hub.check_block_proposal(&empty).unwrap_err();
