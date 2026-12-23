@@ -507,6 +507,8 @@ The parent's height comes from the connected chain, a header tip, or a walk of a
 
 A peer's block gets the same checks before it is held. A block that extends the tip is then sent as `cmpctblock` to peers that sent `sendcmpct` announce=1 and have the parent, before its inputs are read and before connect, as for a P2P block (Core `AcceptBlock` `NewPoWValidBlock`). A block whose parent the checks could not find ran no body rule, so it is neither sent early nor read early: connect checks it. Then the same `ChainHub::accept_received_block` as a P2P `block` message: tip-extend, or hold by hash + most-work `accept_branch`. A consensus reject is a BIP22 reason string.
 
+A client that disconnects before the answer does not cancel the submit.
+
 A local store fault, including one reading the parent or tip header or a spent output, is RPC error `-25` (Core `state.IsError()`). A cancelled connect is `inconclusive`. Neither caches the block as invalid.
 
 A `time-too-new` reject is not cached, as in Core (`BLOCK_TIME_FUTURE`): once the node clock is within two hours of the block time, the same block is checked again. A `time-too-old` reject is not cached either, so a second submit still answers `time-too-old`. A block that does not extend the tip uses that same clock, including under `setmocktime`, and the same BIP22 reason as a tip block (`time-too-new`, `time-too-old`, `bad-diffbits`).

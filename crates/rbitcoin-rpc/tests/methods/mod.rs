@@ -1830,11 +1830,12 @@ fn open_regtest_hub(
     store: impl AsRef<std::path::Path>,
     params: rbitcoin_consensus::ChainParams,
 ) -> Arc<rbitcoin_net::ChainHub> {
-    Arc::new(rbitcoin_net::ChainHub::new(
+    rbitcoin_net::ChainHub::new(
         Query::open_or_create_tiny(store).unwrap(),
         params,
         rbitcoin_consensus::Milestone::NONE,
-    ))
+    )
+    .into_arc()
 }
 
 fn regtest_ctx(
@@ -8334,12 +8335,11 @@ fn submitblock_compact_relay_ordering_and_unchecked_body_guard() {
     }
 }
 
-/// The server drops the request future when the client disconnects. A
-/// submit dropped while its input reads run gives up its owner of the staged
-/// body. Another owner of the same hash keeps it.
+/// The server drops the request future when the client disconnects. The
+/// submit still connects its block and leaves no staged body behind.
 #[cfg(debug_assertions)]
 #[test]
-fn submitblock_dropped_before_its_answer_releases_its_staged_owner() {
+fn submitblock_connects_after_its_client_disconnects() {
     let (mut ctx, _dir, hub) = mature_ctx();
     let tip = hub.tip_hash().unwrap();
     let ((_asked_tx, mut asked_rx), _behind) = hb_submit_peers(&mut ctx, tip);
@@ -8381,19 +8381,22 @@ fn submitblock_dropped_before_its_answer_releases_its_staged_owner() {
         }
         assert_eq!(hb_cmpct_of(&mut asked_rx), vec![hash]);
         assert!(hub.cache.has_servable(&hash), "staged for getblocktxn");
-        // A second submit, or a P2P delivery, of the same block.
-        let other = hub.cache.stage_servable(block.clone());
         drop(call);
         go_tx.send(()).unwrap();
-        // The parked job queues the release before it ends. The second
-        // job runs after that release.
-        rbitcoin_net::off_pool(|| ()).await;
-        rbitcoin_net::off_pool(|| ()).await;
-        assert!(hub.cache.has_servable(&hash), "the other owner keeps it");
-        hub.cache.release_servable(&hash, other);
-        assert!(
-            !hub.cache.has_servable(&hash),
-            "the dropped submit gave up its owner"
+        let until = |done: &dyn Fn() -> bool, what: &'static str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        until(
+            &|| hub.tip_hash() == Some(hash),
+            "the dropped submit connects",
+        );
+        until(
+            &|| !hub.cache.has_servable(&hash),
+            "the dropped submit leaves nothing staged",
         );
     });
 }

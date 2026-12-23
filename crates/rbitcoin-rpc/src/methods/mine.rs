@@ -1640,24 +1640,32 @@ pub async fn submitblock_async(ctx: &RpcContext, params: &RpcParams) -> Result<V
     params.reject_unknown(&["hexdata", "dummy"])?;
     let hex = params.req_str(0, "hexdata")?.to_string();
     let chain = Arc::clone(&ctx.chain);
-    // The task can resume on another thread after an await.
+    let peers = Arc::clone(&ctx.peers);
+    // The hook is this thread's, and the task runs on any worker.
     let hook = take_submit_hook();
+    // Dropping this request must not lose the block.
+    let submit = rbitcoin_net::spawn_with_store_budget(submit_block(chain, peers, hex, hook));
+    rbitcoin_net::finish_join(submit.await, "submitblock")
+}
+
+async fn submit_block(
+    chain: Arc<rbitcoin_net::ChainHub>,
+    peers: Arc<rbitcoin_net::PeerHub>,
+    hex: String,
+    hook: SubmitHookCarry,
+) -> Result<Value, Value> {
     let chain_prep = std::sync::Arc::clone(&chain);
-    let peers = Some(Arc::clone(&ctx.peers));
     let (prepared, relay, hook) = rbitcoin_net::off_pool_budgeted(move || -> Result<_, Value> {
         let block = decode_block_hex(&hex)?;
         put_submit_hook(hook);
         let prep = prepare_submit(&chain_prep, block);
         // The peer pick can walk headers in the store, so it runs here.
-        let relay = match (&prep, &peers) {
-            (
-                SubmitPrep::Ready {
-                    block,
-                    body_checked: true,
-                    ..
-                },
-                Some(peers),
-            ) => rbitcoin_net::peer::hb_relay_targets(&chain_prep, peers, block, None),
+        let relay = match &prep {
+            SubmitPrep::Ready {
+                block,
+                body_checked: true,
+                ..
+            } => rbitcoin_net::peer::hb_relay_targets(&chain_prep, &peers, block, None),
             _ => None,
         };
         Ok((prep, relay, take_submit_hook()))
