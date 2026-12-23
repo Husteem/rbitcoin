@@ -623,7 +623,7 @@ pub struct NodeConfig {
     pub alert_notify: Option<String>,
     /// `--min-chain-work` (32-byte BE work). `None` = no extra densify/relay floor.
     pub minimum_chain_work: Option<[u8; 32]>,
-    /// `--mock-time` at start (`None` = wall clock).
+    /// `--mock-time` at start (`None` = wall clock). Regtest only.
     pub mock_time: Option<i64>,
     /// `--max-tip-age` seconds (`None` = 24h default on ChainHub).
     pub max_tip_age_secs: Option<u64>,
@@ -1013,6 +1013,13 @@ impl NodeConfig {
         // leftover flag from silently stopping a miner's signals.
         if self.block_version.is_some() && self.network != Network::Regtest {
             return Err(NodeError::Config("block-version is regtest only".into()));
+        }
+        // Core applies startup `-mocktime` on any chain. Here it also fixes
+        // the peer and mempool clocks, which stops peer timers and drops a
+        // ban that has not expired on wall time, and `setmocktime` cannot
+        // move it off regtest.
+        if self.mock_time.is_some() && self.network != Network::Regtest {
+            return Err(NodeError::Config("mock-time is regtest only".into()));
         }
         if self.metrics && self.listen.health.is_none() {
             return Err(NodeError::Config("--metrics needs --health-listen".into()));

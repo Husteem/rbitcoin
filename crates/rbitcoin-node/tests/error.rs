@@ -26,6 +26,10 @@ fn display_source_and_from() {
         "{fut}"
     );
     assert!(
+        format!("{fut}").contains("--mock-time on regtest"),
+        "mock-time hint must say it is regtest only: {fut}"
+    );
+    assert!(
         !format!("{fut}").contains("reindex-chainstate"),
         "operator text must not name Core -reindex-chainstate: {fut}"
     );

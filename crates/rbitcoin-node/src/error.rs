@@ -7,7 +7,7 @@ use std::path::PathBuf;
 pub use rbitcoin_consensus::{time_too_new as tip_too_far_in_future, MAX_FUTURE_BLOCK_TIME};
 
 /// Startup abort when the store tip is more than [`MAX_FUTURE_BLOCK_TIME`] ahead.
-pub const FUTURE_BLOCK_DB_MSG: &str = "Store tip time is more than two hours ahead of the node clock. Check the clock (or --mock-time). Wipe the datadir and redo IBD only if you are sure the clock is correct.";
+pub const FUTURE_BLOCK_DB_MSG: &str = "Store tip time is more than two hours ahead of the node clock. Check the clock (or --mock-time on regtest). Wipe the datadir and redo IBD only if you are sure the clock is correct.";
 
 #[derive(Debug)]
 pub enum NodeError {
