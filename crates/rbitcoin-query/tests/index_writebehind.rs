@@ -258,20 +258,13 @@ fn stage_sample_take_resets() {
     assert_eq!((b.read_ms, b.build_ms, b.commit_ms), (0, 0, 0));
 }
 
-/// Three heights: coinbase (ineligible), a same-window spend into P2TR,
-/// and a later coinbase that is also ineligible. Pooled assemble matches
-/// the serial window walk.
-#[test]
-fn per_height_jobs_match_serial_window() {
+/// A coinbase, then a spend of it into P2TR, which the tweak index reads.
+/// Returns the tip header and the coinbase's P2WPKH script.
+fn connect_p2tr_spend(q: &Query) -> (Fk, [u8; 32], Vec<u8>) {
     use bitcoin::hashes::{hash160, Hash};
     use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
     use rbitcoin_query::testutil::FixtureChain;
     use rbitcoin_store::{InputRecord, OutputRecord};
-
-    let _gate = rbitcoin_consensus::script_pool::steal_test_gate();
-    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-jobs");
-    q.set_block_filter_index(true).unwrap();
-    q.set_sptweaks_enabled(true, Height(0)).unwrap();
 
     let secp = Secp256k1::new();
     let sk = SecretKey::from_slice(&[2u8; 32]).unwrap();
@@ -321,10 +314,26 @@ fn per_height_jobs_match_serial_window() {
             )],
         )
         .unwrap();
+    (fk1, h1.hash, p2wpkh)
+}
+
+/// Three heights: coinbase (ineligible), a same-window spend into P2TR,
+/// and a later coinbase that is also ineligible. Pooled assemble matches
+/// the serial window walk.
+#[test]
+fn per_height_jobs_match_serial_window() {
+    use rbitcoin_query::testutil::FixtureChain;
+    use rbitcoin_store::{InputRecord, OutputRecord};
+
+    let _gate = rbitcoin_consensus::script_pool::steal_test_gate();
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-jobs");
+    q.set_block_filter_index(true).unwrap();
+    q.set_sptweaks_enabled(true, Height(0)).unwrap();
+    let (fk1, h1_hash, p2wpkh) = connect_p2tr_spend(&q);
 
     let mut later_txid = [0u8; 32];
     later_txid[31] = 0xee;
-    let h2 = header_rec(2, fk1, Some(h1.hash));
+    let h2 = header_rec(2, fk1, Some(h1_hash));
     q.connect_block(
         Height(2),
         &h2,
@@ -812,6 +821,76 @@ fn writebehind_registers_a_stage_for_a_wide_gap() {
     let fin = finished_index_stages();
     progress::capture_finished(false);
     assert_eq!(fin, [("blockfilter build", 0, 0, u64::from(tip) + 1)]);
+}
+
+/// A disconnect while the pruned witness read runs is a reorg: the indexes
+/// follow the chain it leaves. The same read failing on an unchanged chain is
+/// damage and ends the build.
+#[cfg(debug_assertions)]
+#[test]
+fn writebehind_replans_when_a_disconnect_lands_in_the_window_read() {
+    fn replace_tip(q: &Query) {
+        use rbitcoin_query::testutil::FixtureChain;
+        use rbitcoin_store::{InputRecord, OutputRecord};
+
+        q.disconnect_tip().unwrap();
+        let (fk, parent) = q.header_at_height(Height(0)).unwrap().unwrap();
+        let mut sibling = header_rec(1, fk, Some(parent.hash));
+        sibling.nonce += 1;
+        sibling.hash = rbitcoin_store::block_header_hash(
+            sibling.version,
+            &parent.hash,
+            &sibling.merkle_root,
+            sibling.timestamp,
+            sibling.bits,
+            sibling.nonce,
+        );
+        let coinbase = tx_apply(
+            [0x5b; 32],
+            vec![InputRecord::coinbase(u32::MAX, vec![0x01], vec![])],
+            vec![OutputRecord::unspent(1, vec![0x51])],
+        );
+        q.connect_block(Height(1), &sibling, &[coinbase]).unwrap();
+        q.release_index_writebehind(Height(1));
+    }
+    fn remove_keep_file(q: &Query) {
+        std::fs::remove_file(q.store().path().join("seqsigwit.keep/1.ssw")).unwrap();
+    }
+    let build = |hook: fn(&Query)| {
+        let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-wb-reorg-read");
+        q.set_prune_seqsigwit(true).unwrap();
+        connect_p2tr_spend(&q);
+        q.set_block_filter_index(true).unwrap();
+        q.set_sptweaks_enabled(true, Height(0)).unwrap();
+        q.clear_seqsigwit_ram_window();
+        rbitcoin_query::set_seqsigwit_spill_read_hook_for_test(Some(hook));
+        let stop = AtomicBool::new(false);
+        let built = run_writebehind(&q, &stop, || stop.store(true, Ordering::Relaxed));
+        rbitcoin_query::set_seqsigwit_spill_read_hook_for_test(None);
+        (dir, q, built)
+    };
+
+    let (_dir, q, built) = build(|q| q.disconnect_tip().unwrap());
+    built.expect("disconnected tip");
+    assert_eq!(
+        (q.filter_index_next(), q.tweak_index_next()),
+        (Some(1), Some(1))
+    );
+
+    let (_dir, q, built) = build(replace_tip);
+    built.expect("replaced tip");
+    assert_eq!(
+        (q.filter_index_next(), q.tweak_index_next()),
+        (Some(2), Some(2))
+    );
+
+    let (_dir, q, built) = build(remove_keep_file);
+    let err = built.expect_err("missing keep file");
+    assert!(err.to_string().contains("window miss"), "{err}");
+    assert_eq!(
+        (q.filter_index_next(), q.tweak_index_next()),
+        (Some(0), Some(0))
+    );
 }
 
 fn header_rec(h: u32, prev_fk: Fk, prev_hash: Option<[u8; 32]>) -> rbitcoin_store::HeaderRecord {

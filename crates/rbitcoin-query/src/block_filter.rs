@@ -772,6 +772,13 @@ impl Query {
         Some(self.index_released_through_height()?.min(tip))
     }
 
+    /// A disconnect ran after `gen` was read from `disconnect_gen`. Waits out
+    /// one still running: it holds the appender lock from start to finish.
+    pub(crate) fn disconnected_since(&self, gen: u64) -> bool {
+        let _appender = self.bf_wb.lock_appender();
+        self.disconnect_gen.load(Ordering::Acquire) != gen
+    }
+
     #[doc(hidden)]
     pub fn commit_basic_filters(
         &self,
