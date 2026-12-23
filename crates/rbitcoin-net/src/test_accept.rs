@@ -94,14 +94,7 @@ pub fn submit_tx_version_nonstandard(tx: &Transaction) -> bool {
 /// member's inputs only after checking all of them, so an input repeated
 /// inside one tx is left to that tx's `bad-txns-inputs-duplicate`.
 pub fn package_has_conflicts(txs: &[Transaction]) -> bool {
-    let mut spent = HashSet::new();
-    for tx in txs {
-        if tx.input.is_empty() || tx.input.iter().any(|i| spent.contains(&i.previous_output)) {
-            return true;
-        }
-        spent.extend(tx.input.iter().map(|i| i.previous_output));
-    }
-    false
+    ActiveMempool::package_has_conflicts(txs)
 }
 
 /// Core `reject-reason` text for a mempool reject.

@@ -65,8 +65,9 @@ pub mod testutil;
 pub use accept::{
     check_mempool_structural, check_transaction, trust_keeps_structural, AcceptError,
     AcceptFailureRecord, AcceptResult, AcceptStageUs, ActiveMempool, ChainPrevout, ChainTipCtx,
-    Coin, IncomingDelta, PackageFloorCheck, PrepareOpts, PreparedAdmit, SiblingEviction,
-    TestedMembers, UtxoProvider, DEFAULT_MAX_MEMPOOL_WEIGHT, MAX_PACKAGE_COUNT, MAX_PACKAGE_WEIGHT,
+    Coin, IncomingDelta, PackageFloorCheck, PackageMembers, PrepareOpts, PreparedAdmit,
+    SiblingEviction, TestedMembers, UtxoProvider, DEFAULT_MAX_MEMPOOL_WEIGHT, MAX_PACKAGE_COUNT,
+    MAX_PACKAGE_WEIGHT,
 };
 pub use core_dat::{CoreDatTx, CoreMempoolDat};
 pub use error::MempoolError;

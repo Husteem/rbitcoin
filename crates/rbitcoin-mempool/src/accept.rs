@@ -231,6 +231,9 @@ pub enum AcceptError {
     },
     PackageEmpty,
     PackageNotTopo,
+    /// Two package members spend one outpoint, or a member would replace or
+    /// evict another member.
+    PackageConflict,
     /// Conflicting mempool txs exist and replacement does not pay enough.
     RbfInsufficient,
     /// As [`Self::RbfInsufficient`], where the replaced set includes a TRUC
@@ -270,6 +273,7 @@ impl std::fmt::Display for AcceptError {
             }
             AcceptError::PackageEmpty => f.write_str("package empty"),
             AcceptError::PackageNotTopo => f.write_str("package not topologically ordered"),
+            AcceptError::PackageConflict => f.write_str("conflict-in-package"),
             AcceptError::RbfInsufficient => f.write_str("rbf insufficient fee"),
             AcceptError::RbfInsufficientSibling => {
                 f.write_str("rbf insufficient fee (including sibling eviction)")
@@ -298,6 +302,34 @@ impl AcceptError {
 }
 
 impl std::error::Error for AcceptError {}
+
+/// Members of one package admission. Constructing this rejects two members
+/// that spend one outpoint (or a member with no inputs), so every package
+/// admit carries one set and no member can replace or evict another.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct PackageMembers {
+    ids: BTreeSet<Txid>,
+}
+
+impl PackageMembers {
+    pub fn new(txs: &[Transaction]) -> Result<Arc<Self>, AcceptError> {
+        if ActiveMempool::package_has_conflicts(txs) {
+            return Err(AcceptError::PackageConflict);
+        }
+        Ok(Arc::new(Self {
+            ids: txs.iter().map(Transaction::compute_txid).collect(),
+        }))
+    }
+
+    pub(crate) fn contains(&self, id: &Txid) -> bool {
+        self.ids.contains(id)
+    }
+
+    pub(crate) fn intersects<'a>(&self, ids: impl IntoIterator<Item = &'a Txid>) -> bool {
+        ids.into_iter().any(|id| self.contains(id))
+    }
+}
 
 /// Side effects of a recordable accept failure (recent-invalid / compact-block extra).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -646,6 +678,10 @@ pub struct PreparedAdmit {
     pub sibling_eviction: SiblingEviction,
     /// From [`PrepareOpts::tested`]. The plan after script sees them too.
     pub tested: Option<Arc<TestedMembers>>,
+    /// The package this admit belongs to, when it is one member of a package.
+    /// [`ActiveMempool::plan_after_script`] refuses any conflict set that
+    /// would replace or evict a member in it.
+    package: Option<Arc<PackageMembers>>,
     /// Tip height of the latest structural check. The commit stores it on
     /// the graph entry, so the entry reports the tip its admit checked.
     entry_height: u32,
@@ -1510,21 +1546,44 @@ impl ActiveMempool {
         min_relay: Option<u64>,
         sibling_eviction: SiblingEviction,
     ) -> Result<AcceptResult, AcceptError> {
-        // Local `accept_tx` stays strict. The session bit is on the hub admit.
-        let waive = false;
-        let mut prep = self.prepare_admit(
+        self.accept_tx_with_package(
             tx,
             utxos,
             tip,
-            PrepareOpts {
-                fee_delta,
-                report_orphans,
-                min_relay,
-                waive,
-                sibling_eviction,
-                tested: None,
-            },
-        )?;
+            fee_delta,
+            report_orphans,
+            min_relay,
+            sibling_eviction,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accept_tx_with_package(
+        &mut self,
+        tx: &Transaction,
+        utxos: &impl UtxoProvider,
+        tip: ChainTipCtx,
+        fee_delta: i64,
+        report_orphans: bool,
+        min_relay: Option<u64>,
+        sibling_eviction: SiblingEviction,
+        package: Option<Arc<PackageMembers>>,
+    ) -> Result<AcceptResult, AcceptError> {
+        // Local `accept_tx` stays strict. The session bit is on the hub admit.
+        let waive = false;
+        let opts = PrepareOpts {
+            fee_delta,
+            report_orphans,
+            min_relay,
+            waive,
+            sibling_eviction,
+            tested: None,
+        };
+        let mut prep = match package {
+            Some(package) => self.prepare_admit_in_package(tx, utxos, tip, opts, package)?,
+            None => self.prepare_admit(tx, utxos, tip, opts)?,
+        };
         self.last_accept_stages.utxo_us = prep.utxo_us;
         let t_script = Instant::now();
         let script_res = verify_tx_scripts(tx, prep.prevouts.clone());
@@ -1635,6 +1694,26 @@ impl ActiveMempool {
         )
     }
 
+    fn prepare_admit_in_package(
+        &self,
+        tx: &Transaction,
+        utxos: &impl UtxoProvider,
+        tip: ChainTipCtx,
+        opts: PrepareOpts,
+        package: Arc<PackageMembers>,
+    ) -> Result<PreparedAdmit, AcceptError> {
+        let incoming_delta = IncomingDelta::Fixed(opts.fee_delta);
+        self.prepare_admit_with_deltas_scoped(
+            tx,
+            utxos,
+            tip,
+            opts,
+            incoming_delta,
+            &std::collections::HashMap::new(),
+            Some(package),
+        )
+    }
+
     /// [`Self::prepare_admit`] evaluated against a caller-captured priority
     /// snapshot `deltas` so incoming and conflict fees use the same map.
     pub fn prepare_admit_with_deltas(
@@ -1645,6 +1724,21 @@ impl ActiveMempool {
         opts: PrepareOpts,
         incoming_delta: IncomingDelta,
         deltas: &std::collections::HashMap<Txid, i64>,
+    ) -> Result<PreparedAdmit, AcceptError> {
+        self.prepare_admit_with_deltas_scoped(tx, utxos, tip, opts, incoming_delta, deltas, None)
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)] // package context joins prepare's existing inputs
+    pub fn prepare_admit_with_deltas_scoped(
+        &self,
+        tx: &Transaction,
+        utxos: &impl UtxoProvider,
+        tip: ChainTipCtx,
+        opts: PrepareOpts,
+        incoming_delta: IncomingDelta,
+        deltas: &std::collections::HashMap<Txid, i64>,
+        package: Option<Arc<PackageMembers>>,
     ) -> Result<PreparedAdmit, AcceptError> {
         let PrepareOpts {
             fee_delta: _,
@@ -1769,6 +1863,7 @@ impl ActiveMempool {
             min_relay,
             sibling_eviction,
             tested,
+            package,
             entry_height: tip.height,
         };
         // Core checks the cluster limits in PreChecks and runs
@@ -2075,9 +2170,12 @@ impl ActiveMempool {
         // A failed sync leaves `deaths_unsynced` set for `persist_due`.
         let _ = self.store.sync_deaths();
 
+        let trim_now = trim && prep.package.is_none();
         self.last_evicted.clear();
-        let mut evicted = match self.ensure_free_slot(trim.then_some((fee_sat, adj_weight, weight)))
-        {
+        let mut evicted = match self.ensure_free_slot(
+            trim_now.then_some((fee_sat, adj_weight, weight)),
+            prep.package.as_deref(),
+        ) {
             Ok(evicted) => evicted,
             Err(e) => {
                 self.abandon_commit(txid, began, admitted, kept_conflicts, replaced_heights);
@@ -2130,7 +2228,7 @@ impl ActiveMempool {
         self.bodies.insert(txid, Arc::clone(body));
         self.vin_aux.insert(txid, aux);
 
-        if trim {
+        if trim_now {
             match self.evict_to_budget() {
                 Ok(more) => evicted.extend(more),
                 Err(e) => {
@@ -2140,7 +2238,7 @@ impl ActiveMempool {
                 }
             }
         }
-        if trim && !self.graph.contains(&txid) {
+        if trim_now && !self.graph.contains(&txid) {
             // Only residents are reported: nobody indexed this tx.
             evicted.retain(|id| *id != txid);
             self.last_evicted = evicted;
@@ -2505,6 +2603,15 @@ impl ActiveMempool {
                 }));
             }
             let set = self.graph.conflict_set(&direct);
+            // The conflict set is everything this admit would remove. A
+            // package member may not remove another member.
+            if prep
+                .package
+                .as_ref()
+                .is_some_and(|package| package.intersects(&set))
+            {
+                return Err(AcceptError::PackageConflict);
+            }
             let (_, old_weight) = self.graph.set_fee_weight(&set);
             let direct_set: BTreeSet<_> = direct.iter().copied().collect();
             let (_, direct_weight) = self.graph.set_fee_weight(&direct_set);
@@ -2633,6 +2740,7 @@ impl ActiveMempool {
     pub fn ensure_free_slot(
         &mut self,
         trimmed: Option<(u64, u64, u64)>,
+        protected: Option<&PackageMembers>,
     ) -> Result<Vec<Txid>, AcceptError> {
         if self.store.has_free_slot() {
             return Ok(Vec::new());
@@ -2649,7 +2757,7 @@ impl ActiveMempool {
         if trimmed.is_some_and(|new| self.trim_would_drop(new)) {
             return Err(AcceptError::Policy("mempool full"));
         }
-        let gone = self.evict_worst_chunks(EvictUntil::FreeSlot)?;
+        let gone = self.evict_worst_chunks_avoiding(EvictUntil::FreeSlot, protected)?;
         if self.store.has_free_slot() {
             return Ok(gone);
         }
@@ -2682,6 +2790,14 @@ impl ActiveMempool {
 
     #[doc(hidden)]
     pub fn evict_worst_chunks(&mut self, until: EvictUntil) -> Result<Vec<Txid>, AcceptError> {
+        self.evict_worst_chunks_avoiding(until, None)
+    }
+
+    fn evict_worst_chunks_avoiding(
+        &mut self,
+        until: EvictUntil,
+        protected: Option<&PackageMembers>,
+    ) -> Result<Vec<Txid>, AcceptError> {
         let mut gone = Vec::new();
         loop {
             match until {
@@ -2695,6 +2811,14 @@ impl ActiveMempool {
                         break;
                     }
                 }
+            }
+            if protected.is_some_and(|package| {
+                self.graph
+                    .worst_chunk()
+                    .is_some_and(|(_, chunk)| chunk.txids.iter().any(|t| package.contains(t)))
+            }) {
+                self.last_evicted = gone;
+                return Err(AcceptError::Policy("mempool full"));
             }
             let n = self.evict_worst_chunk_once();
             if n.is_empty() {
@@ -2722,6 +2846,20 @@ impl ActiveMempool {
             }
         }
         gone
+    }
+
+    /// Members of one package that spend an outpoint twice, or a member with
+    /// no inputs. Core `IsConsistentPackage`; no member may be checked after
+    /// such a member.
+    pub fn package_has_conflicts(txs: &[Transaction]) -> bool {
+        let mut spent = HashSet::new();
+        for tx in txs {
+            if tx.input.is_empty() || tx.input.iter().any(|i| spent.contains(&i.previous_output)) {
+                return true;
+            }
+            spent.extend(tx.input.iter().map(|i| i.previous_output));
+        }
+        false
     }
 
     /// Count / weight / topo checks for an ancestor package (no graph lock).
@@ -2867,6 +3005,7 @@ impl ActiveMempool {
         tip: ChainTipCtx,
     ) -> Result<Vec<AcceptResult>, AcceptError> {
         Self::check_package_shape(txs)?;
+        let package = PackageMembers::new(txs)?;
 
         self.last_accept_stages = AcceptStageUs::default();
         let member_eviction = SiblingEviction::for_package(txs.len());
@@ -2886,8 +3025,18 @@ impl ActiveMempool {
         // this walk cannot admit a later member and then roll it back as a
         // duplicate.
         for tx in txs {
-            // accept_tx_with (not top-level accept_tx) so stages are not reset per member.
-            match self.accept_tx_with(tx, utxos, tip, 0, true, member_min, member_eviction) {
+            // accept_tx_with_package (not top-level accept_tx) so stages are
+            // not reset per member.
+            match self.accept_tx_with_package(
+                tx,
+                utxos,
+                tip,
+                0,
+                true,
+                member_min,
+                member_eviction,
+                Some(Arc::clone(&package)),
+            ) {
                 Ok(r) => accepted.push(r),
                 Err(e) => {
                     self.restore_undone(utxos, tip);
@@ -2895,6 +3044,14 @@ impl ActiveMempool {
                     return Err(e);
                 }
             }
+        }
+        if let Err(e) = self.evict_to_budget() {
+            self.rollback_accepted_package(&accepted, utxos, tip);
+            return Err(e);
+        }
+        if accepted.iter().any(|r| !self.graph.contains(&r.txid)) {
+            self.rollback_accepted_package(&accepted, utxos, tip);
+            return Err(AcceptError::Policy("mempool full"));
         }
         let ids: Vec<Txid> = accepted.iter().map(|r| r.txid).collect();
         for id in ids {

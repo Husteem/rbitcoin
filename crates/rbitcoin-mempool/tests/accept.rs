@@ -896,6 +896,84 @@ fn zero_value_anchor_enters_with_the_child_that_spends_it() {
     );
 }
 
+fn package_live_set(mp: &ActiveMempool) -> BTreeSet<Txid> {
+    mp.graph.iter().map(|(id, _)| *id).collect()
+}
+
+/// A package cannot contain two members spending one outpoint. Before, the
+/// first was admitted, the second replaced it, and a failed package rolled
+/// the member back.
+#[test]
+fn package_rejects_members_that_conflict_with_each_other() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let first = spend_tx(ops[0], 99_000);
+    let second = spend_tx(ops[0], 50_000);
+    let err = mp
+        .accept_package(&[first.clone(), second.clone()], &utxos, TIP_OK)
+        .expect_err("conflicting package members");
+    assert_eq!(err.to_string(), "conflict-in-package");
+    assert!(
+        package_live_set(&mp).is_empty(),
+        "{:?}",
+        package_live_set(&mp)
+    );
+}
+
+/// A package member cannot evict an earlier member as its TRUC sibling.
+#[test]
+fn package_member_cannot_evict_its_truc_sibling_member() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[500_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let parent = ver_tx(&[ops[0]], 3, vec![pay(200_000), pay(200_000)]);
+    mp.accept_tx(&parent, &utxos, TIP_OK).unwrap();
+    let first = ver_tx(&[out_of(&parent, 0)], 3, vec![pay(190_000)]);
+    let second = ver_tx(&[out_of(&parent, 1)], 3, vec![pay(150_000)]);
+    let err = mp
+        .accept_package(&[first.clone(), second.clone()], &utxos, TIP_OK)
+        .expect_err("sibling member eviction");
+    assert_eq!(err.to_string(), "conflict-in-package");
+    assert_eq!(
+        package_live_set(&mp),
+        BTreeSet::from([parent.compute_txid()])
+    );
+}
+
+/// A later member that replaces a pool parent also evicts that parent's
+/// descendants. One of those descendants is an earlier package member, so
+/// the later member is refused and rollback restores the replaced pool tx.
+#[test]
+fn package_member_cannot_replace_a_parent_of_an_earlier_member() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let parent = spend_tx(ops[0], 90_000);
+    mp.accept_tx(&parent, &utxos, TIP_OK).unwrap();
+    let child = spend_tx(out_of(&parent, 0), 89_000);
+    mp.accept_tx(&child, &utxos, TIP_OK).unwrap();
+    let replace_child = spend_tx(out_of(&parent, 0), 50_000);
+    let replace_parent = spend_tx(ops[0], 30_000);
+    let unpaid = spend_tx(ops[1], 100_000);
+    let err = mp
+        .accept_package(
+            &[
+                replace_child.clone(),
+                replace_parent.clone(),
+                unpaid.clone(),
+            ],
+            &utxos,
+            TIP_OK,
+        )
+        .expect_err("descendant member eviction");
+    assert_eq!(err.to_string(), "conflict-in-package");
+    assert_eq!(
+        package_live_set(&mp),
+        BTreeSet::from([parent.compute_txid(), child.compute_txid()])
+    );
+}
+
 /// `n` bare `OP_CHECKMULTISIG` outputs: legacy cost `n × 20 × 4`.
 fn multisig_outputs_tx(op: OutPoint, n: usize) -> Transaction {
     let mut tx = spend_tx(op, 1);

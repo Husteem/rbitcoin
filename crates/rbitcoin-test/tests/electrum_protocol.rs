@@ -1906,6 +1906,58 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         mp.is_local_origin(&pkg.compute_txid()),
         "broadcast_package is a local submit"
     );
+    let pkg_out = bitcoin::OutPoint::new(pkg.compute_txid(), 0);
+    let child = |value| {
+        rbitcoin_consensus::testutil::tx_v2(
+            vec![rbitcoin_consensus::testutil::tx_in_out_rbf(pkg_out)],
+            vec![rbitcoin_consensus::testutil::op_true_out(value)],
+        )
+    };
+    let pkg_value = pkg.output[0].value.to_sat();
+    let first_child = child(pkg_value - 200);
+    let second_child = child(pkg_value - 300);
+    let conflict = rpc(
+        &mut stream,
+        64,
+        "blockchain.transaction.broadcast_package",
+        json!([[
+            bitcoin::consensus::encode::serialize_hex(&first_child),
+            bitcoin::consensus::encode::serialize_hex(&second_child),
+        ]]),
+    )
+    .await;
+    assert_eq!(
+        conflict["result"],
+        json!({
+            "success": false,
+            "errors": [
+                {"txid": first_child.compute_txid().to_string(), "error": "conflict-in-package"},
+                {"txid": second_child.compute_txid().to_string(), "error": "conflict-in-package"},
+            ],
+        }),
+        "conflicting package names every member and admits none: {conflict}"
+    );
+    assert!(mp.contains(&pkg.compute_txid()));
+    assert!(!mp.contains(&first_child.compute_txid()));
+    assert!(!mp.contains(&second_child.compute_txid()));
+    let conflict_verbose = rpc(
+        &mut stream,
+        65,
+        "blockchain.transaction.broadcast_package",
+        json!([
+            [
+                bitcoin::consensus::encode::serialize_hex(&first_child),
+                bitcoin::consensus::encode::serialize_hex(&second_child),
+            ],
+            true,
+        ]),
+    )
+    .await;
+    assert_eq!(conflict_verbose["error"]["code"], 2, "{conflict_verbose}");
+    assert_eq!(
+        conflict_verbose["error"]["message"], "conflict-in-package",
+        "{conflict_verbose}"
+    );
     let mut pkg_bad_version = pkg.clone();
     pkg_bad_version.version = TxVersion::non_standard(4);
     let bad_version_hex = bitcoin::consensus::encode::serialize_hex(&pkg_bad_version);
