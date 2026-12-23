@@ -1,6 +1,7 @@
 //! Shared HTTP/1 serving, unix socket binding, and reply byte budgeting for
-//! `rbitcoin-rpc`, `rbitcoin-esplora`, and the health listener. No other file
-//! names hyper; `deny.toml` keeps it that way.
+//! `rbitcoin-rpc`, `rbitcoin-esplora`, and the health listener. Only this file
+//! names hyper. `deny.toml` bans a direct dependency from other
+//! workspace crates.
 
 use axum::body::Bytes;
 use axum::extract::Request;

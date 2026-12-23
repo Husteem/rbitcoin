@@ -15,6 +15,9 @@ const IDLE: Duration = Duration::from_secs(30);
 const BODY_WAIT: Duration = Duration::from_secs(10);
 const PIPE: usize = 64 * 1024;
 const BODY_MAX: usize = 1 << 20;
+/// Three recipe bytes can become 2 KiB on the wire, sent a byte at a time.
+/// This keeps one fuzz input far below the run timeout.
+const RECIPE_REQUESTS: usize = 32;
 
 /// One request as the handler saw it. `body` is `None` when the body broke or
 /// never ended.
@@ -113,12 +116,19 @@ pub fn check_split(input: &[u8], cuts: &[u8]) -> Exchange {
 
 /// Turn `recipe` into well-formed pipelined requests: three bytes each choose
 /// the framing, the body length, and the chunk size. A body holds bytes that
-/// look like another request.
+/// look like another request. Requests past
+/// [`RECIPE_REQUESTS`] are ignored.
 fn well_formed(recipe: &[u8]) -> (Vec<Seen>, Vec<u8>) {
     const FILL: &[u8] = b"\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\n\r\n";
     let mut sent = Vec::new();
     let mut wire = Vec::new();
-    for (i, r) in recipe.as_chunks::<3>().0.iter().enumerate() {
+    for (i, r) in recipe
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .take(RECIPE_REQUESTS)
+        .enumerate()
+    {
         let body: Vec<u8> = FILL.iter().copied().cycle().take(r[1].into()).collect();
         let target = format!("/{i}");
         let (method, body) = match r[0] % 3 {

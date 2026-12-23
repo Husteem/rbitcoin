@@ -36,7 +36,8 @@ multiple-versions = "deny"
 # The tree has no `version = "*"`. Leave this allow until that diagnostic changes.
 wildcards = "allow"
 # `rbitcoin_rpc::http::serve_http1_connection` is the one place that names
-# hyper. axum pulls both crates through its default features.
+# hyper. This bans a direct dependency from any other workspace crate. axum
+# pulls both crates through its default features.
 deny = [
     { name = "hyper", wrappers = ["axum", "hyper-util", "rbitcoin-rpc"] },
     { name = "hyper-util", wrappers = ["axum", "rbitcoin-rpc"] },

@@ -378,10 +378,10 @@ async fn health_client_that_never_reads_is_closed() {
     {
         sent.expect("closed before the write deadline");
     }
+    // A paused clock jumps to the next timer whenever both sides are idle. The
+    // write deadline comes first if the listener has one.
     tokio::time::pause();
-    tokio::time::advance(REQUEST_TIMEOUT * 2).await;
-    tokio::time::resume();
-    let closed = tokio::time::timeout(Duration::from_secs(2), async {
+    let closed = tokio::time::timeout(REQUEST_TIMEOUT * 4, async {
         while client.write_all(&probes).await.is_ok() {}
     })
     .await;

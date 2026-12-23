@@ -273,6 +273,8 @@ if [[ "$BIN" == "addrv2_wire" || "$BIN" == "inv_getdata_wire" || "$BIN" == "elec
     # First byte: even is raw bytes, odd is a recipe for well-formed requests.
     if [[ ! -e "fuzz/corpus/$BIN/raw" ]]; then
       printf '\0\0\0POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1;x=y\r\na\r\n0\r\n\r\nGET /next HTTP/1.1\r\n\r\n' >"fuzz/corpus/$BIN/raw"
+    fi
+    if [[ ! -e "fuzz/corpus/$BIN/recipe" ]]; then
       printf '\1\3\0\0\0\0\1\310\0\2\310\6\302\50\377' >"fuzz/corpus/$BIN/recipe"
     fi
   elif [[ "$BIN" == "asmap" ]]; then

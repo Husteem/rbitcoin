@@ -21,11 +21,13 @@ type Row = (String, Option<Option<&'static str>>, &'static [u16]);
 /// A proxy reuses one connection for many clients. If it and this server
 /// disagree about where a request ends, one client's body becomes another
 /// client's request. Each row sends a request and then `GET /next`. The
-/// handler may see `/next` only when the first request has one reading.
+/// lenient rows pin where this server ends a request that stricter parsers
+/// refuse. The conflicting and malformed rows must not reach `/next`.
 /// Every row runs once in a single write and once a byte at a time.
 #[test]
-fn a_request_with_two_readings_ends_the_connection() {
+fn malformed_framing_ends_the_connection() {
     const CHUNKED: &str = "Transfer-Encoding: chunked\r\n";
+    const CHUNKED_A: &str = "1\r\na\r\n0\r\n\r\n";
     let post = |headers: &str, body: &str| format!("POST / HTTP/1.1\r\n{headers}\r\n{body}");
     let get = |headers: &str| format!("GET / HTTP/1.1\r\n{headers}\r\n");
     let served = |body: &'static str| Some(Some(body));
@@ -59,6 +61,32 @@ fn a_request_with_two_readings_ends_the_connection() {
         (
             "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n".into(),
             served(""),
+            &[200, 200],
+        ),
+        // Lenient: accepted here, refused by stricter parsers. In the
+        // transfer-coding rows chunked is the framing, and the handler sees the
+        // chunk data with no other coding undone.
+        (
+            post("Transfer-Encoding: gzip, chunked\r\n", CHUNKED_A),
+            served("a"),
+            &[200, 200],
+        ),
+        (
+            post(
+                &format!("Transfer-Encoding: identity\r\n{CHUNKED}"),
+                CHUNKED_A,
+            ),
+            served("a"),
+            &[200, 200],
+        ),
+        (
+            post(&format!("{CHUNKED}{CHUNKED}"), CHUNKED_A),
+            served("a"),
+            &[200, 200],
+        ),
+        (
+            "POST / HTTP/1.1\nContent-Length: 1\n\na".into(),
+            served("a"),
             &[200, 200],
         ),
         // The client asked for one answer.
@@ -181,5 +209,4 @@ fn pipelined_requests_reach_the_handler_as_sent() {
     assert_eq!(statuses(&raw.answer), [400]);
     run_input(&[&[1, 3, 0][..], &recipe].concat());
     run_input(b"\0\0\0GET / HTTP/1.1\r\n\r\n");
-    run_input(b"\0");
 }

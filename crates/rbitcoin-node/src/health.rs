@@ -33,8 +33,8 @@ use tower_http::timeout::TimeoutLayer;
 #[doc(hidden)]
 pub const READYZ_IN_FLIGHT: usize = 4;
 /// Per-request wall. Probe timeouts are usually 1s. Also the header read
-/// deadline for a connection that sends nothing, and the write deadline for
-/// one that stops reading its answers.
+/// deadline for a connection that sends nothing, and the write timeout under
+/// the [`DEFAULT_MIN_DRAIN_RATE`] rule for one that reads its answers slowly.
 #[doc(hidden)]
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Accepted health connections. Not a knob. Idle TCP is closed at
