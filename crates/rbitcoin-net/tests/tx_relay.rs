@@ -4535,6 +4535,45 @@ fn failed_package_leaves_its_parked_child_parked() {
     );
 }
 
+/// Package admission is all-or-nothing: conflicting or mutually evicting
+/// members leave the pool unchanged and name `conflict-in-package`.
+#[test]
+fn package_member_conflicts_leave_mempool_unchanged() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_dir, hub) = open_relay_hub(q);
+    let spend_value =
+        |op: OutPoint, value: u64| tx_v2(vec![tx_in_out_rbf(op)], vec![op_true_out(value)]);
+    let live = || -> BTreeSet<Txid> {
+        let (ids, _) = hub.live_txids_and_sequence();
+        ids.into_iter().collect()
+    };
+
+    // Two members spend one outpoint.
+    let op0 = OutPoint::new(cbs[0], 0);
+    let first = spend_value(op0, 4_999_000_000);
+    let second = spend_value(op0, 4_998_000_000);
+    let err = block_on_test(hub.accept_package_async(vec![first, second]))
+        .expect_err("conflicting package members")
+        .error;
+    assert_eq!(err.to_string(), "conflict-in-package");
+    assert!(live().is_empty(), "{:?}", live());
+
+    // A later member replaces a pool parent and its earlier package-member child.
+    let parent = spend_value(op0, 4_999_900_000);
+    hub.admit(&parent).expect("parent");
+    let child = spend_value(OutPoint::new(parent.compute_txid(), 0), 4_999_800_000);
+    hub.admit(&child).expect("child");
+    let replace_child = spend_value(OutPoint::new(parent.compute_txid(), 0), 4_999_000_000);
+    let replace_parent = spend_value(op0, 4_998_000_000);
+    let unpaid = spend_value(OutPoint::new(cbs[1], 0), 5_000_000_000);
+    let before = live();
+    let err = block_on_test(hub.accept_package_async(vec![replace_child, replace_parent, unpaid]))
+        .expect_err("member eviction")
+        .error;
+    assert_eq!(err.to_string(), "conflict-in-package");
+    assert_eq!(live(), before);
+}
+
 /// Coinbases at heights `1..=n`, each with 100 confirmations.
 ///
 /// `n == 3` and `n == 12` return the process pad. Callers that connect

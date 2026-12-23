@@ -18,8 +18,8 @@ use rbitcoin_mempool::{
     fee_at_target_sat_kvb, fine_candidate_rates, flow_for_depth, frontier_feerate_from_chunks,
     hold_defined_then_monotone, min_rate_for_capacity, percentile_sat, published_depth_rate,
     weight_above_from_chunks, AcceptError, AcceptResult, ActiveMempool, ChainPrevout, ChainTipCtx,
-    Chunk, Coin, FeeFlowMeter, PrepareOpts, Removal, RemovalReason, SelectBudget, Selected,
-    StockAbove, UtxoProvider, BLOCK_WEIGHT_WU, MAX_PACKAGE_COUNT,
+    Chunk, Coin, FeeFlowMeter, PackageMembers, PrepareOpts, Removal, RemovalReason, SelectBudget,
+    Selected, StockAbove, UtxoProvider, BLOCK_WEIGHT_WU, MAX_PACKAGE_COUNT,
 };
 use rbitcoin_primitives::{Fk, Height};
 use rbitcoin_query::{ConnectedOutputs, Query};
@@ -4134,12 +4134,26 @@ impl MempoolHub {
         stages: &mut rbitcoin_mempool::AcceptStageUs,
         lock_us: &mut u64,
     ) -> Result<rbitcoin_mempool::PreparedAdmit, AcceptError> {
+        self.prepare_admit_only_scoped(tx, utxo, spec, tested, None, stages, lock_us)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_admit_only_scoped(
+        &self,
+        tx: &Transaction,
+        utxo: &impl rbitcoin_mempool::UtxoProvider,
+        spec: AdmitSpec,
+        tested: Option<Arc<rbitcoin_mempool::TestedMembers>>,
+        package: Option<Arc<PackageMembers>>,
+        stages: &mut rbitcoin_mempool::AcceptStageUs,
+        lock_us: &mut u64,
+    ) -> Result<rbitcoin_mempool::PreparedAdmit, AcceptError> {
         let tip = self.chain_tip_ctx();
         let deltas = self.snapshot_fee_deltas();
         let t_prep = Instant::now();
         let prep = {
             let g = self.lock_read();
-            g.prepare_admit_with_deltas(
+            g.prepare_admit_with_deltas_scoped(
                 tx,
                 utxo,
                 tip,
@@ -4153,6 +4167,7 @@ impl MempoolHub {
                 },
                 spec.fee_delta,
                 &deltas,
+                package,
             )
         };
         if spec.time_prepare_lock {
@@ -5515,6 +5530,20 @@ impl MempoolHub {
         stages: &mut rbitcoin_mempool::AcceptStageUs,
         lock_us: &mut u64,
     ) -> Result<rbitcoin_mempool::PreparedAdmit, AcceptError> {
+        self.stage_scripts_scoped(tx, spec, tested, None, stages, lock_us)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_scripts_scoped(
+        self: &Arc<Self>,
+        tx: &Transaction,
+        spec: AdmitSpec,
+        tested: Option<Arc<rbitcoin_mempool::TestedMembers>>,
+        package: Option<Arc<PackageMembers>>,
+        stages: &mut rbitcoin_mempool::AcceptStageUs,
+        lock_us: &mut u64,
+    ) -> Result<rbitcoin_mempool::PreparedAdmit, AcceptError> {
         let hub = Arc::clone(self);
         let tx_p = tx.clone();
         let stages_in = *stages;
@@ -5523,8 +5552,15 @@ impl MempoolHub {
             let utxo = hub.utxo_provider();
             let mut stages = stages_in;
             let mut lock_us = lock_in;
-            let prep =
-                hub.prepare_admit_only(&tx_p, &utxo, spec, tested, &mut stages, &mut lock_us);
+            let prep = hub.prepare_admit_only_scoped(
+                &tx_p,
+                &utxo,
+                spec,
+                tested,
+                package,
+                &mut stages,
+                &mut lock_us,
+            );
             (prep, stages, lock_us)
         })
         .await;
@@ -6083,8 +6119,9 @@ impl MempoolHub {
     ) -> Result<Vec<AcceptResult>, PackageReject> {
         let hub = Arc::clone(self);
         let txs_shape = txs.clone();
-        let member_min = crate::reactor::off_pool_budgeted(move || {
+        let (member_min, package) = crate::reactor::off_pool_budgeted(move || {
             Self::check_package_shape(&txs_shape)?;
+            let package = PackageMembers::new(&txs_shape)?;
             let utxo = hub.utxo_provider();
             let sat_kvb = hub.min_relay_sat_kvb();
             let g = hub.lock_read();
@@ -6094,7 +6131,7 @@ impl MempoolHub {
             } else {
                 None
             };
-            Ok::<_, AcceptError>(member_min)
+            Ok::<_, AcceptError>((member_min, package))
         })
         .await
         .map_err(PackageReject::whole)?;
@@ -6114,7 +6151,14 @@ impl MempoolHub {
                 sibling_eviction: rbitcoin_mempool::SiblingEviction::for_package(txs.len()),
             };
             let prep = match self
-                .stage_scripts(tx, spec, None, &mut stages, &mut lock_us)
+                .stage_scripts_scoped(
+                    tx,
+                    spec,
+                    None,
+                    Some(Arc::clone(&package)),
+                    &mut stages,
+                    &mut lock_us,
+                )
                 .await
             {
                 Ok(p) => p,
