@@ -52,13 +52,20 @@ pub fn verify_tx_scripts_detached(
 }
 
 /// Mempool admit. Constant scriptCode and the legacy sighash byte cap.
-/// Block connect keeps [`ScriptVerifyFlags::consensus_at`].
+/// `hashstone` enables the P2MR and leaf version 0xc2 drafts where the
+/// network gives them a height. Block connect keeps
+/// [`ScriptVerifyFlags::consensus_at`].
 pub fn verify_tx_scripts_unconfirmed(
     prevouts: Vec<bitcoin::TxOut>,
     tx: bitcoin::Transaction,
+    hashstone: bool,
 ) -> Result<(), ConsensusError> {
     script_pool::run_detached_join(move || {
-        verify_scripts_with_flags(prevouts, tx, crate::block::ScriptVerifyFlags::unconfirmed())
+        verify_scripts_with_flags(
+            prevouts,
+            tx,
+            crate::block::ScriptVerifyFlags::unconfirmed(hashstone),
+        )
     })
     .unwrap_or(Err(ConsensusError::BadBlock("script worker disconnected")))
 }
@@ -67,9 +74,14 @@ pub fn verify_tx_scripts_unconfirmed(
 pub async fn verify_tx_scripts_unconfirmed_cpu(
     prevouts: Vec<bitcoin::TxOut>,
     tx: bitcoin::Transaction,
+    hashstone: bool,
 ) -> Result<(), ConsensusError> {
     script_pool::run_cpu(move || {
-        verify_scripts_with_flags(prevouts, tx, crate::block::ScriptVerifyFlags::unconfirmed())
+        verify_scripts_with_flags(
+            prevouts,
+            tx,
+            crate::block::ScriptVerifyFlags::unconfirmed(hashstone),
+        )
     })
     .await
     .unwrap_or(Err(ConsensusError::BadBlock("script worker disconnected")))

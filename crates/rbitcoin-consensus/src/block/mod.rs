@@ -985,14 +985,15 @@ impl ScriptVerifyFlags {
     /// a new sighash per signature. The interpreter also counts legacy sighash
     /// bytes only while this flag is on.
     ///
-    /// The P2MR and leaf version 0xc2 drafts are on for every network.
-    /// Unknown witness versions and unknown leaf versions are admitted anyway, so this only tightens what the mempool takes; where
-    /// blocks enforce the drafts (regtest, or a `name@H` overlay), it must.
-    pub const fn unconfirmed() -> Self {
+    /// The P2MR and leaf version 0xc2 drafts are on when `hashstone` is true.
+    /// Callers enable them where the network gives hashstone a height
+    /// (regtest, or a `hashstone@H` overlay). Without it, unknown witness
+    /// versions and unknown leaf versions stay anyone-can-spend.
+    pub const fn unconfirmed(hashstone: bool) -> Self {
         let mut flags = Self::buried(true, true, true, true, true);
         flags.const_scriptcode = true;
-        flags.p2mr_active = true;
-        flags.tapscript_c2_active = true;
+        flags.p2mr_active = hashstone;
+        flags.tapscript_c2_active = hashstone;
         flags
     }
 

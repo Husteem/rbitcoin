@@ -2013,11 +2013,13 @@ impl ChainHub {
             .unwrap_or(rbitcoin_consensus::policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB)
     }
 
-    /// Attach mempool once (same Query Arc as this hub).
+    /// Attach mempool once (same Query Arc as this hub), setting the
+    /// hashstone draft policy from this chain's parameters.
     pub fn attach_mempool(
         &self,
         mp: Arc<crate::tx_relay::MempoolHub>,
     ) -> Result<(), Arc<crate::tx_relay::MempoolHub>> {
+        mp.set_hashstone_drafts(self.params.hashstone_height() != u32::MAX);
         self.mempool.set(mp)
     }
 

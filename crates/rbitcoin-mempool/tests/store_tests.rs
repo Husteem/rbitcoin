@@ -333,7 +333,7 @@ fn schema_v1_unknown_bad_legacy_ranges_and_stale_header_restamp() {
     let (fee, weight) = (123u64, 400u64);
     {
         let mut meta = [0u8; META_LEN];
-        write_meta_bytes(&mut meta, 0, 4, 1);
+        write_meta_bytes(&mut meta, 0, 4, 1, 0);
         meta[4..6].copy_from_slice(&1u16.to_le_bytes());
         fs::write(dir.join("meta"), meta).unwrap();
         let mut slots = vec![0u8; SLOTS_HEADER + 4 * SLOT_REC];
@@ -400,7 +400,7 @@ fn schema_v1_unknown_bad_legacy_ranges_and_stale_header_restamp() {
     let dir = tmp_dir();
     let next = MEM_SCHEMA + 1;
     let mut meta = [0u8; META_LEN];
-    write_meta_bytes(&mut meta, 0, 4, 0);
+    write_meta_bytes(&mut meta, 0, 4, 0, 0);
     meta[4..6].copy_from_slice(&next.to_le_bytes());
     fs::write(dir.join("meta"), meta).unwrap();
     let mut slots = vec![0u8; SLOTS_HEADER + 4 * SLOT_REC];
@@ -1056,7 +1056,7 @@ fn full_live_table_grows_not_corrupt() {
     let tiny = 4u32;
     {
         let mut meta = [0u8; META_LEN];
-        write_meta_bytes(&mut meta, 0, tiny, 0);
+        write_meta_bytes(&mut meta, 0, tiny, 0, 0);
         fs::write(dir.join("meta"), meta).unwrap();
         let mut slots = vec![0u8; SLOTS_HEADER + (tiny as usize) * SLOT_REC];
         slots[0..4].copy_from_slice(&MEM_MAGIC);
@@ -1107,12 +1107,12 @@ fn open_or_init_meta_reads_written_fields_and_rejects_bad_files() {
     let dir = tmp_dir();
     let path = dir.join("meta");
     let mut buf = [0u8; META_LEN];
-    write_meta_bytes(&mut buf, 17, 8, 3);
+    write_meta_bytes(&mut buf, 17, 8, 3, 1);
     fs::write(&path, buf).unwrap();
-    let (_, gen, cap, live, schema) = open_or_init_meta(&path).unwrap();
-    assert_eq!((gen, cap, live, schema), (17, 8, 3, MEM_SCHEMA));
+    let (_, gen, cap, live, schema, flags) = open_or_init_meta(&path).unwrap();
+    assert_eq!((gen, cap, live, schema, flags), (17, 8, 3, MEM_SCHEMA, 1));
     for bad_cap in [0u32, MAX_SLOT_CAP + 1] {
-        write_meta_bytes(&mut buf, 1, bad_cap, 0);
+        write_meta_bytes(&mut buf, 1, bad_cap, 0, 0);
         fs::write(&path, buf).unwrap();
         assert!(
             matches!(open_or_init_meta(&path), Err(MempoolError::Corrupt(m)) if m.contains("slot_cap range"))
@@ -1130,10 +1130,10 @@ fn open_or_init_meta_reads_written_fields_and_rejects_bad_files() {
         open_or_init_meta(&path),
         Err(MempoolError::Io { .. })
     ));
-    let (_, gen, cap, live, schema) = open_or_init_meta(&dir.join("missing-meta")).unwrap();
+    let (_, gen, cap, live, schema, flags) = open_or_init_meta(&dir.join("missing-meta")).unwrap();
     assert_eq!(
-        (gen, cap, live, schema),
-        (0, DEFAULT_SLOT_CAP, 0, MEM_SCHEMA)
+        (gen, cap, live, schema, flags),
+        (0, DEFAULT_SLOT_CAP, 0, MEM_SCHEMA, 0)
     );
 }
 

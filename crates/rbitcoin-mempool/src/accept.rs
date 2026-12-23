@@ -13,7 +13,7 @@ use bitcoin::{OutPoint, Transaction, TxOut, Txid, Wtxid};
 use rbitcoin_consensus::policy::{self, PolicyResult};
 use rbitcoin_primitives::{bytes, Fk};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -611,11 +611,15 @@ pub fn first_missing_outpoint(
 /// confirm) so the caller stack — peer session or tokio — never runs the
 /// interpreter.
 #[doc(hidden)]
-pub fn verify_tx_scripts(tx: &Transaction, prevouts: Vec<TxOut>) -> Result<(), AcceptError> {
+pub fn verify_tx_scripts(
+    tx: &Transaction,
+    prevouts: Vec<TxOut>,
+    hashstone_drafts: bool,
+) -> Result<(), AcceptError> {
     if prevouts.len() != tx.input.len() {
         return Err(AcceptError::Script("prevout count mismatch".into()));
     }
-    rbitcoin_consensus::verify_tx_scripts_unconfirmed(prevouts, tx.clone())
+    rbitcoin_consensus::verify_tx_scripts_unconfirmed(prevouts, tx.clone(), hashstone_drafts)
         .map_err(|e| AcceptError::Script(e.to_string()))
 }
 
@@ -966,6 +970,10 @@ pub struct ActiveMempool {
     pub trust_kept: HashSet<Txid>,
     /// The chain enforces BIP 54 ([`Self::set_enforce_bip54`]).
     pub enforce_bip54: bool,
+    /// The network gives hashstone a height.
+    pub hashstone_drafts: Arc<AtomicBool>,
+    /// Sidecar has entries admitted with hashstone drafts off.
+    pub hashstone_unchecked: Arc<AtomicBool>,
     /// Live members an admit committed and may still take back, with the
     /// admits that hold each one. See [`Self::is_tentative`].
     tentative: std::collections::HashMap<Txid, Vec<u64>>,
@@ -1164,6 +1172,8 @@ impl ActiveMempool {
         let loaded = store.load_live_txs()?;
         let ingested = Self::ingest_loaded(loaded, |_| (0, 0), TxGraph::new());
         store.set_live_count(ingested.graph.len() as u32);
+        let hashstone_drafts = Arc::new(AtomicBool::new(true));
+        let hashstone_unchecked = Arc::new(AtomicBool::new(store.drafts_unchecked));
         Ok(Self {
             store,
             graph: ingested.graph,
@@ -1186,6 +1196,8 @@ impl ActiveMempool {
             loaded_accept: ingested.accept_secs,
             trust_kept: ingested.trust_kept,
             enforce_bip54: false,
+            hashstone_drafts,
+            hashstone_unchecked,
             tentative: std::collections::HashMap::new(),
             sequence: PoolSequence::default(),
             compact_stats: CompactStats::default(),
@@ -1610,7 +1622,11 @@ impl ActiveMempool {
         };
         self.last_accept_stages.utxo_us = prep.utxo_us;
         let t_script = Instant::now();
-        let script_res = verify_tx_scripts(tx, prep.prevouts.clone());
+        let script_res = verify_tx_scripts(
+            tx,
+            prep.prevouts.clone(),
+            self.hashstone_drafts.load(Ordering::Acquire),
+        );
         self.last_accept_stages.script_us = self
             .last_accept_stages
             .script_us
@@ -2314,6 +2330,10 @@ impl ActiveMempool {
         // out, that replaced nothing.
         self.sequence.note_returned(txid);
 
+        if !self.hashstone_drafts.load(Ordering::Acquire) {
+            self.store.drafts_unchecked = true;
+            self.hashstone_unchecked.store(true, Ordering::Release);
+        }
         Ok(AcceptResult {
             txid,
             fee_sat,
@@ -3337,7 +3357,11 @@ impl ActiveMempool {
         prep.keep_mark = waive;
         prep.keep_accept_secs = accept_secs;
         prep.restoring = true;
-        if let Err(e) = verify_tx_scripts(tx, prep.prevouts.clone()) {
+        if let Err(e) = verify_tx_scripts(
+            tx,
+            prep.prevouts.clone(),
+            self.hashstone_drafts.load(Ordering::Acquire),
+        ) {
             match trust_script_reason(waive, &e) {
                 Some(reason) => push_trust_warn(&mut prep.trust_warn, reason),
                 None => return Err(e),
@@ -3505,6 +3529,37 @@ impl ActiveMempool {
             let _ = self.store.persist_if_dirty();
         }
         Ok(n)
+    }
+
+    /// Drop every live entry after entries admitted without hashstone
+    /// drafts were found on disk, and clear the sidecar flag. The in-memory
+    /// pool clears even if the sidecar flush fails, so this run never uses
+    /// the unchecked entries.
+    pub fn drop_unchecked_pool(&mut self) -> Result<(), MempoolError> {
+        let flushed = (|| {
+            self.store.drafts_unchecked = false;
+            let n = self.store.abandon_live()?;
+            if n == 0 {
+                self.store.flush()?;
+            }
+            Ok(())
+        })();
+        self.graph = self.graph.empty_like();
+        self.bodies.clear();
+        self.vin_aux.clear();
+        self.orphanage = Orphanage::new();
+        self.last_accept_stages = AcceptStageUs::default();
+        self.recent_invalid.clear();
+        self.extra_compact.clear();
+        self.extra_compact_bytes = 0;
+        self.last_evicted.clear();
+        self.undone_replacements.clear();
+        self.undone_accept_secs.clear();
+        self.kept_heights.clear();
+        self.loaded_accept.clear();
+        self.trust_kept.clear();
+        self.hashstone_unchecked.store(false, Ordering::Release);
+        flushed
     }
 
     /// `pwrite` DEAD for each live id. Does not sync.

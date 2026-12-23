@@ -240,10 +240,11 @@ fn pq_script_assets_match_core() {
     assert!(outcome.ran > outcome.rejected, "no valid entry ran");
 }
 
-/// The mempool applies the drafts on every network: rbitcoin relays unknown
-/// witness versions and leaf versions, so enforcing them only tightens what
-/// it admits, and on regtest, where blocks enforce them, it must. Each
-/// entry with its deployments active gets the same answer there.
+/// Where hashstone has a height, the mempool applies the drafts at every
+/// height: rbitcoin relays unknown witness versions and leaf versions, so
+/// enforcing them only tightens what it admits, and on regtest, where blocks
+/// enforce them, it must. Each entry with its deployments active gets the
+/// same answer there.
 #[test]
 fn pq_script_assets_unconfirmed_flags_enforce_the_drafts() {
     let outcome = run_entries(|names, requires| {
@@ -251,9 +252,14 @@ fn pq_script_assets_unconfirmed_flags_enforce_the_drafts() {
         requires
             .iter()
             .all(|r| active.contains(r))
-            .then(ScriptVerifyFlags::unconfirmed)
+            .then(|| ScriptVerifyFlags::unconfirmed(true))
     });
     assert!(outcome.rejected > 0, "no invalid entry ran");
+    let off = ScriptVerifyFlags::unconfirmed(false);
+    assert!(
+        !off.p2mr_active && !off.tapscript_c2_active,
+        "no hashstone height leaves both drafts off"
+    );
 }
 
 /// A prevout pin that answers its first lookup and then reports the vout

@@ -46,6 +46,9 @@ use std::time::Instant;
 pub const MEM_MAGIC: [u8; 4] = *b"rBMP";
 /// Schema version stamped in the meta, slots, and body headers.
 pub const MEM_SCHEMA: u16 = 4;
+/// Meta flags: live rows may include entries admitted with the hashstone
+/// drafts off, so a later drafts-on open cannot trust their script checks.
+const META_FLAG_DRAFTS_UNCHECKED: u16 = 1;
 
 #[doc(hidden)]
 pub const META_LEN: usize = 64;
@@ -140,6 +143,8 @@ pub struct Mempool {
     pub generation: u64,
     pub slot_cap: u32,
     pub live_count: u32,
+    /// Live rows may include entries admitted with hashstone drafts off.
+    pub drafts_unchecked: bool,
     /// Sum of the LIVE payload lengths named by the slot table.
     pub live_body_bytes: u64,
     /// True when `tx.body` grew since last persist (admits).
@@ -196,7 +201,7 @@ impl Mempool {
         let slots_path = dir.join("slots");
         let body_path = dir.join("tx.body");
 
-        let (meta_file, generation, slot_cap, live_count, meta_schema) =
+        let (meta_file, generation, slot_cap, live_count, meta_schema, meta_flags) =
             open_or_init_meta(&meta_path)?;
         let (slots_file, slots) = open_or_init_slots(&slots_path, slot_cap)?;
         let slots_len_synced = slots_file
@@ -216,6 +221,7 @@ impl Mempool {
             generation,
             slot_cap,
             live_count,
+            drafts_unchecked: meta_flags & META_FLAG_DRAFTS_UNCHECKED != 0,
             live_body_bytes: 0,
             body_dirty: false,
             body_persisted_len,
@@ -1374,7 +1380,18 @@ impl Mempool {
     ) -> Result<(), MempoolError> {
         let mut image = read_page(&mut self.meta_file, meta_path, 0)?;
         let mut rec = [0u8; META_LEN];
-        write_meta_bytes(&mut rec, self.generation, self.slot_cap, self.live_count);
+        let flags = if self.drafts_unchecked {
+            META_FLAG_DRAFTS_UNCHECKED
+        } else {
+            0
+        };
+        write_meta_bytes(
+            &mut rec,
+            self.generation,
+            self.slot_cap,
+            self.live_count,
+            flags,
+        );
         image[..META_LEN].copy_from_slice(&rec);
         images.push(("meta".to_string(), 0, image));
         Ok(())
@@ -1947,7 +1964,7 @@ pub fn accepted_schema(schema: u16) -> Result<u16, MempoolError> {
 }
 
 #[doc(hidden)]
-pub fn open_or_init_meta(path: &Path) -> Result<(File, u64, u32, u32, u16), MempoolError> {
+pub fn open_or_init_meta(path: &Path) -> Result<(File, u64, u32, u32, u16, u16), MempoolError> {
     if path.exists() {
         let mut file = OpenOptions::new()
             .read(true)
@@ -1961,17 +1978,18 @@ pub fn open_or_init_meta(path: &Path) -> Result<(File, u64, u32, u32, u16), Memp
             return Err(MempoolError::BadMagic);
         }
         let schema = accepted_schema(u16::from_le_bytes([buf[4], buf[5]]))?;
+        let flags = u16::from_le_bytes([buf[6], buf[7]]);
         let generation = le_u64!(buf, 8);
         let slot_cap = le_u32!(buf, 16);
         let live_count = le_u32!(buf, 20);
         if !(1..=MAX_SLOT_CAP).contains(&slot_cap) {
             return Err(MempoolError::Corrupt("slot_cap range"));
         }
-        Ok((file, generation, slot_cap, live_count, schema))
+        Ok((file, generation, slot_cap, live_count, schema, flags))
     } else {
         // Published whole: a crash leaves no `meta` or this one, never a short file.
         let mut buf = [0u8; META_LEN];
-        write_meta_bytes(&mut buf, 0, DEFAULT_SLOT_CAP, 0);
+        write_meta_bytes(&mut buf, 0, DEFAULT_SLOT_CAP, 0, 0);
         rbitcoin_store::file::write_synced_tmp_rename(path, &buf).map_err(|e| match e {
             rbitcoin_store::StoreError::Io { path, source } => MempoolError::io(path, source),
             other => MempoolError::io(path, std::io::Error::other(other.to_string())),
@@ -1981,15 +1999,21 @@ pub fn open_or_init_meta(path: &Path) -> Result<(File, u64, u32, u32, u16), Memp
             .write(true)
             .open(path)
             .map_err(|e| MempoolError::io(path, e))?;
-        Ok((file, 0, DEFAULT_SLOT_CAP, 0, MEM_SCHEMA))
+        Ok((file, 0, DEFAULT_SLOT_CAP, 0, MEM_SCHEMA, 0))
     }
 }
 
 #[doc(hidden)]
-pub fn write_meta_bytes(buf: &mut [u8; META_LEN], generation: u64, slot_cap: u32, live_count: u32) {
+pub fn write_meta_bytes(
+    buf: &mut [u8; META_LEN],
+    generation: u64,
+    slot_cap: u32,
+    live_count: u32,
+    flags: u16,
+) {
     buf[0..4].copy_from_slice(&MEM_MAGIC);
     buf[4..6].copy_from_slice(&MEM_SCHEMA.to_le_bytes());
-    buf[6..8].copy_from_slice(&0u16.to_le_bytes());
+    buf[6..8].copy_from_slice(&flags.to_le_bytes());
     buf[8..16].copy_from_slice(&generation.to_le_bytes());
     buf[16..20].copy_from_slice(&slot_cap.to_le_bytes());
     buf[20..24].copy_from_slice(&live_count.to_le_bytes());

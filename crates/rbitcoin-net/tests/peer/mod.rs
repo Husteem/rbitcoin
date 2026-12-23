@@ -5348,12 +5348,46 @@ struct PausedServe {
 }
 
 async fn paused_serve(label: &str, blocks: u32, agents: &[&str]) -> PausedServe {
+    paused_serve_params(label, blocks, agents, ChainParams::regtest()).await
+}
+
+async fn paused_serve_params(
+    label: &str,
+    blocks: u32,
+    agents: &[&str],
+    params: ChainParams,
+) -> PausedServe {
     let dir = rbitcoin_store::testutil::TempDir::labeled(label).unwrap();
     let query = Query::open_or_create_tiny(dir.join("store")).unwrap();
+    paused_serve_inner(dir, query, blocks, agents, params).await
+}
+
+async fn paused_serve_reopen(
+    label: &str,
+    agents: &[&str],
+    params: ChainParams,
+    store: &std::path::Path,
+    mempool: &std::path::Path,
+) -> PausedServe {
+    let dir = rbitcoin_store::testutil::TempDir::labeled(label).unwrap();
+    let store_path = dir.path().join("store");
+    rbitcoin_store::testutil::copy_store_tree(store, &store_path);
+    rbitcoin_store::testutil::copy_store_tree(mempool, &dir.path().join("mp"));
+    let query = Query::open_or_create_tiny(&store_path).unwrap();
+    paused_serve_inner(dir, query, 0, agents, params).await
+}
+
+async fn paused_serve_inner(
+    dir: rbitcoin_store::testutil::TempDir,
+    query: Query,
+    blocks: u32,
+    agents: &[&str],
+    params: ChainParams,
+) -> PausedServe {
     let node = rbitcoin_net::P2PNode::start_with_agent(
         "127.0.0.1:0".parse().unwrap(),
         query,
-        ChainParams::regtest(),
+        params,
         Milestone::NONE,
         "/rbitcoin:0.1.0(serve)/".into(),
         rbitcoin_net::DEFAULT_MAX_INBOUND,

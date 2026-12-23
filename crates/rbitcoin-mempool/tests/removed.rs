@@ -292,7 +292,7 @@ fn a_budget_pass_syncs_its_deaths_once() {
     got.copy_from_slice(&raw[..META_LEN]);
     let mut want = [0u8; META_LEN];
     let m = mp.store.meta();
-    write_meta_bytes(&mut want, m.generation, m.slot_cap, 0);
+    write_meta_bytes(&mut want, m.generation, m.slot_cap, 0, 0);
     assert_eq!(got, want, "the flush publishes the final count");
     assert!(!dir.path().join("guard/flush").exists());
 }

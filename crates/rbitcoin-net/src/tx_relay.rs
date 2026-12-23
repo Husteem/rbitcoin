@@ -1526,6 +1526,12 @@ pub struct MempoolHub {
     pub query: Arc<Query>,
     /// When false, peers' tx inv/tx are ignored (IBD / catch-up).
     pub relay_enabled: AtomicBool,
+    /// Apply the hashstone P2MR and leaf version 0xc2 drafts in script
+    /// checks. Shared with the inner pool and set from the chain parameters
+    /// when a chain attaches.
+    hashstone_drafts: Arc<AtomicBool>,
+    /// Saved entries were admitted with hashstone drafts off.
+    hashstone_unchecked: Arc<AtomicBool>,
     /// Set once the pool has been purged and later blocks strip it. Stays set
     /// when peer relay is paused. `-blocksonly` never sets it.
     pool_maintained: AtomicBool,
@@ -2374,6 +2380,8 @@ impl MempoolHub {
         if let Some(reserved) = reserved_sigops {
             mp.set_block_reserved_sigops(reserved);
         }
+        let hashstone_drafts = Arc::clone(&mp.hashstone_drafts);
+        let hashstone_unchecked = Arc::clone(&mp.hashstone_unchecked);
         if !query.trust_peer() {
             mp.discard_trust_marks()
                 .map_err(|e| format!("mempool open: {e}"))?;
@@ -2390,6 +2398,8 @@ impl MempoolHub {
             inner: RwLock::new(mp),
             query,
             relay_enabled: AtomicBool::new(false),
+            hashstone_drafts,
+            hashstone_unchecked,
             pool_maintained: AtomicBool::new(false),
             fee_backfill_due: AtomicBool::new(false),
             trusted_session: AtomicU64::new(u64::MAX),
@@ -4341,8 +4351,11 @@ impl MempoolHub {
         let prep = self.prepare_admit_only(tx, utxo, spec, tested, stages, lock_us)?;
         self.run_before_scripts(&prep.txid);
         let t_script = Instant::now();
-        let verified =
-            rbitcoin_consensus::verify_tx_scripts_unconfirmed(prep.prevouts.clone(), tx.clone());
+        let verified = rbitcoin_consensus::verify_tx_scripts_unconfirmed(
+            prep.prevouts.clone(),
+            tx.clone(),
+            self.hashstone_drafts(),
+        );
         let script_us = t_script.elapsed().as_micros() as u64;
         Self::apply_script_admit(prep, verified, script_us, &spec, stages)
     }
@@ -5746,6 +5759,7 @@ impl MempoolHub {
         let verified = rbitcoin_consensus::verify_tx_scripts_unconfirmed_cpu(
             prep.prevouts.clone(),
             tx.clone(),
+            self.hashstone_drafts(),
         )
         .await;
         let script_us = t_script.elapsed().as_micros() as u64;
@@ -8376,6 +8390,36 @@ impl MempoolHub {
     /// [`ActiveMempool::set_enforce_bip54`], from the chain's parameters.
     pub fn set_enforce_bip54(&self, enforce_bip54: bool) {
         self.lock_write().set_enforce_bip54(enforce_bip54);
+    }
+
+    /// Apply the hashstone P2MR and leaf version 0xc2 drafts to script
+    /// checks. [`ChainHub::attach_mempool`] sets this from the chain's
+    /// parameters.
+    #[doc(hidden)]
+    pub fn set_hashstone_drafts(&self, on: bool) {
+        if on && self.hashstone_unchecked.load(Ordering::Acquire) {
+            let removed = {
+                let mut g = self.lock_write();
+                let removed: Vec<Txid> = g.graph.iter().map(|(txid, _)| *txid).collect();
+                if let Err(e) = g.drop_unchecked_pool() {
+                    rbitcoin_log::warn!(
+                        "mempool: could not clear entries admitted without hashstone drafts: {e}"
+                    );
+                }
+                removed
+            };
+            if !removed.is_empty() {
+                self.mark_fee_dirty();
+                self.unindex_evicted(&removed);
+            }
+        }
+        self.hashstone_drafts.store(on, Ordering::Release);
+    }
+
+    /// Whether script checks apply the hashstone drafts.
+    #[doc(hidden)]
+    pub fn hashstone_drafts(&self) -> bool {
+        self.hashstone_drafts.load(Ordering::Acquire)
     }
 
     /// Core `-bytespersigop` overlay: `0` disables sigop-adjusted sizing.
