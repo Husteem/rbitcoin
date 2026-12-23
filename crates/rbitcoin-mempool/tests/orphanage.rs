@@ -996,10 +996,6 @@ fn assert_orphanage_accounting(o: &Orphanage, peers: u64, step: usize, op: &str)
             peer_weight.contains_key(&p),
             "{ctx}: per-peer index of peer {p}"
         );
-        assert!(
-            o.peer_orphan_weight(p) <= ORPHAN_RESERVED_WEIGHT_PER_PEER,
-            "{ctx}: peer {p} over its reserve"
-        );
         let mut rows = peer_rows.remove(&p).unwrap_or_default();
         rows.sort();
         assert_eq!(o.peer_seq_rows(p), rows, "{ctx}: seq index of peer {p}");
@@ -1178,17 +1174,18 @@ fn step_orphanage(
     }
 }
 
-/// Every operation that parks, announces, claims, settles, evicts or removes
-/// an orphan keeps the counters equal to a recount of the parked entries.
+/// The counters equal a recount of the parked entries while operations park,
+/// announce, claim, settle, evict and remove orphans.
 /// Two runs: a small count cap and few peers, so count and per-peer reserve
 /// eviction run often, and the default limits with many peers and wide
 /// orphans, so the latency cap runs.
 ///
-/// The small run recounts after every step. The wide run holds hundreds of
-/// orphans, so it recounts every 16th step and checks the caps after each. The
-/// sequence is fixed: set its `every` to 1 to find the step that broke.
+/// Both runs check the count, latency and per-peer caps after every step. The
+/// small run also recounts after every step. The wide run holds hundreds of
+/// orphans, so it recounts only every 16th step. The sequence is fixed: set
+/// its `every` to 1 to find the step that broke.
 #[test]
-fn orphanage_counters_match_a_recount_after_every_operation() {
+fn orphanage_counters_match_a_recount() {
     for (seed, max_count, peers, wide, every) in [
         (0x2750_0001u64, 40usize, 7u64, false, 1usize),
         (0x2750_0002u64, DEFAULT_ORPHAN_MAX_COUNT, 60u64, true, 16),
@@ -1217,6 +1214,12 @@ fn orphanage_counters_match_a_recount_after_every_operation() {
                 o.total_latency_score() <= DEFAULT_ORPHAN_MAX_LATENCY_SCORE,
                 "step {step} ({name}): latency cap"
             );
+            for p in 0..=peers {
+                assert!(
+                    o.peer_orphan_weight(p) <= ORPHAN_RESERVED_WEIGHT_PER_PEER,
+                    "step {step} ({name}): peer {p} over its reserve"
+                );
+            }
             if (step + 1) % every == 0 {
                 assert_orphanage_accounting(&o, peers, step, name);
             }
