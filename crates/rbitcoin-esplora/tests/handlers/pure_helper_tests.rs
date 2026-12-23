@@ -223,13 +223,6 @@ fn outspend_json_spent_includes_vin() {
 }
 
 #[test]
-fn bare_multisig_of_three_bytes_is_multisig() {
-    // `is_bare_multisig`: a script of length 3 ending in CHECKMULTISIG. Classification calls this.
-    let s = bitcoin::Script::from_bytes(&[0x51, 0x51, rbitcoin_primitives::OP_CHECKMULTISIG]);
-    assert!(rbitcoin_esplora::script_fields::is_bare_multisig(s));
-}
-
-#[test]
 fn newest_sort_puts_unconfirmed_first() {
     // `sort_txs_newest_first` orders unconfirmed rows before confirmed leftovers.
     let unconf = json!({"txid": "aa", "status": {"confirmed": false}});

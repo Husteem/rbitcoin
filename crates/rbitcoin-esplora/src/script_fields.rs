@@ -6,6 +6,7 @@
 use bitcoin::address::Address;
 use bitcoin::script::Script;
 use bitcoin::Network;
+use rbitcoin_rpc::methods::mine::TxoutType;
 
 /// Documented Esplora scriptpubkey / scriptsig projection fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,22 +49,9 @@ pub fn classify_script(s: &Script) -> &'static str {
         "op_return"
     } else if s.is_p2pk() {
         "p2pk"
-    } else if is_bare_multisig(s) {
+    } else if TxoutType::of(s) == TxoutType::Multisig {
         "multisig"
     } else {
         "unknown"
     }
-}
-
-/// Minimal bare multisig: ends with CHECKMULTISIG / CHECKMULTISIGVERIFY.
-#[doc(hidden)]
-pub fn is_bare_multisig(s: &Script) -> bool {
-    let b = s.as_bytes();
-    if b.len() < 3 {
-        return false;
-    }
-    matches!(
-        b[b.len() - 1],
-        rbitcoin_primitives::OP_CHECKMULTISIG | rbitcoin_primitives::OP_CHECKMULTISIGVERIFY
-    )
 }
