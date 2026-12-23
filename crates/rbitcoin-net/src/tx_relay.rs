@@ -3256,8 +3256,8 @@ impl MempoolHub {
     /// left out: its own announcement follows.
     ///
     /// A local tx is marked before its relay row is added and unmarked after
-    /// the row is gone. So the mark is read under the index lock: a removal
-    /// cannot leave the row here without it.
+    /// the row is gone. So the marks are read under the index lock: a removal
+    /// cannot leave the row here without its mark.
     pub(crate) fn relay_rows_in_mining_order(&self) -> (Vec<RelayRow>, u64) {
         let deltas = self.prioritised_txs();
         let delta = |id: Txid| deltas.get(&id).copied().unwrap_or(0);
@@ -3283,10 +3283,16 @@ impl MempoolHub {
         };
         let mut last_seq = 0;
         let ix = self.relay_index.lock().unwrap();
+        let isolated = self
+            .isolated_broadcast()
+            .then(|| self.local_origin.lock().unwrap());
         rows.retain(|row| {
             let seq = ix.relay_seq.get(&row.wtxid);
             last_seq = last_seq.max(seq.copied().unwrap_or(0));
-            seq.is_some() && !self.skip_standing_inv(&row.txid)
+            let hidden = isolated
+                .as_ref()
+                .is_some_and(|o| o.txs.contains_key(&row.txid));
+            seq.is_some() && !hidden
         });
         (rows, last_seq)
     }
@@ -7643,12 +7649,10 @@ impl MempoolHub {
     pub(crate) fn serves_unannounced(&self, txid: &Txid, wtxid: &Wtxid, last_inv: u64) -> bool {
         // In this order. A removal drops the relay row before the local mark, so
         // a tx whose mark is gone here has no row in the second read.
-        if self.skip_standing_inv(txid) {
-            return false;
-        }
+        let isolated = self.skip_standing_inv(txid);
         #[cfg(debug_assertions)]
         self.run_between_relay_reads();
-        self.is_relay_servable(wtxid, last_inv)
+        !isolated && self.is_relay_servable(wtxid, last_inv)
     }
 
     /// Entry sequence for a live wtxid, if we assigned one.

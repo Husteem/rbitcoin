@@ -40,6 +40,11 @@ fn coinbase_txid(hub: &ChainHub, height: u32) -> Txid {
 fn fill_chain(hub: &ChainHub, dir: &std::path::Path) -> Arc<MempoolHub> {
     hub.ensure_genesis().unwrap();
     hub.confirm_empty_regtest(106).unwrap();
+    open_pool(hub, dir)
+}
+
+/// An empty pool on `hub`'s chain, with the clock right after its tip.
+fn open_pool(hub: &ChainHub, dir: &std::path::Path) -> Arc<MempoolHub> {
     let now = i64::from(hub.tip_header().unwrap().time) + 1;
     hub.clock.set_mock(now);
     let mp = MempoolHub::open(dir.join("mp"), Arc::clone(&hub.query)).unwrap();
@@ -298,11 +303,17 @@ async fn hides_an_isolated_tx_that_leaves_during_a_getdata(hub: &ChainHub, mp: &
         [NetworkMessage::NotFound(items)] => assert_eq!(items, &[own]),
         other => panic!("expected notfound, got {other:?}"),
     }
-    mp.remove_for_block(&[id]);
+    assert!(!mp.contains(&id), "the removal ran during the getdata");
 }
 
-async fn start_node(label: &str) -> (rbitcoin_query::testutil::TempDir, rbitcoin_net::P2PNode) {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
+/// A node on its own copy of the process's mature chain, with an empty pool.
+async fn start_node() -> (
+    rbitcoin_query::testutil::TempDir,
+    rbitcoin_net::P2PNode,
+    Arc<MempoolHub>,
+) {
+    let (dir, q, _) = crate::tx_relay::copy_maturity_pad(3);
+    let q = Arc::into_inner(q).expect("the copy has one owner");
     let node = rbitcoin_net::P2PNode::start(
         "127.0.0.1:0".parse().unwrap(),
         q,
@@ -312,20 +323,16 @@ async fn start_node(label: &str) -> (rbitcoin_query::testutil::TempDir, rbitcoin
     )
     .await
     .expect("listen");
-    (dir, node)
+    let mp = open_pool(&node.hub, dir.path());
+    (dir, node, mp)
 }
 
 /// Two rbitcoin nodes: one restarts with an empty pool and fetches what its
 /// `--connect` peer holds, over the real session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_node_fills_its_pool_from_another_rbitcoin() {
-    let (server_dir, server) = start_node("mempool-reply-server").await;
-    let (client_dir, client) = start_node("mempool-reply-client").await;
-    let (have, want) = std::thread::scope(|s| {
-        let have = s.spawn(|| fill_chain(&server.hub, server_dir.path()));
-        let want = fill_chain(&client.hub, client_dir.path());
-        (have.join().unwrap(), want)
-    });
+    let (_server_dir, server, have) = start_node().await;
+    let (_client_dir, client, want) = start_node().await;
     have.set_relay_enabled(true);
     let parent = spend(coinbase_txid(&server.hub, 1), COINBASE - 1_000);
     let child = spend(parent.compute_txid(), COINBASE - 3_000);
