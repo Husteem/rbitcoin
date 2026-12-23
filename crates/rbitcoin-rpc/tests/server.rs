@@ -2324,8 +2324,7 @@ async fn received_tip_wait_fail_closed_and_concurrent_clients() {
                 )),
             )
         };
-        rbitcoin_net::tip_accept::begin_job();
-        let held = rbitcoin_net::tip_accept::InflightEnd;
+        let held = rbitcoin_net::tip_accept::default_lane().enter_job();
         let a = tokio::spawn(post());
         let b = tokio::spawn(post());
         let deadline = Duration::from_secs(5);
@@ -2377,10 +2376,8 @@ async fn received_tip_wait_deadline_includes_sampling_and_readmission() {
         // Spend most of the request budget in IBD. A fresh timeout at each
         // later stage would allow this request to outlive its deadline.
         advance(Duration::from_secs(100)).await;
-        let lane = (stall == "tip-accept").then(|| {
-            rbitcoin_net::tip_accept::begin_job();
-            rbitcoin_net::tip_accept::InflightEnd
-        });
+        let lane =
+            (stall == "tip-accept").then(|| rbitcoin_net::tip_accept::default_lane().enter_job());
         let work = (stall == "work").then(|| app.work_queue.try_acquire().unwrap());
         let disk = if stall == "store" {
             Some(budget.acquire(rbitcoin_query::ApiSurface::Rpc).await)
@@ -2456,8 +2453,7 @@ async fn received_tip_wait_preserves_snapshot_across_work_and_store_admission() 
 
     // Between disconnecting the old branch and connecting its replacement,
     // the published tip is the fork point. Neither call may expose it.
-    rbitcoin_net::tip_accept::begin_job();
-    let _reorg = rbitcoin_net::tip_accept::InflightEnd;
+    let _reorg = rbitcoin_net::tip_accept::default_lane().enter_job();
     ctx.query.disconnect_tip().unwrap();
     assert_eq!(ctx.query.tip_height().unwrap().0, 0);
     drop(disk);
