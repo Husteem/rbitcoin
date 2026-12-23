@@ -818,7 +818,7 @@ enum ResentStep {
 }
 
 enum PairFloorStep {
-    Ready { deltas: (i64, i64), floor: u64 },
+    Ready { floor: u64 },
     SkipRetryNext { skip_wtxid: Option<Wtxid> },
     StopParentErr,
 }
@@ -1220,7 +1220,7 @@ struct CoreDatImported {
 #[derive(Clone, Copy)]
 pub struct AdmitSpec {
     pub report_orphans: bool,
-    pub fee_delta: i64,
+    pub fee_delta: rbitcoin_mempool::IncomingDelta,
     pub time_prepare_lock: bool,
     pub min_relay: Option<u64>,
     /// This tx came from the current trusted session.
@@ -1327,10 +1327,10 @@ impl Drop for TentativeGuard {
 /// [`MempoolHub::test_accept_async`] knobs. A dry run parks nothing, so a missing
 /// parent is `missing-inputs` even for a tx already parked. A package member
 /// evicts no TRUC sibling: Core allows no replacement in a package test.
-fn test_accept_spec(fee_delta: i64, package: bool) -> AdmitSpec {
+fn test_accept_spec(package: bool) -> AdmitSpec {
     AdmitSpec {
         report_orphans: false,
-        fee_delta,
+        fee_delta: rbitcoin_mempool::IncomingDelta::FromSnapshot,
         time_prepare_lock: false,
         min_relay: None,
         waive: false,
@@ -1631,7 +1631,8 @@ pub struct MempoolHub {
     pub relay_index: Mutex<RelayIndex>,
     pub next_relay_seq: AtomicU64,
     /// `prioritisetransaction` fee deltas (sat), keyed by txid even if not live.
-    pub fee_deltas: Mutex<HashMap<Txid, i64>>,
+    /// Copy-on-write so an admission snapshot is an `Arc` clone, not a map copy.
+    pub fee_deltas: Mutex<Arc<HashMap<Txid, i64>>>,
     /// Monotonic template generation (admit / remove / prioritise). GBT longpoll.
     template_updates: AtomicU64,
     /// Same generation as [`Self::template_updates`]. Long-poll subscribes.
@@ -1739,16 +1740,18 @@ struct SampledCoins {
     tip: ChainTipCtx,
     creators: Vec<bool>,
     coins: Vec<Option<rbitcoin_mempool::Coin>>,
+    fee_deltas: Arc<HashMap<Txid, i64>>,
 }
 
 impl SampledCoins {
-    fn stale() -> Self {
+    fn stale(fee_deltas: Arc<HashMap<Txid, i64>>) -> Self {
         Self {
             stamp: None,
             tip_fk: None,
             tip: ChainTipCtx::default(),
             creators: Vec::new(),
             coins: Vec::new(),
+            fee_deltas,
         }
     }
 }
@@ -2379,7 +2382,7 @@ impl MempoolHub {
             fee_floor_sat_kvb: AtomicU64::new(
                 rbitcoin_consensus::policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB,
             ),
-            fee_deltas: Mutex::new(HashMap::new()),
+            fee_deltas: Mutex::new(Arc::new(HashMap::new())),
             template_updates: AtomicU64::new(0),
             template_watch: tokio::sync::watch::channel(0).0,
             template_prev: Mutex::new(None),
@@ -4080,10 +4083,10 @@ impl MempoolHub {
         true
     }
 
-    fn pair_parent_spec(fee_delta: i64) -> AdmitSpec {
+    fn pair_parent_spec() -> AdmitSpec {
         AdmitSpec {
             report_orphans: false,
-            fee_delta,
+            fee_delta: rbitcoin_mempool::IncomingDelta::FromSnapshot,
             time_prepare_lock: false,
             min_relay: Some(0),
             waive: false,
@@ -4091,10 +4094,10 @@ impl MempoolHub {
         }
     }
 
-    fn pair_child_spec(fee_delta: i64, floor: u64) -> AdmitSpec {
+    fn pair_child_spec(floor: u64) -> AdmitSpec {
         AdmitSpec {
             report_orphans: false,
-            fee_delta,
+            fee_delta: rbitcoin_mempool::IncomingDelta::FromSnapshot,
             time_prepare_lock: false,
             min_relay: Some(floor),
             waive: false,
@@ -4132,21 +4135,24 @@ impl MempoolHub {
         lock_us: &mut u64,
     ) -> Result<rbitcoin_mempool::PreparedAdmit, AcceptError> {
         let tip = self.chain_tip_ctx();
+        let deltas = self.snapshot_fee_deltas();
         let t_prep = Instant::now();
         let prep = {
             let g = self.lock_read();
-            g.prepare_admit(
+            g.prepare_admit_with_deltas(
                 tx,
                 utxo,
                 tip,
                 PrepareOpts {
-                    fee_delta: spec.fee_delta,
+                    fee_delta: 0,
                     report_orphans: spec.report_orphans,
                     min_relay: spec.min_relay,
                     waive: spec.waive,
                     sibling_eviction: spec.sibling_eviction,
                     tested,
                 },
+                spec.fee_delta,
+                &deltas,
             )
         };
         if spec.time_prepare_lock {
@@ -4221,8 +4227,10 @@ impl MempoolHub {
     /// unchanged.
     fn sample_chain_coins(&self, tx: &Transaction, utxo: &impl UtxoProvider) -> SampledCoins {
         utxo.note_spender(tx);
+        // Snapshot before the mempool read: lock order is fee_deltas then inner.
+        let fee_deltas = self.snapshot_fee_deltas();
         let Some(stamp) = utxo.utxo_view_stamp() else {
-            return SampledCoins::stale();
+            return SampledCoins::stale(fee_deltas);
         };
         let creators: Vec<bool> = {
             let g = self.lock_read();
@@ -4250,6 +4258,7 @@ impl MempoolHub {
             tip,
             creators,
             coins,
+            fee_deltas,
         }
     }
 
@@ -4373,9 +4382,9 @@ impl MempoolHub {
         }
         let prevouts = prep.prevouts.clone();
         let result = if defer_trim {
-            g.commit_after_script_defer_trim(body, prep)
+            g.commit_after_script_defer_trim(body, prep, &sample.fee_deltas)
         } else {
-            g.commit_after_script(body, prep)
+            g.commit_after_script_with_deltas(body, prep, &sample.fee_deltas)
         };
         let (failed_evict, undone) = if result.is_err() {
             (g.take_failed_evictions(), g.take_undone_replacements())
@@ -4404,7 +4413,7 @@ impl MempoolHub {
         let mut lock_us = 0u64;
         let spec = AdmitSpec {
             report_orphans: false,
-            fee_delta: self.fee_delta(&tx.compute_txid()),
+            fee_delta: rbitcoin_mempool::IncomingDelta::FromSnapshot,
             time_prepare_lock: false,
             min_relay: None,
             waive: false,
@@ -4505,9 +4514,15 @@ impl MempoolHub {
         });
     }
 
+    /// Snapshot of the priority map. Copy-on-write: the clone is O(1) and the
+    /// snapshot shares the map with every other reader until a priority changes.
+    fn snapshot_fee_deltas(&self) -> Arc<HashMap<Txid, i64>> {
+        Arc::clone(&self.fee_deltas.lock().unwrap())
+    }
+
     /// Snapshot `(parent_delta, child_delta)` under one `fee_deltas` lock.
     fn pair_fee_deltas(&self, parent: &Transaction, child: &Transaction) -> (i64, i64) {
-        let deltas = self.fee_deltas.lock().unwrap();
+        let deltas = self.snapshot_fee_deltas();
         let get = |txid: &Txid| deltas.get(txid).copied().unwrap_or(0);
         (get(&parent.compute_txid()), get(&child.compute_txid()))
     }
@@ -4595,9 +4610,7 @@ impl MempoolHub {
         };
         match clears {
             rbitcoin_mempool::PackageFloorCheck::Clears
-            | rbitcoin_mempool::PackageFloorCheck::NegativeFee => {
-                PairFloorStep::Ready { deltas, floor }
-            }
+            | rbitcoin_mempool::PackageFloorCheck::NegativeFee => PairFloorStep::Ready { floor },
             rbitcoin_mempool::PackageFloorCheck::BelowFloor => {
                 self.record_failed_pair_fee(key, child, origin.peer());
                 PairFloorStep::StopParentErr
@@ -4872,16 +4885,15 @@ impl MempoolHub {
     ) -> Result<(AcceptResult, Vec<TxOut>), AcceptError> {
         let hub = Arc::clone(self);
         let txid = tx.compute_txid();
-        let (waive, delta, keep_secs) = crate::reactor::off_pool(move || {
+        let (waive, keep_secs) = crate::reactor::off_pool(move || {
             let waive = hub.lock_read().trust_kept.contains(&txid);
-            let delta = hub.fee_delta(&txid);
             let keep = hub.accept_time_txid(&txid);
-            (waive, delta, keep)
+            (waive, keep)
         })
         .await;
         let spec = AdmitSpec {
             report_orphans: false,
-            fee_delta: delta,
+            fee_delta: rbitcoin_mempool::IncomingDelta::FromSnapshot,
             time_prepare_lock: false,
             min_relay: Some(0),
             waive,
@@ -4962,9 +4974,16 @@ impl MempoolHub {
 
     #[doc(hidden)]
     pub fn drop_mined_fee_deltas(&self, txids: &[Txid]) {
+        if txids.is_empty() {
+            return;
+        }
         let mut deltas = self.fee_deltas.lock().unwrap();
+        if deltas.is_empty() || !txids.iter().any(|tid| deltas.contains_key(tid)) {
+            return;
+        }
+        let map = Arc::make_mut(&mut *deltas);
         for tid in txids {
-            deltas.remove(tid);
+            map.remove(tid);
         }
     }
 
@@ -5368,7 +5387,7 @@ impl MempoolHub {
         let t0 = Instant::now();
         let hub = Arc::clone(self);
         let tx_fee = tx.clone();
-        let (spec, reconsiderable) = crate::reactor::off_pool(move || {
+        let (spec, delta, reconsiderable) = crate::reactor::off_pool(move || {
             let delta = hub.fee_delta(&tx_fee.compute_txid());
             let waive = hub.tx_from_trusted(from);
             let reconsiderable = allow_pair
@@ -5379,12 +5398,13 @@ impl MempoolHub {
             (
                 AdmitSpec {
                     report_orphans: true,
-                    fee_delta: delta,
+                    fee_delta: rbitcoin_mempool::IncomingDelta::FromSnapshot,
                     time_prepare_lock: false,
                     min_relay: None,
                     waive,
                     sibling_eviction: rbitcoin_mempool::SiblingEviction::On,
                 },
+                delta,
                 reconsiderable,
             )
         })
@@ -5392,7 +5412,7 @@ impl MempoolHub {
         if reconsiderable {
             if let Some(peer) = from {
                 if let Some(res) = self
-                    .try_resent_reconsiderable_parent_work(&tx, origin, peer, spec.fee_delta, t0)
+                    .try_resent_reconsiderable_parent_work(&tx, origin, peer, delta, t0)
                     .await
                 {
                     return res;
@@ -5760,8 +5780,8 @@ impl MempoolHub {
                 hub.check_pair_floor(&parent_c, &child_c, &utxo, origin, key)
             })
             .await;
-            let (deltas, floor) = match check {
-                PairFloorStep::Ready { deltas, floor } => (deltas, floor),
+            let floor = match check {
+                PairFloorStep::Ready { floor } => floor,
                 PairFloorStep::StopParentErr => return Err(parent_err),
                 PairFloorStep::SkipRetryNext { skip_wtxid } => {
                     if let Some(w) = skip_wtxid {
@@ -5784,7 +5804,7 @@ impl MempoolHub {
                 }
             };
             match self
-                .admit_pair_work(parent.clone(), &child, origin, deltas, floor)
+                .admit_pair_work(parent.clone(), &child, origin, floor)
                 .await
             {
                 PairOutcome::Admitted => {
@@ -5874,12 +5894,11 @@ impl MempoolHub {
         parent: Transaction,
         child: &Transaction,
         origin: TxOrigin,
-        fee_deltas: (i64, i64),
         floor: u64,
     ) -> PairOutcome {
         let guard = self.begin_tentative_guard();
         let outcome = self
-            .admit_pair_work_held(parent, child, origin, fee_deltas, floor, guard.admit())
+            .admit_pair_work_held(parent, child, origin, floor, guard.admit())
             .await;
         guard.settle_async().await;
         outcome
@@ -5890,7 +5909,6 @@ impl MempoolHub {
         parent: Transaction,
         child: &Transaction,
         origin: TxOrigin,
-        fee_deltas: (i64, i64),
         floor: u64,
         admit: Tentative,
     ) -> PairOutcome {
@@ -5899,7 +5917,7 @@ impl MempoolHub {
         let prep_p = match self
             .stage_scripts(
                 &parent,
-                Self::pair_parent_spec(fee_deltas.0),
+                Self::pair_parent_spec(),
                 None,
                 &mut stages,
                 &mut lock_us,
@@ -5955,7 +5973,7 @@ impl MempoolHub {
         let prep_c = match self
             .stage_scripts(
                 child,
-                Self::pair_child_spec(fee_deltas.1, floor),
+                Self::pair_child_spec(floor),
                 None,
                 &mut stages,
                 &mut lock_us,
@@ -6086,12 +6104,10 @@ impl MempoolHub {
         let mut accepted: Vec<AcceptResult> = Vec::with_capacity(txs.len());
         let mut prevouts: Vec<Vec<TxOut>> = Vec::with_capacity(txs.len());
         for tx in &txs {
-            let hub = Arc::clone(self);
             let id = tx.compute_txid();
-            let delta = crate::reactor::off_pool(move || hub.fee_delta(&id)).await;
             let spec = AdmitSpec {
                 report_orphans: true,
-                fee_delta: delta,
+                fee_delta: rbitcoin_mempool::IncomingDelta::FromSnapshot,
                 time_prepare_lock: true,
                 min_relay: member_min,
                 waive: false,
@@ -6228,10 +6244,7 @@ impl MempoolHub {
         tested: Option<Arc<rbitcoin_mempool::TestedMembers>>,
     ) -> Result<AcceptResult, AcceptError> {
         let t0 = Instant::now();
-        let hub = Arc::clone(self);
-        let id = tx.compute_txid();
-        let delta = crate::reactor::off_pool(move || hub.fee_delta(&id)).await;
-        let spec = test_accept_spec(delta, tested.is_some());
+        let spec = test_accept_spec(tested.is_some());
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
         let prep = match self
@@ -6251,9 +6264,10 @@ impl MempoolHub {
         };
         let hub = Arc::clone(self);
         crate::reactor::off_pool(move || {
+            let deltas = hub.snapshot_fee_deltas();
             let t_lock = Instant::now();
             let g = hub.lock_read();
-            let result = g.evaluate_after_script(&tx, prep);
+            let result = g.evaluate_after_script_with_deltas(&tx, prep, &deltas);
             lock_us = lock_us.saturating_add(t_lock.elapsed().as_micros() as u64);
             drop(g);
             let us = t0.elapsed().as_micros() as u64;
@@ -6619,7 +6633,7 @@ impl MempoolHub {
     /// must not call this (that block stays coinbase-only).
     /// [`Self::remove_for_block`] drops nothing until maintenance has begun.
     pub fn select_generate_txs(&self, min_sat_kvb: u64) -> Vec<Transaction> {
-        let deltas = self.fee_deltas.lock().unwrap().clone();
+        let deltas = self.snapshot_fee_deltas();
         let g = self.lock_write();
         let budget = g.template_budget(min_sat_kvb);
         let selected = g.select_block_template(budget, |id| deltas.get(&id).copied().unwrap_or(0));
@@ -7267,7 +7281,7 @@ impl MempoolHub {
         // Core's `bypass_limits` skips the fee floor: the one trim decides.
         let spec = AdmitSpec {
             report_orphans: false,
-            fee_delta: 0,
+            fee_delta: rbitcoin_mempool::IncomingDelta::Fixed(0),
             time_prepare_lock: false,
             min_relay: Some(0),
             waive: false,
@@ -7415,7 +7429,7 @@ impl MempoolHub {
     /// and sigop cost come from the same read lock as the selection, so a tx
     /// evicted afterwards still reports what it was selected with.
     pub fn select_block_template(&self, budget: SelectBudget) -> Vec<(Arc<Transaction>, Selected)> {
-        let deltas = self.fee_deltas.lock().unwrap().clone();
+        let deltas = self.snapshot_fee_deltas();
         let g = self.lock_read();
         g.select_block_template(budget, |id| deltas.get(&id).copied().unwrap_or(0))
     }
@@ -7423,10 +7437,11 @@ impl MempoolHub {
     /// Additive `prioritisetransaction` delta (sat). Zero total drops the entry.
     pub fn prioritise_tx(&self, txid: Txid, fee_delta: i64) {
         let mut m = self.fee_deltas.lock().unwrap();
-        let e = m.entry(txid).or_insert(0);
+        let map = Arc::make_mut(&mut *m);
+        let e = map.entry(txid).or_insert(0);
         *e = e.saturating_add(fee_delta);
         if *e == 0 {
-            m.remove(&txid);
+            map.remove(&txid);
         }
         drop(m);
         self.note_template_update();
@@ -7782,7 +7797,7 @@ impl MempoolHub {
 
     /// Snapshot of non-zero deltas for `getprioritisedtransactions`.
     pub fn prioritised_txs(&self) -> HashMap<Txid, i64> {
-        self.fee_deltas.lock().unwrap().clone()
+        (*self.snapshot_fee_deltas()).clone()
     }
 
     /// Core `GetSigOpsAdjustedWeight` for `tx` spending `prevouts`, at this
@@ -8105,7 +8120,7 @@ impl MempoolHub {
         &self,
         txid: &Txid,
     ) -> Option<(crate::MempoolGraphStats, i64, i64, i64, u64)> {
-        let deltas = self.fee_deltas.lock().unwrap().clone();
+        let deltas = self.snapshot_fee_deltas();
         let d = |id: Txid| deltas.get(&id).copied().unwrap_or(0);
         let g = self.lock_read();
         let (stats, a_mod, d_mod) = g.graph.graph_stats_delta(txid, d)?;
@@ -8282,7 +8297,7 @@ impl MempoolHub {
     pub fn feerate_diagram(&self) -> Vec<(u64, i64)> {
         use rbitcoin_mempool::linearize::FeeFrac;
         use std::cmp::Ordering;
-        let deltas = self.fee_deltas.lock().unwrap().clone();
+        let deltas = self.snapshot_fee_deltas();
         let d = |id: Txid| deltas.get(&id).copied().unwrap_or(0);
         let g = self.lock_read();
         let mut chunks: Vec<((u64, i64), u64, Option<Txid>)> = g
@@ -8528,7 +8543,7 @@ impl MempoolHub {
     #[allow(clippy::type_complexity)] // cluster RPC parts: adjusted weight, member count, chunks
     /// `getmempoolcluster` payload from the live graph (weights sigop-adjusted).
     pub fn cluster_rpc(&self, txid: &Txid) -> Option<(u64, usize, Vec<(i64, u64, Vec<Txid>)>)> {
-        let deltas = self.fee_deltas.lock().unwrap().clone();
+        let deltas = self.snapshot_fee_deltas();
         let d = |id: Txid| deltas.get(&id).copied().unwrap_or(0);
         let g = self.lock_read();
         let c = g.graph.cluster_of_delta(txid, &d)?;
