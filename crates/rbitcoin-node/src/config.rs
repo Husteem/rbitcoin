@@ -623,7 +623,7 @@ pub struct NodeConfig {
     pub alert_notify: Option<String>,
     /// `--min-chain-work` (32-byte BE work). `None` = no extra densify/relay floor.
     pub minimum_chain_work: Option<[u8; 32]>,
-    /// `--mock-time` at start (`None` = wall clock).
+    /// `--mock-time` at start (`None` = wall clock). Regtest only.
     pub mock_time: Option<i64>,
     /// `--max-tip-age` seconds (`None` = 24h default on ChainHub).
     pub max_tip_age_secs: Option<u64>,
@@ -1011,8 +1011,19 @@ impl NodeConfig {
         // Core `BlockAssembler` reads `-blockversion` only on regtest
         // (`MineBlocksOnDemand`) and ignores it elsewhere. Refusing keeps a
         // leftover flag from silently stopping a miner's signals.
-        if self.block_version.is_some() && self.network != Network::Regtest {
-            return Err(NodeError::Config("block-version is regtest only".into()));
+        // Core applies startup `-mocktime` on any chain. Here it also fixes
+        // the peer and mempool clocks, which stops peer timers and drops a
+        // ban that has not expired on wall time, and `setmocktime` cannot
+        // move it off regtest.
+        let regtest_only = [
+            (self.block_version.is_some(), "block-version"),
+            (self.mock_time.is_some(), "mock-time"),
+        ];
+        if let Some((_, flag)) = regtest_only
+            .iter()
+            .find(|(set, _)| *set && self.network != Network::Regtest)
+        {
+            return Err(NodeError::Config(format!("{flag} is regtest only")));
         }
         if self.metrics && self.listen.health.is_none() {
             return Err(NodeError::Config("--metrics needs --health-listen".into()));

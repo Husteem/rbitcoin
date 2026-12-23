@@ -3960,7 +3960,23 @@ async fn startup_mock_time_sets_peer_and_mempool_clocks() {
     .await
     .unwrap();
     wait_listeners(&[rpc, health]).await;
-    let peers = jsonrpc(rpc, "getpeerinfo", json!([])).await;
+    // The handshake swaps the connecting row for the handshaken one, and a
+    // read between the two sees none.
+    let conntimes: Vec<_> = rbitcoin_test::poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        || async {
+            let peers = jsonrpc(rpc, "getpeerinfo", json!([])).await;
+            let rows = peers["result"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{peers}"));
+            if rows.is_empty() {
+                return Err(format!("no peer row yet: {peers}"));
+            }
+            Ok(rows.iter().map(|row| row["conntime"].as_u64()).collect())
+        },
+    )
+    .await;
     drop(session);
 
     wait_following(health).await;
@@ -3975,13 +3991,7 @@ async fn startup_mock_time_sets_peer_and_mempool_clocks() {
     let entry = jsonrpc(rpc, "getmempoolentry", json!([sent["result"]])).await;
     stop_run_p2p(rpc, node).await;
 
-    let conntimes: Vec<_> = peers["result"]
-        .as_array()
-        .unwrap_or_else(|| panic!("{peers}"))
-        .iter()
-        .map(|row| row["conntime"].as_u64())
-        .collect();
-    assert_eq!(conntimes, vec![Some(mocked)], "{peers}");
+    assert_eq!(conntimes, vec![Some(mocked)]);
     assert_eq!(entry["result"]["time"].as_u64(), Some(mocked), "{entry}");
 }
 

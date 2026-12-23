@@ -149,7 +149,7 @@ Clean smoke:
 | `--peer-timeout SECS` | `peer_timeout=` | unset — net default; `0` is InitError |
 | `--external-ip ENDPOINT` | `external_ip=` | empty — an IP or Tor v3 onion with an optional port. Use `[IPv6]:PORT` to specify an IPv6 port. CLI entries replace config-file entries for the same host in place and append entries for other hosts |
 | `--seed-node HOST` | `seed_node=` | extra seeds (repeatable) |
-| `--mock-time UNIX` | `mock_time=` | unset — wall clock; `0` allowed |
+| `--mock-time UNIX` | `mock_time=` | unset — wall clock; `0` allowed. Regtest only: sets the chain, peer, and mempool clocks as `setmocktime` does. Other networks refuse to start with it |
 | `--max-tip-age SECS` | `max_tip_age=` | unset — hub relay-inhibited age (default 24h) |
 | `--block-version N` | `block_version=` | unset — regtest only: the version of `generate*` blocks and templates in place of Core `ComputeBlockVersion`. Other networks refuse to start with it (Core ignores `-blockversion` there) |
 | `--block-min-tx-fee BTC` | `block_min_tx_fee=` | unset — template min tx fee; garbage/negatives fail start |

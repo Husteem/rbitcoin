@@ -1919,6 +1919,11 @@ fn check_regtest_pow_bip94_and_version(dir: &Path) {
     let regtest = ready(&["--network=regtest", "--block-version=1337"]);
     regtest.validate().unwrap();
     assert_eq!(regtest.block_version, Some(1337));
+    // A fixed clock stops peer timers and drops a ban that has not expired
+    // on wall time, and `setmocktime` cannot move it off regtest.
+    let regtest = ready(&["--network=regtest", "--mock-time=1700000000"]);
+    regtest.validate().unwrap();
+    assert_eq!(regtest.mock_time, Some(1_700_000_000));
     for network in [
         "--network=mainnet",
         "--network=testnet",
@@ -1926,11 +1931,13 @@ fn check_regtest_pow_bip94_and_version(dir: &Path) {
         "--network=testnet5",
         "--network=signet",
     ] {
-        assert!(ready(&[network, "--block-version=1337"])
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .contains("block-version is regtest only"));
+        for (flag, err) in [
+            ("--block-version=1337", "block-version is regtest only"),
+            ("--mock-time=1700000000", "mock-time is regtest only"),
+        ] {
+            let got = ready(&[network, flag]).validate().unwrap_err().to_string();
+            assert!(got.contains(err), "{network} {flag}: {got}");
+        }
         ready(&[network]).validate().unwrap();
     }
 }
