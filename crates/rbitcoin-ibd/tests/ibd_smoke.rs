@@ -433,6 +433,72 @@ async fn ibd_redial_keeps_dialing_until_a_peer_or_cancel() {
     peer.shutdown().await;
 }
 
+/// A block can make the tip current after startup chose catch-up and before
+/// catch-up dials. A connected peer still wins over that tip, although a dial
+/// beside it hangs: catch-up takes the peer's longer chain. With no peer
+/// catch-up ends instead of dialing forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ibd_ends_on_a_current_tip_only_without_a_peer() {
+    let seed_dir = tmp_dir("seed-current");
+    let peer_dir = tmp_dir("peer-current");
+    let seed = start_node(&seed_dir).await;
+    let peer = start_node(&peer_dir).await;
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as u32;
+    let b1 = mine(genesis.block_hash(), now - 60, 1);
+    let b2 = mine(b1.block_hash(), now - 30, 2);
+    for b in [&genesis, &b1, &b2] {
+        seed.ingest_block(b.clone()).unwrap();
+    }
+    peer.ingest_block(genesis).unwrap();
+
+    // Accepts the connection and never answers the handshake.
+    let hung = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hung_addr = rbitcoin_net::NetAddr::Ip(hung.local_addr().unwrap());
+    let sync = |targets: Vec<rbitcoin_net::NetAddr>| {
+        let mut cfg = IbdConfig::for_test();
+        cfg.target_peers = 2;
+        cfg.connect_timeout = Duration::from_secs(2);
+        cfg.initial_dial_waves = 1;
+        cfg.peerless = rbitcoin_ibd::Peerless::Redial {
+            cap: Duration::from_millis(100),
+        };
+        cfg.connect = targets.clone();
+        let node = &peer;
+        async move {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                rbitcoin_ibd::sync_outcome_cancellable(node, &targets, cfg, None),
+            )
+            .await
+            .expect("catch-up ends")
+            .unwrap()
+        }
+    };
+    let seed_addr = rbitcoin_net::NetAddr::Ip(seed.local_addr);
+    let tip_moves = async {
+        let held = hung.accept().await.unwrap();
+        while seed.peers.snapshot().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        peer.ingest_block(b1).unwrap();
+        held
+    };
+    let (synced, _held) = tokio::join!(sync(vec![seed_addr, hung_addr]), tip_moves);
+    assert!(synced.caught_up);
+    assert_eq!(peer.tip_height(), Some(2), "the connected peer was dropped");
+
+    let dead = rbitcoin_net::NetAddr::Ip("127.0.0.1:1".parse().unwrap());
+    let alone = sync(vec![dead]).await;
+    assert_eq!((alone.accepted, alone.caught_up), (0, true));
+    assert_eq!(peer.tip_height(), Some(2));
+    seed.shutdown().await;
+    peer.shutdown().await;
+}
+
 /// A row added to the shared book after catch-up starts (the deferred DNS
 /// seeds) is dialled on the next sweep and kept when catch-up flushes the
 /// book. While that session is live the hub counts it as outbound full

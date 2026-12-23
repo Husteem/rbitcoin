@@ -668,8 +668,6 @@ enum NoFirstPeer {
 /// Startup's search for the first peers.
 struct FirstPeers<'a, C> {
     hub: &'a Arc<ChainHub>,
-    /// The tip [`Self::tip_became_current`] last judged.
-    judged_tip: Option<bitcoin::BlockHash>,
     dials: &'a mut dial::Dials,
     peer_sess: &'a mut PeerBookSession,
     perms: Option<&'a rbitcoin_net::peers::PeerHub>,
@@ -753,8 +751,7 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
             }
             waves = 0;
             let until = Instant::now() + delay;
-            self.gather(|s| !s.slots.is_empty() || Instant::now() >= until)
-                .await?;
+            self.wait_dark(until).await?;
         }
         self.slots.sort_by_key(|s| s.id);
         Ok((self.slots, self.cooldown, self.strikes))
@@ -768,14 +765,29 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
         !self.slots.is_empty() || !self.dials.in_flight()
     }
 
-    /// The tip moved, and nothing is left to catch up to. A tip that has not
-    /// moved is the one startup chose to catch up from.
-    async fn tip_became_current(&mut self) -> bool {
-        let tip = self.hub.tip_hash();
-        if tip == self.judged_tip {
-            return false;
+    /// Wait until a carried dial brings a peer or `until`. A tip that is or
+    /// becomes current by then ends the search.
+    async fn wait_dark(&mut self, until: Instant) -> Result<(), NoFirstPeer> {
+        let mut judged = None;
+        while self.slots.is_empty() && Instant::now() < until {
+            let tip = self.hub.tip_hash();
+            if judged != Some(tip) {
+                judged = Some(tip);
+                let current = self.tip_is_current().await;
+                // A dial may have ended while the header scan ran.
+                self.take_ended(Duration::ZERO).await;
+                if current && self.slots.is_empty() {
+                    return Err(NoFirstPeer::TipCurrent);
+                }
+            }
+            let step = until.min(Instant::now() + Duration::from_millis(50));
+            self.gather(|s| !s.slots.is_empty() || Instant::now() >= step)
+                .await?;
         }
-        self.judged_tip = tip;
+        Ok(())
+    }
+
+    async fn tip_is_current(&self) -> bool {
         let hub = Arc::clone(self.hub);
         tokio::task::spawn_blocking(move || {
             let _region = rbitcoin_net::BlockingRegion::enter();
@@ -788,37 +800,43 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
     /// Take dials as they end until `done`.
     async fn gather(&mut self, mut done: impl FnMut(&mut Self) -> bool) -> Result<(), NoFirstPeer> {
         loop {
-            // A ban that landed while a dial was handshaking is not rechecked
-            // by the dial itself. Drop that slot here, so a wave whose only
-            // success is banned dials the next wave instead of starting IBD
-            // with no peers.
-            let perms = self.perms;
-            self.slots.retain(|s| {
-                let banned = dial::dial_result_banned(perms, s.net);
-                if banned {
-                    warn!("ibd: drop banned initial peer[{}] {}", s.id, s.net);
-                }
-                !banned
-            });
+            self.drop_banned();
             if (self.cancelled)() {
                 return Err(NoFirstPeer::Cancelled);
             }
             if done(self) {
                 return Ok(());
             }
-            if self.tip_became_current().await {
-                return Err(NoFirstPeer::TipCurrent);
-            }
-            let ended = self.dials.wait_finished(Duration::from_millis(50)).await;
-            apply_dial_result(
-                self.peer_sess.book_mut(),
-                &ended,
-                &mut self.cooldown,
-                &mut self.strikes,
-                Instant::now(),
-            );
-            self.slots.extend(ended.slots);
+            self.take_ended(Duration::from_millis(50)).await;
         }
+    }
+
+    /// A ban that landed while a dial was handshaking is not rechecked by the
+    /// dial itself. Drop that slot here, so a wave whose only success is
+    /// banned dials the next wave instead of starting IBD with no peers.
+    fn drop_banned(&mut self) {
+        let perms = self.perms;
+        self.slots.retain(|s| {
+            let banned = dial::dial_result_banned(perms, s.net);
+            if banned {
+                warn!("ibd: drop banned initial peer[{}] {}", s.id, s.net);
+            }
+            !banned
+        });
+    }
+
+    /// Take the dials that end within `wait`.
+    async fn take_ended(&mut self, wait: Duration) {
+        let ended = self.dials.wait_finished(wait).await;
+        apply_dial_result(
+            self.peer_sess.book_mut(),
+            &ended,
+            &mut self.cooldown,
+            &mut self.strikes,
+            Instant::now(),
+        );
+        self.slots.extend(ended.slots);
+        self.drop_banned();
     }
 }
 
@@ -956,7 +974,6 @@ pub async fn ibd_outcome_cancellable(
     });
     let first = FirstPeers {
         hub: &hub,
-        judged_tip: hub.tip_hash(),
         dials: &mut dials,
         peer_sess: &mut peer_sess,
         perms: perms.as_deref(),
