@@ -182,6 +182,12 @@ out="$(FUZZ_DRY_RUN=1 "$RUN" electrum_json)"
 assert_ok "electrum_json dry-run dict" \
   grep -qx "FUZZ_DICT=fuzz/dict/electrum.dict" <<<"$out"
 
+out="$(FUZZ_DRY_RUN=1 "$RUN" http_wire)"
+assert_ok "http_wire dry-run dict" \
+  grep -qx "FUZZ_DICT=fuzz/dict/http.dict" <<<"$out"
+assert_ok "http_wire dry-run sanitizer address" \
+  grep -qx "FUZZ_SANITIZER=address" <<<"$out"
+
 out="$(FUZZ_DRY_RUN=1 "$RUN" asmap)"
 assert_ok "asmap dry-run bin" \
   grep -qx "FUZZ_BIN=asmap" <<<"$out"

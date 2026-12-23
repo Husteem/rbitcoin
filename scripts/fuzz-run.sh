@@ -26,6 +26,7 @@ wire_dict_for_bin() {
     addrv2_wire) printf 'fuzz/dict/addrv2.dict' ;;
     inv_getdata_wire) printf 'fuzz/dict/inv.dict' ;;
     electrum_json) printf 'fuzz/dict/electrum.dict' ;;
+    http_wire) printf 'fuzz/dict/http.dict' ;;
     v2_session) printf 'fuzz/dict/p2p.dict' ;;
     p2p_sequence_differential) printf 'fuzz/dict/p2p.dict' ;;
     script_differential|script_verify_differential|script_kernel_differential) printf 'fuzz/dict/script.dict' ;;
@@ -254,7 +255,7 @@ if [[ "$BIN" == "v2_contents" ]]; then
   exit 0
 fi
 
-if [[ "$BIN" == "addrv2_wire" || "$BIN" == "inv_getdata_wire" || "$BIN" == "electrum_json" || "$BIN" == "asmap" ]]; then
+if [[ "$BIN" == "addrv2_wire" || "$BIN" == "inv_getdata_wire" || "$BIN" == "electrum_json" || "$BIN" == "http_wire" || "$BIN" == "asmap" ]]; then
   mkdir -p "fuzz/corpus/$BIN"
   if [[ "$BIN" == "addrv2_wire" ]]; then
     merge_seed fuzz/corpus/addrv2_wire \
@@ -268,6 +269,12 @@ if [[ "$BIN" == "addrv2_wire" || "$BIN" == "inv_getdata_wire" || "$BIN" == "elec
     fi
     merge_seed fuzz/corpus/electrum_json \
       crates/rbitcoin-electrum/tests/fixtures/blockchain_scripthash_subscribe.json
+  elif [[ "$BIN" == "http_wire" ]]; then
+    # First byte: even is raw bytes, odd is a recipe for well-formed requests.
+    if [[ ! -e "fuzz/corpus/$BIN/raw" ]]; then
+      printf '\0\0\0POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1;x=y\r\na\r\n0\r\n\r\nGET /next HTTP/1.1\r\n\r\n' >"fuzz/corpus/$BIN/raw"
+      printf '\1\3\0\0\0\0\1\310\0\2\310\6\302\50\377' >"fuzz/corpus/$BIN/recipe"
+    fi
   elif [[ "$BIN" == "asmap" ]]; then
     merge_seed fuzz/corpus/asmap \
       crates/rbitcoin-net/tests/fixtures/asmap_two_prefix_plus_ip.bin
