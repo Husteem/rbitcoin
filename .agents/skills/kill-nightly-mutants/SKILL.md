@@ -164,7 +164,7 @@ When the file runs out first, the piece ships at that size.
    Production stays as it is on master. No skip attributes. Before adding
    a new `#[test]`, check whether 1–5 assert lines on an existing catalog
    journey or a row in an existing table-driven unit kill the mutant.
-   When a new unit is needed, group neighboring mutants in one
+   When a new unit is needed ([`TESTING.md`](../../../TESTING.md#units)), group neighboring mutants in one
    table-driven test with shared setup instead of copying fixture or
    binary-builder boilerplate per mutant. Operators a journey already
    reaches in one function, or in the helpers that function calls, stay

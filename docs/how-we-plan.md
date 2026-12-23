@@ -287,7 +287,7 @@ Release / multi-day work = ordered stories. One agent turn ≈ one step
 | Prefer for Red | When |
 |----------------|------|
 | Extend an existing default [catalog](../TESTING.md#scenario-catalog) journey | Operator/peer-visible RPC, Electrum, Esplora, BIP324 P2P. This is the default |
-| Narrow unit ([`TESTING.md`](../TESTING.md)) | The neighborhood of a shipped function a journey already reaches, or a consensus or schema result a session cannot reach without an absurd chain |
+| Unit | Only the cases in [Units](../TESTING.md#units) |
 | Slim scenario / integration | Stage boundaries, IBD/confirm wiring, store publish order |
 | One pin per contract | Not unit + twin integration for the same lines |
 
@@ -300,7 +300,7 @@ until it passes — do not use that CI job as the inner loop
 | Plan-time rules | |
 |-----------------|--|
 | Each step declares Red tests **before** Green work | |
-| The journey is the default. A new unit is the neighborhood in [`TESTING.md`](../TESTING.md), or the case a session cannot reach without an absurd chain. One pin per outcome | |
+| The journey is the default. A new unit is one of the cases in [Units](../TESTING.md#units). One pin per outcome | |
 | No step that “adds coverage later” | |
 | Prefer synthetic `/tmp` fixtures; no agent-VM mainnet open | |
 | Hot-path Contract includes the cost model | [`CONTRIBUTING.md`](../CONTRIBUTING.md) principle 9 |
@@ -324,8 +324,8 @@ even if the slices are “vertical.”
   (return value, store after reopen, peer / RPC / log line). It fails with
   the same class of error the bug would produce, not a compile error.
 - Prefer extending a default [catalog](../TESTING.md#scenario-catalog)
-  journey. A new unit is the neighborhood in [`TESTING.md`](../TESTING.md),
-  or the case a session cannot reach without an absurd chain.
+  journey. A new unit is one of the cases in
+  [Units](../TESTING.md#units).
   One pin per client-visible result.
 - Watch it fail once. A test that never failed proves nothing.
 
@@ -363,7 +363,8 @@ Test moves ([`TESTING.md`](../TESTING.md) owns the budget):
   path, then delete the twin unit.
 - If no peer, client, or operator can cause the line, delete the
   production branch in this refactor and delete the test that only painted
-  it. A unit stays when it owns a neighborhood the journey already reaches.
+  it. A unit stays when it is one of the cases in
+  [Units](../TESTING.md#units).
   [`TESTING.md`](../TESTING.md) owns that fold and the coverage floor.
 - A CRAP failure on a function this step made more branched is a simplify,
   not a new test and not a new allowlist row.
