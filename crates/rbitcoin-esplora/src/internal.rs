@@ -558,14 +558,14 @@ impl ChunkBody {
 }
 
 #[cfg(unix)]
-impl hyper::body::Body for ChunkBody {
+impl http_body::Body for ChunkBody {
     type Data = Bytes;
     type Error = std::io::Error;
 
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
         if self.ended {
             return std::task::Poll::Ready(None);
         }
@@ -581,7 +581,7 @@ impl hyper::body::Body for ChunkBody {
             Some(Err(e)) => Err(e),
             None => Err(std::io::Error::other("history ended before its last row")),
         };
-        std::task::Poll::Ready(Some(frame.map(hyper::body::Frame::data)))
+        std::task::Poll::Ready(Some(frame.map(http_body::Frame::data)))
     }
 }
 

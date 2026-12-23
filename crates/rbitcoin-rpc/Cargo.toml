@@ -30,6 +30,7 @@ rbitcoin-net = { workspace = true }
 rbitcoin-consensus = { workspace = true }
 bitcoin = { workspace = true }
 axum = { workspace = true }
+http-body = { workspace = true }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 tokio = { workspace = true }

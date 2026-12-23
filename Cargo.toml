@@ -55,6 +55,8 @@ serde_json = "1"
 axum = "0.8"
 tower = "0.5"
 tower-http = { version = "0.7", features = ["limit", "timeout"] }
+# The body types axum and hyper share. `rbitcoin_rpc::http` alone names hyper.
+http-body = "1"
 # rust-bitcoin stack
 # No `bitcoinconsensus` feature — we verify scripts in pure Rust (see rbitcoin-consensus::script).
 # No `secp-recovery`: the node never recovers a public key from a signature.

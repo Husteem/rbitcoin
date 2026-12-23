@@ -910,7 +910,7 @@ impl BodyGate {
 /// and [`ESPLORA_BODY_READ_TIMEOUT`]. A slow upload then holds an upload
 /// permit, not a listener slot, so it cannot keep bodiless requests out.
 async fn read_body_first(State(gate): State<BodyGate>, req: Request, next: Next) -> Response {
-    let hint = hyper::body::Body::size_hint(req.body());
+    let hint = http_body::Body::size_hint(req.body());
     if hint.exact() == Some(0) {
         return next.run(req).await;
     }
@@ -945,7 +945,7 @@ async fn read_limited(
     mut body: axum::body::Body,
     max: usize,
 ) -> Result<axum::body::Bytes, StatusCode> {
-    use hyper::body::Body as _;
+    use http_body::Body as _;
     let mut out = Vec::new();
     while let Some(frame) =
         std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await

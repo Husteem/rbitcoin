@@ -2,7 +2,8 @@
 
 Core-class JSON-RPC subset. Not full Core parity. Depends on query, store,
 net, and consensus. The HTTP server is `src/server.rs`; methods are
-`src/methods/`.
+`src/methods/`. `src/http.rs` serves the connections of RPC, Esplora, and
+health, and is the only file that names hyper.
 
 ## Read first
 

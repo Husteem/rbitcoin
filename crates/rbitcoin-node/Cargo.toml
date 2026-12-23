@@ -43,8 +43,6 @@ bitcoin = { workspace = true }
 bitcoin_hashes = { workspace = true }
 serde_json = { workspace = true }
 axum = { workspace = true }
-hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio", "service"] }
 tower-http = { workspace = true }
 tokio = { workspace = true }
 mimalloc = { workspace = true }
