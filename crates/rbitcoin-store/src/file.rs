@@ -51,6 +51,23 @@ pub(crate) const CREATE_FILE_SLACK: u64 = 64;
 /// Block multiple used when releasing excess preallocated tail bytes.
 const PREALLOC_TRIM_BLOCK: u64 = 4096;
 
+/// Sync `file`'s data with debug `fail_sync` injection keyed on its handle.
+/// `path` is resolved lazily so release happy paths avoid allocating error paths.
+pub(crate) fn sync_file_data<P: AsRef<Path>>(
+    file: &File,
+    path: impl FnOnce() -> P,
+) -> Result<(), StoreError> {
+    #[cfg(debug_assertions)]
+    if crate::io_handle::take_fail_sync(IoHandle::from_file(file)) {
+        return Err(StoreError::io(
+            path().as_ref(),
+            std::io::Error::from_raw_os_error(5),
+        ));
+    }
+    file.durable_sync_data()
+        .map_err(|e| StoreError::io(path().as_ref(), e))
+}
+
 /// Sibling `{filename}.tmp` next to `path` (keeps compound suffixes like `.idx`).
 pub fn tmp_sidecar_path(path: &Path) -> PathBuf {
     let mut name = path
@@ -458,7 +475,7 @@ pub struct TableFile {
     /// until reopen; reads go on.
     poisoned: AtomicBool,
     /// One flusher at a time, so a second never returns before the first's sync.
-    pub flush_lock: Mutex<()>,
+    flush_lock: Mutex<()>,
     /// [`GrowPolicy`] as u8. Idx uses 1 MiB; SH body uses 64 KiB; Class A slabs.
     pub grow_policy: AtomicU8,
 }
@@ -789,8 +806,7 @@ impl TableFile {
         Ok(())
     }
 
-    #[doc(hidden)]
-    pub fn write_trailer(&self, logical: u64) -> Result<(), StoreError> {
+    fn write_trailer(&self, logical: u64) -> Result<(), StoreError> {
         if logical < TRAILING_FOOTER_LEN as u64 {
             return Err(StoreError::Corrupt("trailing header logical short"));
         }
@@ -1707,8 +1723,7 @@ impl TableFile {
 
     /// Persist 8-byte HWM field (complete pwrite of the unit). Refused on a
     /// poisoned file; only a flush republishes there.
-    #[doc(hidden)]
-    pub fn persist_hwm(&self, logical: u64) -> Result<(), StoreError> {
+    fn persist_hwm(&self, logical: u64) -> Result<(), StoreError> {
         self.refuse_if_poisoned()?;
         self.republish_hwm(logical)
     }
@@ -1727,8 +1742,7 @@ impl TableFile {
         self.pwrite_length(self.header_len_to_persist(), hwm_off, &bytes)
     }
 
-    #[doc(hidden)]
-    pub fn persist_logical_len(&self, logical: u64) -> Result<(), StoreError> {
+    fn persist_logical_len(&self, logical: u64) -> Result<(), StoreError> {
         if self.trailing_header {
             // Full trailer is the durability unit (magic+schema+kind+HWM+ext).
             self.write_trailer(logical)?;
@@ -1801,17 +1815,7 @@ impl TableFile {
                 ));
             }
         }
-        #[cfg(debug_assertions)]
-        {
-            let paths: Vec<&Path> = files.iter().map(|f| f.path.as_path()).collect();
-            note_sync_barrier(&paths);
-        }
-        // The io_uring `Fsync` ops below never reach `Durable`.
-        #[cfg(debug_assertions)]
-        if crate::durability::flushes_skipped() {
-            return Ok(());
-        }
-        Self::durable_sync_overlapped(files, extra)
+        Self::sync_overlapped_barrier(files, extra)
     }
 
     /// One overlapped sync of lengths already written into the headers.
@@ -1831,7 +1835,7 @@ impl TableFile {
         for f in files {
             f.needs_sync.store(false, Ordering::Release);
         }
-        let synced = Self::sync_published_lengths(files);
+        let synced = Self::sync_overlapped_barrier(files, &[]);
         if synced.is_err() {
             for f in files {
                 f.needs_sync.store(true, Ordering::Release);
@@ -1840,16 +1844,21 @@ impl TableFile {
         synced
     }
 
-    fn sync_published_lengths(files: &[&TableFile]) -> Result<(), StoreError> {
+    fn sync_overlapped_barrier(
+        files: &[&TableFile],
+        extra: &[(&Path, &File)],
+    ) -> Result<(), StoreError> {
         #[cfg(debug_assertions)]
         {
-            let paths: Vec<&Path> = files.iter().map(|f| f.path.as_path()).collect();
-            note_sync_barrier(&paths);
+            if SYNC_BARRIER_TRACE.with(|on| on.get()) {
+                let paths: Vec<&Path> = files.iter().map(|f| f.path.as_path()).collect();
+                note_sync_barrier(&paths);
+            }
             if crate::durability::flushes_skipped() {
                 return Ok(());
             }
         }
-        Self::durable_sync_overlapped(files, &[])
+        Self::durable_sync_overlapped(files, extra)
     }
 
     fn durable_sync_overlapped(
@@ -1922,8 +1931,7 @@ impl TableFile {
         synced
     }
 
-    #[doc(hidden)]
-    pub fn persist_and_sync(&self) -> Result<(), StoreError> {
+    fn persist_and_sync(&self) -> Result<(), StoreError> {
         let logical = self.header_len_to_persist();
         self.persist_logical_len(logical)?;
         #[cfg(debug_assertions)]

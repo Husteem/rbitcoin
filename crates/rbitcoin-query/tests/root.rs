@@ -774,7 +774,7 @@ fn write_behind_does_not_name_a_create_whose_header_write_failed() {
     rbitcoin_store::io_handle::arm_fail_hwm_pwrites(loc, 8);
     let (h1, t1) = coinbase_block(1, fk0, Some(h0.hash));
     let connected = q.connect_block(Height(1), &h1, &[t1]);
-    rbitcoin_store::io_handle::disarm_pwrite(loc);
+    rbitcoin_store::io_handle::disarm_handle(loc);
     let _ = q.apply_sh_pending();
     let _ = q.advance_sh_include_hwm();
     assert_eq!(
@@ -933,7 +933,7 @@ fn check_clear_archived_body_sync_and_write_channel() {
     let body = q.store().txs.body.body.io_handle();
     rbitcoin_store::io_handle::arm_fail_sync(body, 1);
     let cleared = q.clear_archived_body_here(&hash0);
-    rbitcoin_store::io_handle::disarm_sync(body);
+    rbitcoin_store::io_handle::disarm_handle(body);
     assert!(cleared.is_err());
 
     let (_dir2, q2) = temp_query("clear-on-write-channel");

@@ -289,14 +289,8 @@ fn append_body_enospc_reopens_at_the_prefix() {
     let batch: Vec<_> = (0..10u32).map(|i| vec![edge(1, i)]).collect();
     t.append(&batch).unwrap();
     let body = t.body.io_handle();
-    struct Disarm(rbitcoin_store::io_handle::IoHandle);
-    impl Drop for Disarm {
-        fn drop(&mut self) {
-            rbitcoin_store::io_handle::disarm_pwrite(self.0);
-        }
-    }
     rbitcoin_store::io_handle::arm_short_pwrite(body);
-    let disarm = Disarm(body);
+    let disarm = rbitcoin_store::io_handle::FaultGuard::handle(body);
     let more: Vec<_> = (0..5u32).map(|i| vec![edge(2, i)]).collect();
     let err = t.append(&more).expect_err("input.body disk full");
     assert!(matches!(err, StoreError::Io { .. }), "{err}");

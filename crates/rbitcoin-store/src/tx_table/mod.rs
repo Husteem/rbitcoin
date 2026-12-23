@@ -3844,7 +3844,8 @@ impl TxTable {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn disarm_short_body_pwrite(&self) {
-        crate::io_handle::disarm_short_pwrite();
+        crate::io_handle::disarm_handle(self.body.body_write_fd());
+        crate::io_handle::disarm_handle(self.seqsigwit.body_write_fd());
     }
 
     #[allow(clippy::too_many_arguments)] // IO/session args stay unbundled

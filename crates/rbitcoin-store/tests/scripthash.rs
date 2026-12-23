@@ -322,7 +322,7 @@ fn check_ingest_replaced_slab_sync_barriers() {
         let err = t
             .put_create_batch_append(&[rec(sh, 3, 0), rec(sh, 4, 0)])
             .unwrap_err();
-        rbitcoin_store::io_handle::disarm_sync(handle);
+        rbitcoin_store::io_handle::disarm_handle(handle);
         assert!(matches!(err, StoreError::Io { .. }), "{err}");
         drop(t);
         let t = ScriptHashTable::open_tiny(&dir).unwrap();
@@ -337,7 +337,7 @@ fn check_ingest_replaced_slab_sync_barriers() {
     let err = t
         .put_create_batch_append(&[rec(sh, 3, 0), rec(sh, 4, 0)])
         .unwrap_err();
-    rbitcoin_store::io_handle::disarm_sync(handle);
+    rbitcoin_store::io_handle::disarm_handle(handle);
     assert!(matches!(err, StoreError::Io { .. }), "{err}");
     assert_eq!(word_at(t.ovf_file(), off), before);
     assert!(!read_alloc_header(t.ovf_file())
@@ -351,7 +351,7 @@ fn check_ingest_replaced_slab_sync_barriers() {
     let handle = t.ovf_file().io_handle();
     rbitcoin_store::io_handle::arm_fail_sync_after(handle, 2, 1);
     let out = t.put_create_batch_append(&[rec(sh, 3, 0), rec(sh, 4, 0)]);
-    rbitcoin_store::io_handle::disarm_sync(handle);
+    rbitcoin_store::io_handle::disarm_handle(handle);
     assert!(!read_alloc_header(t.ovf_file())
         .unwrap()
         .0
@@ -367,7 +367,7 @@ fn check_ingest_replaced_slab_sync_barriers() {
         let handle = t.ovf_file().io_handle();
         rbitcoin_store::io_handle::arm_fail_sync_after(handle, 3, 1);
         let out = t.put_create_batch_append(&[rec(sh, 3, 0), rec(sh, 4, 0)]);
-        rbitcoin_store::io_handle::disarm_sync(handle);
+        rbitcoin_store::io_handle::disarm_handle(handle);
         assert!(matches!(out, Err(StoreError::Io { .. })), "{out:?}");
         assert!(dir.join(SH_DIRTY_NAME).exists());
     }
@@ -394,7 +394,7 @@ fn check_main_head_sync_before_free_and_mark_drop() {
     let before = word_at(body, off);
     rbitcoin_store::io_handle::arm_fail_sync(handle, 1);
     let out = t.put_create_batch_append(&[rec(sh, 3, 0), rec(sh, 4, 0), rec(sh, 5, 0)]);
-    rbitcoin_store::io_handle::disarm_sync(handle);
+    rbitcoin_store::io_handle::disarm_handle(handle);
     assert_eq!(word_at(body, off), before);
     assert!(matches!(out, Err(StoreError::Io { .. })), "{out:?}");
     assert!(!read_alloc_header(body).unwrap().0.free_head.contains(&off));
@@ -405,7 +405,7 @@ fn check_main_head_sync_before_free_and_mark_drop() {
         assert!(!dir.join(SH_DIRTY_NAME).exists());
         rbitcoin_store::io_handle::arm_fail_sync(handle, 1);
         let out = t.put_create_batch_append(&[rec(sh, 3, 0)]);
-        rbitcoin_store::io_handle::disarm_sync(handle);
+        rbitcoin_store::io_handle::disarm_handle(handle);
         assert!(matches!(out, Err(StoreError::Io { .. })), "{out:?}");
         assert!(dir.join(SH_DIRTY_NAME).exists());
     }
@@ -493,7 +493,7 @@ fn check_ingest_frees_sealed_ovf_after_sync() {
         };
         rbitcoin_store::io_handle::arm_fail_sync(handle, 1);
         let out = t.put_create_batch_append(&[rec(sh, 3, 0), rec(sh, 4, 0)]);
-        rbitcoin_store::io_handle::disarm_sync(handle);
+        rbitcoin_store::io_handle::disarm_handle(handle);
         assert_eq!(word_at(t.ovf_file(), off), before, "l1={l1}: {out:?}");
         assert!(
             matches!(out, Err(StoreError::Io { .. })),
@@ -549,7 +549,7 @@ fn ingest_sealed_ovf_and_freelist_sync_barriers() {
         let err = t
             .put_create_batch_append(&[rec(b, 10, 0), rec(b, 11, 0)])
             .unwrap_err();
-        rbitcoin_store::io_handle::disarm_sync(handle);
+        rbitcoin_store::io_handle::disarm_handle(handle);
         assert!(matches!(err, StoreError::Io { .. }), "{err}");
         drop(t);
         let t = ScriptHashTable::open_tiny(&dir).unwrap();
@@ -2624,13 +2624,6 @@ fn extent_empty_page_unlink_neighborhood() {
     }
 }
 
-struct DisarmPwrite(rbitcoin_store::io_handle::IoHandle);
-impl Drop for DisarmPwrite {
-    fn drop(&mut self) {
-        rbitcoin_store::io_handle::disarm_pwrite(self.0);
-    }
-}
-
 fn ingest_handle_and_ahead(
     t: &ScriptHashTable,
 ) -> (rbitcoin_store::io_handle::IoHandle, std::path::PathBuf) {
@@ -2686,7 +2679,7 @@ fn unlink_batch_publish_merge_and_single_sync_barriers() {
         put_create(&t2, rec(b2, i + 10, i as u32));
     }
     let body_h = t2.ovf_file().io_handle();
-    let _disarm_body = DisarmPwrite(body_h);
+    let _disarm_body = rbitcoin_store::io_handle::FaultGuard::handle(body_h);
     rbitcoin_store::io_handle::arm_fail_sync_after(body_h, 3, 1);
     t2.unlink_creates_batch(&[(a2, vec![Fk(2)]), (b2, vec![Fk(12)])])
         .unwrap();
@@ -2706,7 +2699,7 @@ fn unlink_batch_publish_merge_and_single_sync_barriers() {
         put_create(&t3, rec(b3, i + 10, i as u32));
     }
     let (head_h, ahead) = ingest_handle_and_ahead(&t3);
-    let _disarm_head = DisarmPwrite(head_h);
+    let _disarm_head = rbitcoin_store::io_handle::FaultGuard::handle(head_h);
     rbitcoin_store::io_handle::arm_fail_sync_after(head_h, 1, 1);
     t3.unlink_creates_batch(&[(a3, vec![Fk(2)]), (b3, vec![Fk(12)])])
         .unwrap();
@@ -2737,7 +2730,7 @@ fn drop_ingest_covered_by_packed_main_syncs_the_head_once() {
         head.insert(&b, &ShHeadValue::inline_one(Fk(12))).unwrap();
     }
     let (handle, ahead) = ingest_handle_and_ahead(&t);
-    let _disarm = DisarmPwrite(handle);
+    let _disarm = rbitcoin_store::io_handle::FaultGuard::handle(handle);
     rbitcoin_store::io_handle::arm_fail_sync_after(handle, 1, 1);
     t.drop_ingest_covered_by_packed_main(0).unwrap();
     let g = t.ingest.lock().unwrap();
@@ -3910,7 +3903,7 @@ fn dirty_mark_ingest_sync_seed_and_stage_failure_contracts() {
     let err = t1
         .put_create_batch_append(&[rec(script_hash(&[0x62]), 1, 0)])
         .expect_err("the new ingest head was not synced");
-    rbitcoin_store::io_handle::disarm_sync(handle);
+    rbitcoin_store::io_handle::disarm_handle(handle);
     assert!(matches!(err, StoreError::Io { .. }), "{err}");
     assert!(dir1.join(SH_DIRTY_NAME).exists());
     t1.flush().unwrap();
@@ -3929,7 +3922,7 @@ fn dirty_mark_ingest_sync_seed_and_stage_failure_contracts() {
     let err2 = t2
         .put_create_batch_append(&[rec(sh2, 2, 0)])
         .expect_err("the seed read was not failed");
-    rbitcoin_store::io_handle::disarm_fail_pread_len();
+    rbitcoin_store::io_handle::disarm_thread();
     assert!(matches!(err2, StoreError::Io { .. }), "{err2}");
     assert!(!marker2.exists());
     assert_eq!(create_fks(&t2, &sh2), vec![1]);
@@ -3946,7 +3939,7 @@ fn dirty_mark_ingest_sync_seed_and_stage_failure_contracts() {
     let h3 = t3.ovf_file().io_handle();
     rbitcoin_store::io_handle::arm_fail_pread_after(h3, 1, 1);
     let err3 = t3.put_create_batch_append(&[rec(sh3, 3, 0)]);
-    rbitcoin_store::io_handle::disarm_pwrite(h3);
+    rbitcoin_store::io_handle::disarm_handle(h3);
     assert!(matches!(err3, Err(StoreError::Io { .. })), "{err3:?}");
     assert!(marker3.exists());
     t3.put_create_batch_append(&[rec(script_hash(&[0x64]), 1, 0)])
@@ -4015,12 +4008,12 @@ fn a_read_after_a_published_batch_does_not_hold_the_mark() {
     }
     let mut recs: Vec<_> = fillers.iter().map(|key| rec(*key, 1, 0)).collect();
     recs.push(rec(victim, 3, 0));
-    // Thread-local: a per-fd arm is cleared by other tests while the first
-    // batch of this append is still committing.
+    // Thread-local: does not collide with another test's per-fd arm while the
+    // first batch of this append is still committing.
     let slab = rbitcoin_store::scripthash_layout::slab_bytes(0) as usize;
     rbitcoin_store::io_handle::arm_fail_pread_len(slab, 1);
     let err = t.put_create_batch_append(&recs);
-    rbitcoin_store::io_handle::disarm_fail_pread_len();
+    rbitcoin_store::io_handle::disarm_thread();
     assert!(matches!(err, Err(StoreError::Io { .. })), "{err:?}");
     assert!(
         !marker.exists(),
@@ -4045,7 +4038,7 @@ fn dirty_mark_marker_sync_create_and_unlink_failures() {
     assert!(!marker1.exists());
     rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(1);
     let err1 = t1.put_create_batch_append(&[rec(script_hash(&[0x72]), 1, 0)]);
-    rbitcoin_store::io_handle::disarm_thread_writes();
+    rbitcoin_store::io_handle::disarm_thread();
     assert!(matches!(err1, Err(StoreError::Io { .. })), "{err1:?}");
     assert!(marker1.exists());
     t1.put_create_batch_append(&[rec(script_hash(&[0x73]), 1, 0)])
@@ -4065,7 +4058,7 @@ fn dirty_mark_marker_sync_create_and_unlink_failures() {
         rec(script_hash(&[0x82]), 1, 0),
         rec(script_hash(&[0x82]), 2, 0),
     ]);
-    rbitcoin_store::io_handle::disarm_thread_writes();
+    rbitcoin_store::io_handle::disarm_thread();
     assert!(matches!(err2, Err(StoreError::Io { .. })), "{err2:?}");
     t2.flush().unwrap();
     let after2 = read_alloc_header(t2.ovf_file()).unwrap().0;
@@ -4083,7 +4076,7 @@ fn dirty_mark_marker_sync_create_and_unlink_failures() {
     let before3 = read_alloc_header(t3.ovf_file()).unwrap().0;
     rbitcoin_store::io_handle::arm_fail_dir_sync_after(6, 2);
     let err3 = t3.put_create_batch_append(&[rec(key3, 1, 0), rec(key3, 2, 0)]);
-    rbitcoin_store::io_handle::disarm_thread_writes();
+    rbitcoin_store::io_handle::disarm_thread();
     assert!(matches!(err3, Err(StoreError::Io { .. })), "{err3:?}");
     assert_eq!(create_fks(&t3, &key3), vec![1, 2]);
     let published3 = read_alloc_header(t3.ovf_file()).unwrap().0;
@@ -4204,7 +4197,7 @@ fn a_sealed_append_does_not_sync_an_untouched_overflow_file() {
     };
     rbitcoin_store::io_handle::arm_fail_sync(untouched, 1);
     let out = t.put_create_batch_append(&[rec(newer, 3, 0)]);
-    rbitcoin_store::io_handle::disarm_sync(untouched);
+    rbitcoin_store::io_handle::disarm_handle(untouched);
     assert!(
         out.is_ok(),
         "an untouched sealed file blocked the append: {out:?}"
@@ -4554,13 +4547,7 @@ fn scripthash_alloc_flush_and_pack_session_neighborhood() {
         body.set_logical_len(body.logical_len()).unwrap();
         let handle = body.io_handle();
         rbitcoin_store::io_handle::arm_fail_flush(handle, 1);
-        struct Disarm(rbitcoin_store::io_handle::IoHandle);
-        impl Drop for Disarm {
-            fn drop(&mut self) {
-                rbitcoin_store::io_handle::disarm_pwrite(self.0);
-            }
-        }
-        let _d = Disarm(handle);
+        let _d = rbitcoin_store::io_handle::FaultGuard::handle(handle);
         assert!(t.flush_all_bodies().is_err());
     }
 
