@@ -903,10 +903,11 @@ pub fn io_loop(
                 p.last_log = now;
             }
         }
-        let t_read = Instant::now();
-        let read = plan_window(query, start, target)
-            .and_then(|end| Ok((end, read_window(query, start, end)?)));
-        let (end, window) = match read {
+        let read = plan_window(query, start, target).and_then(|end| {
+            let t_read = Instant::now();
+            Ok((end, read_window(query, start, end)?, t_read.elapsed()))
+        });
+        let (end, window, read_took) = match read {
             Ok(read) => read,
             Err(_) if query.disconnected_since(gen) => {
                 cursor = None;
@@ -914,7 +915,7 @@ pub fn io_loop(
             }
             Err(e) => return Err(e),
         };
-        let read_ns = t_read.elapsed().as_nanos() as u64;
+        let read_ns = read_took.as_nanos() as u64;
         stages.add_read(read_ns);
         (hooks.before_send)();
         if tx
