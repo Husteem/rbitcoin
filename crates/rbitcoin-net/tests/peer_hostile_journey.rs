@@ -293,6 +293,35 @@ fn addr_relay_past_a_closed_neighbor_keeps_the_sender() {
     assert!(got.iter().all(|r| rows.contains(r)), "{got:?}");
 }
 
+/// Core answers `getaddr` on inbound connections only: a peer we dialed could
+/// plant addresses in the book and read them back to recognize this node.
+#[test]
+fn getaddr_is_answered_on_inbound_connections_only() {
+    let (_dir, chain) = rbitcoin_net::chain::tiny_regtest_hub_labeled("getaddr-outbound");
+    let chain = rbitcoin_net::ChainHub::into_arc(chain);
+    let now = 1_700_000_000u64;
+    let (peers, book) = hostile_peer_book(Some(now));
+    book.lock()
+        .unwrap()
+        .add_addr("93.184.216.34:8333".parse().unwrap());
+    let sock = |n: u8| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(5, 6, 7, n)), 8333);
+    for (n, conn) in [
+        (1, rbitcoin_net::peers::PeerConnType::OutboundFullRelay),
+        (2, rbitcoin_net::peers::PeerConnType::Manual),
+    ] {
+        let dialed = peers.register(sock(n), sock(n), &hostile_ver(sock(n)), false, conn);
+        dialed.set_wants_addrv2();
+        let (out_tx, mut out_rx) = dialed.open_out();
+        on_getaddr(&chain, &out_tx, Some(dialed.as_ref())).unwrap();
+        assert!(
+            out_rx.try_recv().is_err(),
+            "a peer we dialed gets no getaddr reply ({conn:?})"
+        );
+    }
+    let inbound = reg_v2(&peers, sock(3));
+    assert_eq!(getaddr_v2_rows(&chain, &inbound).len(), 1);
+}
+
 /// Self-announcements keep full time across ports, v1 `getaddr` stamps only
 /// returned rows, and a future peers-file timestamp is backdated once.
 #[test]
