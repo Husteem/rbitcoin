@@ -126,6 +126,17 @@ assert_ok "macos job runs the platform smoke" \
   bash -c 'awk "/^  macos:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^ +run: \\./scripts/ci-os-smoke\\.sh$"' _ "$ROOT/.github/workflows/ci.yml"
 assert_ok "macos job runs the workspace suite with skip-flushes" \
   bash -c 'awk "/^  macos:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^ +run: cargo test --workspace --exclude rbitcoin-bench --features skip-flushes$"' _ "$ROOT/.github/workflows/ci.yml"
+# One build feeds both runs. The smoke comes before the ram disk step, so it
+# keeps real disk and the default TMPDIR.
+assert_ok "macos job builds once, then smoke on real disk, then the suite" \
+  bash -c 'got="$(awk "/^  macos:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -oE -- "--features skip-flushes --no-run$|run: \./scripts/ci-os-smoke\.sh|CI_OS_SMOKE_BUILD_JSON:|macos-test-ramdisk\.sh|--features skip-flushes$|cargo check -p rbitcoin-node -p rbitcoin-cli")"
+    want="--features skip-flushes --no-run
+CI_OS_SMOKE_BUILD_JSON:
+run: ./scripts/ci-os-smoke.sh
+cargo check -p rbitcoin-node -p rbitcoin-cli
+macos-test-ramdisk.sh
+--features skip-flushes"
+    test "$got" = "$want"' _ "$ROOT/.github/workflows/ci.yml"
 assert_ok "macos job starts with the other jobs (no needs)" \
   bash -c '! awk "/^  macos:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^    needs:"' _ "$ROOT/.github/workflows/ci.yml"
 assert_ok "ci has no separate macos-test job" \

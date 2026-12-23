@@ -95,8 +95,8 @@ Required jobs: `qc`, `test`, `windows`, `macos`, `coverage`, `pread-release`, an
 script self-tests, then clippy, on one runner. `nixos-module-eval` waits for `qc` and runs beside `pread-release` and
 `toolchains`. It does not gate `coverage`. It is not a Protected status
 check until the ruleset names it. Poll with `--interest nixos-module-eval`.
-`macos` runs smoke then the workspace suite on `macos-26` with
-`--features skip-flushes`, on one runner.
+`macos` builds the workspace suite once on `macos-26` with
+`--features skip-flushes`, then runs the smoke and the suite from it.
 `pread-release` is GitHub Actions only:
 `RBITCOIN_IO=pread cargo test -p rbitcoin-store -p rbitcoin-query`, then
 `cargo check --release` and `cargo doc`, after `qc`. `toolchains` is the same wait: the fuzz-run self-test,

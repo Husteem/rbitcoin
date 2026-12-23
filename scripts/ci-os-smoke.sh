@@ -3,6 +3,10 @@
 # hit OS-specific IO / RAM / mmap probes, a few-block query confirm (IOCP /
 # pool vs uring), Darwin's RPC / Esplora unix socket binds, plus
 # rbitcoin-node --smoke. Not a packaged snapshot.
+#
+# CI_OS_SMOKE_BUILD_JSON names the output of a workspace
+# `cargo test --no-run --message-format=json`. The smoke then runs those
+# binaries: `cargo test -p` picks other features and compiles them again.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -75,6 +79,44 @@ if [[ "${CI_OS_SMOKE_DRY_RUN:-}" == "1" ]]; then
   exit 0
 fi
 
+# Print the path of one built executable, then its crate directory.
+built_exe() {
+  python3 -I - "$CI_OS_SMOKE_BUILD_JSON" "$@" <<'PY'
+import json, os, sys
+
+path, pkg, kind, name = sys.argv[1:]
+found = None
+with open(path, encoding="utf-8") as build:
+    for line in build:
+        if not line.startswith("{"):
+            continue
+        m = json.loads(line)
+        if m.get("reason") != "compiler-artifact" or not m.get("executable"):
+            continue
+        crate = os.path.dirname(m["manifest_path"])
+        target = m["target"]
+        if os.path.basename(crate) == pkg and target["name"] == name and kind in target["kind"]:
+            found = (m["executable"], crate)
+if found is None:
+    sys.exit(f"ci-os-smoke: no {pkg} {kind} {name} in {path}")
+print("\n".join(found))
+PY
+}
+
+# Run one test binary with libtest arguments, in its crate directory as
+# cargo does.
+run_test_bin() {
+  local pkg="$1" bin="$2"
+  shift 2
+  if [[ -z "${CI_OS_SMOKE_BUILD_JSON:-}" ]]; then
+    cargo test -p "$pkg" --test "$bin" -- "$@"
+    return
+  fi
+  local built
+  built="$(built_exe "$pkg" test "$bin")" || return 1
+  (cd "${built#*$'\n'}" && "${built%%$'\n'*}" "$@")
+}
+
 # A filter that matches nothing is a stale filter, not a pass: libtest reports
 # "running 0 tests" and exits 0, so the gate would silently shrink on a rename.
 # List each crate binary once, verify every filter matches, then run libtest
@@ -99,7 +141,7 @@ run_filtered_bin() {
     return 0
   fi
   local listed
-  if ! listed="$(cargo test -q -p "$pkg" --test "$bin" -- --list)"; then
+  if ! listed="$(run_test_bin "$pkg" "$bin" --list)"; then
     echo "ci-os-smoke: failed to list tests in $pkg --test $bin" >&2
     exit 1
   fi
@@ -112,7 +154,8 @@ run_filtered_bin() {
       exit 1
     fi
   done
-  cargo test -p "$pkg" --test "$bin" -- "${filters[@]}" ${skips[@]+"${skips[@]}"}
+  echo "ci-os-smoke: $pkg --test $bin"
+  run_test_bin "$pkg" "$bin" "${filters[@]}" ${skips[@]+"${skips[@]}"}
 }
 
 run_filtered_bin rbitcoin-store suite "${STORE_PLATFORM_FILTERS[@]}" -- ${STORE_PLATFORM_SKIPS[@]+"${STORE_PLATFORM_SKIPS[@]}"}
@@ -122,12 +165,15 @@ run_filtered_bin rbitcoin-rpc suite ${RPC_PLATFORM_FILTERS[@]+"${RPC_PLATFORM_FI
 run_filtered_bin rbitcoin-esplora suite ${ESPLORA_PLATFORM_FILTERS[@]+"${ESPLORA_PLATFORM_FILTERS[@]}"}
 run_filtered_bin rbitcoin-net listen ${NET_PLATFORM_FILTERS[@]+"${NET_PLATFORM_FILTERS[@]}"}
 
-cargo build -p rbitcoin-node -p rbitcoin-cli
-
-bin_root="${CARGO_TARGET_DIR:-target}/debug"
-node="${bin_root}/rbitcoin-node"
-if [[ -f "${node}.exe" ]]; then
-  node="${node}.exe"
+if [[ -n "${CI_OS_SMOKE_BUILD_JSON:-}" ]]; then
+  node="$(built_exe rbitcoin-node bin rbitcoin-node)"
+  node="${node%%$'\n'*}"
+else
+  cargo build -p rbitcoin-node -p rbitcoin-cli
+  node="${CARGO_TARGET_DIR:-target}/debug/rbitcoin-node"
+  if [[ -f "${node}.exe" ]]; then
+    node="${node}.exe"
+  fi
 fi
 if [[ ! -f "$node" ]]; then
   echo "ci-os-smoke: missing $node" >&2

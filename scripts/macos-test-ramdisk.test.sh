@@ -63,13 +63,14 @@ ram_disk_step_body() {
 macos_job() {
   awk '/^  macos:/{p=1;next} p&&/^  [a-z]/{exit} p' "$ROOT/.github/workflows/ci.yml"
 }
-assert_ok "macos job caches workspace crates under a new key" bash -c '
+assert_ok "macos job does not cache workspace crates" bash -c '
   set -euo pipefail
   job=$1
-  printf "%s\n" "$job" | grep -Eq "^[[:space:]]+cache-workspace-crates: \"true\"$"
-  printf "%s\n" "$job" | grep -Eq "^[[:space:]]+prefix-key: v2-ws$"
-  # A stamp saved after a rebuild can describe sources the workspace cache
-  # never stored. Rewinding checkout mtimes onto that cache runs stale tests.
+  if printf "%s\n" "$job" | grep -Eq "^[[:space:]]+cache-workspace-crates:"; then
+    exit 1
+  fi
+  # A stamp saved after a rebuild can describe sources the cache never
+  # stored. Rewinding checkout mtimes onto that cache runs stale tests.
   if printf "%s\n" "$job" | grep -Eq "macos-test-freshen|macos-src"; then
     exit 1
   fi
