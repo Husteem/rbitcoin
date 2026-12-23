@@ -9,7 +9,7 @@ use bitcoin::hashes::Hash;
 use bitcoin::BlockHash;
 use rbitcoin_ibd::ibd::assign::{assign_work_ordered, inflight_add_peer, AssignDepth};
 use rbitcoin_ibd::ibd::dial::{
-    dial_batch, disconnect_stalled_block_peers_at, release_peer_block_work,
+    disconnect_stalled_block_peers_at, release_peer_block_work, DialEnv, Dials,
 };
 use rbitcoin_ibd::ibd::events::{apply_block_framed, apply_notfound, apply_peer_event, FramedBody};
 use rbitcoin_ibd::ibd::peer_io::{
@@ -944,7 +944,6 @@ async fn ibd_dial_of_a_connect_target_is_manual() {
         body: body_tx,
         ctrl: ctrl_tx,
     };
-    let clock = rbitcoin_consensus::NodeClock::new();
     for (connect, want, label) in [
         (vec![target], PeerConnType::Manual, "manual"),
         (
@@ -954,24 +953,18 @@ async fn ibd_dial_of_a_connect_target_is_manual() {
         ),
     ] {
         rbitcoin_log::capture_logs(true);
-        let r = dial_batch(
-            &book,
-            1,
-            HashSet::new(),
-            &[],
-            &[],
-            seed.magic,
-            "127.0.0.1:0".parse().unwrap(),
-            Some(0),
-            sinks.clone(),
-            Duration::from_secs(5),
-            None,
-            rbitcoin_net::socks::Dialer::Direct,
-            &clock,
-            None,
-            &connect,
-        )
-        .await;
+        let mut dials = Dials::new(DialEnv {
+            magic: seed.magic,
+            local_addr: "127.0.0.1:0".parse().unwrap(),
+            sinks: sinks.clone(),
+            connect_timeout: Duration::from_secs(5),
+            dialer: rbitcoin_net::socks::Dialer::Direct,
+            clock: rbitcoin_consensus::NodeClock::new(),
+            perms: None,
+            connect,
+        });
+        dials.start_wave(&book, 1, HashSet::new(), &[], &[], Some(0));
+        let r = dials.wait_finished(Duration::from_secs(5)).await;
         let logs: Vec<String> = rbitcoin_log::take_logs()
             .into_iter()
             .map(|(_, l)| l)

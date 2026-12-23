@@ -702,9 +702,9 @@ fn apply_peer_event_body_and_control_surface() {
         }
     }
 
-    /// A redial installs its slots only after the whole batch returns, but
-    /// a peer's reader runs as soon as its handshake ends. Its gossip still
-    /// reaches the book. Own state: no slot at all.
+    /// A peer's reader runs as soon as its handshake ends, before the loop
+    /// gives it a slot. Its gossip still reaches the book. Own state: no slot
+    /// at all.
     fn addrs_from_a_pending_slot(
         hub: &ChainHub,
         gen: BlockHash,

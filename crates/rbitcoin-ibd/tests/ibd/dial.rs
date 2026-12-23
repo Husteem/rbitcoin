@@ -319,7 +319,14 @@ fn cooldown_selection_and_successful_redial_preserve_network_identity() {
         let mut strikes = HashMap::new();
         record_stall_kick(&mut cooldown, &mut strikes, a, now);
         let mut exclude = dial_blocked_addrs(&[], &cooldown, now);
-        assert!(replacement_available(&book, &[], None, &cooldown, now));
+        assert!(replacement_available(
+            &book,
+            &HashSet::new(),
+            &[],
+            None,
+            &cooldown,
+            now
+        ));
         assert_eq!(
             admit_cooldown_fallback(&book, &mut exclude, &[], &cooldown, now, &HashSet::new()),
             None
@@ -327,7 +334,14 @@ fn cooldown_selection_and_successful_redial_preserve_network_identity() {
         assert!(exclude.contains(&a));
         book.note_attempt_addr(a);
         record_stall_kick(&mut cooldown, &mut strikes, b, now);
-        assert!(!replacement_available(&book, &[], None, &cooldown, now));
+        assert!(!replacement_available(
+            &book,
+            &HashSet::new(),
+            &[],
+            None,
+            &cooldown,
+            now
+        ));
         exclude = dial_blocked_addrs(&[], &cooldown, now);
         assert_eq!(
             admit_cooldown_fallback(&book, &mut exclude, &[], &cooldown, now, &HashSet::new()),
@@ -370,6 +384,7 @@ fn cooldown_selection_and_successful_redial_preserve_network_identity() {
         );
         assert!(replacement_available(
             &book,
+            &HashSet::new(),
             &[],
             None,
             &cooldown,
@@ -429,6 +444,7 @@ fn onion_relative_slow_eviction_requires_an_uncooled_replacement() {
         &mut strikes,
         now,
         &book,
+        &HashSet::new(),
         None,
         &mut suspect,
         &mut last_kick,
@@ -448,6 +464,7 @@ fn onion_relative_slow_eviction_requires_an_uncooled_replacement() {
             &mut strikes,
             later,
             &book,
+            &HashSet::new(),
             None,
             &mut suspect,
             &mut last_kick,
@@ -513,7 +530,14 @@ fn dial_error_classification_and_ban_refusal_rules() {
 
     let spare = rbitcoin_net::NetAddr::from_socket(addr(33));
     book.add_addr(spare);
-    assert!(replacement_available(&book, &[], None, &cooldown, now));
+    assert!(replacement_available(
+        &book,
+        &HashSet::new(),
+        &[],
+        None,
+        &cooldown,
+        now
+    ));
     let hub = rbitcoin_net::peers::PeerHub::new();
     hub.set_mock_now(1_700_000_000);
     hub.ban_add(
@@ -524,6 +548,7 @@ fn dial_error_classification_and_ban_refusal_rules() {
     .unwrap();
     assert!(!replacement_available(
         &book,
+        &HashSet::new(),
         &[],
         Some(&hub),
         &cooldown,
@@ -949,12 +974,31 @@ fn routable(a: u8, b: u8, host: u8) -> rbitcoin_net::NetAddr {
     rbitcoin_net::NetAddr::from_socket(SocketAddr::from(([a, b, 0, host], 8333)))
 }
 
+fn dials_to(connect: &[rbitcoin_net::NetAddr], perms: Option<Arc<PeerHub>>) -> Dials {
+    let (body, _) = tokio::sync::mpsc::unbounded_channel();
+    let (ctrl, _) = tokio::sync::mpsc::unbounded_channel();
+    Dials::new(DialEnv {
+        magic: Magic::REGTEST,
+        local_addr: addr(1),
+        sinks: PeerEventSinks {
+            rpc_id: None,
+            body,
+            ctrl,
+        },
+        connect_timeout: Duration::from_millis(50),
+        dialer: rbitcoin_net::socks::Dialer::Direct,
+        clock: rbitcoin_consensus::NodeClock::new(),
+        perms,
+        connect: connect.to_vec(),
+    })
+}
+
 /// `--connect` targets are manual: Core holds them to no netgroup rule, so
 /// two in one /16 are both dialled. The book's automatic picks still take
-/// one per /16 and skip the /16s those targets hold. The batch is cancelled
-/// before any connect, so nothing is dialled; `attempted` is the pick.
+/// one per /16 and skip the /16s those targets hold. The runtime never runs,
+/// so nothing is dialled.
 #[test]
-fn dial_batch_exempts_connect_targets_from_the_group_rule() {
+fn dial_wave_exempts_connect_targets_from_the_group_rule() {
     let pinned = [routable(45, 1, 1), routable(45, 1, 2)];
     let mut book = AddrMan::new();
     for a in [
@@ -966,44 +1010,19 @@ fn dial_batch_exempts_connect_targets_from_the_group_rule() {
     ] {
         book.add_addr(a);
     }
-    let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
-    let sinks = PeerEventSinks {
-        rpc_id: None,
-        body: body_tx,
-        ctrl: ctrl_tx,
-    };
     let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
         .build()
         .unwrap();
-    let r = rt.block_on(dial_batch(
-        &book,
-        8,
-        HashSet::new(),
-        &[],
-        &[],
-        Magic::REGTEST,
-        addr(1),
-        Some(0),
-        sinks,
-        Duration::from_millis(50),
-        Some(Arc::new(std::sync::atomic::AtomicBool::new(true))),
-        rbitcoin_net::socks::Dialer::Direct,
-        &rbitcoin_consensus::NodeClock::new(),
-        None,
-        &pinned,
-    ));
-    assert!(r.slots.is_empty() && r.failed.is_empty());
-    assert_eq!(r.attempted, vec![pinned[0], pinned[1], routable(45, 2, 1)]);
+    let _rt = rt.enter();
+    let wave = dials_to(&pinned, None).start_wave(&book, 8, HashSet::new(), &[], &[], Some(0));
+    assert_eq!(wave, vec![pinned[0], pinned[1], routable(45, 2, 1)]);
 }
 
 /// A banned book row is excluded before selection: refused at dial
-/// time it would still spend its netgroup in every batch while its
-/// rank is unchanged. Cancelled before any connect, like above;
-/// `attempted` is the pick.
+/// time it would still spend its netgroup in every wave while its
+/// rank is unchanged. Nothing is dialled, like above.
 #[test]
-fn dial_batch_skips_banned_book_rows_at_selection() {
+fn dial_wave_skips_banned_book_rows_at_selection() {
     let banned = routable(45, 3, 1);
     let eligible = routable(45, 4, 1);
     let mut book = AddrMan::new();
@@ -1017,36 +1036,12 @@ fn dial_batch_skips_banned_book_rows_at_selection() {
         true,
     )
     .unwrap();
-    let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
-    let sinks = PeerEventSinks {
-        rpc_id: None,
-        body: body_tx,
-        ctrl: ctrl_tx,
-    };
     let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
         .build()
         .unwrap();
-    let r = rt.block_on(dial_batch(
-        &book,
-        2,
-        HashSet::new(),
-        &[],
-        &[],
-        Magic::REGTEST,
-        addr(1),
-        Some(0),
-        sinks,
-        Duration::from_millis(50),
-        Some(Arc::new(std::sync::atomic::AtomicBool::new(true))),
-        rbitcoin_net::socks::Dialer::Direct,
-        &rbitcoin_consensus::NodeClock::new(),
-        Some(hub),
-        &[],
-    ));
-    assert!(r.slots.is_empty() && r.failed.is_empty());
-    assert_eq!(r.attempted, vec![eligible]);
+    let _rt = rt.enter();
+    let wave = dials_to(&[], Some(hub)).start_wave(&book, 2, HashSet::new(), &[], &[], Some(0));
+    assert_eq!(wave, vec![eligible]);
 }
 
 /// Both `replacement_available` and `admit_cooldown_fallback` require an
@@ -1062,6 +1057,7 @@ fn replacement_and_cooldown_fallback_require_a_free_netgroup() {
     book.add_addr(routable(45, 1, 2));
     assert!(!replacement_available(
         &book,
+        &HashSet::new(),
         &slots,
         None,
         &HashMap::new(),
@@ -1070,6 +1066,7 @@ fn replacement_and_cooldown_fallback_require_a_free_netgroup() {
     book.add_addr(routable(45, 2, 1));
     assert!(replacement_available(
         &book,
+        &HashSet::new(),
         &slots,
         None,
         &HashMap::new(),
@@ -1100,56 +1097,87 @@ fn replacement_and_cooldown_fallback_require_a_free_netgroup() {
     );
 }
 
+/// Eight I2P dials in flight hold back more I2P picks, never a wave. Fewer hold
+/// back nothing: a full wave still offers I2P a place. A wave with nothing to
+/// dial beside them is not a round, and a cooling address is
+/// retried once nothing else is left. The runtime never runs, so no dial ends.
 #[test]
-fn dial_batch_empty_count_or_book() {
-    let book = AddrMan::new();
-    let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
-    let sinks = PeerEventSinks {
-        rpc_id: None,
-        body: body_tx,
-        ctrl: ctrl_tx,
-    };
+fn carried_i2p_dials_do_not_hold_back_other_networks() {
     let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
         .build()
         .unwrap();
-    let r = rt.block_on(dial_batch(
-        &book,
-        0,
-        HashSet::new(),
-        &[],
-        &[],
-        Magic::REGTEST,
-        addr(1),
-        Some(0),
-        sinks.clone(),
-        Duration::from_millis(50),
-        None,
-        rbitcoin_net::socks::Dialer::Direct,
-        &rbitcoin_consensus::NodeClock::new(),
-        None,
-        &[],
-    ));
-    assert!(r.slots.is_empty() && r.failed.is_empty());
-    let r2 = rt.block_on(dial_batch(
-        &book,
-        4,
-        HashSet::new(),
-        &[],
-        &[],
-        Magic::REGTEST,
-        addr(1),
-        None,
-        sinks,
-        Duration::from_millis(50),
-        None,
-        rbitcoin_net::socks::Dialer::Direct,
-        &rbitcoin_consensus::NodeClock::new(),
-        None,
-        &[],
-    ));
-    assert!(r2.slots.is_empty() && r2.failed.is_empty());
+    let _rt = rt.enter();
+    let i2p = |n: u8| rbitcoin_net::NetAddr::I2p {
+        dest: [n; 32],
+        port: 0,
+    };
+    let mut mixed = AddrMan::new();
+    mixed.set_i2p_reachable(true);
+    mixed.add_addr(i2p(1));
+    let mut dials = dials_to(&[], None);
+    dials.start_wave(&mixed, 2, HashSet::new(), &[], &[], Some(0));
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(dials.settle());
+    for a in [routable(45, 1, 1), routable(45, 2, 1), i2p(2)] {
+        mixed.add_addr(a);
+    }
+    let beside = dials.start_wave(&mixed, 2, HashSet::new(), &[], &[], Some(0));
+    assert_eq!(beside, vec![routable(45, 1, 1), i2p(2)]);
+
+    let mut book = AddrMan::new();
+    book.set_i2p_reachable(true);
+    for n in 1..=9 {
+        book.add_addr(i2p(n));
+    }
+    let mut dials = dials_to(&[], None);
+    let first = dials.start_wave(&book, 8, HashSet::new(), &[], &[], Some(0));
+    assert_eq!(first.len(), 8);
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(dials.settle() && dials.can_start_wave());
+
+    let none = dials.start_wave(&book, 8, HashSet::new(), &[], &[], Some(0));
+    assert!(none.is_empty() && dials.can_start_wave());
+    assert!(!dials.settle(), "no round spent");
+    assert!(
+        !replacement_available(
+            &book,
+            &dials.withheld(&book),
+            &[],
+            None,
+            &HashMap::new(),
+            Instant::now()
+        ),
+        "a dial in flight is no replacement for a slow peer"
+    );
+
+    let cooling = routable(45, 1, 1);
+    book.add_addr(cooling);
+    let now = Instant::now();
+    let cooldown = HashMap::from([(cooling, now + Duration::from_secs(600))]);
+    let live = dials.withheld(&book);
+    let mut already = live.clone();
+    already.insert(cooling);
+    assert_eq!(
+        admit_cooldown_fallback(&book, &mut already, &[], &cooldown, now, &live),
+        Some(cooling)
+    );
+    let retry = dials.start_wave(&book, 8, already, &[], &[], Some(0));
+    assert_eq!(retry, vec![cooling]);
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(!dials.settle(), "a clearnet dial does not outlast its wave");
+}
+
+#[test]
+fn dial_wave_with_nothing_to_dial_settles_at_once() {
+    let mut dials = dials_to(&[], None);
+    for count in [0, 4] {
+        assert!(dials
+            .start_wave(&AddrMan::new(), count, HashSet::new(), &[], &[], None)
+            .is_empty());
+        assert!(dials.in_flight() && !dials.can_start_wave());
+        assert!(dials.settle() && !dials.settle(), "one settle per wave");
+        assert!(!dials.in_flight() && dials.can_start_wave());
+    }
 }
 
 /// IBD dials refuse both discouraged and manually banned onion targets across
@@ -1313,6 +1341,7 @@ fn relative_slow_replacement_counts_hub_outbound_sessions() {
     book.add_addr(routable(45, 1, 2));
     assert!(replacement_available(
         &book,
+        &HashSet::new(),
         &[],
         None,
         &HashMap::new(),
@@ -1320,6 +1349,7 @@ fn relative_slow_replacement_counts_hub_outbound_sessions() {
     ));
     assert!(!replacement_available(
         &book,
+        &HashSet::new(),
         &[],
         Some(&hub),
         &HashMap::new(),
@@ -1346,6 +1376,7 @@ fn relative_slow_replacement_counts_hub_outbound_sessions() {
                 &mut strikes,
                 now,
                 book,
+                &HashSet::new(),
                 Some(&hub),
                 &mut suspect,
                 &mut last_kick_ms,
@@ -1942,12 +1973,12 @@ fn relative_slow_pure_edges_and_mature_sample_filters() {
     book.note_connect_failed_addr(rbitcoin_net::NetAddr::from_socket(addr(41)), false);
     let now = Instant::now();
     assert!(
-        !replacement_available(&book, &slots, None, &cooldown, now),
+        !replacement_available(&book, &HashSet::new(), &slots, None, &cooldown, now),
         "a failed last connect is not a replacement"
     );
     book.add(addr(42));
     assert!(
-        replacement_available(&book, &slots, None, &cooldown, now),
+        replacement_available(&book, &HashSet::new(), &slots, None, &cooldown, now),
         "an untried address can replace a kicked peer"
     );
     cooldown.insert(
@@ -1955,7 +1986,7 @@ fn relative_slow_pure_edges_and_mature_sample_filters() {
         now + Duration::from_secs(60),
     );
     assert!(
-        !replacement_available(&book, &slots, None, &cooldown, now),
+        !replacement_available(&book, &HashSet::new(), &slots, None, &cooldown, now),
         "cooling the only clean address leaves no replacement"
     );
     cooldown.clear();
@@ -1967,6 +1998,7 @@ fn relative_slow_pure_edges_and_mature_sample_filters() {
         &mut strikes,
         now,
         &book,
+        &HashSet::new(),
         None,
         &mut suspect,
         &mut last_kick_ms,
@@ -1987,13 +2019,14 @@ fn relative_slow_kick_needs_a_replacement() {
     cooldown.insert(rbitcoin_net::NetAddr::from_socket(addr(42)), now);
     let idle = [dummy_slot(1, addr(40), true)];
     assert!(
-        replacement_available(&book, &idle, None, &cooldown, now),
+        replacement_available(&book, &HashSet::new(), &idle, None, &cooldown, now),
         "a cooldown that ends at now is not still cooling"
     );
     let live_peer = dummy_slot(7, addr(42), true);
     assert!(
         !replacement_available(
             &book,
+            &HashSet::new(),
             std::slice::from_ref(&live_peer),
             None,
             &HashMap::new(),
@@ -2023,6 +2056,7 @@ fn relative_slow_kick_needs_a_replacement() {
         &mut strikes,
         now,
         &kicked_book,
+        &HashSet::new(),
         None,
         &mut suspect,
         &mut last_kick_ms,
@@ -2036,6 +2070,7 @@ fn relative_slow_kick_needs_a_replacement() {
         &mut strikes,
         now,
         &kicked_book,
+        &HashSet::new(),
         None,
         &mut suspect,
         &mut last_kick_ms,
@@ -2056,6 +2091,7 @@ fn relative_slow_kick_needs_a_replacement() {
         &mut strikes,
         now,
         &kicked_book,
+        &HashSet::new(),
         None,
         &mut suspect,
         &mut last_kick_ms,
@@ -2070,6 +2106,7 @@ fn relative_slow_kick_needs_a_replacement() {
         &mut strikes,
         now,
         &kicked_book,
+        &HashSet::new(),
         None,
         &mut suspect,
         &mut last_kick_ms,
@@ -2460,6 +2497,7 @@ fn relative_slow_disconnect_uses_the_sample_floor_and_the_slow_peer() {
         &mut strikes,
         now,
         &book,
+        &HashSet::new(),
         None,
         &mut suspect,
         &mut last_kick_ms,
@@ -2476,6 +2514,7 @@ fn relative_slow_disconnect_uses_the_sample_floor_and_the_slow_peer() {
         &mut strikes,
         now,
         &book,
+        &HashSet::new(),
         None,
         &mut suspect,
         &mut last_kick_ms,

@@ -1,6 +1,8 @@
 //! Short regtest IBD smoke: seed node with a few blocks, peer catch-up via
 //! [`P2PNode::sync`]. Hits the main IBD loop, archive pipeline, confirm engine,
 //! peer_io, and dial/events paths without live datadirs.
+use rbitcoin_ibd::ibd::dial::{DialEnv, Dials};
+use rbitcoin_ibd::ibd::peer_io::PeerEventSinks;
 use rbitcoin_ibd::ibd::IbdConfig;
 use rbitcoin_net::service::P2PNode;
 
@@ -9,6 +11,7 @@ use bitcoin::{Block, BlockHash};
 use rbitcoin_consensus::{ChainParams, Milestone};
 
 use rbitcoin_query::Query;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -662,6 +665,107 @@ async fn ibd_dials_a_second_wave_when_the_first_reaches_no_one() {
     assert_eq!(fresh.tip_height(), Some(0));
     fresh.shutdown().await;
     let _ = std::fs::remove_dir_all(&fresh_dir);
+    seed.shutdown().await;
+    peer.shutdown().await;
+}
+
+/// An I2P dial may run for minutes. Catch-up starts from the peer that is
+/// ready and ends while that dial is still waiting on its SAM router. The next
+/// wave goes out beside that dial and does not repeat it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ibd_syncs_while_an_i2p_dial_waits_on_a_silent_router() {
+    let seed_dir = tmp_dir("seed-slow-i2p");
+    let peer_dir = tmp_dir("peer-slow-i2p");
+    let seed = start_node(&seed_dir).await;
+    seed_chain(&seed, 2);
+    let peer = start_node(&peer_dir).await;
+
+    let (router, sam) = rbitcoin_net::testutil::bind_loopback().await;
+    let (asked_tx, mut asked) = tokio::sync::oneshot::channel();
+    let silent = tokio::spawn(async move {
+        let held = router.accept().await.unwrap();
+        let _ = asked_tx.send(());
+        std::future::pending::<()>().await;
+        drop(held);
+    });
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let (_keeper, _incoming) = rbitcoin_net::i2p_sam::I2pKeeper::spawn_p2p_for_node(
+        sam,
+        None,
+        Arc::clone(&peer.peers),
+        stopped,
+    );
+    let slow = rbitcoin_net::NetAddr::I2p {
+        dest: [6; 32],
+        port: 0,
+    };
+    let targets = [slow, rbitcoin_net::NetAddr::Ip(seed.local_addr)];
+    let mut book = rbitcoin_net::AddrMan::new();
+    book.set_i2p_reachable(true);
+    let mut cfg = IbdConfig::for_test();
+    cfg.peers = Some(Arc::new(std::sync::Mutex::new(book)));
+    let synced = tokio::time::timeout(
+        Duration::from_secs(20),
+        rbitcoin_ibd::sync(&peer, &targets, cfg),
+    )
+    .await
+    .expect("one silent router does not hold catch-up");
+    assert!(synced.is_ok(), "{synced:?}");
+    assert_eq!(peer.tip_height(), Some(2));
+    asked.try_recv().expect("the I2P dial reached the router");
+
+    let first = rbitcoin_net::NetAddr::Ip(seed.local_addr);
+    let second = rbitcoin_net::NetAddr::Ip(peer.local_addr);
+    let mut book = rbitcoin_net::AddrMan::new();
+    book.set_i2p_reachable(true);
+    book.add_addr(first);
+    book.add_addr(slow);
+    let (body, _body) = tokio::sync::mpsc::unbounded_channel();
+    let (ctrl, _ctrl) = tokio::sync::mpsc::unbounded_channel();
+    let mut dials = Dials::new(DialEnv {
+        magic: seed.magic,
+        local_addr: peer.local_addr,
+        sinks: PeerEventSinks {
+            rpc_id: None,
+            body,
+            ctrl,
+        },
+        connect_timeout: Duration::from_secs(1),
+        dialer: rbitcoin_net::socks::Dialer::Direct,
+        clock: rbitcoin_consensus::NodeClock::new(),
+        perms: None,
+        connect: Vec::new(),
+    });
+    for (dialed, target) in [(vec![first, slow], first), (vec![second], second)] {
+        book.add_addr(target);
+        let live = HashSet::from([first]);
+        let already = if target == first {
+            HashSet::new()
+        } else {
+            live
+        };
+        let wave = dials.start_wave(&book, 2, already, &[], &[], Some(0));
+        assert_eq!(wave, dialed);
+        assert!(!dials.can_start_wave());
+        let mut connected = Vec::new();
+        while connected.is_empty() {
+            let ended = dials.wait_finished(Duration::from_millis(50)).await;
+            connected.extend(ended.slots.iter().map(|s| s.net));
+        }
+        if target == second {
+            assert!(dials.settle(), "a wave does not wait for a carried dial");
+        }
+        while !dials.can_start_wave() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            dials.settle();
+        }
+        assert_eq!(connected, [target]);
+        assert!(dials.in_flight() && dials.can_start_wave());
+    }
+    dials.shutdown().await;
+    assert!(!dials.in_flight());
+    rbitcoin_net::i2p_sam::clear_installed();
+    silent.abort();
     seed.shutdown().await;
     peer.shutdown().await;
 }

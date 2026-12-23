@@ -141,8 +141,8 @@ impl Dialer {
     /// under that 30s is the bound itself, so
     /// a stalled-proxy test does not also wait out `base`.
     ///
-    /// IBD `dial_batch` and tip-follow wrap connect and handshake in this one
-    /// bound, so a slow peer is skipped rather than held through a wave.
+    /// IBD `Dials` and tip-follow wrap connect and handshake in this one
+    /// bound. IBD does not hold a wave for the I2P bound.
     /// `prepare_outbound_session` bounds only the connect with it, then gives
     /// the handshake its own `HANDSHAKE_TIMEOUT`.
     pub fn connect_timeout(&self, addr: crate::NetAddr, base: Duration) -> Duration {
