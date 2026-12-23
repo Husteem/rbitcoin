@@ -128,8 +128,6 @@ pub struct RpcWake {
     tips: tokio::sync::broadcast::Receiver<rbitcoin_net::TipEvent>,
     stop: tokio::sync::watch::Receiver<bool>,
     template: tokio::sync::watch::Receiver<u64>,
-    #[cfg(all(debug_assertions, feature = "testutil"))]
-    parked: Arc<AtomicUsize>,
 }
 
 impl RpcWake {
@@ -138,11 +136,6 @@ impl RpcWake {
             tips: ctx.chain.subscribe_tips(),
             stop: ctx.stop.subscribe(),
             template: ctx.mempool.subscribe_template(),
-            #[cfg(all(debug_assertions, feature = "testutil"))]
-            parked: {
-                let active = ctx.active.lock().unwrap_or_else(|e| e.into_inner());
-                Arc::clone(&active.parked_waits)
-            },
         }
     }
 
@@ -153,8 +146,6 @@ impl RpcWake {
         }
         let sleep = tokio::time::sleep_until(deadline);
         tokio::pin!(sleep);
-        #[cfg(all(debug_assertions, feature = "testutil"))]
-        let _parked = rbitcoin_net::StoreBudgetWait::enter(Arc::clone(&self.parked));
         tokio::select! {
             _ = &mut sleep => {}
             _ = self.tips.recv() => {}
@@ -318,11 +309,6 @@ pub struct RpcActive {
     /// Debug builds only: tests wait on it.
     #[cfg(all(debug_assertions, feature = "testutil"))]
     pub store_budget_waiters: Arc<AtomicUsize>,
-    /// Waits that read the tip, found nothing new and sleep until the next
-    /// wake. `cmds` lists a wait before that first read. Debug builds only:
-    /// tests wait on it.
-    #[cfg(all(debug_assertions, feature = "testutil"))]
-    pub parked_waits: Arc<AtomicUsize>,
 }
 
 impl RpcActive {

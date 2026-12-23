@@ -2716,7 +2716,15 @@ fn invalidate_publishes_the_replacement_fork_not_the_stump() {
     let genesis_raw = genesis.to_byte_array();
     let saw_stump = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
+    // The scope joins the watcher, also when the wait panics.
+    struct StopOnDrop(Arc<AtomicBool>);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
     std::thread::scope(|scope| {
+        let stop_watcher = StopOnDrop(Arc::clone(&stop));
         let mp = Arc::clone(&mp);
         let saw_stump = Arc::clone(&saw_stump);
         let stop_watch = Arc::clone(&stop);
@@ -2734,7 +2742,7 @@ fn invalidate_publishes_the_replacement_fork_not_the_stump() {
                 .block_on(invalidator.invalidate_block_async(start))
                 .expect("invalidate tip");
         });
-        stop.store(true, Ordering::Relaxed);
+        drop(stop_watcher);
         let fork_hex = rbitcoin_rpc::methods::hash_hex_display(&fork_tip.to_byte_array());
         assert_eq!(got["result"]["hash"], fork_hex, "{got}");
     });
@@ -2820,10 +2828,9 @@ fn invalidate_reorg_evicts_mempool_and_updates_catch_up_pool() {
     }
 }
 
-/// Sends `method` through the HTTP handler, waits until it has read the tip
-/// and sleeps, runs `act`, and returns the JSON-RPC reply. The call's own
-/// deadline is at least a minute out, so a reply inside 10 s means `act` woke
-/// it.
+/// Sends `method` through the HTTP handler, runs `act` once the call's first
+/// reads are over, and returns the JSON-RPC reply. The call's own deadline is
+/// at least a minute out, so a reply inside 10 s means `act` woke it.
 fn http_wait_woken_by(
     ctx: RpcContext,
     method: &str,
@@ -2837,6 +2844,9 @@ fn http_wait_woken_by(
         .expect("runtime");
     rt.block_on(async {
         let ctx = Arc::new(ctx);
+        ctx.query.set_api_read_budget(1);
+        let budget = ctx.query.api_read_budget();
+        let hold = budget.acquire(rbitcoin_query::ApiSurface::Rpc).await;
         let state = crate::server::gbt_app(Arc::clone(&ctx));
         let body = json!({ "jsonrpc": "1.0", "id": 1, "method": method, "params": params });
         let waiter = tokio::spawn(async move {
@@ -2846,7 +2856,7 @@ fn http_wait_woken_by(
             )
             .await
         });
-        crate::server::wait_until_parked(&ctx).await;
+        crate::server::pass_first_tip_reads(&ctx, hold).await;
         // `act` blocks on a runtime, which panics on a tokio thread.
         let act = std::thread::spawn(act);
         tokio::task::spawn_blocking(move || act.join())
