@@ -122,6 +122,22 @@ async fn wait_for_store_budget(ctx: &rbitcoin_rpc::methods::RpcContext) {
     .expect("a caller blocked on the store budget");
 }
 
+/// Lets a new tip wait through the two store reads that precede its sleep, the
+/// tip it starts from and the check that nothing changed. `hold` is the only
+/// permit, so getting it back means the read is over. A tip that moves earlier
+/// may be the one these reads see.
+pub(crate) async fn pass_first_tip_reads(
+    ctx: &rbitcoin_rpc::methods::RpcContext,
+    mut hold: rbitcoin_query::StorePermit,
+) {
+    let budget = ctx.query.api_read_budget();
+    for _ in 0..2 {
+        wait_for_store_budget(ctx).await;
+        drop(hold);
+        hold = budget.acquire(rbitcoin_query::ApiSurface::Rpc).await;
+    }
+}
+
 async fn wait_for_template_prev(mp: &MempoolHub) {
     timeout(Duration::from_secs(2), async {
         while mp.template_prev_waiters() == 0 {
