@@ -1011,15 +1011,19 @@ impl NodeConfig {
         // Core `BlockAssembler` reads `-blockversion` only on regtest
         // (`MineBlocksOnDemand`) and ignores it elsewhere. Refusing keeps a
         // leftover flag from silently stopping a miner's signals.
-        if self.block_version.is_some() && self.network != Network::Regtest {
-            return Err(NodeError::Config("block-version is regtest only".into()));
-        }
         // Core applies startup `-mocktime` on any chain. Here it also fixes
         // the peer and mempool clocks, which stops peer timers and drops a
         // ban that has not expired on wall time, and `setmocktime` cannot
         // move it off regtest.
-        if self.mock_time.is_some() && self.network != Network::Regtest {
-            return Err(NodeError::Config("mock-time is regtest only".into()));
+        let regtest_only = [
+            (self.block_version.is_some(), "block-version"),
+            (self.mock_time.is_some(), "mock-time"),
+        ];
+        if let Some((_, flag)) = regtest_only
+            .iter()
+            .find(|(set, _)| *set && self.network != Network::Regtest)
+        {
+            return Err(NodeError::Config(format!("{flag} is regtest only")));
         }
         if self.metrics && self.listen.health.is_none() {
             return Err(NodeError::Config("--metrics needs --health-listen".into()));
