@@ -12,10 +12,10 @@ fn child(hub: &ChainHub, height: u32) -> Block {
 #[test]
 fn catch_up_lease_refuses_tip_connects_until_dropped() {
     let (_dir, hub) = tiny_regtest_hub_labeled("lease-refuse");
-    let lease = hub.begin_catch_up();
-    // IBD connects genesis itself after taking the lease.
+    let lease = hub.begin_catch_up_dial();
     hub.ensure_genesis().unwrap();
     let b1 = child(&hub, 1);
+    hub.catch_up_takes_chain(&lease);
 
     let refused = |r: Result<AcceptOutcome, NetError>| {
         assert!(
@@ -43,7 +43,8 @@ fn catch_up_lease_keeps_the_engine_rewind() {
     let b1_hash = b1.block_hash();
     hub.accept_block(b1).unwrap();
 
-    let _lease = hub.begin_catch_up();
+    let _lease = hub.begin_catch_up_dial();
+    hub.catch_up_takes_chain(&_lease);
     assert!(hub.try_rewind_to_height_at(0, (1, b1_hash)).unwrap());
     assert_eq!(hub.tip_height(), Some(0));
 }
@@ -82,7 +83,8 @@ async fn follow_session_asks_no_bodies_while_catch_up_owns_the_chain() {
     hub.ensure_genesis().unwrap();
     let (out_tx, mut out_rx) = rbitcoin_net::send_queue::peer_out_channel();
 
-    let lease = hub.begin_catch_up();
+    let lease = hub.begin_catch_up_dial();
+    hub.catch_up_takes_chain(&lease);
     let mut follow = PeerFollowState::new();
     on_headers(&hub, &out_tx, &mut follow, None, &headers)
         .await
@@ -121,24 +123,27 @@ async fn start_node(label: &str) -> (rbitcoin_query::testutil::TempDir, rbitcoin
     (dir, node)
 }
 
-/// The remembered `--connect` redial opens no session while catch-up owns
-/// the chain (#2490: a second session to the IBD peer, then a tip-follow
+/// The remembered `--connect` redial opens no session while catch-up dials
+/// or owns the chain (#2490: a second session to the IBD peer, then a tip-follow
 /// sync beside the engine). It dials once the lease drops.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connect_redial_waits_for_catch_up() {
     use std::time::{Duration, Instant};
     let (_seed_dir, seed) = start_node("lease-redial-seed").await;
     let (_dir, node) = start_node("lease-redial").await;
-    let lease = node.hub.begin_catch_up();
+    let lease = node.hub.begin_catch_up_dial();
     let port = seed.local_addr.port();
     node.peers
         .set_connect_hosts(vec![format!("localhost:{port}")], port);
 
-    tokio::time::sleep(rbitcoin_net::REDIAL_INTERVAL_TEST * 6).await;
-    assert!(
-        node.peers.snapshot().is_empty(),
-        "no redial while catch-up owns the chain"
-    );
+    for phase in ["dials", "owns the chain"] {
+        tokio::time::sleep(rbitcoin_net::REDIAL_INTERVAL_TEST * 6).await;
+        assert!(
+            node.peers.snapshot().is_empty(),
+            "no redial while catch-up {phase}"
+        );
+        node.hub.catch_up_takes_chain(&lease);
+    }
 
     drop(lease);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -159,7 +164,8 @@ async fn peer_body_refused_during_catch_up_is_kept() {
     let b1 = child(&hub, 1);
     let hash = b1.block_hash();
 
-    let lease = hub.begin_catch_up();
+    let lease = hub.begin_catch_up_dial();
+    hub.catch_up_takes_chain(&lease);
     // High-bandwidth compact relay stages the body before the accept.
     hub.cache.stage_servable(b1.clone());
     let r = rbitcoin_net::peer::accept_received_from_peer(&hub, b1, None).await;

@@ -1118,14 +1118,26 @@ impl ParkLatch {
     }
 }
 
-/// Catch-up holds the chain while this lives ([`ChainHub::begin_catch_up`]).
-/// Dropping it hands block connects to tip-follow.
-#[must_use = "catch-up owns the chain only while the lease lives"]
-pub struct CatchUpLease(Arc<Query>);
+/// Where catch-up stands ([`CatchUpLease`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatchUpPhase {
+    Idle,
+    /// Dialing for a first peer. Tip connects still run.
+    Dialing,
+    /// Only the IBD engine connects blocks.
+    OwnsChain,
+}
+
+/// Catch-up runs while this lives. It dials first
+/// ([`ChainHub::begin_catch_up_dial`]) and then owns the chain
+/// ([`ChainHub::catch_up_takes_chain`]). Dropping it hands block connects to
+/// tip-follow.
+#[must_use = "catch-up runs only while the lease lives"]
+pub struct CatchUpLease(Arc<RwLock<CatchUpPhase>>);
 
 impl Drop for CatchUpLease {
     fn drop(&mut self) {
-        self.0.set_ibd_mode(false);
+        *self.0.write().unwrap() = CatchUpPhase::Idle;
     }
 }
 
@@ -1221,6 +1233,7 @@ pub struct ChainHub {
     pub finished_ibd: AtomicBool,
     /// `-blocksonly`. A fresh tip must not enable tx relay.
     pub blocks_only: AtomicBool,
+    catch_up: Arc<RwLock<CatchUpPhase>>,
     /// A follow-session block inv during IBD. The walk asks its header peer.
     pub header_inv_challenge: AtomicBool,
     /// Txids and wtxids of one tip body. Announced `getdata` builds this
@@ -1447,6 +1460,7 @@ impl ChainHub {
             chain_work_prefix: RwLock::new(Vec::new()),
             finished_ibd: AtomicBool::new(false),
             blocks_only: AtomicBool::new(false),
+            catch_up: Arc::new(RwLock::new(CatchUpPhase::Idle)),
             header_inv_challenge: AtomicBool::new(false),
             tip_wtx: std::sync::Mutex::new(None),
             #[cfg(debug_assertions)]
@@ -1923,21 +1937,75 @@ impl ChainHub {
         self.header_inv_challenge.store(false, Ordering::Release);
     }
 
-    /// Hand the chain to catch-up until the lease drops. Taken under
+    /// Catch-up starts dialing for a first peer. Tip connects still run until
+    /// [`Self::catch_up_takes_chain`]: with no peer the IBD engine has no
+    /// block to connect.
+    pub fn begin_catch_up_dial(&self) -> CatchUpLease {
+        *self.catch_up.write().unwrap() = CatchUpPhase::Dialing;
+        CatchUpLease(Arc::clone(&self.catch_up))
+    }
+
+    /// Hand the chain to catch-up until `lease` drops. Taken under
     /// `connect_lock`, so a tip connect already running finishes first and
     /// none starts after. The IBD engine's own `ensure_genesis` and
     /// `try_rewind_to_height_at` still run; every other connect returns
     /// [`NetError::CatchUpOwnsChain`].
-    pub fn begin_catch_up(&self) -> CatchUpLease {
+    pub fn catch_up_takes_chain(&self, lease: &CatchUpLease) {
         let _guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.query.set_ibd_mode(true);
-        CatchUpLease(Arc::clone(&self.query))
+        *lease.0.write().unwrap() = CatchUpPhase::OwnsChain;
     }
 
-    /// A [`CatchUpLease`] is live. Not [`Self::in_ibd`], which is Core's relay
-    /// latch and stays true into tip-follow.
+    /// Only the IBD engine connects blocks. Not [`Self::in_ibd`], which is
+    /// Core's relay latch and stays true into tip-follow.
     pub fn catch_up_owns_chain(&self) -> bool {
-        self.query.ibd_mode()
+        *self.catch_up.read().unwrap() == CatchUpPhase::OwnsChain
+    }
+
+    /// A [`CatchUpLease`] is live, dialing or owning the chain.
+    pub fn catch_up_running(&self) -> bool {
+        *self.catch_up.read().unwrap() != CatchUpPhase::Idle
+    }
+
+    /// Nothing is known to download: the tip is above genesis, recent, meets
+    /// the `--min-chain-work` floor, and no stored header path has more work.
+    /// The header scan reads every stored header, so it runs last.
+    pub fn tip_is_current(&self) -> bool {
+        crate::reactor::assert_not_reactor("ChainHub::tip_is_current");
+        self.tip_height().is_some_and(|h| h > 0)
+            && !self.tip_is_stale_for_ibd()
+            && self.meets_minimum_chain_work()
+            && !self.stored_header_chain_heavier_than_tip()
+    }
+
+    /// Hash and height come from one confirmed row. A missing row or a read
+    /// error counts as heavier. The scan climbs to genesis, not the 32-hop
+    /// IBD seed window.
+    fn stored_header_chain_heavier_than_tip(&self) -> bool {
+        let Some(tip_h) = self.tip_height() else {
+            return true;
+        };
+        let rec = match self.query.header_at_height(Height(tip_h)) {
+            Ok(Some((_, rec))) => rec,
+            Ok(None) => {
+                warn!("chain: tip header missing — catch-up");
+                return true;
+            }
+            Err(e) => {
+                warn!("chain: tip header read failed: {e} — catch-up");
+                return true;
+            }
+        };
+        let invalid: Vec<[u8; 32]> = self
+            .invalid_blocks()
+            .into_iter()
+            .map(Hash::to_byte_array)
+            .collect();
+        self.query
+            .has_heavier_header_chain_than_tip(rec.hash, tip_h, &invalid)
+            .unwrap_or_else(|e| {
+                warn!("chain: header scan failed: {e} — catch-up");
+                true
+            })
     }
 
     /// `connect_lock` for a tip connect, refused while catch-up owns the chain

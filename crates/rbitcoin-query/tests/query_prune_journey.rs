@@ -162,7 +162,6 @@ fn prune_life_window(q: Query, dir: &rbitcoin_query::testutil::TempDir, hashes: 
     assert_eq!(witness_of(&q, tip_fk).len(), 1);
     assert!(q.prune_seqsigwit());
     let (prev, parent) = resume(&q, hashes);
-    q.set_ibd_mode(true);
     q.set_seqsigwit_ram_threshold_bytes(1 << 30).unwrap();
     connect_range(&q, prev, Some(parent), 320, &[0x44; 96], hashes);
     let (heights, fks, _, evictions) = q.seqsigwit_ram_window_stats();

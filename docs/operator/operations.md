@@ -1085,7 +1085,10 @@ slot/full/schema errors.
   scheduler again.
 
   A catch-up that finishes is unchanged, and a non-zero tip
-  that has not finished catch-up stays in IBD. This is for a peer you expect
+  that has not finished catch-up stays in IBD. While IBD has not reached a
+  first peer, `submitblock` and inbound peers can still extend the tip, and
+  IBD ends once that tip is recent (`--max-tip-age`) and no heavier header
+  chain is stored. This is for a peer you expect
   to show up with a short chain. A fresh mainnet or signet datadir pointed at
   a full node stays on this slower path for the rest of the process whenever
   the first dial accepts nothing.
