@@ -499,7 +499,7 @@ fn scan(
     // reads. A disconnect in that gap must fail the final comparison.
     let store = ctx.query.store();
     let reorg_gen = store.spend_reorg_generation();
-    let (_, best) = ctx
+    let (header_fk, best) = ctx
         .query
         .header_at_height(Height(asof))
         .map_err(|e| map_query(e, ERR_MISC, "header read failed"))?
@@ -507,8 +507,12 @@ fn scan(
     if pinned.is_some_and(|hash| hash != best.hash) {
         return Err(rpc_error(ERR_MISC, "block changed during scan"));
     }
+    let view = rbitcoin_query::ChainView {
+        height: Height(asof),
+        hash: best.hash,
+        header_fk,
+    };
     let skip = bip30_superseded(ctx, asof)?;
-    let start_hash = best.hash;
     let cancel = crate::methods::scan_cancel();
     wait_scan_annotations(store, asof, cancel.as_deref())?;
     let mut acc = Acc::default();
@@ -554,12 +558,10 @@ fn scan(
                 .map_err(|_| rpc_error(ERR_MISC, "muhash failed"))
         })
         .transpose()?;
-    let (_, end) = ctx
-        .query
-        .header_at_height(Height(asof))
+    if !view
+        .still_live(&ctx.query)
         .map_err(|e| map_query(e, ERR_MISC, "header read failed"))?
-        .ok_or_else(|| rpc_error(ERR_MISC, "header missing"))?;
-    if end.hash != start_hash {
+    {
         return Err(rpc_error(ERR_MISC, "block changed during scan"));
     }
     // Check after the endpoint re-read: a fence pop records the generation
