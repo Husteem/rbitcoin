@@ -1,4 +1,6 @@
-use crate::test_chain::{padded_chain_with, shared_regtest, test_tp_config, TestChain};
+use crate::test_chain::{
+    padded_chain_with, shared_regtest, test_tp_config, unmaintained_regtest, TestChain,
+};
 use crate::Admit;
 use bitcoin::consensus::encode::serialize;
 use bitcoin::hashes::{sha256d, Hash};
@@ -240,6 +242,48 @@ async fn holding_session_publishes_when_the_pool_is_maintained() {
     let frame = tokio::time::timeout(interval * 4, recv)
         .await
         .expect("template once the pool is maintained")
+        .expect("sv2 message");
+    assert_eq!(frame.msg_type, MESSAGE_TYPE_NEW_TEMPLATE);
+    tp.shutdown().await;
+}
+
+/// A session that starts before maintenance has recorded a stripped tip arms
+/// its hold retry, then publishes once maintenance records the first tip
+/// without another block or tip event.
+#[tokio::test(flavor = "multi_thread")]
+async fn holding_session_publishes_after_maintenance_records_the_first_tip() {
+    let tc = unmaintained_regtest("sv2-unmaintained");
+    mock_live_tip(&tc);
+    assert!(!tc.chain.in_ibd(), "fresh clock leaves IBD");
+    assert!(!tc.mempool.pool_maintained());
+    assert_eq!(tc.mempool.template_prev(), None);
+    let interval = Duration::from_millis(100);
+    let tp = run_sv2_tp({
+        let mut cfg = test_tp_config(Arc::clone(&tc.chain), [10; 32]);
+        cfg.setup_timeout = Duration::from_secs(30);
+        cfg.template_interval = interval;
+        cfg
+    })
+    .await
+    .expect("listen");
+    let mut c = TpClient::connect(tp.local_addr, tp.authority_pubkey)
+        .await
+        .expect("handshake");
+    c.setup_connection(2, 2, 2, 0).await.unwrap();
+    c.recv().await.expect("setup reply");
+    c.coinbase_output_constraints(0, 0).await.unwrap();
+    let recv = c.recv();
+    tokio::pin!(recv);
+    let held = tokio::time::timeout(Duration::from_millis(150), &mut recv).await;
+    assert!(
+        held.is_err(),
+        "no template while no stripped tip is recorded"
+    );
+
+    assert!(tc.mempool.begin_pool_maintenance());
+    let frame = tokio::time::timeout(interval * 4, recv)
+        .await
+        .expect("template once maintenance records the first tip")
         .expect("sv2 message");
     assert_eq!(frame.msg_type, MESSAGE_TYPE_NEW_TEMPLATE);
     tp.shutdown().await;

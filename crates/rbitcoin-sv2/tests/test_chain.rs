@@ -50,6 +50,21 @@ pub(crate) fn padded_chain(label: &str, spendable: u32) -> TestChain {
 /// [`padded_chain`] to height `tip` under `params`, which must accept the
 /// regtest padding. The first `tip - 100` coinbases are spendable.
 pub(crate) fn padded_chain_with(label: &str, tip: u32, params: ChainParams) -> TestChain {
+    padded_chain_builder(label, tip, params, true)
+}
+
+/// A padded regtest chain whose attached pool has not started maintenance, so
+/// it has no recorded stripped tip yet.
+pub(crate) fn unmaintained_regtest(label: &str) -> TestChain {
+    padded_chain_builder(label, 100, ChainParams::regtest(), false)
+}
+
+fn padded_chain_builder(
+    label: &str,
+    tip: u32,
+    params: ChainParams,
+    maintain_pool: bool,
+) -> TestChain {
     let (dir, q) = tiny_query_labeled(label);
     let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -66,7 +81,9 @@ pub(crate) fn padded_chain_with(label: &str, tip: u32, params: ChainParams) -> T
     let mp = dir.path().join("mempool");
     std::fs::create_dir_all(&mp).unwrap();
     let mempool = MempoolHub::open(&mp, Arc::clone(&chain.query)).unwrap();
-    mempool.set_relay_enabled(true);
+    if maintain_pool {
+        mempool.set_relay_enabled(true);
+    }
     assert!(chain.attach_mempool(Arc::clone(&mempool)).is_ok());
     TestChain {
         _dir: dir,

@@ -96,7 +96,10 @@ pub fn build(
     max_additional_size: u32,
     max_additional_sigops: u16,
 ) -> io::Result<Option<Template>> {
-    let Some((prev, stamp)) = prepare_stamp(chain)? else {
+    let Some(prev) = chain.mempool().and_then(|m| m.template_prev()) else {
+        return Ok(None);
+    };
+    let Some(stamp) = stamp_for(chain, prev)? else {
         return Ok(None);
     };
     build_stamped(
@@ -145,15 +148,6 @@ pub(crate) fn stamp_for(chain: &ChainHub, prev: [u8; 32]) -> io::Result<Option<T
         header_timestamp,
         n_bits: bits.to_consensus(),
     }))
-}
-
-/// `template_prev` plus the bits and time a template on that tip would use.
-/// `Ok(None)` when the pool has not recorded a stripped tip.
-pub(crate) fn prepare_stamp(chain: &ChainHub) -> io::Result<Option<([u8; 32], TemplateStamp)>> {
-    let Some(prev) = chain.mempool().and_then(|m| m.template_prev()) else {
-        return Ok(None);
-    };
-    Ok(stamp_for(chain, prev)?.map(|stamp| (prev, stamp)))
 }
 
 /// [`build`] with a timestamp and `nBits` already chosen. The flight key

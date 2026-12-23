@@ -443,11 +443,19 @@ impl Session {
         // past this, so the next check rebuilds. Stored only once the build
         // returns: a failed one leaves the generation for the next check.
         let updates = self.chain.mempool().map_or(0, |m| m.template_updates());
-        // `template_prev` shares its mutex with the connect hold. Stamp bits
-        // and time on the same thread, before the flight, so the cached
-        // template is the one this key names.
-        let chain = Arc::clone(&self.chain);
-        let prepared = rbitcoin_net::off_pool(move || template::prepare_stamp(&chain)).await?;
+        // `template_prev` shares its mutex with the connect hold. Wait for
+        // the stripped tip asynchronously, then stamp bits and time before
+        // the flight, so the cached template is the one this key names.
+        let prepared = match rbitcoin_net::sample_template_prev(self.chain.mempool().cloned()).await
+        {
+            Some(prev) => {
+                let chain = Arc::clone(&self.chain);
+                rbitcoin_net::off_pool(move || template::stamp_for(&chain, prev))
+                    .await?
+                    .map(|stamp| (prev, stamp))
+            }
+            None => None,
+        };
         let t = if let Some((prev, stamp)) = prepared {
             let key = template::TemplateKey {
                 prev_hash: prev,
