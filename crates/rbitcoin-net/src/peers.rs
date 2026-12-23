@@ -690,6 +690,9 @@ pub struct LivePeer {
     /// `getblockfrompeer` hashes the session has not asked for yet. The
     /// session heartbeat drains them through its own getdata path.
     block_fetches: Mutex<Vec<BlockHash>>,
+    /// A tip-follow session task runs for this peer, so its heartbeat drains
+    /// `block_fetches`. Catch-up engine sessions never set it.
+    tip_follow: AtomicBool,
     /// Plain v1 framing on a `v1@` wallet-sync listener.
     pub v1_transport: AtomicBool,
     /// Peer sent BIP155 `sendaddrv2` (use `addrv2` for self-announce / GETADDR).
@@ -858,6 +861,16 @@ impl LivePeer {
 
     pub fn handshake_complete(&self) -> bool {
         self.handshake_complete.load(Ordering::Acquire)
+    }
+
+    /// The tip-follow session task runs for this peer.
+    pub fn mark_tip_follow(&self) {
+        self.tip_follow.store(true, Ordering::Release);
+    }
+
+    /// A tip-follow heartbeat drains this peer's `getblockfrompeer` asks.
+    pub fn tip_follow(&self) -> bool {
+        self.tip_follow.load(Ordering::Acquire)
     }
 
     pub fn mark_v2_transport_ready(&self) {
@@ -1640,9 +1653,13 @@ impl LivePeer {
         true
     }
 
-    /// Queue an operator `getblockfrompeer` ask. A hash already queued is not
-    /// queued twice. `false` when [`MAX_BLOCK_FETCHES`] are already waiting.
+    /// Queue an operator `getblockfrompeer` ask. A hash already queued, or
+    /// already in flight from this session, is not queued twice. `false` when
+    /// [`MAX_BLOCK_FETCHES`] are already waiting.
     pub fn queue_block_fetch(&self, hash: BlockHash) -> bool {
+        if self.block_download_owns(&hash) {
+            return true;
+        }
         let mut g = self.block_fetches.lock().unwrap_or_else(|e| e.into_inner());
         if g.contains(&hash) {
             return true;
@@ -1657,6 +1674,15 @@ impl LivePeer {
     /// Operator asks queued since the last heartbeat, oldest first.
     pub fn take_block_fetches(&self) -> Vec<BlockHash> {
         std::mem::take(&mut *self.block_fetches.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Put back asks a heartbeat took but had no room to send, ahead of any
+    /// queued since. A hash queued again meanwhile is kept once.
+    pub fn requeue_block_fetches(&self, mut hashes: Vec<BlockHash>) {
+        let mut g = self.block_fetches.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|h| !hashes.contains(h));
+        hashes.append(&mut g);
+        *g = hashes;
     }
 
     /// CIDR/bind table plus operator `--trusted`.
@@ -1768,8 +1794,12 @@ impl LivePeer {
             return;
         };
         if d.queue.is_empty() {
-            drop(d);
-            self.end_block_download();
+            // End the window under this guard, so a request recorded right
+            // after cannot be cleared with it.
+            d.since = None;
+            if let Some(h) = self.peer_hub() {
+                h.peers_downloading_from.fetch_sub(1, Ordering::Relaxed);
+            }
         } else if i == 0 {
             d.since = Some(since.max(now));
         }
@@ -2433,6 +2463,10 @@ pub struct PeerHub {
     /// Live outbound full-relay catch-up sessions. Catch-up dials its own
     /// sessions outside `live`, so it reports their count here.
     catch_up_full_outbound: AtomicUsize,
+    /// Held while a `getblockfrompeer` ask is sent and taken off the session
+    /// that had it, so two sessions taking the same hash at once see each
+    /// other's ask.
+    operator_fetch: Mutex<()>,
     /// Addresses we advertise (`getnetworkinfo.localaddresses`).
     external_endpoints: Mutex<Vec<ExternalEndpoint>>,
     pub p2p_onion: Mutex<Option<(String, u16)>>,
@@ -2789,6 +2823,7 @@ impl PeerHub {
             peer_timeout_secs: AtomicU64::new(60),
             peers_downloading_from: AtomicUsize::new(0),
             catch_up_full_outbound: AtomicUsize::new(0),
+            operator_fetch: Mutex::new(()),
             external_endpoints: Mutex::new(Vec::new()),
             p2p_onion: Mutex::new(None),
             tor_wallet_onions: Mutex::new(Vec::new()),
@@ -4502,6 +4537,7 @@ impl PeerHub {
             hb_body_fanned: Mutex::new(HashSet::new()),
             moved_block_asks: Mutex::new(HashSet::new()),
             block_fetches: Mutex::new(Vec::new()),
+            tip_follow: AtomicBool::new(false),
             v1_transport: AtomicBool::new(false),
             wants_addrv2: AtomicBool::new(false),
             wtxid_relay: AtomicBool::new(false),
@@ -4597,6 +4633,13 @@ impl PeerHub {
             .unwrap_or_else(|e| e.into_inner())
             .values()
             .any(|p| p.handshake_complete() && p.wtxid_relay())
+    }
+
+    /// Serializes `getblockfrompeer` takeovers. See `operator_fetch`.
+    pub fn operator_fetch_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.operator_fetch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn live_peers(&self) -> Vec<Arc<LivePeer>> {
@@ -5577,7 +5620,7 @@ impl PeerHub {
         if p.services & bitcoin::p2p::ServiceFlags::WITNESS.to_u64() == 0 {
             return Err(FetchBlockError::PreSegwit);
         }
-        if p.writer().is_none() {
+        if p.writer().is_none() || !p.tip_follow() {
             return Err(FetchBlockError::NotFullyConnected);
         }
         if !p.queue_block_fetch(hash) {

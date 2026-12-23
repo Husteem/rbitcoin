@@ -14158,6 +14158,7 @@ async fn operator_block_fetch_asks_once_and_the_body_connects() {
     let peer = outbound_test_peer(&peers, 18461);
     let (out_tx, mut out_rx) = peer.open_out();
     peer.mark_handshake_complete();
+    peer.mark_tip_follow();
     let mut follow = PeerFollowState::new();
 
     peers.fetch_block_from(peer.id, hash).unwrap();
@@ -14203,6 +14204,7 @@ async fn operator_block_fetch_released_when_the_session_ends() {
     let peer = outbound_test_peer(&peers, 18462);
     let (out_tx, mut out_rx) = peer.open_out();
     peer.mark_handshake_complete();
+    peer.mark_tip_follow();
     let mut follow = PeerFollowState::new();
     peers.fetch_block_from(peer.id, hash).unwrap();
     heartbeat_once(&hub, &out_tx, &mut follow, &peer).await;
@@ -14240,6 +14242,8 @@ async fn moved_ask(label: &str, ports: (u16, u16), hash: BlockHash) -> MovedAsk 
     let (b_tx, mut b_rx) = b.open_out();
     a.mark_handshake_complete();
     b.mark_handshake_complete();
+    a.mark_tip_follow();
+    b.mark_tip_follow();
     let mut a_follow = PeerFollowState::new();
     let mut b_follow = PeerFollowState::new();
 
@@ -14453,6 +14457,168 @@ async fn operator_block_fetch_moved_ask_survives_the_old_peers_header_walk() {
         "a third session cannot claim it"
     );
     drop(b_follow);
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// A tip-follow session for the operator-fetch tests below.
+fn fetch_session(
+    peers: &Arc<rbitcoin_net::peers::PeerHub>,
+    port: u16,
+) -> (Arc<rbitcoin_net::peers::LivePeer>, PeerOutTx, PeerOutRx) {
+    let peer = outbound_test_peer(peers, port);
+    let (tx, rx) = peer.open_out();
+    peer.mark_handshake_complete();
+    peer.mark_tip_follow();
+    (peer, tx, rx)
+}
+
+/// A session with a writer but no tip-follow task, such as one the catch-up
+/// engine drives, never drains the queue: the RPC refuses it.
+#[test]
+fn operator_block_fetch_refuses_a_session_without_tip_follow() {
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let peer = outbound_test_peer(&peers, 18472);
+    let (_tx, _rx) = peer.open_out();
+    peer.mark_handshake_complete();
+    assert_eq!(
+        peers.fetch_block_from(peer.id, BlockHash::from_byte_array([0x71; 32])),
+        Err(rbitcoin_net::FetchBlockError::NotFullyConnected)
+    );
+    assert!(peer.take_block_fetches().is_empty());
+}
+
+/// While catch-up owns the chain the send helper asks nothing, so the ask
+/// stays queued and goes out on the first heartbeat after catch-up.
+#[tokio::test]
+async fn operator_block_fetch_waits_out_catch_up() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("getblockfrompeer-catch-up");
+    hub.ensure_genesis().unwrap();
+    let hash = BlockHash::from_byte_array([0x7a; 32]);
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (peer, out_tx, mut out_rx) = fetch_session(&peers, 18473);
+    let mut follow = PeerFollowState::new();
+
+    peers.fetch_block_from(peer.id, hash).unwrap();
+    let lease = hub.begin_catch_up();
+    heartbeat_once(&hub, &out_tx, &mut follow, &peer).await;
+    assert!(!asked_witness(&sent(&mut out_rx), hash));
+    assert!(!follow.requested_blocks.contains(&hash));
+    drop(lease);
+    heartbeat_once(&hub, &out_tx, &mut follow, &peer).await;
+    assert!(
+        asked_witness(&sent(&mut out_rx), hash),
+        "the ask goes out once catch-up ends"
+    );
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// Operator asks share the session's in-flight budget. With no room the ask
+/// waits in the queue.
+#[tokio::test]
+async fn operator_block_fetch_waits_for_room_in_flight() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("getblockfrompeer-room");
+    hub.ensure_genesis().unwrap();
+    let hash = BlockHash::from_byte_array([0x7b; 32]);
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (peer, out_tx, mut out_rx) = fetch_session(&peers, 18474);
+    let mut follow = PeerFollowState::new();
+    for i in 0..MAX_SERVE_BLOCKS {
+        follow
+            .requested_blocks
+            .ask(&hub, BlockHash::from_byte_array([0x90 + i as u8; 32]));
+    }
+
+    peers.fetch_block_from(peer.id, hash).unwrap();
+    heartbeat_once(&hub, &out_tx, &mut follow, &peer).await;
+    assert!(!asked_witness(&sent(&mut out_rx), hash));
+    assert_eq!(peer.take_block_fetches(), vec![hash], "still queued");
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// A repeat for a hash already in flight from the session is accepted even
+/// when the queue is full of other asks.
+#[tokio::test]
+async fn operator_block_fetch_repeat_in_flight_is_not_queue_full() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("getblockfrompeer-repeat");
+    hub.ensure_genesis().unwrap();
+    let hash = BlockHash::from_byte_array([0x7c; 32]);
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (peer, out_tx, _out_rx) = fetch_session(&peers, 18475);
+    let mut follow = PeerFollowState::new();
+    peers.fetch_block_from(peer.id, hash).unwrap();
+    heartbeat_once(&hub, &out_tx, &mut follow, &peer).await;
+    assert!(peer.block_download_owns(&hash));
+    for i in 0..rbitcoin_net::MAX_BLOCK_FETCHES {
+        assert!(peer.queue_block_fetch(BlockHash::from_byte_array([0xa0 + i as u8; 32])));
+    }
+
+    assert_eq!(peers.fetch_block_from(peer.id, hash), Ok(()));
+    assert_eq!(
+        peers.fetch_block_from(peer.id, BlockHash::from_byte_array([0xee; 32])),
+        Err(rbitcoin_net::FetchBlockError::QueueFull),
+        "a new hash still meets the cap"
+    );
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// A `blocktxn` A sends after its ask moved to B is dropped without
+/// penalty, and A no longer has the hash in flight.
+#[tokio::test]
+async fn operator_block_fetch_moved_blocktxn_is_ignored() {
+    let hash = BlockHash::from_byte_array([0x7d; 32]);
+    let MovedAsk {
+        dir,
+        hub,
+        a,
+        a_tx,
+        mut a_follow,
+        b_follow,
+        ..
+    } = moved_ask("getblockfrompeer-blocktxn", (18476, 18477), hash).await;
+
+    on_blocktxn(
+        &hub,
+        &a_tx,
+        &mut a_follow,
+        Some(a.as_ref()),
+        &BlockTransactions {
+            block_hash: hash,
+            transactions: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(a_follow.ban_score, 0, "a moved reply is not misbehavior");
+    assert!(!a_follow.block_in_flight(&hash));
+    assert!(!a.block_ask_moved(&hash), "the mark is spent");
+    assert!(b_follow.requested_blocks.contains(&hash));
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// Moving A's only ask ends A's download window, so only B counts as a
+/// peer being downloaded from.
+#[tokio::test]
+async fn operator_block_fetch_move_ends_the_old_download_window() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("getblockfrompeer-window");
+    hub.ensure_genesis().unwrap();
+    let hash = BlockHash::from_byte_array([0x7e; 32]);
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (a, a_tx, _a_rx) = fetch_session(&peers, 18478);
+    let (b, b_tx, _b_rx) = fetch_session(&peers, 18479);
+    let mut a_follow = PeerFollowState::new();
+    let mut b_follow = PeerFollowState::new();
+
+    peers.fetch_block_from(a.id, hash).unwrap();
+    heartbeat_once(&hub, &a_tx, &mut a_follow, &a).await;
+    assert_eq!(peers.peers_downloading_from.load(Ordering::Relaxed), 1);
+    peers.fetch_block_from(b.id, hash).unwrap();
+    heartbeat_once(&hub, &b_tx, &mut b_follow, &b).await;
+    assert!(!a.block_download_owns(&hash));
+    assert_eq!(
+        peers.peers_downloading_from.load(Ordering::Relaxed),
+        1,
+        "A's window ended when its last ask moved"
+    );
     let _ = std::fs::remove_dir_all(dir.path());
 }
 

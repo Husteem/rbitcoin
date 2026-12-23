@@ -10152,6 +10152,7 @@ fn fetch_peer(
     ver.services = services;
     let p = hub.register(addr, bind, &ver, false, PeerConnType::BlockRelay);
     p.mark_handshake_complete();
+    p.mark_tip_follow();
     let (_tx, rx) = p.open_out();
     (p, rx)
 }

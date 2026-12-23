@@ -2705,6 +2705,7 @@ pub async fn peer_session_with(
     let follow = &mut owned_follow;
     if let Some(s) = meta.session.as_ref() {
         follow.wtxid_relay = s.wtxid_relay();
+        s.mark_tip_follow();
     }
     let mut requested_since: Option<std::time::Instant> = None;
     // Heavy decodes wait for a pool-sized permit on the decode task. This
@@ -3548,13 +3549,19 @@ pub fn maybe_expire_pending_cmpct(
 /// Each goes out through [`queue_block_getdata`], so the body is a block this
 /// session requested: the normal receive path checks and accepts it, and the
 /// stall timeout applies. A body we already have, or one already in flight
-/// from this session, is not asked again. An ask another session holds is
-/// moved here, as Core's `FetchBlock` calls `RemoveBlockRequest(hash,
-/// std::nullopt)` first: the previous session's download window drops the
-/// hash at once and the session is marked. It drops the hash from its own
-/// blocks in flight through [`release_moved_block_asks`]; that releases only
-/// its own [`crate::chain::BlockAsk`], and this session's ask keeps the body
-/// asked.
+/// from this session, is not asked again. While catch-up owns the chain the
+/// asks stay queued: the send helper would drop them, and the heartbeat after
+/// catch-up sends them. Asks share the session's [`MAX_SERVE_BLOCKS`]
+/// in-flight budget; the rest wait for a later heartbeat.
+///
+/// An ask another session holds is moved here, as Core's `FetchBlock` calls
+/// `RemoveBlockRequest(hash, std::nullopt)`: once this session's `getdata` is
+/// sent, the previous session's download window drops the hash and the
+/// session is marked. It drops the hash from its own blocks in flight through
+/// [`release_moved_block_asks`]; that releases only its own
+/// [`crate::chain::BlockAsk`], and this session's ask keeps the body asked.
+/// Sending and moving happen under [`crate::peers::PeerHub::operator_fetch_guard`],
+/// so two sessions taking the same hash at once see each other's ask.
 #[doc(hidden)]
 pub fn queue_operator_block_fetches(
     hub: &ChainHub,
@@ -3562,23 +3569,23 @@ pub fn queue_operator_block_fetches(
     follow: &mut PeerFollowState,
     session: &crate::peers::LivePeer,
 ) -> Result<(), NetError> {
-    for hash in session.take_block_fetches() {
+    if hub.catch_up_owns_chain() {
+        return Ok(());
+    }
+    let peers = session.peer_hub();
+    let mut room = MAX_SERVE_BLOCKS.saturating_sub(follow.requested_blocks.len());
+    let mut pending = session.take_block_fetches().into_iter();
+    while let Some(hash) = pending.next() {
         if hub.already_have(hash) || hub.held_body(&hash).is_some() || follow.block_in_flight(&hash)
         {
             continue;
         }
-        rbitcoin_log::info!("p2p: getblockfrompeer {hash} from peer={}", session.id);
-        // Core `FetchBlock` drops prior requests first: a session that has
-        // this body in flight gives it up, and its heartbeat drops it from
-        // its own blocks in flight.
-        if let Some(ph) = session.peer_hub() {
-            for p in ph.live_peers() {
-                if p.id != session.id && p.block_download_owns(&hash) {
-                    p.drop_block_request(&hash);
-                    p.note_block_ask_moved(hash);
-                }
-            }
+        if room == 0 {
+            session.requeue_block_fetches(std::iter::once(hash).chain(pending).collect());
+            break;
         }
+        rbitcoin_log::info!("p2p: getblockfrompeer {hash} from peer={}", session.id);
+        let _moving = peers.as_ref().map(|ph| ph.operator_fetch_guard());
         queue_block_getdata(
             hub,
             out,
@@ -3587,6 +3594,13 @@ pub fn queue_operator_block_fetches(
             &[hash],
             false,
         )?;
+        room -= 1;
+        for p in peers.iter().flat_map(|ph| ph.live_peers()) {
+            if p.id != session.id && p.block_download_owns(&hash) {
+                p.drop_block_request(&hash);
+                p.note_block_ask_moved(hash);
+            }
+        }
     }
     Ok(())
 }
@@ -8398,6 +8412,11 @@ pub async fn on_blocktxn(
     bt: &BlockTransactions,
 ) -> Result<(), NetError> {
     let hash = bt.block_hash;
+    // The ask moved to another session: this reply is not ours to use, and
+    // the peer did nothing wrong by sending it.
+    if release_moved_block_ask(follow, session, hash) {
+        return Ok(());
+    }
     if let Some(mp) = hub.mempool() {
         if follow.pending_cmpct.contains_key(&hash) {
             mp.try_note_extra_compact_txs(bt.transactions.iter());
