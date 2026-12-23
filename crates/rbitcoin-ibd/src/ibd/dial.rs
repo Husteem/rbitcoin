@@ -581,14 +581,15 @@ pub fn apply_dial_result(
     }
 }
 
-/// True when some dialable address is neither live nor cooling, did not
-/// fail its last connect, and sits in a netgroup that no live slot and no
+/// True when some dialable address is neither live, cooling nor `withheld`
+/// ([`Dials::withheld`]), did not fail its last connect, and sits in a netgroup that no live slot and no
 /// `hub` session holds ([`alive_dial_addrs`], as the redial counts them).
 /// Relative-slow must not drop a peer when this is false: the only redials
 /// would be dead seeds, addresses the one-per-group rule will not dial,
 /// or addresses a manual ban would refuse.
 pub fn replacement_available(
     book: &AddrMan,
+    withheld: &HashSet<NetAddr>,
     slots: &[PeerSlot],
     hub: Option<&rbitcoin_net::peers::PeerHub>,
     cooldown: &HashMap<NetAddr, Instant>,
@@ -599,7 +600,7 @@ pub fn replacement_available(
     let occupied = alive_dial_addrs(slots, hub);
     let groups = live_groups(book, occupied.into_iter().map(NetAddr::from_socket));
     book.dial_order().iter().copied().any(|addr| {
-        if !book.is_dialable(addr) || live.contains(&addr) {
+        if !book.is_dialable(addr) || live.contains(&addr) || withheld.contains(&addr) {
             return false;
         }
         // A banned address is no replacement: its dial would be
@@ -1120,6 +1121,7 @@ pub fn disconnect_relative_slow_block_peers<S: std::hash::BuildHasher>(
     addr_strikes: &mut HashMap<NetAddr, u8>,
     now: Instant,
     book: &AddrMan,
+    withheld: &HashSet<NetAddr>,
     hub: Option<&rbitcoin_net::peers::PeerHub>,
     suspect: &mut Option<(usize, u64)>,
     last_kick_ms: &mut u64,
@@ -1132,6 +1134,7 @@ pub fn disconnect_relative_slow_block_peers<S: std::hash::BuildHasher>(
         addr_strikes,
         now,
         book,
+        withheld,
         hub,
         suspect,
         last_kick_ms,
@@ -1148,6 +1151,7 @@ pub fn disconnect_relative_slow_block_peers_at<S: std::hash::BuildHasher>(
     addr_strikes: &mut HashMap<NetAddr, u8>,
     now: Instant,
     book: &AddrMan,
+    withheld: &HashSet<NetAddr>,
     hub: Option<&rbitcoin_net::peers::PeerHub>,
     suspect: &mut Option<(usize, u64)>,
     last_kick_ms: &mut u64,
@@ -1157,7 +1161,7 @@ pub fn disconnect_relative_slow_block_peers_at<S: std::hash::BuildHasher>(
         *suspect = None;
         return Vec::new();
     }
-    if !replacement_available(book, slots, hub, addr_cooldown, now) {
+    if !replacement_available(book, withheld, slots, hub, addr_cooldown, now) {
         *suspect = None;
         return Vec::new();
     }

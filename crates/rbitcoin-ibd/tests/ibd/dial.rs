@@ -319,7 +319,14 @@ fn cooldown_selection_and_successful_redial_preserve_network_identity() {
         let mut strikes = HashMap::new();
         record_stall_kick(&mut cooldown, &mut strikes, a, now);
         let mut exclude = dial_blocked_addrs(&[], &cooldown, now);
-        assert!(replacement_available(&book, &[], None, &cooldown, now));
+        assert!(replacement_available(
+            &book,
+            &HashSet::new(),
+            &[],
+            None,
+            &cooldown,
+            now
+        ));
         assert_eq!(
             admit_cooldown_fallback(&book, &mut exclude, &[], &cooldown, now, &HashSet::new()),
             None
@@ -327,7 +334,14 @@ fn cooldown_selection_and_successful_redial_preserve_network_identity() {
         assert!(exclude.contains(&a));
         book.note_attempt_addr(a);
         record_stall_kick(&mut cooldown, &mut strikes, b, now);
-        assert!(!replacement_available(&book, &[], None, &cooldown, now));
+        assert!(!replacement_available(
+            &book,
+            &HashSet::new(),
+            &[],
+            None,
+            &cooldown,
+            now
+        ));
         exclude = dial_blocked_addrs(&[], &cooldown, now);
         assert_eq!(
             admit_cooldown_fallback(&book, &mut exclude, &[], &cooldown, now, &HashSet::new()),
@@ -370,6 +384,7 @@ fn cooldown_selection_and_successful_redial_preserve_network_identity() {
         );
         assert!(replacement_available(
             &book,
+            &HashSet::new(),
             &[],
             None,
             &cooldown,
@@ -429,6 +444,7 @@ fn onion_relative_slow_eviction_requires_an_uncooled_replacement() {
         &mut strikes,
         now,
         &book,
+        &HashSet::new(),
         None,
         &mut suspect,
         &mut last_kick,
@@ -448,6 +464,7 @@ fn onion_relative_slow_eviction_requires_an_uncooled_replacement() {
             &mut strikes,
             later,
             &book,
+            &HashSet::new(),
             None,
             &mut suspect,
             &mut last_kick,
@@ -513,7 +530,14 @@ fn dial_error_classification_and_ban_refusal_rules() {
 
     let spare = rbitcoin_net::NetAddr::from_socket(addr(33));
     book.add_addr(spare);
-    assert!(replacement_available(&book, &[], None, &cooldown, now));
+    assert!(replacement_available(
+        &book,
+        &HashSet::new(),
+        &[],
+        None,
+        &cooldown,
+        now
+    ));
     let hub = rbitcoin_net::peers::PeerHub::new();
     hub.set_mock_now(1_700_000_000);
     hub.ban_add(
@@ -524,6 +548,7 @@ fn dial_error_classification_and_ban_refusal_rules() {
     .unwrap();
     assert!(!replacement_available(
         &book,
+        &HashSet::new(),
         &[],
         Some(&hub),
         &cooldown,
@@ -1032,6 +1057,7 @@ fn replacement_and_cooldown_fallback_require_a_free_netgroup() {
     book.add_addr(routable(45, 1, 2));
     assert!(!replacement_available(
         &book,
+        &HashSet::new(),
         &slots,
         None,
         &HashMap::new(),
@@ -1040,6 +1066,7 @@ fn replacement_and_cooldown_fallback_require_a_free_netgroup() {
     book.add_addr(routable(45, 2, 1));
     assert!(replacement_available(
         &book,
+        &HashSet::new(),
         &slots,
         None,
         &HashMap::new(),
@@ -1111,6 +1138,17 @@ fn carried_i2p_dials_do_not_hold_back_other_networks() {
     let none = dials.start_wave(&book, 8, HashSet::new(), &[], &[], Some(0));
     assert!(none.is_empty() && dials.can_start_wave());
     assert!(!dials.settle(), "no round spent");
+    assert!(
+        !replacement_available(
+            &book,
+            &dials.withheld(&book),
+            &[],
+            None,
+            &HashMap::new(),
+            Instant::now()
+        ),
+        "a dial in flight is no replacement for a slow peer"
+    );
 
     let cooling = routable(45, 1, 1);
     book.add_addr(cooling);
@@ -1303,6 +1341,7 @@ fn relative_slow_replacement_counts_hub_outbound_sessions() {
     book.add_addr(routable(45, 1, 2));
     assert!(replacement_available(
         &book,
+        &HashSet::new(),
         &[],
         None,
         &HashMap::new(),
@@ -1310,6 +1349,7 @@ fn relative_slow_replacement_counts_hub_outbound_sessions() {
     ));
     assert!(!replacement_available(
         &book,
+        &HashSet::new(),
         &[],
         Some(&hub),
         &HashMap::new(),
@@ -1336,6 +1376,7 @@ fn relative_slow_replacement_counts_hub_outbound_sessions() {
                 &mut strikes,
                 now,
                 book,
+                &HashSet::new(),
                 Some(&hub),
                 &mut suspect,
                 &mut last_kick_ms,
@@ -1932,12 +1973,12 @@ fn relative_slow_pure_edges_and_mature_sample_filters() {
     book.note_connect_failed_addr(rbitcoin_net::NetAddr::from_socket(addr(41)), false);
     let now = Instant::now();
     assert!(
-        !replacement_available(&book, &slots, None, &cooldown, now),
+        !replacement_available(&book, &HashSet::new(), &slots, None, &cooldown, now),
         "a failed last connect is not a replacement"
     );
     book.add(addr(42));
     assert!(
-        replacement_available(&book, &slots, None, &cooldown, now),
+        replacement_available(&book, &HashSet::new(), &slots, None, &cooldown, now),
         "an untried address can replace a kicked peer"
     );
     cooldown.insert(
@@ -1945,7 +1986,7 @@ fn relative_slow_pure_edges_and_mature_sample_filters() {
         now + Duration::from_secs(60),
     );
     assert!(
-        !replacement_available(&book, &slots, None, &cooldown, now),
+        !replacement_available(&book, &HashSet::new(), &slots, None, &cooldown, now),
         "cooling the only clean address leaves no replacement"
     );
     cooldown.clear();
@@ -1957,6 +1998,7 @@ fn relative_slow_pure_edges_and_mature_sample_filters() {
         &mut strikes,
         now,
         &book,
+        &HashSet::new(),
         None,
         &mut suspect,
         &mut last_kick_ms,
@@ -1977,13 +2019,14 @@ fn relative_slow_kick_needs_a_replacement() {
     cooldown.insert(rbitcoin_net::NetAddr::from_socket(addr(42)), now);
     let idle = [dummy_slot(1, addr(40), true)];
     assert!(
-        replacement_available(&book, &idle, None, &cooldown, now),
+        replacement_available(&book, &HashSet::new(), &idle, None, &cooldown, now),
         "a cooldown that ends at now is not still cooling"
     );
     let live_peer = dummy_slot(7, addr(42), true);
     assert!(
         !replacement_available(
             &book,
+            &HashSet::new(),
             std::slice::from_ref(&live_peer),
             None,
             &HashMap::new(),
@@ -2013,6 +2056,7 @@ fn relative_slow_kick_needs_a_replacement() {
         &mut strikes,
         now,
         &kicked_book,
+        &HashSet::new(),
         None,
         &mut suspect,
         &mut last_kick_ms,
@@ -2026,6 +2070,7 @@ fn relative_slow_kick_needs_a_replacement() {
         &mut strikes,
         now,
         &kicked_book,
+        &HashSet::new(),
         None,
         &mut suspect,
         &mut last_kick_ms,
@@ -2046,6 +2091,7 @@ fn relative_slow_kick_needs_a_replacement() {
         &mut strikes,
         now,
         &kicked_book,
+        &HashSet::new(),
         None,
         &mut suspect,
         &mut last_kick_ms,
@@ -2060,6 +2106,7 @@ fn relative_slow_kick_needs_a_replacement() {
         &mut strikes,
         now,
         &kicked_book,
+        &HashSet::new(),
         None,
         &mut suspect,
         &mut last_kick_ms,
@@ -2450,6 +2497,7 @@ fn relative_slow_disconnect_uses_the_sample_floor_and_the_slow_peer() {
         &mut strikes,
         now,
         &book,
+        &HashSet::new(),
         None,
         &mut suspect,
         &mut last_kick_ms,
@@ -2466,6 +2514,7 @@ fn relative_slow_disconnect_uses_the_sample_floor_and_the_slow_peer() {
         &mut strikes,
         now,
         &book,
+        &HashSet::new(),
         None,
         &mut suspect,
         &mut last_kick_ms,

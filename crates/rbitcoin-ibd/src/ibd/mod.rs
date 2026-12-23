@@ -1356,6 +1356,7 @@ pub async fn ibd_outcome_cancellable(
                     &mut st.addr_strikes,
                     now,
                     peer_sess.book(),
+                    &dials.withheld(peer_sess.book()),
                     st.perms.as_deref(),
                     &mut st.relative_slow_suspect,
                     &mut st.relative_slow_last_kick_ms,
