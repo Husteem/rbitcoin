@@ -122,6 +122,22 @@ async fn wait_for_store_budget(ctx: &rbitcoin_rpc::methods::RpcContext) {
     .expect("a caller blocked on the store budget");
 }
 
+/// Waits until a long-poll has read the tip and sleeps. A tip that moves
+/// earlier may be the one its first read sees.
+pub(crate) async fn wait_until_parked(ctx: &rbitcoin_rpc::methods::RpcContext) {
+    let parked = {
+        let active = ctx.active.lock().unwrap_or_else(|err| err.into_inner());
+        Arc::clone(&active.parked_waits)
+    };
+    timeout(Duration::from_secs(10), async {
+        while parked.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("a wait that sleeps");
+}
+
 async fn wait_for_template_prev(mp: &MempoolHub) {
     timeout(Duration::from_secs(2), async {
         while mp.template_prev_waiters() == 0 {

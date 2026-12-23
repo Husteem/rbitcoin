@@ -2820,10 +2820,10 @@ fn invalidate_reorg_evicts_mempool_and_updates_catch_up_pool() {
     }
 }
 
-/// Sends `method` through the HTTP handler, waits until
-/// `getrpcinfo.active_commands` lists it, runs `act`, and returns the
-/// JSON-RPC reply. The call's own deadline is at least a minute out, so a
-/// reply inside 10 s means `act` woke it.
+/// Sends `method` through the HTTP handler, waits until it has read the tip
+/// and sleeps, runs `act`, and returns the JSON-RPC reply. The call's own
+/// deadline is at least a minute out, so a reply inside 10 s means `act` woke
+/// it.
 fn http_wait_woken_by(
     ctx: RpcContext,
     method: &str,
@@ -2846,7 +2846,7 @@ fn http_wait_woken_by(
             )
             .await
         });
-        crate::server::wait_for_active_call(&ctx.active, method, true).await;
+        crate::server::wait_until_parked(&ctx).await;
         // `act` blocks on a runtime, which panics on a tokio thread.
         let act = std::thread::spawn(act);
         tokio::task::spawn_blocking(move || act.join())
