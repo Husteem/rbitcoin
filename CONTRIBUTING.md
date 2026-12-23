@@ -445,9 +445,9 @@ The comment to post:
 
 ## Code review checklist
 
-- [ ] Behavior covered by a true journey, or by one of the other layers in
-      [`TESTING.md`](./TESTING.md) where a journey cannot show it. A new
-      `#[test]` names the journey it could not extend. A behavior no
+- [ ] Behavior covered by a true journey, or by one of the exceptions in
+      [`TESTING.md`](./TESTING.md). For a new `#[test]`, the PR names the
+      closest existing journey and says why it does not fit. A behavior no
       peer, client, or operator can trigger is deleted. No caller-of-tests,
       no twin for the same reject. Core functional is not the PR pin
       ([`TESTING.md`](./TESTING.md#true-journeys)). A new or expanded

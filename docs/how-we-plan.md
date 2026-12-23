@@ -288,7 +288,6 @@ Release / multi-day work = ordered stories. One agent turn ≈ one step
 |----------------|------|
 | Extend an existing default [catalog](../TESTING.md#scenario-catalog) journey | Operator/peer-visible RPC, Electrum, Esplora, BIP324 P2P. This is the default |
 | Unit | Only the cases in [Units](../TESTING.md#units) |
-| Slim scenario / integration | Stage boundaries, IBD/confirm wiring, store publish order |
 | One pin per contract | Not unit + twin integration for the same lines |
 
 Core functional `run` scripts are a nightly oracle. They are **not** the Red
@@ -363,8 +362,8 @@ Test moves ([`TESTING.md`](../TESTING.md) owns the budget):
   path, then delete the twin unit.
 - If no peer, client, or operator can cause the line, delete the
   production branch in this refactor and delete the test that only painted
-  it. A unit stays when it is one of the cases in
-  [Units](../TESTING.md#units).
+  it. [Units](../TESTING.md#units) says which units
+  stay and when an older one folds.
   [`TESTING.md`](../TESTING.md) owns that fold and the coverage floor.
 - A CRAP failure on a function this step made more branched is a simplify,
   not a new test and not a new allowlist row.

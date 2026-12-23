@@ -2,17 +2,18 @@
 
 ## Preference order (dev-cycle aware)
 
-A test is a significant sequence of events that could happen to a running
-node, and it asserts that rbitcoin handles the whole sequence correctly.
-That is a [journey](#true-journeys), and it is the default. The other
-layers are for what a journey cannot show.
+The default test is a [journey](#true-journeys): a significant sequence of
+events that could happen to a running node. It asserts that rbitcoin handles
+the whole sequence correctly. The other layers are the only exceptions: Core
+vectors and differentials, randomized and concurrency-model checks, and the
+two kinds of [unit](#units).
 
 | Layer | What it pins | Use it when |
 |-------|----------------|-------------|
 | Journey | One node living through a sequence of events | The default. The outcome is a response, a push, a reject, bytes on disk, or a tip after reopen |
 | Spec and differential | The behavior matches Bitcoin across inputs we will not write by hand | Core script, sighash, and BIP341 corpora; `bitcoind` fuzz differentials; nightly Core functional |
-| Model | Sequences or schedules nobody would write by hand | loom and shuttle; a seeded random run checked against a recount |
-| Unit | A result no journey reaches at a sensible cost | Only the two cases in [Units](#units) |
+| Model | Randomized operations, or schedules a hand-written test cannot force | loom and shuttle; a seeded random run checked against a recount |
+| Unit | Consensus boundary arithmetic, and on-disk format or crash cases | Only as [Units](#units) describes |
 
 One entry per outcome: the journey or the unit, not both for the same case.
 Core JSON corpora stay one script suite.
@@ -24,37 +25,38 @@ and its test in the same change.
 
 A journey is one setup and one story.
 A peer, a client, or an operator does a sequence of things to one node.
-The story reads like that node meeting the real network or a real client: a full mempool goes through a reorg while orphans wait on a parent.
+The story reads like something that happens to a node on the real network. For example, a node with a full mempool and orphans waiting for a parent goes through a reorg.
 
-Steps need not depend on each other. They belong in one `#[test]` when one node could plausibly live through them in that order.
-Carry the same node through the whole story. A list of cases that each build a fresh object is not a journey, however long it is.
-A `#[test]` whose body only calls other tests is not one either.
+Steps do not have to depend on each other. Put them in one `#[test]` whenever one node could really live through them in that order, and prefer the larger journey.
+Carry the same node through the whole story. A test that builds a fresh node or component for each case is a list, not a journey, however long it is.
+A `#[test]` whose body only calls other tests is not a journey either. Write the steps on one node, and do not keep the old tests as private functions the new one calls.
 
 Each step asserts what a peer, client, or operator would observe: a response, a push, a reject, bytes on disk, a tip after reopen.
 Start the assert message with the name of the step, so a failure says where the story broke.
-Include the rare events that really happen: a lagged subscriber, a pruned witness, a cap that returns an RPC error while ping still works.
+A tip after reopen, and data a reopened node serves, are journey results.
+Include rare events that really happen: a subscriber falls behind, a witness is pruned, or a call hits a cap and returns an RPC error while ping still works.
 
-Before adding a `#[test]`, look for a [catalog](#scenario-catalog) journey to extend. If none fits, name the closest one in the PR and say why.
-When the journey covers what a smaller test asserts, delete the smaller test in that commit.
+Before adding a `#[test]`, look for a [catalog](#scenario-catalog) journey to extend. If none fits, name the closest one in the PR and say why it does not fit.
+When the journey covers what a smaller test asserts, delete the smaller test in the same commit.
 
-Act through RPC, P2P, Electrum, Esplora, the command line, or a reopen. Call into the process only for a fact those surfaces cannot show.
-When a test file has to call the same internal function many times, it does so through one helper, so a signature change is one edit.
-Do not assert a thread-local, a counter the client does not share, or a helper's name.
+Act through RPC, P2P, Electrum, Esplora, the command line, or a reopen. Call internal functions only for a fact those surfaces cannot show.
+If a test file calls the same internal function many times, use one helper, so a signature change is one edit.
+Do not assert a thread-local, a counter the client does not share, or a helper's name. If the only proof lives there, it is not the contract yet.
 
-Start a second setup only when one node cannot live through both parts: two networks, or a tall chain the rest of the story never builds.
+Start a second setup only when one node cannot live through the whole story: two networks, or a tall chain the rest of the story never builds.
 When separate journeys need the same costly chain, build it once in a `OnceLock` and give each test a private copy, or a fresh mempool on a query it does not modify.
 The fixture lives until the test binary exits. Deleting it while other tests run races the scheduler. Do not share a mutable hub, clock, or mempool across tests.
 
 ### Units
 
-A unit is right for two things:
+There are two kinds of unit:
 
-- **Consensus boundary arithmetic.** The exact edges of a rule that some journey already hits once: the subsidy table, a timestamp at exactly two hours and one second past it.
-- **On-disk format and crash cases.** Bytes a later open reads back, a torn write, or a crash between two syncs that no journey can aim at.
+- **Consensus boundary arithmetic.** The exact edges of a rule that a journey already hits once. Examples are the subsidy table, and timestamps at exactly two hours and at two hours plus one second.
+- **On-disk format and crash cases.** The exact bytes of a format, a torn write, or a crash between two syncs, when no journey can produce that state. If reopening a node can show the result, it belongs in a journey.
 
-Put neighboring cases in one table-driven test. Say which of the two it is when the name does not.
+Put neighboring cases in one table-driven test. If its name does not show which kind it is, say so next to the test.
 
-Older units outside these two stay until someone changes the behavior they cover. That change moves the outcome into a journey and deletes the unit.
+Older units of any other kind stay until someone next touches them. That change moves the outcome into a journey and deletes the unit. Do not add cases to them.
 Do not open a pull request only to convert them.
 
 ### Waits
@@ -120,9 +122,9 @@ fact is `StoreError::Corrupt("invariant: …")`
 ([`docs/invariants.md`](docs/invariants.md)).
 
 Witnesses that are not themselves a journey carry one of three labels.
-Permutation is a set of neighboring cases. It stays when it is one of the
-two kinds of [unit](#units) or a model, and otherwise until the behavior it
-covers next changes. Duplicate dies when a journey already asserts that
+A permutation test covers neighboring cases. It stays when it is a model or
+one of the two kinds of [unit](#units). Any other permutation test folds into
+a journey when someone next touches it. Duplicate dies when a journey already asserts that
 outcome. Dead means no user-visible result: delete the production code
 and the test together. Which structure check already runs on
 `submitblock` is [`docs/consensus-tests.md`](docs/consensus-tests.md).
@@ -360,12 +362,12 @@ budgets below.
 | Package / binary (warm, order-of-magnitude) | Budget | Notes |
 |---------------------------------------------|-------:|-------|
 | `rbitcoin-store --test suite` | **&lt;45 s** | Catalog-run fixtures stay tens of tiny files, not thousands. The suite links the normal rlib. |
-| `rbitcoin-consensus --test suite` | **&lt;30 s** | Pure-result rule: [True journeys](#true-journeys). Mainnet 866342 (~1.6 s) is the historical prevout pin — one zstd decode, overweight on a clone. |
+| `rbitcoin-consensus --test suite` | **&lt;30 s** | Boundary arithmetic: [Units](#units). Mainnet 866342 (~1.6 s) is the historical prevout pin — one zstd decode, overweight on a clone. |
 | `rbitcoin-query --test suite` | **&lt;20 s** | |
 | `rbitcoin-test --test suite scenarios::` | **&lt;15 s** for the old scenarios module | Prefer `pad_empty_from` / shared mature helpers. Default journeys are one binary (`scenarios::` and the rest). |
 | **Full** `cargo test --workspace` | **≤3 min** warm | Stretch **&lt;2 min** |
 
-**New default-suite test rule:** if a new or expanded default test routinely takes **&gt;2 s wall** on a warm tree, the PR must **justify** it. A journey is judged by what it covers: a longer one is fine when it replaces or avoids separate setups. Otherwise say what needs that cost and why a smaller N cannot show it. Reviewers decide; CI only reports the times. Prefer `#[ignore]` + reason string for true microbenches / host-only forensics.
+**New default-suite test rule:** if a new or expanded default test routinely takes **&gt;2 s wall** on a warm tree, the PR must **justify** it. Judge a journey by what it covers: a longer one is fine when it is one real sequence. For any other slow test, say what needs that time and why a smaller case cannot show the same thing. Reviewers decide; CI only reports the times. Prefer `#[ignore]` + reason string for true microbenches / host-only forensics.
 
 **Do not pin production-scale constants in default unit fixtures** when a smaller N still exercises the code path:
 
@@ -1682,11 +1684,10 @@ tests):
    them.
 2. Add 1–5 assert lines on a catalog journey that already reaches the
    expression.
-3. Add a row to an existing table-driven unit of the shipped function, when
-   the mutant is one cell of a neighborhood and a journey already reaches
-   the function. Create a new `#[test]` only for one of the cases in
-   [Units](#units) that no existing table reaches, and group neighboring
-   cases in one table instead of copying setup per mutant.
+3. For one of the two kinds of [unit](#units), add a row to an existing
+   table-driven unit, or create one when no table reaches the case. Group
+   neighboring cases in one table instead of copying setup per mutant. Do
+   not add a row to any other unit.
 4. Do not write tests to kill mutants inside `#[cfg(debug_assertions)]`
    test-only hooks, `testutil.rs`, or `rbitcoin-test`. Test harnesses are
    excluded from mutation; a mutant inside a `#[cfg(debug_assertions)]`
