@@ -565,6 +565,17 @@ impl RpcParams {
         core_json_int(self.req(index, name)?)
     }
 
+    pub fn opt_core_int<T: TryFrom<i64>>(
+        &self,
+        index: usize,
+        name: &str,
+    ) -> Result<Option<T>, Value> {
+        self.get(index, name)
+            .filter(|v| !v.is_null())
+            .map(core_json_int)
+            .transpose()
+    }
+
     pub fn opt_u64(&self, index: usize, name: &str) -> Result<Option<u64>, Value> {
         match self.get(index, name) {
             None | Some(Value::Null) => Ok(None),
@@ -1181,8 +1192,8 @@ pub const NAMED_HELP: &[(&str, &str)] = &[
         "getnetworkhashps",
         "getnetworkhashps (nblocks) (height)\n\
          Estimated hashes per second from chainwork delta over the lookup \
-         window (min/max header time). nblocks<=0 uses the difficulty \
-         retarget length. See docs/rpc.md.",
+         window (min/max header time). nblocks -1 counts back to the last \
+         difficulty change. See docs/rpc.md.",
     ),
     (
         "prioritisetransaction",

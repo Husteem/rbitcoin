@@ -528,7 +528,6 @@ fn chain_ops_wrong_json_types(ctx: &RpcContext) {
         ),
         ("waitforblock", vec![json!(1)], "must be a string"),
         ("waitfornewblock", vec![json!("1")], "must be an integer"),
-        ("getnetworkhashps", vec![json!("120")], "must be an integer"),
         ("getrawmempool", vec![json!("true")], "must be a bool"),
     ] {
         let err = dispatch(ctx, method, params).unwrap_err();
@@ -1306,6 +1305,7 @@ fn chain_ops_getblockstats_errors(ctx: &RpcContext, header_only: &Block) {
     assert_eq!(set["height"], 1, "{set}");
 
     chain_ops_core_arg_types(ctx);
+    chain_ops_core_optional_args(ctx);
     chain_ops_stat_names_are_a_sorted_set(ctx);
     chain_ops_use_index_is_ignored(ctx);
 }
@@ -1338,6 +1338,16 @@ fn chain_ops_core_arg_types(ctx: &RpcContext) {
     let use_index = "    \"Position 3 (use_index)\": \"JSON value of type string is not of expected type bool\"";
     let stats = |t: &str| format!("    \"Position 2 (stats)\": \"JSON value of type {t} is not of expected type array\"");
     let null_hash = "JSON value of type null is not of expected type string".to_string();
+    let nblocks = "    \"Position 1 (nblocks)\": \"JSON value of type string is not of expected type number\"";
+    let height = |t: &str| format!("    \"Position 2 (height)\": \"JSON value of type {t} is not of expected type number\"");
+    let blockhash = |t: &str| format!("    \"Position 1 (blockhash)\": \"JSON value of type {t} is not of expected type string\"");
+    let template = |t: &str| format!("    \"Position 1 (template_request)\": \"JSON value of type {t} is not of expected type object\"");
+    let not_int = "JSON integer out of range".to_string();
+    let bad_window = "Invalid nblocks. Must be a positive number or -1.".to_string();
+    let no_block = "Block does not exist at specified height".to_string();
+    let hashps = |nblocks: Value, height: Value, code: i64, message: &str| {
+        ("getnetworkhashps", RpcParams::positional(vec![nblocks, height]), code, message.to_string())
+    };
     let cases = [
         ("gettxoutsetinfo", RpcParams::positional(vec![json!(123)]), ERR_TYPE_ERROR, wrong(&[hash_type])),
         ("gettxoutsetinfo", RpcParams::positional(vec![json!("none"), json!(1), json!("false")]), ERR_TYPE_ERROR, wrong(&[use_index])),
@@ -1352,12 +1362,36 @@ fn chain_ops_core_arg_types(ctx: &RpcContext) {
         ("getblockstats", named(json!({"stats": ["height"]})), ERR_TYPE_ERROR, null_hash.clone()),
         ("getblockstats", named(json!({"stats": null})), ERR_TYPE_ERROR, null_hash),
         ("getblockstats", named(json!({})), ERR_MISC, "getblockstats hash_or_height ( stats )".to_string()),
+        hashps(json!("a"), json!([]), ERR_TYPE_ERROR, &wrong(&[nblocks, &height("array")])),
+        ("getnetworkhashps", named(json!({"height": "1"})), ERR_TYPE_ERROR, wrong(&[&height("string")])),
+        hashps(json!(4_294_967_296_i64), Value::Null, ERR_MISC, &not_int),
+        hashps(json!(120), json!(4_294_967_297_i64), ERR_MISC, &not_int),
+        hashps(json!(1.5), Value::Null, ERR_MISC, &not_int),
+        hashps(json!(0), Value::Null, ERR_INVALID_PARAMETER, &bad_window),
+        hashps(json!(-100), json!(2), ERR_INVALID_PARAMETER, &bad_window),
+        hashps(json!(100), json!(2), ERR_INVALID_PARAMETER, &no_block),
+        hashps(json!(100), json!(-10), ERR_INVALID_PARAMETER, &no_block),
+        ("getdeploymentinfo", RpcParams::positional(vec![json!(123)]), ERR_TYPE_ERROR, wrong(&[&blockhash("number")])),
+        ("getdeploymentinfo", named(json!({"blockhash": {}})), ERR_TYPE_ERROR, wrong(&[&blockhash("object")])),
+        ("getblocktemplate", RpcParams::positional(vec![json!("template")]), ERR_TYPE_ERROR, wrong(&[&template("string")])),
+        ("getblocktemplate", named(json!({"template_request": [1]})), ERR_TYPE_ERROR, wrong(&[&template("array")])),
     ];
     for (method, params, code, message) in cases {
         let e = dispatch(ctx, method, params.clone()).unwrap_err();
         assert_eq!(e["code"], code, "{method} {params:?}: {e}");
         assert_eq!(e["message"], message, "{method} {params:?}: {e}");
     }
+}
+
+/// Null and omitted optional arguments still select Core's defaults.
+fn chain_ops_core_optional_args(ctx: &RpcContext) {
+    let tip = rpc_ok0(ctx, "getdeploymentinfo");
+    assert_eq!(tip["hash"], best_hash(ctx), "{tip}");
+    assert_eq!(rpc_ok(ctx, "getdeploymentinfo", vec![Value::Null]), tip);
+    let hashps = rpc_ok0(ctx, "getnetworkhashps");
+    assert_eq!(rpc_ok(ctx, "getnetworkhashps", vec![Value::Null, Value::Null]), hashps);
+    assert_eq!(rpc_ok(ctx, "getnetworkhashps", vec![json!(120), json!(-1)]), hashps);
+    assert_eq!(rpc_ok(ctx, "getnetworkhashps", vec![json!(120), json!(tip_count(ctx))]), hashps);
 }
 
 /// Core collects `stats` into a `std::set`: byte order, duplicates collapse.
@@ -2471,14 +2505,14 @@ fn chain_ops_submit_tx_shape(
 fn chain_ops_mature_pad_work(ctx: &RpcContext) {
     let h = tip_count(ctx);
     assert!((121..144).contains(&h), "pad height {h}");
-    let hashps = |n: u64| {
+    let hashps = |n: i64| {
         rpc_ok(ctx, "getnetworkhashps", vec![json!(n)])
             .as_f64()
             .unwrap()
     };
-    let zero = hashps(0);
-    assert_eq!(zero, hashps(h), "nblocks<=0 is height%interval+1 capped to height");
-    assert_ne!(zero, hashps(120), "nblocks=0 is not a dummy 120-block window");
+    let since_retarget = hashps(-1);
+    assert_eq!(since_retarget, hashps(i64::try_from(h).unwrap()), "nblocks=-1 is height%interval+1 capped to height");
+    assert_ne!(since_retarget, hashps(120), "nblocks=-1 is not the default 120-block window");
     let hdr = rpc_ok(ctx, "getblockheader", vec![best_hash(ctx)]);
     assert_eq!(hdr["chainwork"], json!(format!("{:064x}", 2 * (h + 1))));
     let info = rpc_ok0(ctx, "getblockchaininfo");

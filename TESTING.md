@@ -795,7 +795,7 @@ The resubmit is `duplicate`, and its heavier child becomes the tip.
 
 One regtest hub mined to height 130.
 
-The `nblocks=0` window is covered.
+The `nblocks=-1` window is covered.
 The journey also covers:
 - GBT fee and sigops (bare, P2SH, P2WSH).
 - sigop-adjusted mempool vsize (`getmempoolentry`, package retry, `blockmintxfee`; weight and the Esplora/Electrum histogram stay raw).

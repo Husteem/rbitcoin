@@ -1304,6 +1304,11 @@ fn relay_off_and_blocksonly_pool_lifecycle() {
         gbt["message"].as_str().unwrap_or("").contains("blocksonly"),
         "{gbt}"
     );
+    // Core refuses the arguments before the method runs.
+    let unknown = named(json!({"request": {}}));
+    assert_err_code(&ctx, "getblocktemplate", unknown, ERR_INVALID_PARAMETER);
+    let string = vec![json!("segwit")];
+    assert_err_code(&ctx, "getblocktemplate", string, ERR_TYPE_ERROR);
     let hashes = gen_one(&ctx);
     let block = rpc_ok(&ctx, "getblock", vec![hashes[0].clone()]);
     assert_eq!(block["nTx"].as_u64(), Some(2), "{block}");
@@ -8795,8 +8800,6 @@ fn shipped_rpc_reads_cover_fallback_and_reject_arms() {
     );
     let at_zero = rpc_ok(&ctx, "getnetworkhashps", vec![json!(120), json!(0)]);
     assert_eq!(at_zero, json!(0.0), "{at_zero}");
-    let truncated = rpc_ok(&ctx, "getnetworkhashps", vec![json!(4_294_967_296i64)]);
-    assert_eq!(truncated, json!(0.0), "{truncated}");
     let info = rpc_ok0(&ctx, "getblockchaininfo");
     assert_eq!(info["chainwork"].as_str().unwrap().len(), 64, "{info}");
 
@@ -9898,7 +9901,7 @@ fn rpc_surface_neighborhood_units() {
     );
 }
 
-/// Submit-reject needle mapping, `network_hash_ps` height clamping, custom
+/// Submit-reject needle mapping, `network_hash_ps` at the tip, custom
 /// signet local-miner gate, and `submitblock` `RPC_IN_WARMUP` during catch-up.
 #[test]
 fn submit_reject_reason_hashps_signet_gate_and_catch_up_warmup() {
@@ -9919,7 +9922,7 @@ fn submit_reject_reason_hashps_signet_gate_and_catch_up_warmup() {
         assert_eq!(submit_reject_reason(&err), want, "{err:?}");
     }
 
-    // 2. submitblock during catch-up is ERR_IN_WARMUP, then connects; network_hash_ps clamps height.
+    // 2. submitblock during catch-up is ERR_IN_WARMUP, then connects; network_hash_ps height -1 is the tip.
     {
         let (ctx, _dir, hub) = ctx_regtest_hub();
         let tip = hub.tip_header().unwrap();
@@ -9942,16 +9945,26 @@ fn submit_reject_reason_hashps_signet_gate_and_catch_up_warmup() {
         gen_one(&ctx);
         rpc_ok(&ctx, "setmocktime", vec![json!(1_700_000_100)]);
         gen_one(&ctx);
-        let tip = i64::from(ctx.query.tip_height().unwrap().0);
+        let tip = i32::try_from(ctx.query.tip_height().unwrap().0).unwrap();
         let at_tip = network_hash_ps(&ctx, 120, tip).unwrap();
         assert_ne!(at_tip, 0.0);
         assert_eq!(network_hash_ps(&ctx, 120, -1).unwrap(), at_tip);
-        assert_eq!(network_hash_ps(&ctx, 120, -4_294_967_296).unwrap(), at_tip);
-        let one = network_hash_ps(&ctx, 1, tip).unwrap();
-        assert_ne!(one, 0.0);
-        assert_eq!(network_hash_ps(&ctx, 1, tip + 1).unwrap(), one);
+        assert_ne!(network_hash_ps(&ctx, 1, tip).unwrap(), 0.0);
         let empty = ctx_empty();
         assert_eq!(network_hash_ps(&empty.0, 120, -1).unwrap(), 0.0);
+
+        // Blocks slower than the retarget timespan never retarget.
+        let mut params = rbitcoin_consensus::ChainParams::regtest();
+        params.btc.pow_target_spacing = params.btc.pow_target_timespan + 1;
+        assert_eq!(params.difficulty_adjustment_interval(), 0);
+        let (ctx, _dir, _hub) = ctx_regtest_hub_on(params, 300_000_000);
+        for time in [1_700_000_000, 1_700_000_100] {
+            rpc_ok(&ctx, "setmocktime", vec![json!(time)]);
+            gen_one(&ctx);
+        }
+        let from_genesis = network_hash_ps(&ctx, 2, -1).unwrap();
+        assert_ne!(from_genesis, 0.0);
+        assert_eq!(network_hash_ps(&ctx, -1, -1).unwrap(), from_genesis);
     }
 
     // 3. Signet local-miner gate requires OP_TRUE challenge and Signet network.
