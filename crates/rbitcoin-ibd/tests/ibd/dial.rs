@@ -1097,19 +1097,22 @@ fn carried_i2p_dials_do_not_hold_back_other_networks() {
     for a in onions {
         book.add_addr(a);
     }
-    let mut dials = dials_to(&[], None);
-    let first = dials.start_wave(&book, 10, HashSet::new(), &[], &[], Some(0));
+    let first = dials_to(&[], None).start_wave(&book, 10, HashSet::new(), &[], &[], Some(0));
     assert_eq!(first.len(), 10);
     assert!(onions.iter().all(|a| first.contains(a)), "{first:?}");
+
+    book.set_onion_reachable(false);
+    let mut dials = dials_to(&[], None);
+    let i2p_only = dials.start_wave(&book, 8, HashSet::new(), &[], &[], Some(0));
+    assert_eq!(i2p_only.len(), 8);
     std::thread::sleep(Duration::from_millis(60));
     assert!(dials.settle() && dials.can_start_wave());
 
     book.add_addr(routable(45, 1, 1));
     let next = dials.start_wave(&book, 8, HashSet::new(), &[], &[], Some(0));
     assert_eq!(next, vec![routable(45, 1, 1)]);
-    assert!(!dials.settle(), "its own dial is still running");
     std::thread::sleep(Duration::from_millis(60));
-    assert!(dials.settle());
+    assert!(!dials.settle(), "only an I2P dial outlasts its wave");
 
     let none = dials.start_wave(&book, 8, HashSet::new(), &[], &[], Some(0));
     assert!(none.is_empty() && dials.can_start_wave());

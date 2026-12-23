@@ -730,7 +730,7 @@ async fn ibd_syncs_while_an_i2p_dial_waits_on_a_silent_router() {
             body,
             ctrl,
         },
-        connect_timeout: Duration::from_millis(400),
+        connect_timeout: Duration::from_secs(1),
         dialer: rbitcoin_net::socks::Dialer::Direct,
         clock: rbitcoin_consensus::NodeClock::new(),
         perms: None,
@@ -748,9 +748,16 @@ async fn ibd_syncs_while_an_i2p_dial_waits_on_a_silent_router() {
         assert_eq!(wave, dialed);
         assert!(!dials.can_start_wave());
         let mut connected = Vec::new();
-        while !dials.settle() {
+        while connected.is_empty() {
             let ended = dials.wait_finished(Duration::from_millis(50)).await;
             connected.extend(ended.slots.iter().map(|s| s.net));
+        }
+        if target == second {
+            assert!(dials.settle(), "a wave does not wait for a carried dial");
+        }
+        while !dials.can_start_wave() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            dials.settle();
         }
         assert_eq!(connected, [target]);
         assert!(dials.in_flight() && dials.can_start_wave());

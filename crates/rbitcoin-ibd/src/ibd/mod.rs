@@ -978,7 +978,7 @@ pub async fn ibd_outcome_cancellable(
     // Background redial — never .await dial on the IBD event loop (that stalled tip).
     let mut last_redial = Instant::now() - Duration::from_secs(15);
     let mut dark_redial_empty: u32 = 0;
-    // The last redial found nothing to dial.
+    // The last redial with no live peer found nothing to dial.
     let mut book_spent = false;
 
     let accepted = Arc::new(AtomicU32::new(0));
@@ -1440,7 +1440,7 @@ pub async fn ibd_outcome_cancellable(
                     &represented,
                     hub.tip_height(),
                 );
-                book_spent = wave.is_empty();
+                book_spent = alive_n == 0 && wave.is_empty();
                 last_redial = Instant::now();
             }
 

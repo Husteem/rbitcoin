@@ -285,10 +285,10 @@ pub struct DialEnv {
 type DialEnd = Result<PeerSlot, (usize, NetAddr, DialFailKind, String)>;
 
 /// Every outbound dial catch-up has in flight. A wave settles when its dials
-/// end or its ordinary connect bound passes. One that found nothing to dial
-/// beside dials in flight never settles: it is not a round. An I2P dial may run for minutes,
-/// so it is carried past its wave and reported when it ends. Dropping this
-/// aborts the dials.
+/// end. An I2P dial may run for minutes, so once the ordinary connect bound
+/// passes it is carried past its wave and reported when it ends. A wave that
+/// found nothing to dial beside dials in flight never settles: it is not a
+/// round. Dropping this aborts the dials.
 pub struct Dials {
     env: DialEnv,
     tasks: JoinSet<DialEnd>,
@@ -327,7 +327,7 @@ impl Dials {
         tip_h: Option<u32>,
     ) -> Vec<NetAddr> {
         let started = Instant::now();
-        self.settles_at = Some(started);
+        self.settles_at = self.tasks.is_empty().then_some(started);
         self.wave.clear();
         if count == 0 || book.is_empty() {
             return Vec::new();
@@ -381,8 +381,7 @@ impl Dials {
             }
         }
         let mut taken = occupied.to_vec();
-        let dialing = self.pending.values().chain(&candidates);
-        taken.extend(dialing.filter_map(|a| a.socket_addr()));
+        taken.extend(candidates.iter().filter_map(|a| a.socket_addr()));
         loop {
             let want = count - candidates.len();
             let picks = book.take_dial_candidates_net(want, &book_ex, &taken, &represented);
@@ -402,11 +401,9 @@ impl Dials {
                 self.spawn(addr, tip_h);
             }
         }
-        self.settles_at = if candidates.is_empty() && !self.tasks.is_empty() {
-            None
-        } else {
-            Some(started + self.settle_bound(&candidates))
-        };
+        if !candidates.is_empty() {
+            self.settles_at = Some(started + self.settle_bound(&candidates));
+        }
         candidates
     }
 
@@ -456,7 +453,9 @@ impl Dials {
         let Some(at) = self.settles_at else {
             return false;
         };
-        if !self.wave.is_empty() && Instant::now() < at {
+        // Every other dial ends itself at its bound, a moment after `at`.
+        let only_i2p = self.wave.iter().all(|t| is_i2p(&self.pending[t]));
+        if !only_i2p || (!self.wave.is_empty() && Instant::now() < at) {
             return false;
         }
         self.settles_at = None;
