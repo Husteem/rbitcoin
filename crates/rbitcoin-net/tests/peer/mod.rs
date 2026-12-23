@@ -14767,18 +14767,21 @@ async fn operator_block_fetch_counts_pending_compact_blocks() {
             .requested_blocks
             .ask(&hub, BlockHash::from_byte_array([0x90 + i as u8; 32]));
     }
+    assert_eq!(follow.requested_blocks.len(), MAX_SERVE_BLOCKS - 1);
     assert_eq!(follow.blocks_in_flight_count(), MAX_SERVE_BLOCKS);
+
+    // 15 asked bodies and one distinct compact block: no room.
+    peers.fetch_block_from(peer.id, hash).unwrap();
+    heartbeat_once(&hub, &out_tx, &mut follow, &peer).await;
+    assert!(!asked_witness(&sent(&mut out_rx), hash));
+    assert_eq!(peer.take_block_fetches(), vec![hash], "still queued");
+
     follow.requested_blocks.ask(&hub, cmpct.block_hash());
     assert_eq!(
         follow.blocks_in_flight_count(),
         MAX_SERVE_BLOCKS,
         "a hash in both counts once"
     );
-
-    peers.fetch_block_from(peer.id, hash).unwrap();
-    heartbeat_once(&hub, &out_tx, &mut follow, &peer).await;
-    assert!(!asked_witness(&sent(&mut out_rx), hash));
-    assert_eq!(peer.take_block_fetches(), vec![hash], "still queued");
     let _ = std::fs::remove_dir_all(dir.path());
 }
 

@@ -3576,7 +3576,6 @@ pub fn queue_operator_block_fetches(
         return Ok(());
     }
     let peers = session.peer_hub();
-    let mut room = MAX_SERVE_BLOCKS.saturating_sub(follow.blocks_in_flight_count());
     while let Some(hash) = session.next_block_fetch() {
         // A stale entry for an ask moved off this session is not "already
         // asked here": drop it so this ask goes out.
@@ -3586,7 +3585,9 @@ pub fn queue_operator_block_fetches(
             session.finish_block_fetch(&hash);
             continue;
         }
-        if room == 0 {
+        // Counted each pass: a release above can free room, and each send
+        // takes one.
+        if follow.blocks_in_flight_count() >= MAX_SERVE_BLOCKS {
             break;
         }
         let _moving = peers.as_ref().map(|ph| ph.operator_fetch_guard());
@@ -3605,7 +3606,6 @@ pub fn queue_operator_block_fetches(
         }
         rbitcoin_log::info!("p2p: getblockfrompeer {hash} from peer={}", session.id);
         session.finish_block_fetch(&hash);
-        room -= 1;
         for p in peers.iter().flat_map(|ph| ph.live_peers()) {
             if p.id != session.id && p.block_download_owns(&hash) {
                 p.drop_block_request(&hash);
