@@ -12,8 +12,9 @@
 //! tweak EC) and commits each index once per window
 //! under the index write-behind lock. A commit that finds its watermark or a
 //! `confirmed[h]` moved (a reorg) returns 0, and the IO thread re-plans from
-//! the watermarks. A wide gap is the materialize; at the tip each release is
-//! a one-height window.
+//! the watermarks. It does the same when its own plan or read fails and a
+//! disconnect ran since it sampled the target. A wide gap is the materialize;
+//! at the tip each release is a one-height window.
 
 use crate::index_rows::{self, IndexHeightOut, IndexRows};
 use crate::sp_read::tweak_records_from_window;
@@ -836,6 +837,7 @@ pub fn io_loop(
         if resync.swap(false, Ordering::AcqRel) {
             cursor = None;
         }
+        let gen = query.disconnect_gen.load(Ordering::Acquire);
         let target = query.index_target();
         live.observe(query, target, true, true);
         if let Some(t) = target {
@@ -901,9 +903,17 @@ pub fn io_loop(
                 p.last_log = now;
             }
         }
-        let end = plan_window(query, start, target)?;
         let t_read = Instant::now();
-        let window = read_window(query, start, end)?;
+        let read = plan_window(query, start, target)
+            .and_then(|end| Ok((end, read_window(query, start, end)?)));
+        let (end, window) = match read {
+            Ok(read) => read,
+            Err(_) if query.disconnected_since(gen) => {
+                cursor = None;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let read_ns = t_read.elapsed().as_nanos() as u64;
         stages.add_read(read_ns);
         (hooks.before_send)();
