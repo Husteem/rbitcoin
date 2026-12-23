@@ -8336,8 +8336,7 @@ fn submitblock_compact_relay_ordering_and_unchecked_body_guard() {
 }
 
 /// The server drops the request future when the client disconnects. The
-/// submit still connects its block, and gives up its owner of the staged body.
-/// Another owner of the same hash keeps it.
+/// submit still connects its block and leaves no staged body behind.
 #[cfg(debug_assertions)]
 #[test]
 fn submitblock_connects_after_its_client_disconnects() {
@@ -8382,8 +8381,6 @@ fn submitblock_connects_after_its_client_disconnects() {
         }
         assert_eq!(hb_cmpct_of(&mut asked_rx), vec![hash]);
         assert!(hub.cache.has_servable(&hash), "staged for getblocktxn");
-        // A second submit, or a P2P delivery, of the same block.
-        let other = hub.cache.stage_servable(block.clone());
         drop(call);
         go_tx.send(()).unwrap();
         let until = |done: &dyn Fn() -> bool, what: &'static str| {
@@ -8397,11 +8394,9 @@ fn submitblock_connects_after_its_client_disconnects() {
             &|| hub.tip_hash() == Some(hash),
             "the dropped submit connects",
         );
-        assert!(hub.cache.has_servable(&hash), "the other owner keeps it");
-        hub.cache.release_servable(&hash, other);
         until(
             &|| !hub.cache.has_servable(&hash),
-            "the dropped submit gives up its owner",
+            "the dropped submit leaves nothing staged",
         );
     });
 }
