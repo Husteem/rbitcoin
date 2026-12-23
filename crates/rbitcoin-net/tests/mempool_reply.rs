@@ -154,6 +154,7 @@ async fn mempool_reply_journey() {
     waits_for_the_pool_purge_and_for_send_room(&hub, &mp, &cheap).await;
     refuses_a_peer_without_the_permission(&hub).await;
     sends_the_pool_best_chunk_first_and_serves_it(&hub, &mp, &cheap).await;
+    hides_an_isolated_tx_that_leaves_during_the_reply(&hub, &mp).await;
 }
 
 async fn waits_for_the_pool_purge_and_for_send_room(
@@ -246,20 +247,29 @@ async fn sends_the_pool_best_chunk_first_and_serves_it(
         free_rx.recv().unwrap();
     });
     held_rx.recv().unwrap();
-    // A tx the peer was never offered does not wait for the pool.
-    let unknown = Inventory::WTx(bitcoin::hashes::Hash::from_byte_array([7; 32]));
+    // A tx the peer was never offered does not wait for the pool, and neither
+    // does one in isolated broadcast that the sequence is past.
+    let refused = vec![
+        Inventory::WTx(bitcoin::hashes::Hash::from_byte_array([7; 32])),
+        Inventory::WTx(own.compute_wtxid()),
+        Inventory::WitnessTransaction(own.compute_txid()),
+    ];
     {
-        let mut asked = std::pin::pin!(p.send(hub, NetworkMessage::GetData(vec![unknown])));
+        let ask = NetworkMessage::GetData(refused.clone());
+        let mut asked = std::pin::pin!(p.send(hub, ask));
         let first = std::future::poll_fn(|cx| {
             std::task::Poll::Ready(std::future::Future::poll(asked.as_mut(), cx))
         })
         .await;
         if first.is_pending() {
             free_tx.send(()).unwrap();
-            panic!("an unknown tx waited for the pool");
+            panic!("a tx the peer does not get waited for the pool");
         }
     }
-    assert!(matches!(p.sent().as_slice(), [NetworkMessage::NotFound(_)]));
+    match p.sent().as_slice() {
+        [NetworkMessage::NotFound(items)] => assert_eq!(items, &refused),
+        other => panic!("expected notfound, got {other:?}"),
+    }
     {
         let mut asked = std::pin::pin!(p.send(hub, NetworkMessage::GetData(want)));
         let first = std::future::poll_fn(|cx| {
@@ -289,6 +299,25 @@ async fn sends_the_pool_best_chunk_first_and_serves_it(
         [NetworkMessage::NotFound(items)] => assert_eq!(items, &[own]),
         other => panic!("expected notfound, got {other:?}"),
     }
+}
+
+/// A local tx in isolated broadcast leaves the pool while the reply is built.
+/// Its hash stays private.
+async fn hides_an_isolated_tx_that_leaves_during_the_reply(hub: &ChainHub, mp: &Arc<MempoolHub>) {
+    assert!(mp.isolated_broadcast());
+    let own = spend(coinbase_txid(hub, 7), COINBASE - 90_000);
+    let id = own.compute_txid();
+    mp.admit_from(&own, TxOrigin::Local).unwrap();
+    let mut p = Asker::new(hub, Some("mempool"), PeerConnType::Inbound);
+    p.send(hub, NetworkMessage::MemPool).await;
+    let pool = Arc::clone(mp);
+    mp.set_after_reply_rows(move || {
+        pool.remove_for_block(&[id]);
+    });
+    let sent = announced(&p.heartbeat(hub).await);
+    assert!(!mp.contains(&id), "the removal ran during the reply");
+    assert_eq!(sent.len(), 6, "the rest of the pool");
+    assert!(!sent.contains(&own.compute_wtxid()));
 }
 
 async fn start_node(label: &str) -> (rbitcoin_query::testutil::TempDir, rbitcoin_net::P2PNode) {

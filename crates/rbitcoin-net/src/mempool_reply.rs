@@ -50,6 +50,9 @@ pub(crate) async fn queue_reply(
     s: &LivePeer,
 ) -> Result<(), NetError> {
     let reply = &mut follow.mempool_reply;
+    if s.send_over_budget() {
+        return Ok(());
+    }
     if reply.tail.len() == 0 {
         if !reply.requested || hub.in_ibd() || hub.mempool().is_none_or(|m| !m.pool_maintained()) {
             return Ok(());
@@ -85,10 +88,17 @@ fn list_pool(hub: &ChainHub, s: &LivePeer) -> Vec<Inventory> {
         return Vec::new();
     };
     let (rows, last_seq) = mp.relay_rows_in_mining_order();
+    #[cfg(debug_assertions)]
+    {
+        let hook = mp.after_reply_rows.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
     let peer_min = s.minfeefilter_sat_kvb();
     let reply = rows
         .into_iter()
-        .filter(|row| row.rate_sat_kvb >= peer_min && !mp.skip_standing_inv(&row.txid))
+        .filter(|row| row.rate_sat_kvb >= peer_min)
         .map(|row| {
             s.note_announced_tx(row.txid, row.wtxid);
             s.tx_announcement(row.txid, row.wtxid)

@@ -4013,17 +4013,18 @@ where
         return Ok(tx);
     }
     let may_have = session.is_some_and(|s| {
-        let (wtxid, announced_as) = match item {
-            Inventory::WTx(w) => (*w, *item),
+        let (txid, wtxid) = match item {
+            Inventory::WTx(w) => (mp.indexed_txid(w), Some(*w)),
             Inventory::Transaction(t) | Inventory::WitnessTransaction(t) => {
-                match mp.indexed_wtxid(t) {
-                    Some(w) => (w, s.tx_announcement(*t, w)),
-                    None => return false,
-                }
+                (Some(*t), mp.indexed_wtxid(t))
             }
             _ => return false,
         };
-        s.has_announced(&announced_as) || mp.is_relay_servable(&wtxid, s.last_inv_sequence())
+        let (Some(txid), Some(wtxid)) = (txid, wtxid) else {
+            return false;
+        };
+        s.has_announced(&s.tx_announcement(txid, wtxid))
+            || mp.serves_unannounced(&txid, &wtxid, s.last_inv_sequence())
     });
     if !may_have {
         return Ok(None);
@@ -4055,9 +4056,7 @@ pub fn serve_mempool_getdata(
     let wtxid = tx.compute_wtxid();
     let announced = session.is_some_and(|s| s.has_announced(&s.tx_announcement(txid, wtxid)));
     let last_inv = session.map(|s| s.last_inv_sequence()).unwrap_or(1);
-    // A tx in isolated broadcast is served only to a peer it was announced to.
-    // A later tx moves the sequence past it.
-    if announced || (mp.is_relay_servable(&wtxid, last_inv) && !mp.skip_standing_inv(&txid)) {
+    if announced || mp.serves_unannounced(&txid, &wtxid, last_inv) {
         mp.mark_broadcast(&txid);
         out_tx.send(NetworkMessage::Tx(getdata_tx(item, tx)))?;
         return Ok(true);

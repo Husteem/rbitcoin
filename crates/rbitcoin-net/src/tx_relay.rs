@@ -1561,6 +1561,9 @@ pub struct MempoolHub {
     /// ([`Self::set_after_tip_txid_read`]). Production leaves it empty.
     #[cfg(debug_assertions)]
     after_tip_txid_read: Mutex<Option<crate::chain::TestHook>>,
+    /// Runs once after a `mempool` reply has collected its rows.
+    #[cfg(debug_assertions)]
+    pub(crate) after_reply_rows: Mutex<Option<crate::chain::TestHook>>,
     /// Test hook. Runs once on the thread that verifies the scripts of the
     /// txid it names, right before that check ([`Self::set_before_scripts`]).
     /// Production leaves it empty.
@@ -2421,6 +2424,8 @@ impl MempoolHub {
             #[cfg(debug_assertions)]
             after_tip_txid_read: Mutex::new(None),
             #[cfg(debug_assertions)]
+            after_reply_rows: Mutex::new(None),
+            #[cfg(debug_assertions)]
             before_scripts: Mutex::new(None),
             recent_rejects: Mutex::new(RecentRejects::default()),
             recent_rejects_reconsiderable: Mutex::new(RecentRejects::default()),
@@ -3244,10 +3249,14 @@ impl MempoolHub {
         g.graph.iter().map(|(txid, e)| (*txid, e.wtxid)).collect()
     }
 
-    /// Every published live tx with its modified fee rate, best chunk first and
-    /// parents before children, and the highest relay sequence among them. A tx
-    /// whose admit has not published it yet is left out: its own announcement
-    /// follows.
+    /// Every published live tx outside isolated broadcast with its modified fee
+    /// rate, best chunk first and parents before children, and the highest
+    /// relay sequence in the pool. A tx whose admit has not published it yet is
+    /// left out: its own announcement follows.
+    ///
+    /// A local tx is marked before its relay row is added and unmarked after
+    /// the row is gone. So the mark is read under the index lock: a removal
+    /// cannot leave the row here without it.
     pub(crate) fn relay_rows_in_mining_order(&self) -> (Vec<RelayRow>, u64) {
         let deltas = self.prioritised_txs();
         let delta = |id: Txid| deltas.get(&id).copied().unwrap_or(0);
@@ -3276,7 +3285,7 @@ impl MempoolHub {
         rows.retain(|row| {
             let seq = ix.relay_seq.get(&row.wtxid);
             last_seq = last_seq.max(seq.copied().unwrap_or(0));
-            seq.is_some()
+            seq.is_some() && !self.skip_standing_inv(&row.txid)
         });
         (rows, last_seq)
     }
@@ -3857,6 +3866,13 @@ impl MempoolHub {
             .after_tip_txid_read
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    }
+
+    /// Runs `hook` once, after the next `mempool` reply has collected its rows.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_after_reply_rows(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.after_reply_rows.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Run `hook` once on the thread that next verifies `txid`'s scripts,
@@ -7614,6 +7630,20 @@ impl MempoolHub {
             .relay_seq
             .get(wtxid)
             .is_some_and(|s| *s < last_inv_seq)
+    }
+
+    /// A peer may ask for this tx without an announcement: its INV sequence is
+    /// past the entry, and the tx is not in isolated broadcast. A later tx
+    /// moves the sequence past one that is.
+    pub(crate) fn serves_unannounced(&self, txid: &Txid, wtxid: &Wtxid, last_inv: u64) -> bool {
+        self.is_relay_servable(wtxid, last_inv) && !self.skip_standing_inv(txid)
+    }
+
+    /// The txid the relay index holds for `wtxid`.
+    pub(crate) fn indexed_txid(&self, wtxid: &Wtxid) -> Option<Txid> {
+        let ix = self.relay_index.lock().unwrap();
+        let at = *ix.accept_at.get(wtxid)?;
+        ix.expiry_order.get(&(at, *wtxid)).copied()
     }
 
     /// The witness the relay index holds for `txid`.
