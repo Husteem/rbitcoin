@@ -2191,53 +2191,33 @@ fn connect_heavy_pay(q: &Query, nonce: u32) {
 #[test]
 fn enter_tip_mode_waits_for_an_in_flight_sh_rebuild() {
     use std::sync::mpsc;
-    enum Ev {
-        Wiped,
-        TipEntryWaits,
-        TipEntryDone(bool),
-    }
     let (_dir, q, key) = degraded_heavy_query("tip-owner");
-    let (tx, rx) = mpsc::channel::<Ev>();
-    let (release_tx, release_rx) = mpsc::channel::<()>();
-    let rebuild = {
-        let (q, tx) = (Arc::clone(&q), tx.clone());
-        std::thread::spawn(move || {
-            rbitcoin_query::set_sh_rebuild_hook_for_test(Some(Box::new(move |stage, _| {
-                if stage == "after_wipe" {
-                    tx.send(Ev::Wiped).unwrap();
-                    let _ = release_rx.recv();
-                }
-                Ok(())
-            })));
-            q.rebuild_sh_if_degraded(None)
-        })
-    };
-    assert!(matches!(rx.recv().unwrap(), Ev::Wiped));
+    let (tx, rx) = mpsc::channel::<bool>();
+    let rebuild = q.begin_sh_rebuild(None).unwrap().expect("degraded rebuild");
+    rebuild.drain_and_wipe(None).unwrap();
     let tip_entry = {
-        let (q, tx) = (Arc::clone(&q), tx.clone());
+        let q = Arc::clone(&q);
         std::thread::spawn(move || {
-            let tx2 = tx.clone();
-            rbitcoin_query::set_sh_rebuild_hook_for_test(Some(Box::new(move |stage, _| {
-                if stage == "build_wait" {
-                    tx2.send(Ev::TipEntryWaits).unwrap();
-                }
-                Ok(())
-            })));
             let gates = enter_tip_mode(&q, None, true);
-            tx.send(Ev::TipEntryDone(gates.sh_tip_ready)).unwrap();
+            tx.send(gates.sh_tip_ready).unwrap();
         })
     };
-    match rx.recv_timeout(Duration::from_secs(20)).unwrap() {
-        Ev::TipEntryWaits => {}
-        Ev::TipEntryDone(_) => panic!("tip entry ran its own build while the rebuild owned it"),
-        Ev::Wiped => unreachable!(),
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while q.sh_build_waiters() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "tip entry ran its own build while the rebuild owned it"
+        );
+        std::thread::yield_now();
     }
-    release_tx.send(()).unwrap();
-    assert!(rebuild.join().unwrap().unwrap(), "rebuild finished");
+    assert!(
+        rx.try_recv().is_err(),
+        "tip entry finished while the rebuild still held ownership"
+    );
+    rebuild.collect(None).unwrap();
+    rebuild.publish().unwrap();
     tip_entry.join().unwrap();
-    let Ev::TipEntryDone(ready) = rx.recv().unwrap() else {
-        panic!("tip entry did not finish");
-    };
+    let ready = rx.recv().unwrap();
     assert!(ready, "tip entry saw the rebuilt head");
     assert!(!q.sh_degraded());
     assert!(!q.index_mode().unwrap().is_direct(), "node is in Tip");

@@ -259,34 +259,26 @@ fn unique(v: &[[u8; 32]]) -> bool {
 
 /// A block that connects after the rebuild's Class A collect is left to the
 /// write-behind re-arm. It is in history from the moment the rebuild admits
-/// readers again (`"serving"`), not only after that re-arm.
+/// readers again, not only after that re-arm.
 #[test]
 fn rebuild_admits_readers_with_the_degraded_gap_indexed() {
-    use std::cell::RefCell;
-    use std::rc::Rc;
     let (_dir, q, mut c, key) = heavy_chain("sh-degraded-gap");
     tear_extent_head(&q, &key);
     c.block(&q, 2, 3);
     assert!(q.sh_degraded());
     let (h, gap) = c.make(3, 4);
-    let seen: Rc<RefCell<Option<Vec<[u8; 32]>>>> = Rc::new(RefCell::new(None));
-    let seen_c = seen.clone();
-    let mut pending = Some((c, h, gap.clone()));
-    rbitcoin_query::set_sh_rebuild_hook_for_test(Some(Box::new(move |s, q| {
-        if s == "after_collect" {
-            if let Some((mut c, h, gap)) = pending.take() {
-                c.apply(q, &h, &gap);
-            }
-        }
-        if s == "serving" {
+    let rebuild = q.begin_sh_rebuild(None).unwrap().expect("degraded rebuild");
+    rebuild.drain_and_wipe(None).unwrap();
+    rebuild.collect(None).unwrap();
+    c.apply(&q, &h, &gap);
+    let mut first = None;
+    rebuild
+        .publish_observed(|q| {
             assert!(q.sh_history_available(), "readers admitted at serving");
-            *seen_c.borrow_mut() = Some(history_txids(q, &key));
-        }
-        Ok(())
-    })));
-    assert!(q.rebuild_sh_if_degraded(None).unwrap());
-    rbitcoin_query::set_sh_rebuild_hook_for_test(None);
-    let first = seen.borrow_mut().take().expect("the serving stage ran");
+            first = Some(history_txids(q, &key));
+        })
+        .unwrap();
+    let first = first.expect("the serving observer ran");
     for t in txids(&gap) {
         assert!(
             first.contains(&t),
@@ -384,12 +376,10 @@ fn orphan_txs_reconfirmed_in_competing_block_show_once() {
     assert_eq!(history_txids(&q, &key).len(), base);
 }
 
-/// Gap 4: a reorg while the rebuild is running. `stage` is the window in the
-/// rebuild where the hook disconnects the tip and connects a competing block
-/// with different txs. The rebuilt index must equal the final best chain.
+/// Gap 4: a reorg while the rebuild is running. `stage` is the window between
+/// rebuild phases where the test disconnects the tip and connects a competing
+/// block with different txs. The rebuilt index must equal the final best chain.
 fn reorg_during_rebuild(stage: &'static str) {
-    use std::cell::RefCell;
-    use std::rc::Rc;
     let (_dir, q, mut c, key) = heavy_head(&format!("sh-degraded-reorg-{stage}"));
     let (h2, txs2) = c.make(3, 0);
     c.apply(&q, &h2, &txs2);
@@ -398,36 +388,36 @@ fn reorg_during_rebuild(stage: &'static str) {
     q.disconnect_tip().unwrap();
     assert!(q.sh_degraded());
 
-    // Competing block at height 2 (new txs), then one on top, from the hook.
+    // Competing block at height 2 (new txs), then one on top, between rebuild phases.
     c.resync_to_tip(&q);
-    let comp: Rc<RefCell<Vec<TxApply>>> = Rc::new(RefCell::new(Vec::new()));
-    let cc = Rc::new(RefCell::new(c));
-    let (comp2, cc2) = (comp.clone(), cc.clone());
-    rbitcoin_query::set_sh_rebuild_hook_for_test(Some(Box::new(move |s, q| {
-        if s != stage {
-            return Ok(());
-        }
-        let mut c = cc2.borrow_mut();
+    let mut comp: Vec<TxApply> = Vec::new();
+    let rebuild = q.begin_sh_rebuild(None).unwrap().expect("degraded rebuild");
+    rebuild.drain_and_wipe(None).unwrap();
+    let mut apply_comp = || {
         // Connect two blocks, then reorg the top one away for a third.
         let (ha, ta) = c.make(2, 11);
-        c.apply(q, &ha, &ta);
+        c.apply(&q, &ha, &ta);
         let (hb, tb) = c.make(2, 12);
-        c.apply(q, &hb, &tb);
+        c.apply(&q, &hb, &tb);
         q.disconnect_tip().unwrap();
-        c.resync_to_tip(q);
+        c.resync_to_tip(&q);
         let (hc, tc) = c.make(4, 13);
-        c.apply(q, &hc, &tc);
-        let mut keep = comp2.borrow_mut();
-        keep.extend(ta);
-        keep.extend(tc);
-        Ok(())
-    })));
-    assert!(q.rebuild_sh_if_degraded(None).unwrap());
-    rbitcoin_query::set_sh_rebuild_hook_for_test(None);
+        c.apply(&q, &hc, &tc);
+        comp.extend(ta);
+        comp.extend(tc);
+    };
+    if stage == "after_wipe" {
+        apply_comp();
+    }
+    rebuild.collect(None).unwrap();
+    if stage == "after_collect" {
+        apply_comp();
+    }
+    rebuild.publish().unwrap();
 
     let want = {
         // Best chain now: blocks 0, 1 (HEAVY+1 txs) + comp (2 + 4).
-        before - 3 + comp.borrow().len()
+        before - 3 + comp.len()
     };
     let got = history_txids(&q, &key);
     assert!(unique(&got), "duplicate rows");
@@ -436,13 +426,13 @@ fn reorg_during_rebuild(stage: &'static str) {
         want,
         "history after reorg during rebuild ({stage})"
     );
-    for t in txids(&comp.borrow()) {
+    for t in txids(&comp) {
         assert!(got.contains(&t), "competing tx missing");
     }
     assert!(!q.sh_degraded());
     assert_eq!(q.scripthash_listunspent(&key).unwrap().len(), want);
     // Tip-follow still works afterwards.
-    cc.borrow_mut().block(&q, 2, 21);
+    c.block(&q, 2, 21);
     assert_eq!(history_txids(&q, &key).len(), want + 2);
 }
 
@@ -456,9 +446,9 @@ fn reorg_after_collect_during_rebuild() {
     reorg_during_rebuild("after_collect");
 }
 
-/// Gap 5: SIGKILL mid-rebuild. The hook aborts the rebuild at the two points
-/// where it is between steps (tables wiped; tables wiped and refilled), which
-/// leaves the marker and the half-built tables exactly as a kill would. The
+/// Gap 5: SIGKILL mid-rebuild. Dropping `ShRebuild` at the two points where it
+/// is between steps (tables wiped; tables wiped and refilled) leaves the
+/// marker and the half-built tables exactly as a kill would. The
 /// restart path (`startup_sh_rebuild` wipes on the marker, then the cold build
 /// runs) must come back to the exact chain history. That the marker survives a
 /// real reopen is `restart_with_degraded_marker_wipes_sh_at_open`.
@@ -471,15 +461,13 @@ fn crash_mid_rebuild(stage: &'static str) {
     c.block(&q, 3, 5);
     assert!(q.sh_degraded());
 
-    rbitcoin_query::set_sh_rebuild_hook_for_test(Some(Box::new(move |s, q| {
-        if s != stage {
-            return Ok(());
-        }
-        assert!(q.sh_degraded_marker_present(), "marker present mid-rebuild");
-        Err(rbitcoin_store::StoreError::Corrupt("simulated kill"))
-    })));
-    assert!(q.rebuild_sh_if_degraded(None).is_err());
-    rbitcoin_query::set_sh_rebuild_hook_for_test(None);
+    let rebuild = q.begin_sh_rebuild(None).unwrap().expect("degraded rebuild");
+    rebuild.drain_and_wipe(None).unwrap();
+    if stage == "after_collect" {
+        rebuild.collect(None).unwrap();
+    }
+    assert!(q.sh_degraded_marker_present(), "marker present mid-rebuild");
+    drop(rebuild);
     // Killed: still degraded, marker still there, nothing served.
     assert!(q.sh_degraded());
     assert!(q.sh_degraded_marker_present());
@@ -624,27 +612,27 @@ fn rebuild_wipe_waits_for_in_flight_readers() {
         "refused attempt leaked a count"
     );
 
-    let (tx, rx) = std::sync::mpsc::channel();
     let q2 = q.clone();
     let t = std::thread::spawn(move || {
-        rbitcoin_query::set_sh_rebuild_hook_for_test(Some(Box::new(move |stage, q| {
-            match stage {
-                // The drain found the reader and is about to park on its condvar.
-                "drain_wait" => tx.send(()).unwrap(),
-                "after_wipe" => assert_eq!(
-                    q.sh_readers_in_flight(),
-                    0,
-                    "the wipe ran with a reader in flight"
-                ),
-                _ => {}
-            }
-            Ok(())
-        })));
-        let r = q2.rebuild_sh_if_degraded(None);
-        rbitcoin_query::set_sh_rebuild_hook_for_test(None);
-        r
+        let rebuild = q2.begin_sh_rebuild(None)?.expect("degraded rebuild");
+        rebuild.drain_and_wipe(None)?;
+        assert_eq!(
+            q2.sh_readers_in_flight(),
+            0,
+            "the wipe ran with a reader in flight"
+        );
+        rebuild.collect(None)?;
+        rebuild.publish()?;
+        Ok::<bool, rbitcoin_query::QueryError>(true)
     });
-    rx.recv().expect("rebuild reached the reader drain");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !q.sh_drain_waiting() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "rebuild never reached the reader drain"
+        );
+        std::thread::yield_now();
+    }
     assert!(
         !guard.still_valid(),
         "a read that spans the degrade must not be answered"
@@ -665,25 +653,23 @@ fn rebuild_wipe_waits_for_in_flight_readers() {
 /// with the reader still there.
 #[test]
 fn rebuild_waiting_for_a_reader_gives_way_to_stop() {
-    use std::cell::Cell;
-    use std::rc::Rc;
     let (_dir, q, _c, _key) = heavy_chain("sh-degraded-drain-stop");
     let _guard = q.sh_read_enter().unwrap();
+    let hwm_before = q.store().scripthash.include_hwm();
+    assert!(hwm_before > 0);
     q.mark_sh_degraded("fault");
-    let wiped = Rc::new(Cell::new(false));
-    let w2 = wiped.clone();
-    rbitcoin_query::set_sh_rebuild_hook_for_test(Some(Box::new(move |stage, _| {
-        w2.set(w2.get() || stage == "after_wipe");
-        Ok(())
-    })));
     let stop = std::sync::atomic::AtomicBool::new(true);
     let err = q.rebuild_sh_if_degraded(Some(&stop)).unwrap_err();
-    rbitcoin_query::set_sh_rebuild_hook_for_test(None);
     assert!(
         matches!(err, rbitcoin_store::StoreError::Cancelled(_)),
         "{err}"
     );
-    assert!(!wiped.get(), "wiped with a reader in flight");
+    assert_eq!(
+        q.store().scripthash.include_hwm(),
+        hwm_before,
+        "wiped with a reader in flight"
+    );
+    assert!(q.store().scripthash.has_durable_index());
     assert!(q.sh_degraded(), "cancel leaves the index degraded");
 }
 
@@ -805,26 +791,19 @@ fn only_a_scripthash_fault_degrades_the_write_behind() {
 /// A batch that works lets readers back in. One that fails leaves them out.
 #[test]
 fn unlink_batch_holds_readers_off_and_fails_overlapping_reads() {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-    let (_dir, q, _c, key) = heavy_chain("sh-degraded-freeze");
+    {
+        let (_dir, q, _c, _key) = heavy_chain("sh-degraded-freeze");
+        let before = q.sh_read_enter().expect("reader before freeze");
+        let _freeze = q.freeze_sh_readers();
+        assert!(!before.still_valid(), "invalidated immediately on freeze");
+        assert_eq!(q.sh_served_through(&before), None, "refused while frozen");
+        assert!(q.sh_read_enter().is_none(), "refused while frozen");
+        assert!(!q.sh_history_available());
+        assert_eq!(q.sh_unavailable_message(), "scripthash index updating");
+    }
+    let (_dir, q, _c, key) = heavy_chain("sh-degraded-freeze-disc");
     let in_flight = q.sh_read_enter().expect("reader before the batch");
-    type Seen = Rc<RefCell<Vec<(bool, bool, &'static str)>>>;
-    let seen: Seen = Rc::new(RefCell::new(Vec::new()));
-    let s2 = seen.clone();
-    rbitcoin_query::set_sh_rebuild_hook_for_test(Some(Box::new(move |stage, q| {
-        if stage == "unlink_frozen" {
-            s2.borrow_mut().push((
-                q.sh_read_enter().is_none(),
-                q.sh_history_available(),
-                q.sh_unavailable_message(),
-            ));
-        }
-        Ok(())
-    })));
     q.disconnect_tip().unwrap();
-    let busy = (true, false, "scripthash index updating");
-    assert_eq!(*seen.borrow(), vec![busy], "refused during the batch");
     assert!(!in_flight.still_valid(), "the read spanned the batch");
     drop(in_flight);
     assert!(!q.sh_degraded(), "the batch worked");
@@ -835,11 +814,8 @@ fn unlink_batch_holds_readers_off_and_fails_overlapping_reads() {
     drop(g);
 
     // A failing batch keeps them out: the flag takes over from the freeze.
-    seen.borrow_mut().clear();
     tear_extent_head(&q, &key);
     q.disconnect_tip().unwrap();
-    rbitcoin_query::set_sh_rebuild_hook_for_test(None);
-    assert_eq!(*seen.borrow(), vec![busy]);
     assert!(q.sh_degraded());
     assert!(
         q.sh_read_enter().is_none(),
@@ -854,74 +830,73 @@ fn unlink_batch_holds_readers_off_and_fails_overlapping_reads() {
 /// a good batch and a failed one alike. Readers return after a good one.
 #[test]
 fn readers_stay_out_until_the_strong_bits_are_cleared() {
-    use std::cell::RefCell;
-    use std::rc::Rc;
     let (_dir, q, _c, key) = heavy_chain("sh-degraded-window");
-    let seen: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
-    let s2 = seen.clone();
-    rbitcoin_query::set_sh_rebuild_hook_for_test(Some(Box::new(move |stage, q| {
-        if stage == "before_unstrong" {
-            s2.borrow_mut().push(q.sh_read_enter().is_none());
-        }
-        Ok(())
-    })));
     q.disconnect_tip().unwrap();
-    assert_eq!(*seen.borrow(), vec![true], "refused before set_unstrong");
     assert!(!q.sh_degraded());
     assert!(!q.sh_frozen(), "released after the strong bits");
     let g = q.sh_read_enter().expect("readers return");
     assert!(g.still_valid());
     drop(g);
 
-    seen.borrow_mut().clear();
+    // Failing the `strong_tx` flush before `window.release()` drops `ShFreeze`
+    // unreleased, proving the freeze stays held across shrink and unstrong.
+    #[cfg(debug_assertions)]
+    {
+        let (_dir2, q2, _c2, _key2) = heavy_chain("sh-degraded-window-fault");
+        let h_strong = q2.store().strong_tx.table.file.io_handle();
+        let fault = rbitcoin_store::io_handle::FaultGuard::handle(h_strong);
+        rbitcoin_store::io_handle::arm_fail_flush(h_strong, 1);
+        assert!(q2.disconnect_tip().is_err());
+        drop(fault);
+        assert!(
+            q2.sh_degraded(),
+            "unreleased freeze degrades on flush failure"
+        );
+        assert!(
+            q2.sh_degraded_reason()
+                .as_deref()
+                .is_some_and(|r| r.contains("unlink window")),
+            "{:?}",
+            q2.sh_degraded_reason()
+        );
+        assert!(q2.sh_read_enter().is_none());
+    }
+
     tear_extent_head(&q, &key);
     q.disconnect_tip().unwrap();
-    rbitcoin_query::set_sh_rebuild_hook_for_test(None);
-    assert_eq!(*seen.borrow(), vec![true]);
     assert!(q.sh_degraded());
     assert!(q.sh_read_enter().is_none(), "a failed batch stays refused");
 }
 
 /// The served height is answered only under a guard nothing outran. A
-/// disconnect or a degrade after the guard was taken, sampled mid-unlink, in
-/// the shrunk-tip window, or after the release, is refused.
+/// disconnect, a degrade, or an active freeze after the guard was taken is
+/// refused.
 #[test]
 fn sh_served_through_refuses_a_guard_that_spanned_a_change() {
-    use std::cell::RefCell;
-    use std::rc::Rc;
     let (_dir, q) = tiny_query_labeled("sh-served-guard");
     let mut c = Chain::new();
     for nonce in 0..3 {
         c.block(&q, 1, nonce);
     }
     let tip = q.tip_height().unwrap().0;
-    let before = Rc::new(q.sh_read_enter().expect("healthy index admits a reader"));
+    let before = q.sh_read_enter().expect("healthy index admits a reader");
     assert_eq!(q.sh_served_through(&before), Some((tip, true)));
 
-    type Seen = Rc<RefCell<Vec<(&'static str, Option<(u32, bool)>)>>>;
-    let seen: Seen = Rc::new(RefCell::new(Vec::new()));
-    let (s2, g2) = (seen.clone(), before.clone());
-    rbitcoin_query::set_sh_rebuild_hook_for_test(Some(Box::new(move |stage, q| {
-        let stage = match stage {
-            "unlink_frozen" => "unlink_frozen",
-            "before_unstrong" => "before_unstrong",
-            _ => return Ok(()),
-        };
-        s2.borrow_mut().push((stage, q.sh_served_through(&g2)));
-        Ok(())
-    })));
     q.disconnect_tip().unwrap();
-    rbitcoin_query::set_sh_rebuild_hook_for_test(None);
-    assert_eq!(
-        *seen.borrow(),
-        vec![("unlink_frozen", None), ("before_unstrong", None)]
-    );
     assert_eq!(q.sh_served_through(&before), None, "after the release");
 
     let after = q.sh_read_enter().expect("readers return");
     assert_eq!(q.sh_served_through(&after), Some((tip - 1, true)));
     q.mark_sh_degraded("test fault");
     assert_eq!(q.sh_served_through(&after), None, "degraded since");
+
+    let (_dir2, q2) = tiny_query_labeled("sh-served-guard-freeze");
+    let mut c2 = Chain::new();
+    c2.block(&q2, 1, 0);
+    let g = q2.sh_read_enter().expect("healthy index admits a reader");
+    let _freeze = q2.freeze_sh_readers();
+    assert!(!g.still_valid(), "stale while freeze is held");
+    assert_eq!(q2.sh_served_through(&g), None, "refused while frozen");
 }
 
 /// A freeze that ends without `release` (the disconnect bailed out between the
@@ -964,14 +939,11 @@ fn marker_is_published_durably_and_removed_after_the_head_is_durable() {
 
     // The rebuild removes the marker only after both dirs were synced.
     rbitcoin_store::file::arm_fsync_dir_trace();
-    rbitcoin_query::set_sh_rebuild_hook_for_test(Some(Box::new(move |stage, q| {
-        if stage == "after_collect" {
-            assert!(q.sh_degraded_marker_present());
-        }
-        Ok(())
-    })));
-    assert!(q.rebuild_sh_if_degraded(None).unwrap());
-    rbitcoin_query::set_sh_rebuild_hook_for_test(None);
+    let rebuild = q.begin_sh_rebuild(None).unwrap().expect("degraded rebuild");
+    rebuild.drain_and_wipe(None).unwrap();
+    rebuild.collect(None).unwrap();
+    assert!(q.sh_degraded_marker_present());
+    rebuild.publish().unwrap();
     let synced = rbitcoin_store::file::take_fsynced_dirs();
     assert!(synced.contains(&runs), "SEAL dir synced: {synced:?}");
     assert_eq!(
@@ -987,25 +959,29 @@ fn marker_is_published_durably_and_removed_after_the_head_is_durable() {
 
 /// Gap 9: the supervisor's retry wait ends at `stop`. A failed rebuild used to
 /// hold process exit for the whole backoff (5 s, growing to 300 s).
+#[cfg(debug_assertions)]
 #[test]
 fn supervisor_retry_wait_ends_at_stop() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     let (_dir, q, _c, _key) = heavy_chain("sh-degraded-sup-stop");
     let q = Arc::new(q);
-    q.inject_sh_rebuild_failures_for_test(1000);
+    let h_ovf = q.store().scripthash.ovf_file().io_handle();
+    let fault = rbitcoin_store::io_handle::FaultGuard::handle(h_ovf);
+    rbitcoin_store::io_handle::arm_fail_flush(h_ovf, 1000);
     q.mark_sh_degraded("fault");
     let stop = Arc::new(AtomicBool::new(false));
     let t = rbitcoin_query::spawn_sh_rebuild_supervisor(q.clone(), stop.clone());
-    // The first pass consumed an injected failure: the backoff wait is next.
+    // The first pass hit the armed flush fault: the backoff wait is next.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while q.sh_rebuild_failures_left_for_test() == 1000 {
+    while q.sh_rebuild_failures() == 0 {
         assert!(std::time::Instant::now() < deadline, "no rebuild pass ran");
         std::thread::yield_now();
     }
     let t0 = std::time::Instant::now();
     stop.store(true, Ordering::Relaxed);
     t.join().unwrap();
+    drop(fault);
     assert!(
         t0.elapsed() < std::time::Duration::from_secs(2),
         "stop waited out the backoff: {:?}",
@@ -1054,14 +1030,20 @@ fn supervisor_pass_branches() {
     sh_rebuild_pass(&q, &stop, &mut backoff);
     assert!(q.sh_degraded(), "auto-rebuild off: left for a restart");
     q.set_sh_auto_rebuild(true);
-    q.inject_sh_rebuild_failures_for_test(1);
-    sh_rebuild_pass(&q, &stop, &mut backoff);
-    assert!(q.sh_degraded());
-    assert_eq!(
-        backoff,
-        Duration::from_millis(2),
-        "failure doubles the wait"
-    );
+    #[cfg(debug_assertions)]
+    {
+        let h_ovf = q.store().scripthash.ovf_file().io_handle();
+        let fault = rbitcoin_store::io_handle::FaultGuard::handle(h_ovf);
+        rbitcoin_store::io_handle::arm_fail_flush(h_ovf, 1);
+        sh_rebuild_pass(&q, &stop, &mut backoff);
+        drop(fault);
+        assert!(q.sh_degraded());
+        assert_eq!(
+            backoff,
+            Duration::from_millis(2),
+            "failure doubles the wait"
+        );
+    }
     sh_rebuild_pass(&q, &stop, &mut backoff);
     assert!(!q.sh_degraded());
     assert_eq!(backoff, Duration::from_secs(5), "success resets it");

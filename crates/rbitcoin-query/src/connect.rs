@@ -27,28 +27,6 @@ pub fn index_sh_ram_head(head: &mut HashMap<[u8; 32], Vec<Fk>>, job: &ShPendingJ
     }
 }
 
-#[cfg(all(debug_assertions, feature = "testutil"))]
-thread_local! {
-    static SH_INCLUDE_HWM_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// One-shot failure of the next inclusion-watermark advance that would sync.
-#[cfg(all(debug_assertions, feature = "testutil"))]
-#[doc(hidden)]
-pub fn set_sh_include_hwm_fail_for_test(fail: bool) {
-    SH_INCLUDE_HWM_FAIL.with(|slot| slot.set(fail));
-}
-
-#[cfg(all(debug_assertions, feature = "testutil"))]
-fn take_sh_include_hwm_fail() -> bool {
-    SH_INCLUDE_HWM_FAIL.with(|slot| slot.replace(false))
-}
-
-#[cfg(not(all(debug_assertions, feature = "testutil")))]
-fn take_sh_include_hwm_fail() -> bool {
-    false
-}
-
 struct ShPublishGuard<'a>(&'a std::sync::atomic::AtomicU64);
 
 impl<'a> ShPublishGuard<'a> {
@@ -1483,9 +1461,6 @@ impl Query {
         if want <= self.store.scripthash.include_hwm() {
             return Ok(());
         }
-        if take_sh_include_hwm_fail() {
-            return Err(StoreError::Corrupt("scripthash include_hwm advance failed"));
-        }
         let t0 = std::time::Instant::now();
         self.store.scripthash.flush()?;
         let st = self.confirm_stats();
@@ -1842,12 +1817,19 @@ impl Query {
             groups.push((sh, fks));
         }
         let freeze = self.freeze_sh_readers();
-        #[cfg(all(debug_assertions, feature = "testutil"))]
-        crate::sh_degraded::sh_stage_hook("unlink_frozen", self);
-        if let Err(e) = self.store.scripthash.unlink_creates_batch(&groups) {
+        self.apply_sh_unlink_batch(height, &groups, &freeze);
+        Ok(freeze)
+    }
+
+    fn apply_sh_unlink_batch(
+        &self,
+        height: Height,
+        groups: &[([u8; 32], Vec<Fk>)],
+        _freeze: &crate::sh_degraded::ShFreeze<'_>,
+    ) {
+        if let Err(e) = self.store.scripthash.unlink_creates_batch(groups) {
             self.mark_sh_degraded(&format!("disconnect h={} unlink: {e}", height.0));
         }
-        Ok(freeze)
     }
 
     #[doc(hidden)]
@@ -1912,8 +1894,6 @@ impl Query {
         self.store.clamp_spend_durable()?;
         log_disconnect_tip(height.0, &hash, tx_fks.len());
 
-        #[cfg(all(debug_assertions, feature = "testutil"))]
-        crate::sh_degraded::sh_stage_hook("before_unstrong", self);
         for &tx_fk in &tx_fks {
             self.store.strong_tx.set_unstrong(&write, tx_fk)?;
         }

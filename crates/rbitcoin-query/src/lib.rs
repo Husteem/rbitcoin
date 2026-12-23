@@ -125,14 +125,6 @@ fn note_spill_file_read() {
     });
 }
 
-/// One-shot hook in [`Query::take_disconnect`] after it reads the disconnect
-/// record, on this thread. Tests note another disconnect in that window.
-#[cfg(all(debug_assertions, feature = "testutil"))]
-#[doc(hidden)]
-pub fn set_take_disconnect_hook_for_test(hook: Option<fn(&Query)>) {
-    TAKE_DISCONNECT_HOOK.with(|slot| slot.set(hook));
-}
-
 /// One-shot hook after a spill read has decided the height is retained and
 /// before it opens the keep file, on this thread. Tests unpin in that window.
 #[cfg(all(debug_assertions, feature = "testutil"))]
@@ -141,21 +133,9 @@ pub fn set_seqsigwit_spill_read_hook_for_test(hook: Option<fn(&Query)>) {
     SEQSIGWIT_SPILL_READ_HOOK.with(|slot| slot.set(hook));
 }
 
-/// One-shot hook after an unpin unlink fails and before the sidecar rollback,
-/// on this thread. Tests make that rollback write fail.
-#[cfg(all(debug_assertions, feature = "testutil"))]
-#[doc(hidden)]
-pub fn set_seqsigwit_pin_rollback_hook_for_test(hook: Option<fn(&Query)>) {
-    SEQSIGWIT_PIN_ROLLBACK_HOOK.with(|slot| slot.set(hook));
-}
-
 #[cfg(all(debug_assertions, feature = "testutil"))]
 thread_local! {
-    static TAKE_DISCONNECT_HOOK: std::cell::Cell<Option<fn(&Query)>> =
-        const { std::cell::Cell::new(None) };
     static SEQSIGWIT_SPILL_READ_HOOK: std::cell::Cell<Option<fn(&Query)>> =
-        const { std::cell::Cell::new(None) };
-    static SEQSIGWIT_PIN_ROLLBACK_HOOK: std::cell::Cell<Option<fn(&Query)>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -168,16 +148,6 @@ fn note_seqsigwit_spill_read_hook(q: &Query) {
 
 #[cfg(not(all(debug_assertions, feature = "testutil")))]
 fn note_seqsigwit_spill_read_hook(_q: &Query) {}
-
-#[cfg(all(debug_assertions, feature = "testutil"))]
-fn note_seqsigwit_pin_rollback_hook(q: &Query) {
-    if let Some(hook) = SEQSIGWIT_PIN_ROLLBACK_HOOK.with(std::cell::Cell::take) {
-        hook(q);
-    }
-}
-
-#[cfg(not(all(debug_assertions, feature = "testutil")))]
-fn note_seqsigwit_pin_rollback_hook(_q: &Query) {}
 
 pub use rbitcoin_consensus::{
     block_wire_len_from_pres, decode_block_precomputes, pres_for_tip, IdMap, OutPointHasher,
@@ -268,11 +238,8 @@ pub struct PublishedTip {
 
 /// Electrum JSON-RPC error / Esplora 503 body when `--sh-index` is off.
 pub const SCRIPTHASH_INDEX_DISABLED: &str = "scripthash index disabled";
-#[cfg(all(debug_assertions, feature = "testutil"))]
-#[doc(hidden)]
-pub use sh_degraded::set_sh_rebuild_hook_for_test;
 pub use sh_degraded::{
-    spawn_sh_rebuild_supervisor, ShBuildGuard, ShReadGuard, SCRIPTHASH_INDEX_REBUILDING,
+    spawn_sh_rebuild_supervisor, ShBuildGuard, ShReadGuard, ShRebuild, SCRIPTHASH_INDEX_REBUILDING,
     SCRIPTHASH_INDEX_UPDATING,
 };
 
@@ -2368,7 +2335,6 @@ impl Query {
         self.write_seqsigwit_pins(&next)?;
         if self.pruneheight().is_some_and(|ph| height <= ph.0) {
             if let Err(e) = self.unlink_spill_height(height) {
-                note_seqsigwit_pin_rollback_hook(self);
                 let mut rolled = next.clone();
                 rolled.insert(height, hash);
                 // The first write already dropped the pin. RAM still has it.
@@ -3066,15 +3032,11 @@ impl Query {
         if self.disconnect_gen.load(AtomicOrdering::Acquire) <= *seen_gen {
             return None;
         }
-        let (gen, low) = self
+        let log = self
             .disconnect_log
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take(*seen_gen)?;
-        #[cfg(all(debug_assertions, feature = "testutil"))]
-        if let Some(hook) = TAKE_DISCONNECT_HOOK.with(std::cell::Cell::take) {
-            hook(self);
-        }
+            .unwrap_or_else(|e| e.into_inner());
+        let (gen, low) = log.take(*seen_gen)?;
         *seen_gen = gen;
         Some(low)
     }

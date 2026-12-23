@@ -46,6 +46,8 @@ struct ShReaders {
     generation: AtomicU64,
     /// Unlink batches in progress: readers are refused while it is not 0.
     frozen: AtomicUsize,
+    /// True while a rebuild is parked waiting for in-flight readers to drain.
+    draining: AtomicBool,
     m: Mutex<()>,
     cv: Condvar,
 }
@@ -116,7 +118,47 @@ impl Drop for ShFreeze<'_> {
 #[derive(Default)]
 struct ShBuildOwner {
     busy: Mutex<bool>,
+    waiters: AtomicUsize,
     cv: Condvar,
+}
+
+struct BuildWaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> BuildWaiterGuard<'a> {
+    fn enter(waiters: &'a AtomicUsize) -> Self {
+        waiters.fetch_add(1, Ordering::SeqCst);
+        Self(waiters)
+    }
+}
+
+impl Drop for BuildWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct DrainWaitGuard<'a>(&'a AtomicBool);
+
+impl<'a> DrainWaitGuard<'a> {
+    fn enter(draining: &'a AtomicBool) -> Self {
+        draining.store(true, Ordering::SeqCst);
+        Self(draining)
+    }
+}
+
+impl Drop for DrainWaitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Active phased scripthash rebuild, holding ownership of the SH build.
+#[must_use]
+#[doc(hidden)]
+pub struct ShRebuild<'a> {
+    query: &'a Query,
+    _owner: ShBuildGuard<'a>,
+    t0: std::time::Instant,
 }
 
 /// Ownership of the SH build, released on drop. Take it with
@@ -158,8 +200,7 @@ pub struct ShDegraded {
     auto: AtomicBool,
     readers: Arc<ShReaders>,
     build: ShBuildOwner,
-    #[cfg(all(debug_assertions, feature = "testutil"))]
-    fail_rebuilds: AtomicUsize,
+    rebuild_failures: AtomicU64,
 }
 
 impl Default for ShDegraded {
@@ -172,8 +213,7 @@ impl Default for ShDegraded {
             auto: AtomicBool::new(true),
             readers: Arc::new(ShReaders::default()),
             build: ShBuildOwner::default(),
-            #[cfg(all(debug_assertions, feature = "testutil"))]
-            fail_rebuilds: AtomicUsize::new(0),
+            rebuild_failures: AtomicU64::new(0),
         }
     }
 }
@@ -229,18 +269,22 @@ impl Query {
         self.sh_degraded.readers.n.load(Ordering::SeqCst)
     }
 
-    /// Fail the next `n` rebuild passes at their start, as a broken disk would.
-    #[cfg(all(debug_assertions, feature = "testutil"))]
+    /// True while a rebuild is waiting for in-flight SH readers to drain.
     #[doc(hidden)]
-    pub fn inject_sh_rebuild_failures_for_test(&self, n: usize) {
-        self.sh_degraded.fail_rebuilds.store(n, Ordering::SeqCst);
+    pub fn sh_drain_waiting(&self) -> bool {
+        self.sh_degraded.readers.draining.load(Ordering::SeqCst)
     }
 
-    /// Injected failures not yet consumed.
-    #[cfg(all(debug_assertions, feature = "testutil"))]
+    /// Threads currently waiting to acquire ownership of the SH build.
     #[doc(hidden)]
-    pub fn sh_rebuild_failures_left_for_test(&self) -> usize {
-        self.sh_degraded.fail_rebuilds.load(Ordering::SeqCst)
+    pub fn sh_build_waiters(&self) -> usize {
+        self.sh_degraded.build.waiters.load(Ordering::SeqCst)
+    }
+
+    /// Failed rebuild passes observed by [`sh_rebuild_pass`].
+    #[doc(hidden)]
+    pub fn sh_rebuild_failures(&self) -> u64 {
+        self.sh_degraded.rebuild_failures.load(Ordering::SeqCst)
     }
 
     /// Wait until no reader is in flight. The flag is already set, so no new
@@ -249,7 +293,7 @@ impl Query {
     /// ends the wait with `Cancelled`.
     fn drain_sh_readers(&self, cancel: Option<&AtomicBool>) -> Result<(), QueryError> {
         let r = &self.sh_degraded.readers;
-        let mut announced = false;
+        let mut _draining = None;
         loop {
             let g = r.m.lock().unwrap_or_else(|e| e.into_inner());
             if r.n.load(Ordering::SeqCst) == 0 {
@@ -260,12 +304,8 @@ impl Query {
                     "scripthash rebuild stopped while waiting for readers",
                 ));
             }
-            if !announced {
-                announced = true;
-                drop(g);
-                #[cfg(all(debug_assertions, feature = "testutil"))]
-                sh_stage_hook("drain_wait", self);
-                continue;
+            if _draining.is_none() {
+                _draining = Some(DrainWaitGuard::enter(&r.draining));
             }
             let _ = r.cv.wait_timeout(g, STOP_POLL);
         }
@@ -281,20 +321,15 @@ impl Query {
     ) -> Result<ShBuildGuard<'_>, QueryError> {
         let o = &self.sh_degraded.build;
         let mut busy = o.busy.lock().unwrap_or_else(|e| e.into_inner());
-        let mut announced = false;
+        let mut _waiter = None;
         while *busy {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(StoreError::Cancelled(
                     "scripthash build stopped while waiting for its owner",
                 ));
             }
-            if !announced {
-                announced = true;
-                drop(busy);
-                #[cfg(all(debug_assertions, feature = "testutil"))]
-                sh_stage_hook("build_wait", self);
-                busy = o.busy.lock().unwrap_or_else(|e| e.into_inner());
-                continue;
+            if _waiter.is_none() {
+                _waiter = Some(BuildWaiterGuard::enter(&o.waiters));
             }
             busy =
                 o.cv.wait_timeout(busy, STOP_POLL)
@@ -599,6 +634,29 @@ impl Query {
         Ok(true)
     }
 
+    /// Acquire ownership for one phased rebuild. Returns `Ok(None)` when there
+    /// is nothing to rebuild.
+    #[doc(hidden)]
+    pub fn begin_sh_rebuild(
+        &self,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<ShRebuild<'_>>, QueryError> {
+        if !self.sh_degraded() || !self.sh_index_enabled() {
+            return Ok(None);
+        }
+        // Tip entry may be mid-build; its end can leave nothing to rebuild.
+        let owner = self.sh_build_acquire(cancel)?;
+        if !self.sh_degraded() {
+            return Ok(None);
+        }
+        rbitcoin_log::warn!("scripthash index: rebuild start (wipe, then Class A collect + pack)");
+        Ok(Some(ShRebuild {
+            query: self,
+            _owner: owner,
+            t0: std::time::Instant::now(),
+        }))
+    }
+
     /// Rebuild a degraded index in place while the node keeps running.
     ///
     /// Waits for every in-flight reader, wipes the SH tables under the
@@ -610,117 +668,83 @@ impl Query {
     /// On error the node stays degraded and the caller may retry. Cancel
     /// leaves it degraded.
     pub fn rebuild_sh_if_degraded(&self, cancel: Option<&AtomicBool>) -> Result<bool, QueryError> {
-        if !self.sh_degraded() || !self.sh_index_enabled() {
+        let Some(rebuild) = self.begin_sh_rebuild(cancel)? else {
             return Ok(false);
-        }
-        // Tip entry may be mid-build; its end can leave nothing to rebuild.
-        let _owner = self.sh_build_acquire(cancel)?;
-        if !self.sh_degraded() {
-            return Ok(false);
-        }
-        rbitcoin_log::warn!("scripthash index: rebuild start (wipe, then Class A collect + pack)");
-        let t0 = std::time::Instant::now();
-        #[cfg(all(debug_assertions, feature = "testutil"))]
-        if take_injected_failure(&self.sh_degraded.fail_rebuilds) {
-            return Err(StoreError::Corrupt("injected rebuild failure"));
-        }
-        self.drain_sh_readers(cancel)?;
+        };
+        rebuild.drain_and_wipe(cancel)?;
+        rebuild.collect(cancel)?;
+        rebuild.publish()?;
+        Ok(true)
+    }
+}
+
+impl ShRebuild<'_> {
+    /// Drain in-flight SH readers and wipe the SH tables under `sh.appender`.
+    #[doc(hidden)]
+    pub fn drain_and_wipe(&self, cancel: Option<&AtomicBool>) -> Result<(), QueryError> {
+        self.query.drain_sh_readers(cancel)?;
+        let _appender = self.query.sh.appender.lock().unwrap();
+        self.query.wipe_sh_for_rebuild()
+    }
+
+    /// Run the Class A collect and pack phase for this rebuild.
+    #[doc(hidden)]
+    pub fn collect(&self, cancel: Option<&AtomicBool>) -> Result<(), QueryError> {
+        self.query.finalize_sh_unsorted_cancellable(cancel)?;
+        Ok(())
+    }
+
+    /// Publish the rebuilt head, re-arm write-behind, and admit readers again.
+    #[doc(hidden)]
+    pub fn publish(self) -> Result<(), QueryError> {
+        self.publish_observed(|_| {})
+    }
+
+    /// Like [`Self::publish`], invoking `on_serving` right after readers are
+    /// re-admitted and before the degraded marker is cleared.
+    #[doc(hidden)]
+    pub fn publish_observed(self, on_serving: impl FnOnce(&Query)) -> Result<(), QueryError> {
+        let q = self.query;
         {
-            let _appender = self.sh.appender.lock().unwrap();
-            self.wipe_sh_for_rebuild()?;
-        }
-        #[cfg(all(debug_assertions, feature = "testutil"))]
-        rebuild_test_hook("after_wipe", self)?;
-        self.finalize_sh_unsorted_cancellable(cancel)?;
-        #[cfg(all(debug_assertions, feature = "testutil"))]
-        rebuild_test_hook("after_collect", self)?;
-        {
-            let _commit = self.lock_tip_commit()?;
-            let appender = self.sh.appender.lock().unwrap();
-            self.sh_run.refresh_seal();
-            self.sync_sh_seal_from_include_hwm_locked()?;
-            self.sync_sh_publish()?;
+            let _commit = q.lock_tip_commit()?;
+            let appender = q.sh.appender.lock().unwrap();
+            q.sh_run.refresh_seal();
+            q.sync_sh_seal_from_include_hwm_locked()?;
+            q.sync_sh_publish()?;
             // Re-arm while still degraded: readers are admitted only once
             // the heights after the collect are in the RAM head, and the
             // held appender cannot drop those jobs as degraded first.
-            if let Err(e) = self.requeue_sh_writebehind() {
+            if let Err(e) = q.requeue_sh_writebehind() {
                 drop(appender);
                 // Still flagged: this drops what the walk queued. Name the
                 // re-arm, since the flag being set skips the reason update.
                 let reason = format!("rebuild re-arm failed: {e}");
-                self.mark_sh_degraded(&reason);
-                *self
-                    .sh_degraded
+                q.mark_sh_degraded(&reason);
+                *q.sh_degraded
                     .reason
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(reason);
                 return Err(e);
             }
-            self.sh_bump_generation();
-            self.sh_degraded.flag.store(false, Ordering::Release);
+            q.sh_bump_generation();
+            q.sh_degraded.flag.store(false, Ordering::Release);
             drop(appender);
-            #[cfg(all(debug_assertions, feature = "testutil"))]
-            sh_stage_hook("serving", self);
-            if let Err(e) = self.clear_sh_degraded_marker() {
+            on_serving(q);
+            if let Err(e) = q.clear_sh_degraded_marker() {
                 // Kept: the next open wipes a healthy index, which is safe.
                 rbitcoin_log::warn!("scripthash degraded marker not removed: {e}");
             }
-            *self
-                .sh_degraded
+            *q.sh_degraded
                 .reason
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
         }
         rbitcoin_log::warn!(
             "scripthash index: rebuild done in {:?}; address routes serve again",
-            t0.elapsed()
+            self.t0.elapsed()
         );
-        Ok(true)
+        Ok(())
     }
-}
-
-#[cfg(all(debug_assertions, feature = "testutil"))]
-type RebuildHook = Box<dyn FnMut(&str, &Query) -> Result<(), QueryError>>;
-
-#[cfg(all(debug_assertions, feature = "testutil"))]
-thread_local! {
-    static REBUILD_HOOK: std::cell::RefCell<Option<RebuildHook>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(all(debug_assertions, feature = "testutil"))]
-fn rebuild_test_hook(stage: &str, q: &Query) -> Result<(), QueryError> {
-    // Taken out while it runs so a hook that re-enters cannot double-borrow.
-    if let Some(mut h) = REBUILD_HOOK.with(|c| c.borrow_mut().take()) {
-        let r = h(stage, q);
-        REBUILD_HOOK.with(|c| *c.borrow_mut() = Some(h));
-        return r;
-    }
-    Ok(())
-}
-
-/// Run `hook(stage, query)` at `"after_wipe"` and `"after_collect"` inside
-/// [`Query::rebuild_sh_if_degraded`] on this thread, so a test can connect or
-/// disconnect blocks in the windows where the rebuild holds no tip lock. An
-/// `Err` from the hook aborts the rebuild there, as a kill would: the marker
-/// and the half-built tables stay as they are. Two more stages ignore the
-/// hook's result: `"drain_wait"` (the rebuild found a reader in flight and is
-/// about to wait for it), `"build_wait"` (another thread owns the SH build and
-/// this one is about to wait for it) and `"unlink_frozen"` (a disconnect froze readers
-/// and is about to run its unlink batch). `"before_unstrong"` (the tip has shrunk,
-/// the strong bits are not yet cleared) also ignores it, and so does
-/// `"serving"` (the rebuild has just admitted readers again). It still holds
-/// the tip commit lock there, so that hook may only read.
-#[cfg(all(debug_assertions, feature = "testutil"))]
-#[doc(hidden)]
-pub fn set_sh_rebuild_hook_for_test(hook: Option<RebuildHook>) {
-    REBUILD_HOOK.with(|c| *c.borrow_mut() = hook);
-}
-
-/// Run the test hook at `stage` where its result is not wanted.
-#[cfg(all(debug_assertions, feature = "testutil"))]
-pub(crate) fn sh_stage_hook(stage: &str, q: &Query) {
-    let _ = rebuild_test_hook(stage, q);
 }
 
 /// One supervisor pass while the index is degraded. `backoff` is the wait
@@ -738,6 +762,10 @@ pub fn sh_rebuild_pass(query: &Query, stop: &AtomicBool, backoff: &mut Duration)
         Ok(false) => query.sh_wait_unless_stopped(IDLE_WAIT, stop),
         Err(StoreError::Cancelled(_)) => {}
         Err(e) => {
+            query
+                .sh_degraded
+                .rebuild_failures
+                .fetch_add(1, Ordering::SeqCst);
             rbitcoin_log::error!("scripthash index rebuild failed: {e}; retrying");
             query.sh_wait_unless_stopped(*backoff, stop);
             *backoff = (*backoff * 2).min(REBUILD_BACKOFF_MAX);
@@ -762,19 +790,4 @@ pub fn spawn_sh_rebuild_supervisor(
             }
         })
         .expect("spawn sh rebuild supervisor")
-}
-
-/// Consume one armed injected failure, if any (test-only fault arm). Written as a
-/// compare-exchange loop because `fetch_update` is deprecated on the forward
-/// compiler and `try_update` is not available at the product MSRV.
-#[cfg(all(debug_assertions, feature = "testutil"))]
-fn take_injected_failure(arm: &std::sync::atomic::AtomicUsize) -> bool {
-    let mut cur = arm.load(Ordering::SeqCst);
-    while cur > 0 {
-        match arm.compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return true,
-            Err(seen) => cur = seen,
-        }
-    }
-    false
 }
