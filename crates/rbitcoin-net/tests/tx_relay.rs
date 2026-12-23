@@ -3593,6 +3593,117 @@ async fn sample_template_prev_retries_when_the_tip_moves() {
     );
 }
 
+/// A connect that owns `template_prev` must not deadlock with a template
+/// sample when an orphan is parked, and the orphan whose parent the block
+/// confirms is promoted after the hold drops.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_with_parked_orphan_and_waiting_template_completes() {
+    let (dir, chain) = rbitcoin_net::chain::tiny_regtest_hub_labeled("template-hold-orphan");
+    let chain = chain.into_arc();
+    chain.ensure_genesis().unwrap();
+    let mp = MempoolHub::open(dir.path().join("mp"), Arc::clone(&chain.query)).unwrap();
+    assert!(chain.attach_mempool(Arc::clone(&mp)).is_ok());
+    mp.set_relay_enabled(true);
+    let gen = chain.tip_hash().unwrap();
+    let now = chain.clock.now_secs() as u32;
+    chain
+        .accept_block(rbitcoin_consensus::mine_empty_regtest(gen, now, 1))
+        .unwrap();
+    chain.confirm_empty_regtest(100).unwrap();
+    assert!(mp.pool_maintained());
+
+    let cb = chain
+        .query
+        .reconstruct_block_at_height(Height(1))
+        .unwrap()
+        .txdata[0]
+        .compute_txid();
+    let parent = spend_true(cb, 1_000, op_true_script());
+    let parent_id = parent.compute_txid();
+    let child = spend_vout(
+        OutPoint::new(parent_id, 0),
+        parent.output[0].value.to_sat() - 1_000,
+    );
+    let child_id = child.compute_txid();
+    assert!(matches!(
+        mp.admit_from(&child, TxOrigin::Relay(Some(4))),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    assert_eq!(mp.orphan_count(), 1);
+
+    let prev = chain.tip_hash().unwrap();
+    let time = chain.tip_header().unwrap().time.saturating_add(1);
+    let height = chain.tip_height().unwrap().saturating_add(1);
+    let block =
+        rbitcoin_consensus::mine_regtest_paying(prev, time, height, op_true_script(), vec![parent]);
+    let hash = block.block_hash();
+    chain
+        .test_park
+        .arm(rbitcoin_net::chain::ParkAt::ConnectBeforeStrip);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let connect_chain = Arc::clone(&chain);
+    let connect = std::thread::spawn(move || {
+        let _ = tx.send(connect_chain.accept_block(block));
+    });
+    assert!(
+        chain.test_park.wait_parked(Duration::from_secs(10)),
+        "connect did not park before the strip"
+    );
+    let sample_mp = Arc::clone(&mp);
+    let sample = tokio::spawn(async move {
+        rbitcoin_net::sample_template_prev_for_build(Some(sample_mp))
+            .await
+            .armed
+    });
+    let sample_waited = tokio::time::timeout(Duration::from_secs(10), async {
+        while mp.template_prev_waiters() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert!(
+        sample_waited.is_ok(),
+        "the template sample did not wait on the hold"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), rbitcoin_net::off_pool(|| ()))
+            .await
+            .is_ok(),
+        "the template sample blocked rbtc-off-pool"
+    );
+    chain
+        .test_park
+        .arm(rbitcoin_net::chain::ParkAt::ConnectBeforeFeeHistory);
+    assert!(
+        chain.test_park.wait_parked(Duration::from_secs(10)),
+        "connect did not park after the strip"
+    );
+    assert!(
+        !mp.contains(&child_id),
+        "the orphan was promoted while the template hold was out"
+    );
+    chain.test_park.release();
+    let outcome = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("connect completed without deadlocking");
+    outcome.expect("the block connects");
+    connect.join().expect("connect thread");
+    assert_eq!(chain.tip_hash(), Some(hash));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), sample)
+            .await
+            .expect("sample completed")
+            .expect("sample task"),
+        Some(Some(hash.to_byte_array()))
+    );
+    assert!(
+        mp.contains(&child_id),
+        "the orphan promoted after the hold dropped"
+    );
+    assert_eq!(mp.orphan_count(), 0);
+}
+
 /// Maintenance flag waits for the template hold, `apply_relay_edge` reports
 /// only bit transitions (consuming the preload bit once), and `remove_for_block`
 /// drops mined deltas before relay enables maintenance and purge.

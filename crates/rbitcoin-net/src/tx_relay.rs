@@ -18,8 +18,8 @@ use rbitcoin_mempool::{
     fee_at_target_sat_kvb, fine_candidate_rates, flow_for_depth, frontier_feerate_from_chunks,
     hold_defined_then_monotone, min_rate_for_capacity, percentile_sat, published_depth_rate,
     weight_above_from_chunks, AcceptError, AcceptResult, ActiveMempool, ChainPrevout, ChainTipCtx,
-    Chunk, Coin, FeeFlowMeter, PackageMembers, PrepareOpts, Removal, RemovalReason, SelectBudget,
-    Selected, StockAbove, UtxoProvider, BLOCK_WEIGHT_WU, MAX_PACKAGE_COUNT,
+    Chunk, Coin, FeeFlowMeter, OrphanSnapshot, PackageMembers, PrepareOpts, Removal, RemovalReason,
+    SelectBudget, Selected, StockAbove, UtxoProvider, BLOCK_WEIGHT_WU, MAX_PACKAGE_COUNT,
 };
 use rbitcoin_primitives::{Fk, Height};
 use rbitcoin_query::{ConnectedOutputs, Query};
@@ -32,7 +32,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
 
 /// Bridge used only when a sync production caller (`remove_for_block*`,
 /// `reorg_reaccept`, `load_core_mempool_dat`/`import_tx`) must promote orphans
@@ -102,13 +102,56 @@ pub struct TemplateBuildSample {
     pub permit: Option<rbitcoin_query::StorePermit>,
 }
 
+/// Sample the stripped tip once no [`TemplateHold`] owns `template_prev`.
+///
+/// The sample runs on `rbtc-off-pool` with `try_template_prev`, so a connect
+/// holding the mutex never parks the one off-pool thread. A waiter sleeps
+/// on the hub's template-change notification and retries after the hold drops.
+async fn sample_template_prev_stable(mp: &Arc<MempoolHub>) -> (Option<[u8; 32]>, u64) {
+    loop {
+        let changed = mp.template_prev_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let hub = Arc::clone(mp);
+        let (sample, mark) = crate::reactor::off_pool(move || {
+            let sample = hub.try_template_prev();
+            let mark = hub.template_mark_gen();
+            (sample, mark)
+        })
+        .await;
+        if let Some(sample) = sample {
+            if mark & 1 == 0 {
+                return (sample, mark);
+            }
+        } else if mark & 1 == 0 {
+            // The mutex is only held transiently by another reader or a
+            // direct note; a template hold always keeps the mark odd.
+            tokio::task::yield_now().await;
+            continue;
+        }
+        #[cfg(all(debug_assertions, feature = "testutil"))]
+        mp.template_prev_waiters.fetch_add(1, Ordering::SeqCst);
+        #[cfg(all(debug_assertions, feature = "testutil"))]
+        let _leave = LeaveWait(&mp.template_prev_waiters);
+        changed.await;
+    }
+}
+
+/// The stripped tip, waiting for any active [`TemplateHold`] without
+/// occupying `rbtc-off-pool`.
+#[doc(hidden)]
+pub async fn sample_template_prev(mp: Option<Arc<MempoolHub>>) -> Option<[u8; 32]> {
+    let mp = mp?;
+    sample_template_prev_stable(&mp).await.0
+}
+
 /// Read the template tip for a build.
 ///
 /// The first read runs on `rbtc-off-pool` with no store permit, and it waits
-/// if connect holds the tip mutex. After one permit, the same thread reads
-/// again with `try_lock`. The build keeps that permit only when both reads
-/// match and the template mark generation is even and unchanged. A miss drops the
-/// permit and reads again. No mempool only takes the permit.
+/// asynchronously if connect holds the tip mutex. After one permit, the same
+/// thread reads again with `try_lock`. The build keeps that permit only when
+/// both reads match and the template mark generation is even and unchanged. A
+/// miss drops the permit and reads again. No mempool only takes the permit.
 #[doc(hidden)]
 pub async fn sample_template_prev_for_build(mp: Option<Arc<MempoolHub>>) -> TemplateBuildSample {
     let Some(mp) = mp else {
@@ -118,19 +161,7 @@ pub async fn sample_template_prev_for_build(mp: Option<Arc<MempoolHub>>) -> Temp
         };
     };
     loop {
-        let hub = Arc::clone(&mp);
-        let (sample, settle) = crate::reactor::off_pool(move || {
-            let sample = hub.template_prev();
-            let settle = hub.template_mark_gen();
-            (sample, settle)
-        })
-        .await;
-        // Odd means a tip update holds the mark. Do not take a store permit
-        // until that update finishes. `settle & 1` is the parity test.
-        if settle & 1 == 1 {
-            tokio::task::yield_now().await;
-            continue;
-        }
+        let (sample, settle) = sample_template_prev_stable(&mp).await;
         let permit = crate::reactor::acquire_armed_store_budget().await;
         let hub = Arc::clone(&mp);
         let (peek, settle_now) = crate::reactor::off_pool(move || {
@@ -1640,8 +1671,14 @@ pub struct MempoolHub {
     /// Tip whose mempool strip has finished. Block templates build on this.
     /// The query tip is visible earlier, before `remove_for_block_spent`.
     template_prev: Mutex<Option<[u8; 32]>>,
-    /// Readers blocked in [`Self::template_prev`]. The uncontended path does
-    /// not touch it.
+    /// Wakes templates waiting for `template_prev` to become readable.
+    template_prev_changed: Notify,
+    /// Orphans claimed during a template hold, grouped by confirmed parent;
+    /// the outer hold drops and then promotes them once it no longer owns
+    /// `template_prev`.
+    deferred_orphans: Mutex<Vec<Vec<OrphanSnapshot>>>,
+    /// Readers waiting in [`Self::template_prev`] or its async sampler. The
+    /// uncontended path does not touch it.
     #[cfg(all(debug_assertions, feature = "testutil"))]
     template_prev_waiters: AtomicUsize,
     /// Hash the active [`TemplateHold`] will publish on drop. Nested holds
@@ -1781,6 +1818,9 @@ std::thread_local! {
     /// does not publish. The outer drop sends the committed tip, or a
     /// generation that moved while the hold was out and nothing committed.
     static TEMPLATE_HOLD_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Hub whose outer hold this thread entered, so orphan promotion can
+    /// check that this hub owns the thread's hold.
+    static TEMPLATE_HOLD_HUB: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(all(debug_assertions, feature = "testutil"))]
@@ -1798,12 +1838,53 @@ fn template_hold_enter() {
 }
 
 fn template_hold_leave() {
-    TEMPLATE_HOLD_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    let left = TEMPLATE_HOLD_DEPTH.with(|depth| {
+        let left = depth.get().saturating_sub(1);
+        depth.set(left);
+        left
+    });
+    if left == 0 {
+        TEMPLATE_HOLD_HUB.with(|hub| hub.set(0));
+    }
+}
+
+/// Keeps `template_mark` odd while maintenance owns `template_prev`, and
+/// wakes template samplers when it ends, including on unwind.
+struct TemplateMarkOdd<'a> {
+    mark: &'a AtomicU64,
+    changed: &'a Notify,
+    even: bool,
+}
+
+impl<'a> TemplateMarkOdd<'a> {
+    fn enter(mark: &'a AtomicU64, changed: &'a Notify) -> Self {
+        mark.fetch_add(1, Ordering::SeqCst);
+        Self {
+            mark,
+            changed,
+            even: false,
+        }
+    }
+
+    fn mark_even(&mut self) {
+        if !self.even {
+            self.mark.fetch_add(1, Ordering::SeqCst);
+            self.even = true;
+        }
+    }
+}
+
+impl Drop for TemplateMarkOdd<'_> {
+    fn drop(&mut self) {
+        self.mark_even();
+        self.changed.notify_waiters();
+    }
 }
 
 /// Lock held for the whole of a block connect, disconnect or reorg. `commit`
 /// records the hash whose pool strip has finished. The outer drop writes
-/// that hash, and publishes when the generation moved while the hold was out.
+/// that hash, publishes when the generation moved while the hold was out,
+/// and promotes orphans claimed during the hold after releasing its locks.
 ///
 /// [`MempoolHub::template_hold`] also holds the API settle generation odd
 /// for its whole life (disconnect, reorg). [`MempoolHub::connect_hold`] does
@@ -1818,6 +1899,9 @@ pub struct TemplateHold<'a> {
     gate: &'a SettleGate,
     slot: Option<std::sync::MutexGuard<'a, Option<[u8; 32]>>>,
     commit: &'a std::sync::Mutex<Option<[u8; 32]>>,
+    changed: &'a Notify,
+    /// Set on the outer hold only, so its drop can promote deferred orphans.
+    hub: Option<&'a Arc<MempoolHub>>,
     /// `template_updates` at enter, before the template mark goes odd. A
     /// note that races in before that increment still sends itself.
     updates_at_enter: u64,
@@ -1847,6 +1931,10 @@ impl TemplateHold<'_> {
 
 impl Drop for TemplateHold<'_> {
     fn drop(&mut self) {
+        let deferred = self
+            .hub
+            .map(|hub| hub.take_deferred_orphans())
+            .unwrap_or_default();
         if !self.nested {
             if let Some(hash) = self.commit.lock().unwrap().take() {
                 if let Some(slot) = self.slot.as_mut() {
@@ -1878,6 +1966,17 @@ impl Drop for TemplateHold<'_> {
         // After the publish, so a re-entrant hold sees this one and does not
         // lock `template_prev` again.
         template_hold_leave();
+        // Release the tip mutex before waking template readers, so one that
+        // retries `try_template_prev` can acquire it.
+        if let Some(slot) = self.slot.take() {
+            drop(slot);
+        }
+        if !self.nested {
+            self.changed.notify_waiters();
+        }
+        if let Some(hub) = self.hub {
+            hub.promote_orphan_batches_blocking(deferred);
+        }
     }
 }
 
@@ -2386,6 +2485,8 @@ impl MempoolHub {
             template_updates: AtomicU64::new(0),
             template_watch: tokio::sync::watch::channel(0).0,
             template_prev: Mutex::new(None),
+            template_prev_changed: Notify::new(),
+            deferred_orphans: Mutex::new(Vec::new()),
             #[cfg(all(debug_assertions, feature = "testutil"))]
             template_prev_waiters: AtomicUsize::new(0),
             template_commit: Mutex::new(None),
@@ -2882,39 +2983,50 @@ impl MempoolHub {
         if self.pool_maintained.load(Ordering::Acquire) {
             return true;
         }
-        let n = match self.purge_confirmed() {
-            Ok(n) => n,
-            Err(()) => return false,
-        };
-        if n > 0 {
-            rbitcoin_log::info!(
-                "mempool: purged {n} leftover tx(s) at tip-mode entry (deferred during IBD)"
-            );
-        }
-        let (marked, tip_height) = if let Some(h) = self.query.tip_height() {
-            let marked = if let Ok(Some((_, rec))) = self.query.header_at_height(h) {
-                let changed = *slot != Some(rec.hash);
-                *slot = Some(rec.hash);
-                changed
-            } else {
-                false
+        let updates_at_enter = self.template_updates.load(Ordering::SeqCst);
+        let mut mark = TemplateMarkOdd::enter(&self.template_mark, &self.template_prev_changed);
+        let ok = (|| {
+            let n = match self.purge_confirmed() {
+                Ok(n) => n,
+                Err(()) => return false,
             };
-            (marked, Some(h))
-        } else {
-            (false, None)
-        };
-        // Publish before the unlock. `connect_at` reads the flag only after
-        // it takes this mutex. Fee-history insert drops every newer height,
-        // so this sample has to land before the next connect records one.
-        if marked {
-            self.note_template_update();
+            if n > 0 {
+                rbitcoin_log::info!(
+                    "mempool: purged {n} leftover tx(s) at tip-mode entry (deferred during IBD)"
+                );
+            }
+            let (marked, tip_height) = if let Some(h) = self.query.tip_height() {
+                let marked = if let Ok(Some((_, rec))) = self.query.header_at_height(h) {
+                    let changed = *slot != Some(rec.hash);
+                    *slot = Some(rec.hash);
+                    changed
+                } else {
+                    false
+                };
+                (marked, Some(h))
+            } else {
+                (false, None)
+            };
+            // Publish before the unlock. `connect_at` reads the flag only after
+            // it takes this mutex. Fee-history insert drops every newer height,
+            // so this sample has to land before the next connect records one.
+            if marked {
+                self.note_template_update();
+            }
+            if let Some(h) = tip_height {
+                self.note_block_fee_history(h);
+            }
+            self.pool_maintained.store(true, Ordering::Release);
+            true
+        })();
+        mark.mark_even();
+        let after = self.template_updates.load(Ordering::SeqCst);
+        if after != updates_at_enter {
+            self.template_watch.send_replace(after);
         }
-        if let Some(h) = tip_height {
-            self.note_block_fee_history(h);
-        }
-        self.pool_maintained.store(true, Ordering::Release);
         drop(slot);
-        true
+        drop(mark);
+        ok
     }
 
     /// One-shot: relay just turned on and fee history has not been preloaded.
@@ -4506,15 +4618,56 @@ impl MempoolHub {
         (committed, us)
     }
 
+    /// Claim orphans waiting on `parents` under one write lock. Outside a
+    /// template hold promote them synchronously; inside one queue them for
+    /// the outer [`TemplateHold`] drop so no admission runs while
+    /// `template_prev` is owned.
     fn promote_orphans_blocking(self: &Arc<Self>, parents: &[Txid]) {
         if parents.is_empty() || self.orphan_count() == 0 {
             return;
         }
+        let mut batches = Vec::new();
+        {
+            let mut g = self.lock_write();
+            for &id in parents {
+                let kids = g.claim_orphan_children(id);
+                if !kids.is_empty() {
+                    batches.push(kids);
+                }
+            }
+        }
+        if batches.is_empty() {
+            return;
+        }
+        let held_here = TEMPLATE_HOLD_DEPTH.with(|depth| depth.get() > 0)
+            && TEMPLATE_HOLD_HUB.with(|hub| hub.get() == Arc::as_ptr(self) as usize);
+        if held_here {
+            self.deferred_orphans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(batches);
+            return;
+        }
+        self.promote_orphan_batches_blocking(batches);
+    }
+
+    fn take_deferred_orphans(&self) -> Vec<Vec<OrphanSnapshot>> {
+        std::mem::take(
+            &mut *self
+                .deferred_orphans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    fn promote_orphan_batches_blocking(self: &Arc<Self>, batches: Vec<Vec<OrphanSnapshot>>) {
+        if batches.is_empty() {
+            return;
+        }
         let hub = Arc::clone(self);
-        let ids = parents.to_vec();
         run_mempool_sync(async move {
-            for id in ids {
-                hub.promote_orphans_async(id).await;
+            for batch in batches {
+                hub.promote_batch_with_notes(batch).await;
             }
         });
     }
@@ -5088,6 +5241,68 @@ impl MempoolHub {
         self.note_template_update();
     }
 
+    /// One frame for every already-claimed orphan batch. Nested admits only
+    /// record their txid; script verify stays on `rbtc-scripts-*` and takes a
+    /// store permit only around its coin reads.
+    async fn promote_batch_with_notes(self: &Arc<Self>, roots: Vec<OrphanSnapshot>) {
+        if roots.is_empty() {
+            return;
+        }
+        ASYNC_PROMOTE_NOTES
+            .scope(std::sync::Mutex::new(Some(Vec::new())), async {
+                self.promote_children_async(roots).await;
+                loop {
+                    let batch = ASYNC_PROMOTE_NOTES.with(|slot| {
+                        slot.lock()
+                            .expect("promote notes")
+                            .as_mut()
+                            .map(std::mem::take)
+                            .unwrap_or_default()
+                    });
+                    if batch.is_empty() {
+                        break;
+                    }
+                    for id in batch {
+                        let hub = Arc::clone(self);
+                        let kids = crate::reactor::off_pool(move || {
+                            let mut g = hub.lock_write();
+                            g.claim_orphan_children(id)
+                        })
+                        .await;
+                        self.promote_children_async(kids).await;
+                    }
+                }
+            })
+            .await;
+    }
+
+    async fn promote_children_async(self: &Arc<Self>, kids: Vec<OrphanSnapshot>) {
+        let mut work: VecDeque<_> = kids.into_iter().map(|c| (c, false)).collect();
+        while let Some((child, retried)) = work.pop_front() {
+            let wtxid = child.tx.compute_wtxid();
+            let txid = child.tx.compute_txid();
+            let result = self.promote_one_orphan_async(&child).await;
+            let retry_later = !retried
+                && !work.is_empty()
+                && !child.announcers.is_empty()
+                && matches!(&result, Err(e) if is_reconsiderable_fee_error(e));
+            if retry_later {
+                work.push_back((child, true));
+                continue;
+            }
+            log_promote_failure(&txid, &wtxid, &result);
+            let outcome = promote_outcome_of(&result);
+            let claim = child.claim;
+            let hub = Arc::clone(self);
+            if let Some(again) =
+                crate::reactor::off_pool(move || hub.finish_promote_orphan(&wtxid, claim, outcome))
+                    .await
+            {
+                work.push_front((again, false));
+            }
+        }
+    }
+
     /// One frame for every orphan of `parent`. Nested admits only record
     /// their txid; script verify stays on `rbtc-scripts-*` and takes a store
     /// permit only around its coin reads.
@@ -5113,56 +5328,13 @@ impl MempoolHub {
             if nested {
                 return;
             }
-            ASYNC_PROMOTE_NOTES
-                .scope(std::sync::Mutex::new(Some(vec![parent])), async {
-                    loop {
-                        let batch = ASYNC_PROMOTE_NOTES.with(|slot| {
-                            slot.lock()
-                                .expect("promote notes")
-                                .as_mut()
-                                .map(std::mem::take)
-                                .unwrap_or_default()
-                        });
-                        if batch.is_empty() {
-                            break;
-                        }
-                        for id in batch {
-                            let hub = Arc::clone(self);
-                            let kids = crate::reactor::off_pool(move || {
-                                let mut g = hub.lock_write();
-                                g.claim_orphan_children(id)
-                            })
-                            .await;
-                            let mut work: VecDeque<_> =
-                                kids.into_iter().map(|c| (c, false)).collect();
-                            while let Some((child, retried)) = work.pop_front() {
-                                let wtxid = child.tx.compute_wtxid();
-                                let txid = child.tx.compute_txid();
-                                let result = self.promote_one_orphan_async(&child).await;
-                                let retry_later = !retried
-                                    && !work.is_empty()
-                                    && !child.announcers.is_empty()
-                                    && matches!(&result, Err(e) if is_reconsiderable_fee_error(e));
-                                if retry_later {
-                                    work.push_back((child, true));
-                                    continue;
-                                }
-                                log_promote_failure(&txid, &wtxid, &result);
-                                let outcome = promote_outcome_of(&result);
-                                let claim = child.claim;
-                                let hub = Arc::clone(self);
-                                if let Some(again) = crate::reactor::off_pool(move || {
-                                    hub.finish_promote_orphan(&wtxid, claim, outcome)
-                                })
-                                .await
-                                {
-                                    work.push_front((again, false));
-                                }
-                            }
-                        }
-                    }
-                })
-                .await;
+            let hub = Arc::clone(self);
+            let kids = crate::reactor::off_pool(move || {
+                let mut g = hub.lock_write();
+                g.claim_orphan_children(parent)
+            })
+            .await;
+            self.promote_batch_with_notes(kids).await;
         })
     }
 
@@ -7522,7 +7694,7 @@ impl MempoolHub {
     /// hold. [`Self::note_template_prev`] takes the same mutex, so callers
     /// must record the hash through [`TemplateHold::commit`].
     #[doc(hidden)]
-    pub fn template_hold(&self) -> TemplateHold<'_> {
+    pub fn template_hold<'a>(self: &'a Arc<Self>) -> TemplateHold<'a> {
         self.hold(true)
     }
 
@@ -7532,11 +7704,11 @@ impl MempoolHub {
     /// stripped, so a read joins one consistent state. The connect opens a
     /// [`SettleWindow`] from its tip move to the end of its strip.
     #[doc(hidden)]
-    pub fn connect_hold(&self) -> TemplateHold<'_> {
+    pub fn connect_hold<'a>(self: &'a Arc<Self>) -> TemplateHold<'a> {
         self.hold(false)
     }
 
-    fn hold(&self, reads: bool) -> TemplateHold<'_> {
+    fn hold<'a>(self: &'a Arc<Self>, reads: bool) -> TemplateHold<'a> {
         let enter_reads = || {
             reads.then(|| {
                 self.pool_settle.enter();
@@ -7562,6 +7734,8 @@ impl MempoolHub {
                 gate: &self.pool_settle,
                 slot: None,
                 commit: &self.template_commit,
+                changed: &self.template_prev_changed,
+                hub: None,
                 updates_at_enter: 0,
                 nested: true,
                 #[cfg(debug_assertions)]
@@ -7573,6 +7747,7 @@ impl MempoolHub {
         self.template_mark.fetch_add(1, Ordering::SeqCst);
         let reads = enter_reads();
         template_hold_enter();
+        TEMPLATE_HOLD_HUB.with(|hub| hub.set(Arc::as_ptr(self) as usize));
         TemplateHold {
             updates: &self.template_updates,
             watch: &self.template_watch,
@@ -7581,6 +7756,8 @@ impl MempoolHub {
             gate: &self.pool_settle,
             slot: Some(slot),
             commit: &self.template_commit,
+            changed: &self.template_prev_changed,
+            hub: Some(self),
             updates_at_enter,
             nested: false,
             #[cfg(debug_assertions)]

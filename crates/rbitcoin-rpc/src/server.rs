@@ -536,10 +536,9 @@ impl HttpWaitPrep {
     }
 }
 
-/// `template_prev` on `rbtc-off-pool`, with no store permit.
+/// `template_prev` without occupying `rbtc-off-pool` during a template hold.
 async fn sample_template_prev(ctx: &Arc<crate::methods::RpcContext>) -> Option<[u8; 32]> {
-    let mp = Arc::clone(&ctx.mempool);
-    rbitcoin_net::off_pool(move || mp.template_prev()).await
+    rbitcoin_net::sample_template_prev(Some(Arc::clone(&ctx.mempool))).await
 }
 
 pub async fn satisfy_http_wait(
