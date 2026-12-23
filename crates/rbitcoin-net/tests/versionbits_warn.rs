@@ -248,6 +248,7 @@ fn unknown_bit_scan_skips_the_nodes_own_signals() {
 
 /// A deployment outside bits 0–4, or one that is not timed, reads no extra
 /// header: every network's defaults scan as they did before.
+#[cfg(debug_assertions)]
 #[test]
 fn unknown_bit_scan_reads_nothing_more_without_a_timed_low_bit() {
     let reads = |params: &ChainParams| {

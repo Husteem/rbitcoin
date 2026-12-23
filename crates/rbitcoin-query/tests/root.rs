@@ -148,7 +148,8 @@ fn published_tip_height_index_and_seed_neighborhood() {
     let (_dir1, q1) = temp_query("pub-tip-index");
     q1.store()
         .confirmed
-        .set_raw_for_test(&rbitcoin_store::ClassCWrite::new(), Height(0), 1)
+        .arr
+        .set(&rbitcoin_store::ClassCWrite::new(), 0, 1)
         .unwrap();
     let hash = [0xab; 32];
     q1.publish_confirmed_tip(0, hash);
@@ -165,7 +166,8 @@ fn published_tip_height_index_and_seed_neighborhood() {
     assert_eq!(q1.height_of_hash(&stale).unwrap(), None);
     q1.store()
         .confirmed
-        .set_raw_for_test(&rbitcoin_store::ClassCWrite::new(), Height(1), 2)
+        .arr
+        .set(&rbitcoin_store::ClassCWrite::new(), 1, 2)
         .unwrap();
     assert!(q1.extend_height_index(&[(stale, 1)], 1, Some(0), false));
     assert_eq!(q1.height_of_hash(&stale).unwrap(), Some(Height(1)));
@@ -174,7 +176,8 @@ fn published_tip_height_index_and_seed_neighborhood() {
     let (_dir2, q2) = temp_query("seed-no-header");
     q2.store()
         .confirmed
-        .set_raw_for_test(&rbitcoin_store::ClassCWrite::new(), Height(0), 0)
+        .arr
+        .set(&rbitcoin_store::ClassCWrite::new(), 0, 0)
         .unwrap();
     assert_eq!(q2.tip_height(), Some(Height(0)));
     let err = q2.seed_published_tip().unwrap_err();
@@ -189,7 +192,7 @@ fn check_height_index_lag_catchup_and_log() {
     let (_dir, q) = temp_query("pub-h-index");
     let hashes = h2h_pad_0_4(&q);
     assert_eq!(q.published_height_of_hash(&hashes[4]), Some(Height(4)));
-    q.leave_height_index_gap_for_test(1);
+    assert!(q.shrink_height_index(1, 4));
     assert_eq!(q.published_height_of_hash(&hashes[1]), Some(Height(1)));
     assert_eq!(q.published_height_of_hash(&hashes[4]), None);
     rbitcoin_query::chain_view::reset_index_io_under_lock();
@@ -273,7 +276,8 @@ fn disconnect_clears_published_tip_on_missing_or_unreadable_header() {
     assert_eq!(q1.published_tip().unwrap().hash, hashes1[4]);
     q1.store()
         .confirmed
-        .set_raw_for_test(&rbitcoin_store::ClassCWrite::new(), Height(3), 0)
+        .arr
+        .set(&rbitcoin_store::ClassCWrite::new(), 3, 0)
         .unwrap();
     assert!(matches!(
         q1.disconnect_tip().unwrap_err(),

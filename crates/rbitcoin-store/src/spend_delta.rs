@@ -93,6 +93,7 @@ use crate::tx_table::BODY_PAGE_SIZE;
 use rbitcoin_primitives::{
     schema_file_openable, DisjointBits, TableKind, SCHEMA_VERSION, STORE_MAGIC,
 };
+#[cfg(debug_assertions)]
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasherDefault;
@@ -350,8 +351,8 @@ const ZERO: Slot = [0u8; SLOT];
 // Bulk submissions and serial record preads of confirm-style delta lookups
 // on this thread. A checkpoint merge counts one bulk submission per chunk.
 // Reclaim does not count. Thread-local so a parallel suite does not mix
-// another test's calls into the count.
-// Always on, so a release test sees the same split a debug test does.
+// another test's calls into the count. Debug builds only.
+#[cfg(debug_assertions)]
 thread_local! {
     static DELTA_RECORD_BULK: Cell<u64> = const { Cell::new(0) };
     static DELTA_RECORD_SERIAL: Cell<u64> = const { Cell::new(0) };
@@ -361,18 +362,36 @@ thread_local! {
     static DELTA_RECORD_OWNER_ARM: Cell<bool> = const { Cell::new(false) };
 }
 
+#[cfg(debug_assertions)]
 fn note_delta_record_serial() {
     DELTA_RECORD_SERIAL.with(|n| n.set(n.get() + 1));
 }
 
+#[cfg(not(debug_assertions))]
+#[inline]
+fn note_delta_record_serial() {}
+
+#[cfg(debug_assertions)]
 fn note_delta_record_bulk() {
     DELTA_RECORD_BULK.with(|n| n.set(n.get() + 1));
 }
 
+#[cfg(not(debug_assertions))]
+#[inline]
+fn note_delta_record_bulk() {}
+
+#[cfg(debug_assertions)]
 fn owner_probe_armed() -> bool {
     DELTA_RECORD_OWNER_ARM.with(Cell::get)
 }
 
+#[cfg(not(debug_assertions))]
+#[inline]
+fn owner_probe_armed() -> bool {
+    false
+}
+
+#[cfg(debug_assertions)]
 fn note_delta_record_owner(held: bool) {
     DELTA_RECORD_OWNER.with(|c| {
         let next = if held { 1 } else { 2 };
@@ -382,7 +401,12 @@ fn note_delta_record_owner(held: bool) {
     });
 }
 
+#[cfg(not(debug_assertions))]
+#[inline]
+fn note_delta_record_owner(_held: bool) {}
+
 /// Clear [`delta_record_io`] on this thread.
+#[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn reset_delta_record_io() {
     DELTA_RECORD_BULK.with(|n| n.set(0));
@@ -393,6 +417,7 @@ pub fn reset_delta_record_io() {
 
 /// Count shared owners on the next bulk read on this thread.
 /// [`reset_delta_record_io`] clears it. A node leaves it off.
+#[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn arm_delta_record_owner_probe() {
     DELTA_RECORD_OWNER_ARM.with(|c| c.set(true));
@@ -400,6 +425,7 @@ pub fn arm_delta_record_owner_probe() {
 
 /// `(bulk submissions, serial record preads)` since [`reset_delta_record_io`]
 /// on this thread.
+#[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn delta_record_io() -> (u64, u64) {
     (
@@ -411,6 +437,7 @@ pub fn delta_record_io() -> (u64, u64) {
 /// Whether every bulk span since [`reset_delta_record_io`] still shared its
 /// segment file with another owner at the read. A sole owner means this
 /// lookup already dropped the `Arc` `unlink_doomed` is waiting on.
+#[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn delta_record_owner_held() -> bool {
     DELTA_RECORD_OWNER.with(|c| c.get() == 1)

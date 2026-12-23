@@ -330,6 +330,7 @@ fn strong_tx_count_reads_l2_not_the_file() {
 }
 
 /// `strong_tx` stays L2 even when the Class C array cap would demote it.
+#[cfg(debug_assertions)]
 #[test]
 fn strong_tx_always_l2_above_class_c_cap() {
     let dir = tmp("strong");

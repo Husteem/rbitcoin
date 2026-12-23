@@ -51,6 +51,7 @@ fn get_racing_truncate_does_not_panic() {
 
 /// Disk-only tables publish appends and zero gaps before raising length, and
 /// return absent slots after truncate without reading disk.
+#[cfg(debug_assertions)]
 #[test]
 fn fd_only_append_zero_gap_and_truncate_absence() {
     let write = rbitcoin_store::ClassCWrite::new();
@@ -99,6 +100,7 @@ fn fd_only_append_zero_gap_and_truncate_absence() {
 }
 
 /// `RBITCOIN_CLASS_C_INRAM_MAX_MB` is ignored and thread-local caps stay isolated.
+#[cfg(debug_assertions)]
 #[test]
 fn class_c_inram_cap_env_ignored_and_thread_local() {
     let prev = std::env::var_os("RBITCOIN_CLASS_C_INRAM_MAX_MB");
@@ -725,7 +727,9 @@ fn fd_write_refuses_while_an_earlier_mark_is_armed() {
     let t =
         with_class_c_inram_max_bytes(0, || ArrayTable::open(&path, TableKind::ArrayLink).unwrap());
     let write = rbitcoin_store::ClassCWrite::new();
-    rbitcoin_store::chain::fail_next_fd_write_before_live(&path);
+    let h = t.file.io_handle();
+    let _g = rbitcoin_store::io_handle::FaultGuard::handle(h);
+    rbitcoin_store::io_handle::arm_fail_pwrite(h, 1);
     assert!(t.set(&write, 0, 7).is_err());
     let mark = dir.join("guard/class_c");
     assert!(mark.is_file());
@@ -735,6 +739,7 @@ fn fd_write_refuses_while_an_earlier_mark_is_armed() {
         "a later fd write went ahead over an armed mark"
     );
     assert_eq!(std::fs::read(&mark).unwrap(), armed);
+    drop(_g);
     drop(t);
     let _ = std::fs::remove_dir_all(&dir);
 }

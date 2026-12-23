@@ -15,6 +15,7 @@ use crate::file::{self, TableFile, FILE_HEADER_LEN};
 use crate::page_guard::{self, PAGE};
 use crate::sync::atomic::{self, AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use rbitcoin_primitives::{le_u64, TableKind};
+#[cfg(debug_assertions)]
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
@@ -171,12 +172,14 @@ pub const STRONG_BIT_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
 /// Reservation on the test layout ([`crate::hashhead::HeadScale::Tiny`])
 pub const STRONG_BIT_RESERVE_BYTES_TINY: u64 = 16 * 1024 * 1024;
 
+#[cfg(debug_assertions)]
 thread_local! {
     static TEST_CLASS_C_INRAM_MAX: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 /// Run `f` with a per-thread Class C cap in bytes. Other threads keep
 /// [`DEFAULT_CLASS_C_INRAM_MAX_BYTES`]. There is no process env for this.
+#[cfg(debug_assertions)]
 pub fn with_class_c_inram_max_bytes<R>(bytes: u64, f: impl FnOnce() -> R) -> R {
     TEST_CLASS_C_INRAM_MAX.with(|c| {
         let prev = c.replace(Some(bytes));
@@ -185,8 +188,10 @@ pub fn with_class_c_inram_max_bytes<R>(bytes: u64, f: impl FnOnce() -> R) -> R {
     })
 }
 
+#[cfg(debug_assertions)]
 struct CapRestore<'a>(&'a Cell<Option<u64>>, Option<u64>);
 
+#[cfg(debug_assertions)]
 impl Drop for CapRestore<'_> {
     fn drop(&mut self) {
         self.0.set(self.1);
@@ -195,12 +200,19 @@ impl Drop for CapRestore<'_> {
 
 /// Cap for loading Class C arrays into process RAM.
 ///
-/// A thread override ([`with_class_c_inram_max_bytes`]) wins. Otherwise
+/// In debug builds a thread override wins. Otherwise
 /// [`DEFAULT_CLASS_C_INRAM_MAX_BYTES`].
 pub fn class_c_inram_max_bytes() -> u64 {
-    TEST_CLASS_C_INRAM_MAX
-        .with(Cell::get)
-        .unwrap_or(DEFAULT_CLASS_C_INRAM_MAX_BYTES)
+    #[cfg(debug_assertions)]
+    {
+        TEST_CLASS_C_INRAM_MAX
+            .with(Cell::get)
+            .unwrap_or(DEFAULT_CLASS_C_INRAM_MAX_BYTES)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        DEFAULT_CLASS_C_INRAM_MAX_BYTES
+    }
 }
 
 fn overlay_bytes(image: &mut [u8; PAGE as usize], page: u64, off: u64, bytes: &[u8]) {
@@ -1124,13 +1136,6 @@ impl ArrayTable {
         max_idx: u64,
         zero_gap: bool,
     ) -> Result<(), StoreError> {
-        #[cfg(all(debug_assertions, feature = "testutil"))]
-        if crate::chain::take_fail_fd_before_live(self.file.path()) {
-            return Err(StoreError::io(
-                self.file.path(),
-                std::io::Error::other("injected fd write failure before live bytes"),
-            ));
-        }
         let len = self.len.load(Ordering::Acquire);
         for &(index, value) in pairs {
             if index < len {

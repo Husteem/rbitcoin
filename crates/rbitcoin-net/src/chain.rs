@@ -29,14 +29,31 @@ use rbitcoin_query::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
+const DEFAULT_UNRECORDED_WALK_CAP: u32 = 10_000;
+
+#[cfg(debug_assertions)]
 thread_local! {
-    static UNRECORDED_WALK_CAP: std::cell::Cell<u32> = const { std::cell::Cell::new(10_000) };
+    static UNRECORDED_WALK_CAP: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(DEFAULT_UNRECORDED_WALK_CAP) };
 }
 
 /// Test cap for [`ChainHub::assemble_side_branch`]. Returns the previous cap.
+#[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn set_unrecorded_walk_cap(n: u32) -> u32 {
     UNRECORDED_WALK_CAP.with(|c| c.replace(n))
+}
+
+#[inline]
+fn unrecorded_walk_cap() -> u32 {
+    #[cfg(debug_assertions)]
+    {
+        UNRECORDED_WALK_CAP.with(std::cell::Cell::get)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        DEFAULT_UNRECORDED_WALK_CAP
+    }
 }
 use std::sync::Arc;
 use std::sync::RwLock;
@@ -4298,16 +4315,14 @@ impl ChainHub {
         crate::tip_accept::run_on_tip_accept(|| self.accept_branch_inner(blocks))
     }
 
-    #[doc(hidden)]
-    pub fn accept_branch_inner(&self, blocks: &[Arc<Block>]) -> Result<AcceptOutcome, NetError> {
+    fn accept_branch_inner(&self, blocks: &[Arc<Block>]) -> Result<AcceptOutcome, NetError> {
         let _guard = self.tip_connect_lock()?;
         self.accept_branch_locked(blocks)
     }
 
     /// Err when any block of `blocks` fails connect, even when a heavier
     /// valid prefix stays the tip.
-    #[doc(hidden)]
-    pub fn accept_branch_locked(&self, blocks: &[Arc<Block>]) -> Result<AcceptOutcome, NetError> {
+    fn accept_branch_locked(&self, blocks: &[Arc<Block>]) -> Result<AcceptOutcome, NetError> {
         let (out, failed) = self.accept_branch_prefix(blocks)?;
         failed.map_or(Ok(out), Err)
     }
@@ -4315,8 +4330,7 @@ impl ChainHub {
     /// [`Self::accept_branch_locked`] that also reports a kept prefix: when a
     /// block fails after a heavier valid prefix connected, that prefix stays
     /// the tip and the failure is returned beside `Accepted`.
-    #[doc(hidden)]
-    pub fn accept_branch_prefix(
+    fn accept_branch_prefix(
         &self,
         blocks: &[Arc<Block>],
     ) -> Result<(AcceptOutcome, Option<NetError>), NetError> {
@@ -4371,8 +4385,7 @@ impl ChainHub {
         Ok((AcceptOutcome::Accepted { height }, failed))
     }
 
-    #[doc(hidden)]
-    pub fn accept_branch_precheck(&self, blocks: &[Arc<Block>]) -> Result<(), NetError> {
+    fn accept_branch_precheck(&self, blocks: &[Arc<Block>]) -> Result<(), NetError> {
         if blocks.is_empty() {
             return Err(NetError::Protocol("empty branch"));
         }
@@ -4390,11 +4403,7 @@ impl ChainHub {
         Ok(())
     }
 
-    #[doc(hidden)]
-    pub fn accept_branch_fork_height(
-        &self,
-        blocks: &[Arc<Block>],
-    ) -> Result<Option<u32>, NetError> {
+    fn accept_branch_fork_height(&self, blocks: &[Arc<Block>]) -> Result<Option<u32>, NetError> {
         let fork_prev = blocks[0].header.prev_blockhash;
         if fork_prev.to_byte_array() == [0u8; 32] {
             if self.tip_height().is_some() {
@@ -4453,8 +4462,7 @@ impl ChainHub {
         Ok(crate::most_work::saturating_add_work(base, branch))
     }
 
-    #[doc(hidden)]
-    pub fn accept_branch_weaker(
+    fn accept_branch_weaker(
         &self,
         blocks: &[Arc<Block>],
         old_work: Work,
@@ -4468,8 +4476,7 @@ impl ChainHub {
             && !(precious && equal_work))
     }
 
-    #[doc(hidden)]
-    pub fn accept_branch_collect_old(
+    fn accept_branch_collect_old(
         &self,
         fork_height: Option<u32>,
     ) -> Result<Vec<Arc<Block>>, NetError> {
@@ -4563,8 +4570,7 @@ impl ChainHub {
 
     /// Disconnect to the fork point into `reorg`. The reorg puts the
     /// disconnected txs back after its connect.
-    #[doc(hidden)]
-    pub fn accept_branch_disconnect(
+    fn accept_branch_disconnect(
         &self,
         fork_height: Option<u32>,
         reorg: &mut BranchReorg<'_>,
@@ -4632,8 +4638,7 @@ impl ChainHub {
     /// branch, else the old branch is restored. A local fault always restores.
     /// Each tip event carries the branch length connected so far, because a
     /// later failure can leave that block the tip.
-    #[doc(hidden)]
-    pub fn accept_branch_connect<'b>(
+    fn accept_branch_connect<'b>(
         &self,
         blocks: &'b [Arc<Block>],
         fork_height: Option<u32>,
@@ -4687,8 +4692,7 @@ impl ChainHub {
     /// Put the old branch back after a failed connect. A restore that does
     /// not finish leaves a torn tip: that is a local fault whatever `e` was,
     /// so no caller marks a block invalid or tries another branch on it.
-    #[doc(hidden)]
-    pub fn accept_branch_restore(
+    fn accept_branch_restore(
         &self,
         fork_height: Option<u32>,
         old_path: &[Arc<Block>],
@@ -5305,7 +5309,7 @@ impl ChainHub {
         loop {
             if !restored.contains(&h) {
                 unrecorded = unrecorded.saturating_add(1);
-                let cap = UNRECORDED_WALK_CAP.with(std::cell::Cell::get);
+                let cap = unrecorded_walk_cap();
                 if unrecorded > cap {
                     return None;
                 }

@@ -13,7 +13,6 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use rbitcoin_primitives::{schema_file_openable, SCHEMA_VERSION, STORE_MAGIC};
 
-use crate::durability::Durable;
 use crate::error::StoreError;
 use crate::file::{fsync_parent_dir, handle_pwrite_all, write_file_synced_tmp_rename, TableFile};
 
@@ -275,8 +274,7 @@ fn replay_page_guard_group(mark: &Path, dir: &Path) -> Result<Option<Vec<PathBuf
         write_restored_page(data, live, *offset, &raw[*at..*at + PAGE as usize], None)?;
     }
     for (_, data, data_path) in &opened {
-        data.durable_sync_data()
-            .map_err(|e| StoreError::io(data_path, e))?;
+        crate::file::sync_file_data(data, || data_path.as_path())?;
     }
     // A created directory entry has to be durable before the mark is gone.
     let mut parents: Vec<&Path> = Vec::new();
@@ -309,8 +307,7 @@ pub fn clear_page_guard_files(path: &Path, files: &[(&File, &Path)]) -> Result<(
     for (data, data_path) in files {
         #[cfg(feature = "write-probe")]
         let probe_n = crate::write_probe::sync_begin(data_path, Some(data));
-        data.durable_sync_data()
-            .map_err(|e| StoreError::io(*data_path, e))?;
+        crate::file::sync_file_data(data, || *data_path)?;
         #[cfg(feature = "write-probe")]
         crate::write_probe::synced(data_path, probe_n);
     }
@@ -493,8 +490,7 @@ pub fn clear_page_guard_rel(
     for (data, data_path) in files {
         #[cfg(feature = "write-probe")]
         let probe_n = crate::write_probe::sync_begin(data_path, Some(data));
-        data.durable_sync_data()
-            .map_err(|e| StoreError::io(*data_path, e))?;
+        crate::file::sync_file_data(data, || *data_path)?;
         #[cfg(feature = "write-probe")]
         crate::write_probe::synced(data_path, probe_n);
     }

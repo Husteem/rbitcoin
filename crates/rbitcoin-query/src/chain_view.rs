@@ -103,19 +103,26 @@ pub fn note_header_io_under_index_lock() {
     }
 }
 
+#[cfg(debug_assertions)]
 thread_local! {
     static HEADER_LOOKUP_N: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Header-store lookups on this thread.
+#[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn header_lookup_count() -> u64 {
     HEADER_LOOKUP_N.with(|c| c.get())
 }
 
-pub fn note_header_lookup() {
+#[cfg(debug_assertions)]
+pub(crate) fn note_header_lookup() {
     HEADER_LOOKUP_N.with(|c| c.set(c.get().saturating_add(1)));
 }
+
+#[cfg(not(debug_assertions))]
+#[inline]
+pub(crate) fn note_header_lookup() {}
 
 /// Published best-chain prefix a confirmed-tx read was built against.
 ///
@@ -730,15 +737,6 @@ impl Query {
                 "invariant: height_by_hash confirmed header missing",
             )),
         }
-    }
-
-    /// Leave `0..=through` indexed and a gap above it (tests).
-    #[cfg(all(debug_assertions, feature = "testutil"))]
-    pub fn leave_height_index_gap_for_test(&self, through: u32) {
-        self.with_height_index(|index| {
-            index.map.retain(|_, height| *height <= through);
-            index.tip = Some(through);
-        });
     }
 
     /// Drop height index (tests / multi-height reorg / offline confirmed rewrite).
