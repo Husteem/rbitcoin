@@ -623,6 +623,7 @@ pub enum GbtRequest<'a> {
 pub fn gbt_request<'a>(ctx: &RpcContext, params: &'a RpcParams) -> Result<GbtRequest<'a>, Value> {
     refuse_unmaintained_template(ctx.blocksonly, &ctx.mempool)?;
     params.reject_unknown(&["template_request"])?;
+    core_arg_types(params, &[("template_request", Some("object"))])?;
     let req = params.get(0, "template_request").and_then(Value::as_object);
     let invalid_mode = || rpc_error(ERR_INVALID_PARAMETER, "Invalid mode");
     let mode = match req.and_then(|o| o.get("mode")) {
@@ -1220,7 +1221,8 @@ pub fn gbt_check_proposal(ctx: &RpcContext, block: &Block) -> Result<(), String>
 pub fn getmininginfo(ctx: &RpcContext) -> Result<Value, Value> {
     let (view, rec, (next, hashps)) = ctx.pinned_chain_read(|view, rec| {
         let next = next_block(ctx, &super::ctx_params(ctx), view.height.0, rec.bits)?;
-        let hashps = network_hash_ps(ctx, 120, i64::from(view.height.0)).unwrap_or(0.0);
+        let at = i32::try_from(view.height.0).unwrap_or(-1);
+        let hashps = network_hash_ps(ctx, 120, at).unwrap_or(0.0);
         Ok((next, hashps))
     })?;
     let tip = view.height;
@@ -1268,13 +1270,12 @@ pub fn getmininginfo(ctx: &RpcContext) -> Result<Value, Value> {
 
 pub fn getnetworkhashps(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["nblocks", "height"])?;
-    let nblocks = params.opt_i64(0, "nblocks")?.unwrap_or(120);
-    let height = match params.get(1, "height") {
-        None | Some(Value::Null) => -1,
-        Some(v) => {
-            json_i64(v).ok_or_else(|| rpc_error(ERR_INVALID_PARAMS, "height must be an integer"))?
-        }
-    };
+    core_arg_types(
+        params,
+        &[("nblocks", Some("number")), ("height", Some("number"))],
+    )?;
+    let nblocks = params.opt_core_int(0, "nblocks")?.unwrap_or(120);
+    let height = params.opt_core_int(1, "height")?.unwrap_or(-1);
     Ok(json!(network_hash_ps(ctx, nblocks, height)?))
 }
 
@@ -1290,33 +1291,31 @@ pub fn work_through(ctx: &RpcContext, height: u32) -> bitcoin::Work {
     super::chain::work_through_height(ctx, Height(height))
 }
 
-pub fn network_hash_ps(ctx: &RpcContext, nblocks: i64, height: i64) -> Result<f64, Value> {
-    let tip = ctx.query.tip_height().map(|h| h.0).unwrap_or(0);
-    if tip == 0 {
-        return Ok(0.0);
+/// Core v32.1 `GetNetworkHashPS`.
+pub fn network_hash_ps(ctx: &RpcContext, nblocks: i32, height: i32) -> Result<f64, Value> {
+    let window = u32::try_from(nblocks).ok().filter(|n| *n != 0);
+    if window.is_none() && nblocks != -1 {
+        return Err(rpc_error(
+            ERR_INVALID_PARAMETER,
+            "Invalid nblocks. Must be a positive number or -1.",
+        ));
     }
-    let end = if height < 0 || (height as u32) > tip {
-        tip
-    } else {
-        height as u32
+    let tip = ctx.query.tip_height().map_or(0, |h| h.0);
+    let end = match u32::try_from(height) {
+        Ok(h) if h <= tip => h,
+        Err(_) if height == -1 => tip,
+        _ => {
+            return Err(rpc_error(
+                ERR_INVALID_PARAMETER,
+                "Block does not exist at specified height",
+            ))
+        }
     };
     if end == 0 {
         return Ok(0.0);
     }
     let interval = ctx.chain.params.difficulty_adjustment_interval();
-    let mut lookup = if nblocks <= 0 {
-        end % interval + 1
-    } else {
-        nblocks as u32
-    };
-    if lookup > end {
-        lookup = end;
-    }
-    // A positive `nblocks` whose low 32 bits are 0 is not a window.
-    if lookup == 0 {
-        return Ok(0.0);
-    }
-    let start = end - lookup;
+    let start = end.saturating_sub(window.unwrap_or(end % interval + 1));
     let mut min_time = u32::MAX;
     let mut max_time = 0u32;
     for h in start..=end {

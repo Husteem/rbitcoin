@@ -2056,8 +2056,9 @@ pub fn buried_deployments(params: &rbitcoin_consensus::ChainParams, at: u32) -> 
 
 pub fn getdeploymentinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["blockhash"])?;
+    core_arg_types(params, &[("blockhash", Some("string"))])?;
     let cp = super::ctx_params(ctx);
-    let block = match params.get(0, "blockhash").and_then(Value::as_str) {
+    let block = match params.opt_str(0, "blockhash")? {
         Some(hex) => stored_block_header(ctx, &parse_hash32_display(hex)?)?,
         None => {
             let h = ctx

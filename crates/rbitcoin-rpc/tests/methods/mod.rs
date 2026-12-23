@@ -8795,8 +8795,6 @@ fn shipped_rpc_reads_cover_fallback_and_reject_arms() {
     );
     let at_zero = rpc_ok(&ctx, "getnetworkhashps", vec![json!(120), json!(0)]);
     assert_eq!(at_zero, json!(0.0), "{at_zero}");
-    let truncated = rpc_ok(&ctx, "getnetworkhashps", vec![json!(4_294_967_296i64)]);
-    assert_eq!(truncated, json!(0.0), "{truncated}");
     let info = rpc_ok0(&ctx, "getblockchaininfo");
     assert_eq!(info["chainwork"].as_str().unwrap().len(), 64, "{info}");
 
@@ -9898,7 +9896,7 @@ fn rpc_surface_neighborhood_units() {
     );
 }
 
-/// Submit-reject needle mapping, `network_hash_ps` height clamping, custom
+/// Submit-reject needle mapping, `network_hash_ps` at the tip, custom
 /// signet local-miner gate, and `submitblock` `RPC_IN_WARMUP` during catch-up.
 #[test]
 fn submit_reject_reason_hashps_signet_gate_and_catch_up_warmup() {
@@ -9919,7 +9917,7 @@ fn submit_reject_reason_hashps_signet_gate_and_catch_up_warmup() {
         assert_eq!(submit_reject_reason(&err), want, "{err:?}");
     }
 
-    // 2. submitblock during catch-up is ERR_IN_WARMUP, then connects; network_hash_ps clamps height.
+    // 2. submitblock during catch-up is ERR_IN_WARMUP, then connects; network_hash_ps height -1 is the tip.
     {
         let (ctx, _dir, hub) = ctx_regtest_hub();
         let tip = hub.tip_header().unwrap();
@@ -9942,14 +9940,11 @@ fn submit_reject_reason_hashps_signet_gate_and_catch_up_warmup() {
         gen_one(&ctx);
         rpc_ok(&ctx, "setmocktime", vec![json!(1_700_000_100)]);
         gen_one(&ctx);
-        let tip = i64::from(ctx.query.tip_height().unwrap().0);
+        let tip = i32::try_from(ctx.query.tip_height().unwrap().0).unwrap();
         let at_tip = network_hash_ps(&ctx, 120, tip).unwrap();
         assert_ne!(at_tip, 0.0);
         assert_eq!(network_hash_ps(&ctx, 120, -1).unwrap(), at_tip);
-        assert_eq!(network_hash_ps(&ctx, 120, -4_294_967_296).unwrap(), at_tip);
-        let one = network_hash_ps(&ctx, 1, tip).unwrap();
-        assert_ne!(one, 0.0);
-        assert_eq!(network_hash_ps(&ctx, 1, tip + 1).unwrap(), one);
+        assert_ne!(network_hash_ps(&ctx, 1, tip).unwrap(), 0.0);
         let empty = ctx_empty();
         assert_eq!(network_hash_ps(&empty.0, 120, -1).unwrap(), 0.0);
     }
