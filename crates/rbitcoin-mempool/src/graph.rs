@@ -867,8 +867,9 @@ impl TxGraph {
         self.assert_removals_indexed(&batch);
     }
 
-    /// Each touched surviving cluster has one index entry, the worst chunk
-    /// a fresh linearization gives, and no removed txid keys an entry.
+    /// Each touched surviving cluster has one index entry, the last chunk
+    /// a fresh linearization gives (see [`Self::index_cluster_of`]), and no
+    /// removed txid keys an entry.
     #[cfg(debug_assertions)]
     fn assert_removals_indexed(&self, batch: &RemovalBatch) {
         for t in &batch.removed {
@@ -885,11 +886,9 @@ impl TxGraph {
             let Some(rep) = self.component_rep(*n, &mut seen) else {
                 continue;
             };
-            let worst = self.cluster_of(&rep).and_then(|c| {
-                c.chunks
-                    .into_iter()
-                    .min_by_key(|ch| ch.fee_rate_sat_per_kvb())
-            });
+            let worst = self
+                .cluster_of(&rep)
+                .and_then(|c| c.chunks.into_iter().last());
             let indexed = self
                 .worst_rep_rate
                 .get(&rep)
