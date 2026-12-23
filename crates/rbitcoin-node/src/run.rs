@@ -838,6 +838,11 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     .map_err(|e| NodeError::Config(format!("mempool open join: {e}")))?
     .map_err(NodeError::Config)?;
     node.peers.attach_mempool(&mempool);
+    // Before inbound opens at `publish_local_endpoints`, so no session is
+    // stamped on the wall clock.
+    if let Some(t) = config.mock_time {
+        node.peers.set_mock_clocks(&mempool, t.max(0) as u64);
+    }
     status.attach_mempool(&mempool);
     // Proxy and onion are how the one trusted peer is reached. This node's
     // own txs stay on that session. Isolated broadcast dials other nodes.

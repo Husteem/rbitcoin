@@ -548,8 +548,7 @@ pub fn setmocktime(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value>
     miner
         .set_mock_time(ts)
         .map_err(|e| rpc_error(ERR_MISC, e))?;
-    ctx.peers.set_mock_now(ts as u64);
-    ctx.mempool.note_mock_now(ts as u64);
+    ctx.peers.set_mock_clocks(&ctx.mempool, ts as u64);
     Ok(Value::Null)
 }
 

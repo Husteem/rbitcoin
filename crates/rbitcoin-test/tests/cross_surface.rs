@@ -3838,6 +3838,14 @@ async fn start_i2p_ready_and_exit(mut cfg: NodeConfig) {
     let node = spawn_run_p2p(cfg);
     wait_listeners(&[rpc, health]).await;
     native_i2p_readiness(rpc, true).await;
+    wait_following(health).await;
+    stop_run_p2p(rpc, node).await;
+}
+
+/// Startup enters `following` once catch-up has returned, and after the
+/// wallet I2P `STREAM FORWARD`s. The wallet listeners publish before them,
+/// and `stop` cancels a pending one.
+async fn wait_following(health: SocketAddr) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let (_, body) = http_get(health, "/progress").await;
@@ -3849,8 +3857,7 @@ async fn start_i2p_ready_and_exit(mut cfg: NodeConfig) {
         }
     })
     .await
-    .expect("wallet overlay startup completes before stopping the node");
-    stop_run_p2p(rpc, node).await;
+    .expect("startup reaches tip follow");
 }
 
 async fn native_i2p_peer(
@@ -3948,6 +3955,67 @@ fn assert_ibd_i2p_endpoint(row: &Value, remote: rbitcoin_net::NetAddr, own: rbit
     assert_eq!(row["inbound"], false, "{row}");
     assert_eq!(row["connection_type"], "outbound-full-relay", "{row}");
     assert_eq!(row["permissions"], json!([]), "{row}");
+}
+
+/// `mock_time` at start sets the peer and mempool clocks as `setmocktime`
+/// does. Before any `setmocktime`, a session opened at startup is stamped
+/// with the mocked second, and so is a tx the mempool accepts.
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_mock_time_sets_peer_and_mempool_clocks() {
+    use rbitcoin_net::peer::V2PlainSession;
+
+    let td = TestDatadir::new().unwrap();
+    rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
+    let coinbase = {
+        let (q, blocks) =
+            rbitcoin_test::open_empty_regtest_snap(td.store_path(), rbitcoin_test::EmptySnap::H101);
+        q.flush().unwrap();
+        blocks[1].txdata[0].compute_txid()
+    };
+    let mocked = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 30 * 24 * 60 * 60;
+    let (rpc, health) = (ephemeral_addr(), ephemeral_addr());
+    let mut cfg = rbitcoin_test::node::regtest_node_cfg(&td.path());
+    cfg.mock_time = Some(i64::try_from(mocked).unwrap());
+    cfg.rpc.listen = Some(rpc);
+    cfg.listen.health = Some(health);
+    cfg.max_run_secs = Some(60);
+    let node = spawn_run_p2p(cfg);
+    let p2p = published_listener(&td.path(), "p2p").await;
+    let session = V2PlainSession::outbound_regtest(
+        TcpStream::connect(p2p).await.unwrap(),
+        "/startup-mock-time/",
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    wait_listeners(&[rpc, health]).await;
+    let peers = jsonrpc(rpc, "getpeerinfo", json!([])).await;
+    drop(session);
+
+    wait_following(health).await;
+    let spend = acs_spend(
+        coinbase,
+        50_0000_0000,
+        10_000,
+        rbitcoin_consensus::testutil::op_true_script(),
+    );
+    let sent = jsonrpc(rpc, "sendrawtransaction", json!([encode_tx(&spend)])).await;
+    assert_eq!(sent["result"], spend.compute_txid().to_string(), "{sent}");
+    let entry = jsonrpc(rpc, "getmempoolentry", json!([sent["result"]])).await;
+    stop_run_p2p(rpc, node).await;
+
+    let conntimes: Vec<_> = peers["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{peers}"))
+        .iter()
+        .map(|row| row["conntime"].as_u64())
+        .collect();
+    assert_eq!(conntimes, vec![Some(mocked)], "{peers}");
+    assert_eq!(entry["result"]["time"].as_u64(), Some(mocked), "{entry}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4458,13 +4526,13 @@ async fn native_i2p_rpc_precedes_capped_dials_and_durable_tip_restart() {
                 .arg("--electrum-listen")
                 .arg(electrum.to_string());
             let node = JourneyNode::spawn(first_start);
-            wait_listeners(&[rpc]).await;
+            // RPC opens before catch-up against the dead peer returns. A
+            // block mined then either meets the catch-up lease or leaves a
+            // non-genesis tip that skips tip mode. Electrum opens after.
+            wait_listeners(&[rpc, electrum]).await;
             let generated = jsonrpc(rpc, "generatetodescriptor", json!([1, "raw(51)"])).await;
             assert!(generated["error"].is_null(), "{generated}");
-            // Wallet publication waits for the durable SH gate, while RPC
-            // is intentionally available before materialization finishes.
             let indexed = tokio::time::timeout(Duration::from_secs(15), async {
-                wait_listeners(&[electrum]).await;
                 loop {
                     let indexes = jsonrpc(rpc, "getindexinfo", json!(["scripthashindex"])).await;
                     let index = &indexes["result"]["scripthashindex"];
@@ -5451,7 +5519,8 @@ async fn tor_control_onion_lifecycle() {
     // Password auth. Each service gets a fresh onion key, saved 0600 under
     // the datadir, and an I2P destination; getnetworkinfo lists them all.
     rbitcoin_test::jsonrpc::write_rpc_token(&dir);
-    let (p2p, electrum, esplora, rpc) = (
+    let (p2p, electrum, esplora, rpc, health) = (
+        ephemeral_addr(),
         ephemeral_addr(),
         ephemeral_addr(),
         ephemeral_addr(),
@@ -5475,10 +5544,12 @@ async fn tor_control_onion_lifecycle() {
     let mut cfg = services_cfg();
     cfg.tor.password = Some(TOR_PASSWORD.into());
     cfg.rpc.listen = Some(rpc);
+    cfg.listen.health = Some(health);
     cfg.max_run_secs = Some(60);
     let node = spawn_run_p2p(cfg);
-    wait_listeners(&[electrum, esplora, rpc]).await;
+    wait_listeners(&[electrum, esplora, rpc, health]).await;
     native_i2p_readiness(rpc, true).await;
+    wait_following(health).await;
     let info = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let info = jsonrpc(rpc, "getnetworkinfo", json!([])).await;

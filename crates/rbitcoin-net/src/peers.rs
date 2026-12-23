@@ -4032,6 +4032,13 @@ impl PeerHub {
             .send_modify(|n| *n = n.wrapping_add(1));
     }
 
+    /// The node clocks `setmocktime` sets besides `ChainHub::clock`: this
+    /// hub's and `mempool`'s. Startup `mock_time` sets the same ones.
+    pub fn set_mock_clocks(&self, mempool: &crate::tx_relay::MempoolHub, ts: u64) {
+        self.set_mock_now(ts);
+        mempool.note_mock_now(ts);
+    }
+
     pub(crate) fn subscribe_session_heartbeat(&self) -> watch::Receiver<u64> {
         self.session_heartbeat.subscribe()
     }
