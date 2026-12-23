@@ -1070,8 +1070,9 @@ fn replacement_and_cooldown_fallback_require_a_free_netgroup() {
     );
 }
 
-/// Eight I2P dials in flight hold back more I2P picks, never a wave. One with
-/// nothing to dial beside them is not a round, and a cooling address is
+/// Eight I2P dials in flight hold back more I2P picks, never a wave. Fewer hold
+/// back nothing: a full wave still offers I2P a place. A wave with nothing to
+/// dial beside them is not a round, and a cooling address is
 /// retried once nothing else is left. The runtime never runs, so no dial ends.
 #[test]
 fn carried_i2p_dials_do_not_hold_back_other_networks() {
@@ -1079,13 +1080,27 @@ fn carried_i2p_dials_do_not_hold_back_other_networks() {
         .build()
         .unwrap();
     let _rt = rt.enter();
+    let i2p = |n: u8| rbitcoin_net::NetAddr::I2p {
+        dest: [n; 32],
+        port: 0,
+    };
+    let mut mixed = AddrMan::new();
+    mixed.set_i2p_reachable(true);
+    mixed.add_addr(i2p(1));
+    let mut dials = dials_to(&[], None);
+    dials.start_wave(&mixed, 2, HashSet::new(), &[], &[], Some(0));
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(dials.settle());
+    for a in [routable(45, 1, 1), routable(45, 2, 1), i2p(2)] {
+        mixed.add_addr(a);
+    }
+    let beside = dials.start_wave(&mixed, 2, HashSet::new(), &[], &[], Some(0));
+    assert_eq!(beside, vec![routable(45, 1, 1), i2p(2)]);
+
     let mut book = AddrMan::new();
     book.set_i2p_reachable(true);
     for n in 1..=9 {
-        book.add_addr(rbitcoin_net::NetAddr::I2p {
-            dest: [n; 32],
-            port: 0,
-        });
+        book.add_addr(i2p(n));
     }
     let mut dials = dials_to(&[], None);
     let first = dials.start_wave(&book, 8, HashSet::new(), &[], &[], Some(0));

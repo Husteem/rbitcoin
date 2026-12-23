@@ -334,8 +334,6 @@ impl Dials {
             return Vec::new();
         }
         already.extend(self.withheld(book));
-        let mut represented = represented.to_vec();
-        represented.extend(self.pending.values().copied());
 
         let mut candidates: Vec<NetAddr> = self
             .env
@@ -377,7 +375,7 @@ impl Dials {
             count - candidates.len(),
             &book_ex,
             &taken,
-            &represented,
+            represented,
         ));
         for &addr in &candidates {
             if already.insert(addr) {
