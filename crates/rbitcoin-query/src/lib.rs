@@ -772,9 +772,8 @@ pub struct Query {
     /// Durable scripthash posting-list loads. Debug builds only.
     #[cfg(debug_assertions)]
     pub sh_posting_loads: AtomicU64,
-    /// Most outputs one scripthash create decode held at once: the join
-    /// expansion ([`Self::expand_create_fks_wave`]) and the body decode of a
-    /// newest-first page. Debug builds only.
+    /// Most outputs one scripthash create decode held at once
+    /// ([`Self::expand_create_fks_wave`]). Debug builds only.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub sh_decode_wave_peak: AtomicU64,
@@ -805,9 +804,6 @@ pub struct Query {
     /// tests wait on it.
     #[cfg(debug_assertions)]
     pub heavy_turn_refusals: AtomicU64,
-    /// Unpaged SH join overlap by kind. Tests only.
-    #[cfg(debug_assertions)]
-    pub sh_join_probe: crate::scripthash::ShJoinProbe,
     /// Packed `tx.body` bytes read by [`Self::load_thin_tweaks`]. Debug builds only.
     #[cfg(debug_assertions)]
     pub thin_tweak_body_bytes: AtomicU64,
@@ -1239,8 +1235,6 @@ impl Query {
             heavy_sh_join: Arc::new(tokio::sync::Semaphore::new(1)),
             #[cfg(debug_assertions)]
             heavy_turn_refusals: AtomicU64::new(0),
-            #[cfg(debug_assertions)]
-            sh_join_probe: crate::scripthash::ShJoinProbe::default(),
             #[cfg(debug_assertions)]
             thin_tweak_body_bytes: AtomicU64::new(0),
             head_drain_fk: AtomicU64::new(head_drained),

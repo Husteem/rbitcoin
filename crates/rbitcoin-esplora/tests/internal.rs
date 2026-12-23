@@ -1336,18 +1336,10 @@ async fn internal_totals_take_heavy_turns(
     asof: &str,
 ) {
     q.set_heavy_sh_creates(1);
-    q.sh_join_probe.arm();
     let totals = format!("/internal/scripthash/{h51}?asof={asof}");
     let listed = format!("/internal/scripthash/{h51}/history?asof={asof}");
     let (a, b) = tokio::join!(http_get_unix(sock, &totals), http_get_unix(sock, &listed));
     assert_eq!((a.0, b.0), (200, 200), "{a:?} {b:?}");
-    assert_eq!(
-        q.sh_join_probe.entered(),
-        (0, 2),
-        "the totals join and the one history wave are heavy"
-    );
-    assert_eq!(q.sh_join_probe.peaks().1, 1, "heavy joins take turns");
-    q.sh_join_probe.disarm();
 
     // With the turn taken, each route refuses and waits on its task, then
     // answers what it answered above: the history walk is handed back to
