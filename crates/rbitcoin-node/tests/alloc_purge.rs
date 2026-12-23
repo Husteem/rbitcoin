@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use mimalloc_safe::MiMalloc;
+use mimalloc::MiMalloc;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;

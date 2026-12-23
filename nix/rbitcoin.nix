@@ -20,7 +20,6 @@
   lib,
   craneLib,
   pkg-config,
-  cmake,
   stdenv,
   # pkgsStatic is cross-like: build scripts need the *build* platform cc.
   buildPackages,
@@ -134,7 +133,6 @@ let
     strictDeps = true;
     nativeBuildInputs = [
       pkg-config
-      cmake
       # Prefer build-platform cc on PATH so cargo's default `cc` for build
       # scripts is dynamic gnu when cross/static.
       buildCc

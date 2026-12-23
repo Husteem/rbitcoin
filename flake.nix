@@ -114,7 +114,6 @@
               cargo-llvm-cov
               ast-grep
               pkg-config
-              cmake
             ];
             RUST_BACKTRACE = "1";
             # Dev shell still denies warnings; release package uses its own RUSTFLAGS.
@@ -144,7 +143,6 @@
               llvmPackages.bintools
               llvmPackages_23.llvm
               pkg-config
-              cmake
               python3
               tor
               i2pd
