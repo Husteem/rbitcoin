@@ -679,8 +679,8 @@ pub struct PreparedAdmit {
     /// puts an already-admitted conflict back, so it keeps its own time.
     pub keep_accept_secs: Option<u64>,
     /// Set when a failed replacement puts an already-admitted conflict back.
-    /// The weight trim after its insert spares it when it is the worst chunk
-    /// alone, so a conflict removed for a replacement that did not stay is
+    /// The weight trim after its insert spares it when its chunk is the
+    /// worst, so a conflict removed for a replacement that did not stay is
     /// not lost to admissions that ran while it was out (#1923). A new
     /// admit leaves this off and is trimmed unprotected, as in Core.
     pub restoring: bool,
@@ -2268,7 +2268,7 @@ impl ActiveMempool {
 
         // Core `TrimToSize` does not spare the new tx: when it is the worst
         // chunk, it goes and the admit fails as `mempool full` (#1923).
-        // Two are spared when they are the worst chunk alone: a restored
+        // Two are spared when their chunk is the worst: a restored
         // conflict (see `PreparedAdmit::restoring`), and a replacement. Its
         // conflicts are already unlinked and their deaths synced, so refusing
         // it here would leave them to a restore after the lock is released,
@@ -2835,7 +2835,7 @@ impl ActiveMempool {
     }
 
     /// [`Self::evict_to_budget`], sparing `spare` (see
-    /// `PreparedAdmit::restoring`). When it is the worst chunk alone, the
+    /// `PreparedAdmit::restoring`). When its chunk is the worst chunk, the
     /// next worst chunk goes instead, so a spared insert does not stop the
     /// trim with the pool over its cap. That includes an earlier chunk of
     /// its own cluster (see [`Self::spared_cluster_victim`]). Only when no
@@ -2844,7 +2844,7 @@ impl ActiveMempool {
         let Some(spare) = spare else {
             return self.evict_to_budget();
         };
-        let spared = |ch: &Chunk| ch.txids.as_slice() == std::slice::from_ref(&spare);
+        let spared = |ch: &Chunk| ch.txids.contains(&spare);
         let mut gone = Vec::new();
         while self.graph.total_weight() > self.max_weight {
             let other = self
@@ -2967,14 +2967,14 @@ impl ActiveMempool {
         false
     }
 
-    /// When `spared` is its cluster's tail chunk alone, the index holds only
+    /// When `spared` is in its cluster's tail chunk, the index holds only
     /// that tail, so the cluster's earlier chunks (the other child of a fork)
     /// are never offered. Return the worst of them that holds no ancestor of
     /// `spared`, so evicting its tree leaves `spared` in, keyed like
     /// [`TxGraph::worst_chunks`] to compare with the other clusters' tails.
     fn spared_cluster_victim(&self, spared: &Txid) -> Option<((u64, Txid), Chunk)> {
         let c = self.graph.cluster_of(spared)?;
-        if c.chunks.last()?.txids.as_slice() != std::slice::from_ref(spared) {
+        if !c.chunks.last()?.txids.contains(spared) {
             return None;
         }
         let rep = *c.members.iter().next()?;
