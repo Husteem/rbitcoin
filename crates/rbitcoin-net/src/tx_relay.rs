@@ -4978,7 +4978,7 @@ impl MempoolHub {
             return;
         }
         let mut deltas = self.fee_deltas.lock().unwrap();
-        if deltas.is_empty() {
+        if deltas.is_empty() || !txids.iter().any(|tid| deltas.contains_key(tid)) {
             return;
         }
         let map = Arc::make_mut(&mut *deltas);

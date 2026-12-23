@@ -2406,6 +2406,37 @@ impl ActiveMempool {
         Ok(())
     }
 
+    /// Re-run the prepare-time fee and dust floors when the final priority
+    /// snapshot gives the incoming transaction a different delta.
+    fn recheck_modified_fee_delta(
+        &self,
+        tx: &Transaction,
+        prep: &PreparedAdmit,
+        fee_sat: u64,
+        fee_delta: i64,
+        admit_fee: u64,
+        weight: u64,
+    ) -> Result<(), AcceptError> {
+        if fee_delta == prep.fee_delta {
+            return Ok(());
+        }
+        if let PolicyResult::NonStandard(s) =
+            policy::check_libre_fees_at(tx, fee_sat, fee_delta, prep.weight, 0)
+        {
+            return Err(AcceptError::Policy(s));
+        }
+        let floor = self.mempool_min_fee_sat_kvb();
+        let min_relay = prep.min_relay.unwrap_or(floor);
+        if !policy::meets_min_relay_fee_at(admit_fee, weight, min_relay) {
+            return Err(AcceptError::Policy(if floor > self.min_relay_sat_kvb {
+                "mempool min fee"
+            } else {
+                "min relay fee"
+            }));
+        }
+        Ok(())
+    }
+
     /// Returns (conflict set, fee, modified fee, sigop-adjusted weight).
     #[doc(hidden)]
     pub fn plan_after_script(
@@ -2435,22 +2466,7 @@ impl ActiveMempool {
             sigops_adjusted_weight(prep.weight, prep.sigop_cost, self.graph.bytes_per_sigop());
         let fee_delta = prep.incoming_delta.resolve(txid, deltas);
         let admit_fee = policy::modified_fee_sat(fee_sat, fee_delta);
-        if fee_delta != prep.fee_delta {
-            if let PolicyResult::NonStandard(s) =
-                policy::check_libre_fees_at(tx, fee_sat, fee_delta, prep.weight, 0)
-            {
-                return Err(AcceptError::Policy(s));
-            }
-            let floor = self.mempool_min_fee_sat_kvb();
-            let min_relay = prep.min_relay.unwrap_or(floor);
-            if !policy::meets_min_relay_fee_at(admit_fee, weight, min_relay) {
-                return Err(AcceptError::Policy(if floor > self.min_relay_sat_kvb {
-                    "mempool min fee"
-                } else {
-                    "min relay fee"
-                }));
-            }
-        }
+        self.recheck_modified_fee_delta(tx, prep, fee_sat, fee_delta, admit_fee, weight)?;
         let sibling = match self.check_truc(tx, weight.div_ceil(4), &scan, tested)? {
             Some(s)
                 if match prep.sibling_eviction {
