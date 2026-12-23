@@ -828,26 +828,13 @@ async fn pin_esplora_script_classes(esplora_addr: SocketAddr, txid: &str) {
     let (st, body) = http_get(esplora_addr, &format!("/tx/{txid}")).await;
     assert_eq!(st, 200, "script-class tx: {body}");
     let txj: Value = serde_json::from_str(&body).unwrap();
-    let types: Vec<&str> = txj["vout"]
-        .as_array()
-        .expect("vout")
-        .iter()
-        .map(|o| o["scriptpubkey_type"].as_str().expect("scriptpubkey_type"))
-        .collect();
-    assert_eq!(
-        types,
-        [
-            "p2pkh",
-            "p2sh",
-            "v0_p2wpkh",
-            "v0_p2wsh",
-            "v1_p2tr",
-            "p2pk",
-            "multisig",
-            "unknown",
-            "op_return",
-        ]
-    );
+    let vout = txj["vout"].as_array().expect("vout");
+    let classes = script_classes();
+    assert_eq!(vout.len(), classes.len(), "script-class tx: {body}");
+    for (o, (script, ty)) in vout.iter().zip(&classes) {
+        assert_eq!(o["scriptpubkey"], json!(script), "script-class tx");
+        assert_eq!(o["scriptpubkey_type"], *ty, "script-class tx: {script}");
+    }
     assert!(
         txj["vout"][7].get("scriptpubkey_address").is_none(),
         "OP_TRUE has no address: {}",
@@ -1018,79 +1005,59 @@ fn acs_spend_outputs(prev: Txid, output: Vec<TxOut>) -> Transaction {
     )
 }
 
-/// One anyone-can-spend parent, one vout per Esplora script class.
-/// Output order is the `scriptpubkey_type` list the journey asserts.
+/// Scripts and the `scriptpubkey_type` Esplora gives them. `multisig` is what
+/// Bitcoin Core's `decodescript` calls `multisig`, not every script that ends
+/// in the `OP_CHECKMULTISIG` byte.
+fn script_classes() -> Vec<(String, &'static str)> {
+    const G_X: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    const G_Y: &str = "483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8";
+    let key = format!("2102{G_X}");
+    let keys = |n: usize| key.repeat(n);
+    let fill = |n: usize| "ab".repeat(n);
+    vec![
+        (format!("76a914{}88ac", fill(20)), "p2pkh"),
+        (format!("a914{}87", fill(20)), "p2sh"),
+        (format!("0014{}", fill(20)), "v0_p2wpkh"),
+        (format!("0020{}", fill(32)), "v0_p2wsh"),
+        (format!("5120{G_X}"), "v1_p2tr"),
+        (format!("{key}ac"), "p2pk"),
+        (format!("51{key}51ae"), "multisig"),
+        ("51".into(), "unknown"),
+        // witness programs whose last byte is OP_CHECKMULTISIG or OP_CHECKMULTISIGVERIFY
+        (
+            "5220f836a54a7f13fa58d6d8105dd47710dfa9a96f2f79ec0c2e421acad937878fae".into(),
+            "unknown",
+        ),
+        (format!("5220{}af", fill(31)), "unknown"),
+        (format!("6020{}ae", fill(31)), "unknown"),
+        // multisig: PUSHDATA1 key, hybrid key, then up to Core's 20 keys
+        (format!("52{}53ae", keys(3)), "multisig"),
+        (format!("514c{key}51ae"), "multisig"),
+        (format!("514106{G_X}{G_Y}51ae"), "multisig"),
+        (format!("51{}0114ae", keys(20)), "multisig"),
+        (format!("0111{}0111ae", keys(17)), "multisig"),
+        (format!("51{}0115ae", keys(21)), "unknown"),
+        // no key, a one-byte key, no key count, a non-minimal key count
+        ("5151ae".into(), "unknown"),
+        ("5101ab51ae".into(), "unknown"),
+        (format!("51{key}aeae"), "unknown"),
+        (format!("51{key}0101ae"), "unknown"),
+        // OP_CHECKMULTISIGVERIFY
+        (format!("51{key}51af"), "unknown"),
+        ("6a026869".into(), "op_return"),
+    ]
+}
+
 fn script_class_outputs(input_sat: u64) -> Vec<TxOut> {
-    const G_COMPRESSED: [u8; 33] = [
-        0x02, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87,
-        0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b, 0x16,
-        0xf8, 0x17, 0x98,
-    ];
-    const G_XONLY: [u8; 32] = [
-        0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87, 0x0b,
-        0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b, 0x16, 0xf8,
-        0x17, 0x98,
-    ];
-    let p2pkh = {
-        let mut v = vec![0x76, 0xa9, 0x14];
-        v.extend_from_slice(&[0x11; 20]);
-        v.extend_from_slice(&[0x88, 0xac]);
-        v
-    };
-    let p2sh = {
-        let mut v = vec![0xa9, 0x14];
-        v.extend_from_slice(&[0x33; 20]);
-        v.push(0x87);
-        v
-    };
-    let p2wpkh = {
-        let mut v = vec![0x00, 0x14];
-        v.extend_from_slice(&[0x22; 20]);
-        v
-    };
-    let p2wsh = {
-        let mut v = vec![0x00, 0x20];
-        v.extend_from_slice(&[0xab; 32]);
-        v
-    };
-    let p2tr = {
-        let mut v = vec![0x51, 0x20];
-        v.extend_from_slice(&G_XONLY);
-        v
-    };
-    let p2pk = {
-        let mut v = vec![0x21];
-        v.extend_from_slice(&G_COMPRESSED);
-        v.push(0xac);
-        v
-    };
-    let multisig = {
-        let mut v = vec![0x51, 0x21];
-        v.extend_from_slice(&G_COMPRESSED);
-        v.extend_from_slice(&[0x51, 0xae]);
-        v
-    };
-    let scripts = [
-        p2pkh,
-        p2sh,
-        p2wpkh,
-        p2wsh,
-        p2tr,
-        p2pk,
-        multisig,
-        vec![0x51],
-        vec![0x6a, 0x02, b'h', b'i'],
-    ];
+    let classes = script_classes();
     let fee = 10_000u64;
-    let n = scripts.len();
-    let each = (input_sat - fee) / (n as u64 - 1);
-    scripts
-        .into_iter()
-        .enumerate()
-        .map(|(i, raw)| {
+    let each = (input_sat - fee) / (classes.len() as u64 - 1);
+    classes
+        .iter()
+        .map(|(script, ty)| {
             rbitcoin_consensus::testutil::tx_out(
-                if i + 1 == n { 0 } else { each },
-                ScriptBuf::from_bytes(raw),
+                if *ty == "op_return" { 0 } else { each },
+                ScriptBuf::from_bytes(rbitcoin_primitives::hex_decode(script).unwrap()),
             )
         })
         .collect()
