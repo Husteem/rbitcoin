@@ -1062,6 +1062,38 @@ pub(crate) fn header_read_failed_height(height: u32) -> bool {
     HEADER_READ_FAIL_HEIGHT.with(|slot| slot.get() == height)
 }
 
+/// A fetched body that does not match Class A in a `getblockfrompeer`
+/// restore.
+const RESTORE_MISMATCH: StoreError = StoreError::Rejected("seqsigwit restore: body mismatch");
+
+/// One fetched input for a seqsigwit restore, checked against its stamped
+/// edge: a coinbase input has no parent, any other spends the edge's parent
+/// and vout.
+fn restore_input(inp: &TxIn, e: &rbitcoin_store::InputEdge) -> Result<InputRecord, QueryError> {
+    let sequence = inp.sequence.to_consensus_u32();
+    let script_sig = inp.script_sig.to_bytes();
+    let witness = inp.witness.to_vec();
+    if inp.previous_output.is_null() {
+        if !e.parent.is_null() {
+            return Err(RESTORE_MISMATCH);
+        }
+        return Ok(InputRecord::coinbase(sequence, script_sig, witness));
+    }
+    if e.parent.is_null() || e.vout != inp.previous_output.vout {
+        return Err(RESTORE_MISMATCH);
+    }
+    Ok(InputRecord {
+        prev_txid: inp.previous_output.txid.to_byte_array(),
+        parent: rbitcoin_store::InputParent::Prevout {
+            create_fk: e.parent,
+            vout: e.vout,
+        },
+        sequence,
+        script_sig,
+        witness,
+    })
+}
+
 fn seqsigwit_material_eq(left: &[InputRecord], right: &[InputRecord]) -> bool {
     left.len() == right.len()
         && left.iter().zip(right).all(|(a, b)| {
@@ -2405,7 +2437,6 @@ impl Query {
     /// [`Self::request_seqsigwit_restore`].
     #[doc(hidden)]
     pub fn restore_seqsigwit_height(&self, height: u32, block: &Block) -> Result<(), QueryError> {
-        const MISMATCH: StoreError = StoreError::Rejected("seqsigwit restore: body mismatch");
         if !self.prune_seqsigwit() || self.pruneheight().is_none_or(|ph| height > ph.0) {
             return Err(StoreError::Rejected(
                 "seqsigwit restore: height is not below the keep window",
@@ -2413,7 +2444,7 @@ impl Query {
         }
         let (first, n_tx, hash) = self.block_span_at(height)?;
         if block.block_hash().to_byte_array() != hash {
-            return Err(MISMATCH);
+            return Err(RESTORE_MISMATCH);
         }
         if self.pins_lock().hash_of(height) == Some(hash) {
             return Ok(());
@@ -2422,62 +2453,13 @@ impl Query {
             || !block.check_witness_commitment()
             || block.txdata.len() != n_tx as usize
         {
-            return Err(MISMATCH);
+            return Err(RESTORE_MISMATCH);
         }
         let first = first.get().ok_or(StoreError::InvalidFk)?;
         let mut rows: Vec<(Fk, Vec<InputRecord>)> = Vec::with_capacity(block.txdata.len());
         for (i, tx) in block.txdata.iter().enumerate() {
             let fk = Fk::new(first + i as u64).ok_or(StoreError::InvalidFk)?;
-            let rec = self.get_tx(fk)?;
-            if rec.txid != tx.compute_txid().to_byte_array()
-                || rec.input_count as usize != tx.input.len()
-                || rec.output_count as usize != tx.output.len()
-            {
-                return Err(MISMATCH);
-            }
-            let vouts: Vec<u32> = (0..rec.output_count).collect();
-            let outs = self.store.get_tx_outputs_at(fk, &vouts)?;
-            if outs.len() != tx.output.len()
-                || outs.iter().zip(&tx.output).any(|((_, o), w)| {
-                    o.value != w.value.to_sat() || o.script != w.script_pubkey.as_bytes()
-                })
-            {
-                return Err(MISMATCH);
-            }
-            let edges = self
-                .store
-                .input_edges(fk)?
-                .ok_or(StoreError::Corrupt("seqsigwit restore: unstamped inputs"))?;
-            if edges.len() != tx.input.len() {
-                return Err(MISMATCH);
-            }
-            let mut ins = Vec::with_capacity(tx.input.len());
-            for (inp, e) in tx.input.iter().zip(&edges) {
-                let sequence = inp.sequence.to_consensus_u32();
-                let script_sig = inp.script_sig.to_bytes();
-                let witness = inp.witness.to_vec();
-                if inp.previous_output.is_null() {
-                    if !e.parent.is_null() {
-                        return Err(MISMATCH);
-                    }
-                    ins.push(InputRecord::coinbase(sequence, script_sig, witness));
-                    continue;
-                }
-                if e.parent.is_null() || e.vout != inp.previous_output.vout {
-                    return Err(MISMATCH);
-                }
-                ins.push(InputRecord {
-                    prev_txid: inp.previous_output.txid.to_byte_array(),
-                    parent: rbitcoin_store::InputParent::Prevout {
-                        create_fk: e.parent,
-                        vout: e.vout,
-                    },
-                    sequence,
-                    script_sig,
-                    witness,
-                });
-            }
-            rows.push((fk, ins));
+            rows.push((fk, self.restore_tx_inputs(fk, tx)?));
         }
         let refs: Vec<(Fk, &[InputRecord])> =
             rows.iter().map(|(fk, ins)| (*fk, ins.as_slice())).collect();
@@ -2486,6 +2468,40 @@ impl Query {
         self.write_retained_file(Height(height), hash, &refs)?;
         self.sync_spill_dir()?;
         self.publish_seqsigwit_pin(height, hash)
+    }
+
+    /// One fetched transaction for [`Self::restore_seqsigwit_height`]: its
+    /// txid, input and output counts, and outputs must match row `fk`. Its
+    /// inputs, with their scriptSig and witness, are returned for the keep
+    /// file.
+    fn restore_tx_inputs(&self, fk: Fk, tx: &Transaction) -> Result<Vec<InputRecord>, QueryError> {
+        let rec = self.get_tx(fk)?;
+        if rec.txid != tx.compute_txid().to_byte_array()
+            || rec.input_count as usize != tx.input.len()
+            || rec.output_count as usize != tx.output.len()
+        {
+            return Err(RESTORE_MISMATCH);
+        }
+        let vouts: Vec<u32> = (0..rec.output_count).collect();
+        let outs = self.store.get_tx_outputs_at(fk, &vouts)?;
+        let same_out = |((_, o), w): (&(u32, rbitcoin_store::OutputRecord), &TxOut)| {
+            o.value == w.value.to_sat() && o.script == w.script_pubkey.as_bytes()
+        };
+        if outs.len() != tx.output.len() || !outs.iter().zip(&tx.output).all(same_out) {
+            return Err(RESTORE_MISMATCH);
+        }
+        let edges = self
+            .store
+            .input_edges(fk)?
+            .ok_or(StoreError::Corrupt("seqsigwit restore: unstamped inputs"))?;
+        if edges.len() != tx.input.len() {
+            return Err(RESTORE_MISMATCH);
+        }
+        tx.input
+            .iter()
+            .zip(&edges)
+            .map(|(inp, e)| restore_input(inp, e))
+            .collect()
     }
 
     /// The header `hash` has a Class A body: on the active chain or archived.
