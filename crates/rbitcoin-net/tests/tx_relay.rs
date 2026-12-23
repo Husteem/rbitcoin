@@ -8811,6 +8811,36 @@ fn expiry_tick_writes_a_due_orphan_eviction_summary_once() {
     assert_eq!(info(&again), Vec::<String>::new());
 }
 
+/// Electrum protocol 1.6 orders a script's mempool rows by `(-height, tx_hash)`
+/// with the txid as displayed: every tx whose inputs are all confirmed comes
+/// before every tx with an unconfirmed input. Clients recompute the status
+/// from that order.
+#[test]
+fn scripthash_mempool_rows_follow_the_electrum_order() {
+    use rbitcoin_store::script_hash;
+    let (_store, _mp, _q, cbs, hub) = pad_relay_hub(8);
+    let spk = op_true_script();
+    let mut want: Vec<(i64, String)> = Vec::new();
+    for (i, cb) in cbs.iter().take(4).enumerate() {
+        let parent = spend_true(*cb, 2_000 + i as u64, spk.clone());
+        let child = tx_v2(
+            vec![tx_in_rbf(parent.compute_txid(), 0)],
+            vec![tx_out(parent.output[0].value.to_sat() - 2_000, spk.clone())],
+        );
+        hub.admit(&parent).expect("parent");
+        hub.admit(&child).expect("child");
+        want.push((0, parent.compute_txid().to_string()));
+        want.push((-1, child.compute_txid().to_string()));
+    }
+    want.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let got: Vec<(i64, String)> = hub
+        .scripthash_mempool(&script_hash(spk.as_bytes()))
+        .iter()
+        .map(|r| (r.height, Txid::from_byte_array(r.txid).to_string()))
+        .collect();
+    assert_eq!(got, want);
+}
+
 /// The mempool scripthash index follows mempool/electrs run without
 /// `--index-unspendables` (`src/new_index/mempool.rs:563` at `e55bd2a4`,
 /// `is_spendable`): an output whose script starts with an opcode of class
