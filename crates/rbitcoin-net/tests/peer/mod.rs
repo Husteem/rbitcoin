@@ -14818,17 +14818,22 @@ async fn operator_block_fetch_back_to_a_session_with_a_stale_moved_entry() {
     let _ = std::fs::remove_dir_all(dir.path());
 }
 
-/// `getblockfrompeer` restore: a pruned best-chain body that arrives for a
-/// reserved restore is not accepted again. Its witness is checked against
-/// Class A and kept, and the height is pinned. The same body with no
-/// reservation is only a duplicate.
+/// `getblockfrompeer` restore: the heartbeat asks for a pruned best-chain
+/// body although we have it, when the restore is reserved on that session.
+/// The body that comes back is not accepted again. Its witness is checked
+/// against Class A and kept, and the height is pinned. The same body with no
+/// reservation, or from another session, is only a duplicate. A restore that
+/// fails keeps its reservation.
 #[tokio::test]
 async fn operator_block_fetch_restores_and_pins_a_pruned_height() {
+    use rbitcoin_net::chain::SeqsigwitRestoreAdmit;
     let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("getblockfrompeer-restore");
     hub.ensure_genesis().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
-    let (peer, out_tx, _out_rx) = fetch_session(&peers, 18486);
+    let (peer, out_tx, mut out_rx) = fetch_session(&peers, 18486);
+    let (other, other_tx, _other_rx) = fetch_session(&peers, 18487);
     let mut follow = PeerFollowState::new();
+    let mut other_follow = PeerFollowState::new();
     let mut blocks = Vec::new();
     for h in 1..=3u32 {
         let b = rbitcoin_consensus::mine_regtest_paying(
@@ -14844,9 +14849,13 @@ async fn operator_block_fetch_restores_and_pins_a_pruned_height() {
         assert_eq!(hub.tip_hash(), Some(b.block_hash()));
         blocks.push(b);
     }
+    let _ = sent(&mut out_rx);
     hub.query.set_pruneheight(Some(Height(2))).unwrap();
     hub.query.clear_seqsigwit_ram_window();
     let b1 = &blocks[0];
+    let h1 = b1.block_hash();
+    let pending =
+        |h: &BlockHash, owner: u64| peers.get(owner).is_some_and(|p| p.block_fetch_pending(h));
 
     on_block(&hub, &out_tx, &mut follow, Some(peer.as_ref()), b1)
         .await
@@ -14856,12 +14865,34 @@ async fn operator_block_fetch_restores_and_pins_a_pruned_height() {
         "no reservation, no pin"
     );
 
-    hub.reserve_seqsigwit_restore(b1.block_hash(), 1, peer.id);
+    let admit = hub
+        .admit_seqsigwit_restore(h1, 1, peer.id, pending, || {
+            peers.fetch_block_from(peer.id, h1)
+        })
+        .unwrap();
+    assert_eq!(admit, SeqsigwitRestoreAdmit::Queued);
+    queue_operator_block_fetches(&hub, &out_tx, &mut follow, &peer).unwrap();
+    assert!(
+        asked_witness(&sent(&mut out_rx), h1),
+        "the heartbeat asks for a body we have"
+    );
+    assert!(peer.block_fetch_pending(&h1));
+
+    on_block(&hub, &other_tx, &mut other_follow, Some(other.as_ref()), b1)
+        .await
+        .unwrap();
+    assert!(
+        !hub.query.seqsigwit_pin_contains(1),
+        "another session's copy does not use the reservation"
+    );
+    assert_eq!(hub.seqsigwit_restore_reserved(&h1), Some((1, peer.id)));
+
     on_block(&hub, &out_tx, &mut follow, Some(peer.as_ref()), b1)
         .await
         .unwrap();
     assert!(hub.query.seqsigwit_pin_contains(1));
-    assert_eq!(hub.seqsigwit_restore_reserved(&b1.block_hash()), None);
+    assert_eq!(hub.seqsigwit_restore_reserved(&h1), None);
+    assert!(!follow.block_in_flight(&h1), "the ask is settled");
     assert_eq!(
         hub.tip_hash(),
         Some(blocks[2].block_hash()),
@@ -14872,6 +14903,80 @@ async fn operator_block_fetch_restores_and_pins_a_pruned_height() {
         Some(Height(2)),
         "and so does the prune height"
     );
+
+    // A restore the store refuses (the height named is in the keep window)
+    // pins nothing and stays reserved for another ask.
+    let h2 = blocks[1].block_hash();
+    hub.admit_seqsigwit_restore(h2, 3, peer.id, pending, || Ok::<(), ()>(()))
+        .unwrap();
+    on_block(&hub, &out_tx, &mut follow, Some(peer.as_ref()), &blocks[1])
+        .await
+        .unwrap();
+    assert!(!hub.query.seqsigwit_pin_contains(2));
+    assert_eq!(hub.seqsigwit_restore_reserved(&h2), Some((3, peer.id)));
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// Restore admission is one step under the reservation lock. The same peer
+/// with its ask pending queues nothing; a failed admission leaves the
+/// previous reservation; another peer takes it over. At the cap a new hash
+/// drops only reservations whose ask has ended, and is refused otherwise.
+#[test]
+fn seqsigwit_restore_admission_keeps_other_reservations() {
+    use rbitcoin_net::chain::SeqsigwitRestoreAdmit as Admit;
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("seqsigwit-restore-admit");
+    let h = |i: u32| {
+        let mut b = [0x7au8; 32];
+        b[..4].copy_from_slice(&i.to_le_bytes());
+        BlockHash::from_byte_array(b)
+    };
+    let ok = || Ok::<(), &str>(());
+    let live = |_: &BlockHash, _: u64| true;
+    assert_eq!(
+        hub.admit_seqsigwit_restore(h(0), 5, 1, live, ok),
+        Ok(Admit::Queued)
+    );
+    assert_eq!(
+        hub.admit_seqsigwit_restore(h(0), 5, 1, live, || Err("queued twice")),
+        Ok(Admit::Pending)
+    );
+    assert_eq!(
+        hub.admit_seqsigwit_restore(h(0), 5, 2, live, || Err("queue full")),
+        Err("queue full")
+    );
+    assert_eq!(hub.seqsigwit_restore_reserved(&h(0)), Some((5, 1)));
+    assert_eq!(
+        hub.admit_seqsigwit_restore(h(0), 5, 2, live, ok),
+        Ok(Admit::Queued)
+    );
+    assert_eq!(hub.seqsigwit_restore_reserved(&h(0)), Some((5, 2)));
+    assert_eq!(hub.seqsigwit_restore_for(&h(0), 1), None);
+    hub.finish_seqsigwit_restore(&h(0), 1);
+    assert_eq!(
+        hub.seqsigwit_restore_reserved(&h(0)),
+        Some((5, 2)),
+        "only the owner's restore finishes it"
+    );
+
+    let cap = rbitcoin_net::chain::ChainHub::MAX_SEQSIGWIT_RESTORES as u32;
+    for i in 1..cap {
+        assert_eq!(
+            hub.admit_seqsigwit_restore(h(i), 5, 1, live, ok),
+            Ok(Admit::Queued)
+        );
+    }
+    assert_eq!(
+        hub.admit_seqsigwit_restore(h(cap), 5, 1, live, ok),
+        Ok(Admit::Full)
+    );
+    assert_eq!(hub.seqsigwit_restore_reserved(&h(1)), Some((5, 1)));
+    let ended = h(1);
+    assert_eq!(
+        hub.admit_seqsigwit_restore(h(cap), 5, 1, |x, _| *x != ended, ok),
+        Ok(Admit::Queued)
+    );
+    assert_eq!(hub.seqsigwit_restore_reserved(&ended), None);
+    assert_eq!(hub.seqsigwit_restore_reserved(&h(0)), Some((5, 2)));
     let _ = std::fs::remove_dir_all(dir.path());
 }
 

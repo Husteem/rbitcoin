@@ -423,21 +423,30 @@ pub fn getblockfrompeer(ctx: &RpcContext, params: &RpcParams) -> Result<Value, V
         publish_seqsigwit_pin(ctx, height, hash)?;
         return Ok(json!({}));
     }
-    if let Some((_, owner)) = ctx.chain.seqsigwit_restore_reserved(&typed) {
-        if ctx
-            .peers
-            .get(owner)
-            .is_some_and(|p| p.block_fetch_pending(&typed))
-        {
-            return Ok(json!({}));
+    // One restore per hash, held by the peer last asked: asking this peer
+    // again while its ask is pending queues nothing; naming another peer
+    // moves the restore there once that peer takes the ask.
+    let admit = ctx
+        .chain
+        .admit_seqsigwit_restore(
+            typed,
+            height,
+            peer.id,
+            |h, owner| {
+                ctx.peers
+                    .get(owner)
+                    .is_some_and(|p| p.block_fetch_pending(h))
+            },
+            || ctx.peers.fetch_block_from(peer.id, typed),
+        )
+        .map_err(|e| rpc_error(ERR_MISC, e.message()))?;
+    match admit {
+        rbitcoin_net::chain::SeqsigwitRestoreAdmit::Pending
+        | rbitcoin_net::chain::SeqsigwitRestoreAdmit::Queued => Ok(json!({})),
+        rbitcoin_net::chain::SeqsigwitRestoreAdmit::Full => {
+            Err(rpc_error(ERR_MISC, "Too many seqsigwit restores pending"))
         }
     }
-    ctx.chain.reserve_seqsigwit_restore(typed, height, peer.id);
-    if let Err(e) = ctx.peers.fetch_block_from(peer.id, typed) {
-        let _ = ctx.chain.take_seqsigwit_restore(&typed);
-        return Err(rpc_error(ERR_MISC, e.message()));
-    }
-    Ok(json!({}))
 }
 
 fn checked_fetch_peer(

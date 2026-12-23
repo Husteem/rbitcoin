@@ -10313,8 +10313,9 @@ fn getblockfrompeer_pins_an_in_window_height_without_a_fetch() {
 }
 
 /// Below the keep window a call queues one fetch for the restore; 50
-/// repeats while it is pending queue nothing more. Prune off, a stored body
-/// is `Block already downloaded`.
+/// repeats while it is pending queue nothing more. Once that ask is gone the
+/// peer is asked again, and naming another peer moves the restore to it.
+/// Prune off, a stored body is `Block already downloaded`.
 #[test]
 fn getblockfrompeer_queues_one_restore_fetch_below_the_window() {
     use bitcoin::hashes::Hash;
@@ -10336,6 +10337,16 @@ fn getblockfrompeer_queues_one_restore_fetch_below_the_window() {
         !ctx.query.seqsigwit_pin_contains(1),
         "pinned only once the body checks out"
     );
+
+    // With no ask left pending, the same peer is asked again.
+    let call = |id: u64| dispatch(&ctx, "getblockfrompeer", vec![json!(h1), json!(id)]);
+    assert_eq!(call(p.id).unwrap(), json!({}));
+    assert!(p.block_fetch_pending(&hash));
+    // Naming another peer while p's ask is pending moves the restore there.
+    let (p2, _rx2) = fetch_peer(&peers, ServiceFlags::NETWORK | ServiceFlags::WITNESS);
+    assert_eq!(call(p2.id).unwrap(), json!({}));
+    assert_eq!(p2.take_block_fetches(), vec![hash]);
+    assert_eq!(chain.seqsigwit_restore_reserved(&hash), Some((1, p2.id)));
 
     ctx.query.set_pruneheight(None).unwrap();
     let e = dispatch(&ctx, "getblockfrompeer", vec![json!(h1), json!(p.id)]).unwrap_err();

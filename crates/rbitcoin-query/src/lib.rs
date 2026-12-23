@@ -2481,7 +2481,9 @@ impl Query {
         }
         let refs: Vec<(Fk, &[InputRecord])> =
             rows.iter().map(|(fk, ins)| (*fk, ins.as_slice())).collect();
-        self.write_retained_height(Height(height), hash, &refs)?;
+        // Not in the tip-seal pending list: the sync below makes the file
+        // durable, and an unpin may delete it before the next seal.
+        self.write_retained_file(Height(height), hash, &refs)?;
         self.sync_spill_dir()?;
         self.publish_seqsigwit_pin(height, hash)
     }
@@ -2694,8 +2696,24 @@ impl Query {
         self.sync_spill_dir()
     }
 
-    /// One `{height}.ssw`, synced. The caller fsyncs `seqsigwit.keep` after the batch.
+    /// One `{height}.ssw`, synced, and listed for the next tip seal's check.
+    /// The caller fsyncs `seqsigwit.keep` after the batch.
     fn write_retained_height(
+        &self,
+        height: Height,
+        block_hash: [u8; 32],
+        rows: &[(Fk, &[InputRecord])],
+    ) -> Result<(), QueryError> {
+        self.write_retained_file(height, block_hash, rows)?;
+        self.keep_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(height.0);
+        Ok(())
+    }
+
+    /// [`Self::write_retained_height`] without the pending-list entry.
+    fn write_retained_file(
         &self,
         height: Height,
         block_hash: [u8; 32],
@@ -2730,10 +2748,6 @@ impl Query {
         let path = self.seqsigwit_spill_file(height.0)?;
         seqsigwit_keep::write_synced(&path, &image)?;
         note_keep_write();
-        self.keep_pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(height.0);
         Ok(())
     }
 

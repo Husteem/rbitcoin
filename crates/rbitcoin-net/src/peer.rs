@@ -3549,7 +3549,8 @@ pub fn maybe_expire_pending_cmpct(
 /// Each goes out through [`queue_block_getdata`], so the body is a block this
 /// session requested: the normal receive path checks and accepts it, and the
 /// stall timeout applies. A body we already have, or one already in flight
-/// from this session, is not asked again. While catch-up owns the chain the
+/// from this session, is not asked again, except a body we have that a
+/// seqsigwit restore reserved on this session. While catch-up owns the chain the
 /// asks stay queued: the send helper would drop them, and the heartbeat after
 /// catch-up sends them. Asks share the session's [`MAX_SERVE_BLOCKS`]
 /// in-flight budget, compact blocks awaiting `blocktxn` included; the rest
@@ -3580,8 +3581,10 @@ pub fn queue_operator_block_fetches(
         // A stale entry for an ask moved off this session is not "already
         // asked here": drop it so this ask goes out.
         release_moved_block_ask(follow, Some(session), hash);
-        if hub.already_have(hash) || hub.held_body(&hash).is_some() || follow.block_in_flight(&hash)
-        {
+        // A seqsigwit restore reserved here asks for a body we have.
+        let have = hub.seqsigwit_restore_for(&hash, session.id).is_none()
+            && (hub.already_have(hash) || hub.held_body(&hash).is_some());
+        if have || follow.block_in_flight(&hash) {
             session.finish_block_fetch(&hash);
             continue;
         }
@@ -3679,16 +3682,16 @@ pub fn send_block_getdata(
 
 /// Hand a fetched pruned body to [`rbitcoin_query::Query::restore_seqsigwit_height`]
 /// where pins are published: the confirm-write thread while IBD holds that
-/// channel, else the tip-accept thread. The outcome is logged; a body that
-/// does not match Class A writes nothing.
+/// channel, else the tip-accept thread. The outcome is logged and returned
+/// (`true` once pinned); a body that does not match Class A writes nothing.
 async fn restore_seqsigwit_from_peer(
     hub: &ChainHub,
     height: u32,
     block: &Block,
-    session: Option<&crate::peers::LivePeer>,
-) {
+    session: &crate::peers::LivePeer,
+) -> bool {
     let hash = block.block_hash();
-    let peer = session.map_or(-1, |s| s.id as i64);
+    let peer = session.id;
     let block = Arc::new(block.clone());
     let query = Arc::clone(&hub.query);
     let res = if query.confirm_write_attached() {
@@ -3717,12 +3720,18 @@ async fn restore_seqsigwit_from_peer(
         }
     };
     match res {
-        Ok(()) => rbitcoin_log::info!(
-            "seqsigwit: restored and pinned height {height} ({hash}) from peer={peer}"
-        ),
-        Err(e) => rbitcoin_log::warn!(
-            "seqsigwit: restore of height {height} ({hash}) from peer={peer} failed: {e}"
-        ),
+        Ok(()) => {
+            rbitcoin_log::info!(
+                "seqsigwit: restored and pinned height {height} ({hash}) from peer={peer}"
+            );
+            true
+        }
+        Err(e) => {
+            rbitcoin_log::warn!(
+                "seqsigwit: restore of height {height} ({hash}) from peer={peer} failed: {e}"
+            );
+            false
+        }
     }
 }
 
@@ -7857,10 +7866,16 @@ pub async fn on_block(
         drop_pending_cmpct(follow, session, hash);
         let ask = follow.requested_blocks.remove(&hash);
         hub.drop_held(hash);
-        // A `getblockfrompeer` restore of a pruned height. The body is not
-        // accepted or connected again: only its witness is kept.
-        if let Some(height) = hub.take_seqsigwit_restore(&hash) {
-            restore_seqsigwit_from_peer(hub, height, block, session).await;
+        // A `getblockfrompeer` restore of a pruned height, from the peer it
+        // was asked of. The body is not accepted or connected again: only
+        // its witness is kept. The reservation goes once the pin is
+        // published; a failed restore keeps it for another ask.
+        if let Some(s) = session {
+            if let Some(height) = hub.seqsigwit_restore_for(&hash, s.id) {
+                if restore_seqsigwit_from_peer(hub, height, block, s).await {
+                    hub.finish_seqsigwit_restore(&hash, s.id);
+                }
+            }
         }
         return drain_after_accept(hub, out_tx, follow, session, hash, ask, false).await;
     }

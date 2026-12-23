@@ -1141,6 +1141,17 @@ impl Drop for CatchUpLease {
     }
 }
 
+/// What [`ChainHub::admit_seqsigwit_restore`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeqsigwitRestoreAdmit {
+    /// The same peer already has this restore queued or in flight.
+    Pending,
+    /// The ask was queued and the restore reserved for that peer.
+    Queued,
+    /// Too many restores are pending; nothing changed.
+    Full,
+}
+
 /// Thread-safe chain façade used by peer sessions.
 pub struct ChainHub {
     pub query: Arc<Query>,
@@ -1504,8 +1515,8 @@ impl ChainHub {
     }
 
     /// Restores held at once. Each is one operator ask, so this only bounds
-    /// entries whose body never came.
-    const MAX_SEQSIGWIT_RESTORES: usize = 1024;
+    /// entries whose body never came or whose restore failed.
+    pub const MAX_SEQSIGWIT_RESTORES: usize = 1024;
 
     fn seqsigwit_restores(&self) -> std::sync::MutexGuard<'_, HashMap<BlockHash, (u32, u64)>> {
         self.seqsigwit_restores
@@ -1513,13 +1524,38 @@ impl ChainHub {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `getblockfrompeer` asked `peer` for the pruned body at `height`.
-    pub fn reserve_seqsigwit_restore(&self, hash: BlockHash, height: u32, peer: u64) {
+    /// `getblockfrompeer` asks `peer` for the pruned body at `height`.
+    ///
+    /// Check, admission and reservation happen under one lock, so concurrent
+    /// calls see each other. `pending(hash, owner)` says whether `owner`
+    /// still has the ask queued or in flight. A reservation `peer` already
+    /// holds with its ask pending is left alone. Otherwise `queue` admits
+    /// the ask on `peer`, and only then does the reservation move to `peer`:
+    /// when `queue` fails the previous reservation is unchanged. A new hash
+    /// at the cap first drops reservations whose ask has ended; if none
+    /// has, it is refused and the others stay.
+    pub fn admit_seqsigwit_restore<E>(
+        &self,
+        hash: BlockHash,
+        height: u32,
+        peer: u64,
+        pending: impl Fn(&BlockHash, u64) -> bool,
+        queue: impl FnOnce() -> Result<(), E>,
+    ) -> Result<SeqsigwitRestoreAdmit, E> {
         let mut g = self.seqsigwit_restores();
-        if g.len() >= Self::MAX_SEQSIGWIT_RESTORES && !g.contains_key(&hash) {
-            g.clear();
+        if let Some(&(_, owner)) = g.get(&hash) {
+            if owner == peer && pending(&hash, owner) {
+                return Ok(SeqsigwitRestoreAdmit::Pending);
+            }
+        } else if g.len() >= Self::MAX_SEQSIGWIT_RESTORES {
+            g.retain(|h, (_, owner)| pending(h, *owner));
+            if g.len() >= Self::MAX_SEQSIGWIT_RESTORES {
+                return Ok(SeqsigwitRestoreAdmit::Full);
+            }
         }
+        queue()?;
         g.insert(hash, (height, peer));
+        Ok(SeqsigwitRestoreAdmit::Queued)
     }
 
     /// The restore reserved for `hash`: (height, peer id).
@@ -1527,9 +1563,23 @@ impl ChainHub {
         self.seqsigwit_restores().get(hash).copied()
     }
 
-    /// The body arrived: the height to restore, once.
-    pub fn take_seqsigwit_restore(&self, hash: &BlockHash) -> Option<u32> {
-        self.seqsigwit_restores().remove(hash).map(|(h, _)| h)
+    /// The height to restore when `hash` is reserved for `peer`. The
+    /// reservation stays until [`Self::finish_seqsigwit_restore`], so a
+    /// restore that fails can be asked again.
+    pub fn seqsigwit_restore_for(&self, hash: &BlockHash, peer: u64) -> Option<u32> {
+        self.seqsigwit_restores()
+            .get(hash)
+            .filter(|(_, owner)| *owner == peer)
+            .map(|(h, _)| *h)
+    }
+
+    /// `peer`'s restore of `hash` is pinned: drop its reservation, and
+    /// only its own.
+    pub fn finish_seqsigwit_restore(&self, hash: &BlockHash, peer: u64) {
+        let mut g = self.seqsigwit_restores();
+        if g.get(hash).is_some_and(|(_, owner)| *owner == peer) {
+            g.remove(hash);
+        }
     }
 
     pub fn already_have_or_asked_block(&self, hash: &BlockHash) -> bool {
