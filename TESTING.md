@@ -1432,7 +1432,7 @@ New features: add a high-level scenario; remove obsolete lower-level tests in th
 
 ## Core differential
 
-Nightly (not a required PR check) `fuzz.yml` runs **21** cargo-fuzz jobs.
+Nightly (not a required PR check) `fuzz.yml` runs **22** cargo-fuzz jobs.
 That nightly run is the fuzz signal on purpose.
 Pull requests do not run a short fuzz job.
 
@@ -1442,7 +1442,7 @@ Silent-payment tweaks are not a missing fuzz bin.
 
 They are libsecp `combine_keys` and `mul_tweak` plus a tagged hash, covered by unit tests and the Electrum spend test.
 
-Sanitizers, nightly only: AddressSanitizer runs on the wire parsers (`block_wire`, `v2_contents`, `addrv2_wire`, `inv_getdata_wire`, `electrum_json`, `asmap`), and on `store_reorg`, `v2_session`, `cmpct_differential`, and `script_kernel_differential`.
+Sanitizers, nightly only: AddressSanitizer runs on the wire parsers (`block_wire`, `v2_contents`, `addrv2_wire`, `inv_getdata_wire`, `electrum_json`, `http_wire`, `asmap`), and on `store_reorg`, `v2_session`, `cmpct_differential`, and `script_kernel_differential`.
 The heavy Core differentials run with `--sanitizer none`.
 `block_spend_differential` uses AddressSanitizer on Sunday and none on other days.
 
@@ -1463,6 +1463,7 @@ Do not treat `fuzz/` as a second public API.
 | `addrv2_wire` | BIP155 `addrv2` payload parse (ASan, `addrv2.dict`) | none |
 | `inv_getdata_wire` | `inv` / `getdata` payload parse (ASan, `inv.dict`) | none |
 | `electrum_json` | Electrum JSON-RPC line parse (ASan, `electrum.dict`) | none |
+| `http_wire` | HTTP/1 requests over `serve_http1_connection` (ASan, `http.dict`). Raw bytes must give the handler the same requests however the reads are split. Well-formed pipelined requests must arrive as sent. The `rbitcoin-rpc` suite runs the same checks on fixed inputs | the sent requests |
 | `asmap` | Core asmap bytecode `AsMap::from_bytes` then `interpret_ip16` on leftover 16 bytes (ASan, no Core). Junk must not panic or hang | none |
 | `v2_session` | BIP324 handshake + structured ping/pong vs a live v32.1 `bitcoind` v2 peer (ASan). Matching `pong` is a comparison. Garbage slice remains for encoder ASan. | official **v32.1** `bitcoind` tarball (`scripts/core-functional/fetch-bitcoind.sh`), `-listen=1` |
 | `cmpct_differential` | structured BIP152 recipe → `try_reconstruct` missing indexes vs Core `getblocktxn` (ASan). Fill-flag extras go to Core extra-txn first. Raw-wire arm is skip if decode fails. Full reconstruct (no `getblocktxn`) is a comparison, then `drain_pending_now` of a same-hash mutant and the honest body. Core is not invalidated first, and Core sees the honest body only. Hub accept with Core `submitblock` null agrees. `duplicate` agrees only when that block is active or a valid fork; invalid or not-connected is a reject. `duplicate-invalid` and `duplicate-inconclusive` are `reconsiderblock` then one more `submitblock`; a reason that remains is a reject. Both rejecting agrees. A tip that stays put is not treated as a Core accept. A disconnect-class error from the mutant drain is a disagreement. **Not** a second node process. Duplicate-txid fill (018) may request extra indexes Core extra-txn already placed; Core's request must be a subset of ours | same tarball, `-listen=1` |
@@ -1486,6 +1487,7 @@ Do not treat `fuzz/` as a second public API.
 ./scripts/fuzz-run.sh addrv2_wire               # BIP155 payload (ASan)
 ./scripts/fuzz-run.sh inv_getdata_wire          # inv/getdata payload (ASan)
 ./scripts/fuzz-run.sh electrum_json             # Electrum JSON line (ASan)
+./scripts/fuzz-run.sh http_wire                  # HTTP/1 framing over the shared listener code (ASan)
 ./scripts/fuzz-run.sh asmap                      # asmap bytecode + leftover IP (ASan)
 ./scripts/fuzz-run.sh v2_session                # live Core v2 peer, ping/pong compare, ASan
 ./scripts/fuzz-run.sh cmpct_differential        # compact missing indexes vs getblocktxn, ASan

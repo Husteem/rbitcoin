@@ -14,13 +14,11 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use hyper::server::conn::http1;
-use hyper_util::rt::{TokioIo, TokioTimer};
-use hyper_util::service::TowerToHyperService;
 use rbitcoin_electrum::{LISTEN_DOWN, LISTEN_OFF};
 use rbitcoin_log::{info, progress, warn};
 use rbitcoin_net::{BlockingRegion, ChainHub, MempoolHub, PeerHub};
 use rbitcoin_primitives::Network;
+use rbitcoin_rpc::http::{serve_http1_connection, DEFAULT_MIN_DRAIN_RATE};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -35,7 +33,8 @@ use tower_http::timeout::TimeoutLayer;
 #[doc(hidden)]
 pub const READYZ_IN_FLIGHT: usize = 4;
 /// Per-request wall. Probe timeouts are usually 1s. Also the header read
-/// deadline for a connection that sends nothing.
+/// deadline for a connection that sends nothing, and the write timeout under
+/// the [`DEFAULT_MIN_DRAIN_RATE`] rule for one that reads its answers slowly.
 #[doc(hidden)]
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Accepted health connections. Not a knob. Idle TCP is closed at
@@ -293,13 +292,17 @@ pub async fn run_health(
                         drop(io);
                         continue;
                     };
-                    let service = TowerToHyperService::new(app.clone());
+                    let connection = serve_http1_connection(
+                        io,
+                        app.clone(),
+                        REQUEST_TIMEOUT,
+                        REQUEST_TIMEOUT,
+                        DEFAULT_MIN_DRAIN_RATE,
+                        None,
+                    );
                     conns.0.push(tokio::spawn(async move {
                         let _permit = permit;
-                        let mut http = http1::Builder::new();
-                        http.timer(TokioTimer::new())
-                            .header_read_timeout(REQUEST_TIMEOUT);
-                        let _ = http.serve_connection(TokioIo::new(io), service).await;
+                        connection.await;
                     }));
                 }
                 Err(e) => {

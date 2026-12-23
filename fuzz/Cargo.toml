@@ -12,11 +12,13 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 rbitcoin-consensus = { path = "../crates/rbitcoin-consensus", default-features = false }
 rbitcoin-net = { path = "../crates/rbitcoin-net" }
+rbitcoin-rpc = { path = "../crates/rbitcoin-rpc" }
+axum = "0.8"
 rbitcoin-electrum = { path = "../crates/rbitcoin-electrum" }
 rbitcoin-query = { path = "../crates/rbitcoin-query", features = ["testutil"] }
 rbitcoin-primitives = { path = "../crates/rbitcoin-primitives" }
 rbitcoin-store = { path = "../crates/rbitcoin-store", features = ["testutil"] }
-tokio = { version = "1", default-features = false, features = ["rt", "net", "time"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "io-util", "macros", "test-util"] }
 bitcoinconsensus = "0.106.0"
 bitcoin = { version = "0.32.103", default-features = true }
 
@@ -134,6 +136,13 @@ bench = false
 [[bin]]
 name = "electrum_json"
 path = "fuzz_targets/electrum_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_wire"
+path = "fuzz_targets/http_wire.rs"
 test = false
 doc = false
 bench = false

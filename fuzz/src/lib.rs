@@ -3,6 +3,7 @@
 mod block_diff;
 mod chain_review;
 mod cmpct_fuzz;
+pub mod http_wire;
 mod p2p_seq;
 mod script_kernel;
 mod script_review;

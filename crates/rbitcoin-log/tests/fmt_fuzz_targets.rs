@@ -29,6 +29,8 @@ mod cmpct_differential;
 mod cmpct_reorg_differential;
 #[path = "../../../fuzz/fuzz_targets/electrum_json.rs"]
 mod electrum_json;
+#[path = "../../../fuzz/fuzz_targets/http_wire.rs"]
+mod http_wire;
 #[path = "../../../fuzz/fuzz_targets/inv_getdata_wire.rs"]
 mod inv_getdata_wire;
 #[path = "../../../fuzz/fuzz_targets/mempool_differential.rs"]

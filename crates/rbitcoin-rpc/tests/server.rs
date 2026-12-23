@@ -2791,7 +2791,7 @@ fn rest_budget_state(ctx: Arc<rbitcoin_rpc::methods::RpcContext>, budget: usize)
 /// and a queued last frame retains its budget after the `Body` is dropped.
 #[tokio::test]
 async fn rest_reply_byte_budget_backpressure_and_last_frame_hold() {
-    use hyper::body::Body as _;
+    use axum::body::HttpBody as _;
     let (ctx, _dir) = http_wait_ctx();
     let get = |st: AppState| {
         rest_entry(

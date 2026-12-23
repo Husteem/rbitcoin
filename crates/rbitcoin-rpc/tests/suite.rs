@@ -2,6 +2,7 @@ rbitcoin_store::skip_flushes_before_main!();
 
 mod auth;
 mod blockstats;
+mod http;
 mod methods;
 mod server;
 

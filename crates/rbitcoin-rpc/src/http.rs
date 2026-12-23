@@ -1,11 +1,13 @@
 //! Shared HTTP/1 serving, unix socket binding, and reply byte budgeting for
-//! `rbitcoin-rpc` and `rbitcoin-esplora`.
+//! `rbitcoin-rpc`, `rbitcoin-esplora`, and the health listener. Only this file
+//! names hyper. `deny.toml` bans a direct dependency from other
+//! workspace crates.
 
 use axum::body::Bytes;
 use axum::extract::Request;
 use axum::middleware::{self, Next};
 use axum::Router;
-use hyper::body::{Body as HttpBody, Frame, SizeHint};
+use http_body::{Body as HttpBody, Frame, SizeHint};
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;

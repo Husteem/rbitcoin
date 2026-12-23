@@ -280,7 +280,7 @@ async fn metrics_route_needs_the_flag() {
 /// the process runs out of descriptors.
 ///
 /// The cap phase runs on real time. The idle phase advances tokio's paused
-/// clock, which hyper's header-read timer reads, so it does not wait out the
+/// clock, which the header-read timer reads, so it does not wait out the
 /// real `REQUEST_TIMEOUT`. `pause` needs the current-thread runtime.
 #[tokio::test]
 async fn listener_cap_idle_health_is_closed() {
@@ -354,6 +354,41 @@ async fn listener_cap_idle_health_is_closed() {
         "an idle health connection was still open after the header timeout"
     );
     drop(handle);
+}
+
+/// The health port has no auth. A client that pipelines probes and reads none
+/// of the answers fills its own socket buffers, and the listener then waits on
+/// a write. That wait ends at the write deadline, so the client cannot keep one
+/// of the [`HEALTH_MAX_CONNECTIONS`] slots.
+#[tokio::test]
+async fn health_client_that_never_reads_is_closed() {
+    use tokio::io::AsyncWriteExt;
+    let status = NodeStatus::new(Network::Regtest, false);
+    let handle = run_health("127.0.0.1:0".parse().unwrap(), status, false)
+        .await
+        .expect("health listen");
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let mut client = socket.connect(handle.local_addr).await.expect("connect");
+    let probes = b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n".repeat(1024);
+    // The listener stops reading once its own write blocks, so this write
+    // blocks too.
+    while let Ok(sent) =
+        tokio::time::timeout(Duration::from_millis(300), client.write_all(&probes)).await
+    {
+        sent.expect("closed before the write deadline");
+    }
+    // A paused clock jumps to the next timer whenever both sides are idle. The
+    // write deadline comes first if the listener has one.
+    tokio::time::pause();
+    let closed = tokio::time::timeout(REQUEST_TIMEOUT * 4, async {
+        while client.write_all(&probes).await.is_ok() {}
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "a client that reads nothing still held its health connection"
+    );
 }
 
 /// `/readyz` is not ok after the Electrum accept task stops on its own.

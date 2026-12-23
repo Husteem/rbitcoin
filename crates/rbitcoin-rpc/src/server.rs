@@ -23,7 +23,7 @@ use axum::middleware::{from_fn, from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use hyper::body::{Body as HttpBody, Frame, SizeHint};
+use http_body::{Body as HttpBody, Frame, SizeHint};
 
 /// Authenticated JSON-RPC body cap. Bitcoin Core `MAX_SIZE` (32 MiB).
 pub const RPC_MAX_HTTP_BODY: usize = 32 * 1024 * 1024;
