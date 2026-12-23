@@ -813,8 +813,9 @@ pub fn commit_header_rewind(
     prep: &RewindPrep,
 ) {
     st.clear_path_above(prep.lca_h);
-    // The bodies above the LCA are dropped below. A mark left up there holds
-    // catch-up open when the winning chain ends under it.
+    // The bodies above the LCA are dropped, so both marks are lowered to it. A
+    // ready mark left higher holds catch-up open when the new chain ends under
+    // it.
     st.max_ready_height = st.max_ready_height.min(prep.lca_h);
     st.max_ordered_height = st.max_ordered_height.min(prep.lca_h);
     hub.query.clear_milestone_path_above(prep.lca_h);
