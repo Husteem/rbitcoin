@@ -604,17 +604,10 @@ pub fn run_header_batch(
                 let mut st = shared.lock().unwrap_or_else(|err| err.into_inner());
                 super::path::stage_resumed_path(&mut st, hub, &path);
             }
-            let rewound = match super::reorg::rewind_off_coord_lock(shared, hub) {
-                Ok(rewound) => rewound,
-                Err(e) => {
-                    rbitcoin_log::warn!("ibd: header-thread rewind failed: {e}");
-                    false
-                }
-            };
-            let mut st = shared.lock().unwrap_or_else(|err| err.into_inner());
-            if rewound {
-                let _ = try_apply_exploration(&mut st, hub);
+            if let Err(e) = super::reorg::rewind_off_coord_lock(shared, hub) {
+                rbitcoin_log::warn!("ibd: header-thread rewind failed: {e}");
             }
+            let mut st = shared.lock().unwrap_or_else(|err| err.into_inner());
             let _ = super::header_walk::send_getheaders(&mut st, hub);
             finish_mark(&mut st, hub, peer, &mark);
         }
@@ -632,11 +625,7 @@ pub fn run_header_batch(
                 finish_mark(&mut st, hub, peer, &mark);
                 ask
             };
-            let rewound = super::reorg::rewind_off_coord_lock(shared, hub).unwrap_or(false);
-            if rewound {
-                let mut st = shared.lock().unwrap_or_else(|err| err.into_inner());
-                let _ = try_apply_exploration(&mut st, hub);
-            }
+            let _ = super::reorg::rewind_off_coord_lock(shared, hub);
             if ask {
                 let mut st = shared.lock().unwrap_or_else(|err| err.into_inner());
                 let _ = super::header_walk::send_getheaders(&mut st, hub);
@@ -1469,7 +1458,7 @@ pub fn apply_confirm_events(
         send_deferred_archived_clear(hub.query.as_ref(), item);
     }
     for item in &pending {
-        finish_deferred_archived_clear(st, Some(hub), item);
+        finish_deferred_archived_clear(st, hub, item);
     }
 }
 
@@ -1526,23 +1515,14 @@ pub fn take_confirm_events(
                 height,
                 hash,
                 class,
+                raw_soft,
                 err,
                 batch_len,
                 sender,
                 parent,
             } => {
                 if let Some(item) = apply_confirm_reject_pending(
-                    st,
-                    height,
-                    hash,
-                    class,
-                    &err,
-                    Some(hub.query.as_ref()),
-                    Some(hub),
-                    batch_len,
-                    feed,
-                    sender,
-                    parent,
+                    st, height, hash, class, raw_soft, &err, hub, batch_len, feed, sender, parent,
                 ) {
                     deferred.push(item);
                 }
@@ -1576,21 +1556,28 @@ pub fn apply_confirm_reject(
     hash: BlockHash,
     class: super::confirm::ConfirmRejectClass,
     err: &str,
-    query: Option<&rbitcoin_query::Query>,
-    hub: Option<&rbitcoin_net::chain::ChainHub>,
+    hub: &rbitcoin_net::chain::ChainHub,
     batch_len: usize,
     feed: Option<&super::confirm::ConfirmFeed>,
     sender: Option<usize>,
     parent: super::confirm::RejectParent,
 ) {
     let Some(item) = apply_confirm_reject_pending(
-        st, height, hash, class, err, query, hub, batch_len, feed, sender, parent,
+        st,
+        height,
+        hash,
+        class,
+        class.soft_kind(),
+        err,
+        hub,
+        batch_len,
+        feed,
+        sender,
+        parent,
     ) else {
         return;
     };
-    if let Some(q) = query {
-        send_deferred_archived_clear(q, &item);
-    }
+    send_deferred_archived_clear(hub.query.as_ref(), &item);
     finish_deferred_archived_clear(st, hub, &item);
 }
 
@@ -1600,25 +1587,21 @@ pub(crate) fn apply_confirm_reject_pending(
     height: u32,
     hash: BlockHash,
     class: super::confirm::ConfirmRejectClass,
+    raw_soft: Option<super::confirm::SoftWireKind>,
     err: &str,
-    query: Option<&rbitcoin_query::Query>,
-    hub: Option<&rbitcoin_net::chain::ChainHub>,
+    hub: &rbitcoin_net::chain::ChainHub,
     batch_len: usize,
     feed: Option<&super::confirm::ConfirmFeed>,
     sender: Option<usize>,
     parent: super::confirm::RejectParent,
 ) -> Option<DeferredArchivedClear> {
-    use super::confirm::ConfirmRejectClass;
+    use super::confirm::{ConfirmRejectClass, SoftWireKind};
     if let Some(f) = feed {
         f.release_dropped_body(&hash);
     }
     let sent = class;
     let class = if class == ConfirmRejectClass::ConsensusInvalid {
-        if let Some(h) = hub {
-            class.trust_consensus(parent, h.tip_hash())
-        } else {
-            class
-        }
+        class.trust_consensus(parent, hub.tip_hash())
     } else {
         class
     };
@@ -1627,19 +1610,19 @@ pub(crate) fn apply_confirm_reject_pending(
     // Off-path BadPrev is a competing fork: the soft arm drops that height
     // and every later block on the same download, and does not ask for
     // those blocks again. Tip and committing parents stay on the retry below.
-    if super::reorg::is_bad_prev_err(err)
+    if raw_soft == Some(SoftWireKind::BadPrev)
         && bad_prev_parent(st, hub, hash, height) == BadPrevParent::OffPath
     {
-        return apply_soft_wire_reject(st, height, hash, err, query, hub, sender);
+        return apply_soft_wire_reject(st, height, hash, SoftWireKind::BadPrev, err, hub, sender);
     }
-    if class.is_soft() {
-        return apply_soft_wire_reject(st, height, hash, err, query, hub, sender);
+    if let ConfirmRejectClass::SoftWire(kind) = class {
+        return apply_soft_wire_reject(st, height, hash, kind, err, hub, sender);
     }
     match class {
         ConfirmRejectClass::Cancelled => {
             warn!("ibd: confirm reject cancelled @{height} {hash}: {err}");
         }
-        ConfirmRejectClass::SoftWire => {}
+        ConfirmRejectClass::SoftWire(_) => {}
         ConfirmRejectClass::Cascade => {
             apply_cascade_reject(st, height, hash, err, hub);
             if sent == ConfirmRejectClass::ConsensusInvalid && batch_len == 1 {
@@ -1647,10 +1630,10 @@ pub(crate) fn apply_confirm_reject_pending(
             }
         }
         ConfirmRejectClass::EngineFault => {
-            apply_engine_fault_reject(st, height, hash, err, query);
+            apply_engine_fault_reject(st, height, hash, err, hub.query.as_ref());
         }
         ConfirmRejectClass::ConsensusInvalid => {
-            apply_consensus_invalid_reject(st, height, hash, err, query, hub);
+            apply_consensus_invalid_reject(st, height, hash, err, hub);
         }
     }
     None
@@ -1665,7 +1648,7 @@ pub struct DeferredArchivedClear {
     pub sender: Option<usize>,
     pub parent: BadPrevParent,
     pub retry_tip_child: bool,
-    pub bad_prev: bool,
+    pub soft_kind: super::confirm::SoftWireKind,
     /// This hash occupied `height` after the pre-clear updates.
     pub was_occupant: bool,
 }
@@ -1700,9 +1683,10 @@ pub(crate) fn note_archived_body_clear(
 #[doc(hidden)]
 pub fn finish_deferred_archived_clear(
     st: &mut IbdWorkState,
-    hub: Option<&rbitcoin_net::chain::ChainHub>,
+    hub: &rbitcoin_net::chain::ChainHub,
     item: &DeferredArchivedClear,
 ) {
+    use super::confirm::SoftWireKind;
     if item.was_occupant && st.height_to_hash.get(&item.height) != Some(&item.hash) {
         return;
     }
@@ -1712,12 +1696,12 @@ pub fn finish_deferred_archived_clear(
     let sender = item.sender;
     let parent = item.parent;
     let retry_tip_child = item.retry_tip_child;
-    let bad_prev = item.bad_prev;
+    let bad_prev = item.soft_kind == SoftWireKind::BadPrev;
     if !bad_prev || retry_tip_child {
         // `isolate_if_batched` leaves SoftWire only for a one-block wave, so
         // `hash` is the block that failed and `sender` sent that copy. The
         // live pending sender may be a replacement's.
-        if !retry_tip_child && rbitcoin_net::chain::reject_is_mutated(err) {
+        if !retry_tip_child && item.soft_kind == SoftWireKind::Mutated {
             // A dropped sender is a different peer next round, so only the
             // copies from peers we keep count toward the abandon bound.
             let sender_ip = sender
@@ -1742,9 +1726,7 @@ pub fn finish_deferred_archived_clear(
                     super::header_walk::forget_sibling_rows(st, hash);
                     return;
                 }
-                if let Some(hub) = hub {
-                    super::header_walk::retire_unservable(st, hub, hash, height);
-                }
+                super::header_walk::retire_unservable(st, hub, hash, height);
                 return;
             }
         }
@@ -1791,12 +1773,13 @@ fn apply_soft_wire_reject(
     st: &mut IbdWorkState,
     height: u32,
     hash: BlockHash,
+    kind: super::confirm::SoftWireKind,
     err: &str,
-    query: Option<&rbitcoin_query::Query>,
-    hub: Option<&rbitcoin_net::chain::ChainHub>,
+    hub: &rbitcoin_net::chain::ChainHub,
     sender: Option<usize>,
 ) -> Option<DeferredArchivedClear> {
-    let bad_prev = super::reorg::is_bad_prev_err(err);
+    use super::confirm::SoftWireKind;
+    let bad_prev = kind == SoftWireKind::BadPrev;
     // A BadPrev whose parent is the current tip is a missing header slot,
     // and one whose parent is still committing is a stale stamp. Neither is
     // a competing fork. Keep the hash so densify asks for it again.
@@ -1808,23 +1791,18 @@ fn apply_soft_wire_reject(
     let retry_tip_child = parent != BadPrevParent::OffPath;
     if bad_prev {
         st.unlatch_headers_done();
-        if let Some(h) = hub {
-            st.reorg
-                .register_explore(std::iter::empty::<bitcoin::BlockHash>(), Some(hash));
-            let rewound = super::reorg::maybe_rewind_to_best_work(st, h).unwrap_or(false);
-            if rewound {
-                return None;
-            }
+        st.reorg
+            .register_explore(std::iter::empty::<bitcoin::BlockHash>(), Some(hash));
+        let rewound = super::reorg::maybe_rewind_to_best_work(st, hub).unwrap_or(false);
+        if rewound {
+            return None;
         }
         if !retry_tip_child && st.height_to_hash.get(&height) == Some(&hash) {
-            let q = query.or_else(|| hub.map(|h| h.query.as_ref()));
-            evict_off_path_suffix(st, height, q);
+            evict_off_path_suffix(st, height, hub.query.as_ref());
         }
     }
     clear_hash_inflight(&mut st.slots, &mut st.inflight, hash);
-    if let Some(q) = query {
-        let _ = q.block_queue_dequeue_height(height);
-    }
+    let _ = hub.query.block_queue_dequeue_height(height);
     let item = DeferredArchivedClear {
         height,
         hash,
@@ -1832,10 +1810,10 @@ fn apply_soft_wire_reject(
         sender,
         parent,
         retry_tip_child,
-        bad_prev,
+        soft_kind: kind,
         was_occupant: st.height_to_hash.get(&height) == Some(&hash),
     };
-    if query.is_some() && rbitcoin_net::chain::reject_is_mutated(err) {
+    if kind == SoftWireKind::Mutated {
         return Some(item);
     }
     finish_deferred_archived_clear(st, hub, &item);
@@ -1848,11 +1826,7 @@ fn apply_soft_wire_reject(
 /// `block_queue_unresolved_heights` stops at the first missing height, so a
 /// valid header cannot take those slots. The named hash must still occupy
 /// `height`; a stale stamp for a different occupant does not call this.
-fn evict_off_path_suffix(
-    st: &mut IbdWorkState,
-    height: u32,
-    query: Option<&rbitcoin_query::Query>,
-) {
+fn evict_off_path_suffix(st: &mut IbdWorkState, height: u32, query: &rbitcoin_query::Query) {
     let keep = height.saturating_sub(1);
     let mut dropped = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -1894,22 +1868,19 @@ pub enum BadPrevParent {
 #[doc(hidden)]
 pub fn bad_prev_parent(
     st: &IbdWorkState,
-    hub: Option<&rbitcoin_net::chain::ChainHub>,
+    hub: &rbitcoin_net::chain::ChainHub,
     hash: BlockHash,
     height: u32,
 ) -> BadPrevParent {
-    let Some(h) = hub else {
-        return BadPrevParent::OffPath;
-    };
     let Some(prev) = st
         .path_prev
         .get(&hash)
         .copied()
-        .or_else(|| h.prev_of(&hash))
+        .or_else(|| hub.prev_of(&hash))
     else {
         return BadPrevParent::OffPath;
     };
-    if h.tip_hash() == Some(prev) {
+    if hub.tip_hash() == Some(prev) {
         BadPrevParent::Tip
     } else if height
         .checked_sub(1)
@@ -2119,12 +2090,12 @@ fn apply_tip_child_bad_prev(
     height: u32,
     hash: BlockHash,
     err: &str,
-    hub: Option<&rbitcoin_net::chain::ChainHub>,
+    hub: &rbitcoin_net::chain::ChainHub,
 ) {
     clear_hash_inflight(&mut st.slots, &mut st.inflight, hash);
     const TIP_CHILD_HALT_AFTER: u8 = 3;
     let tip = hub
-        .and_then(|h| h.tip_hash())
+        .tip_hash()
         .map(|t| t.to_byte_array())
         .unwrap_or([0u8; 32]);
     let n = match st.tip_child_bad_prev {
@@ -2159,7 +2130,7 @@ pub fn apply_cascade_reject(
     height: u32,
     hash: BlockHash,
     err: &str,
-    hub: Option<&rbitcoin_net::chain::ChainHub>,
+    hub: &rbitcoin_net::chain::ChainHub,
 ) {
     // Leave the body queue: the plan was stale, and the confirm thread that
     // rejected offered any body it held back.
@@ -2173,7 +2144,7 @@ pub fn apply_cascade_reject(
     }
     const CASCADE_HALT_AFTER: u8 = 3;
     let tip = hub
-        .and_then(|h| h.tip_hash())
+        .tip_hash()
         .map(|t| t.to_byte_array())
         .unwrap_or([0u8; 32]);
     let n = match st.cascade_at {
@@ -2209,13 +2180,11 @@ pub fn apply_engine_fault_reject(
     height: u32,
     hash: BlockHash,
     err: &str,
-    query: Option<&rbitcoin_query::Query>,
+    query: &rbitcoin_query::Query,
 ) {
     clear_hash_inflight(&mut st.slots, &mut st.inflight, hash);
     if st.engine_fault_seen.contains(&hash) {
-        if let Some(q) = query {
-            let _ = q.block_queue_dequeue_height(height);
-        }
+        let _ = query.block_queue_dequeue_height(height);
         st.halt = Some(format!("engine fault repeated @{height} {hash}: {err}"));
         warn!(
             "ibd: engine fault halt @{height} {hash}: {err} (second occurrence, not blacklisted)"
@@ -2244,51 +2213,44 @@ pub fn apply_consensus_invalid_reject(
     height: u32,
     hash: BlockHash,
     err: &str,
-    query: Option<&rbitcoin_query::Query>,
-    hub: Option<&rbitcoin_net::chain::ChainHub>,
+    hub: &rbitcoin_net::chain::ChainHub,
 ) {
-    if let Some(q) = query {
-        let _ = q.block_queue_dequeue_height(height);
-    }
+    let _ = hub.query.block_queue_dequeue_height(height);
     st.body.mark_rejected(hash);
     st.reorg.invalid.mark(hash.to_byte_array());
     st.tip_siblings.retain(|h| *h != hash);
-    if let Some(h) = hub {
-        // The failure goes to disk before the retired walk does: a walk saved
-        // with its failure lost would resume onto the invalid chain, and
-        // `save_adopt` saves none while a mark is not on disk.
-        let _ = h.note_failed_connect(hash);
-        super::header_walk::retire_invalid(st, h, hash, height);
-        super::header_walk::request_report_refresh(st, h);
-    }
+    // The failure goes to disk before the retired walk does: a walk saved
+    // with its failure lost would resume onto the invalid chain, and
+    // `save_adopt` saves none while a mark is not on disk.
+    let _ = hub.note_failed_connect(hash);
+    super::header_walk::retire_invalid(st, hub, hash, height);
+    super::header_walk::request_report_refresh(st, hub);
     if st.height_to_hash.get(&height) == Some(&hash) {
         st.height_to_hash.remove(&height);
     }
     remove_from_ordered(&mut st.ordered, &mut st.ordered_set, hash);
     clear_hash_inflight(&mut st.slots, &mut st.inflight, hash);
     log_consensus_invalid(height, hash, err);
-    if let Some(h) = hub {
-        for t in super::reorg::competing_valid_header_tips(st, h) {
-            st.reorg
-                .register_explore(std::iter::empty::<bitcoin::BlockHash>(), Some(t));
-        }
-        let rewound = super::reorg::maybe_rewind_to_best_work(st, h).unwrap_or(false);
-        if !rewound {
-            super::path::seed_work_path_from_store(st, h);
-        }
-        super::path::plant_valid_tip_child(st, h);
-        let expect = if h.tip_height().is_none() {
-            0u32
-        } else {
-            h.tip_height().unwrap_or(0).saturating_add(1)
-        };
-        let next_ok = st.height_to_hash.get(&expect).is_some_and(|nh| {
-            !st.reorg.invalid.contains(nh.to_byte_array()) && !st.body.is_rejected(nh)
-        });
-        if rewound || next_ok {
-            st.confirm_stuck_since = None;
-            return;
-        }
+    for t in super::reorg::competing_valid_header_tips(st, hub) {
+        st.reorg
+            .register_explore(std::iter::empty::<bitcoin::BlockHash>(), Some(t));
+    }
+    let rewound = super::reorg::maybe_rewind_to_best_work(st, hub).unwrap_or(false);
+    if !rewound {
+        super::path::seed_work_path_from_store(st, hub);
+    }
+    super::path::plant_valid_tip_child(st, hub);
+    let expect = if hub.tip_height().is_none() {
+        0u32
+    } else {
+        hub.tip_height().unwrap_or(0).saturating_add(1)
+    };
+    let next_ok = st.height_to_hash.get(&expect).is_some_and(|nh| {
+        !st.reorg.invalid.contains(nh.to_byte_array()) && !st.body.is_rejected(nh)
+    });
+    if rewound || next_ok {
+        st.confirm_stuck_since = None;
+        return;
     }
     note_confirm_stuck(st);
 }

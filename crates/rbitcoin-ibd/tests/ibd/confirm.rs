@@ -1127,8 +1127,9 @@ fn confirm_reject_class_trust_batch_and_error_arms() {
         ConfirmRejectClass::Cascade
     );
     assert_eq!(
-        ConfirmRejectClass::SoftWire.trust_consensus(missing, hub.tip_hash()),
-        ConfirmRejectClass::SoftWire
+        ConfirmRejectClass::SoftWire(rbitcoin_ibd::ibd::SoftWireKind::Mutated)
+            .trust_consensus(missing, hub.tip_hash()),
+        ConfirmRejectClass::SoftWire(rbitcoin_ibd::ibd::SoftWireKind::Mutated)
     );
 
     let time = regtest_genesis().header.time;
@@ -1165,11 +1166,15 @@ fn confirm_reject_class_trust_batch_and_error_arms() {
             ConfirmRejectClass::Cascade,
         ),
         (
-            ConfirmRejectClass::SoftWire,
+            ConfirmRejectClass::SoftWire(rbitcoin_ibd::ibd::SoftWireKind::Mutated),
             1,
-            ConfirmRejectClass::SoftWire,
+            ConfirmRejectClass::SoftWire(rbitcoin_ibd::ibd::SoftWireKind::Mutated),
         ),
-        (ConfirmRejectClass::SoftWire, 8, ConfirmRejectClass::Cascade),
+        (
+            ConfirmRejectClass::SoftWire(rbitcoin_ibd::ibd::SoftWireKind::Mutated),
+            8,
+            ConfirmRejectClass::Cascade,
+        ),
         (
             ConfirmRejectClass::EngineFault,
             8,
@@ -1194,11 +1199,72 @@ fn confirm_reject_class_trust_batch_and_error_arms() {
             ConfirmRejectClass::EngineFault
         );
     }
+    // Misclassification regressions: Stale plans are Cascade; real Corrupt
+    // invariants (even with "fk mismatch" in text) stay EngineFault.
+    assert_eq!(
+        ConfirmRejectClass::from_confirm(&rbitcoin_query::ConfirmError::Store(
+            StoreError::Corrupt("invariant: write encode spend_fk mismatch")
+        )),
+        ConfirmRejectClass::EngineFault
+    );
+    assert_eq!(
+        ConfirmRejectClass::from_confirm(&rbitcoin_query::ConfirmError::Store(StoreError::Stale(
+            "tx put_full_batch fk mismatch (plan not committed in order)"
+        ))),
+        ConfirmRejectClass::Cascade
+    );
+    assert_eq!(
+        ConfirmRejectClass::from_confirm(&rbitcoin_query::ConfirmError::Store(StoreError::Stale(
+            "chain view moved"
+        ))),
+        ConfirmRejectClass::Cascade
+    );
+    assert_eq!(
+        ConfirmRejectClass::from_confirm(&rbitcoin_query::ConfirmError::Store(StoreError::Stale(
+            "invariant: confirm batch mixed archived"
+        ))),
+        ConfirmRejectClass::Cascade
+    );
+    assert_eq!(
+        ConfirmRejectClass::from_confirm(&rbitcoin_query::ConfirmError::Store(StoreError::Stale(
+            "invariant: write batch spans tip"
+        ))),
+        ConfirmRejectClass::Cascade
+    );
+    for stale in [
+        "chain view moved",
+        "invariant: confirm batch mixed archived",
+        "invariant: write batch spans tip",
+        "connect height not tip+1",
+        "tx put_full_batch fk mismatch (plan not committed in order)",
+    ] {
+        assert_eq!(
+            ConfirmRejectClass::from_net(&NetError::from_confirm(
+                rbitcoin_query::ConfirmError::Store(StoreError::Stale(stale))
+            )),
+            ConfirmRejectClass::Cascade,
+            "from_net stale: {stale}"
+        );
+    }
+    assert_eq!(
+        ConfirmRejectClass::from_net(&NetError::from_confirm(
+            rbitcoin_query::ConfirmError::Store(StoreError::Corrupt(
+                "invariant: write encode spend_fk mismatch"
+            ))
+        )),
+        ConfirmRejectClass::EngineFault
+    );
 
     let cases = [
         (NetError::Cancelled, ConfirmRejectClass::Cancelled),
-        (NetError::Mutated("x".into()), ConfirmRejectClass::SoftWire),
-        (NetError::BadPrev, ConfirmRejectClass::SoftWire),
+        (
+            NetError::Mutated("x".into()),
+            ConfirmRejectClass::SoftWire(rbitcoin_ibd::ibd::SoftWireKind::Mutated),
+        ),
+        (
+            NetError::BadPrev,
+            ConfirmRejectClass::SoftWire(rbitcoin_ibd::ibd::SoftWireKind::BadPrev),
+        ),
         (
             NetError::ConnectFailed {
                 hash: [0u8; 32],
@@ -1611,7 +1677,11 @@ fn ibd_confirm_pin_fault() {
     assert_eq!(
         (reject, hub.query.block_queue_has_height(t + 1)),
         (
-            (t + 1, next.block_hash(), ConfirmRejectClass::SoftWire),
+            (
+                t + 1,
+                next.block_hash(),
+                ConfirmRejectClass::SoftWire(rbitcoin_ibd::ibd::SoftWireKind::Context),
+            ),
             false
         ),
         "the undecodable row leaves the body queue before the reject"
@@ -1838,7 +1908,10 @@ fn load_fail_rewind_requeues_the_wave(hub: &ChainHub, tip: BlockHash, tip_time: 
 
     for (class, kept) in [
         (ConfirmRejectClass::ConsensusInvalid, false),
-        (ConfirmRejectClass::SoftWire, false),
+        (
+            ConfirmRejectClass::SoftWire(rbitcoin_ibd::ibd::SoftWireKind::Mutated),
+            false,
+        ),
         (ConfirmRejectClass::EngineFault, true),
         (ConfirmRejectClass::Cascade, true),
     ] {
@@ -2034,8 +2107,7 @@ fn confirm_reject_holds_and_script_write_requeue() {
         h1,
         ConfirmRejectClass::ConsensusInvalid,
         "bad block: bad-cb-length",
-        Some(hub.query.as_ref()),
-        Some(&hub),
+        &hub,
         1,
         Some(feed.as_ref()),
         None,
@@ -2075,8 +2147,7 @@ fn confirm_reject_holds_and_script_write_requeue() {
         h1,
         ConfirmRejectClass::ConsensusInvalid,
         "mandatory-script-verify-flag-failed",
-        Some(hub2.query.as_ref()),
-        Some(&hub2),
+        &hub2,
         1,
         Some(feed2.as_ref()),
         None,

@@ -3,7 +3,7 @@ use bitcoin::hashes::Hash;
 use bitcoin::BlockHash;
 use rbitcoin_ibd::ibd::state::IbdWorkState;
 
-use rbitcoin_ibd::ibd::confirm::{ConfirmRejectClass, RejectParent};
+use rbitcoin_ibd::ibd::confirm::{ConfirmRejectClass, RejectParent, SoftWireKind};
 
 use rbitcoin_ibd::ibd::events::apply_confirm_reject as apply_confirm_reject_class;
 
@@ -43,19 +43,15 @@ fn apply_confirm_reject(
     height: u32,
     hash: BlockHash,
     err: &str,
-    query: Option<&Query>,
-    hub: Option<&ChainHub>,
+    hub: &ChainHub,
 ) {
-    let parent = hub
-        .map(|h| RejectParent::from_lookup(h, hash))
-        .unwrap_or_default();
+    let parent = RejectParent::from_lookup(hub, hash);
     apply_confirm_reject_class(
         st,
         height,
         hash,
         ConfirmRejectClass::from_err_str(err),
         err,
-        query,
         hub,
         1,
         None,
@@ -93,21 +89,32 @@ fn batched_off_path_bad_prev_frees_the_height() {
     hub.query
         .block_queue_enqueue(31, sibling.to_byte_array(), 0, b"sibling")
         .unwrap();
-    apply_confirm_reject_class(
-        &mut off,
+    let (tx, rx) = std::sync::mpsc::channel();
+    let feed = rbitcoin_ibd::ibd::confirm::ConfirmFeed::new();
+    rbitcoin_ibd::ibd::confirm::emit_confirm_reject(
+        &tx,
+        &feed,
         30,
         child,
         ConfirmRejectClass::from_err_str(err),
-        err,
-        Some(hub.query.as_ref()),
-        Some(&hub),
+        err.into(),
         2,
-        None,
         None,
         RejectParent {
             hash: Some(parent),
             unreadable: false,
         },
+    )
+    .unwrap();
+    drop(tx);
+    rbitcoin_ibd::ibd::events::apply_confirm_events(
+        &mut off,
+        &hub,
+        &rx,
+        &std::sync::atomic::AtomicU32::new(0),
+        &std::sync::atomic::AtomicU32::new(0),
+        &mut std::time::Instant::now(),
+        Some(&feed),
     );
     assert!(
         !off.height_to_hash.contains_key(&30),
@@ -162,8 +169,7 @@ fn batched_off_path_bad_prev_frees_the_height() {
         child,
         ConfirmRejectClass::from_err_str(err),
         err,
-        Some(hub.query.as_ref()),
-        Some(&hub),
+        &hub,
         2,
         None,
         None,
@@ -202,17 +208,17 @@ fn confirm_reject_class_matches_substring_table() {
     let cases: &[(&str, ConfirmRejectClass)] = &[
         (
             "consensus: unexpected previous header",
-            ConfirmRejectClass::SoftWire,
+            ConfirmRejectClass::SoftWire(SoftWireKind::BadPrev),
         ),
-        ("unexpected previous header", ConfirmRejectClass::SoftWire),
-        ("consensus: unexpected previous", ConfirmRejectClass::SoftWire),
+        ("unexpected previous header", ConfirmRejectClass::SoftWire(SoftWireKind::BadPrev)),
+        ("consensus: unexpected previous", ConfirmRejectClass::SoftWire(SoftWireKind::BadPrev)),
         (
             "consensus: bad block: merkle root mismatch",
-            ConfirmRejectClass::SoftWire,
+            ConfirmRejectClass::SoftWire(SoftWireKind::Mutated),
         ),
         (
             "consensus: bad block: unexpected witness before segwit",
-            ConfirmRejectClass::SoftWire,
+            ConfirmRejectClass::SoftWire(SoftWireKind::Mutated),
         ),
         (
             "consensus: bad block: block weight too large",
@@ -220,7 +226,7 @@ fn confirm_reject_class_matches_substring_table() {
         ),
         (
             "consensus: bad header: missing retarget first header",
-            ConfirmRejectClass::SoftWire,
+            ConfirmRejectClass::SoftWire(SoftWireKind::Context),
         ),
         (
             "consensus: script verification failed: script false",
@@ -267,7 +273,7 @@ fn confirm_reject_class_matches_substring_table() {
     }
     assert_eq!(
         ConfirmRejectClass::from_consensus(&ConsensusError::BadPrev),
-        ConfirmRejectClass::SoftWire
+        ConfirmRejectClass::SoftWire(SoftWireKind::BadPrev)
     );
     // Core BLOCK_MUTATED: the body, not the hash, is at fault.
     for mutated in [
@@ -281,7 +287,7 @@ fn confirm_reject_class_matches_substring_table() {
     ] {
         assert_eq!(
             ConfirmRejectClass::from_consensus(&ConsensusError::BadBlock(mutated)),
-            ConfirmRejectClass::SoftWire,
+            ConfirmRejectClass::SoftWire(SoftWireKind::Mutated),
             "{mutated}"
         );
     }
@@ -301,7 +307,7 @@ fn confirm_reject_class_matches_substring_table() {
         ConfirmRejectClass::from_consensus(&ConsensusError::BadHeader(
             "missing retarget first header"
         )),
-        ConfirmRejectClass::SoftWire
+        ConfirmRejectClass::SoftWire(SoftWireKind::Context)
     );
     assert_eq!(
         ConfirmRejectClass::from_consensus(&ConsensusError::Cancelled),
@@ -325,9 +331,9 @@ fn confirm_reject_class_matches_substring_table() {
         ConfirmRejectClass::ConsensusInvalid
     );
     assert_eq!(
-        ConfirmRejectClass::from_confirm(&rbitcoin_query::ConfirmError::Store(
-            StoreError::Corrupt("tx put_full_batch fk mismatch (plan not committed in order)")
-        )),
+        ConfirmRejectClass::from_confirm(&rbitcoin_query::ConfirmError::Store(StoreError::Stale(
+            "tx put_full_batch fk mismatch (plan not committed in order)"
+        ))),
         ConfirmRejectClass::Cascade
     );
     assert_eq!(
@@ -370,21 +376,29 @@ fn confirm_reject_class_matches_substring_table() {
 fn confirm_reject_bad_prev_blacklist_and_coinbase_rules() {
     use rbitcoin_consensus::{validate_block_structure, ChainParams, Milestone, ValidationContext};
 
-    // Zero-hash is not a sentinel ignore; without hub the typed class applies.
-    let mut st0 = IbdWorkState::new(Vec::new(), None, Some(4));
+    // Zero-hash is not a sentinel ignore; matching parent lets the typed class apply.
+    let (_dir0, hub0, _tip0, _t0) = cr_hub("zero-and-subset");
+    let mut st0 = IbdWorkState::new(Vec::new(), hub0.tip_hash(), Some(4));
     let zero = BlockHash::all_zeros();
-    apply_confirm_reject(
+    apply_confirm_reject_class(
         &mut st0,
         5,
         zero,
+        ConfirmRejectClass::ConsensusInvalid,
         "consensus: prevout already spent on best chain",
+        &hub0,
+        1,
         None,
         None,
+        RejectParent {
+            hash: hub0.tip_hash(),
+            unreadable: false,
+        },
     );
     assert!(st0.body.is_rejected(&zero) && st0.reorg.invalid.contains(zero.to_byte_array()));
 
     // body.rejected is a subset of consensus-invalid classes.
-    let mut st_sub = IbdWorkState::new(Vec::new(), None, Some(10));
+    let mut st_sub = IbdWorkState::new(Vec::new(), hub0.tip_hash(), Some(10));
     let cases: &[(&str, bool)] = &[
         ("consensus: script verification failed: script false", true),
         ("consensus: prevout already spent on best chain", true),
@@ -404,7 +418,21 @@ fn confirm_reject_bad_prev_blacklist_and_coinbase_rules() {
     ];
     for (i, (err, must_reject)) in cases.iter().enumerate() {
         let hash = h(i as u8 + 1);
-        apply_confirm_reject(&mut st_sub, 11, hash, err, None, None);
+        apply_confirm_reject_class(
+            &mut st_sub,
+            11,
+            hash,
+            ConfirmRejectClass::from_err_str(err),
+            err,
+            &hub0,
+            1,
+            None,
+            None,
+            RejectParent {
+                hash: hub0.tip_hash(),
+                unreadable: false,
+            },
+        );
         assert_eq!(
             st_sub.body.is_rejected(&hash),
             *must_reject,
@@ -423,7 +451,7 @@ fn confirm_reject_bad_prev_blacklist_and_coinbase_rules() {
     let err = validate_block_structure(&swapped, &ctx).unwrap_err();
     assert_eq!(
         ConfirmRejectClass::from_consensus(&err),
-        ConfirmRejectClass::SoftWire,
+        ConfirmRejectClass::SoftWire(SoftWireKind::Mutated),
         "{err:?}"
     );
 
@@ -437,8 +465,7 @@ fn confirm_reject_bad_prev_blacklist_and_coinbase_rules() {
         1,
         h(0x11),
         "consensus: prevout already spent on best chain",
-        Some(hub.query.as_ref()),
-        Some(&hub),
+        &hub,
     );
     assert!(
         !st_miss.body.is_rejected(&h(0x11))
@@ -453,14 +480,7 @@ fn confirm_reject_bad_prev_blacklist_and_coinbase_rules() {
     st_child.densify_scan_lo = t + 5;
     st_child.densify_ready_through = t + 5;
     st_child.body.mark_archived(h(0x44));
-    apply_confirm_reject(
-        &mut st_child,
-        t + 1,
-        h(0x44),
-        bad_prev,
-        Some(hub.query.as_ref()),
-        Some(&hub),
-    );
+    apply_confirm_reject(&mut st_child, t + 1, h(0x44), bad_prev, &hub);
     assert_eq!(st_child.height_to_hash.get(&(t + 1)), Some(&h(0x44)));
     assert!(st_child.body.is_missing(&h(0x44)) && !st_child.body.is_known_archived(&h(0x44)));
     assert!(st_child.densify_scan_lo <= t + 1);
@@ -474,14 +494,7 @@ fn confirm_reject_bad_prev_blacklist_and_coinbase_rules() {
     for _ in 0..4 {
         st_race.densify_scan_lo = t + 5;
         st_race.densify_ready_through = t + 5;
-        apply_confirm_reject(
-            &mut st_race,
-            t + 2,
-            h(0x46),
-            bad_prev,
-            Some(hub.query.as_ref()),
-            Some(&hub),
-        );
+        apply_confirm_reject(&mut st_race, t + 2, h(0x46), bad_prev, &hub);
         assert!(st_race.halt.is_none());
         assert_eq!(st_race.height_to_hash.get(&(t + 2)), Some(&h(0x46)));
         assert!(st_race.body.is_missing(&h(0x46)) && st_race.densify_scan_lo <= t + 2);
@@ -493,33 +506,18 @@ fn confirm_reject_bad_prev_blacklist_and_coinbase_rules() {
         let mut st_h = IbdWorkState::new(Vec::new(), Some(tip), Some(t));
         st_h.record_height(h(0x47), t + 1);
         st_h.note_path_prev(h(0x47), tip);
-        apply_confirm_reject(
-            &mut st_h,
-            t + 1,
-            h(0x47),
-            bad_prev,
-            Some(hub.query.as_ref()),
-            Some(&hub),
-        );
+        apply_confirm_reject(&mut st_h, t + 1, h(0x47), bad_prev, &hub);
         if interleaved {
             apply_confirm_reject(
                 &mut st_h,
                 t + 2,
                 h(0x48),
                 "consensus: bad block: merkle root mismatch",
-                Some(hub.query.as_ref()),
-                Some(&hub),
+                &hub,
             );
         }
         for _ in 0..2 {
-            apply_confirm_reject(
-                &mut st_h,
-                t + 1,
-                h(0x47),
-                bad_prev,
-                Some(hub.query.as_ref()),
-                Some(&hub),
-            );
+            apply_confirm_reject(&mut st_h, t + 1, h(0x47), bad_prev, &hub);
         }
         assert!(st_h
             .halt
@@ -581,8 +579,7 @@ fn multi_hop_bad_prev_reorgs_ready_or_missing_mids() {
             3,
             w3.block_hash(),
             "consensus: unexpected previous header",
-            Some(hub.query.as_ref()),
-            Some(&hub),
+            &hub,
         );
         assert_eq!(hub.tip_height(), Some(0), "rewind to LCA");
         assert_eq!(st.height_to_hash.get(&1), Some(&w1.block_hash()));
@@ -1419,7 +1416,7 @@ fn mine(
 #[test]
 fn ibd_bad_prev_fork() {
     use rbitcoin_ibd::ibd::assign::{assign_work_ordered, AssignDepth};
-    use rbitcoin_ibd::ibd::confirm::{ConfirmEvent, ConfirmFeed};
+    use rbitcoin_ibd::ibd::confirm::ConfirmEvent;
     use rbitcoin_ibd::ibd::events::{
         apply_confirm_events, apply_peer_event, try_apply_exploration,
     };
@@ -1435,7 +1432,6 @@ fn ibd_bad_prev_fork() {
     let write_next = AtomicU32::new(1);
     let mut book = AddrMan::new();
     let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 1);
-    let q = Some(hub.query.as_ref());
     let bad_prev = "consensus: unexpected previous header";
     let mut serve = |st: &mut IbdWorkState, headers: Vec<bitcoin::block::Header>| {
         apply_peer_event(
@@ -1514,7 +1510,7 @@ fn ibd_bad_prev_fork() {
     // tx that does not parse (segwit marker, flag 2). Nothing is queued, A1
     // can be fetched again, and peer 2 is dropped.
     let mut st = IbdWorkState::new(vec![dummy_slot(1), dummy_slot(2)], Some(gen), Some(0));
-    let feed = ConfirmFeed::new();
+    let feed = rbitcoin_ibd::ibd::confirm::ConfirmFeed::new();
     st.record_height(a1, 1);
     st.header_fks
         .insert(a1, hub.ensure_header_fk(&a[0].header).unwrap());
@@ -1597,6 +1593,7 @@ fn ibd_bad_prev_fork() {
             height: 1,
             hash: h(12),
             class: ConfirmRejectClass::ConsensusInvalid,
+            raw_soft: None,
             err: "consensus: script verification failed: script false".into(),
             batch_len: 1,
             sender: None,
@@ -1631,8 +1628,7 @@ fn ibd_bad_prev_fork() {
         h(7),
         ConfirmRejectClass::ConsensusInvalid,
         "consensus: script verification failed: script false",
-        None,
-        None,
+        &hub,
         8,
         None,
         None,
@@ -1644,7 +1640,7 @@ fn ibd_bad_prev_fork() {
     // A cascade requeues twice at the same tip, then halts.
     let mut st = fresh();
     for i in 1..=3 {
-        apply_confirm_reject(&mut st, t + 1, h(9), "connect height not tip+1", None, None);
+        apply_confirm_reject(&mut st, t + 1, h(9), "connect height not tip+1", &hub);
         assert_eq!(st.halt.is_some(), i == 3, "cascade {i}");
         assert!(!st.body.is_rejected(&h(9)));
     }
@@ -1668,7 +1664,21 @@ fn ibd_bad_prev_fork() {
         (0x42, "consensus: bad header: missing retarget first header", false),
     ] {
         let mut st = on_path(n);
-        apply_confirm_reject(&mut st, t + 1, h(n), err, None, None);
+        apply_confirm_reject_class(
+            &mut st,
+            t + 1,
+            h(n),
+            ConfirmRejectClass::from_err_str(err),
+            err,
+            &hub,
+            1,
+            None,
+            None,
+            RejectParent {
+                hash: hub.tip_hash(),
+                unreadable: false,
+            },
+        );
         assert_eq!(st.body.is_rejected(&h(n)), permanent, "{err}");
         match n {
             0x07 => assert!(!st.ordered_set.contains(&h(n)), "blacklist leaves the path"),
@@ -1679,9 +1689,9 @@ fn ibd_bad_prev_fork() {
     let mut st = on_path(0x5b);
     let denserels =
         "consensus: store: corrupt record: invariant: spend annotate missing pin denserels/abs";
-    apply_confirm_reject(&mut st, t + 1, h(0x5b), denserels, None, None);
+    apply_confirm_reject(&mut st, t + 1, h(0x5b), denserels, &hub);
     assert!(st.engine_fault_seen.contains(&h(0x5b)) && st.halt.is_none());
-    apply_confirm_reject(&mut st, t + 1, h(0x5b), denserels, None, None);
+    apply_confirm_reject(&mut st, t + 1, h(0x5b), denserels, &hub);
     assert!(st.halt.is_some(), "second engine fault halts IBD");
     assert!(!st.body.is_rejected(&h(0x5b)));
 
@@ -1699,13 +1709,13 @@ fn ibd_bad_prev_fork() {
     ] {
         hub.query.set_lookup_taken_hi(Some(t + 2));
         hub.query.set_lookup_started_hi(hub.query.lookup_taken_gen(), Some(t + 2));
-        apply_confirm_reject(&mut st, t + 2, h(0x5a), err, q, Some(&hub));
+        apply_confirm_reject(&mut st, t + 2, h(0x5a), err, &hub);
         assert_eq!(hub.query.lookup_taken_hi(), Some(t + 2), "{err}");
         assert_eq!(hub.query.lookup_started_hi(), Some(t + 2), "{err}");
     }
     let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), Some(t));
     st.record_height(h(0x5b), t + 2);
-    let feed = ConfirmFeed::new();
+    let feed = rbitcoin_ibd::ibd::confirm::ConfirmFeed::new();
     hub.query.set_lookup_taken_hi(Some(t + 2));
     hub.query
         .set_lookup_started_hi(hub.query.lookup_taken_gen(), Some(t + 2));
@@ -1715,8 +1725,7 @@ fn ibd_bad_prev_fork() {
         h(0x5b),
         ConfirmRejectClass::EngineFault,
         "invariant: create.loc hole after count",
-        q,
-        Some(&hub),
+        &hub,
         8,
         Some(&feed),
         None,
@@ -1770,7 +1779,7 @@ fn ibd_bad_prev_fork() {
     let (tip, t, lose, win, ext) = fork();
     offer(t + 2, &ext);
     let mut st = IbdWorkState::new(Vec::new(), Some(lose.block_hash()), Some(t + 1));
-    apply_confirm_reject(&mut st, t + 2, ext.block_hash(), bad_prev, q, Some(&hub));
+    apply_confirm_reject(&mut st, t + 2, ext.block_hash(), bad_prev, &hub);
     assert_eq!(hub.tip_hash(), Some(tip), "rewind does not wait for W");
     assert!(planted(&st, t, &win, &ext) && st.reorg.need_getdata().is_empty());
     settle(&win, &ext);
@@ -1782,7 +1791,7 @@ fn ibd_bad_prev_fork() {
     st.ordered.push_back(ext.block_hash());
     st.ordered_set.insert(ext.block_hash());
     st.reorg.hold_body(win.clone());
-    apply_confirm_reject(&mut st, t + 2, ext.block_hash(), bad_prev, q, Some(&hub));
+    apply_confirm_reject(&mut st, t + 2, ext.block_hash(), bad_prev, &hub);
     assert_eq!(hub.tip_hash(), Some(tip));
     assert!(planted(&st, t, &win, &ext));
     assert!(!st.body.is_rejected(&ext.block_hash()));
@@ -1801,7 +1810,7 @@ fn ibd_bad_prev_fork() {
         .is_none());
     let mut st = IbdWorkState::new(Vec::new(), Some(lose.block_hash()), Some(t + 1));
     st.reorg.hold_body(win.clone());
-    apply_confirm_reject(&mut st, t + 2, ext.block_hash(), bad_prev, q, Some(&hub));
+    apply_confirm_reject(&mut st, t + 2, ext.block_hash(), bad_prev, &hub);
     assert_eq!(hub.tip_hash(), Some(tip), "rewind to the fork point");
     assert!(planted(&st, t, &win, &ext) && st.reorg.need_getdata().is_empty());
     assert!(!st.body.is_rejected(&ext.block_hash()));
@@ -1812,7 +1821,7 @@ fn ibd_bad_prev_fork() {
     offer(t + 1, &win);
     offer(t + 2, &ext);
     let mut st = IbdWorkState::new(Vec::new(), Some(lose.block_hash()), Some(t + 1));
-    apply_confirm_reject(&mut st, t + 2, ext.block_hash(), bad_prev, q, Some(&hub));
+    apply_confirm_reject(&mut st, t + 2, ext.block_hash(), bad_prev, &hub);
     assert_eq!(hub.tip_hash(), Some(tip));
     assert!(planted(&st, t, &win, &ext) && st.reorg.need_getdata().is_empty());
     settle(&win, &ext);
@@ -1825,7 +1834,7 @@ fn ibd_bad_prev_fork() {
     st.record_height(ext.block_hash(), t + 2);
     st.ordered.push_back(ext.block_hash());
     st.ordered_set.insert(ext.block_hash());
-    apply_confirm_reject(&mut st, t + 2, ext.block_hash(), bad_prev, q, Some(&hub));
+    apply_confirm_reject(&mut st, t + 2, ext.block_hash(), bad_prev, &hub);
     assert_eq!(hub.query.lookup_taken_hi(), Some(t));
     assert_eq!(hub.tip_hash(), Some(tip));
     assert!(planted(&st, t, &win, &ext) && st.reorg.need_getdata().is_empty());
@@ -2002,8 +2011,7 @@ fn ibd_bad_prev_fork() {
         t + 3,
         b[2].block_hash(),
         "consensus: script verification failed: script false",
-        q,
-        Some(&hub),
+        &hub,
     );
     assert!(st.body.is_rejected(&b[2].block_hash()));
     assert!(st.reorg.invalid.contains(b[2].block_hash().to_byte_array()));
@@ -2046,8 +2054,7 @@ fn ibd_bad_prev_fork() {
         t + 1,
         a1,
         "consensus: bad block: merkle root mismatch",
-        q,
-        None,
+        &hub,
     );
     assert!(!st.body.is_rejected(&a1) && !st.body.is_known_archived(&a1));
     assert!(!hub.query.store().header_txs.has_body(hfk).unwrap());
@@ -2672,7 +2679,11 @@ fn ibd_mutated_body_is_refetched_not_blacklisted() {
             },
             |_, _, r| !r.is_empty(),
         );
-        assert_eq!(rejects, [(hash, ConfirmRejectClass::SoftWire, 1)], "{what}");
+        assert_eq!(
+            rejects,
+            [(hash, ConfirmRejectClass::SoftWire(SoftWireKind::Mutated), 1)],
+            "{what}"
+        );
         let st = &mut rig.st;
         assert!(!st.body.is_rejected(&hash), "{what}");
         assert!(!st.reorg.invalid.contains(raw), "{what}");
@@ -2707,8 +2718,7 @@ fn ibd_mutated_body_is_refetched_not_blacklisted() {
         next,
         ConfirmRejectClass::from_err_str(err),
         err,
-        None,
-        Some(&rig.hub),
+        &rig.hub,
         1,
         None,
         Some(5),
@@ -3023,7 +3033,7 @@ fn ibd_batched_mutated_body_is_isolated_to_its_block() {
     );
     assert_eq!(
         rejects[1..],
-        [(h2, ConfirmRejectClass::SoftWire, 1)],
+        [(h2, ConfirmRejectClass::SoftWire(SoftWireKind::Mutated), 1)],
         "only the mutated block is rejected as wire, alone"
     );
     assert_eq!(rig.hub.tip_height(), Some(t + 2));
@@ -3507,6 +3517,7 @@ fn batched_pin_engine_fault_retries_one_block_at_a_time() {
 /// cascade halt, while stale plans at the same tip halt on the third strike.
 #[test]
 fn cascade_halt_exclusions_for_isolated_soft_and_future_blocks() {
+    let (_dir, hub, _tip, _t) = cr_hub("cascade-excl");
     let hash = h(1);
     let reject = |st: &mut IbdWorkState, class: ConfirmRejectClass, err: &str, batch_len: usize| {
         apply_confirm_reject_class(
@@ -3515,8 +3526,7 @@ fn cascade_halt_exclusions_for_isolated_soft_and_future_blocks() {
             hash,
             class,
             err,
-            None,
-            None,
+            &hub,
             batch_len,
             None,
             None,
@@ -3535,7 +3545,7 @@ fn cascade_halt_exclusions_for_isolated_soft_and_future_blocks() {
         );
         reject(
             &mut st_soft,
-            ConfirmRejectClass::SoftWire,
+            ConfirmRejectClass::SoftWire(SoftWireKind::Mutated),
             "consensus: bad block: merkle root mismatch",
             1,
         );
@@ -3656,7 +3666,8 @@ fn mutated_clear_deferral_lock_release_and_height_replacement() {
     let make_reject = |hash: BlockHash| ConfirmEvent::Reject {
         height,
         hash,
-        class: ConfirmRejectClass::SoftWire,
+        class: ConfirmRejectClass::SoftWire(SoftWireKind::Mutated),
+        raw_soft: Some(SoftWireKind::Mutated),
         err: "consensus: bad-txnmrklroot".to_string(),
         batch_len: 1,
         sender: None,
@@ -3762,7 +3773,7 @@ fn isolated_mutated_head_punishes_its_sender_when_lookup_runs_ahead() {
     let (held_tx, held) = std::sync::mpsc::channel();
     let mut seen = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !seen.contains(&(h1, ConfirmRejectClass::SoftWire, 1)) {
+    while !seen.contains(&(h1, ConfirmRejectClass::SoftWire(SoftWireKind::Mutated), 1)) {
         assert!(Instant::now() < deadline, "no isolated reject: {seen:?}");
         let Ok(ev) = rx.recv_timeout(Duration::from_millis(5)) else {
             continue;
@@ -3781,7 +3792,7 @@ fn isolated_mutated_head_punishes_its_sender_when_lookup_runs_ahead() {
     assert!(
         seen.iter().all(|ev| {
             *ev == (h1, ConfirmRejectClass::Cascade, 2)
-                || *ev == (h1, ConfirmRejectClass::SoftWire, 1)
+                || *ev == (h1, ConfirmRejectClass::SoftWire(SoftWireKind::Mutated), 1)
         }),
         "lookup may emit the isolated verdict before the batch cascade: {seen:?}"
     );
@@ -3804,10 +3815,7 @@ fn isolated_mutated_head_punishes_its_sender_when_lookup_runs_ahead() {
         |_, hash| if hash == h1 { b1.clone() } else { b2.clone() },
         |_, hub, _| hub.tip_hash() == Some(h2),
     );
-    assert!(
-        rejects.iter().all(|r| r.1 != ConfirmRejectClass::SoftWire),
-        "{rejects:?}"
-    );
+    assert!(rejects.iter().all(|r| !r.1.is_soft()), "{rejects:?}");
     rig.finish();
 }
 
@@ -3843,7 +3851,7 @@ fn mutated_verdict_punishes_its_copy_not_a_replacement() {
         let soft = matches!(
             &ev,
             ConfirmEvent::Reject { hash, class, .. }
-                if *hash == h1 && *class == ConfirmRejectClass::SoftWire
+                if *hash == h1 && *class == ConfirmRejectClass::SoftWire(SoftWireKind::Mutated)
         );
         held_tx.send(ev).unwrap();
         if soft {
@@ -3912,7 +3920,10 @@ fn mutated_body_from_an_earlier_run_punishes_no_current_peer() {
     rehydrate_block_queue_into_confirm(&rig.hub, &mut rig.st, &rig.feed).unwrap();
     rig.start_engine();
     let rejects = rig.pump(|_, _| b1.clone(), |_, _, r| !r.is_empty());
-    assert_eq!(rejects, [(h1, ConfirmRejectClass::SoftWire, 1)]);
+    assert_eq!(
+        rejects,
+        [(h1, ConfirmRejectClass::SoftWire(SoftWireKind::Mutated), 1)]
+    );
     assert!(rig.st.slots[0].alive, "run 2's peer did not send that copy");
 
     rig.pump(|_, _| b1.clone(), |_, hub, _| hub.tip_hash() == Some(h1));
@@ -3989,8 +4000,7 @@ fn ibd_flag_zero_tx_block_is_consensus_invalid() {
                 class,
                 err,
                 batch_len,
-                sender: _,
-                parent: _,
+                ..
             }) => break (height, hash, class, err, batch_len),
             Ok(ConfirmEvent::Accepted { .. }) => panic!("a block with an empty tx connected"),
             Err(RecvTimeoutError::Timeout) => {
@@ -4014,6 +4024,7 @@ fn ibd_flag_zero_tx_block_is_consensus_invalid() {
         height,
         hash,
         class,
+        raw_soft: class.soft_kind(),
         err,
         batch_len,
         sender: None,
@@ -4523,7 +4534,7 @@ fn spend_of_a_create_the_head_lost_before_a_roll_is_not_invalid() {
 #[test]
 fn ibd_refused_body_is_asked_again() {
     use rbitcoin_ibd::ibd::assign::{assign_work_ordered, AssignDepth};
-    use rbitcoin_ibd::ibd::confirm::{ConfirmEvent, ConfirmFeed};
+    use rbitcoin_ibd::ibd::confirm::ConfirmEvent;
     use rbitcoin_ibd::ibd::events::{apply_confirm_events, apply_peer_event};
     use rbitcoin_ibd::ibd::path::seed_work_path_from_store;
     use rbitcoin_ibd::ibd::status::LoopStats;
@@ -4547,7 +4558,7 @@ fn ibd_refused_body_is_asked_again() {
         hub.tip_height(),
     );
     seed_work_path_from_store(&mut st, &hub);
-    let feed = ConfirmFeed::new();
+    let feed = rbitcoin_ibd::ibd::confirm::ConfirmFeed::new();
     let mut book = AddrMan::new();
     let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 1);
     let (cfg, stats) = (IbdConfig::for_test(), LoopStats::default());
@@ -4596,7 +4607,8 @@ fn ibd_refused_body_is_asked_again() {
     tx.send(ConfirmEvent::Reject {
         height: 2,
         hash: a2,
-        class: ConfirmRejectClass::SoftWire,
+        class: ConfirmRejectClass::SoftWire(SoftWireKind::Context),
+        raw_soft: Some(SoftWireKind::Context),
         err: "body queue wire does not decode".into(),
         batch_len: 1,
         sender: None,
@@ -4772,8 +4784,7 @@ fn coord_loop_body_and_reject_apply_from_event_facts() {
         rejected,
         ConfirmRejectClass::ConsensusInvalid,
         "consensus: script verification failed: script false",
-        Some(hub.query.as_ref()),
-        Some(&hub),
+        &hub,
         1,
         None,
         None,
@@ -5108,7 +5119,7 @@ fn assert_abandoned_reopen_bounds_and_probe() {
         sender: Some(sender),
         parent: BadPrevParent::Tip,
         retry_tip_child: false,
-        bad_prev: false,
+        soft_kind: SoftWireKind::Mutated,
         was_occupant: true,
     };
     let make_state = |ids: &[usize]| {
@@ -5128,7 +5139,7 @@ fn assert_abandoned_reopen_bounds_and_probe() {
     apply_headers_event(&mut st, &hub, 1, vec![a.header]);
     assert!(st.ordered_set.contains(&hash));
     for _ in 0..MUTATED_COPIES_BEFORE_ABANDON {
-        finish_deferred_archived_clear(&mut st, Some(&hub), &copy(1));
+        finish_deferred_archived_clear(&mut st, &hub, &copy(1));
     }
     assert!(st.unservable.contains(&hash));
     apply_headers_event(&mut st, &hub, 1, vec![a.header]);
@@ -5138,14 +5149,14 @@ fn assert_abandoned_reopen_bounds_and_probe() {
     assert!(may_serve(&st, 2, &hash) && !may_serve(&st, 1, &hash));
     let _ = plan_header_batch(&mut st, &hub, 1, vec![a.header]);
     assert!(!may_serve(&st, 1, &hash));
-    finish_deferred_archived_clear(&mut st, Some(&hub), &copy(2));
+    finish_deferred_archived_clear(&mut st, &hub, &copy(2));
     assert!(st.unservable.contains(&hash));
     apply_headers_event(&mut st, &hub, 2, vec![a.header]);
     assert!(st.unservable.contains(&hash));
     for peer in [3, 4] {
         apply_headers_event(&mut st, &hub, peer, vec![a.header]);
         assert!(!st.unservable.contains(&hash));
-        finish_deferred_archived_clear(&mut st, Some(&hub), &copy(peer));
+        finish_deferred_archived_clear(&mut st, &hub, &copy(peer));
         assert!(st.unservable.contains(&hash));
     }
     apply_headers_event(&mut st, &hub, 5, vec![a.header]);
@@ -5157,7 +5168,7 @@ fn assert_abandoned_reopen_bounds_and_probe() {
     let mut pst = make_state(&[1, 2]);
     on_headers_batch(&mut pst, &hub2, 1, vec![a.header], &fks);
     for _ in 0..MUTATED_COPIES_BEFORE_ABANDON {
-        finish_deferred_archived_clear(&mut pst, Some(&hub2), &copy(1));
+        finish_deferred_archived_clear(&mut pst, &hub2, &copy(1));
     }
     assert!(pst.unservable.contains(&hash));
     pst.header_walk.probe_open = Some(2);
@@ -5224,10 +5235,10 @@ fn abandoned_a_at(
             sender: Some(1),
             parent: BadPrevParent::Tip,
             retry_tip_child: false,
-            bad_prev: false,
+            soft_kind: SoftWireKind::Mutated,
             was_occupant: true,
         };
-        finish_deferred_archived_clear(&mut st, Some(&hub), &copy);
+        finish_deferred_archived_clear(&mut st, &hub, &copy);
     }
     assert!(st.unservable.contains(&hash), "peer 1's copies abandon A");
     (dir, hub, st, a)

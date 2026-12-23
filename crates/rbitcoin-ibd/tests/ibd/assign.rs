@@ -176,7 +176,7 @@ fn assert_path_split_and_gate() {
         st.header_walk.tip.hash = Some(second.block_hash());
         st.header_walk.tip.height = 2;
         let shared = std::sync::Mutex::new(st);
-        rbitcoin_ibd::ibd::settle_disconnected_heavier_for_test(&shared, &hub);
+        let _ = rbitcoin_ibd::ibd::reorg::consider_disconnected_heavier(&shared, &hub);
         assert_eq!(
             hub.tip_height(),
             Some(0),

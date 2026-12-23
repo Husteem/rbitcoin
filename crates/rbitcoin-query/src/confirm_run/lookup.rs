@@ -1150,7 +1150,7 @@ pub fn confirm_archive_kind(
     } else if n_need == n_headers {
         Ok(ConfirmArchiveKind::AllNeedBody)
     } else {
-        Err(ConfirmError::Store(StoreError::Corrupt(
+        Err(ConfirmError::Store(StoreError::Stale(
             "invariant: confirm batch mixed archived",
         )))
     }

@@ -342,7 +342,7 @@ fn write_phase_inner(
     match write_batch_vs_tip(tip, batch.prepared.iter().map(|p| p.height.0)) {
         WriteBatchVsTip::AllOld => return finish_already_committed_write(query, batch),
         WriteBatchVsTip::SpansTip => {
-            return Err(ConfirmError::Store(rbitcoin_store::StoreError::Corrupt(
+            return Err(ConfirmError::Store(rbitcoin_store::StoreError::Stale(
                 "invariant: write batch spans tip",
             )));
         }

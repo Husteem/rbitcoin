@@ -2620,8 +2620,7 @@ fn a_retire_whose_failure_is_not_written_leaves_no_resume_point() {
         1,
         p1.block_hash(),
         "bad block: coinbase excess value",
-        Some(hub.query.as_ref()),
-        Some(&hub),
+        &hub,
     );
     assert_eq!(st.header_walk.tip_height(), 0, "the candidate is retired");
     assert_eq!(
@@ -8269,10 +8268,10 @@ fn abandoned_a_under_b(
             sender: Some(0),
             parent: BadPrevParent::Tip,
             retry_tip_child: false,
-            bad_prev: false,
+            soft_kind: rbitcoin_ibd::ibd::SoftWireKind::Mutated,
             was_occupant: true,
         };
-        finish_deferred_archived_clear(&mut st, Some(&hub), &copy);
+        finish_deferred_archived_clear(&mut st, &hub, &copy);
     }
     assert!(st.unservable.contains(&hash), "peer 0's copies abandon A");
     let b = mine(gen, 2);

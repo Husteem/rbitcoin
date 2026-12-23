@@ -492,7 +492,7 @@ fn stale_heavier_rewind_does_not_commit_after_the_tip_moves() {
     *HOOK_SHARED.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::clone(&shared));
     *HOOK_G1.lock().unwrap_or_else(|err| err.into_inner()) = Some(g1.block_hash());
     arm_after_header_rewind_prepare_for_test(Some(commit_deeper_fork_after_prepare));
-    rbitcoin_ibd::ibd::settle_disconnected_heavier_for_test(&shared, &hub);
+    let _ = rbitcoin_ibd::ibd::reorg::consider_disconnected_heavier(&shared, &hub);
 
     assert!(
         HOOK_RAN.load(Ordering::Acquire),
@@ -861,7 +861,11 @@ fn unknown_prev_header_is_soft_reget_not_a_rewind() {
     );
     let msg = err.to_string();
     let class = ConfirmRejectClass::from_net(&err);
-    assert_eq!(class, ConfirmRejectClass::SoftWire, "{msg}");
+    assert_eq!(
+        class,
+        ConfirmRejectClass::SoftWire(rbitcoin_ibd::ibd::SoftWireKind::BadPrev),
+        "{msg}"
+    );
     assert!(is_bad_prev_err(&msg), "{msg}");
 
     let mut st =
@@ -874,8 +878,7 @@ fn unknown_prev_header_is_soft_reget_not_a_rewind() {
         orphan.block_hash(),
         class,
         &msg,
-        Some(hub.query.as_ref()),
-        Some(&hub),
+        &hub,
         1,
         None,
         None,
@@ -1059,7 +1062,7 @@ fn hand_off_both(
     let _ = maybe_rewind_to_best_work_n(&mut st, hub, 3).unwrap();
     st.reorg.clear_explore();
     let shared = Mutex::new(st);
-    rbitcoin_ibd::ibd::settle_disconnected_heavier_for_test(&shared, hub);
+    let _ = rbitcoin_ibd::ibd::reorg::consider_disconnected_heavier(&shared, hub);
     let st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
     assert!(st.reorg.deferred.is_empty(), "nothing is left to retry");
     st
@@ -1119,7 +1122,7 @@ fn deferred_and_off_lock_fork_ranking_matrix() {
     assert_eq!(hub.tip_height(), Some(2));
     st.reorg.clear_explore();
     let shared = Mutex::new(st);
-    rbitcoin_ibd::ibd::settle_disconnected_heavier_for_test(&shared, &hub);
+    let _ = rbitcoin_ibd::ibd::reorg::consider_disconnected_heavier(&shared, &hub);
     assert_eq!(hub.tip_height(), Some(0));
     let st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
     assert_eq!(st.height_to_hash.get(&3), Some(&fork[2]));
@@ -1144,11 +1147,11 @@ fn a_fork_refused_by_a_busy_tip_commit_is_retried() {
         st.reorg.clear_explore();
         assert_eq!(st.reorg.deferred, vec![fork[2]]);
         let shared = Mutex::new(st);
-        rbitcoin_ibd::ibd::settle_disconnected_heavier_for_test(&shared, &hub);
+        let _ = rbitcoin_ibd::ibd::reorg::consider_disconnected_heavier(&shared, &hub);
         assert_eq!(hub.tip_height(), Some(2), "confirm still holds the tip");
         shared
     };
-    rbitcoin_ibd::ibd::settle_disconnected_heavier_for_test(&shared, &hub);
+    let _ = rbitcoin_ibd::ibd::reorg::consider_disconnected_heavier(&shared, &hub);
     assert_eq!(
         hub.tip_height(),
         Some(0),

@@ -331,7 +331,7 @@ fn confirm_archive_kind_refuses_mixed() {
     );
     let err = confirm_archive_kind(3, 2).unwrap_err();
     match err {
-        rbitcoin_query::ConfirmError::Store(rbitcoin_store::StoreError::Corrupt(m)) => {
+        rbitcoin_query::ConfirmError::Store(rbitcoin_store::StoreError::Stale(m)) => {
             assert_eq!(m, "invariant: confirm batch mixed archived");
         }
         other => panic!("expected mixed archived, got {other:?}"),
@@ -2284,7 +2284,7 @@ fn store_start_states_lookup_load_confirm() {
         (Height(h_need), Arc::new(b_need.clone()), None),
     ];
     match confirm_wire_lookup_stamp(&q, &params, ms, &mixed_arcs, None) {
-        Err(rbitcoin_query::ConfirmError::Store(rbitcoin_store::StoreError::Corrupt(m))) => {
+        Err(rbitcoin_query::ConfirmError::Store(rbitcoin_store::StoreError::Stale(m))) => {
             assert_eq!(m, "invariant: confirm batch mixed archived");
         }
         Ok(_) => panic!("mixed lookup stamp must fail closed"),
@@ -2298,7 +2298,7 @@ fn store_start_states_lookup_load_confirm() {
         &mixed_run,
         &ScriptPreverified::new(),
     ) {
-        Err(rbitcoin_query::ConfirmError::Store(rbitcoin_store::StoreError::Corrupt(m))) => {
+        Err(rbitcoin_query::ConfirmError::Store(rbitcoin_store::StoreError::Stale(m))) => {
             assert_eq!(m, "invariant: confirm batch mixed archived");
         }
         Ok(_) => panic!("mixed one-shot load must fail closed"),

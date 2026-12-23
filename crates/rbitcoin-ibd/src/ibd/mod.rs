@@ -64,7 +64,7 @@ pub use assign_plan::need_ready_headroom;
 use assign_plan::want_headers_beyond_soft_cap;
 use confirm::{offer_confirm_ready, spawn_confirm_engine, ConfirmEvent, ConfirmFeed};
 #[cfg(debug_assertions)]
-pub use confirm::{ConfirmRejectClass, RejectParent};
+pub use confirm::{ConfirmRejectClass, RejectParent, SoftWireKind};
 
 use assign::bq_pipeline_saturated;
 pub use assign::{assign_work_ordered, AssignDepth};
@@ -319,7 +319,7 @@ fn release_archived_clears<'a>(
     }
     st_guard = HeldShared::lock(shared);
     for item in pending {
-        events::finish_deferred_archived_clear(&mut st_guard, Some(hub), &item);
+        events::finish_deferred_archived_clear(&mut st_guard, hub, &item);
     }
     st_guard
 }
@@ -352,17 +352,6 @@ pub fn apply_confirm_events_for_test(
         &mut progress,
         None,
     );
-}
-
-/// Same drop, header walk, and commit as the coordinator assign turn.
-#[cfg(feature = "testutil")]
-#[doc(hidden)]
-pub fn settle_disconnected_heavier_for_test(
-    shared: &std::sync::Mutex<state::IbdWorkState>,
-    hub: &ChainHub,
-) {
-    let st_guard = HeldShared::lock(shared);
-    drop(settle_disconnected_heavier(st_guard, shared, hub));
 }
 
 /// Default max **concurrent** unique block downloads (in-flight getdata).
