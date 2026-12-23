@@ -155,6 +155,7 @@ async fn mempool_reply_journey() {
     refuses_a_peer_without_the_permission(&hub).await;
     sends_the_pool_best_chunk_first_and_serves_it(&hub, &mp, &cheap).await;
     hides_an_isolated_tx_that_leaves_during_the_reply(&hub, &mp).await;
+    hides_an_isolated_tx_that_leaves_during_a_getdata(&hub, &mp).await;
 }
 
 async fn waits_for_the_pool_purge_and_for_send_room(
@@ -270,13 +271,34 @@ async fn hides_an_isolated_tx_that_leaves_during_the_reply(hub: &ChainHub, mp: &
     let mut p = Asker::new(hub, Some("mempool"), PeerConnType::Inbound);
     p.send(hub, NetworkMessage::MemPool).await;
     let pool = Arc::clone(mp);
-    mp.set_after_reply_rows(move || {
+    mp.set_between_relay_reads(move || {
         pool.remove_for_block(&[id]);
     });
     let sent = announced(&p.heartbeat(hub).await);
     assert!(!mp.contains(&id), "the removal ran during the reply");
     assert_eq!(sent.len(), 6, "the rest of the pool");
     assert!(!sent.contains(&own.compute_wtxid()));
+}
+
+/// The peer knows the hash of a local tx in isolated broadcast, and its INV
+/// sequence is past it. The tx leaves the pool while the `getdata` is answered.
+async fn hides_an_isolated_tx_that_leaves_during_a_getdata(hub: &ChainHub, mp: &Arc<MempoolHub>) {
+    let own = spend(coinbase_txid(hub, 7), COINBASE - 91_000);
+    let id = own.compute_txid();
+    mp.admit_from(&own, TxOrigin::Local).unwrap();
+    let mut p = Asker::new(hub, Some("mempool"), PeerConnType::Inbound);
+    p.peer.note_tx_inv_seq_at_least(u64::MAX);
+    let pool = Arc::clone(mp);
+    mp.set_between_relay_reads(move || {
+        pool.remove_for_block(&[id]);
+    });
+    let own = Inventory::WTx(own.compute_wtxid());
+    p.send(hub, NetworkMessage::GetData(vec![own])).await;
+    match p.sent().as_slice() {
+        [NetworkMessage::NotFound(items)] => assert_eq!(items, &[own]),
+        other => panic!("expected notfound, got {other:?}"),
+    }
+    mp.remove_for_block(&[id]);
 }
 
 async fn start_node(label: &str) -> (rbitcoin_query::testutil::TempDir, rbitcoin_net::P2PNode) {

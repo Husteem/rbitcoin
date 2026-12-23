@@ -89,12 +89,7 @@ fn list_pool(hub: &ChainHub, s: &LivePeer) -> Vec<Inventory> {
     };
     let (rows, last_seq) = mp.relay_rows_in_mining_order();
     #[cfg(debug_assertions)]
-    {
-        let hook = mp.after_reply_rows.lock().unwrap().take();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
+    mp.run_between_relay_reads();
     let peer_min = s.minfeefilter_sat_kvb();
     let reply = rows
         .into_iter()

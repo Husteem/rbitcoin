@@ -1561,9 +1561,10 @@ pub struct MempoolHub {
     /// ([`Self::set_after_tip_txid_read`]). Production leaves it empty.
     #[cfg(debug_assertions)]
     after_tip_txid_read: Mutex<Option<crate::chain::TestHook>>,
-    /// Runs once after a `mempool` reply has collected its rows.
+    /// Test hook. Runs once after a `mempool` reply has collected its rows, or
+    /// between the two reads of [`Self::serves_unannounced`].
     #[cfg(debug_assertions)]
-    pub(crate) after_reply_rows: Mutex<Option<crate::chain::TestHook>>,
+    between_relay_reads: Mutex<Option<crate::chain::TestHook>>,
     /// Test hook. Runs once on the thread that verifies the scripts of the
     /// txid it names, right before that check ([`Self::set_before_scripts`]).
     /// Production leaves it empty.
@@ -2424,7 +2425,7 @@ impl MempoolHub {
             #[cfg(debug_assertions)]
             after_tip_txid_read: Mutex::new(None),
             #[cfg(debug_assertions)]
-            after_reply_rows: Mutex::new(None),
+            between_relay_reads: Mutex::new(None),
             #[cfg(debug_assertions)]
             before_scripts: Mutex::new(None),
             recent_rejects: Mutex::new(RecentRejects::default()),
@@ -3868,11 +3869,20 @@ impl MempoolHub {
             .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
     }
 
-    /// Runs `hook` once, after the next `mempool` reply has collected its rows.
+    #[cfg(debug_assertions)]
+    pub(crate) fn run_between_relay_reads(&self) {
+        let hook = self.between_relay_reads.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Runs `hook` once, after the next `mempool` reply has collected its rows
+    /// or between the two reads of the next unannounced `getdata`.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
-    pub fn set_after_reply_rows(&self, hook: impl FnOnce() + Send + 'static) {
-        *self.after_reply_rows.lock().unwrap() = Some(Box::new(hook));
+    pub fn set_between_relay_reads(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.between_relay_reads.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Run `hook` once on the thread that next verifies `txid`'s scripts,
@@ -7631,7 +7641,14 @@ impl MempoolHub {
     /// past the entry, and the tx is not in isolated broadcast. A later tx
     /// moves the sequence past one that is.
     pub(crate) fn serves_unannounced(&self, txid: &Txid, wtxid: &Wtxid, last_inv: u64) -> bool {
-        self.is_relay_servable(wtxid, last_inv) && !self.skip_standing_inv(txid)
+        // In this order. A removal drops the relay row before the local mark, so
+        // a tx whose mark is gone here has no row in the second read.
+        if self.skip_standing_inv(txid) {
+            return false;
+        }
+        #[cfg(debug_assertions)]
+        self.run_between_relay_reads();
+        self.is_relay_servable(wtxid, last_inv)
     }
 
     /// Entry sequence for a live wtxid, if we assigned one.
