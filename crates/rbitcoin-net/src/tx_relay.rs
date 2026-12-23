@@ -765,7 +765,6 @@ fn package_eval_reason(e: &AcceptError) -> Option<&'static str> {
     match e {
         AcceptError::Policy("missing-ephemeral-spends") => Some("unspent-dust"),
         AcceptError::ClusterTooLarge { .. } => Some("too-large-cluster"),
-        AcceptError::PackageConflict => Some("conflict-in-package"),
         _ => None,
     }
 }

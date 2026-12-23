@@ -329,6 +329,10 @@ impl PackageMembers {
     pub(crate) fn intersects<'a>(&self, ids: impl IntoIterator<Item = &'a Txid>) -> bool {
         ids.into_iter().any(|id| self.contains(id))
     }
+
+    pub(crate) fn add_to(&self, out: &mut BTreeSet<Txid>) {
+        out.extend(self.ids.iter().copied());
+    }
 }
 
 /// Side effects of a recordable accept failure (recent-invalid / compact-block extra).
@@ -2171,10 +2175,20 @@ impl ActiveMempool {
         let _ = self.store.sync_deaths();
 
         let trim_now = trim && prep.package.is_none();
+        let mut protected = BTreeSet::new();
+        if let Some(package) = &prep.package {
+            package.add_to(&mut protected);
+        }
+        protected.extend(
+            tx.input
+                .iter()
+                .map(|i| i.previous_output.txid)
+                .filter(|id| self.graph.contains(id)),
+        );
         self.last_evicted.clear();
         let mut evicted = match self.ensure_free_slot(
             trim_now.then_some((fee_sat, adj_weight, weight)),
-            prep.package.as_deref(),
+            &protected,
         ) {
             Ok(evicted) => evicted,
             Err(e) => {
@@ -2740,7 +2754,7 @@ impl ActiveMempool {
     pub fn ensure_free_slot(
         &mut self,
         trimmed: Option<(u64, u64, u64)>,
-        protected: Option<&PackageMembers>,
+        protected: &BTreeSet<Txid>,
     ) -> Result<Vec<Txid>, AcceptError> {
         if self.store.has_free_slot() {
             return Ok(Vec::new());
@@ -2790,13 +2804,13 @@ impl ActiveMempool {
 
     #[doc(hidden)]
     pub fn evict_worst_chunks(&mut self, until: EvictUntil) -> Result<Vec<Txid>, AcceptError> {
-        self.evict_worst_chunks_avoiding(until, None)
+        self.evict_worst_chunks_avoiding(until, &BTreeSet::new())
     }
 
     fn evict_worst_chunks_avoiding(
         &mut self,
         until: EvictUntil,
-        protected: Option<&PackageMembers>,
+        protected: &BTreeSet<Txid>,
     ) -> Result<Vec<Txid>, AcceptError> {
         let mut gone = Vec::new();
         loop {
@@ -2812,15 +2826,15 @@ impl ActiveMempool {
                     }
                 }
             }
-            if protected.is_some_and(|package| {
-                self.graph.worst_chunk().is_some_and(|(_, chunk)| {
+            if !protected.is_empty()
+                && self.graph.worst_chunk().is_some_and(|(_, chunk)| {
                     chunk.txids.iter().any(|t| {
                         self.graph
                             .descendant_set(t)
-                            .is_some_and(|removed| package.intersects(&removed))
+                            .is_some_and(|removed| removed.iter().any(|id| protected.contains(id)))
                     })
                 })
-            }) {
+            {
                 self.last_evicted = gone;
                 return Err(AcceptError::Policy("mempool full"));
             }

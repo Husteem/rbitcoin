@@ -1000,6 +1000,28 @@ fn package_slot_eviction_does_not_remove_a_descendant_member() {
     );
 }
 
+/// A package cannot evict its own pool parent to make room for the first
+/// member; the parent is in the eviction tree even though the member is not
+/// in the graph yet.
+#[test]
+fn package_cannot_evict_its_own_pool_parent_for_a_slot() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let parent = spend_tx(ops[0], 99_000);
+    mp.accept_tx(&parent, &utxos, TIP_OK).unwrap();
+    mp.store.testing_pin_full_slot_table();
+    let member = spend_tx(out_of(&parent, 0), 98_000);
+    let err = mp
+        .accept_package(std::slice::from_ref(&member), &utxos, TIP_OK)
+        .expect_err("member cannot evict the parent it spends");
+    assert_eq!(err.to_string(), "policy: mempool full");
+    assert_eq!(
+        package_live_set(&mp),
+        BTreeSet::from([parent.compute_txid()])
+    );
+}
+
 /// A package trim reports the transactions it evicted from the resident pool.
 #[test]
 fn package_final_trim_reports_evicted_resident() {
