@@ -3082,21 +3082,10 @@ impl ActiveMempool {
                 }
             }
         }
-        let trimmed = match self.evict_to_budget() {
-            Ok(trimmed) => trimmed,
-            Err(e) => {
-                self.rollback_accepted_package(&accepted, utxos, tip);
-                self.last_evicted = package.evictions(&accepted, &[]);
-                return Err(e);
-            }
-        };
         if accepted.iter().any(|r| !self.graph.contains(&r.txid)) {
             self.rollback_accepted_package(&accepted, utxos, tip);
-            self.last_evicted = package.evictions(&accepted, &trimmed);
+            self.last_evicted = package.evictions(&accepted, &[]);
             return Err(AcceptError::Policy("mempool full"));
-        }
-        if let Some(last) = accepted.last_mut() {
-            last.evicted.extend(trimmed);
         }
         let ids: Vec<Txid> = accepted.iter().map(|r| r.txid).collect();
         for id in ids {

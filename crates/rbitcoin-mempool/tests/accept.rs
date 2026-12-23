@@ -1022,42 +1022,114 @@ fn package_cannot_evict_its_own_pool_parent_for_a_slot() {
     );
 }
 
-/// A package trim reports the transactions it evicted from the resident pool.
+/// Independent package members cannot take each other's slots. A member
+/// with no in-pool parent is still protected.
 #[test]
-fn package_final_trim_reports_evicted_resident() {
+fn package_slot_eviction_protects_an_independent_member() {
     let dir = tmp_dir();
-    let (ops, utxos) = chain_coins(&[100_000, 100_000]);
+    let (ops, utxos) = chain_coins(&[100_000; 5]);
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let resident = spend_tx(ops[0], 99_000);
-    mp.accept_tx(&resident, &utxos, TIP_OK).unwrap();
-    mp.max_weight = resident.weight().to_wu();
-    let incoming = spend_tx(ops[1], 50_000);
-    let accepted = mp
-        .accept_package(std::slice::from_ref(&incoming), &utxos, TIP_OK)
-        .expect("high-fee package");
-    assert!(mp.graph.contains(&incoming.compute_txid()));
-    assert!(!mp.graph.contains(&resident.compute_txid()));
-    assert_eq!(
-        accepted[0].evicted,
-        vec![resident.compute_txid()],
-        "package trim reports the evicted resident"
-    );
-
-    // A lower-fee member dropped by its own trim leaves the resident and
-    // reports no rolled-back member as a failed eviction.
-    let dir = tmp_dir();
-    let resident = spend_tx(ops[0], 98_000);
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    mp.accept_tx(&resident, &utxos, TIP_OK).unwrap();
-    mp.max_weight = resident.weight().to_wu();
-    let lower = spend_tx(ops[1], 99_000);
+    let first_resident = spend_tx(ops[0], 99_000);
+    let second_resident = spend_tx(ops[1], 97_000);
+    mp.accept_tx(&first_resident, &utxos, TIP_OK).unwrap();
+    mp.accept_tx(&second_resident, &utxos, TIP_OK).unwrap();
+    mp.store.testing_pin_full_slot_table();
+    let first = spend_tx(ops[2], 98_000);
+    let second = spend_tx(ops[3], 96_000);
+    let third = spend_tx(ops[4], 95_000);
     let err = mp
-        .accept_package(std::slice::from_ref(&lower), &utxos, TIP_OK)
-        .expect_err("trim drops the lower-fee member");
+        .accept_package(
+            &[first.clone(), second.clone(), third.clone()],
+            &utxos,
+            TIP_OK,
+        )
+        .expect_err("middle member cannot evict the first member");
     assert_eq!(err.to_string(), "policy: mempool full");
     assert_eq!(
         package_live_set(&mp),
-        BTreeSet::from([resident.compute_txid()])
+        BTreeSet::from([second_resident.compute_txid()])
+    );
+}
+
+/// A package that would take a resident's slot and then drop the new member
+/// at the weight trim is refused before the resident is evicted.
+#[test]
+fn package_trim_refuses_before_evicting_a_resident() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000, 100_000, 100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let residents = [
+        spend_tx(ops[0], 90_000),
+        spend_tx(ops[1], 80_000),
+        spend_tx(ops[2], 70_000),
+    ];
+    for tx in &residents {
+        mp.accept_tx(tx, &utxos, TIP_OK).unwrap();
+    }
+    mp.store.testing_pin_full_slot_table();
+    mp.max_weight = mp.graph.total_weight();
+    let cheap = ver_tx(&[ops[3]], 2, vec![pay(49_500), pay(49_500)]);
+    assert!(cheap.weight().to_wu() > residents[0].weight().to_wu());
+    let err = mp
+        .accept_package(std::slice::from_ref(&cheap), &utxos, TIP_OK)
+        .expect_err("package would only trade a resident for a trimmed member");
+    assert_eq!(err.to_string(), "policy: mempool full");
+    for tx in &residents {
+        assert!(mp.graph.contains(&tx.compute_txid()), "resident stays");
+    }
+    assert!(!mp.graph.contains(&cheap.compute_txid()));
+    assert!(mp.take_failed_evictions().is_empty());
+}
+
+/// A failed package reports slot evictions from its accepted members and
+/// omits the rolled-back members themselves.
+#[test]
+fn package_failure_reports_accepted_slot_eviction() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000, 100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let resident = spend_tx(ops[0], 99_000);
+    let resident_id = resident.compute_txid();
+    mp.accept_tx(&resident, &utxos, TIP_OK).unwrap();
+    mp.store.testing_pin_full_slot_table();
+    let first = spend_tx(ops[1], 50_000);
+    let second = spend_tx(ops[2], 100_000);
+    let err = mp
+        .accept_package(&[first.clone(), second.clone()], &utxos, TIP_OK)
+        .expect_err("second member fails min relay");
+    assert!(
+        matches!(
+            err,
+            AcceptError::Policy("mempool min fee") | AcceptError::Policy("min relay fee")
+        ),
+        "{err}"
+    );
+    assert!(
+        package_live_set(&mp).is_empty(),
+        "{:?}",
+        package_live_set(&mp)
+    );
+    assert_eq!(mp.take_failed_evictions(), vec![resident_id]);
+}
+
+/// A later member's trim dropping an earlier independent member fails the
+/// package instead of returning its results.
+#[test]
+fn package_later_trim_dropping_member_rolls_back() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let first = spend_tx(ops[0], 99_000);
+    let second = spend_tx(ops[1], 50_000);
+    mp.max_weight = first.weight().to_wu();
+    let err = mp
+        .accept_package(&[first.clone(), second.clone()], &utxos, TIP_OK)
+        .expect_err("second member trims the first");
+    assert_eq!(err.to_string(), "policy: mempool full");
+    assert!(
+        package_live_set(&mp).is_empty(),
+        "{:?}",
+        package_live_set(&mp)
     );
     assert!(mp.take_failed_evictions().is_empty());
 }
