@@ -1042,6 +1042,24 @@ fn package_final_trim_reports_evicted_resident() {
         vec![resident.compute_txid()],
         "package trim reports the evicted resident"
     );
+
+    // A lower-fee member dropped by its own trim leaves the resident and
+    // reports no rolled-back member as a failed eviction.
+    let dir = tmp_dir();
+    let resident = spend_tx(ops[0], 98_000);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    mp.accept_tx(&resident, &utxos, TIP_OK).unwrap();
+    mp.max_weight = resident.weight().to_wu();
+    let lower = spend_tx(ops[1], 99_000);
+    let err = mp
+        .accept_package(std::slice::from_ref(&lower), &utxos, TIP_OK)
+        .expect_err("trim drops the lower-fee member");
+    assert_eq!(err.to_string(), "policy: mempool full");
+    assert_eq!(
+        package_live_set(&mp),
+        BTreeSet::from([resident.compute_txid()])
+    );
+    assert!(mp.take_failed_evictions().is_empty());
 }
 
 /// `n` bare `OP_CHECKMULTISIG` outputs: legacy cost `n × 20 × 4`.

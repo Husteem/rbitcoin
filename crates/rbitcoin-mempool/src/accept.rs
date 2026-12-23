@@ -333,6 +333,20 @@ impl PackageMembers {
     pub(crate) fn add_to(&self, out: &mut BTreeSet<Txid>) {
         out.extend(self.ids.iter().copied());
     }
+
+    pub(crate) fn evictions(&self, accepted: &[AcceptResult], extra: &[Txid]) -> Vec<Txid> {
+        let mut out = Vec::new();
+        for id in accepted
+            .iter()
+            .flat_map(|r| r.evicted.iter().copied())
+            .chain(extra.iter().copied())
+        {
+            if !self.contains(&id) && !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        out
+    }
 }
 
 /// Side effects of a recordable accept failure (recent-invalid / compact-block extra).
@@ -2174,7 +2188,7 @@ impl ActiveMempool {
         // A failed sync leaves `deaths_unsynced` set for `persist_due`.
         let _ = self.store.sync_deaths();
 
-        let trim_now = trim && prep.package.is_none();
+        let trim_now = trim;
         let mut protected = BTreeSet::new();
         if let Some(package) = &prep.package {
             package.add_to(&mut protected);
@@ -2826,6 +2840,9 @@ impl ActiveMempool {
                     }
                 }
             }
+            // The worst chunk is removed in full by `unlink_tree`. If that
+            // set holds a protected tx, fail rather than evict a higher-
+            // feerate resident to keep the worst chunk.
             if !protected.is_empty()
                 && self.graph.worst_chunk().is_some_and(|(_, chunk)| {
                     chunk.txids.iter().any(|t| {
@@ -3057,8 +3074,10 @@ impl ActiveMempool {
             ) {
                 Ok(r) => accepted.push(r),
                 Err(e) => {
+                    let failed = std::mem::take(&mut self.last_evicted);
                     self.restore_undone(utxos, tip);
                     self.rollback_accepted_package(&accepted, utxos, tip);
+                    self.last_evicted = package.evictions(&accepted, &failed);
                     return Err(e);
                 }
             }
@@ -3067,12 +3086,13 @@ impl ActiveMempool {
             Ok(trimmed) => trimmed,
             Err(e) => {
                 self.rollback_accepted_package(&accepted, utxos, tip);
+                self.last_evicted = package.evictions(&accepted, &[]);
                 return Err(e);
             }
         };
         if accepted.iter().any(|r| !self.graph.contains(&r.txid)) {
             self.rollback_accepted_package(&accepted, utxos, tip);
-            self.last_evicted = trimmed;
+            self.last_evicted = package.evictions(&accepted, &trimmed);
             return Err(AcceptError::Policy("mempool full"));
         }
         if let Some(last) = accepted.last_mut() {
