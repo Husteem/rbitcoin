@@ -715,7 +715,8 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
                 tip_h,
             );
             tried.extend(wave.iter().copied());
-            if !self.gather(|s| s.dials.settle()).await {
+            let settled = |s: &mut Self| s.dials.settle() || s.dials.can_start_wave();
+            if !self.gather(settled).await {
                 return Ok(None);
             }
             if !self.slots.is_empty() {
@@ -977,6 +978,8 @@ pub async fn ibd_outcome_cancellable(
     // Background redial — never .await dial on the IBD event loop (that stalled tip).
     let mut last_redial = Instant::now() - Duration::from_secs(15);
     let mut dark_redial_empty: u32 = 0;
+    // The last redial found nothing to dial.
+    let mut book_spent = false;
 
     let accepted = Arc::new(AtomicU32::new(0));
     let start_tip = hub.tip_height().unwrap_or(0);
@@ -1394,7 +1397,7 @@ pub async fn ibd_outcome_cancellable(
             let st = &mut *st_guard;
             let alive_n = st.slots.iter().filter(|s| s.alive).count();
             let target = cfg.target_peers.max(1);
-            let redial_interval = if alive_n == 0 {
+            let redial_interval = if alive_n == 0 && !(book_spent && dials.in_flight()) {
                 cfg.peerless.dark_delay(dark_redial_empty)
             } else {
                 Duration::from_secs(15)
@@ -1429,7 +1432,7 @@ pub async fn ibd_outcome_cancellable(
                 peer_sess.book().len(),
                 already.len()
             );
-                dials.start_wave(
+                let wave = dials.start_wave(
                     peer_sess.book(),
                     want,
                     already,
@@ -1437,6 +1440,7 @@ pub async fn ibd_outcome_cancellable(
                     &represented,
                     hub.tip_height(),
                 );
+                book_spent = wave.is_empty();
                 last_redial = Instant::now();
             }
 

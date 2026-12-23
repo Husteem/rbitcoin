@@ -285,7 +285,8 @@ pub struct DialEnv {
 type DialEnd = Result<PeerSlot, (usize, NetAddr, DialFailKind, String)>;
 
 /// Every outbound dial catch-up has in flight. A wave settles when its dials
-/// end or its ordinary connect bound passes. An I2P dial may run for minutes,
+/// end or its ordinary connect bound passes. One that found nothing to dial
+/// beside dials in flight never settles: it is not a round. An I2P dial may run for minutes,
 /// so it is carried past its wave and reported when it ends. Dropping this
 /// aborts the dials.
 pub struct Dials {
@@ -335,6 +336,15 @@ impl Dials {
         let mut represented = represented.to_vec();
         represented.extend(self.pending.values().copied());
 
+        let mut i2p_room = MAX_I2P_DIALS.saturating_sub(self.i2p_in_flight());
+        let mut has_room = |a: &NetAddr| {
+            if !is_i2p(a) {
+                return true;
+            }
+            let room = i2p_room > 0;
+            i2p_room = i2p_room.saturating_sub(1);
+            room
+        };
         let mut candidates: Vec<NetAddr> = self
             .env
             .connect
@@ -348,6 +358,7 @@ impl Dials {
                 // candidates; skip it here. The dial-time check stays
                 // for bans added after selection.
                 && !self.env.perms.as_ref().is_some_and(|p| p.net_banned(*a))
+                && has_room(a)
             })
             .take(count)
             .collect();
@@ -372,23 +383,30 @@ impl Dials {
         let mut taken = occupied.to_vec();
         let dialing = self.pending.values().chain(&candidates);
         taken.extend(dialing.filter_map(|a| a.socket_addr()));
-        candidates.extend(book.take_dial_candidates_net(
-            count - candidates.len(),
-            &book_ex,
-            &taken,
-            &represented,
-        ));
-        let mut i2p = self.i2p_in_flight();
-        candidates.retain(|a| {
-            i2p += usize::from(is_i2p(a));
-            !is_i2p(a) || i2p <= MAX_I2P_DIALS
-        });
+        loop {
+            let want = count - candidates.len();
+            let picks = book.take_dial_candidates_net(want, &book_ex, &taken, &represented);
+            let picked = picks.len();
+            let kept: Vec<NetAddr> = picks.into_iter().filter(|a| has_room(a)).collect();
+            taken.extend(kept.iter().filter_map(|a| a.socket_addr()));
+            book_ex.extend(&kept);
+            candidates.extend(&kept);
+            if kept.len() == picked {
+                break;
+            }
+            // I2P rows past the limit took places. Offer those to the rest.
+            book_ex.extend(book.dial_order().iter().filter(|a| is_i2p(a)));
+        }
         for &addr in &candidates {
             if already.insert(addr) {
                 self.spawn(addr, tip_h);
             }
         }
-        self.settles_at = Some(started + self.settle_bound(&candidates));
+        self.settles_at = if candidates.is_empty() && !self.tasks.is_empty() {
+            None
+        } else {
+            Some(started + self.settle_bound(&candidates))
+        };
         candidates
     }
 
