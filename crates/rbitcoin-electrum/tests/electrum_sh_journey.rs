@@ -224,11 +224,25 @@ pub fn casa_cap_then_balance_history_unspent(q: &Query) {
     assert!(!unspent.as_array().unwrap().is_empty());
 }
 
-/// Unpaged joins above `--heavy-sh-creates` run one at a time across every
-/// connection, from separate connections and from one batch, while lighter
-/// joins overlap. The armed probe makes each join wait inside for a second
-/// of its kind, so the peaks only stay at 1 because of the lock. A refused
-/// join takes no turn, and a turn is given back after every join.
+#[cfg(debug_assertions)]
+async fn wait_for_heavy_refusals(q: &Query, target: u64) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while q
+            .heavy_turn_refusals
+            .load(std::sync::atomic::Ordering::SeqCst)
+            < target
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("heavy requests wait on held turn");
+}
+
+/// Unpaged joins above `--heavy-sh-creates` refuse while the heavy turn is
+/// held and wait on their task without blocking lighter joins. A join at
+/// exactly `--heavy-sh-creates` stays light and proceeds while the turn is
+/// held.
 #[cfg(debug_assertions)]
 pub async fn heavy_joins_take_turns(q: Arc<Query>) {
     let params = ChainParams::regtest();
@@ -258,7 +272,12 @@ pub async fn heavy_joins_take_turns(q: Arc<Query>) {
         "{err}"
     );
     q.set_max_sh_creates(0);
-    q.sh_join_probe.arm();
+    let refused_before = q
+        .heavy_turn_refusals
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let held = std::sync::Arc::clone(&q.heavy_sh_join)
+        .try_acquire_owned()
+        .expect("turn free");
 
     let mut a = TcpStream::connect(handle.local_addr).await.unwrap();
     let mut b = TcpStream::connect(handle.local_addr).await.unwrap();
@@ -270,6 +289,21 @@ pub async fn heavy_joins_take_turns(q: Arc<Query>) {
     use tokio::io::AsyncWriteExt;
     a.write_all(one(&heavy).as_bytes()).await.unwrap();
     b.write_all(one(&heavy).as_bytes()).await.unwrap();
+    // Both heavy requests must refuse and wait while the turn is held.
+    wait_for_heavy_refusals(&q, refused_before + 2).await;
+    // Light joins are unaffected while the heavy turn is held.
+    let light_a = format!("{:064x}", 0x11);
+    let light_b = format!("{:064x}", 0x22);
+    let mut l = TcpStream::connect(handle.local_addr).await.unwrap();
+    let light_batch = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        electrum_tcp_batch(&mut l, &[balance(3, &light_a), balance(4, &light_b)]),
+    )
+    .await
+    .expect("light joins proceed while heavy turn is held");
+    assert_eq!(light_batch.as_array().expect("array").len(), 2);
+    drop(held);
+
     let mut answers = Vec::new();
     for s in [&mut a, &mut b] {
         let mut line = String::new();
@@ -279,8 +313,6 @@ pub async fn heavy_joins_take_turns(q: Arc<Query>) {
     assert_eq!(answers[0]["result"], answers[1]["result"], "{answers:?}");
     assert!(answers[0]["result"]["confirmed"].as_u64().unwrap() > 0);
 
-    let light_a = format!("{:064x}", 0x11);
-    let light_b = format!("{:064x}", 0x22);
     let mut c = TcpStream::connect(handle.local_addr).await.unwrap();
     let batch = electrum_tcp_batch(
         &mut c,
@@ -296,44 +328,51 @@ pub async fn heavy_joins_take_turns(q: Arc<Query>) {
     assert_eq!(slots.len(), 4, "{batch}");
     assert_eq!(slots[0]["result"], answers[0]["result"], "{batch}");
     assert_eq!(slots[1]["result"], answers[0]["result"], "{batch}");
-    assert_eq!(q.sh_join_probe.entered(), (2, 4), "two light, four heavy");
-    assert_eq!(
-        q.sh_join_probe.peaks(),
-        (2, 1),
-        "light joins overlap, heavy joins take turns"
-    );
-    q.sh_join_probe.disarm();
 
-    let creates = q
-        .scripthash_create_count(&rbitcoin_primitives::parse_display_hash32(&heavy).unwrap())
-        .unwrap();
-    q.set_heavy_sh_creates(creates);
-    q.sh_join_probe.arm();
-    let mut d = TcpStream::connect(handle.local_addr).await.unwrap();
-    electrum_tcp_rpc(
-        &mut d,
-        1,
-        "blockchain.scripthash.get_balance",
-        json!([heavy]),
-    )
-    .await;
-    assert_eq!(
-        q.sh_join_probe.entered(),
-        (1, 0),
-        "a join at exactly --heavy-sh-creates is light"
-    );
-    q.sh_join_probe.disarm();
+    assert_eq_heavy_cap_is_light(&q, handle.local_addr, &heavy).await;
     q.set_heavy_sh_creates(rbitcoin_query::DEFAULT_HEAVY_SH_CREATES);
     handle.shutdown().await;
 }
 
+#[cfg(debug_assertions)]
+async fn assert_eq_heavy_cap_is_light(q: &Query, addr: std::net::SocketAddr, heavy: &str) {
+    let creates = q
+        .scripthash_create_count(&rbitcoin_primitives::parse_display_hash32(heavy).unwrap())
+        .unwrap();
+    q.set_heavy_sh_creates(creates);
+    let refused_at_eq = q
+        .heavy_turn_refusals
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let held_eq = std::sync::Arc::clone(&q.heavy_sh_join)
+        .try_acquire_owned()
+        .expect("turn free");
+    let mut d = TcpStream::connect(addr).await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        electrum_tcp_rpc(
+            &mut d,
+            1,
+            "blockchain.scripthash.get_balance",
+            json!([heavy]),
+        ),
+    )
+    .await
+    .expect("join at exactly --heavy-sh-creates proceeds while turn is held");
+    assert_eq!(
+        q.heavy_turn_refusals
+            .load(std::sync::atomic::Ordering::SeqCst),
+        refused_at_eq,
+        "a join at exactly --heavy-sh-creates is light"
+    );
+    drop(held_eq);
+}
+
 /// A batch read reports its own dispatch time, not the wait behind a slow
 /// neighbour, and a read that never used the join cache leaves the one an
-/// earlier `get_history` built. The probe holds a lone heavy join for
-/// `SH_JOIN_PROBE_WAIT`, which makes the slow neighbour.
+/// earlier `get_history` built. Holding `heavy_sh_join` makes the slow
+/// neighbour without needing a test probe.
 #[cfg(debug_assertions)]
 pub async fn batch_reads_time_themselves_and_keep_the_join(q: Arc<Query>) {
-    use rbitcoin_query::scripthash::SH_JOIN_PROBE_WAIT;
     let params = ChainParams::regtest();
     let mut cfg = local_cfg(&params);
     cfg.batch_window = 2;
@@ -345,9 +384,21 @@ pub async fn batch_reads_time_themselves_and_keep_the_join(q: Arc<Query>) {
     let call = |id: u32, method: &str, params: Value| json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
 
     q.set_heavy_sh_creates(1);
-    q.sh_join_probe.arm();
+    let refused_before = q
+        .heavy_turn_refusals
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let held = std::sync::Arc::clone(&q.heavy_sh_join)
+        .try_acquire_owned()
+        .expect("turn free");
     let mut a = TcpStream::connect(handle.local_addr).await.unwrap();
+    let q_rel = Arc::clone(&q);
+    let releaser = tokio::spawn(async move {
+        wait_for_heavy_refusals(&q_rel, refused_before + 1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(held);
+    });
     batch_trace_arm();
+    let t_batch = std::time::Instant::now();
     electrum_tcp_batch(
         &mut a,
         &[
@@ -356,6 +407,8 @@ pub async fn batch_reads_time_themselves_and_keep_the_join(q: Arc<Query>) {
         ],
     )
     .await;
+    let batch_wall = t_batch.elapsed();
+    releaser.await.unwrap();
     let trace = batch_trace_snapshot();
     let took = |i: usize| {
         trace
@@ -366,15 +419,17 @@ pub async fn batch_reads_time_themselves_and_keep_the_join(q: Arc<Query>) {
             })
             .unwrap_or_else(|| panic!("no time for {i}: {trace:?}"))
     };
-    assert!(took(0) >= SH_JOIN_PROBE_WAIT, "{trace:?}");
     assert!(
-        took(1) < SH_JOIN_PROBE_WAIT / 2,
-        "the header read reports its own time, not the join ahead of it: {trace:?}"
+        batch_wall >= std::time::Duration::from_millis(200),
+        "batch waited on held turn: {batch_wall:?}"
     );
-    q.sh_join_probe.disarm();
+    assert!(
+        took(1) < batch_wall / 2,
+        "the header read reports its own time, not the wait ahead of it: {trace:?} vs {batch_wall:?}"
+    );
 
     q.set_heavy_sh_creates(rbitcoin_query::DEFAULT_HEAVY_SH_CREATES);
-    q.sh_join_probe.arm();
+    let _ = q.sample_reset_sh_posting_loads();
     let mut b = TcpStream::connect(handle.local_addr).await.unwrap();
     let missing = format!("{:064x}", 0x77);
     electrum_tcp_batch(
@@ -386,17 +441,20 @@ pub async fn batch_reads_time_themselves_and_keep_the_join(q: Arc<Query>) {
         ],
     )
     .await;
+    assert!(
+        q.sample_reset_sh_posting_loads() >= 1,
+        "initial get_history builds the join"
+    );
     let again = electrum_tcp_rpc(&mut b, 4, "blockchain.scripthash.get_history", json!([sh])).await;
     assert!(
         again["result"].as_array().is_some_and(|r| !r.is_empty()),
         "{again}"
     );
     assert_eq!(
-        q.sh_join_probe.entered(),
-        (1, 0),
+        q.sample_reset_sh_posting_loads(),
+        0,
         "the later get_history reuses the batch's join"
     );
-    q.sh_join_probe.disarm();
     handle.shutdown().await;
 }
 

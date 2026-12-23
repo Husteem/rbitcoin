@@ -1999,33 +1999,42 @@ fn sh_two_blocks(
 }
 
 fn check_sh_posting_gap_and_torn_read() {
-    struct ClearGap;
-    impl Drop for ClearGap {
-        fn drop(&mut self) {
-            rbitcoin_query::scripthash::set_sh_posting_gap_for_test(None);
-        }
-    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Durable-before-pending commit gap: apply_sh_pending bumps publish_seq,
+    //    so read_stable_sh_publish retries and returns the consistent snapshot.
     {
         let (_dir, q, sh, txid0, txid1) = sh_two_blocks("sh-posting-gap");
         assert_eq!(q.store.scripthash.create_fks(&sh).unwrap().len(), 1);
         assert_eq!(q.pending_sh_create_fks(&sh).len(), 1);
-        let _clear = ClearGap;
-        rbitcoin_query::scripthash::set_sh_posting_gap_for_test(Some(
-            apply_sh_pending_in_posting_gap,
-        ));
-        let first = q.scripthash_history(&sh).unwrap();
-        assert!(q.pending_sh_create_fks(&sh).is_empty());
-        assert_eq!(q.store.scripthash.create_fks(&sh).unwrap().len(), 2);
+        let attempts = AtomicUsize::new(0);
+        let (durable, pending) = q
+            .read_stable_sh_publish(|query| {
+                let n = attempts.fetch_add(1, Ordering::Relaxed);
+                let pending = query.pending_sh_create_fks(&sh);
+                let durable = query.store.scripthash.create_fks(&sh)?;
+                if n == 0 {
+                    apply_sh_pending_in_posting_gap(query)?;
+                }
+                Ok((durable, pending))
+            })
+            .expect("retries across publish_seq bump");
+        assert!(attempts.load(Ordering::Relaxed) >= 2);
+        assert_eq!(durable.len(), 2);
+        assert!(pending.is_empty());
         let mut want = vec![txid0, txid1];
         want.sort();
-        let txids = |rows: &[rbitcoin_query::ScriptHashHistoryItem]| {
-            let mut got: Vec<[u8; 32]> = rows.iter().map(|r| r.txid).collect();
-            got.sort();
-            got
-        };
-        assert_eq!(txids(&first), want);
-        assert_eq!(txids(&q.scripthash_history(&sh).unwrap()), want);
+        let mut got: Vec<[u8; 32]> = q
+            .scripthash_history(&sh)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.txid)
+            .collect();
+        got.sort();
+        assert_eq!(got, want);
     }
+
+    // 2. Torn read accompanied by publish_seq bump retries and succeeds.
     {
         let (_dir, q) = temp_query("sh-torn-posting");
         let (h0, t0) = coinbase_block(0, Fk::NULL, None);
@@ -2034,12 +2043,50 @@ fn check_sh_posting_gap_and_torn_read() {
         q.confirm_block(Height(0), &h0.hash).unwrap();
         q.release_index_writebehind(Height(0));
         q.apply_sh_pending().unwrap();
-        let _clear = ClearGap;
-        rbitcoin_query::scripthash::set_sh_posting_gap_for_test(Some(torn_posting_read));
+        let sh = script_hash(&[0x51]);
+        let attempts = AtomicUsize::new(0);
         let rows = q
-            .scripthash_history(&script_hash(&[0x51]))
+            .read_stable_sh_publish(|query| {
+                if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    torn_posting_read(query)?;
+                }
+                query.store.scripthash.create_fks(&sh)
+            })
             .expect("retries once sequence moves");
-        assert_eq!((rows.len(), rows[0].txid), (1, txid0));
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(q.scripthash_history(&sh).unwrap()[0].txid, txid0);
+    }
+
+    // 3. Error with unchanged publish_seq propagates immediately without retry.
+    {
+        let (_dir, q) = temp_query("sh-stable-err");
+        let attempts = AtomicUsize::new(0);
+        let err = q
+            .read_stable_sh_publish::<()>(|_| {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                Err(StoreError::Corrupt("unchanged seq error"))
+            })
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Corrupt("unchanged seq error")));
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    }
+
+    // 4. Odd publish_seq waits until a concurrent writer finishes (even seq).
+    {
+        let (_dir, q) = temp_query("sh-odd-seq");
+        let q = std::sync::Arc::new(q);
+        q.sh.publish_seq.store(1, Ordering::Release);
+        let writer_q = std::sync::Arc::clone(&q);
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            writer_q.sh.publish_seq.store(2, Ordering::Release);
+        });
+        let seen = q
+            .read_stable_sh_publish(|query| Ok(query.sh.publish_seq.load(Ordering::Acquire)))
+            .unwrap();
+        writer.join().unwrap();
+        assert_eq!(seen, 2);
     }
 }
 

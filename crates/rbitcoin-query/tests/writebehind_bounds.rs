@@ -299,18 +299,21 @@ fn spend_index_off_hides_a_range_that_is_already_stored() {
     let on = q.spend_abs_offs(std::slice::from_ref(&out)).unwrap();
     assert!(on[0].is_some(), "the spend range is stored, got {on:?}");
     q.set_spend_index(false);
-    let off = q.spend_abs_offs(&[out]).unwrap();
+    let off = q.spend_abs_offs(std::slice::from_ref(&out)).unwrap();
     assert_eq!(off, vec![None]);
     let view = q.pin_chain_view().unwrap().unwrap();
-    assert!(q
-        .spends_of_retained_creates(
-            &rbitcoin_store::script_hash(&[0x51]),
-            &[(0, create_fk)],
-            1,
+    let joined = q
+        .join_known_offs(
+            &[out],
+            &off,
+            scripthash::ShJoinNeed {
+                create_identity: false,
+                spender_identity: true,
+            },
             &view,
         )
-        .unwrap()
-        .is_empty());
+        .unwrap();
+    assert!(!joined[0].spent && joined[0].spenders.is_empty());
     drop(q);
     drop(dir);
 }
