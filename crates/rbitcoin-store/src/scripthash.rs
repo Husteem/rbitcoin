@@ -895,7 +895,8 @@ fn six_digit_name(name: &str) -> Option<u32> {
     }
 }
 
-/// Next L0 id is one past the highest six-digit name, including a hole.
+/// One past the highest id that names an L0 file or an L1 `.mphf`. An L0
+/// seal at the L1's id would overwrite its `.fuse8`.
 fn next_sealed_ovf_id(dir: &Path) -> Result<u32, StoreError> {
     let ovf = dir.join("scripthash.ovf");
     let rd = match std::fs::read_dir(&ovf) {
@@ -907,7 +908,8 @@ fn next_sealed_ovf_id(dir: &Path) -> Result<u32, StoreError> {
     for ent in rd {
         let ent = ent.map_err(|e| StoreError::io(&ovf, e))?;
         let name = ent.file_name();
-        let Some(id) = six_digit_name(&name.to_string_lossy()) else {
+        let name = name.to_string_lossy();
+        let Some(id) = six_digit_name(name.strip_suffix(".mphf").unwrap_or(&name)) else {
             continue;
         };
         max_id = Some(max_id.map_or(id, |cur| cur.max(id)));
@@ -3004,20 +3006,7 @@ impl ScriptHashTable {
                 ));
             }
         }
-        let id = {
-            let g = self.sealed_ovf.lock().unwrap();
-            g.iter()
-                .filter_map(|h| {
-                    h.path()
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .and_then(|s| s.parse::<u32>().ok())
-                })
-                .max()
-                .unwrap_or(0)
-                .saturating_add(1)
-        };
-        let path = sealed_ovf_path(&self.store_dir, id);
+        let path = sealed_ovf_path(&self.store_dir, next_sealed_ovf_id(&self.store_dir)?);
         let head = MphfHead::write_pack8(&path, &recs)?;
         let mut fuse_keys: Vec<u64> = recs.iter().map(|(k, _)| mix_key16(k)).collect();
         fuse_keys.sort_unstable();

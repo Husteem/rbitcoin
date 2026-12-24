@@ -1900,6 +1900,9 @@ pub fn collect_posts_from_txs(
     })
 }
 
+/// Pass 2. Covers what `DONE.keys` names and no more: a later create may pay
+/// a script the pass 1 head has no slot for, or one it holds as seen once.
+/// Those creates are left to the tail, which starts above `last_fk`.
 pub fn collect_posts_covering(
     txs: &TxTable,
     table: &ScriptHashTable,
@@ -1912,7 +1915,8 @@ pub fn collect_posts_covering(
         return Err(refuse_posts_leftover());
     }
     let n_shards = table.head_shard_count().max(1);
-    let last = txs.settled_count();
+    let settled = txs.settled_count();
+    let last = unsorted_done_last_fk(dir, n_shards).map_or(settled, |keys| keys.min(settled));
     // `DONE.post` names creates through `last`; they reach the device first.
     txs.sync_class_a_named(last)?;
     let done = read_phase_done(dir, POST_DONE_NAME, POST_DONE_MAGIC, n_shards);
@@ -1928,7 +1932,8 @@ pub fn collect_posts_covering(
             let d = done.expect("skip requires DONE.post");
             Ok(UnsortedCollect {
                 recs: d.counts.iter().sum(),
-                last_fk: d.last_fk,
+                // An older version could write `DONE.post` above `DONE.keys`.
+                last_fk: d.last_fk.min(last),
                 per_shard: d.counts,
             })
         }
@@ -2259,15 +2264,8 @@ pub fn materialize_sh_unsorted_from_class_a(
     }
 
     let any_sealed = unsealed.len() < n_shards;
-    let collected = collect_unsorted_covering_class_a(
-        store,
-        &dir,
-        n_shards,
-        collect_workers,
-        any_sealed,
-        cancel,
-    )?;
-    let mut mat = materialize_sh_from_unsorted_from_txs(
+    collect_unsorted_covering_class_a(store, &dir, n_shards, collect_workers, any_sealed, cancel)?;
+    let mat = materialize_sh_from_unsorted_from_txs(
         table,
         &store.txs,
         &dir,
@@ -2275,7 +2273,6 @@ pub fn materialize_sh_unsorted_from_class_a(
         pack_workers,
         cancel,
     )?;
-    mat.max_fk = mat.max_fk.max(collected.last_fk);
     if table.unsealed_main_shards().is_empty() {
         clear_unsorted_shard_dir(&dir);
         ColdProgress::clear(store.path());
@@ -2284,6 +2281,7 @@ pub fn materialize_sh_unsorted_from_class_a(
 }
 
 /// Seal extract MPHF, scan Class A into postings, pack unsealed shards.
+/// `max_fk` is the last create the index covers.
 pub fn materialize_sh_from_unsorted_from_txs(
     table: &ScriptHashTable,
     txs: &TxTable,
@@ -2295,7 +2293,7 @@ pub fn materialize_sh_from_unsorted_from_txs(
     let n_shards = table.head_shard_count().max(1);
     seal_mphf_from_keys(table, unsorted_dir, n_shards, cancel)?;
     let any_sealed = table.unsealed_main_shards().len() < n_shards;
-    collect_posts_covering(
+    let posts = collect_posts_covering(
         txs,
         table,
         unsorted_dir,
@@ -2303,5 +2301,7 @@ pub fn materialize_sh_from_unsorted_from_txs(
         any_sealed,
         cancel,
     )?;
-    materialize_sh_from_unsorted(table, unsorted_dir, pack_workers, cancel)
+    let mut mat = materialize_sh_from_unsorted(table, unsorted_dir, pack_workers, cancel)?;
+    mat.max_fk = posts.last_fk;
+    Ok(mat)
 }

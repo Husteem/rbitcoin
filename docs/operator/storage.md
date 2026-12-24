@@ -310,7 +310,7 @@ A spill whose magic is not `SHKSP01` or `SHPST01` is Corrupt — wipe `store/scr
 | Stop | What restart does |
 |------|-------------------|
 | No valid `DONE.keys` | Delete unsorted and restart pass 1. Seal rewrites the MPHF. |
-| `DONE.keys`, no `DONE.post` | Keep pass-1 MPHF; discard partial `post/` spills; pass 2 from fk 1; pack. Electrum stays down. |
+| `DONE.keys`, no `DONE.post` | Keep pass-1 MPHF; discard partial `post/` spills; pass 2 from fk 1 through the last create `DONE.keys` names; pack. Electrum stays down. |
 | `DONE.post`, some `.packed` | Pack only the unmarked shards. |
 | All `.packed`, include mark or SEAL | Tip write-behind from that floor. A second start does not collect. Electrum stays down until the floor covers the tip, then this process binds it. |
 | All `.packed`, neither mark, Class A has creates | Delete the head and materialize from Class A. A block-by-block replay from height 0 is not the rebuild. |

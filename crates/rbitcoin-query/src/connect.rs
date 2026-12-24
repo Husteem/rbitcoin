@@ -1121,6 +1121,10 @@ impl Query {
         Ok(())
     }
 
+    /// Queue the scripthash rows of blocks that just became the tip, in height
+    /// order with no gap. A store fault after an earlier block's tip move
+    /// leaves that block unqueued, and applying a later one would move the
+    /// watermark over it for good, so the missing blocks are queued first.
     #[doc(hidden)]
     pub fn enqueue_sh_pending(
         &self,
@@ -1129,6 +1133,16 @@ impl Query {
     ) -> Result<(), QueryError> {
         if !self.enqueues_sh_writebehind() {
             return Ok(());
+        }
+        // Queue before watermark: a job applied between the two reads is
+        // then in the watermark.
+        let queued = self.sh_pending_max_height();
+        let held = queued.max(self.sh_indexed_through_height());
+        if let (Some(held), Some(first)) = (held, items.first()) {
+            if first.height.0 > held + 1 {
+                let missing = self.confirmed_items(held + 1, first.height.0 - 1)?;
+                self.enqueue_sh_jobs(&missing, None)?;
+            }
         }
         self.enqueue_sh_jobs(items, create_pins)
     }
@@ -1547,6 +1561,37 @@ impl Query {
         }
     }
 
+    /// The connected blocks `from..=through`, read back from the store.
+    fn confirmed_items(&self, from: u32, through: u32) -> Result<Vec<ConfirmPrepared>, QueryError> {
+        let mut items = Vec::new();
+        for h in from..=through {
+            let header_fk = self
+                .store
+                .confirmed
+                .get(Height(h))?
+                .ok_or(StoreError::Corrupt(
+                    "invariant: confirmed height missing header",
+                ))?;
+            let tx_fks = match self.store.header_txs.get_list(header_fk)? {
+                Some(tx_fks) => tx_fks,
+                None if self.tip_height() == Some(Height(h)) => break,
+                None => {
+                    return Err(StoreError::Corrupt(
+                        "invariant: confirmed height missing header_txs",
+                    ));
+                }
+            };
+            let hash = self.store.get_header(header_fk)?.hash;
+            items.push(ConfirmPrepared {
+                height: Height(h),
+                header_fk,
+                tx_fks,
+                hash,
+            });
+        }
+        Ok(items)
+    }
+
     /// [`Self::recover_sh_writebehind`] while the index may still be
     /// degraded. The rebuild runs it under the appender lock before it
     /// clears the flag, so the first reader it admits already sees the
@@ -1575,32 +1620,7 @@ impl Query {
         if from > tip.0 {
             return Ok(());
         }
-        let mut items = Vec::new();
-        for h in from..=tip.0 {
-            let header_fk = self
-                .store
-                .confirmed
-                .get(Height(h))?
-                .ok_or(StoreError::Corrupt(
-                    "invariant: confirmed height missing header",
-                ))?;
-            let tx_fks = match self.store.header_txs.get_list(header_fk)? {
-                Some(tx_fks) => tx_fks,
-                None if h == tip.0 => break,
-                None => {
-                    return Err(StoreError::Corrupt(
-                        "invariant: confirmed height missing header_txs",
-                    ));
-                }
-            };
-            let hash = self.store.get_header(header_fk)?.hash;
-            items.push(ConfirmPrepared {
-                height: Height(h),
-                header_fk,
-                tx_fks,
-                hash,
-            });
-        }
+        let items = self.confirmed_items(from, tip.0)?;
         if !items.is_empty() && self.sh_writebehind_wanted() {
             self.enqueue_sh_jobs(&items, None)?;
             if let Some(last) = items.last() {

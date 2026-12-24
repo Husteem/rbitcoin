@@ -3456,6 +3456,39 @@ fn packed_subset_reopen_packs_the_rest_once() {
     }
 }
 
+/// Blocks connect between the two scans of a cold build. The build reports
+/// how far it indexed, and the tail starts above that, so every create up to
+/// there must be in the index: of a script seen once before, of a new one,
+/// and of one that was already reused.
+#[test]
+fn creates_between_the_two_scans_are_left_to_the_tail() {
+    let (dir, s) = sh_store();
+    let n_shards = 4usize;
+    let script = |shard| script_for_prefix_shard(shard, n_shards);
+    let (reused, once, new) = (script(0), script(1), script(2));
+    let mut fks = std::collections::BTreeMap::<[u8; 32], Vec<u64>>::new();
+    let mut put = |script: &Vec<u8>| {
+        let n = s.txs.count() + 1;
+        let tx = class_a_coinbase([n as u8; 32], script.clone());
+        s.put_tx_full_batch_indexed(&[tx], true).unwrap();
+        fks.entry(script_hash(script)).or_default().push(n);
+    };
+    [&reused, &reused, &once].into_iter().for_each(&mut put);
+    let (_sh_dir, table, udir) = sh4_unsorted(&dir);
+    collect_unsorted_covering_txs(&s.txs, &table, &udir, n_shards, 1, false, None).unwrap();
+    [&once, &new, &reused].into_iter().for_each(&mut put);
+    let mat = rbitcoin_store::scripthash_materialize::materialize_sh_from_unsorted_from_txs(
+        &table, &s.txs, &udir, 1, 1, None,
+    )
+    .unwrap();
+    assert_eq!(mat.max_fk, 3, "the index covers the first scan");
+    for (key, fks) in &fks {
+        let got: Vec<u64> = table.entries(key).unwrap().iter().map(|e| e.0 .0).collect();
+        let want: Vec<u64> = fks.iter().copied().filter(|fk| *fk <= mat.max_fk).collect();
+        assert_eq!(got, want, "creates through {}", mat.max_fk);
+    }
+}
+
 /// `(stage, done, total)` of the stages that ended on this thread since
 /// `capture_finished(true)`; turns capture off. Other tests in the binary
 /// build concurrently under the same stage names.
@@ -3722,12 +3755,14 @@ fn reopen_keeps_the_creates_a_collect_names() {
     let s = rbitcoin_store::Store::open_tiny(&dir).unwrap();
     assert_eq!(s.txs.count(), 4, "open cut creates DONE.keys names");
     put_shard_creates(&s, 2, n_shards);
+    collect_unsorted_covering_txs(&s.txs, &table, &udir, n_shards, 1, false, None).unwrap();
     seal_mphf_from_keys(&table, &udir, n_shards, None).unwrap();
     let posts = rbitcoin_store::scripthash_materialize::collect_posts_covering(
         &s.txs, &table, &udir, 1, false, None,
     )
     .unwrap();
     assert_eq!(posts.last_fk, 8);
+    std::fs::remove_file(udir.join("DONE.keys")).unwrap();
     drop(s);
     let s = rbitcoin_store::Store::open_tiny(&dir).unwrap();
     assert_eq!(s.txs.count(), 8, "open cut creates DONE.post names");
@@ -4603,18 +4638,32 @@ fn scripthash_ovf_compaction_and_l1_neighborhood() {
         assert_eq!(t.head_value(&a).unwrap().unwrap(), new_val);
     }
 
-    // 2. Eight L0 seals auto-compact into L1.
+    // 2. Eight L0 seals auto-compact into L1. Later seals leave its files
+    // alone, so a reopen finds the keys of both.
     {
-        let (_dir, t) = sh_tiny();
-        for s in 0..ScriptHashTable::SEALED_OVF_COMPACT_FILES {
+        let (dir, t) = sh_tiny();
+        let n = ScriptHashTable::SEALED_OVF_COMPACT_FILES;
+        let key = |s: usize, i: u32| script_hash(&[0xb0, s as u8, i as u8]);
+        let fk = |s: usize, i: u32| 100 + (s as u64) * 10 + u64::from(i);
+        let seal = |s: usize| {
             for i in 0..2u32 {
-                let sh = script_hash(&[0xb0, s as u8, i as u8]);
-                put_create(&t, rec(sh, 100 + (s as u64) * 10 + u64::from(i), 0));
+                put_create(&t, rec(key(s, i), fk(s, i), 0));
             }
             t.seal_ingest().unwrap();
-        }
+        };
+        (0..n).for_each(&seal);
         assert!(t.ovf_l1.lock().unwrap().is_some());
         assert!(t.sealed_ovf.lock().unwrap().is_empty());
+        (n..2 * n + 1).for_each(&seal);
+        drop(t);
+        let t = ScriptHashTable::open_tiny(&dir).unwrap();
+        for s in 0..2 * n + 1 {
+            for i in 0..2u32 {
+                let got = t.entries(&key(s, i)).unwrap();
+                let got: Vec<Fk> = got.iter().map(|e| e.0).collect();
+                assert_eq!(got, vec![Fk(fk(s, i))], "seal {s} key {i}");
+            }
+        }
     }
 
     // 3. ingest_insert_many splits a batch larger than ingest room.
