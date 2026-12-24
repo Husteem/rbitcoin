@@ -10572,7 +10572,6 @@ fn asks_off_path(requested: &HashSet<BlockHash>, path: &[BlockHash]) -> Vec<Bloc
         .collect()
 }
 
-#[doc(hidden)]
 /// The asks a header batch moved off the connecting path. A
 /// `getblockfrompeer` ask stays ([`RequestedBlocks::mark_operator`]).
 fn drop_header_path_asks(requested: &mut RequestedBlocks, drop: &[BlockHash]) {
@@ -10584,6 +10583,7 @@ fn drop_header_path_asks(requested: &mut RequestedBlocks, drop: &[BlockHash]) {
 }
 
 /// `getblockfrompeer` asks stay ([`RequestedBlocks::mark_operator`]).
+#[doc(hidden)]
 pub fn release_asks_off_path(requested: &mut RequestedBlocks, path: &[BlockHash]) {
     for h in asks_off_path(requested.hashes(), path) {
         if !requested.is_operator(&h) {
