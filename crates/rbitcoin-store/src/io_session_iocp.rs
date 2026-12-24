@@ -71,6 +71,9 @@ extern "system" {
     ) -> i32;
 }
 
+/// `CreateIoCompletionPort` on a file that has a port, or cannot have one.
+const ERROR_INVALID_PARAMETER: u32 = 87;
+
 /// `h` was opened without `FILE_FLAG_OVERLAPPED`, or its mode is unknown.
 fn is_synchronous(h: *mut core::ffi::c_void) -> bool {
     const FILE_MODE_INFORMATION: u32 = 16;
@@ -139,10 +142,12 @@ impl IocpEngine {
             bound.insert(raw, self.id);
             return true;
         }
+        // SAFETY: reads the Win32 last-error for this thread.
+        let already_or_cannot = unsafe { GetLastError() } == ERROR_INVALID_PARAMETER;
         // A file binds once, so if the live file is bound at all, the last
         // bind of its HANDLE value was its own. A file that cannot bind may
         // still have the value of a closed one that did.
-        bound.get(&raw) == Some(&self.id) && !is_synchronous(h)
+        already_or_cannot && bound.get(&raw) == Some(&self.id) && !is_synchronous(h)
     }
 
     pub fn push_pread(
