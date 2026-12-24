@@ -4025,6 +4025,13 @@ impl MempoolHub {
         confirmed
     }
 
+    /// An admitted tx is still here, or a block has taken it. Waits for the
+    /// pool lock: [`Self::try_contains`] alone answers `false` while another
+    /// thread has it.
+    fn kept_after_trim(&self, txid: &Txid) -> bool {
+        self.contains(txid) || self.try_contains(txid)
+    }
+
     /// Run `hook` once, right after the next store read in
     /// [`Self::try_contains`].
     #[cfg(debug_assertions)]
@@ -7074,7 +7081,7 @@ impl MempoolHub {
         t0: Instant,
     ) -> Result<Vec<Txid>, AcceptError> {
         self.trim_over_budget();
-        if accepted.iter().any(|r| !self.try_contains(&r.txid)) {
+        if accepted.iter().any(|r| !self.kept_after_trim(&r.txid)) {
             let us = t0.elapsed().as_micros() as u64;
             self.meter_accept_stages(lock_us, stages);
             return Err(self.note_accept_failure(us, AcceptError::Policy("mempool full")));
@@ -9266,8 +9273,7 @@ impl MempoolHub {
         self.trim_over_budget();
         let live: Vec<Txid> = txs.iter().map(|tx| tx.compute_txid()).collect();
         self.kick_isolated_if_live(&live);
-        // `try_contains` alone answers false while another thread has the pool.
-        let kept = |txid: &Txid| self.contains(txid) || self.try_contains(txid);
+        let kept = |txid: &Txid| self.kept_after_trim(txid);
         let package_kept = rest.len() >= 2 && rest.iter().all(|tx| kept(&tx.compute_txid()));
         let fee_with = package_kept.then(|| rest.iter().map(|tx| tx.compute_txid()).collect());
         let mut rows = Vec::with_capacity(txs.len());

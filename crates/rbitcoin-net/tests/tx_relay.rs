@@ -4962,7 +4962,8 @@ fn submit_package_rpc_admits_zero_fee_anchor() {
 }
 
 /// Other threads that use the pool lock while a package is answered do
-/// not turn an admitted member into "mempool full".
+/// not turn an admitted member into "mempool full", whether it was admitted
+/// alone or with its package.
 #[test]
 fn submit_package_waits_for_a_busy_pool() {
     let (_store, _dir, _q, cbs, hub) = pad_relay_hub(30);
@@ -4989,12 +4990,15 @@ fn submit_package_waits_for_a_busy_pool() {
             });
         }
         started.wait();
-        let rows: Vec<_> = cbs[..20]
-            .iter()
-            .flat_map(|cb| {
-                let tx = spend_true(*cb, 10_000, op_true_script());
-                block_on_test(hub.submit_package_rpc_eval_async(vec![tx], true)).rows
+        let rows: Vec<_> = cbs[..24]
+            .chunks(3)
+            .flat_map(|cbs| {
+                let alone = spend_true(cbs[0], 10_000, op_true_script());
+                let parent = zero_fee_anchor(cbs[1]);
+                let child = spend_anchor(&parent, cbs[2], 50_000);
+                [vec![alone], vec![parent, child]]
             })
+            .flat_map(|txs| block_on_test(hub.submit_package_rpc_eval_async(txs, true)).rows)
             .collect();
         assert!(rows.iter().all(|r| r.result.is_ok()), "{rows:?}");
     });
