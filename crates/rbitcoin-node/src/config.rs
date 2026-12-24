@@ -890,6 +890,24 @@ impl NodeConfig {
         t
     }
 
+    pub(crate) fn ensure_whitebind_listener(
+        &mut self,
+        addr: SocketAddr,
+        is_v1: bool,
+    ) -> Result<(), NodeError> {
+        let listening = self.listen.p2p == P2pListen::Socket(addr)
+            || self.listen.p2p_extra.contains(&addr)
+            || self.listen.onion_bind == Some(addr);
+        if !listening {
+            if is_v1 {
+                self.listen.p2p_extra.push(addr);
+            } else {
+                self.push_p2p_listen(addr)?;
+            }
+        }
+        Ok(())
+    }
+
     #[doc(hidden)]
     pub fn push_p2p_listen(&mut self, addr: SocketAddr) -> Result<(), NodeError> {
         if self.listen.p2p == P2pListen::Socket(addr)
@@ -906,7 +924,7 @@ impl NodeConfig {
         Ok(())
     }
 
-    fn set_onion_bind(&mut self, addr: SocketAddr) -> Result<(), NodeError> {
+    pub(crate) fn set_onion_bind(&mut self, addr: SocketAddr) -> Result<(), NodeError> {
         if addr.ip().to_canonical().is_unspecified() || addr.port() == 0 {
             return Err(NodeError::Config(
                 "--listen ADDR:PORT=onion requires a specific IP and a nonzero port".into(),
@@ -1042,15 +1060,16 @@ impl NodeConfig {
         self.validate_only_net()?;
         self.validate_trust_peer()?;
         self.validate_hidden_inbound()?;
-        self.validate_v1_bind()?;
+        self.validate_whitebinds()?;
         self.validate_fixed_tor_bind()?;
         self.validate_wallet_overlays()?;
         self.validate_rpc_cookie()
     }
 
-    /// Keep the wallet's v1 listener separate from node and API listeners
-    /// that can receive traffic from overlay forwarders.
-    fn validate_v1_bind(&self) -> Result<(), NodeError> {
+    /// Require every `--net-permission-bind` grant to keep its listener, and
+    /// keep wallet v1 listeners separate from node and API listeners that can
+    /// receive traffic from overlay forwarders.
+    fn validate_whitebinds(&self) -> Result<(), NodeError> {
         let forwarded = [
             ("--listen", self.listen.p2p_bind_addr(self.network)),
             ("--listen=onion", self.listen.onion_bind),
@@ -1065,6 +1084,15 @@ impl NodeConfig {
         ];
         for g in &self.net_perms.whitebind {
             if !g.flags.has(rbitcoin_net::NetPermissionFlags::V1) {
+                let listening = self.listen.p2p == P2pListen::Socket(g.addr)
+                    || self.listen.p2p_extra.contains(&g.addr)
+                    || self.listen.onion_bind == Some(g.addr);
+                if !listening {
+                    return Err(NodeError::Config(format!(
+                        "--net-permission-bind {} has no listener: a later --listen=0 or --no-listen replaced it",
+                        g.addr
+                    )));
+                }
                 continue;
             }
             let port = g.addr.port();
@@ -1078,7 +1106,7 @@ impl NodeConfig {
             }
             if !self.listen.p2p_extra.contains(&g.addr) {
                 return Err(NodeError::Config(format!(
-                    "--net-permission-bind v1@{} has no listener: a later --listen or --listen=0 replaced it",
+                    "--net-permission-bind v1@{} has no listener: a later --listen=0 or --no-listen replaced it",
                     g.addr
                 )));
             }
@@ -2082,16 +2110,10 @@ impl NodeConfig {
             "net_permission_bind" => {
                 if !val.is_empty() {
                     let g = rbitcoin_net::parse_whitebind(val).map_err(NodeError::Init)?;
-                    let listening = self.listen.p2p == P2pListen::Socket(g.addr)
-                        || self.listen.p2p_extra.contains(&g.addr)
-                        || self.listen.onion_bind == Some(g.addr);
-                    if !listening {
-                        if g.flags.has(rbitcoin_net::NetPermissionFlags::V1) {
-                            self.listen.p2p_extra.push(g.addr);
-                        } else {
-                            self.push_p2p_listen(g.addr)?;
-                        }
-                    }
+                    self.ensure_whitebind_listener(
+                        g.addr,
+                        g.flags.has(rbitcoin_net::NetPermissionFlags::V1),
+                    )?;
                     self.net_perms.whitebind.push(g);
                 }
             }
