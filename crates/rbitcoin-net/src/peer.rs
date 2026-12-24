@@ -3622,10 +3622,21 @@ pub fn queue_operator_block_fetches(
         // A stale entry for an ask moved off this session is not "already
         // asked here": drop it so this ask goes out.
         release_moved_block_ask(follow, Some(session), hash);
-        // A seqsigwit restore reserved here asks for a body we have.
-        let have = hub.seqsigwit_restore_for(&hash, session.id).is_none()
-            && (hub.already_have(hash) || hub.held_body(&hash).is_some());
-        if have || follow.block_in_flight(&hash) {
+        // A seqsigwit restore reserved here asks for a body we have. The
+        // check and the drop run under the reservation lock, so a restore
+        // moved here meanwhile keeps its queued ask.
+        let stored = hub.already_have(hash) || hub.held_body(&hash).is_some();
+        if stored
+            && hub.finish_unless_seqsigwit_restore_for(&hash, session.id, || {
+                session.finish_block_fetch(&hash)
+            })
+        {
+            continue;
+        }
+        if follow.block_in_flight(&hash) {
+            // Already asked here, maybe by the header path: no second
+            // getdata, but the ask is now the operator's pick.
+            follow.requested_blocks.mark_operator(hash);
             session.finish_block_fetch(&hash);
             continue;
         }
@@ -3638,8 +3649,11 @@ pub fn queue_operator_block_fetches(
         // Checked again under the guard: a seqsigwit restore that moved to
         // another session since the check above, which that session may
         // already have asked, leaves nothing to ask for here.
-        if hub.already_have(hash) && hub.seqsigwit_restore_for(&hash, session.id).is_none() {
-            session.finish_block_fetch(&hash);
+        if hub.already_have(hash)
+            && hub.finish_unless_seqsigwit_restore_for(&hash, session.id, || {
+                session.finish_block_fetch(&hash)
+            })
+        {
             continue;
         }
         let sent = send_block_getdata(

@@ -10306,6 +10306,13 @@ fn getblockfrompeer_pins_an_in_window_height_without_a_fetch() {
     assert_eq!(rpc_ok0(&ctx, "listseqsigwitpins"), json!([h2]));
 
     let epoch = chain.seqsigwit_unpin_epoch(2);
+    let e = dispatch(&ctx, "unpinseqsigwit", vec![json!("1")]).unwrap_err();
+    assert_eq!(rpc_message(&e), "Seqsigwit pin not found");
+    assert_eq!(
+        chain.seqsigwit_unpin_epoch(1),
+        0,
+        "an unpin that removes nothing starts no epoch"
+    );
     rpc_ok(&ctx, "unpinseqsigwit", vec![json!(h2)]);
     assert!(
         chain.seqsigwit_unpin_epoch(2) > epoch,

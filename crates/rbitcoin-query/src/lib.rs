@@ -851,6 +851,10 @@ pub struct Query {
     /// unlink, at a sweep, and on shutdown flush. A failed write leaves
     /// the flag set.
     seqsigwit_pins_dirty: AtomicBool,
+    /// Per height, the clock value of its last unpin
+    /// ([`Self::seqsigwit_unpin_epoch`]).
+    seqsigwit_unpin_epochs: Mutex<HashMap<u32, u64>>,
+    seqsigwit_unpin_clock: AtomicU64,
     /// Heights whose keep file this process wrote and has not yet stat'd.
     keep_pending: Mutex<Vec<u32>>,
     /// Header hashes on the best header path.
@@ -1297,6 +1301,8 @@ impl Query {
             seqsigwit_append_cache: Mutex::new(U64Map::default()),
             seqsigwit_pins: Mutex::new(seqsigwit_keep::PinSet::default()),
             seqsigwit_pins_dirty: AtomicBool::new(false),
+            seqsigwit_unpin_epochs: Mutex::new(HashMap::new()),
+            seqsigwit_unpin_clock: AtomicU64::new(0),
             keep_pending: Mutex::new(Vec::new()),
             milestone_path: Mutex::new(MilestonePath::default()),
         };
@@ -2362,6 +2368,36 @@ impl Query {
         Ok(height >= next)
     }
 
+    /// `height`'s unpin epoch: 0 until its first unpin, then a value from
+    /// one clock shared by all heights, set by each unpin that removes the
+    /// height's pin. A `getblockfrompeer` restore records it at admission
+    /// and again when it starts writing.
+    #[doc(hidden)]
+    pub fn seqsigwit_unpin_epoch(&self, height: u32) -> u64 {
+        self.seqsigwit_unpin_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&height)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Start a new unpin epoch for `height`. [`Self::unpin_seqsigwit_pin`]
+    /// calls it under the pin map, just before the pin leaves RAM, and only
+    /// when the pin is removed.
+    #[doc(hidden)]
+    pub fn note_seqsigwit_unpinned(&self, height: u32) {
+        let mut g = self
+            .seqsigwit_unpin_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let next = self
+            .seqsigwit_unpin_clock
+            .fetch_add(1, AtomicOrdering::AcqRel)
+            + 1;
+        g.insert(height, next);
+    }
+
     /// [`Self::unpin_seqsigwit_pin`] for whatever block `height` is pinned to.
     #[doc(hidden)]
     pub fn unpin_seqsigwit_height(&self, height: u32) -> Result<bool, QueryError> {
@@ -2377,6 +2413,11 @@ impl Query {
     /// another block by the time this runs (a reorg replaced the pin, and
     /// `getblockfrompeer` pinned the new block), nothing is removed and the
     /// answer is `false`.
+    ///
+    /// A removal starts a new unpin epoch for `height`
+    /// ([`Self::note_seqsigwit_unpinned`]) before the pin leaves RAM, so any
+    /// thread that sees the height unpinned also sees the new epoch. A call
+    /// that removes nothing, or fails, leaves the epoch alone.
     #[doc(hidden)]
     pub fn unpin_seqsigwit_pin(
         &self,
@@ -2418,6 +2459,7 @@ impl Query {
                 return Err(e);
             }
         }
+        self.note_seqsigwit_unpinned(height);
         *pins = next;
         Ok(true)
     }

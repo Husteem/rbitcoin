@@ -1658,14 +1658,14 @@ impl LivePeer {
     /// already in flight from this session, is not queued twice. `false` when
     /// [`MAX_BLOCK_FETCHES`] are already waiting.
     pub fn queue_block_fetch(&self, hash: BlockHash) -> bool {
-        if self.block_download_owns(&hash) {
-            return true;
-        }
+        // Already in flight here: queued anyway, past the cap, so the
+        // heartbeat marks that ask as the operator's without asking again.
+        let in_flight = self.block_download_owns(&hash);
         let mut g = self.block_fetches.lock().unwrap_or_else(|e| e.into_inner());
         if g.contains(&hash) {
             return true;
         }
-        if g.len() >= MAX_BLOCK_FETCHES {
+        if !in_flight && g.len() >= MAX_BLOCK_FETCHES {
             return false;
         }
         g.push(hash);

@@ -1261,7 +1261,8 @@ fn seqsigwit_restore_keeps_the_witness_and_lets_an_unpin_reach_the_seal() {
 
 /// An unpin that names a block removes only that block's pin. When the
 /// height is pinned to another block by the time the writer runs it, the
-/// pin stays and the answer is `false`.
+/// pin stays and the answer is `false`. Only an unpin that removes the pin
+/// starts a new unpin epoch for the height.
 #[test]
 fn seqsigwit_unpin_by_hash_leaves_another_blocks_pin() {
     let (_dir, q) = temp_query("pin-unpin-by-hash");
@@ -1272,8 +1273,13 @@ fn seqsigwit_unpin_by_hash_leaves_another_blocks_pin() {
 
     assert!(!q.unpin_seqsigwit_pin(2, Some([0x33; 32])).unwrap());
     assert!(q.seqsigwit_pin_contains(2), "another block's pin stays");
+    assert!(!q.unpin_seqsigwit_pin(1, None).unwrap());
+    assert_eq!(q.seqsigwit_unpin_epoch(2), 0, "an unpin that removes nothing keeps the epoch");
+    assert_eq!(q.seqsigwit_unpin_epoch(1), 0);
     assert!(q.unpin_seqsigwit_pin(2, Some(hash)).unwrap());
     assert!(!q.seqsigwit_pin_contains(2));
+    assert!(q.seqsigwit_unpin_epoch(2) > 0, "a removal starts a new epoch");
+    assert_eq!(q.seqsigwit_unpin_epoch(1), 0, "for its height only");
 }
 
 /// Txids, the merkle root and stored outputs do not cover witness bytes. A
