@@ -14696,6 +14696,10 @@ async fn operator_block_fetch_move_ends_the_old_download_window() {
     heartbeat_once(&hub, &a_tx, &mut a_follow, &a).await;
     assert_eq!(peers.peers_downloading_from.load(Ordering::Relaxed), 1);
     peers.fetch_block_from(b.id, hash).unwrap();
+    assert!(
+        a.block_download_owns(&hash),
+        "queueing B does not drop A's in-flight download before B sends"
+    );
     heartbeat_once(&hub, &b_tx, &mut b_follow, &b).await;
     assert!(!a.block_download_owns(&hash));
     assert_eq!(
@@ -15758,13 +15762,44 @@ async fn operator_takeover_drops_the_old_sessions_queued_ask() {
 
     peers.fetch_block_from(a.id, hash).unwrap();
     peers.fetch_block_from(b.id, hash).unwrap();
-    heartbeat_once(&hub, &b_tx, &mut b_follow, &b).await;
-    assert!(b_follow.requested_blocks.contains(&hash));
     assert!(
         a.queued_block_fetches().is_empty(),
         "B's newer ask cancels A's queued ask"
     );
-    assert!(a.block_ask_moved(&hash));
+    heartbeat_once(&hub, &b_tx, &mut b_follow, &b).await;
+    assert!(b_follow.requested_blocks.contains(&hash));
+    assert!(b.block_download_owns(&hash));
+    assert!(!a.block_download_owns(&hash));
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// Concurrent requests for one hash serialize their takeovers, so one
+/// surviving queue remains instead of both cancelling each other.
+#[test]
+fn concurrent_operator_fetches_leave_one_queued_ask() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("getblockfrompeer-concurrent");
+    hub.ensure_genesis().unwrap();
+    let hash = BlockHash::from_byte_array([0x97; 32]);
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (a, _a_tx, _a_rx) = fetch_session(&peers, 18534);
+    let (b, _b_tx, _b_rx) = fetch_session(&peers, 18535);
+    let barrier = std::sync::Barrier::new(2);
+    let barrier_ref = &barrier;
+    let peers_ref = &peers;
+    std::thread::scope(|scope| {
+        for peer in [&a, &b] {
+            scope.spawn(move || {
+                barrier_ref.wait();
+                peers_ref.fetch_block_from(peer.id, hash).unwrap();
+            });
+        }
+    });
+    let a_queued = a.block_fetch_queued(&hash);
+    let b_queued = b.block_fetch_queued(&hash);
+    assert!(
+        a_queued ^ b_queued,
+        "exactly one of two concurrent asks remains queued"
+    );
     let _ = std::fs::remove_dir_all(dir.path());
 }
 
@@ -15886,6 +15921,31 @@ fn operator_blocktxn_retry_keeps_its_mark_and_catch_up_requeues_it() {
     .unwrap();
     assert!(follow.requested_blocks.is_operator(&hash));
     assert!(asked_witness(&sent(&mut out_rx), hash));
+
+    let fallback_hash = BlockHash::from_byte_array([0x98; 32]);
+    let mut fallback_follow = PeerFollowState::new();
+    fallback_follow
+        .requested_blocks
+        .ask_fallback(&hub, fallback_hash);
+    on_blocktxn_rejected(
+        &hub,
+        &out_tx,
+        &mut fallback_follow,
+        Some(peer.as_ref()),
+        fallback_hash,
+        &NetError::Mutated("bad witness".into()),
+    )
+    .unwrap();
+    assert!(fallback_follow.requested_blocks.is_fallback(&fallback_hash));
+    settle_operator_block_notfound(
+        &mut fallback_follow,
+        Some(peer.as_ref()),
+        &[Inventory::WitnessBlock(fallback_hash)],
+    );
+    assert!(
+        !fallback_follow.requested_blocks.contains(&fallback_hash),
+        "notfound settles the fallback retry"
+    );
 
     let lease = hub.begin_catch_up_dial();
     hub.catch_up_takes_chain(&lease);

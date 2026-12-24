@@ -932,9 +932,9 @@ impl RequestedBlocks {
 
     /// Ask for `hash` even when another session already has. The new ask
     /// is held before an earlier one for the hash drops, so the hash stays
-    /// asked even if the set cleared since that earlier ask.
+    /// asked even if the set cleared since that earlier ask. A fallback's own
+    /// mark stays until a reply settles it or an operator ask takes it over.
     pub fn ask(&mut self, hub: &ChainHub, hash: BlockHash) {
-        self.fallback.remove(&hash);
         self.hashes.insert(hash);
         self.asks.insert(hash, hub.ask_block(hash));
     }
@@ -3655,9 +3655,10 @@ pub fn maybe_expire_pending_cmpct(
 /// [`crate::peers::MAX_BLOCK_FETCHES`].
 ///
 /// An ask another session holds is moved here, as Core's `FetchBlock` calls
-/// `RemoveBlockRequest(hash, std::nullopt)`: once this session's `getdata` is
-/// sent, the previous session's download window drops the hash and the
-/// session is marked. It drops the hash from its own blocks in flight through
+/// `RemoveBlockRequest(hash, std::nullopt)`: queueing the RPC drops older
+/// unsent asks on other sessions; once this session's `getdata` is sent, their
+/// download window drops the hash and the session is marked. Each losing
+/// session drops the hash from its own blocks in flight through
 /// [`release_moved_block_asks`]; that releases only its own
 /// [`crate::chain::BlockAsk`], and this session's ask keeps the body asked.
 /// Sending and moving happen under [`crate::peers::PeerHub::operator_fetch_guard`],
@@ -8936,14 +8937,7 @@ pub fn on_blocktxn_apply_fail(
     }
     follow.ban_score = follow.ban_score.saturating_add(10);
     ask_other_hb_for_block(hub, session, hash);
-    queue_block_getdata(
-        hub,
-        out_tx,
-        session,
-        &mut follow.requested_blocks,
-        &[hash],
-        false,
-    )
+    send_cmpct_full_block_fallback(hub, out_tx, follow, session, hash)
 }
 
 #[doc(hidden)]
@@ -8961,14 +8955,7 @@ pub fn on_blocktxn_unconnectable(
     }
     follow.ban_score = follow.ban_score.saturating_add(10);
     ask_other_hb_for_block(hub, session, hash);
-    queue_block_getdata(
-        hub,
-        out_tx,
-        session,
-        &mut follow.requested_blocks,
-        &[hash],
-        false,
-    )
+    send_cmpct_full_block_fallback(hub, out_tx, follow, session, hash)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

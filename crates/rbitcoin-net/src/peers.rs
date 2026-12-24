@@ -1717,6 +1717,11 @@ impl LivePeer {
         self.block_download_owns(hash) || self.block_fetch_state().queue.contains(hash)
     }
 
+    /// `hash` has an unsent ask queued on this session.
+    pub fn block_fetch_queued(&self, hash: &BlockHash) -> bool {
+        self.block_fetch_state().queue.contains(hash)
+    }
+
     /// The oldest operator ask still waiting. It stays queued, and counts
     /// toward [`MAX_BLOCK_FETCHES`], until [`Self::finish_block_fetch`].
     pub fn next_block_fetch(&self) -> Option<BlockHash> {
@@ -2507,6 +2512,12 @@ pub struct PeerHub {
     /// that had it, so two sessions taking the same hash at once see each
     /// other's ask.
     operator_fetch: Mutex<()>,
+    /// Serializes queuing a `getblockfrompeer` ask with removing older queued
+    /// asks on other sessions, so two concurrent RPCs for one hash cannot
+    /// cancel each other. Separate from `operator_fetch` because the restore
+    /// RPC holds `seqsigwit_restores` across this call and the heartbeat takes
+    /// `operator_fetch` before `seqsigwit_restores`.
+    block_fetch_calls: Mutex<()>,
     /// Addresses we advertise (`getnetworkinfo.localaddresses`).
     external_endpoints: Mutex<Vec<ExternalEndpoint>>,
     pub p2p_onion: Mutex<Option<(String, u16)>>,
@@ -2864,6 +2875,7 @@ impl PeerHub {
             peers_downloading_from: AtomicUsize::new(0),
             catch_up_full_outbound: AtomicUsize::new(0),
             operator_fetch: Mutex::new(()),
+            block_fetch_calls: Mutex::new(()),
             external_endpoints: Mutex::new(Vec::new()),
             p2p_onion: Mutex::new(None),
             tor_wallet_onions: Mutex::new(Vec::new()),
@@ -5650,18 +5662,21 @@ impl PeerHub {
     /// the ask joins that session's blocks in flight and the body takes the
     /// normal receive path. The caller checks the header and the body.
     pub fn fetch_block_from(&self, id: u64, hash: BlockHash) -> Result<(), FetchBlockError> {
+        let _serial = self
+            .block_fetch_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let p = self.fetch_peer(id)?;
         if !p.queue_block_fetch(hash) {
             return Err(FetchBlockError::QueueFull);
         }
-        // Core `FetchBlock` removes the hash from every other peer's
-        // request before asking this one: an older queued ask on another
-        // session must not later pull the ask back. An explicit request on
-        // another session after this call is newer and can take it back.
+        // A newer operator request supersedes older unsent asks on other
+        // sessions. An in-flight download keeps running until this session's
+        // `getdata` actually goes out, so a full budget or catch-up cannot
+        // leave the hash unfetched.
         for other in self.live_peers() {
-            if other.id != p.id && other.block_fetch_pending(&hash) {
-                other.drop_block_request(&hash);
-                other.note_block_ask_moved(hash);
+            if other.id != p.id && other.block_fetch_queued(&hash) {
+                other.finish_block_fetch(&hash);
             }
         }
         Ok(())
