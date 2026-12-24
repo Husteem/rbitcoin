@@ -85,6 +85,9 @@ pub fn ordered_live_has_header_room(live: usize, need_ready_headroom: bool) -> b
 /// from the other senders: drop it under the state lock, just before
 /// [`apply_peer_event`]. `None` for the permit when the header thread is gone,
 /// or when it is full and more than [`CTRL_WAITING_MAX`] events wait.
+///
+/// The count is read once. The main loop drops this wait every turn tick, and
+/// its drain applies the same bound, so a burst can pass it for one tick.
 pub async fn next_ctrl_event<'a>(
     header_cmd: &'a HeaderCmdTx,
     ctrl_rx: &mut mpsc::UnboundedReceiver<PeerEvent>,

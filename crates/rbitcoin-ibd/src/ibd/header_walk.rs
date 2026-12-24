@@ -1430,12 +1430,11 @@ fn keep_checkpoints_under(st: &mut IbdWorkState, hub: &ChainHub, hash: BlockHash
         if last.height == height {
             return;
         }
-        if confirmed(&at) {
-            // What is under a confirmed block is confirmed.
+        let header = hub.header_of(&at).filter(|_| !confirmed(&at));
+        let Some(header) = header else {
+            // What is under a confirmed block is confirmed. Under a header
+            // that is not stored, that is all there is to go by.
             checkpoints.truncate(checkpoints.partition_point(|c| confirmed(&c.hash)));
-            return;
-        }
-        let Some(header) = hub.header_of(&at) else {
             return;
         };
         at = header.prev_blockhash;
@@ -2228,6 +2227,12 @@ pub fn adopt_heavier(
     let Some(fork_height) = height_of(st, hub, prev) else {
         return;
     };
+    // Under one of the challenger's own checkpoints is the challenger's chain,
+    // so the walk moves onto it before it is cut.
+    let challenger = st.header_walk.challenger.as_ref();
+    if challenger.is_some_and(|ch| ch.checkpoints.iter().any(|c| c.hash == prev)) {
+        promote_challenger(st, hub);
+    }
     // Capture the fork's period and timestamps before the challenger is dropped.
     let mut tip = cut_back_to(st, hub, prev, fork_height);
     st.header_walk.challenger = None;

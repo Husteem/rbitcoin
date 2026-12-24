@@ -6649,16 +6649,18 @@ fn a_chain_that_wins_in_a_later_window_has_its_first_headers_fetched() {
         "the peer that filled in the headers is kept"
     );
     assert_a_fork_at_a_checkpoint_keeps_that_checkpoint();
-    // One window outweighs the walk at once, or only the second one does.
-    assert_a_fork_off_the_walk_drops_its_checkpoints(2_000);
-    assert_a_fork_off_the_walk_drops_its_checkpoints(4_000);
+    // One window outweighs the walk at once, or only the second one does, or
+    // one that builds on a checkpoint of the rival and not on its tip.
+    assert_a_fork_off_the_walk_drops_its_checkpoints(2_000, &[2_002]);
+    assert_a_fork_off_the_walk_drops_its_checkpoints(4_000, &[2_002, 4_002]);
+    assert_a_fork_off_the_walk_drops_its_checkpoints(5_000, &[2_002, 4_002, 4_500, 6_002]);
 }
 
 /// The walk is on a chain that left the confirmed one at genesis. The rival
 /// forks from a confirmed block, so the walk's lower checkpoints, one of them
 /// at the fork's own height, are not under it. When the rival wins they go,
 /// and its headers are asked for from the fork.
-fn assert_a_fork_off_the_walk_drops_its_checkpoints(walk_len: u32) {
+fn assert_a_fork_off_the_walk_drops_its_checkpoints(walk_len: u32, windows: &[usize]) {
     let (_dir, hub, gen) = hw_hub("challenger-off-walk");
     let gen_hdr = hub.header_of(&gen).unwrap();
     let shared = Arc::new(hub);
@@ -6666,7 +6668,9 @@ fn assert_a_fork_off_the_walk_drops_its_checkpoints(walk_len: u32) {
         .mine(3, bitcoin::ScriptBuf::from_bytes(vec![0x51]), vec![])
         .unwrap();
     let mut hub = Arc::into_inner(shared).expect("mine released the hub");
-    set_min_work(&mut hub, [0xff; 32]);
+    // A short window is only looked at above the work floor.
+    let full = walk_len % 2_000 == 0;
+    set_min_work(&mut hub, [if full { 0xff } else { 0 }; 32]);
     let confirmed: Vec<Header> = mined.iter().map(|h| hub.header_of(h).unwrap()).collect();
     let fork = confirmed[1];
     hub.clock.set_mock(i64::from(fork.time) + 100_000);
@@ -6699,10 +6703,11 @@ fn assert_a_fork_off_the_walk_drops_its_checkpoints(walk_len: u32) {
         let height = st.header_walk.tip_height() as usize;
         st.header_walk.tip_hash() == winning.get(height).map(Header::block_hash)
     };
-    for window in winning[3..].chunks(2_000) {
-        if !on_rival(&st) {
-            apply(&mut st, &hub, 1, window.to_vec());
-        }
+    for &end in windows {
+        assert!(!on_rival(&st), "the walk of {walk_len} still leads");
+        // Every window starts a full one apart, whatever the last one held.
+        let start = 3 + (end - 3) / 2_000 * 2_000;
+        apply(&mut st, &hub, 1, winning[start..=end].to_vec());
     }
     assert!(on_rival(&st), "the rival wins over {walk_len} headers");
     for c in &st.header_walk.checkpoints {
