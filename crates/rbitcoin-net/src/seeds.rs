@@ -625,7 +625,7 @@ impl AddrMan {
 
     /// Reachable dial candidates with independent fresh opportunities for
     /// networks absent from full-relay/manual peers and pending dials. A
-    /// network in [`Self::tried_nets`] gets none until a dial is old.
+    /// network in `tried_nets` gets none until a dial is old.
     /// Existing tiers, recent-attempt pacing and netgroup exclusions apply.
     pub fn take_dial_candidates_net(
         &self,
