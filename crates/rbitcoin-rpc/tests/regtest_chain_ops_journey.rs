@@ -4435,6 +4435,36 @@ fn chain_ops_reconsider_most_work(
     call("invalidateblock", bad.block_hash());
     call("invalidateblock", i[0]);
     assert_eq!(best(), h[3]);
+
+    // Only ancestors and descendants of the named block are cleared. k1
+    // shares its parent with the rejected j1..j3, and l2 shares j1 with
+    // j2..j3: neither brings back what the operator rejected beside it.
+    let j = generate(3);
+    let l = side(j[0], 1);
+    call("invalidateblock", j[0]);
+    assert_eq!(best(), h[3]);
+    let k = side(h[3], 1);
+    call("invalidateblock", k[0]);
+    call("reconsiderblock", k[0]);
+    assert_eq!(best(), k[0]);
+    assert_eq!(status(j[2]).as_deref(), Some("invalid"));
+    call("reconsiderblock", l[0]);
+    assert_eq!(best(), l[0]);
+    assert_eq!(status(j[2]).as_deref(), Some("invalid"));
+    call("reconsiderblock", j[1]);
+    assert_eq!(best(), j[2]);
+
+    // Core answers null for genesis and changes nothing.
+    let genesis = hub.query.header_at_height(Height(0)).unwrap().unwrap().1.hash;
+    call("invalidateblock", BlockHash::from_byte_array(genesis));
+    assert_eq!(best(), j[2]);
+    let next = generate(1);
+    assert_eq!(best(), next[0]);
+
+    let unknown = vec![json!("77".repeat(32))];
+    let missing = dispatch(ctx, "reconsiderblock", unknown).unwrap_err();
+    assert_eq!(missing["code"], -5, "{missing}");
+    assert_eq!(missing["message"], "Block not found");
 }
 
 /// A held body reports the height and chain work Core gives it, whether its

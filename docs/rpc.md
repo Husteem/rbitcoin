@@ -599,6 +599,8 @@ All networks. Disconnect/re-accept via `ChainHub`. Precious prefers equal-work s
 
 `invalidateblock` of a block that is not on the active chain marks it invalid and keeps its body. `reconsiderblock` clears that mark. A heavier child of the block can then become the tip.
 
+`reconsiderblock` clears the marks on the block, its ancestors, and its descendants, as Core. Another rejected branch stays rejected, also when it shares an invalidated ancestor with the block. `invalidateblock` of genesis returns null and changes nothing, as Core.
+
 When a block of the next fork fails connect, `invalidateblock` marks it invalid, tries the next fork, and returns null, as Core.
 
 

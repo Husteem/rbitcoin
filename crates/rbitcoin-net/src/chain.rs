@@ -3817,6 +3817,11 @@ impl ChainHub {
             .height_of_hash(&hash.to_byte_array())
             .map_err(NetError::store)?
             .filter(|h| h.0 <= tip);
+        // Core `InvalidateBlock` returns before it marks genesis, and
+        // `invalidateblock` then answers null.
+        if on_tip == Some(Height(0)) {
+            return Ok(());
+        }
         let mut disconnected_to: Option<(u32, BlockHash)> = None;
         // One mark for the disconnect and the replacement fork. Nested holds
         // commit into it and do not publish, so the drop below is the only
@@ -3912,7 +3917,7 @@ impl ChainHub {
     }
 
     /// HTTP `reconsiderblock`: clear the invalid mark on `hash`, its
-    /// invalidated paths, and ancestors, then activate the most-work chain.
+    /// descendants and its ancestors, then activate the most-work chain.
     /// Header-only descendants stay header tips. The connect waits on the
     /// request task.
     pub async fn reconsider_block_async(
@@ -3955,7 +3960,7 @@ impl ChainHub {
         }
 
         self.invalidated.set.write().unwrap().remove(&hash);
-        let paths = self.take_related_invalidated_paths(hash, &related);
+        let paths = self.take_reconsidered_paths(hash, &related);
         {
             let mut inv = self.invalidated.set.write().unwrap();
             for path in &paths {
@@ -4139,38 +4144,55 @@ impl ChainHub {
         best.map(|(_, _, _, branch)| branch)
     }
 
-    #[doc(hidden)]
-    pub fn take_related_invalidated_paths(
+    /// Take what `reconsiderblock hash` clears out of the invalidated paths:
+    /// the descendants of `hash` and its `ancestors`, as Core
+    /// `ResetBlockFailureFlags` does. A path that forks off below `hash` keeps
+    /// its blocks past the fork.
+    fn take_reconsidered_paths(
         &self,
         hash: BlockHash,
-        related: &HashSet<BlockHash>,
+        ancestors: &HashSet<BlockHash>,
     ) -> Vec<InvalidPath> {
-        let mut g = self.invalidated.paths.write().unwrap();
         let mut taken = Vec::new();
-        let mut seeds = related.clone();
-        seeds.insert(hash);
-        loop {
-            let before = taken.len();
-            g.retain(|p| {
-                let hit = p.hashes.iter().any(|h| seeds.contains(h))
-                    || p.hashes
-                        .first()
-                        .is_some_and(|h| self.prev_of(h).is_some_and(|prev| seeds.contains(&prev)));
-                if hit {
-                    for h in &p.hashes {
-                        seeds.insert(*h);
-                    }
-                    taken.push(p.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-            if taken.len() == before {
-                break;
+        self.invalidated.paths.write().unwrap().retain_mut(|p| {
+            let whole = p.hashes.contains(&hash)
+                || p.hashes
+                    .first()
+                    .is_some_and(|h| self.descends_from(*h, hash));
+            let n = if whole {
+                p.hashes.len()
+            } else {
+                p.hashes
+                    .iter()
+                    .take_while(|h| ancestors.contains(*h))
+                    .count()
+            };
+            if n > 0 {
+                taken.push(InvalidPath {
+                    hashes: p.hashes.drain(..n).collect(),
+                    connected: p.connected,
+                });
             }
-        }
+            !p.hashes.is_empty()
+        });
         taken
+    }
+
+    /// Whether `ancestor` is under `hash`. Off the active chain this walks
+    /// the parents; from the first connected one on, heights decide.
+    fn descends_from(&self, hash: BlockHash, ancestor: BlockHash) -> bool {
+        let connected_at = |h: &BlockHash| self.query.published_height_of_hash(&h.to_byte_array());
+        let mut walk = hash;
+        while let Some(prev) = self.prev_of(&walk) {
+            if prev == ancestor {
+                return true;
+            }
+            if let Some(fork) = connected_at(&prev) {
+                return connected_at(&ancestor).is_some_and(|a| a < fork);
+            }
+            walk = prev;
+        }
+        false
     }
 
     /// HTTP `preciousblock`: prefer this hash among equal-work competing
