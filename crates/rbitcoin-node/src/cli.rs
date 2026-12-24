@@ -291,6 +291,13 @@ where
         }
     }
 
+    // Before anything else opens a file: `ensure_datadir` makes the datadir
+    // owner-only just when it creates it, and the API log may be inside.
+    if let Err(e) = config.ensure_datadir() {
+        error!("{e}");
+        return ExitCode::FAILURE;
+    }
+
     if let Some(ref p) = config.api_log {
         if let Err(e) = rbitcoin_log::init_api_log(p) {
             eprintln!("error: --api-log {}: {e}", p.display());
@@ -317,11 +324,6 @@ where
     } else {
         None
     };
-
-    if let Err(e) = config.ensure_datadir() {
-        error!("{e}");
-        return ExitCode::FAILURE;
-    }
 
     if config.smoke {
         config.head_scale = HeadScale::Tiny;
