@@ -8538,15 +8538,14 @@ pub async fn on_cmpctblock_reconstruct(
             on_cmpct_got_block(hub, out_tx, follow, session, hsi, hash, block, fill).await
         }
         Some(CmpctReconstruct::GetData) => {
-            on_cmpct_need_getdata(out_tx, &mut follow.requested_blocks, session, hash)
+            on_cmpct_need_getdata(hub, out_tx, &mut follow.requested_blocks, session, hash)
         }
         Some(CmpctReconstruct::NeedTxn(partial, fill)) => {
             on_cmpct_need_txn(hub, out_tx, follow, session, hsi, hash, partial, fill)
         }
         None => {
             log_cmpct_getdata(hash, 0);
-            follow.requested_blocks.note_getdata(hash);
-            out_tx.send(NetworkMessage::GetData(vec![Inventory::WitnessBlock(hash)]))
+            send_cmpct_full_block_fallback(hub, out_tx, &mut follow.requested_blocks, session, hash)
         }
     }
 }
@@ -8632,6 +8631,7 @@ fn apply_cmpct_accept(
 
 #[doc(hidden)]
 pub fn on_cmpct_need_getdata(
+    hub: &ChainHub,
     out_tx: &PeerOutTx,
     requested_blocks: &mut RequestedBlocks,
     session: Option<&crate::peers::LivePeer>,
@@ -8641,7 +8641,27 @@ pub fn on_cmpct_need_getdata(
     if let Some(s) = session {
         s.note_failed_cmpct(hash);
     }
+    send_cmpct_full_block_fallback(hub, out_tx, requested_blocks, session, hash)
+}
+
+/// A compact block's full-block fallback `getdata`, recorded as
+/// [`send_block_getdata`] records a witness-block ask: the body is asked on
+/// this session and joins its download window, so it keeps its in-flight
+/// charge and download timeout after a compact partial for it expires. An
+/// ask the operator moved to another session stays moved: the heartbeat
+/// releases it here as before.
+fn send_cmpct_full_block_fallback(
+    hub: &ChainHub,
+    out_tx: &PeerOutTx,
+    requested_blocks: &mut RequestedBlocks,
+    session: Option<&crate::peers::LivePeer>,
+    hash: BlockHash,
+) -> Result<(), NetError> {
+    requested_blocks.ask(hub, hash);
     requested_blocks.note_getdata(hash);
+    if let Some(s) = session {
+        s.note_blocks_requested(&[hash]);
+    }
     out_tx.send(NetworkMessage::GetData(vec![Inventory::WitnessBlock(hash)]))
 }
 
@@ -8664,8 +8684,13 @@ pub fn on_cmpct_need_txn(
     drop_connected_pending_cmpct(hub, follow, session);
     if follow.pending_cmpct.len() >= MAX_PENDING_CMPCT {
         log_cmpct_getdata(hash, missing_n);
-        follow.requested_blocks.note_getdata(hash);
-        return out_tx.send(NetworkMessage::GetData(vec![Inventory::WitnessBlock(hash)]));
+        return send_cmpct_full_block_fallback(
+            hub,
+            out_tx,
+            &mut follow.requested_blocks,
+            session,
+            hash,
+        );
     }
     let may_fill = session.is_none_or(|s| s.try_cmpct_fill(hash));
     if !may_fill {

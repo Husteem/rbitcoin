@@ -15426,13 +15426,65 @@ async fn operator_block_fetch_requeues_when_catch_up_blocks_a_fallback() {
 /// settle the ask while the fallback is on the wire.
 #[test]
 fn compact_full_block_fallback_counts_as_unanswered() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("compact-fallback-unanswered");
     let (out_tx, _out_rx) = peer_out_channel();
     let mut requested = RequestedBlocks::default();
     let hash = BlockHash::from_byte_array([0x8e; 32]);
     assert!(!requested.full_getdata_outstanding(&hash));
-    on_cmpct_need_getdata(&out_tx, &mut requested, None, hash).unwrap();
+    on_cmpct_need_getdata(&hub, &out_tx, &mut requested, None, hash).unwrap();
     assert!(requested.full_getdata_outstanding(&hash));
     assert_eq!(requested.answer_getdata(&hash), 0);
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// A compact block's full-block fallback is asked on the session, as a
+/// `getdata` through [`send_block_getdata`] is: when a pending partial for
+/// the same hash expires, the full ask stays in flight and in the session's
+/// download window, so the download timeout still covers it.
+#[tokio::test]
+async fn compact_full_block_fallback_outlives_an_expired_partial() {
+    let (dir, hub) =
+        rbitcoin_net::chain::tiny_regtest_hub_labeled("compact-fallback-outlives-partial");
+    hub.ensure_genesis().unwrap();
+    let mut block = regtest_genesis();
+    block.header.time += 2;
+    let hash = block.block_hash();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (peer, out_tx, mut out_rx) = fetch_session(&peers, 18517);
+    let mut follow = PeerFollowState::new();
+    follow
+        .pending_cmpct
+        .insert(hash, pending_cmpct_stub(&block, std::time::Instant::now()));
+    peer.note_blocks_requested(&[hash]);
+
+    on_cmpct_need_getdata(
+        &hub,
+        &out_tx,
+        &mut follow.requested_blocks,
+        Some(peer.as_ref()),
+        hash,
+    )
+    .unwrap();
+    assert!(asked_witness(&sent(&mut out_rx), hash));
+    assert!(follow.requested_blocks.contains(&hash));
+
+    let later = std::time::Instant::now() + BLOCK_GETDATA_TIMEOUT + Duration::from_secs(1);
+    maybe_expire_pending_cmpct(&hub, &mut follow, Some(peer.as_ref()), &out_tx, later).unwrap();
+    assert!(!follow.pending_cmpct.contains_key(&hash));
+    assert!(
+        !asked_witness(&sent(&mut out_rx), hash),
+        "the full ask is already on the wire"
+    );
+    assert!(
+        follow.block_in_flight(&hash),
+        "the full ask stays in flight"
+    );
+    peer.sync_block_download(0, |h| follow.block_in_flight(h));
+    assert!(
+        peer.block_download_owns(&hash),
+        "the download timeout still covers it"
+    );
+    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// A peer that leaves too many `getdata`s unanswered loses its counts as a
