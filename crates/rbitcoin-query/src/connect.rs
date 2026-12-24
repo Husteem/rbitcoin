@@ -1141,8 +1141,13 @@ impl Query {
         let first = items.first().map_or(0, |item| item.height.0);
         match held {
             Some(held) if first > held + 1 => {
-                let missing = self.confirmed_items(held + 1, first - 1)?;
-                self.enqueue_sh_jobs(&missing, None)?;
+                let missing = self.confirmed_items(held + 1, first - 1);
+                if let Err(e) = missing.and_then(|missing| self.enqueue_sh_jobs(&missing, None)) {
+                    // These blocks are connected and sound. Readers see an
+                    // index behind the tip, and the next block tries again.
+                    rbitcoin_log::warn!("scripthash: heights from {} not queued: {e}", held + 1);
+                    return Ok(());
+                }
             }
             // Nothing is indexed to go on from. A walk from height 0 here
             // would be the rebuild on the block path. With a floor and no

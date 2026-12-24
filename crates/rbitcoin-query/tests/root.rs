@@ -787,10 +787,23 @@ fn a_block_whose_tip_flush_failed_is_indexed_with_the_next_one() {
     let (fk1, _) = q.get_header_by_hash(&h1.hash).unwrap().unwrap();
     let (h2, t2) = pay(2, fk1, Some(h1.hash));
     q.commit_class_a_only(&h2, &[t2]).unwrap();
+    // Block 1 cannot be read back when block 2 connects. That does not fail
+    // block 2. The index stays behind, and block 3 fills in both.
+    let row = |fk| {
+        let writer = rbitcoin_store::ClassCWrite::new();
+        q.store().confirmed.arr.set(&writer, 1, fk).unwrap();
+    };
+    row(0);
     q.confirm_block(Height(2), &h2.hash).unwrap();
+    row(fk1.0);
+    assert_eq!(q.tip_height(), Some(Height(2)));
+    assert_eq!(q.sh_visible_through_height(), Some(0));
+    let (fk2, _) = q.get_header_by_hash(&h2.hash).unwrap().unwrap();
+    let (h3, t3) = pay(3, fk2, Some(h2.hash));
+    q.connect_block(Height(3), &h3, &[t3]).unwrap();
     for stage in ["queued", "applied"] {
-        assert_eq!(q.sh_visible_through_height(), Some(2), "{stage}");
-        for h in 0..=2 {
+        assert_eq!(q.sh_visible_through_height(), Some(3), "{stage}");
+        for h in 0..=3 {
             let heights: Vec<i64> = q
                 .scripthash_history(&sh(h))
                 .unwrap()
