@@ -7800,6 +7800,7 @@ impl MempoolHub {
     pub fn reorg_reaccept(self: &Arc<Self>, txs: &[Transaction]) -> usize {
         let utxo = self.utxo_provider();
         let batch = self.begin_tentative();
+        self.lock_write().begin_reorg();
         let mut admitted: Vec<(&Transaction, Vec<TxOut>)> = Vec::new();
         for tx in txs.iter().filter(|t| !t.is_coinbase()) {
             if let Ok(prevouts) = self.staged_reorg_admit(tx, &utxo, batch) {
@@ -7809,7 +7810,8 @@ impl MempoolHub {
         let gone = self.lock_write().trim_joined_clusters();
         self.unindex_evicted(&gone);
         self.evict_after_reorg();
-        self.trim_over_budget();
+        let gone = self.lock_write().end_reorg();
+        self.unindex_evicted(&gone);
         admitted.retain(|(tx, _)| self.contains(&tx.compute_txid()));
         for (tx, prevouts) in &admitted {
             let (txid, w) = (tx.compute_txid(), tx.compute_wtxid());
@@ -9400,7 +9402,7 @@ impl MempoolHub {
     pub fn trim_over_budget(&self) {
         let gone = {
             let mut g = self.lock_write();
-            g.evict_to_budget().unwrap_or_default()
+            g.evict_to_budget()
         };
         self.unindex_evicted(&gone);
     }

@@ -61,6 +61,9 @@ pub const DEFAULT_SLOT_CAP: u32 = 131_072;
 /// Hard ceiling when doubling the slot table (DoS / RAM bound).
 #[doc(hidden)]
 pub const MAX_SLOT_CAP: u32 = 1_048_576;
+/// Live txs a trim leaves in the pool. The slots above it are for a reorg or
+/// a package, which trims once all its txs are in.
+const LIVE_LIMIT: u32 = MAX_SLOT_CAP - 65_536;
 /// Slot record: status(1) + trust(1) + pad(2) + body_off(8) + body_len(4) + txid(32) = 48.
 ///
 /// `trust` is 1 when this live tx was warn-and-applied from the trusted
@@ -158,6 +161,8 @@ pub struct Mempool {
     pub last_persist_ms: u64,
     /// Tests pin the table at the live count so the next admit evicts.
     pub grow_pinned: bool,
+    /// Most live txs a trim leaves.
+    pub live_limit: u32,
     /// Next [`Self::append_live_tx`] returns [`MempoolError::Full`] once.
     #[cfg(debug_assertions)]
     pub fail_next_append: bool,
@@ -226,6 +231,7 @@ impl Mempool {
             mock_now_ms: None,
             last_persist_ms: 0,
             grow_pinned: false,
+            live_limit: LIVE_LIMIT,
             #[cfg(debug_assertions)]
             fail_next_append: false,
             deaths_unsynced: false,

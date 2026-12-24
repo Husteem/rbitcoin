@@ -990,9 +990,8 @@ fn package_member_cannot_replace_a_parent_of_an_earlier_member() {
     );
 }
 
-/// A slot eviction picks a non-member worst chunk, but `unlink_tree` removes
-/// its descendants too. When one descendant is a package member, the slot
-/// allocation fails instead of evicting the tree.
+/// The trim for a slot picks a chunk that is no member, but `unlink_tree`
+/// removes its descendants too, and one is a member. The package fails.
 #[test]
 fn package_slot_eviction_does_not_remove_a_descendant_member() {
     let dir = tmp_dir();
@@ -1000,8 +999,7 @@ fn package_slot_eviction_does_not_remove_a_descendant_member() {
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     let parent = spend_tx(ops[0], 99_000);
     mp.accept_tx(&parent, &utxos, TIP_OK).unwrap();
-    mp.store.testing_pin_full_slot_table();
-    mp.store.testing_set_slot_cap(2);
+    mp.store.live_limit = 2;
     // Equal feerates keep parent and child in separate chunks; the worst
     // chunk names only the parent, whose descendant is the package member.
     let first = spend_tx(out_of(&parent, 0), 98_000);
@@ -1026,7 +1024,7 @@ fn package_cannot_evict_its_own_pool_parent_for_a_slot() {
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     let parent = spend_tx(ops[0], 99_000);
     mp.accept_tx(&parent, &utxos, TIP_OK).unwrap();
-    mp.store.testing_pin_full_slot_table();
+    rbitcoin_mempool::testutil::pin_live_limit(&mut mp.store);
     let member = spend_tx(out_of(&parent, 0), 98_000);
     let err = mp
         .accept_package(std::slice::from_ref(&member), &utxos, TIP_OK)
@@ -1038,10 +1036,10 @@ fn package_cannot_evict_its_own_pool_parent_for_a_slot() {
     );
 }
 
-/// Independent package members cannot take each other's slots. A member
-/// with no in-pool parent is still protected.
+/// Two slots cannot hold a package of three. It fails whole, and as in a trim
+/// for weight, what paid less than the member that left is gone.
 #[test]
-fn package_slot_eviction_protects_an_independent_member() {
+fn a_package_that_loses_a_member_for_a_slot_fails_whole() {
     let dir = tmp_dir();
     let (ops, utxos) = chain_coins(&[100_000; 5]);
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
@@ -1049,7 +1047,7 @@ fn package_slot_eviction_protects_an_independent_member() {
     let second_resident = spend_tx(ops[1], 97_000);
     mp.accept_tx(&first_resident, &utxos, TIP_OK).unwrap();
     mp.accept_tx(&second_resident, &utxos, TIP_OK).unwrap();
-    mp.store.testing_pin_full_slot_table();
+    rbitcoin_mempool::testutil::pin_live_limit(&mut mp.store);
     let first = spend_tx(ops[2], 98_000);
     let second = spend_tx(ops[3], 96_000);
     let third = spend_tx(ops[4], 95_000);
@@ -1059,12 +1057,9 @@ fn package_slot_eviction_protects_an_independent_member() {
             &utxos,
             TIP_OK,
         )
-        .expect_err("middle member cannot evict the first member");
+        .expect_err("the trim drops the first member");
     assert_eq!(err.to_string(), "policy: mempool full");
-    assert_eq!(
-        package_live_set(&mp),
-        BTreeSet::from([second_resident.compute_txid()])
-    );
+    assert!(package_live_set(&mp).is_empty());
 }
 
 /// A package that would take a resident's slot and then drop the new member
@@ -1082,7 +1077,7 @@ fn package_trim_refuses_before_evicting_a_resident() {
     for tx in &residents {
         mp.accept_tx(tx, &utxos, TIP_OK).unwrap();
     }
-    mp.store.testing_pin_full_slot_table();
+    rbitcoin_mempool::testutil::pin_live_limit(&mut mp.store);
     mp.max_weight = mp.graph.total_weight();
     let cheap = ver_tx(&[ops[3]], 2, vec![pay(49_500), pay(49_500)]);
     assert!(cheap.weight().to_wu() > residents[0].weight().to_wu());
@@ -1099,7 +1094,7 @@ fn package_trim_refuses_before_evicting_a_resident() {
 
 /// The operator takes a delta back between the fee snapshot and the commit.
 /// The trim ranks the tx without it, so the tx takes no resident's slot. With
-/// a delta that still stands, a tx of the same base fee takes both.
+/// a delta that still stands, a tx of the same base fee takes the cheaper one's.
 #[test]
 fn a_stale_fee_delta_does_not_cost_a_resident_its_slot() {
     let dir = tmp_dir();
@@ -1109,9 +1104,8 @@ fn a_stale_fee_delta_does_not_cost_a_resident_its_slot() {
     for tx in &residents {
         mp.accept_tx(tx, &utxos, TIP_OK).unwrap();
     }
-    mp.store.testing_pin_full_slot_table();
-    // The slot frees one resident's weight, which leaves the pool 1 WU over.
-    mp.max_weight = mp.graph.total_weight() - 1;
+    rbitcoin_mempool::testutil::pin_live_limit(&mut mp.store);
+    mp.max_weight = mp.graph.total_weight();
     let admit = |mp: &mut ActiveMempool, tx: &Transaction| {
         let lifted = HashMap::from([(tx.compute_txid(), 1_000_000)]);
         let incoming = IncomingDelta::FromSnapshot;
@@ -1129,21 +1123,21 @@ fn a_stale_fee_delta_does_not_cost_a_resident_its_slot() {
     let standing = spend_tx(ops[3], 99_000);
     mp.graph.set_fee_delta(standing.compute_txid(), 1_000_000);
     admit(&mut mp, &standing).unwrap();
-    let only = BTreeSet::from([standing.compute_txid()]);
-    assert_eq!(package_live_set(&mp), only);
+    let paid = BTreeSet::from([residents[1].compute_txid(), standing.compute_txid()]);
+    assert_eq!(package_live_set(&mp), paid);
 }
 
-/// A failed package reports slot evictions from its accepted members and
-/// omits the rolled-back members themselves.
+/// Every slot is taken and a package fails at its second member. The first
+/// had not cost the resident its place.
 #[test]
-fn package_failure_reports_accepted_slot_eviction() {
+fn a_failed_package_costs_no_resident_its_slot() {
     let dir = tmp_dir();
     let (ops, utxos) = chain_coins(&[100_000, 100_000, 100_000]);
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     let resident = spend_tx(ops[0], 99_000);
-    let resident_id = resident.compute_txid();
+    let only = BTreeSet::from([resident.compute_txid()]);
     mp.accept_tx(&resident, &utxos, TIP_OK).unwrap();
-    mp.store.testing_pin_full_slot_table();
+    rbitcoin_mempool::testutil::pin_live_limit(&mut mp.store);
     let first = spend_tx(ops[1], 50_000);
     let second = spend_tx(ops[2], 100_000);
     let err = mp
@@ -1156,12 +1150,8 @@ fn package_failure_reports_accepted_slot_eviction() {
         ),
         "{err}"
     );
-    assert!(
-        package_live_set(&mp).is_empty(),
-        "{:?}",
-        package_live_set(&mp)
-    );
-    assert_eq!(mp.take_failed_evictions(), vec![resident_id]);
+    assert_eq!(package_live_set(&mp), only);
+    assert!(mp.take_failed_evictions().is_empty());
 }
 
 /// A later member's trim dropping an earlier independent member fails the
@@ -1946,7 +1936,7 @@ fn accept_grows_legacy_tiny_slot_table() {
     );
     assert!(
         mp.store.meta().slot_cap > 4,
-        "ensure_free_slot must grow before it evicts"
+        "a full slot table grows before a trim evicts"
     );
     assert_eq!(mp.live_count(), 5);
     let _ = fs::remove_dir_all(&dir);
@@ -2554,7 +2544,7 @@ fn slot_cap_keeps_the_resident_when_the_trim_would_drop_the_new_tx() {
     for tx in &residents {
         mp.accept_tx(tx, &utxos, TIP_OK).unwrap();
     }
-    mp.store.testing_pin_full_slot_table();
+    rbitcoin_mempool::testutil::pin_live_limit(&mut mp.store);
     mp.max_weight = mp.graph.total_weight();
     let cheap = ver_tx(&[ops[3]], 2, vec![pay(49_500), pay(49_500)]);
     assert!(cheap.weight().to_wu() > residents[0].weight().to_wu());
@@ -2580,7 +2570,7 @@ fn sustained_slot_reuse_compacts_the_dead_body() {
         mp.accept_tx(&spend_tx(*op, 90_000), &utxos, TIP_OK)
             .unwrap();
     }
-    mp.store.testing_pin_full_slot_table();
+    rbitcoin_mempool::testutil::pin_live_limit(&mut mp.store);
     let live_body = mp.store.body_logical_len().unwrap();
     for (i, op) in ops[16..].iter().enumerate() {
         // Each admit raises the evicted-rate floor, so the next one pays more
@@ -2912,7 +2902,7 @@ fn a_full_pinned_slot_table_evicts_one_chunk_then_stops() {
     let incoming = spend_tx(ops[2], 50_000);
     mp.accept_tx(&cheap, &utxos, TIP_OK).unwrap();
     mp.accept_tx(&mid, &utxos, TIP_OK).unwrap();
-    mp.store.testing_pin_full_slot_table();
+    rbitcoin_mempool::testutil::pin_live_limit(&mut mp.store);
     mp.accept_tx(&incoming, &utxos, TIP_OK).unwrap();
     assert_eq!(mp.live_count(), 2, "one eviction frees the pinned table");
     assert!(mp.graph.contains(&incoming.compute_txid()));
@@ -4217,11 +4207,10 @@ fn admit_takes_the_lowest_free_slot_without_rescanning() {
         assert_eq!(slot_of(&mp, tx), i as u32);
         scanned.push(mp.store.sample_reset_slots_scanned());
     }
-    // Each admit searches twice: the free-slot check before eviction, then
-    // the allocation. The first admit reads slot 0 only; every later one
-    // reads the slot it last took (LIVE) and the next one.
-    let mut want = vec![2];
-    want.resize(N as usize, 4);
+    // The first admit reads slot 0 only; every later one reads the slot it
+    // last took (LIVE) and the next one.
+    let mut want = vec![1];
+    want.resize(N as usize, 2);
     assert_eq!(scanned, want, "status bytes read per admit");
 
     let mined = spends[30].compute_txid();
