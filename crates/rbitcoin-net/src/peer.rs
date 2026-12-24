@@ -5176,6 +5176,9 @@ fn learn_addrfetch_reply(
         // Node time, as the bucket's start (`connected_at`) is.
         let now = s.clock_now();
         let allow = s.take_addr_tokens(list.len(), now.saturating_mul(1000));
+        for a in &list[..allow] {
+            s.note_addr_known(ph.addr_relay_id(&a.addr, a.port));
+        }
         if ph.learn_addrv2(s.net, &list[..allow], now) > 0 {
             ph.note_addrfetch_rows(s.net);
             if n > 1 {

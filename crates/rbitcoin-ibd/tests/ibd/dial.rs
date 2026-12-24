@@ -488,16 +488,16 @@ fn dial_error_classification_and_ban_refusal_rules() {
         (NetError::V1Peer, DialFailKind::Incompatible),
         (NetError::Bip324("x".into()), DialFailKind::Incompatible),
         (
-            NetError::Protocol("no v2 support"),
+            NetError::Protocol("obsolete version"),
             DialFailKind::Incompatible,
         ),
         (
-            NetError::Protocol("missing verack"),
+            NetError::Protocol("verack before version"),
             DialFailKind::Incompatible,
         ),
         (
-            NetError::Protocol("version too old"),
-            DialFailKind::Incompatible,
+            NetError::Protocol("socks reply version"),
+            DialFailKind::Network,
         ),
         (NetError::Timeout, DialFailKind::Network),
         (NetError::Disconnected, DialFailKind::Network),

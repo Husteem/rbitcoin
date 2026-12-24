@@ -12631,9 +12631,17 @@ async fn addrfetch_learns_the_getaddr_reply_then_disconnects() {
     let routable = |i: u32| AddrV2::Ipv4(std::net::Ipv4Addr::from(0x0b00_0001 + (i << 16)));
 
     let seed = register(18460, rbitcoin_net::peers::PeerConnType::AddrFetch);
+    seed.set_wants_addrv2();
+    let (_, mut to_seed) = seed.open_out();
     let (out_tx, _out_rx) = peer_out_channel();
     assert!(maybe_queue_addrfetch_getaddr(&out_tx, &seed));
     let time = seed.clock_now() as u32;
+    let self_announce = NetworkMessage::AddrV2(vec![AddrV2Message {
+        time,
+        services: ServiceFlags::NETWORK,
+        addr: AddrV2::Ipv4(std::net::Ipv4Addr::new(9, 9, 9, 9)),
+        port: 8333,
+    }]);
     assert!(!peers.addrfetch_answered_by(seed.net));
     let mut follow = PeerFollowState::new();
     push(
@@ -12641,15 +12649,22 @@ async fn addrfetch_learns_the_getaddr_reply_then_disconnects() {
         &out_tx,
         &mut follow,
         Some(seed.as_ref()),
-        NetworkMessage::AddrV2(vec![AddrV2Message {
-            time,
-            services: ServiceFlags::NETWORK,
-            addr: AddrV2::Ipv4(std::net::Ipv4Addr::new(9, 9, 9, 9)),
-            port: 8333,
-        }]),
+        self_announce.clone(),
     )
     .await;
     assert_eq!(book_len(), 1, "a self-announce is learned");
+    push(
+        &hub,
+        &out_tx,
+        &mut PeerFollowState::new(),
+        Some(neighbor.as_ref()),
+        self_announce,
+    )
+    .await;
+    assert!(
+        to_seed.try_recv().is_err(),
+        "an address is not relayed back to the addr-fetch peer that sent it"
+    );
     assert!(
         peers.addrfetch_answered_by(seed.net),
         "a row from an addr-fetch session is kept by its target"
