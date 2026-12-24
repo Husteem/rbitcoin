@@ -1646,11 +1646,19 @@ fn remove_txid_reports_a_failed_death_publication() {
     let txid = tx.compute_txid();
     mp.accept_tx(&tx, &utxos, TIP_OK).unwrap();
     mp.flush().unwrap();
-    rbitcoin_mempool::store::fail_next_mempool_guard_before_write(&dir);
-    assert!(
-        mp.remove_txid(&txid, BLOCK).is_err(),
-        "the death mark failed but the removal returned Ok"
-    );
+    {
+        use rbitcoin_store::io_handle::{arm_fail_pwrite, FaultGuard, IoHandle};
+        let slots = IoHandle::from_file(&mp.store.slots_file);
+        let meta = IoHandle::from_file(&mp.store.meta_file);
+        let _gs = FaultGuard::handle(slots);
+        let _gm = FaultGuard::handle(meta);
+        arm_fail_pwrite(slots, 1);
+        arm_fail_pwrite(meta, 1);
+        assert!(
+            mp.remove_txid(&txid, BLOCK).is_err(),
+            "the death mark failed but the removal returned Ok"
+        );
+    }
     let mark = dir.join("guard/flush");
     assert!(mark.is_file(), "the failed death left no armed mark");
     // A death-only retry: a full flush would publish the slot DEAD from RAM

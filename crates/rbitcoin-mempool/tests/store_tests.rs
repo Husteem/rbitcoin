@@ -1193,11 +1193,34 @@ fn slot_cap_refuses_one_past_the_image() {
     mp.testing_set_slot_cap(fit + 1);
 }
 
+#[cfg(debug_assertions)]
+fn assert_io_errno_positive<T>(res: Result<T, MempoolError>) {
+    assert!(
+        matches!(res, Err(MempoolError::Io { source, .. }) if source.raw_os_error().is_some_and(|n| n > 0)),
+        "expected MempoolError::Io with positive raw os error"
+    );
+}
+
+#[cfg(debug_assertions)]
+fn arm_fail_next_guard_write(
+    mp: &Mempool,
+) -> (
+    rbitcoin_store::io_handle::FaultGuard,
+    rbitcoin_store::io_handle::FaultGuard,
+) {
+    use rbitcoin_store::io_handle::{arm_fail_pwrite, FaultGuard, IoHandle};
+    let slots = IoHandle::from_file(&mp.slots_file);
+    let meta = IoHandle::from_file(&mp.meta_file);
+    arm_fail_pwrite(slots, 1);
+    arm_fail_pwrite(meta, 1);
+    (FaultGuard::handle(slots), FaultGuard::handle(meta))
+}
+
 /// Fault-injection tests for sigop cross-sector sync and slot-growth durability.
 #[cfg(debug_assertions)]
 #[test]
 fn debug_sigop_sync_and_slot_growth_sync_faults() {
-    use rbitcoin_mempool::store::{set_mempool_grow_sync_fails, set_mempool_sigop_sync_fails};
+    use rbitcoin_store::io_handle::{arm_fail_sync, FaultGuard, IoHandle};
 
     // 1. Failed low-sector sync leaves high sector 0xFF so cost reads None.
     let dir = tmp_dir();
@@ -1205,10 +1228,13 @@ fn debug_sigop_sync_and_slot_growth_sync_faults() {
     let mut mp = Mempool::open_or_create(&dir).unwrap();
     let live = mp.load_live_txs().unwrap();
     assert_eq!(live[0].packed.txid, tid);
-    set_mempool_sigop_sync_fails(&dir, true);
-    let res = mp.set_sigop_cost(live[0].slot, 0x0400);
-    set_mempool_sigop_sync_fails(&dir, false);
-    assert!(res.is_err());
+    let res = {
+        let h = IoHandle::from_file(&mp.body_file);
+        let _g = FaultGuard::handle(h);
+        arm_fail_sync(h, 1);
+        mp.set_sigop_cost(live[0].slot, 0x0400)
+    };
+    assert_io_errno_positive(res);
     drop(mp);
     assert_eq!(
         &fs::read(dir.join("tx.body")).unwrap()[512..518],
@@ -1247,10 +1273,15 @@ fn debug_sigop_sync_and_slot_growth_sync_faults() {
     // 3. Failed grow_slots sync forces retry sync on flush; death sync never publishes unsynced cap.
     let dir = tmp_dir();
     let mut mp = Mempool::open_or_create(&dir).unwrap();
-    set_mempool_grow_sync_fails(&dir, true);
-    assert!(mp.grow_slots().is_err());
-    assert!(mp.flush().is_err());
-    set_mempool_grow_sync_fails(&dir, false);
+    {
+        let h = IoHandle::from_file(&mp.slots_file);
+        let _g = FaultGuard::handle(h);
+        arm_fail_sync(h, 2);
+        assert_io_errno_positive(mp.grow_slots());
+        assert!(!dir.join("guard/flush").exists());
+        assert!(mp.flush().is_err());
+        assert!(!dir.join("guard/flush").exists());
+    }
     mp.flush().unwrap();
 
     let dir = tmp_dir();
@@ -1258,11 +1289,14 @@ fn debug_sigop_sync_and_slot_growth_sync_faults() {
     let slot = put_live(&mut mp, &Txid::from_byte_array([0xCA; 32]), 1, 400);
     mp.flush().unwrap();
     let synced_len = fs::metadata(dir.join("slots")).unwrap().len();
-    set_mempool_grow_sync_fails(&dir, true);
-    assert!(mp.grow_slots().is_err());
-    mp.mark_slot_dead(slot).unwrap();
-    let _ = mp.sync_deaths();
-    set_mempool_grow_sync_fails(&dir, false);
+    {
+        let h = IoHandle::from_file(&mp.slots_file);
+        let _g = FaultGuard::handle(h);
+        arm_fail_sync(h, 2);
+        assert!(mp.grow_slots().is_err());
+        mp.mark_slot_dead(slot).unwrap();
+        assert!(mp.sync_deaths().is_err());
+    }
     std::mem::forget(mp);
     OpenOptions::new()
         .write(true)
@@ -1278,9 +1312,7 @@ fn debug_sigop_sync_and_slot_growth_sync_faults() {
 #[cfg(debug_assertions)]
 #[test]
 fn debug_committed_flush_persist_and_replay_retire_queued_deaths() {
-    use rbitcoin_mempool::store::{
-        fail_next_mempool_body_adopt, fail_next_mempool_guard_before_write,
-    };
+    use rbitcoin_mempool::store::fail_next_mempool_body_adopt;
 
     for (tag, use_persist_due, via_guard_replay) in [
         (0xC1u8, false, false),
@@ -1299,11 +1331,12 @@ fn debug_committed_flush_persist_and_replay_retire_queued_deaths() {
         if use_persist_due {
             mp.set_now_ms(PERSIST_INTERVAL_MS);
             if via_guard_replay {
-                fail_next_mempool_guard_before_write(&dir);
+                let _g = arm_fail_next_guard_write(&mp);
+                assert!(mp.persist_due().is_err());
             } else {
                 fail_next_mempool_body_adopt(&dir);
+                assert!(mp.persist_due().is_err());
             }
-            assert!(mp.persist_due().is_err());
         } else {
             fail_next_mempool_body_adopt(&dir);
             assert!(mp.flush().is_err());
@@ -1324,8 +1357,6 @@ fn debug_committed_flush_persist_and_replay_retire_queued_deaths() {
 #[cfg(debug_assertions)]
 #[test]
 fn debug_guard_arm_body_order_and_invisible_arm_retry() {
-    use rbitcoin_mempool::store::fail_next_mempool_guard_before_write;
-
     // 1. Body length lands before guard/flush; mark does not image tx.body.
     let dir = tmp_dir();
     let mut mp = Mempool::open_or_create(&dir).unwrap();
@@ -1333,8 +1364,10 @@ fn debug_guard_arm_body_order_and_invisible_arm_retry() {
     put_live(&mut mp, &Txid::from_byte_array([0xB7; 32]), 1, 400);
     let logical = u64::from_le_bytes(mp.body[8..16].try_into().unwrap());
     mp.set_now_ms(PERSIST_INTERVAL_MS);
-    fail_next_mempool_guard_before_write(&dir);
-    assert!(mp.persist_due().is_err());
+    {
+        let _g = arm_fail_next_guard_write(&mp);
+        assert_io_errno_positive(mp.persist_due());
+    }
     let mark = fs::read(dir.join("guard/flush")).unwrap();
     assert!(!mark.windows(7).any(|w| w == b"tx.body"));
     assert_eq!(
@@ -1369,8 +1402,10 @@ fn debug_guard_arm_body_order_and_invisible_arm_retry() {
         fs::remove_file(&guard).unwrap();
         if with_death_mark {
             mp.mark_slot_dead(first_slot).unwrap();
-            fail_next_mempool_guard_before_write(&dir);
-            assert!(mp.sync_deaths().is_err());
+            {
+                let _g = arm_fail_next_guard_write(&mp);
+                assert!(mp.sync_deaths().is_err());
+            }
             assert!(dir.join("guard/flush").is_file());
         }
         mp.set_now_ms(PERSIST_INTERVAL_MS * 3);
@@ -1387,9 +1422,7 @@ fn debug_guard_arm_body_order_and_invisible_arm_retry() {
 #[cfg(debug_assertions)]
 #[test]
 fn debug_removal_supersedes_pending_and_settled_admit_marks() {
-    use rbitcoin_mempool::store::{
-        fail_next_mempool_arm_after_rename, fail_next_mempool_guard_before_write,
-    };
+    use rbitcoin_store::io_handle::{arm_fail_dir_sync_after, FaultGuard};
 
     for (tag, after_rename) in [(0xD1u8, false), (0xD5u8, true)] {
         let dir = tmp_dir();
@@ -1400,11 +1433,13 @@ fn debug_removal_supersedes_pending_and_settled_admit_marks() {
             let slot = put_live(&mut mp, &gone, 1, 400);
             mp.set_now_ms(PERSIST_INTERVAL_MS);
             if after_rename {
-                fail_next_mempool_arm_after_rename(&dir);
+                let _g = FaultGuard::thread();
+                arm_fail_dir_sync_after(1, 1);
+                assert!(mp.persist_due().is_err());
             } else {
-                fail_next_mempool_guard_before_write(&dir);
+                let _g = arm_fail_next_guard_write(&mp);
+                assert!(mp.persist_due().is_err());
             }
-            assert!(mp.persist_due().is_err());
             assert!(dir.join("guard/flush").is_file());
             mp.mark_slot_dead(slot).unwrap();
             mp.sync_deaths().unwrap();
@@ -1425,8 +1460,10 @@ fn debug_removal_supersedes_pending_and_settled_admit_marks() {
         mp.flush().unwrap();
         let slot = put_live(&mut mp, &gone, 1, 400);
         mp.set_now_ms(PERSIST_INTERVAL_MS);
-        fail_next_mempool_guard_before_write(&dir);
-        assert!(mp.persist_due().is_err());
+        {
+            let _g = arm_fail_next_guard_write(&mp);
+            assert!(mp.persist_due().is_err());
+        }
         mp.mark_slot_dead(first).unwrap();
         mp.sync_deaths().unwrap();
         mp.mark_slot_dead(slot).unwrap();
@@ -1441,7 +1478,6 @@ fn debug_removal_supersedes_pending_and_settled_admit_marks() {
 #[cfg(debug_assertions)]
 #[test]
 fn debug_torn_page_death_flush_retry_and_latched_compact() {
-    use rbitcoin_mempool::store::fail_next_mempool_guard_before_write;
     use rbitcoin_store::page_guard::fail_next_mark_dir_sync;
 
     // 1. Cross-page slot 170: death flush preserves page-8192 armed admit image.
@@ -1464,8 +1500,10 @@ fn debug_torn_page_death_flush_retry_and_latched_compact() {
         let at = SLOTS_HEADER + 170 * SLOT_REC;
         assert_eq!(at, 8176);
         mp.set_now_ms(PERSIST_INTERVAL_MS);
-        fail_next_mempool_guard_before_write(&dir);
-        assert!(mp.persist_due().is_err());
+        {
+            let _g = arm_fail_next_guard_write(&mp);
+            assert!(mp.persist_due().is_err());
+        }
         let mut slots = OpenOptions::new()
             .write(true)
             .open(dir.join("slots"))
@@ -1493,8 +1531,10 @@ fn debug_torn_page_death_flush_retry_and_latched_compact() {
         mp.persist_due().unwrap();
         put_live(&mut mp, &t2, 2, 400);
         mp.set_now_ms(PERSIST_INTERVAL_MS * 2);
-        fail_next_mempool_guard_before_write(&dir);
-        assert!(mp.persist_due().is_err());
+        {
+            let _g = arm_fail_next_guard_write(&mp);
+            assert!(mp.persist_due().is_err());
+        }
         assert!(dir.join("guard/flush").is_file());
     }
     let mut slots = OpenOptions::new()
@@ -1530,8 +1570,10 @@ fn debug_torn_page_death_flush_retry_and_latched_compact() {
             n += 1;
         }
         mp.set_now_ms(PERSIST_INTERVAL_MS * 2);
-        fail_next_mempool_guard_before_write(&dir);
-        assert!(mp.persist_due().is_err());
+        {
+            let _g = arm_fail_next_guard_write(&mp);
+            assert!(mp.persist_due().is_err());
+        }
         mp.persist_due().expect("retry publishes admits");
     }
     let ids = live_ids(&dir);

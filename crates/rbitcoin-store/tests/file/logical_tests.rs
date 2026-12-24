@@ -240,3 +240,22 @@ fn trailing_ext_rewrites_the_footer_in_place() {
     let (_, got) = TableFile::open_trailing_header_from_end(&path, TableKind::HashHead).unwrap();
     assert_eq!(got, ext);
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn io_handle_durable_sync_all_respects_arm_fail_sync() {
+    let dir = TempDir::labeled("io-handle-sync-all").unwrap();
+    let path = dir.path().join("blob");
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
+    let handle = rbitcoin_store::io_handle::IoHandle::from_file(&f);
+    let _disarm = rbitcoin_store::io_handle::FaultGuard::handle(handle);
+    rbitcoin_store::io_handle::arm_fail_sync(handle, 1);
+    assert_eq!(handle.durable_sync_all(), -5);
+    assert_eq!(handle.durable_sync_all(), 0);
+}
