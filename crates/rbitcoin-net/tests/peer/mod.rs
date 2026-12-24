@@ -15455,7 +15455,6 @@ async fn compact_full_block_fallback_outlives_an_expired_partial() {
     follow
         .pending_cmpct
         .insert(hash, pending_cmpct_stub(&block, std::time::Instant::now()));
-    peer.note_blocks_requested(&[hash]);
 
     on_cmpct_need_getdata(
         &hub,
@@ -15467,6 +15466,10 @@ async fn compact_full_block_fallback_outlives_an_expired_partial() {
     .unwrap();
     assert!(asked_witness(&sent(&mut out_rx), hash));
     assert!(follow.requested_blocks.contains(&hash));
+    assert!(
+        peer.block_download_owns(&hash),
+        "the fallback joins the session download window"
+    );
 
     let later = std::time::Instant::now() + BLOCK_GETDATA_TIMEOUT + Duration::from_secs(1);
     maybe_expire_pending_cmpct(&hub, &mut follow, Some(peer.as_ref()), &out_tx, later).unwrap();
@@ -15483,6 +15486,64 @@ async fn compact_full_block_fallback_outlives_an_expired_partial() {
     assert!(
         peer.block_download_owns(&hash),
         "the download timeout still covers it"
+    );
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// A `notfound` for a compact fallback's own ask settles it, so the peer is
+/// not timed out for a body it said it lacks. A fallback for a hash the
+/// header path already asked keeps that ask, which a `notfound` leaves
+/// alone, as in Core.
+#[tokio::test]
+async fn compact_full_block_fallback_notfound_settles_only_its_own_ask() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("compact-fallback-notfound");
+    hub.ensure_genesis().unwrap();
+    let own = BlockHash::from_byte_array([0x8f; 32]);
+    let header = BlockHash::from_byte_array([0x90; 32]);
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (peer, out_tx, mut out_rx) = fetch_session(&peers, 18518);
+    let mut follow = PeerFollowState::new();
+    queue_block_getdata(
+        &hub,
+        &out_tx,
+        Some(peer.as_ref()),
+        &mut follow.requested_blocks,
+        &[header],
+        false,
+    )
+    .unwrap();
+    for hash in [own, header] {
+        on_cmpct_need_getdata(
+            &hub,
+            &out_tx,
+            &mut follow.requested_blocks,
+            Some(peer.as_ref()),
+            hash,
+        )
+        .unwrap();
+    }
+    let _ = sent(&mut out_rx);
+    assert!(follow.requested_blocks.is_fallback(&own));
+    assert!(!follow.requested_blocks.is_fallback(&header));
+
+    settle_operator_block_notfound(
+        &mut follow,
+        Some(peer.as_ref()),
+        &[Inventory::WitnessBlock(own)],
+    );
+    assert!(!follow.block_in_flight(&own));
+    assert!(!peer.block_download_owns(&own));
+
+    for _ in 0..2 {
+        settle_operator_block_notfound(
+            &mut follow,
+            Some(peer.as_ref()),
+            &[Inventory::WitnessBlock(header)],
+        );
+    }
+    assert!(
+        follow.block_in_flight(&header),
+        "the header path's ask is left to the download timeout"
     );
     let _ = std::fs::remove_dir_all(dir.path());
 }

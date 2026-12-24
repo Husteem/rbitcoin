@@ -878,6 +878,10 @@ pub struct RequestedBlocks {
     asks: HashMap<BlockHash, BlockAsk>,
     /// Asked by `getblockfrompeer` ([`queue_operator_block_fetches`]).
     operator: HashSet<BlockHash>,
+    /// Asked only by a compact block's full-block fallback
+    /// ([`Self::ask_fallback`]): a `notfound` settles it, as it does an
+    /// operator ask. Another ask for the hash takes it over.
+    fallback: HashSet<BlockHash>,
     /// Full-block `getdata`s per hash this session's peer has not answered
     /// yet, header-path and operator alike. Not cleared by
     /// [`Self::remove`]: an ask that moved away and back still has its
@@ -930,8 +934,24 @@ impl RequestedBlocks {
     /// is held before an earlier one for the hash drops, so the hash stays
     /// asked even if the set cleared since that earlier ask.
     pub fn ask(&mut self, hub: &ChainHub, hash: BlockHash) {
+        self.fallback.remove(&hash);
         self.hashes.insert(hash);
         self.asks.insert(hash, hub.ask_block(hash));
+    }
+
+    /// [`Self::ask`] for a compact block's full-block fallback. A hash this
+    /// session had not asked for is marked as the fallback's own, so its
+    /// `notfound` settles it; a hash already asked keeps its owner.
+    pub fn ask_fallback(&mut self, hub: &ChainHub, hash: BlockHash) {
+        let own = !self.hashes.contains(&hash);
+        self.ask(hub, hash);
+        if own {
+            self.fallback.insert(hash);
+        }
+    }
+
+    pub fn is_fallback(&self, hash: &BlockHash) -> bool {
+        self.fallback.contains(hash)
     }
 
     /// Put back an ask taken out by [`Self::remove`].
@@ -945,6 +965,7 @@ impl RequestedBlocks {
     pub fn remove(&mut self, hash: &BlockHash) -> Option<BlockAsk> {
         self.hashes.remove(hash);
         self.operator.remove(hash);
+        self.fallback.remove(hash);
         self.asks.remove(hash)
     }
 
@@ -6690,8 +6711,10 @@ pub fn on_notfound(hub: &ChainHub, session: Option<&crate::peers::LivePeer>, ite
 
 /// The peer has no body for a `getblockfrompeer` ask: settle that ask on
 /// this session, so the call can be repeated (here or on another peer) at
-/// once instead of waiting out the download timeout. Only operator asks:
-/// for other block asks a `notfound` changes nothing, as in Core. A
+/// once instead of waiting out the download timeout. A compact fallback's
+/// own ask ([`RequestedBlocks::ask_fallback`]) settles the same way, so
+/// the peer is not timed out for it. For other block asks a `notfound`
+/// changes nothing, as in Core. A
 /// `notfound` that answers an earlier `getdata` for the hash (one sent
 /// before the ask moved away and back) leaves the newer ask in flight.
 #[doc(hidden)]
@@ -6706,7 +6729,9 @@ pub fn settle_operator_block_notfound(
             continue;
         };
         let unanswered = follow.requested_blocks.answer_getdata(h);
-        if unanswered > 0 || !follow.requested_blocks.is_operator(h) {
+        let settles =
+            follow.requested_blocks.is_operator(h) || follow.requested_blocks.is_fallback(h);
+        if unanswered > 0 || !settles {
             continue;
         }
         drop_pending_cmpct(follow, session, *h);
@@ -8647,7 +8672,8 @@ pub fn on_cmpct_need_getdata(
 /// A compact block's full-block fallback `getdata`, recorded as
 /// [`send_block_getdata`] records a witness-block ask: the body is asked on
 /// this session and joins its download window, so it keeps its in-flight
-/// charge and download timeout after a compact partial for it expires. An
+/// charge and download timeout after a compact partial for it expires, and
+/// a `notfound` settles it ([`settle_operator_block_notfound`]). An
 /// ask the operator moved to another session stays moved: the heartbeat
 /// releases it here as before.
 fn send_cmpct_full_block_fallback(
@@ -8657,7 +8683,7 @@ fn send_cmpct_full_block_fallback(
     session: Option<&crate::peers::LivePeer>,
     hash: BlockHash,
 ) -> Result<(), NetError> {
-    requested_blocks.ask(hub, hash);
+    requested_blocks.ask_fallback(hub, hash);
     requested_blocks.note_getdata(hash);
     if let Some(s) = session {
         s.note_blocks_requested(&[hash]);
