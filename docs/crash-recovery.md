@@ -561,7 +561,7 @@ A `post/NN` **file**, or a spill whose first 8 B are not `SHPST01`, is **Corru
 
 **Empty head, leftover catalog.** Empty head plus leftover catalog: wipe leftover runs + SEAL, then Class A collect (not k-way from `scripthash.runs`). For a durable head, leftover runs are discarded and `SEAL` kept. A missing `include_hwm` bootstraps from SEAL. Inclusion HWM is `scripthash.include_hwm`.
 
-**Leftover live OA.** **Leftover live OA** at `scripthash.head` with no packed main shard, and a readable non-`SHSR` `ovf/NNNNNN`, are removed on open. A six-digit segment this open cannot read stays, and the next seal takes the id after the highest six-digit name. The body and a packed main index stay. `--sh-index` materializes the removed head.
+**Leftover live OA.** **Leftover live OA** at `scripthash.head` with no packed main shard, and a readable non-`SHSR` `ovf/NNNNNN`, are removed on open. A six-digit segment this open cannot read stays, and the next seal takes the id after the highest six-digit name, with or without `.mphf`. The body and a packed main index stay. `--sh-index` materializes the removed head.
 
 **First create and partial directory.** A first `create` writes `meta` last. `open_or_create` replaces a partial directory only when none of these already hold payload:
 
