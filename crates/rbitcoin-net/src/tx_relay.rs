@@ -15,6 +15,7 @@ use bitcoin::hashes::Hash;
 use bitcoin::p2p::message_blockdata::Inventory;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut, Txid, Wtxid};
 use rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB;
+use rbitcoin_consensus::TxRules;
 use rbitcoin_mempool::{
     fee_at_target_sat_kvb, fine_candidate_rates, flow_for_depth, frontier_feerate_from_chunks,
     hold_defined_then_monotone, min_rate_for_capacity, percentile_sat, published_depth_rate,
@@ -587,6 +588,16 @@ impl<'a> QueryUtxoProvider<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PrevoutError {
+    /// The connected-output lookup failed or had no usable tip. Historical
+    /// `chain_prevout` callers see `Unknown` for this class.
+    Lookup,
+    /// The coin's own spender/coinbase read failed. Historical callers see
+    /// `KnownUnavailable`; the startup recheck defers the row instead.
+    Read,
+}
+
 impl UtxoProvider for QueryUtxoProvider<'_> {
     fn note_spender(&self, tx: &Transaction) {
         self.need_create_mtp.set(tx_has_bip68_time_lock(tx));
@@ -604,23 +615,57 @@ impl UtxoProvider for QueryUtxoProvider<'_> {
     }
 
     fn chain_prevout(&self, op: &OutPoint) -> ChainPrevout {
-        if let Some(m) = self.meter_get_coin {
-            m.fetch_add(1, Ordering::Relaxed);
+        match self.chain_prevout_detailed(op) {
+            Ok(prevout) => prevout,
+            Err(PrevoutError::Lookup) => ChainPrevout::Unknown,
+            Err(PrevoutError::Read) => ChainPrevout::KnownUnavailable,
         }
-        let Some((resolved, tip)) = self.resolve_chain_prevout(op) else {
-            return ChainPrevout::Unknown;
-        };
-        self.chain_prevout_from_resolved(op, resolved, tip)
     }
 }
 
 impl QueryUtxoProvider<'_> {
-    fn resolve_chain_prevout(&self, op: &OutPoint) -> Option<(ConnectedOutputs, u32)> {
+    fn resolve_chain_prevout(
+        &self,
+        op: &OutPoint,
+    ) -> Result<Option<(ConnectedOutputs, u32)>, PrevoutError> {
         let resolved = self
             .query
             .connected_tx_outputs_at(&op.txid.to_byte_array(), &[op.vout])
-            .ok()??;
-        Some((resolved, self.query.tip_height()?.0))
+            .map_err(|_| PrevoutError::Lookup)?;
+        let Some(resolved) = resolved else {
+            return Ok(None);
+        };
+        let Some(tip) = self.query.tip_height() else {
+            return Ok(None);
+        };
+        Ok(Some((resolved, tip.0)))
+    }
+
+    fn chain_prevout_detailed(&self, op: &OutPoint) -> Result<ChainPrevout, PrevoutError> {
+        if let Some(m) = self.meter_get_coin {
+            m.fetch_add(1, Ordering::Relaxed);
+        }
+        let Some((resolved, tip)) = self.resolve_chain_prevout(op)? else {
+            return Ok(ChainPrevout::Unknown);
+        };
+        if let Some(read) = self.try_read_resolved_prevout(op, resolved, tip)? {
+            return Ok(read);
+        }
+        let Some((resolved, tip)) = self.resolve_chain_prevout(op)? else {
+            return Ok(ChainPrevout::Unknown);
+        };
+        Ok(self
+            .try_read_resolved_prevout(op, resolved, tip)?
+            .unwrap_or(ChainPrevout::Unknown))
+    }
+
+    /// [`Self::chain_prevout`] that reports any store read error as `Err(())`
+    /// instead of turning it into missing/spent. The startup recheck defers a
+    /// row on `Err` (and on a stale/missing lookup) so a failed read cannot
+    /// drop a valid saved transaction.
+    #[allow(clippy::result_unit_err)] // a store fault is (); the recheck defers the row
+    pub fn try_chain_prevout(&self, op: &OutPoint) -> Result<ChainPrevout, ()> {
+        self.chain_prevout_detailed(op).map_err(|_| ())
     }
 
     /// Read the coin from the connected-output lookup. A row that left the
@@ -638,61 +683,70 @@ impl QueryUtxoProvider<'_> {
         resolved: ConnectedOutputs,
         tip: u32,
     ) -> ChainPrevout {
-        self.read_resolved_prevout(op, resolved, tip)
-            .or_else(|| {
-                let (resolved, tip) = self.resolve_chain_prevout(op)?;
-                self.read_resolved_prevout(op, resolved, tip)
-            })
-            .unwrap_or(ChainPrevout::Unknown)
+        match self.try_read_resolved_prevout(op, resolved, tip) {
+            Ok(Some(prevout)) => return prevout,
+            Err(PrevoutError::Read) => return ChainPrevout::KnownUnavailable,
+            _ => {}
+        }
+        let Some((resolved, tip)) = self.resolve_chain_prevout(op).ok().flatten() else {
+            return ChainPrevout::Unknown;
+        };
+        match self.try_read_resolved_prevout(op, resolved, tip) {
+            Ok(Some(prevout)) => prevout,
+            Err(PrevoutError::Read) => ChainPrevout::KnownUnavailable,
+            _ => ChainPrevout::Unknown,
+        }
     }
 
-    /// `None` means the resolved row needs a fresh lookup.
-    fn read_resolved_prevout(
+    /// `Ok(None)` means the resolved row needs a fresh lookup.
+    fn try_read_resolved_prevout(
         &self,
         op: &OutPoint,
         resolved: ConnectedOutputs,
         tip: u32,
-    ) -> Option<ChainPrevout> {
+    ) -> Result<Option<ChainPrevout>, PrevoutError> {
         let (fk, create_height) = (resolved.0, resolved.1);
         if create_height > tip {
-            return None;
+            return Ok(None);
         }
-        let read = self.read_prevout(op, resolved, tip);
+        let read = self.try_read_prevout(op, resolved, tip)?;
         // Checked after every read: a disconnect pops the row's fence height
         // (a later create may then take its fk) and a connect moves the tip.
-        (self.query.store().tx_height_get(fk).ok().flatten() == Some(create_height)
-            && self.query.tip_height() == Some(Height(tip)))
-        .then_some(read)
+        let same_height = self
+            .query
+            .store()
+            .tx_height_get(fk)
+            .map_err(|_| PrevoutError::Lookup)?
+            == Some(create_height);
+        let same_tip = self.query.tip_height() == Some(Height(tip));
+        Ok((same_height && same_tip).then_some(read))
     }
 
-    fn read_prevout(
+    fn try_read_prevout(
         &self,
         op: &OutPoint,
         (fk, create_height, outs): ConnectedOutputs,
         tip: u32,
-    ) -> ChainPrevout {
+    ) -> Result<ChainPrevout, PrevoutError> {
         let Some((_, out)) = outs.into_iter().next() else {
-            return ChainPrevout::KnownUnavailable;
+            return Ok(ChainPrevout::KnownUnavailable);
         };
-        match self.query.store().has_confirmed_strong_spender_create_at(
-            fk,
-            op.vout,
-            None,
-            Some(tip),
-        ) {
-            Ok(true) => return ChainPrevout::KnownUnavailable,
-            Ok(false) => {}
-            Err(_) => return ChainPrevout::KnownUnavailable,
+        if self
+            .query
+            .store()
+            .has_confirmed_strong_spender_create_at(fk, op.vout, None, Some(tip))
+            .map_err(|_| PrevoutError::Read)?
+        {
+            return Ok(ChainPrevout::KnownUnavailable);
         }
         // Core's coins view never stores an unspendable output.
         if rbitcoin_consensus::policy::is_unspendable(&out.script) {
-            return ChainPrevout::KnownUnavailable;
+            return Ok(ChainPrevout::KnownUnavailable);
         }
         let value = Amount::from_sat(out.value);
-        let is_coinbase = match self.coinbase_flag(fk, create_height) {
-            Ok(flag) => flag,
-            Err(_) => return ChainPrevout::KnownUnavailable,
-        };
+        let is_coinbase = self
+            .coinbase_flag(fk, create_height)
+            .map_err(|_| PrevoutError::Read)?;
         // Height 0 without a coinbase flag is not a coin. The named network
         // genesis coinbase is not a coin either. Unset, a height-0 coinbase
         // stays spendable for synthetic chains.
@@ -704,7 +758,7 @@ impl QueryUtxoProvider<'_> {
                     .get()
                     .is_some_and(|g| op.txid.to_byte_array() == *g))
         {
-            return ChainPrevout::KnownUnavailable;
+            return Ok(ChainPrevout::KnownUnavailable);
         }
         let create_mtp = if !self.need_create_mtp.get() {
             0
@@ -715,7 +769,7 @@ impl QueryUtxoProvider<'_> {
             rbitcoin_query::median_time_past(self.query, Height(create_height.saturating_sub(1)))
                 .unwrap_or(0)
         };
-        ChainPrevout::Unspent(Coin {
+        Ok(ChainPrevout::Unspent(Coin {
             txout: TxOut {
                 value,
                 script_pubkey: ScriptBuf::from_bytes(out.script),
@@ -724,7 +778,7 @@ impl QueryUtxoProvider<'_> {
             create_mtp,
             is_coinbase,
             create_fk: Some(fk),
-        })
+        }))
     }
 }
 
@@ -1497,6 +1551,95 @@ pub struct RelayIndex {
     pub expiry_order: BTreeMap<(u64, Wtxid), Txid>,
 }
 
+/// Result of rechecking one live entry.
+enum RecheckOutcome {
+    Checked {
+        sigop_changed: bool,
+    },
+    Dropped(Vec<Txid>),
+    /// A lookup was missing or failed a store read. Leave the row unchecked
+    /// for a later pass instead of dropping a possibly valid transaction.
+    Deferred,
+    Gone,
+}
+
+/// One recheck input's prevout is either an in-mempool parent's output or a
+/// chain lookup.
+enum RecheckSource {
+    Mempool(TxOut),
+    Chain(OutPoint),
+}
+
+enum RecheckSourceError {
+    Gone,
+    Bad(&'static str),
+}
+
+struct RecheckedPrevouts {
+    prevouts: Vec<TxOut>,
+    chain_coins: Vec<Option<Coin>>,
+    tip: ChainTipCtx,
+}
+
+fn recheck_entry_matches(g: &ActiveMempool, txid: &Txid, wtxid: &Wtxid) -> bool {
+    g.graph
+        .get(txid)
+        .is_some_and(|e| e.wtxid == *wtxid && !g.trust_kept.contains(txid))
+}
+
+fn recheck_parent_output(g: &ActiveMempool, creator: &Txid, vout: u32) -> Option<TxOut> {
+    g.bodies
+        .get(creator)
+        .and_then(|parent| parent.output.get(vout as usize))
+        .cloned()
+}
+
+fn recheck_tx_rules(
+    tx: &Transaction,
+    prevouts: &[TxOut],
+    chain_coins: &[Option<Coin>],
+    tip: ChainTipCtx,
+    rules: TxRules,
+    reserved_sigops: u64,
+) -> Result<u64, String> {
+    recheck_tx_shape_and_value(tx, prevouts)?;
+    if rules.bip54 {
+        recheck_bip54(tx, prevouts)?;
+    }
+    let cost = rbitcoin_mempool::accept::block_fit_sigop_cost(tx, prevouts, reserved_sigops)
+        .map_err(|e| e.to_string())?;
+    rbitcoin_mempool::check_mempool_structural(tx, chain_coins, tip).map_err(|e| e.to_string())?;
+    Ok(cost)
+}
+
+fn recheck_tx_shape_and_value(tx: &Transaction, prevouts: &[TxOut]) -> Result<(), String> {
+    rbitcoin_mempool::check_transaction(tx, false).map_err(|e| e.to_string())?;
+    if tx.weight().to_wu() > rbitcoin_consensus::block::MAX_BLOCK_WEIGHT {
+        return Err("tx weight over block limit".into());
+    }
+    let input_value = prevouts
+        .iter()
+        .fold(0u64, |sum, o| sum.saturating_add(o.value.to_sat()));
+    if rbitcoin_mempool::accept::checked_fee_sat(tx, input_value).is_err() {
+        return Err("outputs exceed inputs".into());
+    }
+    Ok(())
+}
+
+fn recheck_bip54(tx: &Transaction, prevouts: &[TxOut]) -> Result<(), String> {
+    if rbitcoin_consensus::block::reject_bip54_tx_size(tx.base_size()).is_err() {
+        return Err("BIP54 tx size".into());
+    }
+    let spks: Vec<&[u8]> = prevouts
+        .iter()
+        .map(|o| o.script_pubkey.as_bytes())
+        .collect();
+    if rbitcoin_consensus::block::reject_bip54_sigops(tx, &spks).is_err() {
+        return Err("BIP54 sigops".into());
+    }
+    Ok(())
+}
+
 /// The live fields the INV filter needs, read under one mempool read guard.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
@@ -1535,12 +1678,11 @@ pub struct MempoolHub {
     pub query: Arc<Query>,
     /// When false, peers' tx inv/tx are ignored (IBD / catch-up).
     pub relay_enabled: AtomicBool,
-    /// Apply the hashstone P2MR and leaf version 0xc2 drafts in script
-    /// checks. Shared with the inner pool and set from the chain parameters
-    /// when a chain attaches.
-    hashstone_drafts: Arc<AtomicBool>,
-    /// Saved entries were admitted with hashstone drafts off.
-    hashstone_unchecked: Arc<AtomicBool>,
+    /// Serializes startup rechecks and waits for any in-flight background
+    /// sweep. Never held across a graph lock.
+    recheck_lock: Mutex<()>,
+    /// A background recheck task is scheduled or running.
+    recheck_scheduled: AtomicBool,
     /// Set once the pool has been purged and later blocks strip it. Stays set
     /// when peer relay is paused. `-blocksonly` never sets it.
     pool_maintained: AtomicBool,
@@ -2393,8 +2535,6 @@ impl MempoolHub {
         if let Some(reserved) = reserved_sigops {
             mp.set_block_reserved_sigops(reserved);
         }
-        let hashstone_drafts = Arc::clone(&mp.hashstone_drafts);
-        let hashstone_unchecked = Arc::clone(&mp.hashstone_unchecked);
         if !query.trust_peer() {
             mp.discard_trust_marks()
                 .map_err(|e| format!("mempool open: {e}"))?;
@@ -2411,8 +2551,8 @@ impl MempoolHub {
             inner: RwLock::new(mp),
             query,
             relay_enabled: AtomicBool::new(false),
-            hashstone_drafts,
-            hashstone_unchecked,
+            recheck_lock: Mutex::new(()),
+            recheck_scheduled: AtomicBool::new(false),
             pool_maintained: AtomicBool::new(false),
             fee_backfill_due: AtomicBool::new(false),
             trusted_session: AtomicU64::new(u64::MAX),
@@ -3764,9 +3904,28 @@ impl MempoolHub {
     }
 
     /// Tip confirm. A live tx, a legacy tx, and a coinbase stay connect-only.
+    ///
+    /// The skip gate uses this pool's current rules; block connect calls
+    /// [`Self::tip_script_pres_for_rules`] with the block's own consensus
+    /// rules so a stored row can never skip a check it did not pass.
     pub fn tip_script_pres(
         &self,
         txs: &[Transaction],
+    ) -> (
+        std::sync::Arc<[rbitcoin_query::TxPrecompute]>,
+        HashSet<[u8; 32]>,
+    ) {
+        let required = self.lock_read().rules();
+        self.tip_script_pres_for_rules(txs, required)
+    }
+
+    /// [`Self::tip_script_pres`] against the exact rules a block requires.
+    /// Only entries this process verified with rules covering `required`, and
+    /// not trust-kept, skip the connect script check.
+    pub fn tip_script_pres_for_rules(
+        &self,
+        txs: &[Transaction],
+        required: TxRules,
     ) -> (
         std::sync::Arc<[rbitcoin_query::TxPrecompute]>,
         HashSet<[u8; 32]>,
@@ -3785,7 +3944,9 @@ impl MempoolHub {
                 .filter(|p| {
                     let id = Txid::from_byte_array(p.txid);
                     g.graph.get(&id).is_some_and(|e| {
-                        e.wtxid.to_byte_array() == p.wtxid && !g.trust_kept.contains(&id)
+                        e.wtxid.to_byte_array() == p.wtxid
+                            && !g.trust_kept.contains(&id)
+                            && e.checked.is_some_and(|checked| checked.covers(&required))
                     })
                 })
                 .map(|p| p.txid)
@@ -4426,7 +4587,7 @@ impl MempoolHub {
     ///
     /// Sync callers (`import_tx`, `staged_reorg_admit`) block in
     /// [`rbitcoin_consensus::verify_tx_scripts_unconfirmed`].
-    /// The async admit awaits [`rbitcoin_consensus::verify_tx_scripts_unconfirmed_cpu`].
+    /// The async admit awaits [`rbitcoin_consensus::verify_tx_scripts_rules_cpu`].
     fn admit_staged(
         &self,
         tx: &Transaction,
@@ -4439,10 +4600,10 @@ impl MempoolHub {
         let prep = self.prepare_admit_only(tx, utxo, spec, tested, stages, lock_us)?;
         self.run_before_scripts(&prep.txid);
         let t_script = Instant::now();
-        let verified = rbitcoin_consensus::verify_tx_scripts_unconfirmed(
+        let verified = rbitcoin_consensus::verify_tx_scripts_rules(
             prep.prevouts.clone(),
             tx.clone(),
-            self.hashstone_drafts(),
+            prep.rules,
         );
         let script_us = t_script.elapsed().as_micros() as u64;
         Self::apply_script_admit(prep, verified, script_us, &spec, stages)
@@ -5501,7 +5662,7 @@ impl MempoolHub {
     /// Accept without holding a Tokio blocking thread across script verify.
     ///
     /// Prepare and commit run on `rbtc-off-pool`. Scripts are awaited here via
-    /// [`rbitcoin_consensus::verify_tx_scripts_unconfirmed_cpu`]. This is relay origin;
+    /// [`rbitcoin_consensus::verify_tx_scripts_rules_cpu`]. This is relay origin;
     /// RPC and the other local APIs pass [`TxOrigin::Local`].
     pub async fn accept_tx_async(
         self: &Arc<Self>,
@@ -5844,10 +6005,10 @@ impl MempoolHub {
         let prep = prepared?;
         self.run_before_scripts(&prep.txid);
         let t_script = Instant::now();
-        let verified = rbitcoin_consensus::verify_tx_scripts_unconfirmed_cpu(
+        let verified = rbitcoin_consensus::verify_tx_scripts_rules_cpu(
             prep.prevouts.clone(),
             tx.clone(),
-            self.hashstone_drafts(),
+            prep.rules,
         )
         .await;
         let script_us = t_script.elapsed().as_micros() as u64;
@@ -8487,39 +8648,310 @@ impl MempoolHub {
         self.lock_write().set_cluster_limits(count, size_kvb);
     }
 
-    /// [`ActiveMempool::set_enforce_bip54`], from the chain's parameters.
-    pub fn set_enforce_bip54(&self, enforce_bip54: bool) {
-        self.lock_write().set_enforce_bip54(enforce_bip54);
+    /// True once no live non-trust entry lacks evidence for the current rules.
+    /// `getmempoolinfo.loaded` publishes this completion signal.
+    pub fn mempool_loaded(&self) -> bool {
+        !self.lock_read().has_unchecked_entries()
     }
 
-    /// Apply the hashstone P2MR and leaf version 0xc2 drafts to script
-    /// checks. [`ChainHub::attach_mempool`] sets this from the chain's
-    /// parameters.
-    #[doc(hidden)]
-    pub fn set_hashstone_drafts(&self, on: bool) {
-        if on && self.hashstone_unchecked.load(Ordering::Acquire) {
-            let removed = {
-                let mut g = self.lock_write();
-                let removed: Vec<Txid> = g.graph.iter().map(|(txid, _)| *txid).collect();
-                if let Err(e) = g.drop_unchecked_pool() {
-                    rbitcoin_log::warn!(
-                        "mempool: could not clear entries admitted without hashstone drafts: {e}"
-                    );
-                }
-                removed
-            };
-            if !removed.is_empty() {
-                self.mark_fee_dirty();
-                self.unindex_evicted(&removed);
+    /// Schedule a background recheck of loaded or rule-stale entries. Does
+    /// nothing when no work is pending or a sweep is already scheduled.
+    pub fn start_recheck_loaded(self: &Arc<Self>) {
+        if let Ok(g) = self.inner.try_read() {
+            if !g.has_unchecked_entries() {
+                return;
             }
         }
-        self.hashstone_drafts.store(on, Ordering::Release);
+        if self.recheck_scheduled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let hub = Arc::clone(self);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            hub.recheck_scheduled.store(false, Ordering::Release);
+            return;
+        };
+        handle.spawn_blocking(move || {
+            let _g = crate::reactor::BlockingRegion::enter();
+            let mut deferred_retries = 0u8;
+            let mut extra_retries = 0u8;
+            loop {
+                let (_, deferred) = hub.recheck_loaded_status();
+                hub.recheck_scheduled.store(false, Ordering::Release);
+                if !hub.lock_read().has_unchecked_entries() {
+                    break;
+                }
+                // A rule change can land after the pass saw no work. Reclaim
+                // the scheduled bit to run again unless another starter won.
+                if hub.recheck_scheduled.swap(true, Ordering::AcqRel) {
+                    break;
+                }
+                if deferred {
+                    deferred_retries = deferred_retries.saturating_add(1);
+                    if deferred_retries > 5 {
+                        hub.recheck_scheduled.store(false, Ordering::Release);
+                        break;
+                    }
+                    // A store read can fail transiently, or a chain view can
+                    // be mid-connect/reorg. Retry the deferred rows.
+                    std::thread::sleep(Duration::from_millis(100));
+                } else {
+                    extra_retries = extra_retries.saturating_add(1);
+                    if extra_retries > 3 {
+                        hub.recheck_scheduled.store(false, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+        });
     }
 
-    /// Whether script checks apply the hashstone drafts.
-    #[doc(hidden)]
-    pub fn hashstone_drafts(&self) -> bool {
-        self.hashstone_drafts.load(Ordering::Acquire)
+    /// Recheck every live non-trust entry lacking evidence for the current
+    /// rules, one at a time off the graph lock. Valid entries get their
+    /// evidence stamped; failed entries leave with their descendants through
+    /// the graph tree removal and relay unindex paths. Returns the count of
+    /// transactions removed. Safe to call directly from a blocking thread;
+    /// a background sweep already running is waited for and then this pass
+    /// sees whatever remains.
+    pub fn recheck_loaded(&self) -> usize {
+        self.recheck_loaded_status().0
+    }
+
+    fn recheck_loaded_status(&self) -> (usize, bool) {
+        let _guard = self.recheck_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed = 0usize;
+        let mut deferred = false;
+        loop {
+            let candidates: Vec<(Txid, Wtxid, Arc<Transaction>, u64)> = {
+                let g = self.lock_read();
+                let rules = g.rules();
+                let bps = g.graph.bytes_per_sigop();
+                g.graph
+                    .iter()
+                    .filter_map(|(id, e)| {
+                        if g.trust_kept.contains(id) || e.checked.is_some_and(|c| c.covers(&rules))
+                        {
+                            return None;
+                        }
+                        let tx = g.bodies.get(id).cloned()?;
+                        let rate = rbitcoin_consensus::policy::fee_rate_sat_per_kvb(
+                            e.fee_sat,
+                            e.adjusted_weight(bps),
+                        );
+                        Some((*id, e.wtxid, tx, rate))
+                    })
+                    .collect()
+            };
+            if candidates.is_empty() {
+                break;
+            }
+            let mut candidates = candidates;
+            candidates.sort_by_key(|(_, _, _, rate)| std::cmp::Reverse(*rate));
+            let mut progressed = 0usize;
+            for (txid, wtxid, tx, _) in candidates {
+                let rules = {
+                    let g = self.lock_read();
+                    let Some(e) = g.graph.get(&txid) else {
+                        continue;
+                    };
+                    if e.wtxid != wtxid
+                        || g.trust_kept.contains(&txid)
+                        || e.checked.is_some_and(|c| c.covers(&g.rules()))
+                    {
+                        continue;
+                    }
+                    g.rules()
+                };
+                match self.recheck_entry(&txid, &wtxid, &tx, rules) {
+                    RecheckOutcome::Checked { sigop_changed } => {
+                        if sigop_changed {
+                            self.mark_fee_dirty();
+                        }
+                        self.note_template_update();
+                        progressed = progressed.saturating_add(1);
+                    }
+                    RecheckOutcome::Dropped(gone) => {
+                        removed = removed.saturating_add(gone.len());
+                        self.unindex_evicted(&gone);
+                        progressed = progressed.saturating_add(1);
+                    }
+                    RecheckOutcome::Deferred => {
+                        deferred = true;
+                    }
+                    RecheckOutcome::Gone => {
+                        progressed = progressed.saturating_add(1);
+                    }
+                }
+            }
+            if progressed == 0 {
+                break;
+            }
+        }
+        (removed, deferred)
+    }
+
+    fn recheck_entry(
+        &self,
+        txid: &Txid,
+        wtxid: &Wtxid,
+        tx: &Transaction,
+        rules: TxRules,
+    ) -> RecheckOutcome {
+        if let Some(outcome) = self.recheck_confirmed_entry(txid, wtxid) {
+            return outcome;
+        }
+        let RecheckedPrevouts {
+            prevouts,
+            chain_coins,
+            tip,
+        } = match self.recheck_prevouts(txid, wtxid, tx) {
+            Ok(prevouts) => prevouts,
+            Err(outcome) => return outcome,
+        };
+        let reserved_sigops = self.lock_read().graph.block_reserved_sigops();
+        let sigop_cost =
+            match recheck_tx_rules(tx, &prevouts, &chain_coins, tip, rules, reserved_sigops) {
+                Ok(cost) => cost,
+                Err(reason) => return self.drop_rechecked(txid, wtxid, &reason),
+            };
+        if let Err(e) = rbitcoin_consensus::verify_tx_scripts_rules(prevouts, tx.clone(), rules) {
+            return self.drop_rechecked(txid, wtxid, &e.to_string());
+        }
+        self.recheck_mark_checked(txid, wtxid, rules, sigop_cost)
+    }
+
+    fn recheck_confirmed_entry(&self, txid: &Txid, wtxid: &Wtxid) -> Option<RecheckOutcome> {
+        // A mined tx is already confirmed; remove just it and let its children
+        // resolve its outputs from the chain instead of dropping the tree.
+        match self.live_confirmed_strong(std::slice::from_ref(txid)) {
+            Ok(hits) if hits.iter().any(|id| id == txid) => {
+                Some(self.recheck_remove_confirmed(txid, wtxid))
+            }
+            Ok(_) => None,
+            Err(()) => Some(RecheckOutcome::Deferred),
+        }
+    }
+
+    fn recheck_remove_confirmed(&self, txid: &Txid, wtxid: &Wtxid) -> RecheckOutcome {
+        let mut g = self.lock_write();
+        if !recheck_entry_matches(&g, txid, wtxid) {
+            return RecheckOutcome::Gone;
+        }
+        let _ = g.remove_txid(txid, Removal::Committed(RemovalReason::Block));
+        if g.graph.contains(txid) {
+            RecheckOutcome::Gone
+        } else {
+            RecheckOutcome::Dropped(vec![*txid])
+        }
+    }
+
+    fn recheck_prevouts(
+        &self,
+        txid: &Txid,
+        wtxid: &Wtxid,
+        tx: &Transaction,
+    ) -> Result<RecheckedPrevouts, RecheckOutcome> {
+        let sources = match self.recheck_sources(txid, wtxid, tx) {
+            Ok(sources) => sources,
+            Err(RecheckSourceError::Gone) => return Err(RecheckOutcome::Gone),
+            Err(RecheckSourceError::Bad(reason)) => {
+                return Err(self.drop_rechecked(txid, wtxid, reason));
+            }
+        };
+        let utxo = self.utxo_provider();
+        utxo.note_spender(tx);
+        let tip = self.chain_tip_ctx();
+        let mut prevouts = Vec::with_capacity(sources.len());
+        let mut chain_coins = Vec::with_capacity(sources.len());
+        for source in sources {
+            match source {
+                RecheckSource::Mempool(out) => {
+                    prevouts.push(out);
+                    chain_coins.push(None);
+                }
+                RecheckSource::Chain(op) => {
+                    let coin = self.recheck_chain_prevout(&utxo, txid, wtxid, &op)?;
+                    prevouts.push(coin.txout.clone());
+                    chain_coins.push(Some(coin));
+                }
+            }
+        }
+        Ok(RecheckedPrevouts {
+            prevouts,
+            chain_coins,
+            tip,
+        })
+    }
+
+    fn recheck_chain_prevout(
+        &self,
+        utxo: &QueryUtxoProvider<'_>,
+        txid: &Txid,
+        wtxid: &Wtxid,
+        op: &OutPoint,
+    ) -> Result<Coin, RecheckOutcome> {
+        match utxo.try_chain_prevout(op) {
+            Ok(ChainPrevout::Unspent(coin)) => Ok(coin),
+            Ok(ChainPrevout::KnownUnavailable) => {
+                Err(self.drop_rechecked(txid, wtxid, "spent or unavailable prevout"))
+            }
+            Ok(ChainPrevout::Unknown) | Err(()) => Err(RecheckOutcome::Deferred),
+        }
+    }
+
+    fn recheck_sources(
+        &self,
+        txid: &Txid,
+        wtxid: &Wtxid,
+        tx: &Transaction,
+    ) -> Result<Vec<RecheckSource>, RecheckSourceError> {
+        let g = self.lock_read();
+        if !recheck_entry_matches(&g, txid, wtxid) {
+            return Err(RecheckSourceError::Gone);
+        }
+        let mut sources = Vec::with_capacity(tx.input.len());
+        for inp in &tx.input {
+            let op = inp.previous_output;
+            let Some(creator) = g.graph.creator(&op) else {
+                sources.push(RecheckSource::Chain(op));
+                continue;
+            };
+            let Some(out) = recheck_parent_output(&g, &creator, op.vout) else {
+                return Err(RecheckSourceError::Bad("parent output missing"));
+            };
+            sources.push(RecheckSource::Mempool(out));
+        }
+        Ok(sources)
+    }
+
+    fn recheck_mark_checked(
+        &self,
+        txid: &Txid,
+        wtxid: &Wtxid,
+        rules: TxRules,
+        sigop_cost: u64,
+    ) -> RecheckOutcome {
+        let mut g = self.lock_write();
+        let old_cost = g.graph.get(txid).map(|e| e.sigop_cost);
+        if !g.mark_checked(txid, wtxid, rules, sigop_cost) {
+            return RecheckOutcome::Gone;
+        }
+        let sigop_changed = old_cost.is_some_and(|old| old != sigop_cost);
+        RecheckOutcome::Checked { sigop_changed }
+    }
+
+    fn drop_rechecked(&self, txid: &Txid, wtxid: &Wtxid, reason: &str) -> RecheckOutcome {
+        let gone = {
+            let mut g = self.lock_write();
+            g.drop_recheck_failure(txid, wtxid)
+        };
+        if gone.is_empty() {
+            return RecheckOutcome::Gone;
+        }
+        rbitcoin_log::warn!(
+            "mempool: recheck dropped {} tx(s) from {txid}: {reason}",
+            gone.len()
+        );
+        RecheckOutcome::Dropped(gone)
     }
 
     /// Core `-bytespersigop` overlay: `0` disables sigop-adjusted sizing.

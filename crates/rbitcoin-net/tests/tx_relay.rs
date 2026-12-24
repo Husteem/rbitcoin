@@ -66,11 +66,8 @@ fn accept_with_custom_utxo(
     };
     let prep = hub.prepare_admit_only(tx, utxo, spec, None, &mut stages, &mut lock_us)?;
     let t_script = Instant::now();
-    let verified = rbitcoin_consensus::verify_tx_scripts_unconfirmed(
-        prep.prevouts.clone(),
-        tx.clone(),
-        hub.hashstone_drafts(),
-    );
+    let verified =
+        rbitcoin_consensus::verify_tx_scripts_rules(prep.prevouts.clone(), tx.clone(), prep.rules);
     let script_us = t_script.elapsed().as_micros() as u64;
     let prep = MempoolHub::apply_script_admit(prep, verified, script_us, &spec, &mut stages)?;
     let (committed, us) = hub.commit_sampled(tx, prep, utxo, origin, None, stages, lock_us, t0);
@@ -531,6 +528,7 @@ fn stub_entry(tx: &Transaction) -> rbitcoin_mempool::TxEntry {
         slot: 0,
         seq: 0,
         height: 0,
+        checked: Some(rbitcoin_consensus::TxRules::unconfirmed(true, false)),
         parents: BTreeSet::new(),
         children: BTreeSet::new(),
     }
@@ -1739,6 +1737,7 @@ fn open_recomputes_unknown_sigops_and_drops_unresolvable() {
         store.flush().unwrap();
     }
     let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+    hub.recheck_loaded();
     let picked: Vec<_> = hub
         .select_block_template(hub.template_budget(0))
         .into_iter()
@@ -3347,6 +3346,12 @@ fn maintenance_drops_reloaded_txs_whose_parent_is_gone() {
     for kept in [&kept_child, &remined_child, &pooled_parent, &pooled_child] {
         assert!(hub.contains(&kept.compute_txid()));
     }
+    assert!(
+        !hub.mempool_loaded(),
+        "reloaded rows await the script recheck"
+    );
+    hub.recheck_loaded();
+    assert!(hub.mempool_loaded());
     let picked: Vec<Transaction> = hub
         .select_block_template(hub.template_budget(0))
         .into_iter()
@@ -3971,6 +3976,7 @@ fn startup_recomputes_unknown_sigops_with_configured_reserve() {
         Some(0),
     )
     .unwrap();
+    hub.recheck_loaded();
     let budget = hub.template_budget(0);
     assert_eq!(budget.reserved_sigops, 0);
     let picked = hub.select_block_template(budget);

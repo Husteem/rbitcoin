@@ -6538,6 +6538,168 @@ fn bip54_block_rejects_too_many_sigops_and_a_64_byte_tx() {
     assert_eq!(hub.tip_height(), Some(105));
 }
 
+/// Reopening a saved pool after rule changes rechecks loaded entries against
+/// the new chain rules. Before the sweep, unchecked rows are not templated
+/// and a block carrying the draft-invalid spend is rejected; the sweep drops
+/// the BIP 54 64-byte transaction, the draft-invalid spend and its child, and
+/// a mined parent's child survives after the parent is removed by itself.
+#[test]
+fn recheck_drops_saved_txs_after_rule_changes() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("recheck-rules").unwrap();
+    let store_path = dir.path().join("store");
+    rbitcoin_store::testutil::copy_store_tree(generate_commit_pad().path(), &store_path);
+    let mp_dir = dir.path().join("mp");
+    let mut v2_script = vec![0x52, 0x20];
+    v2_script.extend_from_slice(&[0x11; 32]);
+    let v2_script = ScriptBuf::from_bytes(v2_script);
+
+    let (bad64, good, draft_bad, draft_child, mined_parent, mined_child) = {
+        let mut params = ChainParams::regtest();
+        params.hashstone_height_overlay = Some(u32::MAX);
+        let q = rbitcoin_query::Query::open_or_create_tiny(&store_path).unwrap();
+        let hub = ChainHub::new(q, params, Milestone::NONE);
+        let mp = rbitcoin_net::tx_relay::MempoolHub::open(&mp_dir, Arc::clone(&hub.query)).unwrap();
+        assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
+
+        // Confirm a transaction paying a witness v2 program so a spend of it
+        // is valid while the drafts are off and invalid too. Mine one more
+        // empty block so four coinbases are mature for the spends below.
+        let mut funding = mature_spend_tx(&hub, 1);
+        funding.output[0].script_pubkey = v2_script.clone();
+        let funding_id = funding.compute_txid();
+        for extra in [vec![funding.clone()], Vec::new()] {
+            let prev = hub.tip_hash().unwrap();
+            let time = hub.tip_header().unwrap().time.saturating_add(1);
+            let height = hub.tip_height().unwrap() + 1;
+            let block = mine_regtest_paying(prev, time, height, op_true_script(), extra);
+            hub.accept_block(block)
+                .expect("confirm funding and maturity");
+            hub.query.flush().expect("flush funding blocks");
+        }
+
+        let bad64 = Transaction {
+            output: vec![TxOut {
+                value: mature_spend_tx(&hub, 2).output[0].value,
+                script_pubkey: ScriptBuf::from_bytes(vec![0x51; 4]),
+            }],
+            ..mature_spend_tx(&hub, 2)
+        };
+        assert_eq!(bad64.base_size(), 64);
+        let good = mature_spend_tx(&hub, 3);
+        let mined_parent = mature_spend_tx(&hub, 4);
+        let draft_bad = tx_v2(
+            vec![tx_in_rbf(funding_id, 0)],
+            vec![op_true_out(funding.output[0].value.to_sat() - 1_000)],
+        );
+        let draft_child = tx_v2(
+            vec![tx_in_rbf(draft_bad.compute_txid(), 0)],
+            vec![op_true_out(draft_bad.output[0].value.to_sat() - 1_000)],
+        );
+        let mined_child = tx_v2(
+            vec![tx_in_rbf(mined_parent.compute_txid(), 0)],
+            vec![op_true_out(mined_parent.output[0].value.to_sat() - 1_000)],
+        );
+        for tx in [
+            &bad64,
+            &good,
+            &draft_bad,
+            &draft_child,
+            &mined_parent,
+            &mined_child,
+        ] {
+            mp.admit(tx).expect("admit saved rule-change tx");
+        }
+        mp.flush().expect("persist saved pool");
+        (
+            bad64,
+            good,
+            draft_bad,
+            draft_child,
+            mined_parent,
+            mined_child,
+        )
+    };
+    let bad64_id = bad64.compute_txid();
+    let good_id = good.compute_txid();
+    let draft_bad_id = draft_bad.compute_txid();
+    let draft_child_id = draft_child.compute_txid();
+    let mined_parent_id = mined_parent.compute_txid();
+    let mined_child_id = mined_child.compute_txid();
+
+    let mut params = ChainParams::regtest();
+    params.enforce_bip54 = true;
+    let q = rbitcoin_query::Query::open_or_create_tiny(&store_path).unwrap();
+    let hub = ChainHub::new(q, params, Milestone::NONE);
+    let mp = rbitcoin_net::tx_relay::MempoolHub::open(&mp_dir, Arc::clone(&hub.query)).unwrap();
+    assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
+    assert!(!mp.mempool_loaded(), "saved rows load unchecked");
+    for id in [
+        bad64_id,
+        good_id,
+        draft_bad_id,
+        draft_child_id,
+        mined_parent_id,
+        mined_child_id,
+    ] {
+        assert!(
+            mp.contains(&id),
+            "loaded row {id} stays listed before recheck"
+        );
+    }
+    assert!(
+        mp.select_block_template(mp.template_budget(0)).is_empty(),
+        "unchecked rows never enter a template"
+    );
+
+    let tip = hub.tip_height();
+    let rejected = bip54_block(&hub, op_true_script(), vec![draft_bad.clone()]);
+    let err = hub
+        .accept_block(rejected)
+        .expect_err("unchecked draft-invalid saved spend must be script-checked");
+    assert!(err.to_string().to_lowercase().contains("script"), "{err}");
+    assert_eq!(
+        hub.tip_height(),
+        tip,
+        "rejected block does not move the tip"
+    );
+    assert!(
+        mp.contains(&draft_bad_id),
+        "a rejected block leaves the unchecked row in place"
+    );
+
+    let mined_block = bip54_block(&hub, op_true_script(), vec![mined_parent.clone()]);
+    hub.accept_block(mined_block)
+        .expect("block mining the saved parent connects");
+    assert!(
+        mp.contains(&mined_parent_id) && mp.contains(&mined_child_id),
+        "without pool maintenance the mined parent and its child stay loaded"
+    );
+
+    mp.recheck_loaded();
+    assert!(mp.mempool_loaded(), "recheck marks or drops every row");
+    assert!(!mp.contains(&bad64_id), "BIP 54 64-byte rule drops its row");
+    assert!(!mp.contains(&draft_bad_id), "draft rule drops its row");
+    assert!(
+        !mp.contains(&draft_child_id),
+        "dropping an invalid row removes its descendant"
+    );
+    assert!(
+        !mp.contains(&mined_parent_id),
+        "a mined parent leaves the pool after the recheck"
+    );
+    assert!(
+        mp.contains(&mined_child_id),
+        "a child of the mined parent survives via its chain output"
+    );
+    assert!(mp.contains(&good_id), "the valid saved tx survives");
+    let picked: HashSet<_> = mp
+        .select_block_template(mp.template_budget(0))
+        .into_iter()
+        .map(|(tx, _)| tx.compute_txid())
+        .collect();
+    assert_eq!(picked, HashSet::from([good_id, mined_child_id]));
+}
+
 /// BIP94 on header sync: the off-tip retarget scales the period's first
 /// `nBits`, not a min-difficulty parent's. Testnet4 with a 4-block period;
 /// height 4 opens the period at `0x1c3fffc0`, height 7 is a pow-limit block

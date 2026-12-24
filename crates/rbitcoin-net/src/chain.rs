@@ -1770,6 +1770,7 @@ impl ChainHub {
         }
         if mp.begin_pool_maintenance() {
             info!("ibd: leaving IBD — maintaining the mempool");
+            mp.start_recheck_loaded();
         }
     }
 
@@ -2087,13 +2088,19 @@ impl ChainHub {
     }
 
     /// Attach mempool once (same Query Arc as this hub), setting the
-    /// hashstone draft policy from this chain's parameters.
+    /// transaction rules from this chain's parameters and scheduling the
+    /// recheck of entries loaded from the sidecar.
     pub fn attach_mempool(
         &self,
         mp: Arc<crate::tx_relay::MempoolHub>,
     ) -> Result<(), Arc<crate::tx_relay::MempoolHub>> {
-        mp.set_hashstone_drafts(self.params.hashstone_height() != u32::MAX);
-        self.mempool.set(mp)
+        mp.lock_write()
+            .set_rules(rbitcoin_consensus::TxRules::from_chain(&self.params));
+        let attached = self.mempool.set(Arc::clone(&mp));
+        if attached.is_ok() {
+            mp.start_recheck_loaded();
+        }
+        attached
     }
 
     pub fn mempool(&self) -> Option<&Arc<crate::tx_relay::MempoolHub>> {
@@ -4695,6 +4702,9 @@ impl ChainHub {
         if !defer_maint {
             self.maintain_pool_after_ibd(was_ibd);
         }
+        if let Some(mp) = self.mempool() {
+            mp.start_recheck_loaded();
+        }
         if tips.is_empty() {
             return;
         }
@@ -5594,14 +5604,21 @@ impl ChainHub {
         tip_accept_stats_reset(&self.query);
         let t_wall = std::time::Instant::now();
         let t_pres = std::time::Instant::now();
+        let block_rules =
+            rbitcoin_consensus::TxRules::for_block(&self.params, height, &hash.to_byte_array());
         let (mut pres, preverified) = match self.mempool() {
-            Some(mp) => mp.tip_script_pres(&block.txdata),
+            Some(mp) => mp.tip_script_pres_for_rules(&block.txdata, block_rules),
             None => rbitcoin_query::pres_for_tip(&block.txdata, true, |_| false),
         };
         let (pair_pres, pair_pre) = match &pair {
             Some(p) => {
+                let pair_rules = rbitcoin_consensus::TxRules::for_block(
+                    &self.params,
+                    height,
+                    &p.block_hash().to_byte_array(),
+                );
                 let (pres, pre) = match self.mempool() {
-                    Some(mp) => mp.tip_script_pres(&p.txdata),
+                    Some(mp) => mp.tip_script_pres_for_rules(&p.txdata, pair_rules),
                     None => rbitcoin_query::pres_for_tip(&p.txdata, true, |_| false),
                 };
                 (Some(pres), Some(pre))
@@ -5729,6 +5746,7 @@ impl ChainHub {
             let spent = spent_outpoints(&block.txdata);
             let n = mp.remove_for_block_spent(&ids, &spent);
             rbitcoin_log::debug!(Mempool, "removed {n} confirmed tx(s) @ height {height}");
+            mp.start_recheck_loaded();
             // Disconnect committed the fork point. Keep committing the
             // connected block, or the drop publishes that ancestor and a
             // template builds on it while the pool is still catching up.

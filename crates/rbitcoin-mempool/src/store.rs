@@ -46,9 +46,8 @@ use std::time::Instant;
 pub const MEM_MAGIC: [u8; 4] = *b"rBMP";
 /// Schema version stamped in the meta, slots, and body headers.
 pub const MEM_SCHEMA: u16 = 4;
-/// Meta flags: live rows may include entries admitted with the hashstone
-/// drafts off, so a later drafts-on open cannot trust their script checks.
-const META_FLAG_DRAFTS_UNCHECKED: u16 = 1;
+// Meta bytes 6..8 are reserved. Legacy drafts-unchecked values are ignored:
+// verification evidence is process-local and every loaded row is rechecked.
 
 #[doc(hidden)]
 pub const META_LEN: usize = 64;
@@ -143,8 +142,6 @@ pub struct Mempool {
     pub generation: u64,
     pub slot_cap: u32,
     pub live_count: u32,
-    /// Live rows may include entries admitted with hashstone drafts off.
-    pub drafts_unchecked: bool,
     /// Sum of the LIVE payload lengths named by the slot table.
     pub live_body_bytes: u64,
     /// True when `tx.body` grew since last persist (admits).
@@ -201,7 +198,7 @@ impl Mempool {
         let slots_path = dir.join("slots");
         let body_path = dir.join("tx.body");
 
-        let (meta_file, generation, slot_cap, live_count, meta_schema, meta_flags) =
+        let (meta_file, generation, slot_cap, live_count, meta_schema, _meta_flags) =
             open_or_init_meta(&meta_path)?;
         let (slots_file, slots) = open_or_init_slots(&slots_path, slot_cap)?;
         let slots_len_synced = slots_file
@@ -221,7 +218,6 @@ impl Mempool {
             generation,
             slot_cap,
             live_count,
-            drafts_unchecked: meta_flags & META_FLAG_DRAFTS_UNCHECKED != 0,
             live_body_bytes: 0,
             body_dirty: false,
             body_persisted_len,
@@ -1380,18 +1376,7 @@ impl Mempool {
     ) -> Result<(), MempoolError> {
         let mut image = read_page(&mut self.meta_file, meta_path, 0)?;
         let mut rec = [0u8; META_LEN];
-        let flags = if self.drafts_unchecked {
-            META_FLAG_DRAFTS_UNCHECKED
-        } else {
-            0
-        };
-        write_meta_bytes(
-            &mut rec,
-            self.generation,
-            self.slot_cap,
-            self.live_count,
-            flags,
-        );
+        write_meta_bytes(&mut rec, self.generation, self.slot_cap, self.live_count, 0);
         image[..META_LEN].copy_from_slice(&rec);
         images.push(("meta".to_string(), 0, image));
         Ok(())

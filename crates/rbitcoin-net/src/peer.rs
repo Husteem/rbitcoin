@@ -171,6 +171,7 @@ fn start_relay_after_tip_connect(hub: &ChainHub, peers: Option<&crate::peers::Pe
     if !mp.relay_enabled() {
         return;
     }
+    mp.start_recheck_loaded();
     peers.queue_feefilter_all(hub.feefilter_sat_kvb() as i64);
     rbitcoin_log::info!("ibd: leaving IBD — enabling tx relay");
 }

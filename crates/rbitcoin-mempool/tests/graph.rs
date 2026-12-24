@@ -51,6 +51,7 @@ fn entry_for(tx: &Transaction, fee: u64, slot: u32) -> TxEntry {
         slot,
         seq: 0,
         height: 0,
+        checked: None,
         parents: BTreeSet::new(),
         children: BTreeSet::new(),
     }

@@ -87,6 +87,10 @@ pub struct TxEntry {
     /// Core entry `height`: the tip height the admit's commit checked
     /// against. A record loaded at open takes the tip at open.
     pub height: u32,
+    /// Rules this process actually verified the entry against. `None` for a
+    /// row loaded from the sidecar until the startup recheck marks it, or for
+    /// a trusted-session script waiver. Never persisted.
+    pub checked: Option<rbitcoin_consensus::TxRules>,
     /// In-mempool parents (txids this tx spends).
     pub parents: BTreeSet<Txid>,
     /// In-mempool children.
@@ -463,6 +467,14 @@ impl TxGraph {
 
     pub fn get(&self, txid: &Txid) -> Option<&TxEntry> {
         self.entries.get(txid)
+    }
+
+    /// Record the rules a live entry was verified against. Never persisted;
+    /// callers refresh it when rechecking a loaded row.
+    pub fn set_checked(&mut self, txid: &Txid, checked: Option<rbitcoin_consensus::TxRules>) {
+        if let Some(e) = self.entries.get_mut(txid) {
+            e.checked = checked;
+        }
     }
 
     /// Set a live entry's sigop cost (post-migrate recompute) and re-rank its

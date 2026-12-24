@@ -70,21 +70,24 @@ pub fn verify_tx_scripts_unconfirmed(
     .unwrap_or(Err(ConsensusError::BadBlock("script worker disconnected")))
 }
 
-/// Await [`verify_tx_scripts_unconfirmed`] on the script pool.
-pub async fn verify_tx_scripts_unconfirmed_cpu(
+/// Verify `tx` scripts under captured mempool rules on a detached worker.
+pub fn verify_tx_scripts_rules(
     prevouts: Vec<bitcoin::TxOut>,
     tx: bitcoin::Transaction,
-    hashstone: bool,
+    rules: TxRules,
 ) -> Result<(), ConsensusError> {
-    script_pool::run_cpu(move || {
-        verify_scripts_with_flags(
-            prevouts,
-            tx,
-            crate::block::ScriptVerifyFlags::unconfirmed(hashstone),
-        )
-    })
-    .await
-    .unwrap_or(Err(ConsensusError::BadBlock("script worker disconnected")))
+    verify_tx_scripts_with_flags(prevouts, tx, rules.scripts)
+}
+
+/// Await [`verify_tx_scripts_rules`] on the script pool.
+pub async fn verify_tx_scripts_rules_cpu(
+    prevouts: Vec<bitcoin::TxOut>,
+    tx: bitcoin::Transaction,
+    rules: TxRules,
+) -> Result<(), ConsensusError> {
+    script_pool::run_cpu(move || verify_scripts_with_flags(prevouts, tx, rules.scripts))
+        .await
+        .unwrap_or(Err(ConsensusError::BadBlock("script worker disconnected")))
 }
 
 fn verify_scripts_with_flags(
@@ -141,7 +144,7 @@ pub use block::{
     bip34_height_script, bip68_active_for_tx, block_has_witness, block_mutated_without_coinbase,
     block_subsidy, check_block_wire, is_final_tx, sequence_locks_satisfied, tx_has_relative_lock,
     tx_sigop_cost, validate_block_structure, witness_commitment_script,
-    witness_commitment_vout_index, InputIndex, ScriptVerifyFlags, ValidationContext,
+    witness_commitment_vout_index, InputIndex, ScriptVerifyFlags, TxRules, ValidationContext,
     BIP16_EXCEPTION_MAINNET, MAX_BLOCK_TX_COUNT, MAX_BLOCK_WEIGHT, MIN_TX_WEIGHT,
     SEQUENCE_LOCKTIME_DISABLE_FLAG, SEQUENCE_LOCKTIME_TYPE_FLAG, TAPROOT_EXCEPTION_MAINNET,
 };
