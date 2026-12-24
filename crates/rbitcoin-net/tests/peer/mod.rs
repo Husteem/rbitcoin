@@ -15512,7 +15512,9 @@ async fn compact_full_block_fallback_notfound_settles_only_its_own_ask() {
         false,
     )
     .unwrap();
-    for hash in [own, header] {
+    // `own` is asked twice, as by a second compact block for it while the
+    // first fallback is unanswered: the repeat keeps the fallback's mark.
+    for hash in [own, own, header] {
         on_cmpct_need_getdata(
             &hub,
             &out_tx,
@@ -15526,11 +15528,13 @@ async fn compact_full_block_fallback_notfound_settles_only_its_own_ask() {
     assert!(follow.requested_blocks.is_fallback(&own));
     assert!(!follow.requested_blocks.is_fallback(&header));
 
-    settle_operator_block_notfound(
-        &mut follow,
-        Some(peer.as_ref()),
-        &[Inventory::WitnessBlock(own)],
-    );
+    for _ in 0..2 {
+        settle_operator_block_notfound(
+            &mut follow,
+            Some(peer.as_ref()),
+            &[Inventory::WitnessBlock(own)],
+        );
+    }
     assert!(!follow.block_in_flight(&own));
     assert!(!peer.block_download_owns(&own));
 

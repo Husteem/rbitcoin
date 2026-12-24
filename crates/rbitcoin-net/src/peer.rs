@@ -941,9 +941,10 @@ impl RequestedBlocks {
 
     /// [`Self::ask`] for a compact block's full-block fallback. A hash this
     /// session had not asked for is marked as the fallback's own, so its
-    /// `notfound` settles it; a hash already asked keeps its owner.
+    /// `notfound` settles it; a hash already asked keeps its owner, so a
+    /// repeat fallback for the fallback's own ask keeps the mark.
     pub fn ask_fallback(&mut self, hub: &ChainHub, hash: BlockHash) {
-        let own = !self.hashes.contains(&hash);
+        let own = !self.hashes.contains(&hash) || self.fallback.contains(&hash);
         self.ask(hub, hash);
         if own {
             self.fallback.insert(hash);
