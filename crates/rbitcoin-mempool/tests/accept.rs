@@ -1014,9 +1014,8 @@ fn a_package_over_the_live_limit_leaves_its_pool_parent() {
     );
 }
 
-/// A package cannot evict its own pool parent to make room for the first
-/// member; the parent is in the eviction tree even though the member is not
-/// in the graph yet.
+/// A member that pays no more than its pool parent is the tail of the chain,
+/// so it is what the trim drops. The parent stays.
 #[test]
 fn package_cannot_evict_its_own_pool_parent_for_a_slot() {
     let dir = tmp_dir();

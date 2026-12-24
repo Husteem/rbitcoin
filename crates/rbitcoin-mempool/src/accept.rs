@@ -2824,7 +2824,11 @@ impl ActiveMempool {
     /// Disconnected txs are about to return. If no package is open, they find the whole reserve
     /// free. Returns every txid dropped for that.
     pub fn begin_reorg(&mut self) -> Vec<Txid> {
-        let gone = self.evict_to_budget(None);
+        let gone = if self.batch_open(None) {
+            Vec::new()
+        } else {
+            self.evict_to_budget(None)
+        };
         self.reorg_open = true;
         gone
     }

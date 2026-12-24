@@ -9,4 +9,5 @@ Fixed
 - **At that limit, a cheap transaction no longer takes the slot of one that
   pays more.** A package that fails a check of one of its members no longer
   costs another transaction its place either. One that is too cheap for the
-  full pool still can, as before (#2626).
+  full pool still can, as before, and so can one that finds no slot free at
+  all (#2626).

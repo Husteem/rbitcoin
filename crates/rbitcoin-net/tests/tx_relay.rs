@@ -1032,14 +1032,13 @@ fn a_package_and_a_pair_keep_their_parent_for_a_slot() {
         .expect("the child pays for both");
     in_pool(&[&parent, &child, &residents[2]]);
 
-    hub.lock_write().store.live_limit = 5;
+    hub.lock_write().store.live_limit = 4;
     let (pair_parent, pair_child) = family(5);
     keep_on_pair_path(&hub, &pair_parent, 1_000);
     peer_tx(&hub, &pair_child, 7).expect_err("its parent is not here yet");
     between(&pair_child, paying(6, 40));
     peer_tx(&hub, &pair_parent, 7).expect("the parked child pays for it");
-    assert_eq!(hub.list_live().len(), 5, "the pair's own trim");
-    assert!(hub.contains(&pair_parent.compute_txid()) && hub.contains(&pair_child.compute_txid()));
+    in_pool(&[&parent, &child, &pair_parent, &pair_child]);
 }
 
 #[tokio::test]
