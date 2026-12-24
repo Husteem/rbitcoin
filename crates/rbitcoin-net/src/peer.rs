@@ -886,17 +886,13 @@ pub struct RequestedBlocks {
     /// [`Self::unanswered`] reached [`MAX_UNANSWERED_GETDATA`] and stopped
     /// counting: no count is known, so no `notfound` settles an ask here.
     unanswered_overflow: bool,
-    /// Hashes asked here whose full-block `getdata` has gone out and not
-    /// been answered. Kept through an overflow of [`Self::unanswered`];
-    /// [`Self::remove`] and an answer clear it, so it holds only hashes
-    /// asked here.
-    full_asked: HashSet<BlockHash>,
 }
 
 /// Hashes [`RequestedBlocks::unanswered`] counts. Only a peer that leaves
-/// `getdata`s unanswered reaches it; its counts are then dropped, not
-/// guessed, and its `notfound`s are left to the download timeout, as in
-/// Core.
+/// `getdata`s unanswered reaches it (every body and `notfound` answers
+/// one); its counts are then dropped, not guessed. Its `notfound`s are left
+/// to the download timeout, as in Core, and every full-block `getdata` is
+/// taken as possibly still on the wire.
 const MAX_UNANSWERED_GETDATA: usize = 1024;
 
 impl RequestedBlocks {
@@ -949,7 +945,6 @@ impl RequestedBlocks {
     pub fn remove(&mut self, hash: &BlockHash) -> Option<BlockAsk> {
         self.hashes.remove(hash);
         self.operator.remove(hash);
-        self.full_asked.remove(hash);
         self.asks.remove(hash)
     }
 
@@ -970,9 +965,6 @@ impl RequestedBlocks {
     /// A full-block `getdata` for `hash` went out ([`send_block_getdata`]).
     /// Marking an ask the operator's sends nothing, so it counts nothing.
     pub fn note_getdata(&mut self, hash: BlockHash) {
-        if self.hashes.contains(&hash) {
-            self.full_asked.insert(hash);
-        }
         if self.unanswered_overflow {
             return;
         }
@@ -984,11 +976,13 @@ impl RequestedBlocks {
         *self.unanswered.entry(hash).or_default() += 1;
     }
 
-    /// A full-block `getdata` for `hash` is unanswered, as far as is
-    /// known. After an overflow of [`Self::unanswered`] this still knows
-    /// the hashes asked here.
+    /// A full-block `getdata` for `hash` may be unanswered. After an
+    /// overflow of [`Self::unanswered`] nothing is known, so this is
+    /// always `true`: a compact partial's expiry then sends no second full
+    /// `getdata`, and the download timeout handles a peer that answers
+    /// none.
     pub fn full_getdata_outstanding(&self, hash: &BlockHash) -> bool {
-        self.full_asked.contains(hash) || self.unanswered.contains_key(hash)
+        self.unanswered_overflow || self.unanswered.contains_key(hash)
     }
 
     /// The peer answered one `getdata` for `hash` (a body or a `notfound`).
@@ -996,7 +990,6 @@ impl RequestedBlocks {
     /// `getdata`s for `hash` are still unanswered; after an overflow the
     /// count is unknown, and this is never 0.
     pub fn answer_getdata(&mut self, hash: &BlockHash) -> u32 {
-        self.full_asked.remove(hash);
         if self.unanswered_overflow {
             return u32::MAX;
         }

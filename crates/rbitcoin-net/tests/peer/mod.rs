@@ -15040,33 +15040,37 @@ fn seqsigwit_restore_admission_keeps_other_reservations() {
     let _ = std::fs::remove_dir_all(dir.path());
 }
 
-/// After the unanswered counts overflow, a full-block `getdata` still on
-/// the wire for a hash asked here is still known: a compact partial's
-/// expiry does not ask for that body again. An answer clears it, and a
-/// partial with no full ask still falls back to one.
+/// After the unanswered counts overflow nothing is known about which
+/// full-block `getdata`s are still on the wire, so every one is taken as
+/// outstanding: a compact partial's expiry never sends a second full
+/// `getdata` there, whether the first went out as a fallback for a hash
+/// only in `pending_cmpct` or another for the same hash was answered.
 #[test]
-fn full_getdata_outstanding_survives_unanswered_overflow() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("full-getdata-overflow");
+fn full_getdata_outstanding_after_unanswered_overflow() {
     let mut requested = RequestedBlocks::default();
     let h = |i: u32| {
         let mut b = [0xffu8; 32];
         b[..4].copy_from_slice(&i.to_le_bytes());
         BlockHash::from_byte_array(b)
     };
-    let full = h(5000);
-    let compact_only = h(5001);
-    requested.ask(&hub, full);
-    requested.ask(&hub, compact_only);
-    requested.note_getdata(full);
+    let twice = h(5000);
+    let fallback_only = h(5001);
+    requested.note_getdata(twice);
+    requested.note_getdata(twice);
     for i in 0..1025 {
         requested.note_getdata(h(i));
     }
+    requested.note_getdata(fallback_only);
     assert_ne!(requested.answer_getdata(&h(0)), 0, "the counts overflowed");
-    assert!(requested.full_getdata_outstanding(&full));
-    assert!(!requested.full_getdata_outstanding(&compact_only));
-    requested.answer_getdata(&full);
-    assert!(!requested.full_getdata_outstanding(&full));
-    let _ = std::fs::remove_dir_all(dir.path());
+    assert!(
+        requested.full_getdata_outstanding(&fallback_only),
+        "a fallback not asked here"
+    );
+    requested.answer_getdata(&twice);
+    assert!(
+        requested.full_getdata_outstanding(&twice),
+        "the second getdata may be on the wire"
+    );
 }
 
 /// A repeat `getblockfrompeer` that finds its own ask still pending keeps
@@ -15447,7 +15451,10 @@ fn unanswered_getdata_overflow_settles_nothing() {
     }
     assert!(requested.full_getdata_outstanding(&h(0)));
     requested.note_getdata(h(1024));
-    assert!(!requested.full_getdata_outstanding(&h(0)));
+    assert!(
+        requested.full_getdata_outstanding(&h(9999)),
+        "after the overflow every full getdata may be on the wire"
+    );
     requested.note_getdata(h(1));
     assert_ne!(
         requested.answer_getdata(&h(1)),
