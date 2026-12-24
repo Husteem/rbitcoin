@@ -4147,16 +4147,25 @@ impl MempoolHub {
         g.get_tx(&txid).cloned()
     }
 
-    /// The live tx a `getdata` item names. `None` is a pool write in progress
+    /// Txid and wtxid of the live tx a `getdata` item names, from the pool
+    /// entry: no body is copied or hashed. `None` is a pool write in progress
     /// on a Tokio worker: ask again from the blocking pool. `Some(None)` is a
     /// tx the pool does not hold.
-    pub(crate) fn pool_tx_or_busy(&self, item: &Inventory) -> Option<Option<Transaction>> {
+    pub(crate) fn pool_ids_or_busy(&self, item: &Inventory) -> Option<Option<(Txid, Wtxid)>> {
         let g = self.read_or_contended()?;
         let txid = match item {
             Inventory::WTx(wtxid) => g.graph.txid_for_wtxid(wtxid),
             Inventory::Transaction(txid) | Inventory::WitnessTransaction(txid) => Some(*txid),
             _ => None,
         };
+        Some(txid.and_then(|txid| Some((txid, g.graph.get(&txid)?.wtxid))))
+    }
+
+    /// A copy of the live tx with this wtxid. `None` and `Some(None)` are as
+    /// for [`Self::pool_ids_or_busy`].
+    pub(crate) fn pool_tx_or_busy(&self, wtxid: &Wtxid) -> Option<Option<Transaction>> {
+        let g = self.read_or_contended()?;
+        let txid = g.graph.txid_for_wtxid(wtxid);
         Some(txid.and_then(|txid| g.get_tx(&txid).cloned()))
     }
 
@@ -9808,7 +9817,8 @@ impl MempoolHub {
         g.graph.conflict_outpoints().collect()
     }
 
-    /// Electrum `blockchain.scripthash.get_mempool` rows for `scripthash` (internal order).
+    /// Electrum `blockchain.scripthash.get_mempool` rows for `scripthash`, in
+    /// the protocol's `(-height, tx_hash)` order with the txid as displayed.
     pub fn scripthash_mempool(&self, scripthash: &[u8; 32]) -> Vec<ElectrumMempoolItem> {
         let want: Vec<Txid> = self.sh_index.lock().unwrap().txs_for(scripthash).collect();
         if want.is_empty() {
@@ -9827,7 +9837,12 @@ impl MempoolHub {
                 fee: e.fee_sat as i64,
             });
         }
-        out.sort_by_key(|a| a.txid);
+        out.sort_by(|a, b| {
+            let displayed = |i: &ElectrumMempoolItem| i.txid.into_iter().rev();
+            b.height
+                .cmp(&a.height)
+                .then_with(|| displayed(a).cmp(displayed(b)))
+        });
         out
     }
 
@@ -9842,8 +9857,9 @@ impl MempoolHub {
             .is_some_and(|set| set.contains(txid))
     }
 
-    /// Live `(txid, fee_sat)` for `scripthash`, same membership and txid order
-    /// as [`Self::scripthash_mempool`]. A graph entry with no body is skipped.
+    /// Live `(txid, fee_sat)` for `scripthash`, same membership as
+    /// [`Self::scripthash_mempool`], sorted by internal txid bytes. A graph
+    /// entry with no body is skipped.
     /// Bodies are not cloned.
     pub fn scripthash_mempool_fees(&self, scripthash: &[u8; 32]) -> Vec<([u8; 32], i64)> {
         let want: Vec<Txid> = self.sh_index.lock().unwrap().txs_for(scripthash).collect();
