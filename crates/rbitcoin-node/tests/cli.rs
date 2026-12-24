@@ -608,6 +608,10 @@ fn operator_conf_and_argv() {
     assert!(cfg.listen.max_inbound_explicit);
     assert_eq!(cfg.listen.seednodes, vec!["127.0.0.1:8333".to_string()]);
     assert_eq!(cfg.mempool.min_relay_fee_btc.as_deref(), Some("0.00001000"));
+    assert_cli_exit2(&["--min-relay-tx-fee", "0.00001000abc"]);
+    assert_cli_exit2(&["--min-relay-tx-fee", "0.000000009"]);
+    assert_cli_exit2(&["--block-min-tx-fee", "0.00001000abc"]);
+    assert_cli_exit2(&["--block-min-tx-fee", "0.000000009"]);
     assert_eq!(cfg.rpc.listen, Some("127.0.0.1:18443".parse().unwrap()));
     assert_eq!(cfg.listen.electrum.unwrap().port(), 50001);
     assert_eq!(cfg.listen.health, Some("127.0.0.1:9332".parse().unwrap()));

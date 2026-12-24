@@ -27,8 +27,9 @@ pub enum P2pListen {
     Socket(SocketAddr),
 }
 
-/// Parse Core BTC/kvB (`0.00000001`) to sat/kvB. Negatives and junk fail.
+/// Parse Core BTC/kvB (`0.00000001`) to sat/kvB. Negatives, >8 decimals, and junk fail.
 pub fn parse_btc_to_sat(s: &str) -> Result<u64, &'static str> {
+    const MAX_MONEY_SAT: u64 = 21_000_000 * 100_000_000;
     let s = s.trim();
     if s.is_empty() {
         return Err("empty");
@@ -43,24 +44,30 @@ pub fn parse_btc_to_sat(s: &str) -> Result<u64, &'static str> {
     if whole_s.is_empty() && frac_s.is_empty() {
         return Err("invalid");
     }
+    if frac_s.len() > 8
+        || !whole_s.bytes().all(|b| b.is_ascii_digit())
+        || !frac_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("invalid");
+    }
     let whole: u64 = if whole_s.is_empty() {
         0
     } else {
         whole_s.parse().map_err(|_| "invalid")?
     };
-    let mut frac = frac_s.to_string();
-    // One digit at a time. An empty pop ends the walk, so a short fraction
-    // cannot spin, and `>` keeps the eighth digit.
-    while frac.len() > 8 && frac.pop().is_some() {}
-    while frac.len() < 8 {
-        frac.push('0');
+    let mut frac_n: u64 = 0;
+    for b in frac_s.bytes() {
+        frac_n = frac_n * 10 + u64::from(b - b'0');
     }
-    let frac_n: u64 = if frac.is_empty() {
-        0
-    } else {
-        frac.parse().map_err(|_| "invalid")?
-    };
-    Ok(whole.saturating_mul(100_000_000).saturating_add(frac_n))
+    frac_n *= 10_u64.pow((8 - frac_s.len()) as u32);
+    let sat = whole
+        .checked_mul(100_000_000)
+        .and_then(|w| w.checked_add(frac_n))
+        .ok_or("invalid")?;
+    if sat > MAX_MONEY_SAT {
+        return Err("invalid");
+    }
+    Ok(sat)
 }
 
 /// Process datadir (Class A store, rpc.token / rpc.sock, debug.log, mempool).
