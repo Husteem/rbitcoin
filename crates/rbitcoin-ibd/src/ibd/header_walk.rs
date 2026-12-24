@@ -1813,7 +1813,16 @@ pub fn note_challenger(
     };
     // The fork is a checkpoint too: the headers after it are not stored, so
     // it is where they are asked for if this chain wins (`refetch_point`).
-    let mut checkpoints = vec![checkpoint_at(&tip)];
+    // From a checkpoint of the last challenger, this chain has that one's
+    // fork and the checkpoints up to there.
+    let last = st.header_walk.challenger.take();
+    let shared = last.and_then(|mut ch| {
+        let at = ch.checkpoints.iter().position(|c| c.hash == fork_hash)?;
+        ch.checkpoints.truncate(at + 1);
+        Some((ch.fork_hash, ch.fork_height, ch.checkpoints))
+    });
+    let (fork_hash, fork_height, mut checkpoints) =
+        shared.unwrap_or_else(|| (fork_hash, fork_height, vec![checkpoint_at(&tip)]));
     advance_tip(&mut tip, hub, headers);
     checkpoints.push(checkpoint_at(&tip));
     if let Some(peer) = peer {

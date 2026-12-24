@@ -6650,10 +6650,12 @@ fn a_chain_that_wins_in_a_later_window_has_its_first_headers_fetched() {
     );
     assert_a_fork_at_a_checkpoint_keeps_that_checkpoint();
     // One window outweighs the walk at once, or only the second one does, or
-    // one that builds on a checkpoint of the rival and not on its tip.
+    // one that builds on a checkpoint of the rival and not on its tip. Such a
+    // window can also come while the walk still leads.
     assert_a_fork_off_the_walk_drops_its_checkpoints(2_000, &[2_002]);
     assert_a_fork_off_the_walk_drops_its_checkpoints(4_000, &[2_002, 4_002]);
     assert_a_fork_off_the_walk_drops_its_checkpoints(5_000, &[2_002, 4_002, 4_500, 6_002]);
+    assert_a_fork_off_the_walk_drops_its_checkpoints(5_000, &[2_002, 4_002, 4_100, 4_500, 6_002]);
 }
 
 /// The walk is on a chain that left the confirmed one at genesis. The rival
