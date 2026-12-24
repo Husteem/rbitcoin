@@ -206,6 +206,25 @@ pub struct AcceptResult {
     pub evicted: Vec<Txid>,
 }
 
+/// A failed script check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptFault {
+    pub reason: String,
+    /// Core `TX_WITNESS_STRIPPED`: the tx has no witness and spends a witness
+    /// program, so the failure may be the missing witness. A signed tx with
+    /// this txid may still be valid, and no reject cache may hold the id.
+    pub witness_stripped: bool,
+}
+
+impl From<&str> for ScriptFault {
+    fn from(reason: &str) -> Self {
+        Self {
+            reason: reason.to_owned(),
+            witness_stripped: false,
+        }
+    }
+}
+
 /// Why accept failed (policy / graph / durable / consensus script).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcceptError {
@@ -251,7 +270,7 @@ pub enum AcceptError {
     NotFound(Txid),
     Durable(String),
     /// Consensus script verification failed for one or more inputs.
-    Script(String),
+    Script(ScriptFault),
     /// Sigop cost cannot fit the configured block-template budget, including
     /// its reserved coinbase allowance.
     TooManySigops {
@@ -285,13 +304,33 @@ impl std::fmt::Display for AcceptError {
             AcceptError::NonBip68Final => f.write_str("non-BIP68-final"),
             AcceptError::NotFound(t) => write!(f, "not found {t}"),
             AcceptError::Durable(s) => write!(f, "durable: {s}"),
-            AcceptError::Script(s) => write!(f, "script: {s}"),
+            AcceptError::Script(s) => write!(f, "script: {}", s.reason),
             AcceptError::TooManySigops { .. } => f.write_str("bad-txns-too-many-sigops"),
         }
     }
 }
 
 impl AcceptError {
+    /// The script check of `tx` failed with `e`. `prevouts` are its spent
+    /// outputs in input order.
+    pub fn script(
+        tx: &Transaction,
+        prevouts: &[TxOut],
+        e: &rbitcoin_consensus::ConsensusError,
+    ) -> Self {
+        AcceptError::Script(ScriptFault {
+            reason: e.to_string(),
+            witness_stripped: !tx_has_witness(tx)
+                && rbitcoin_consensus::script::classify::spends_non_anchor_witness_program(
+                    tx, prevouts,
+                ),
+        })
+    }
+
+    pub fn is_witness_stripped(&self) -> bool {
+        matches!(self, AcceptError::Script(s) if s.witness_stripped)
+    }
+
     /// Core debug.log / `was not accepted:` needle (`Policy` is the bare reason).
     pub fn mempool_reject_reason(&self) -> String {
         match self {
@@ -613,14 +652,14 @@ pub fn first_missing_outpoint(
 #[doc(hidden)]
 pub fn verify_tx_scripts(
     tx: &Transaction,
-    prevouts: Vec<TxOut>,
+    prevouts: &[TxOut],
     rules: rbitcoin_consensus::TxRules,
 ) -> Result<(), AcceptError> {
     if prevouts.len() != tx.input.len() {
         return Err(AcceptError::Script("prevout count mismatch".into()));
     }
-    rbitcoin_consensus::verify_tx_scripts_rules(prevouts, tx.clone(), rules)
-        .map_err(|e| AcceptError::Script(e.to_string()))
+    rbitcoin_consensus::verify_tx_scripts_rules(prevouts.to_vec(), tx.clone(), rules)
+        .map_err(|e| AcceptError::script(tx, prevouts, &e))
 }
 
 /// Core `MAX_REPLACEMENT_CANDIDATES`: the most distinct clusters one
@@ -1675,7 +1714,7 @@ impl ActiveMempool {
         };
         self.last_accept_stages.utxo_us = prep.utxo_us;
         let t_script = Instant::now();
-        let script_res = verify_tx_scripts(tx, prep.prevouts.clone(), prep.rules);
+        let script_res = verify_tx_scripts(tx, &prep.prevouts, prep.rules);
         self.last_accept_stages.script_us = self
             .last_accept_stages
             .script_us
@@ -3404,7 +3443,7 @@ impl ActiveMempool {
         prep.keep_mark = waive;
         prep.keep_accept_secs = accept_secs;
         prep.restoring = true;
-        if let Err(e) = verify_tx_scripts(tx, prep.prevouts.clone(), prep.rules) {
+        if let Err(e) = verify_tx_scripts(tx, &prep.prevouts, prep.rules) {
             match trust_script_reason(waive, &e) {
                 Some(reason) => push_trust_warn(&mut prep.trust_warn, reason),
                 None => return Err(e),
@@ -3717,11 +3756,7 @@ impl ActiveMempool {
             | AcceptError::CheckTransaction(_) => {
                 Some(AcceptFailureRecord::Invalid(tx.compute_txid()))
             }
-            AcceptError::Script(s)
-                if !tx_has_witness(tx)
-                    && !s.contains("WITNESS_UNEXPECTED")
-                    && !s.contains("empty witness") =>
-            {
+            AcceptError::Script(s) if !tx_has_witness(tx) && !s.witness_stripped => {
                 Some(AcceptFailureRecord::Invalid(tx.compute_txid()))
             }
             // Kept for BIP152 compact-block fill only (never 1p1c).

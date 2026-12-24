@@ -69,7 +69,7 @@ fn accept_with_custom_utxo(
     let verified =
         rbitcoin_consensus::verify_tx_scripts_rules(prep.prevouts.clone(), tx.clone(), prep.rules);
     let script_us = t_script.elapsed().as_micros() as u64;
-    let prep = MempoolHub::apply_script_admit(prep, verified, script_us, &spec, &mut stages)?;
+    let prep = MempoolHub::apply_script_admit(tx, prep, verified, script_us, &spec, &mut stages)?;
     let (committed, us) = hub.commit_sampled(tx, prep, utxo, origin, None, stages, lock_us, t0);
     match committed.result {
         Ok(r) => {
@@ -96,13 +96,6 @@ fn tiny_hub() -> (rbitcoin_query::testutil::TempDir, Arc<MempoolHub>) {
 /// Recent-reject filtering/rolling cap and pure fee/cluster helper boundaries.
 #[test]
 fn recent_rejects_and_pure_fee_helper_edges() {
-    // Empty-witness script failures are not hard recent rejects; other script flags are.
-    assert!(!is_hard_recent_reject(&AcceptError::Script(
-        "p2tr empty witness".into()
-    )));
-    assert!(!is_hard_recent_reject(&AcceptError::Script(
-        "WITNESS_UNEXPECTED".into()
-    )));
     assert!(is_hard_recent_reject(&AcceptError::Script(
         "mandatory-script-verify-flag".into()
     )));
@@ -10625,6 +10618,7 @@ fn assert_segwit_and_nonsegwit_reject_rules(
 ///   error (ban score 0), cache package hash, drop the bad child, and retry the next
 ///   candidate from the same peer.
 /// - Parent script failure leaves the child parked without caching package hash.
+/// - A child stripped of its witness is dropped without its txid being marked.
 #[test]
 fn reconsiderable_1p1c_anti_censorship_and_failure_matrix() {
     let (_store, q, cbs) = pad_cbs(8);
@@ -10672,6 +10666,7 @@ fn reconsiderable_1p1c_anti_censorship_and_failure_matrix() {
     assert_eq!(hub.orphan_count(), 0);
 
     assert_1p1c_child_and_parent_failure_matrix(&hub, cbs[1], cbs[2]);
+    assert_1p1c_stripped_child(&hub, cbs[2]);
     assert_1p1c_cluster_anti_censorship(&hub, cbs[3]);
     assert_1p1c_cap_and_missing_prevout_matrix(&hub, cbs[4], cbs[5], cbs[6], cbs[7]);
 }
@@ -10823,6 +10818,167 @@ fn assert_1p1c_child_and_parent_failure_matrix(
         .lock_read()
         .orphanage
         .contains_wtxid(&c_wait.compute_wtxid()));
+}
+
+/// A child stripped of its witness is dropped with its package hash cached.
+/// Its txid is the signed child's, so that id is not marked.
+fn assert_1p1c_stripped_child(hub: &Arc<MempoolHub>, cb: Txid) {
+    let p_wpkh = v2_spend(
+        &[OutPoint::new(cb, 0)],
+        vec![tx_out(
+            COINBASE_SAT,
+            ScriptBuf::new_p2wpkh(&wpkh_key().1.wpubkey_hash()),
+        )],
+    );
+    let c_stripped = v2_spend(
+        &[OutPoint::new(p_wpkh.compute_txid(), 0)],
+        vec![pay_true(COINBASE_SAT - 50_000)],
+    );
+    let mut c_signed = c_stripped.clone();
+    sign_wpkh_input(&mut c_signed, Amount::from_sat(COINBASE_SAT));
+    let stripped_id = c_stripped.compute_wtxid();
+    assert!(matches!(
+        peer_tx(hub, &c_stripped, 7),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    peer_tx(hub, &p_wpkh, 7).expect_err("stripped child fails the pair");
+    assert!(hub.try_reconsiderable_reject(&package_hash(&p_wpkh, &c_stripped)));
+    assert!(!hub.try_reconsiderable_reject(&stripped_id));
+    assert!(!hub.try_recent_reject(&stripped_id));
+    assert!(!hub.lock_read().orphanage.contains_wtxid(&stripped_id));
+    assert!(matches!(
+        peer_tx(hub, &c_signed, 8),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    peer_tx(hub, &p_wpkh, 8).expect("signed pair");
+    assert!(hub.contains(&c_signed.compute_txid()));
+}
+
+/// The key behind every P2WPKH output in the stripped-witness tests.
+fn wpkh_key() -> (bitcoin::secp256k1::SecretKey, bitcoin::CompressedPublicKey) {
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let sk = bitcoin::secp256k1::SecretKey::from_slice(&[0x47; 32]).unwrap();
+    (sk, bitcoin::CompressedPublicKey(sk.public_key(&secp)))
+}
+
+/// Puts the signed P2WPKH witness on input 0 of `tx`, which spends `value`.
+fn sign_wpkh_input(tx: &mut Transaction, value: Amount) {
+    use bitcoin::sighash::{EcdsaSighashType, SighashCache};
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let (sk, pk) = wpkh_key();
+    let digest = SighashCache::new(&*tx)
+        .p2wpkh_signature_hash(
+            0,
+            &ScriptBuf::new_p2wpkh(&pk.wpubkey_hash()),
+            value,
+            EcdsaSighashType::All,
+        )
+        .unwrap();
+    let msg = bitcoin::secp256k1::Message::from_digest(digest.to_byte_array());
+    let sig = bitcoin::ecdsa::Signature::sighash_all(secp.sign_ecdsa(&msg, &sk));
+    tx.input[0].witness = Witness::p2wpkh(&sig, &pk.0);
+}
+
+/// A copy of a segwit tx with its witness removed keeps the txid. Peer 7
+/// sends that copy first. It says nothing about the real tx: the child that
+/// peer 8 sends is parked, and the signed parent brings both in. Native and
+/// P2SH-wrapped P2WPKH parents behave alike. The same journey with a parent
+/// that has no witness to lose drops the child.
+#[test]
+fn stripped_parent_copy_does_not_reject_the_signed_parent_or_its_child() {
+    let (_store, _mp_dir, _q, cbs, hub) = pad_relay_hub(12);
+    let wpkh = ScriptBuf::new_p2wpkh(&wpkh_key().1.wpubkey_hash());
+    let push_program = bitcoin::script::Builder::new()
+        .push_slice(<&bitcoin::script::PushBytes>::try_from(wpkh.as_bytes()).unwrap())
+        .into_script();
+    let nested = ScriptBuf::new_p2sh(&wpkh.script_hash());
+    for (name, cb, spk, script_sig) in [
+        ("p2wpkh", cbs[0], wpkh.clone(), ScriptBuf::new()),
+        ("p2sh-p2wpkh", cbs[1], nested, push_program),
+    ] {
+        let fund = spend_true(cb, 1_000, spk);
+        hub.admit(&fund).expect(name);
+        let value = fund.output[0].value;
+        let mut parent = spend_vout(
+            OutPoint::new(fund.compute_txid(), 0),
+            value.to_sat() - 1_000,
+        );
+        parent.input[0].script_sig = script_sig;
+        let stripped = parent.clone();
+        sign_wpkh_input(&mut parent, value);
+        assert_eq!(stripped.compute_txid(), parent.compute_txid());
+        let pid = parent.compute_txid();
+        let child = spend_vout(OutPoint::new(pid, 0), value.to_sat() - 2_000);
+
+        let err = hub
+            .admit_from(&stripped, TxOrigin::Relay(Some(7)))
+            .expect_err(name);
+        assert!(matches!(err, AcceptError::Script(_)), "{name}: {err}");
+        assert!(!hub.try_recent_reject_txid(&pid), "{name}: txid rejected");
+
+        let err = hub
+            .admit_from(&child, TxOrigin::Relay(Some(8)))
+            .expect_err(name);
+        assert!(
+            matches!(&err, AcceptError::Orphaned { missing, .. } if missing.contains(&pid)),
+            "{name}: {err}"
+        );
+        hub.admit_from(&parent, TxOrigin::Relay(Some(8)))
+            .expect(name);
+        assert!(hub.contains(&pid), "{name}: signed parent");
+        assert!(hub.contains(&child.compute_txid()), "{name}: child");
+    }
+
+    let fund = spend_true(cbs[2], 1_000, ScriptBuf::from_bytes(vec![0x00]));
+    hub.admit(&fund).expect("legacy fund");
+    let bad = spend_vout(OutPoint::new(fund.compute_txid(), 0), 1_000_000);
+    let err = hub
+        .admit_from(&bad, TxOrigin::Relay(Some(7)))
+        .expect_err("legacy script fails");
+    assert!(matches!(err, AcceptError::Script(_)), "{err}");
+    let child = spend_vout(OutPoint::new(bad.compute_txid(), 0), 999_000);
+    let err = hub
+        .admit_from(&child, TxOrigin::Relay(Some(8)))
+        .expect_err("child of an invalid parent");
+    assert!(matches!(err, AcceptError::MissingPrevout(_)), "{err}");
+}
+
+/// Expiry of a tx takes every descendant with it, including a child whose
+/// admit runs at the same time. A read guard held over both makes their
+/// writes queue, and ids that are not in the pool lengthen the expired list
+/// so the admit reaches its commit while the expiry is still collecting.
+#[test]
+fn expiry_leaves_no_child_admitted_during_the_pass() {
+    let (_store, _mp_dir, _q, cbs, hub) = pad_relay_hub(12);
+    let mut roots: Vec<Txid> = (0..60_000u32)
+        .map(|i| {
+            let mut b = [0xa5u8; 32];
+            b[..4].copy_from_slice(&i.to_le_bytes());
+            Txid::from_byte_array(b)
+        })
+        .collect();
+    for cb in &cbs[..4] {
+        let parent = spend_true(*cb, 1_000, op_true_script());
+        let pid = parent.compute_txid();
+        let value = parent.output[0].value.to_sat();
+        let child = spend_vout(OutPoint::new(pid, 0), value - 1_000);
+        hub.admit(&parent).expect("parent");
+        roots.insert(0, pid);
+        std::thread::scope(|s| {
+            let queued = hub.lock_read();
+            s.spawn(|| hub.remove_expired_roots(&roots));
+            std::thread::sleep(Duration::from_millis(2));
+            s.spawn(|| hub.admit(&child));
+            std::thread::sleep(Duration::from_millis(250));
+            drop(queued);
+        });
+        roots.remove(0);
+        assert!(!hub.contains(&pid), "expired parent is gone");
+        assert!(
+            !hub.lock_read().graph.contains(&child.compute_txid()),
+            "a live child spends an expired parent"
+        );
+    }
 }
 
 fn assert_1p1c_cluster_anti_censorship(hub: &Arc<MempoolHub>, cb_cluster: Txid) {
