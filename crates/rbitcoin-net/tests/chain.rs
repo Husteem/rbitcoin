@@ -5405,7 +5405,8 @@ fn a_branch_beside_a_reconsidered_one_is_still_rejected_after_restart() {
     *cb = Amount::from_sat(cb.to_sat() + 1);
     seal_merkle(&mut bad);
     rbitcoin_consensus::grind_regtest_pow(&mut bad.header);
-    let kids = [2, 3].map(|dt| mine(bad.block_hash(), gen.time + dt, 2).header);
+    let bodies = [2, 3].map(|dt| mine(bad.block_hash(), gen.time + dt, 2));
+    let kids = bodies.each_ref().map(|b| b.header);
     for header in [&bad.header, &kids[0], &kids[1]] {
         hub.ensure_header(header).unwrap();
         hub.note_header_tip(header);
@@ -5413,7 +5414,10 @@ fn a_branch_beside_a_reconsidered_one_is_still_rejected_after_restart() {
     hub.accept_received_block(bad).expect_err("excess coinbase");
     let kids = kids.map(|h| h.block_hash());
     assert!(kids.iter().all(|h| hub.is_block_invalid(h)));
+    let [_, beside] = bodies;
+    hub.cache.stage_servable(beside);
     run_on_tip_accept(|| hub.reconsider_block_inner(kids[0])).unwrap();
+    assert!(!hub.cache.has_servable(&kids[1]), "no peer gets it");
     drop(hub);
     let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).unwrap();
     let hub = rbitcoin_net::testutil::regtest_hub(q);

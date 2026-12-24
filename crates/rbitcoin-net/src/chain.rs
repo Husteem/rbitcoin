@@ -4166,8 +4166,8 @@ impl ChainHub {
     /// clears `ancestors`, mark the side branches that leave them elsewhere.
     /// A mark that stands in for a failure kept across restart is kept too.
     /// Only tracked branches: one that is in none of the fork tips, header
-    /// tips and held bodies is not found, and only a new block on it could
-    /// bring it back.
+    /// tips and held bodies, and is not the `preciousblock` one, is not
+    /// found. Only a new block on it could bring it back.
     fn mark_branches_beside(&self, hash: BlockHash, ancestors: &HashSet<BlockHash>) {
         // The ancestors from `hash` down to the deepest marked one. A branch
         // that leaves the others is not invalid.
@@ -4182,6 +4182,9 @@ impl ChainHub {
             walk = prev;
         }
         invalid.truncate(marked);
+        if invalid.is_empty() {
+            return;
+        }
         // From here on up the block is under a failure kept across restart.
         let kept = {
             let failed = self.invalidated.failed.read().unwrap();
@@ -4206,6 +4209,7 @@ impl ChainHub {
                 };
                 if let Some(&kept) = invalid.get(&parent) {
                     beside.push(child);
+                    self.cache.drop_servable(&child);
                     if kept {
                         self.invalidated.keep_failed(child);
                     }
