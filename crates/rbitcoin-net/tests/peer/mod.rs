@@ -15773,6 +15773,44 @@ async fn operator_takeover_drops_the_old_sessions_queued_ask() {
     let _ = std::fs::remove_dir_all(dir.path());
 }
 
+/// With another session's newer request queued, catch-up on the old session
+/// drops its ask instead of requeuing it over the newer session.
+#[tokio::test]
+async fn catch_up_does_not_requeue_over_a_newer_peer_request() {
+    let (dir, hub) =
+        rbitcoin_net::chain::tiny_regtest_hub_labeled("getblockfrompeer-catch-up-newer");
+    hub.ensure_genesis().unwrap();
+    let hash = BlockHash::from_byte_array([0x99; 32]);
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (a, a_tx, mut a_rx) = fetch_session(&peers, 18536);
+    let (b, b_tx, _b_rx) = fetch_session(&peers, 18537);
+    let mut a_follow = PeerFollowState::new();
+    let mut b_follow = PeerFollowState::new();
+    peers.fetch_block_from(a.id, hash).unwrap();
+    heartbeat_once(&hub, &a_tx, &mut a_follow, &a).await;
+    assert!(a.block_download_owns(&hash));
+    let _ = sent(&mut a_rx);
+
+    let lease = hub.begin_catch_up_dial();
+    hub.catch_up_takes_chain(&lease);
+    peers.fetch_block_from(b.id, hash).unwrap();
+    on_cmpct_need_getdata(&hub, &a_tx, &mut a_follow, Some(a.as_ref()), hash).unwrap();
+    assert!(
+        a.queued_block_fetches().is_empty(),
+        "the old session does not requeue over B's newer ask"
+    );
+    assert_eq!(b.queued_block_fetches(), vec![hash]);
+    assert!(!a_follow.requested_blocks.contains(&hash));
+    drop(lease);
+    heartbeat_once(&hub, &b_tx, &mut b_follow, &b).await;
+    assert!(b_follow.requested_blocks.contains(&hash));
+    assert!(b.block_download_owns(&hash));
+    assert!(!a.block_download_owns(&hash));
+    assert!(a.queued_block_fetches().is_empty());
+    let _ = sent(&mut a_rx);
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
 /// Concurrent requests for one hash serialize their takeovers, so one
 /// surviving queue remains instead of both cancelling each other.
 #[test]

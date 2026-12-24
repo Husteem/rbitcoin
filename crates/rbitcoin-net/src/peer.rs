@@ -880,7 +880,7 @@ pub struct RequestedBlocks {
     operator: HashSet<BlockHash>,
     /// Asked only by a compact block's full-block fallback
     /// ([`Self::ask_fallback`]): a `notfound` settles it, as it does an
-    /// operator ask. Another ask for the hash takes it over.
+    /// operator ask. A retry keeps it; an operator ask takes it over.
     fallback: HashSet<BlockHash>,
     /// Full-block `getdata`s per hash this session's peer has not answered
     /// yet, header-path and operator alike. Not cleared by

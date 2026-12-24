@@ -1691,9 +1691,26 @@ impl LivePeer {
 
     /// Requeue an ask this session still owns before catch-up took the
     /// chain. A hash another session moved off this session is dropped, not
-    /// reclaimed; the check and push are ordered with a takeover by the same
-    /// lock.
+    /// reclaimed, and so is a hash another live session already has queued
+    /// or in flight: that ask is newer, and this old ask must not pull it
+    /// back after catch-up. The check and push are ordered with a takeover
+    /// by the shared call lock and this session's state lock.
     pub fn requeue_block_fetch(&self, hash: BlockHash) -> bool {
+        let Some(hub) = self.peer_hub() else {
+            let mut state = self.block_fetch_state();
+            if state.moved.contains(&hash) {
+                return false;
+            }
+            return self.push_block_fetch(&mut state, hash);
+        };
+        let _serial = hub.fetch_block_calls_guard();
+        if hub
+            .live_peers()
+            .iter()
+            .any(|p| p.id != self.id && p.block_fetch_pending(&hash))
+        {
+            return false;
+        }
         let mut state = self.block_fetch_state();
         if state.moved.contains(&hash) {
             return false;
@@ -2513,9 +2530,10 @@ pub struct PeerHub {
     /// other's ask.
     operator_fetch: Mutex<()>,
     /// Serializes queuing a `getblockfrompeer` ask with removing older queued
-    /// asks on other sessions, so two concurrent RPCs for one hash cannot
-    /// cancel each other. Separate from `operator_fetch` because the restore
-    /// RPC holds `seqsigwit_restores` across this call and the heartbeat takes
+    /// asks on other sessions and catch-up requeues, so two concurrent calls
+    /// for one hash cannot cancel each other or resurrect an old ask over a
+    /// newer one. Separate from `operator_fetch` because the restore RPC holds
+    /// `seqsigwit_restores` across this call and the heartbeat takes
     /// `operator_fetch` before `seqsigwit_restores`.
     block_fetch_calls: Mutex<()>,
     /// Addresses we advertise (`getnetworkinfo.localaddresses`).
@@ -4693,6 +4711,13 @@ impl PeerHub {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Serializes queuing and catch-up requeueing of `getblockfrompeer` asks.
+    pub(crate) fn fetch_block_calls_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.block_fetch_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn live_peers(&self) -> Vec<Arc<LivePeer>> {
         let g = self.live.read().unwrap_or_else(|e| e.into_inner());
         g.values().cloned().collect()
@@ -5662,10 +5687,7 @@ impl PeerHub {
     /// the ask joins that session's blocks in flight and the body takes the
     /// normal receive path. The caller checks the header and the body.
     pub fn fetch_block_from(&self, id: u64, hash: BlockHash) -> Result<(), FetchBlockError> {
-        let _serial = self
-            .block_fetch_calls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _serial = self.fetch_block_calls_guard();
         let p = self.fetch_peer(id)?;
         if !p.queue_block_fetch(hash) {
             return Err(FetchBlockError::QueueFull);
