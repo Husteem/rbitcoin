@@ -3488,34 +3488,42 @@ fn creates_between_the_two_scans_are_left_to_the_tail() {
         assert_eq!(got, want, "creates through {}", mat.max_fk);
     }
 
-    // An older version stopped part way through packing, after a second scan
-    // that ran past the first. Its rows can sit in the wrong script's slot.
-    let (dir, s) = sh_store();
-    put_shard_creates(&s, 1, n_shards);
-    let (_sh_dir, table, udir) = sh4_unsorted(&dir);
-    collect_unsorted_covering_txs(&s.txs, &table, &udir, n_shards, 1, false, None).unwrap();
-    seal_mphf_from_keys(&table, &udir, n_shards, None).unwrap();
-    let keys = std::fs::read(udir.join("DONE.keys")).unwrap();
-    std::fs::remove_file(udir.join("DONE.keys")).unwrap();
-    put_shard_creates(&s, 2, n_shards);
-    rbitcoin_store::scripthash_materialize::collect_posts_covering(
-        &s.txs, &table, &udir, 1, false, None,
-    )
-    .unwrap();
-    std::fs::write(udir.join("DONE.keys"), keys).unwrap();
-    pack_one_extract_shard(&table, &udir, 0).unwrap();
-    let keys =
-        collect_unsorted_covering_txs(&s.txs, &table, &udir, n_shards, 1, true, None).unwrap();
-    assert_eq!(keys.last_fk, 8, "the build starts over");
-    rbitcoin_store::scripthash_materialize::materialize_sh_from_unsorted_from_txs(
-        &table, &s.txs, &udir, 1, 1, None,
-    )
-    .unwrap();
-    for shard in 0..n_shards {
-        let got = table.entries(&script_hash(&script(shard))).unwrap();
-        let got: Vec<u64> = got.iter().map(|e| e.0 .0).collect();
-        let first = shard as u64 + 1;
-        assert_eq!(got, vec![first, first + 4], "shard {shard}");
+    // An older version stopped after a second scan that ran past the first.
+    // Its rows can sit in the wrong script's slot, in a packed shard too.
+    for packed in [false, true] {
+        let (dir, s) = sh_store();
+        put_shard_creates(&s, 1, n_shards);
+        let (_sh_dir, table, udir) = sh4_unsorted(&dir);
+        collect_unsorted_covering_txs(&s.txs, &table, &udir, n_shards, 1, false, None).unwrap();
+        seal_mphf_from_keys(&table, &udir, n_shards, None).unwrap();
+        let keys = std::fs::read(udir.join("DONE.keys")).unwrap();
+        std::fs::remove_file(udir.join("DONE.keys")).unwrap();
+        put_shard_creates(&s, 2, n_shards);
+        rbitcoin_store::scripthash_materialize::collect_posts_covering(
+            &s.txs, &table, &udir, 1, false, None,
+        )
+        .unwrap();
+        std::fs::write(udir.join("DONE.keys"), keys).unwrap();
+        if packed {
+            pack_one_extract_shard(&table, &udir, 0).unwrap();
+        }
+        let keys = collect_unsorted_covering_txs(&s.txs, &table, &udir, n_shards, 1, packed, None)
+            .unwrap();
+        assert_eq!(keys.last_fk, 8, "packed {packed}: every create is scanned");
+        rbitcoin_store::scripthash_materialize::materialize_sh_from_unsorted_from_txs(
+            &table, &s.txs, &udir, 1, 1, None,
+        )
+        .unwrap();
+        for shard in 0..n_shards {
+            let got = table.entries(&script_hash(&script(shard))).unwrap();
+            let got: Vec<u64> = got.iter().map(|e| e.0 .0).collect();
+            let first = shard as u64 + 1;
+            assert_eq!(
+                got,
+                vec![first, first + 4],
+                "packed {packed}, shard {shard}"
+            );
+        }
     }
 }
 

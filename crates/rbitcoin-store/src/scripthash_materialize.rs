@@ -1532,6 +1532,8 @@ pub fn collect_unsorted_covering_class_a(
 /// Drop a part-built index whose second scan ran past its first, which an
 /// older version could leave. Its rows can sit in another script's slot, so
 /// neither its postings nor a shard packed from them can be kept.
+/// With no shard packed there is nothing to drop: pass 1 merges its key files
+/// before it writes `DONE.keys`, so the plan is a full scan from the start.
 fn discard_overrun_build(
     table: &ScriptHashTable,
     dir: &Path,
