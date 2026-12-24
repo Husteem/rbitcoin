@@ -100,7 +100,7 @@ pub async fn dispatch_tip_connect(
 pub use rest::{dispatch_rest, RestReply};
 thread_local! {
     static HTTP_WAIT_SATISFIED: Cell<bool> = const { Cell::new(false) };
-    static HTTP_WAIT_SNAP: RefCell<Option<(String, u32)>> = const { RefCell::new(None) };
+    static HTTP_WAIT_SNAP: RefCell<Option<TipRead>> = const { RefCell::new(None) };
     static SCAN_CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 
@@ -155,33 +155,17 @@ impl RpcWake {
     }
 }
 
-/// Blocking long-poll on this thread. HTTP waits on the server runtime
-/// instead; calling this from a worker that already owns a runtime panics.
-pub fn block_on_rpc_wait(ctx: &RpcContext, timeout_ms: u64, ready: impl Fn() -> bool) {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .expect("rpc wait runtime");
-    rt.block_on(async {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-        let mut wake = RpcWake::arm(ctx);
-        loop {
-            if ctx.stop.load(Ordering::SeqCst) || tokio::time::Instant::now() >= deadline || ready()
-            {
-                return;
-            }
-            wake.next(deadline).await;
-        }
-    });
-}
+/// The tip read that ended a wait: the display hash and height, or that
+/// read's error.
+pub type TipRead = Result<(String, u32), Value>;
 
-/// Tip observed when this call's wait ended. Later calls in the batch must
-/// not replace it.
-pub fn set_http_wait_snap(v: Option<(String, u32)>) {
+/// Tip read when this call's wait ended. Later calls in the batch must not
+/// replace it.
+pub fn set_http_wait_snap(v: Option<TipRead>) {
     HTTP_WAIT_SNAP.with(|c| *c.borrow_mut() = v);
 }
 
-pub fn take_http_wait_snap() -> Option<(String, u32)> {
+pub fn take_http_wait_snap() -> Option<TipRead> {
     HTTP_WAIT_SNAP.with(|c| c.borrow_mut().take())
 }
 
@@ -720,7 +704,8 @@ impl From<&Vec<Value>> for RpcParams {
 
 /// Dispatch one method. Returns `Ok(result)` or `Err(error_object)`.
 /// A [`request_task_method`] is not here: it runs through
-/// [`dispatch_tip_connect`], and this answers it as an unknown method.
+/// [`dispatch_tip_connect`], and this answers it as an unknown method. A
+/// `waitfor*` call answers here only after the HTTP server ran its wait.
 pub fn dispatch(
     ctx: &RpcContext,
     method: &str,
@@ -862,9 +847,9 @@ pub fn dispatch_inner(ctx: &RpcContext, method: &str, params: RpcParams) -> Resu
         "getindexinfo" => getindexinfo(ctx, &params),
         "getchaintips" => getchaintips(ctx, &params),
         "getdeploymentinfo" => getdeploymentinfo(ctx, &params),
-        "waitforblock" => waitforblock(ctx, &params),
-        "waitforblockheight" => waitforblockheight(ctx, &params),
-        "waitfornewblock" => waitfornewblock(ctx, &params),
+        "waitforblock" => waitforblock(&params),
+        "waitforblockheight" => waitforblockheight(&params),
+        "waitfornewblock" => waitfornewblock(&params),
         "getblocktemplate" => getblocktemplate(ctx, &params),
         "getmininginfo" => {
             params.reject_unknown(&[])?;

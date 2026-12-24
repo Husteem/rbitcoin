@@ -164,7 +164,7 @@ pub(crate) fn received_tip_error(e: rbitcoin_net::NetError) -> Value {
 /// recovery must not look like genesis or fall back to a separate store read.
 fn received_tip(ctx: &RpcContext) -> Result<Option<(String, u32)>, Value> {
     let snap = if super::http_wait_satisfied() {
-        super::take_http_wait_snap()
+        super::take_http_wait_snap().transpose()?
     } else {
         ctx.chain
             .wait_received_tip_for_rpc(RECEIVED_TIP_TIMEOUT)
@@ -2184,20 +2184,18 @@ fn bip9_row(
     Ok(Some(row))
 }
 
-pub fn waitforblock(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
+pub fn waitforblock(params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["blockhash", "timeout"])?;
-    let want = params.req_str(0, "blockhash")?.to_string();
-    let timeout_ms = wait_timeout_ms(params, 1, "timeout")?;
-    wait_for_tip(ctx, timeout_ms, |hash, _height| hash == want)
+    params.req_str(0, "blockhash")?;
+    wait_timeout_ms(params, 1, "timeout")?;
+    http_waited_tip()
 }
 
-pub fn waitforblockheight(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
+pub fn waitforblockheight(params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["height", "timeout"])?;
-    let want = params.req_core_int(0, "height")?;
-    let timeout_ms = wait_timeout_ms(params, 1, "timeout")?;
-    wait_for_tip(ctx, timeout_ms, |_hash, height| {
-        height_reached(height, want)
-    })
+    params.req_core_int::<i32>(0, "height")?;
+    wait_timeout_ms(params, 1, "timeout")?;
+    http_waited_tip()
 }
 
 /// Core's `waitforblockheight` loop: a tip at or above `want`, so a
@@ -2206,14 +2204,11 @@ pub(crate) fn height_reached(tip: u32, want: i32) -> bool {
     i64::from(tip) >= i64::from(want)
 }
 
-pub fn waitfornewblock(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
+pub fn waitfornewblock(params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["timeout", "current_tip"])?;
-    let timeout_ms = wait_timeout_ms(params, 0, "timeout")?;
-    let start_hash = match current_tip_baseline(params, 1)? {
-        Some(hash) => hash,
-        None => tip_hash_height(ctx)?.0,
-    };
-    wait_for_tip(ctx, timeout_ms, |hash, _height| hash != start_hash)
+    wait_timeout_ms(params, 0, "timeout")?;
+    current_tip_baseline(params, 1)?;
+    http_waited_tip()
 }
 
 /// Core `current_tip`: the block the caller last saw, so a block that arrived
@@ -2229,33 +2224,17 @@ pub(crate) fn current_tip_baseline(
     }
 }
 
-/// `feature_shutdown.py`: stop must wake waiters so in-flight wait RPCs
-/// return the current tip instead of hanging until the connection drops.
-pub fn wait_for_tip(
-    ctx: &RpcContext,
-    timeout_ms: u64,
-    pred: impl Fn(&str, u32) -> bool,
-) -> Result<Value, Value> {
-    if super::http_wait_satisfied() {
-        let (hash, height) = match super::take_http_wait_snap() {
-            Some(snap) => snap,
-            None => tip_hash_height(ctx)?,
-        };
-        return Ok(json!({ "hash": hash, "height": height }));
+/// The tip read that ended the HTTP long-poll's wait, or that read's error.
+/// That wait is the only tip wait and the only tip read. Without it a
+/// `waitfor*` method is unknown, the way [`dispatch`] answers a
+/// [`request_task_method`].
+fn http_waited_tip() -> Result<Value, Value> {
+    if !super::http_wait_satisfied() {
+        return Err(rpc_error(ERR_METHOD_NOT_FOUND, "Method not found"));
     }
-    // Keep the error from the poll that failed. A later read must not replace it.
-    let failed = std::cell::RefCell::new(None);
-    super::block_on_rpc_wait(ctx, timeout_ms, || match tip_hash_height(ctx) {
-        Ok((hash, height)) => ctx.stop.load(Ordering::SeqCst) || pred(&hash, height),
-        Err(err) => {
-            *failed.borrow_mut() = Some(err);
-            true
-        }
-    });
-    if let Some(err) = failed.into_inner() {
-        return Err(err);
-    }
-    let (hash, height) = tip_hash_height(ctx)?;
+    let read =
+        super::take_http_wait_snap().ok_or_else(|| rpc_error(ERR_MISC, "tip unavailable"))?;
+    let (hash, height) = read?;
     Ok(json!({ "hash": hash, "height": height }))
 }
 

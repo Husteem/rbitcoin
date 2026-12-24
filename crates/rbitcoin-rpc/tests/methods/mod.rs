@@ -120,13 +120,47 @@ fn open_ctx(dir: &TempDir) -> RpcContext {
 }
 
 /// The server's split (`exec_one_async`): a request-task method runs
-/// `dispatch_tip_connect` on a runtime, every other method runs `dispatch`.
+/// `dispatch_tip_connect` on a runtime, a tip wait runs in `rpc_post`, and
+/// every other method runs `dispatch`.
 fn dispatch(ctx: &RpcContext, method: &str, params: impl Into<RpcParams>) -> Result<Value, Value> {
+    if matches!(
+        method,
+        "waitforblock" | "waitforblockheight" | "waitfornewblock"
+    ) {
+        return http_tip_wait(ctx, method, params.into());
+    }
     if !request_task_method(method) {
         return rbitcoin_rpc::methods::dispatch(ctx, method, params);
     }
     let ctx = Arc::new(ctx_shared(ctx));
     request_task_runtime().block_on(dispatch_tip_connect(&ctx, method, params.into()))
+}
+
+fn http_tip_wait(ctx: &RpcContext, method: &str, params: RpcParams) -> Result<Value, Value> {
+    let params = match params.named {
+        None => Value::Array(params.pos),
+        Some(mut named) => {
+            named.insert("args".into(), Value::Array(params.pos));
+            Value::Object(named)
+        }
+    };
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    let state = crate::server::gbt_app(Arc::new(ctx_shared(ctx)));
+    let mut reply: Value = request_task_runtime().block_on(async {
+        let response = rbitcoin_rpc::server::rpc_post(
+            axum::extract::State(state),
+            axum::extract::Request::new(axum::body::Body::from(body.to_string())),
+        )
+        .await;
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        serde_json::from_slice(&bytes).expect("json-rpc reply")
+    });
+    match reply["error"].take() {
+        Value::Null => Ok(reply["result"].take()),
+        err => Err(err),
+    }
 }
 
 fn request_task_runtime() -> &'static tokio::runtime::Runtime {
@@ -2627,6 +2661,110 @@ fn inactive_header_mediantime_is_branch_median() {
     let h2 = rpc_ok(&ctx, "getblockheader", vec![hashes[1].clone()]);
     assert_eq!(h2["confirmations"], json!(-1), "{h2}");
     assert_eq!(h2["mediantime"], json!(1_700_000_000u64), "{h2}");
+}
+
+/// A tip wait answers with the read that ended it. A tip that moves after
+/// that read, while the call waits for its next store permit, is not the
+/// answer.
+#[test]
+fn tip_wait_answers_with_the_read_that_ended_it() {
+    // 1. The read finds no tip. Genesis lands next.
+    {
+        let (ctx, _dir) = ctx_empty();
+        let reply =
+            http_wait_moved_after_read(ctx, "waitforblockheight", json!([1, 60_000]), |ctx| {
+                ctx.chain.ensure_genesis().unwrap();
+            });
+        assert!(rpc_message(&reply["error"]).contains("no tip"), "{reply}");
+    }
+
+    // 2. The read sees the target height. The tip is invalidated next.
+    {
+        let (ctx, _dir, hub) = ctx_regtest_hub();
+        rpc_ok(&ctx, "generate", vec![json!(2)]);
+        let tip = hub.tip_hash().expect("hash");
+        let reply =
+            http_wait_moved_after_read(ctx, "waitforblockheight", json!([2, 60_000]), move |_| {
+                request_task_runtime()
+                    .block_on(hub.invalidate_block_async(tip))
+                    .expect("invalidate tip");
+            });
+        assert_eq!(reply["result"]["height"], 2, "{reply}");
+        assert_eq!(reply["result"]["hash"], json!(tip.to_string()), "{reply}");
+    }
+
+    // 3. `waitfornewblock` finds no starting tip. Genesis lands next.
+    {
+        let (ctx, _dir) = ctx_empty();
+        let reply = http_wait_moved_after_read(ctx, "waitfornewblock", json!([60_000]), |ctx| {
+            ctx.chain.ensure_genesis().unwrap();
+        });
+        assert!(rpc_message(&reply["error"]).contains("no tip"), "{reply}");
+    }
+}
+
+/// Posts `method` with the store budget held, lets its first tip read
+/// through, runs `act` while the call waits for its next store permit, and
+/// returns the JSON-RPC reply.
+fn http_wait_moved_after_read(
+    ctx: RpcContext,
+    method: &str,
+    params: Value,
+    act: impl FnOnce(&RpcContext) + Send + 'static,
+) -> Value {
+    use rbitcoin_query::ApiSurface;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let ctx = Arc::new(ctx);
+        ctx.query.set_api_read_budget(1);
+        let budget = ctx.query.api_read_budget();
+        let mut hold = budget.acquire(ApiSurface::Rpc).await;
+        let state = crate::server::gbt_app(Arc::clone(&ctx));
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let waiter = tokio::spawn(rbitcoin_rpc::server::rpc_post(
+            axum::extract::State(state),
+            axum::extract::Request::new(axum::body::Body::from(body.to_string())),
+        ));
+        let waiting = |n: usize| {
+            let budget = Arc::clone(&budget);
+            async move {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while budget.waiting(ApiSurface::Rpc) < n {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("the call waits on the store budget");
+            }
+        };
+        waiting(1).await;
+        // Queue behind the read before releasing it, so the permit comes back
+        // here before the call can take it again for dispatch.
+        let next = tokio::spawn({
+            let budget = Arc::clone(&budget);
+            async move { budget.acquire(ApiSurface::Rpc).await }
+        });
+        waiting(2).await;
+        drop(hold);
+        hold = next.await.unwrap();
+        waiting(1).await;
+        // `act` blocks on the tip-accept lane, which refuses a tokio thread.
+        let act_ctx = Arc::clone(&ctx);
+        std::thread::spawn(move || act(&act_ctx)).join().unwrap();
+        drop(hold);
+        let response = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("the wait answered")
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    })
 }
 
 /// Tip waits: missing tip fails immediately without sleeping, `invalidateblock`

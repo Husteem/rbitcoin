@@ -4290,6 +4290,161 @@ async fn http_wait_active_command_and_stop_flag() {
     }
 }
 
+/// The HTTP server owns the tip wait. `dispatch` without that wait must not
+/// read the store tip itself: mid-reorg that read is the fork point.
+#[test]
+fn tip_wait_outside_the_http_server_is_not_a_method() {
+    let (ctx, _dir) = http_wait_ctx();
+    ctx.chain
+        .mine(1, bitcoin::ScriptBuf::from_bytes(vec![0x51]), vec![])
+        .unwrap();
+    let reorg = rbitcoin_net::tip_accept::default_lane().enter_job();
+    ctx.chain.disconnect_to(0).unwrap();
+    let missing = "00".repeat(32);
+    let answers: Vec<_> = [
+        ("waitfornewblock", serde_json::json!([0])),
+        ("waitforblock", serde_json::json!([missing, 0])),
+        ("waitforblockheight", serde_json::json!([5, 0])),
+    ]
+    .into_iter()
+    .map(|(method, params)| {
+        let params = rbitcoin_rpc::methods::RpcParams::from_json(&params).unwrap();
+        (
+            method,
+            rbitcoin_rpc::methods::dispatch(&ctx, method, params),
+        )
+    })
+    .collect();
+    drop(reorg);
+    for (method, answer) in answers {
+        let err = answer.expect_err(method);
+        assert_eq!(
+            err["code"],
+            rbitcoin_rpc::methods::ERR_METHOD_NOT_FOUND,
+            "{method}: {err}"
+        );
+    }
+}
+
+/// The HTTP server owns the longpoll wait. `dispatch` answers a current
+/// `longpollid` with the template now instead of parking a blocking thread.
+#[test]
+fn gbt_longpoll_outside_the_http_server_does_not_wait() {
+    use rbitcoin_rpc::methods::{dispatch, RpcParams};
+    let (ctx, _dir) = http_wait_ctx();
+    let request = |longpollid: Option<serde_json::Value>| {
+        let mut req = serde_json::json!({ "rules": ["segwit"] });
+        if let Some(id) = longpollid {
+            req["longpollid"] = id;
+        }
+        RpcParams::positional(vec![req])
+    };
+    let current = dispatch(&ctx, "getblocktemplate", request(None)).unwrap()["longpollid"].clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = {
+        let ctx = Arc::clone(&ctx);
+        let params = request(Some(current.clone()));
+        std::thread::spawn(move || tx.send(dispatch(&ctx, "getblocktemplate", params)))
+    };
+    let answer = rx.recv_timeout(Duration::from_secs(2));
+    ctx.stop.store(true, Ordering::SeqCst);
+    waiter.join().unwrap().ok();
+    let template = answer
+        .expect("dispatch parked on a current longpollid")
+        .unwrap();
+    assert_eq!(template["longpollid"], current);
+}
+
+/// A mainnet longpoll that fails the peer check before its wait answers with
+/// that error. A peer that connects while the call waits for a work slot
+/// must not turn the reply into a template the client already has. The
+/// refusal still writes its `--api-log` line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gbt_longpoll_answers_the_check_its_wait_failed() {
+    use bitcoin::p2p::address::Address;
+    use bitcoin::p2p::message_network::VersionMessage;
+    use bitcoin::p2p::ServiceFlags;
+    use rbitcoin_query::ApiSurface;
+
+    let (ctx, dir) = http_wait_ctx_on(Network::Mainnet);
+    let api_log = dir.join("api.jsonl");
+    rbitcoin_log::init_api_log(&api_log).unwrap();
+    ctx.chain
+        .mine(1, bitcoin::ScriptBuf::from_bytes(vec![0x51]), vec![])
+        .unwrap();
+    assert!(
+        !ctx.chain.in_ibd(),
+        "a fresh tip leaves only the peer check"
+    );
+    ctx.query.set_api_read_budget(1);
+    let budget = ctx.query.api_read_budget();
+    let store = budget.acquire(ApiSurface::Rpc).await;
+    let mut state = gbt_app(Arc::clone(&ctx));
+    state.work_queue = Arc::new(Semaphore::new(1));
+    let work = Arc::clone(&state.work_queue);
+    let longpollid = format!("{}4242", "ab".repeat(32));
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getblocktemplate",
+        "params": [{ "rules": ["segwit"], "longpollid": longpollid }],
+    });
+    let waiter = tokio::spawn(rpc_post(
+        State(state),
+        axum::extract::Request::new(Body::from(body.to_string())),
+    ));
+    // The prep's check waits on the store budget with the work slot dropped.
+    wait_for_store_budget(&ctx).await;
+    let slot = work.try_acquire_owned().expect("the prep dropped its slot");
+    drop(store);
+    timeout(Duration::from_secs(2), async {
+        while budget.waiting(ApiSurface::Rpc) > 0 || budget.held(ApiSurface::Rpc) > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the prep ran its check");
+    let addr: SocketAddr = "10.0.0.1:8333".parse().unwrap();
+    let _peer = ctx.peers.register(
+        addr,
+        addr,
+        &VersionMessage {
+            version: 70016,
+            services: ServiceFlags::NETWORK,
+            timestamp: 0,
+            receiver: Address::new(&addr, ServiceFlags::NONE),
+            sender: Address::new(&addr, ServiceFlags::NONE),
+            nonce: 1,
+            user_agent: "/rbitcoin:test/".into(),
+            start_height: 0,
+            relay: true,
+        },
+        false,
+        rbitcoin_net::PeerConnType::OutboundFullRelay,
+    );
+    drop(slot);
+    let response = timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("the longpoll answered")
+        .unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        reply["error"]["code"],
+        rbitcoin_rpc::methods::ERR_CLIENT_NOT_CONNECTED,
+        "{reply}"
+    );
+    rbitcoin_log::close_api_log();
+    let logged = std::fs::read_to_string(&api_log).unwrap();
+    assert!(
+        logged.lines().any(|line| line.contains(&longpollid)
+            && line.contains("\"err\":\"Bitcoin Core is not connected!\"")),
+        "no api log line for the refused longpoll: {logged}"
+    );
+}
+
 /// `mining_getblocktemplate_longpoll.py` sees the request line while the
 /// longpoll waits (and only once), and plain `getblocktemplate` logs it once
 /// while other methods do not.
