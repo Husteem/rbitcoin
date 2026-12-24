@@ -14502,7 +14502,8 @@ async fn operator_block_fetch_waits_out_catch_up() {
     let mut follow = PeerFollowState::new();
 
     peers.fetch_block_from(peer.id, hash).unwrap();
-    let lease = hub.begin_catch_up();
+    let lease = hub.begin_catch_up_dial();
+    hub.catch_up_takes_chain(&lease);
     heartbeat_once(&hub, &out_tx, &mut follow, &peer).await;
     assert!(!asked_witness(&sent(&mut out_rx), hash));
     assert!(!follow.requested_blocks.contains(&hash));
@@ -14666,7 +14667,8 @@ async fn send_block_getdata_reports_nothing_sent_during_catch_up() {
     let hash = BlockHash::from_byte_array([0x7f; 32]);
     let (out_tx, mut out_rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
-    let lease = hub.begin_catch_up();
+    let lease = hub.begin_catch_up_dial();
+    hub.catch_up_takes_chain(&lease);
     let sent = send_block_getdata(
         &hub,
         &out_tx,
