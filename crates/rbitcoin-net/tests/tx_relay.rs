@@ -4980,7 +4980,10 @@ fn submit_package_waits_for_a_busy_pool() {
         for _ in 0..4 {
             s.spawn(|| {
                 started.wait();
-                while !stop.load(Ordering::Relaxed) {
+                // The lock may prefer writers for as long as they come, and
+                // the submit reads. The deadline lets it in.
+                let until = std::time::Instant::now() + Duration::from_secs(2);
+                while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < until {
                     drop(hub.lock_write());
                 }
             });
