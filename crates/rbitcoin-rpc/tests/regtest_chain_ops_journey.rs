@@ -925,6 +925,7 @@ fn rpc_regtest_mature_chain_ops() {
     chain_ops_maxfeerate(&ctx, &mut cbs);
     chain_ops_invalidate_and_precious(&ctx, &hub, &mut cbs, &p2wpkh);
     chain_ops_reconsider_most_work(&ctx, &hub, &p2wpkh);
+    chain_ops_reconsider_only_its_branch(&ctx, &hub, &p2wpkh);
     chain_ops_held_height_and_work(&ctx, &hub, &p2wpkh);
     // These two mine blocks. Run before `chain_ops_proposal_spends`, they push
     // it past the height-150 halving, and `proposal_on_tip` copies the tip's
@@ -4310,6 +4311,71 @@ fn chain_ops_invalidate_and_precious(
     assert_eq!(best_hash(ctx), tip, "precious of less work must not activate");
 }
 
+/// Operator calls and mining on named branches.
+struct BranchOps<'a> {
+    ctx: &'a RpcContext,
+    p2wpkh: &'a ScriptBuf,
+}
+
+impl BranchOps<'_> {
+    fn best(&self) -> BlockHash {
+        best_hash(self.ctx).as_str().unwrap().parse().unwrap()
+    }
+
+    fn call(&self, method: &str, hash: BlockHash) {
+        dispatch(self.ctx, method, vec![json!(hash.to_string())]).unwrap();
+    }
+
+    fn generate(&self, n: u32) -> Vec<BlockHash> {
+        let mined = rpc_ok(self.ctx, "generate", vec![json!(n)]);
+        let mined = mined.as_array().unwrap();
+        mined.iter().map(|h| h.as_str().unwrap().parse().unwrap()).collect()
+    }
+
+    /// `n` submitted blocks on `prev`.
+    fn side(&self, mut prev: BlockHash, n: u32) -> Vec<BlockHash> {
+        let parent = rpc_ok(self.ctx, "getblockheader", vec![json!(prev.to_string())]);
+        let mut time = parent["time"].as_u64().unwrap() as u32;
+        let mut height = parent["height"].as_u64().unwrap() as u32;
+        let mut out = Vec::new();
+        for _ in 0..n {
+            time += 900;
+            height += 1;
+            let spk = self.p2wpkh.clone();
+            let block = rbitcoin_consensus::mine_regtest_paying(prev, time, height, spk, vec![]);
+            rpc_ok(self.ctx, "submitblock", vec![json!(block_hex(&block))]);
+            prev = block.block_hash();
+            out.push(prev);
+        }
+        out
+    }
+
+    fn status(&self, hash: BlockHash) -> Option<String> {
+        let tips = rpc_ok0(self.ctx, "getchaintips");
+        let tips = tips.as_array().unwrap();
+        tips.iter()
+            .find(|t| t["hash"] == json!(hash.to_string()))
+            .map(|t| t["status"].as_str().unwrap().to_owned())
+    }
+
+    /// A child of `prev` whose coinbase claims one sat too much.
+    fn overpaying_child(&self, prev: BlockHash) -> bitcoin::Block {
+        let top = rpc_ok(self.ctx, "getblockheader", vec![json!(prev.to_string())]);
+        let mut bad = rbitcoin_consensus::mine_regtest_paying(
+            prev,
+            top["time"].as_u64().unwrap() as u32 + 1,
+            top["height"].as_u64().unwrap() as u32 + 1,
+            self.p2wpkh.clone(),
+            vec![],
+        );
+        let value = &mut bad.txdata[0].output[0].value;
+        *value = bitcoin::Amount::from_sat(value.to_sat() + 1);
+        seal_merkle(&mut bad);
+        rbitcoin_consensus::grind_regtest_pow(&mut bad.header);
+        bad
+    }
+}
+
 /// Core `reconsiderblock`: clear the marks, then activate the most-work
 /// chain. Restored paths join into one branch, and a restored block that
 /// loses stays a fork the next `invalidateblock` can return to.
@@ -4318,38 +4384,12 @@ fn chain_ops_reconsider_most_work(
     hub: &rbitcoin_net::ChainHub,
     p2wpkh: &ScriptBuf,
 ) {
-    let best = || best_hash(ctx).as_str().unwrap().parse::<BlockHash>().unwrap();
-    let call = |method: &str, hash: BlockHash| {
-        dispatch(ctx, method, vec![json!(hash.to_string())]).unwrap();
-    };
-    let generate = |n: u32| -> Vec<BlockHash> {
-        let mined = rpc_ok(ctx, "generate", vec![json!(n)]);
-        let mined = mined.as_array().unwrap();
-        mined.iter().map(|h| h.as_str().unwrap().parse().unwrap()).collect()
-    };
-    let side = |mut prev: BlockHash, n: u32| -> Vec<BlockHash> {
-        let parent = rpc_ok(ctx, "getblockheader", vec![json!(prev.to_string())]);
-        let mut time = parent["time"].as_u64().unwrap() as u32;
-        let mut height = parent["height"].as_u64().unwrap() as u32;
-        let mut out = Vec::new();
-        for _ in 0..n {
-            time += 900;
-            height += 1;
-            let block =
-                rbitcoin_consensus::mine_regtest_paying(prev, time, height, p2wpkh.clone(), vec![]);
-            rpc_ok(ctx, "submitblock", vec![json!(block_hex(&block))]);
-            prev = block.block_hash();
-            out.push(prev);
-        }
-        out
-    };
-    let status = |hash: BlockHash| {
-        let tips = rpc_ok0(ctx, "getchaintips");
-        let tips = tips.as_array().unwrap();
-        tips.iter()
-            .find(|t| t["hash"] == json!(hash.to_string()))
-            .map(|t| t["status"].as_str().unwrap().to_owned())
-    };
+    let ops = BranchOps { ctx, p2wpkh };
+    let best = || ops.best();
+    let call = |method: &str, hash: BlockHash| ops.call(method, hash);
+    let generate = |n: u32| ops.generate(n);
+    let side = |prev: BlockHash, n: u32| ops.side(prev, n);
+    let status = |hash: BlockHash| ops.status(hash);
 
     // a2 alone only ties b2. The two restored paths outweigh it together.
     let a = generate(3);
@@ -4408,18 +4448,7 @@ fn chain_ops_reconsider_most_work(
     // peer while h4 is a valid fork, so it is held. Under the invalidated h4
     // it would be `bad-prevblk` and not kept, as in Core.
     let h = generate(4);
-    let top = rpc_ok(ctx, "getblockheader", vec![json!(h[3].to_string())]);
-    let mut bad = rbitcoin_consensus::mine_regtest_paying(
-        h[3],
-        top["time"].as_u64().unwrap() as u32 + 1,
-        top["height"].as_u64().unwrap() as u32 + 1,
-        p2wpkh.clone(),
-        vec![],
-    );
-    let value = &mut bad.txdata[0].output[0].value;
-    *value = bitcoin::Amount::from_sat(value.to_sat() + 1);
-    seal_merkle(&mut bad);
-    rbitcoin_consensus::grind_regtest_pow(&mut bad.header);
+    let bad = ops.overpaying_child(h[3]);
     call("invalidateblock", h[2]);
     let refused = hub.accept_received_block(bad.clone()).unwrap_err();
     assert_eq!(refused.to_string(), "consensus: bad-prevblk");
@@ -4435,15 +4464,28 @@ fn chain_ops_reconsider_most_work(
     call("invalidateblock", bad.block_hash());
     call("invalidateblock", i[0]);
     assert_eq!(best(), h[3]);
+}
 
-    // Only ancestors and descendants of the named block are cleared. k1
-    // shares its parent with the rejected j1..j3, and l2 shares j1 with
+/// Core `ResetBlockFailureFlags`: `reconsiderblock` clears the named block,
+/// its ancestors and its descendants, and no other rejected block.
+fn chain_ops_reconsider_only_its_branch(
+    ctx: &RpcContext,
+    hub: &rbitcoin_net::ChainHub,
+    p2wpkh: &ScriptBuf,
+) {
+    let ops = BranchOps { ctx, p2wpkh };
+    let best = || ops.best();
+    let call = |method: &str, hash: BlockHash| ops.call(method, hash);
+    let status = |hash: BlockHash| ops.status(hash);
+    let fork = best();
+
+    // k1 shares its parent with the rejected j1..j3, and l2 shares j1 with
     // j2..j3: neither brings back what the operator rejected beside it.
-    let j = generate(3);
-    let l = side(j[0], 1);
+    let j = ops.generate(3);
+    let l = ops.side(j[0], 1);
     call("invalidateblock", j[0]);
-    assert_eq!(best(), h[3]);
-    let k = side(h[3], 1);
+    assert_eq!(best(), fork);
+    let k = ops.side(fork, 1);
     call("invalidateblock", k[0]);
     call("reconsiderblock", k[0]);
     assert_eq!(best(), k[0]);
@@ -4458,8 +4500,18 @@ fn chain_ops_reconsider_most_work(
     let genesis = hub.query.header_at_height(Height(0)).unwrap().unwrap().1.hash;
     call("invalidateblock", BlockHash::from_byte_array(genesis));
     assert_eq!(best(), j[2]);
-    let next = generate(1);
+    let next = ops.generate(1);
     assert_eq!(best(), next[0]);
+
+    // A block that failed validation is a descendant too. Clearing its mark
+    // lets a resubmit give the real reason again.
+    let bad = ops.overpaying_child(next[0]);
+    let submit = || dispatch(ctx, "submitblock", vec![json!(block_hex(&bad))]).unwrap();
+    assert_eq!(submit(), "bad-cb-amount");
+    assert_eq!(submit(), "duplicate-invalid");
+    call("reconsiderblock", next[0]);
+    assert_eq!(best(), next[0]);
+    assert_eq!(submit(), "bad-cb-amount");
 
     let unknown = vec![json!("77".repeat(32))];
     let missing = dispatch(ctx, "reconsiderblock", unknown).unwrap_err();

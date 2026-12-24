@@ -3972,6 +3972,17 @@ impl ChainHub {
                 inv.remove(h);
             }
         }
+        // A block that failed validation is marked but on no path.
+        let marked = self.invalidated.set.read().unwrap().clone();
+        let under: Vec<BlockHash> = marked
+            .into_iter()
+            .filter(|h| self.descends_from(*h, hash))
+            .collect();
+        self.invalidated
+            .set
+            .write()
+            .unwrap()
+            .retain(|h| !under.contains(h));
         self.invalidated.prune_failed();
 
         let restored: HashSet<BlockHash> = paths
