@@ -47,6 +47,7 @@ const CONVERT_PARAMS: &[(&str, usize, &str, ParamFormat)] = &[
     ("generatetodescriptor", 2, "maxtries", ParamFormat::Json),
     ("getblock", 1, "verbosity", ParamFormat::Json),
     ("getblock", 1, "verbose", ParamFormat::Json),
+    ("getblockfrompeer", 1, "peer_id", ParamFormat::Json),
     ("getblockhash", 0, "height", ParamFormat::Json),
     ("getblockheader", 1, "verbose", ParamFormat::Json),
     (
