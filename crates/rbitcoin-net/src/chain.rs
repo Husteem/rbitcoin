@@ -4164,6 +4164,8 @@ impl ChainHub {
     /// Core marks each block under a rejected one. Here a side block is only
     /// invalid through the marked ancestor, so before `reconsiderblock hash`
     /// clears `ancestors`, mark the side branches that leave them elsewhere.
+    /// Only tracked branches: one that [`ForkTips`] and the header tips have
+    /// evicted is not found, and only a new block on it could bring it back.
     fn mark_branches_beside(&self, hash: BlockHash, ancestors: &HashSet<BlockHash>) {
         // The ancestors from `hash` down to the deepest marked one. A branch
         // that leaves the others is not invalid.
