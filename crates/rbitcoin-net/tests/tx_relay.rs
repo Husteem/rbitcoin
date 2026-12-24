@@ -8616,6 +8616,66 @@ fn relay_node_with_peer() -> RelayNode {
     }
 }
 
+/// Another peer parks a tree of orphans on one parent. The peer that delivers
+/// the parent has its next tx handled before that tree is verified, and the
+/// whole tree still enters the pool (#1346).
+#[test]
+fn a_parked_tree_does_not_hold_the_peer_that_delivers_its_parent() {
+    use rbitcoin_net::peer::{on_tx, PeerFollowState};
+    const KIDS: u32 = 40;
+    let RelayNode {
+        _store,
+        _mp_dir,
+        hub,
+        mp,
+        peer,
+        _peers,
+        cbs,
+    } = relay_node_with_peer();
+    let each = COINBASE_SAT / u64::from(KIDS) - 1_000;
+    let parent = v2_spend(
+        &[OutPoint::new(cbs[0], 0)],
+        (0..KIDS).map(|_| pay_true(each)).collect(),
+    );
+    let mut tree: Vec<Transaction> = (0..KIDS)
+        .map(|vout| spend_vout(OutPoint::new(parent.compute_txid(), vout), each - 1_000))
+        .collect();
+    tree.push(spend_vout(
+        OutPoint::new(tree[0].compute_txid(), 0),
+        each - 2_000,
+    ));
+    for orphan in &tree {
+        let parked = mp.admit_from(orphan, TxOrigin::Relay(Some(peer.id + 1)));
+        assert!(
+            matches!(parked, Err(AcceptError::Orphaned { .. })),
+            "{parked:?}"
+        );
+    }
+    let next = spend_true(cbs[1], 1_000, op_true_script());
+
+    let (out_tx, _out_rx) = peer_out_channel();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut follow = PeerFollowState::new();
+        for tx in [&parent, &next] {
+            on_tx(&hub, &out_tx, &mut follow, Some(&peer), tx)
+                .await
+                .unwrap();
+            assert!(mp.contains(&tx.compute_txid()));
+            assert_ne!(mp.orphan_count(), 0, "it waited for the parked tree");
+        }
+        while mp.orphan_count() > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    });
+    for tx in &tree {
+        assert!(mp.contains(&tx.compute_txid()));
+    }
+}
+
 /// A received tx dropped unvalidated leaves a DEBUG line with the reason:
 /// a recent reject, and a tx already parked as an orphan. Neither is
 /// admitted or rejected again.
