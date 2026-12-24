@@ -4498,7 +4498,8 @@ fn chain_ops_reconsider_only_its_branch(
 
     // Core answers null for genesis and changes nothing.
     let genesis = hub.query.header_at_height(Height(0)).unwrap().unwrap().1.hash;
-    call("invalidateblock", BlockHash::from_byte_array(genesis));
+    let genesis = BlockHash::from_byte_array(genesis).to_string();
+    assert_eq!(rpc_ok(ctx, "invalidateblock", vec![json!(genesis)]), Value::Null);
     assert_eq!(best(), j[2]);
     let next = ops.generate(1);
     assert_eq!(best(), next[0]);
