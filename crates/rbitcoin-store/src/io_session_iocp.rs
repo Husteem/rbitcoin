@@ -71,6 +71,17 @@ extern "system" {
     ) -> i32;
 }
 
+/// One transfer by position, done on return. The byte count or `-errno`.
+fn transfer_at(handle: IoHandle, offset: u64, ptr: *mut u8, len: usize, write: bool) -> i32 {
+    if write {
+        // SAFETY: `ptr`/`len` is the caller's buffer, live over this call.
+        handle.pwrite(offset, unsafe { std::slice::from_raw_parts(ptr, len) })
+    } else {
+        // SAFETY: as the write arm, and no one else touches the buffer.
+        handle.pread(offset, unsafe { std::slice::from_raw_parts_mut(ptr, len) })
+    }
+}
+
 /// `CreateIoCompletionPort` on a file that has a port, or cannot have one.
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
@@ -203,13 +214,7 @@ impl IocpEngine {
         write: bool,
     ) -> Result<(), StoreError> {
         if !self.associate(handle) {
-            let res = if write {
-                // SAFETY: `ptr`/`len` is the caller's buffer, live over this call.
-                handle.pwrite(offset, unsafe { std::slice::from_raw_parts(ptr, len) })
-            } else {
-                // SAFETY: as the write arm, and no one else touches the buffer.
-                handle.pread(offset, unsafe { std::slice::from_raw_parts_mut(ptr, len) })
-            };
+            let res = transfer_at(handle, offset, ptr, len, write);
             self.ready.push_back((user_data, res));
             return Ok(());
         }
