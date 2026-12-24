@@ -4165,8 +4165,9 @@ impl ChainHub {
     /// invalid through the marked ancestor, so before `reconsiderblock hash`
     /// clears `ancestors`, mark the side branches that leave them elsewhere.
     /// A mark that stands in for a failure kept across restart is kept too.
-    /// Only tracked branches: one that [`ForkTips`] and the header tips have
-    /// evicted is not found, and only a new block on it could bring it back.
+    /// Only tracked branches: one that is in none of the fork tips, header
+    /// tips and held bodies is not found, and only a new block on it could
+    /// bring it back.
     fn mark_branches_beside(&self, hash: BlockHash, ancestors: &HashSet<BlockHash>) {
         // The ancestors from `hash` down to the deepest marked one. A branch
         // that leaves the others is not invalid.
