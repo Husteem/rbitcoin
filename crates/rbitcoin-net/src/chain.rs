@@ -303,6 +303,8 @@ impl ForkTips {
 #[derive(Default)]
 pub struct AskedBlocks {
     asks: RwLock<Asks>,
+    /// Bodies whose last ask ended so far.
+    released: AtomicU64,
 }
 
 #[derive(Default)]
@@ -389,6 +391,7 @@ impl Drop for BlockAsk {
             *live.get_mut() -= 1;
             if *live.get() == 0 {
                 live.remove();
+                asked.released.fetch_add(1, Ordering::Release);
             }
         }
     }
@@ -1521,6 +1524,11 @@ impl ChainHub {
             return None;
         }
         self.asked_blocks.claim(*hash)
+    }
+
+    /// Bodies whose last ask ended so far, served or not.
+    pub(crate) fn block_asks_released(&self) -> u64 {
+        self.asked_blocks.released.load(Ordering::Acquire)
     }
 
     /// An ask for `hash` even when another session already has one out.

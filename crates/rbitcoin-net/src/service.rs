@@ -797,26 +797,17 @@ pub struct PreparedOutbound {
     pub tip_at_handshake: Option<bitcoin::BlockHash>,
 }
 
-/// A transient accept error should not stop the listen loop.
-///
-/// A reset peer, a signal, and a full socket table clear once a descriptor
-/// or buffer frees. A closed listener does not.
+/// Only a dead listener ends the listen loop. Any other accept error (a
+/// reset peer, a full socket table, a network that is down) is logged and
+/// retried, as Core does.
 #[doc(hidden)]
 pub fn accept_error_ends_listen(err: &std::io::Error) -> bool {
-    if matches!(
-        err.kind(),
-        std::io::ErrorKind::ConnectionAborted
-            | std::io::ErrorKind::ConnectionReset
-            | std::io::ErrorKind::Interrupted
-    ) {
-        return false;
-    }
-    // ENFILE/EMFILE, EPERM, ENOMEM, ENOBUFS, and the Windows socket-table
-    // and buffer errors. A bad listener fd is not in this set.
-    !matches!(
-        err.raw_os_error(),
-        Some(1 | 12 | 23 | 24 | 105 | 10024 | 10050 | 10055)
-    )
+    // EINVAL, then EBADF and ENOTSOCK (Linux, macOS) and the Windows three.
+    err.kind() == std::io::ErrorKind::InvalidInput
+        || matches!(
+            err.raw_os_error(),
+            Some(9 | 88 | 38 | 10009 | 10022 | 10038)
+        )
 }
 
 /// How often a down `--connect` / `addnode` target is tried again.

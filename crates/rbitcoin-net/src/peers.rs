@@ -2478,6 +2478,7 @@ pub struct PeerHub {
     pub forcerelay_perm: AtomicBool,
     /// Parallel compact-fill slots per block: up to 2 inbound + 1 outbound.
     pub cmpct_fills: Mutex<HashMap<BlockHash, (u8, bool)>>,
+    cmpct_fills_released: AtomicU64,
     /// Version nonces of outbound sessions still in handshake (Core self-connect).
     pub pending_outbound_nonces: Mutex<HashSet<u64>>,
     /// Shared addrman for GetAddr responses (optional until node wires it).
@@ -2845,6 +2846,7 @@ impl PeerHub {
             relay_perm: AtomicBool::new(false),
             forcerelay_perm: AtomicBool::new(false),
             cmpct_fills: Mutex::new(HashMap::new()),
+            cmpct_fills_released: AtomicU64::new(0),
             pending_outbound_nonces: Mutex::new(HashSet::new()),
             addrman: Mutex::new(None),
             addr_response_cache: Mutex::new(HashMap::new()),
@@ -3726,6 +3728,12 @@ impl PeerHub {
         if *n_in == 0 && !*has_out {
             g.remove(&hash);
         }
+        self.cmpct_fills_released.fetch_add(1, Ordering::Release);
+    }
+
+    /// Compact fills given up so far: another announcer may be asked.
+    pub(crate) fn cmpct_fills_released(&self) -> u64 {
+        self.cmpct_fills_released.load(Ordering::Acquire)
     }
 
     pub fn set_noban(&self, v: bool) {

@@ -890,6 +890,9 @@ pub struct RequestedBlocks {
     /// [`Self::unanswered`] reached [`MAX_UNANSWERED_GETDATA`] and stopped
     /// counting: no count is known, so no `notfound` settles an ask here.
     unanswered_overflow: bool,
+    /// Bodies a `getdata` went out for, open or not, while their header is
+    /// parked. [`ask_released_bodies`] does not ask the same peer twice.
+    sent: HashSet<BlockHash>,
 }
 
 /// Hashes [`RequestedBlocks::unanswered`] counts. Only a peer that leaves
@@ -2355,6 +2358,7 @@ pub async fn on_heartbeat(
             }
         }
         maybe_expire_pending_cmpct(hub, follow, session, out_tx, std::time::Instant::now())?;
+        ask_released_bodies(hub, out_tx, follow, s)?;
     }
     queue_due_tx_invs(hub, s, &follow.from_this_peer, out_tx);
     crate::mempool_reply::queue_reply(hub, out_tx, follow, s).await?;
@@ -3828,6 +3832,7 @@ pub fn send_block_getdata(
         .collect();
     for (h, item) in want.iter().zip(&inv) {
         requested_blocks.ask(hub, *h);
+        requested_blocks.sent.insert(*h);
         if matches!(item, Inventory::WitnessBlock(_)) {
             requested_blocks.note_getdata(*h);
         }
@@ -3903,6 +3908,60 @@ async fn restore_seqsigwit_from_peer(
             false
         }
     }
+}
+
+/// Bodies whose ask ended on another session, for the peer of this one. An
+/// announcement skips a body that is asked elsewhere, so without this the
+/// body waits for the next announcement when that peer never serves it. Core
+/// `FindNextBlocksToDownload` looks at every `SendMessages`. Here the walk
+/// runs when an ask has ended since the last one, at most once a second: a
+/// catch-up at the tip ends one per block.
+fn ask_released_bodies(
+    hub: &ChainHub,
+    out: &PeerOutTx,
+    follow: &mut PeerFollowState,
+    session: &crate::peers::LivePeer,
+) -> Result<(), NetError> {
+    let released = hub.block_asks_released()
+        + session
+            .peer_hub()
+            .map_or(0, |peers| peers.cmpct_fills_released());
+    let now = std::time::Instant::now();
+    let (seen, walked) = follow.asks_released_seen;
+    if released == seen
+        || walked.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1))
+        || hub.catch_up_owns_chain()
+        || session.send_over_budget()
+    {
+        return Ok(());
+    }
+    follow.asks_released_seen = (released, Some(now));
+    let PeerFollowState {
+        pending_headers,
+        requested_blocks,
+        ..
+    } = follow;
+    requested_blocks
+        .sent
+        .retain(|h| pending_headers.contains_key(h));
+    if pending_headers.is_empty() {
+        return Ok(());
+    }
+    let better = pending_leaf_paths(hub, &follow.pending_headers, |memo, hub, pending, tip| {
+        memo.better_path_connects_in(hub, pending, tip, &follow.pending_no_base)
+    });
+    let requested = &follow.requested_blocks;
+    let mut want = fetchable_bodies(hub, better, &follow.pending_blocks, requested.hashes());
+    want.retain(|h| !requested.sent.contains(h) && !follow.pending_cmpct.contains_key(h));
+    want.truncate(MAX_SERVE_BLOCKS.saturating_sub(requested.len()));
+    queue_claimed_block_getdata(
+        hub,
+        out,
+        Some(session),
+        &mut follow.requested_blocks,
+        &want,
+        getdata_use_compact(hub, follow.cmpct_version),
+    )
 }
 
 #[doc(hidden)]
@@ -4207,6 +4266,11 @@ pub struct PeerFollowState {
     pub pending_headers: HashMap<BlockHash, bitcoin::block::Header>,
     pub pending_blocks: PendingBlocks,
     pub pending_cmpct: HashMap<BlockHash, PendingCmpct>,
+    /// Partials dropped before their `blocktxn` came, newest first. That one
+    /// reply is still ours and is not scored.
+    late_blocktxn: VecDeque<BlockHash>,
+    /// Ended asks at the last [`ask_released_bodies`] walk, and its time.
+    asks_released_seen: (u64, Option<std::time::Instant>),
     pub from_this_peer: CappedSet<bitcoin::Txid>,
     pub requested_blocks: RequestedBlocks,
     /// Asks in `requested_blocks` whose one rate-exempt `block` frame has
@@ -4371,6 +4435,8 @@ impl PeerFollowState {
             pending_headers: HashMap::new(),
             pending_blocks: PendingBlocks::new(),
             pending_cmpct: HashMap::new(),
+            late_blocktxn: VecDeque::new(),
+            asks_released_seen: (0, None),
             from_this_peer: CappedSet::new(),
             requested_blocks: RequestedBlocks::default(),
             unmetered_bodies: HashSet::new(),
@@ -8292,7 +8358,12 @@ pub fn drop_pending_cmpct(
     session: Option<&crate::peers::LivePeer>,
     hash: BlockHash,
 ) {
-    take_pending_cmpct(follow, session, hash);
+    /// A peer that answers none of its `getblocktxn` keeps this many.
+    const MAX_LATE: usize = 16;
+    if take_pending_cmpct(follow, session, hash).is_some() {
+        follow.late_blocktxn.truncate(MAX_LATE - 1);
+        follow.late_blocktxn.push_front(hash);
+    }
     if let Some(s) = session {
         s.release_cmpct_taken(hash);
     }
@@ -8798,6 +8869,10 @@ pub async fn on_blocktxn(
         return Ok(());
     }
     let Some(mut pc) = take_pending_cmpct(follow, session, hash) else {
+        if let Some(i) = follow.late_blocktxn.iter().position(|h| *h == hash) {
+            follow.late_blocktxn.remove(i);
+            return Ok(());
+        }
         follow.ban_score = follow.ban_score.saturating_add(5);
         return Ok(());
     };
