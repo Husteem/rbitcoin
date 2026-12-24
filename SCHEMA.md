@@ -770,14 +770,16 @@ For each key, durable create_tx_fks are **strictly increasing** by `create_tx_fk
 **Insert / batch model (tip + warm residual):**
 
 1. Read **max existing** FK (slab decode or **last page only** when paged; inline from head).
-2. From the batch (sort+dedup by fk), **skip every `fk ≤ max`** (re-queue / HWM
-   replay is safe — not a hard error).
-3. Append remaining higher FKs: grow the slab class if needed, or fill last
-   megakey page + new pages. **No full chain walk** on insert.
+2. When every batch fk is at or above it, append the higher ones: grow the slab
+   class if needed, or fill the last megakey page + new pages. **No full chain
+   walk** on this path.
+3. When a batch fk is below it (a replay, or an earlier batch that never
+   landed), read the key's whole list. Fks already there are skipped. A missing
+   lower one is merged in with a copy-on-write rewrite of the list
+   ([`docs/crash-recovery.md`](docs/crash-recovery.md)).
 
-**Caller contract:** apply SH create batches for a key in **non-decreasing
-block/batch time order**. Skipping lower fks assumes an earlier batch already
-wrote them; inserting a later block before an earlier one can leave permanent holes.
+Apply batches for a key in block order all the same: a batch out of order
+pays that full read.
 
 Cold bulk: pick the **exact** geometric class from the run-group length (or emit
 pages if `n ≥ 257`). One write per key. No half-empty 4 KiB.

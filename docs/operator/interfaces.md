@@ -70,7 +70,7 @@ Electrum subscribe tip restatus looks each subscribed hash up in the block's scr
 
 Each Electrum TCP connection keeps one last-scripthash join (outs + spentness) until tip height changes, so Casa `get_balance` → `get_history` → `listunspent` on the same socket pays Class A once. Not a process-global cache.
 
-Esplora REST keys reuse by nginx `$connection` via `X-Rbitcoin-Client` (**unix listen or TCP loopback only**; public TCP ignores the header). **last-1 GET** so address-page stats∥txs∥utxo and `after_txid` on the same script reuse one slot. **last-bulk POST** (16 MiB packed/client) so wallet `POST /addresses/txs` then the same POST with `after_txid` reuse. Idle **30s**; **256** clients (evict idle-longest). Not an 8-script LRU and not a >5s process whale cache.
+Esplora REST keys reuse by nginx `$connection` via `X-Rbitcoin-Client` (**unix listen only**; TCP ignores the header, loopback too). **last-1 GET** so address-page stats∥txs∥utxo and `after_txid` on the same script reuse one slot. **last-bulk POST** (16 MiB packed/client) so wallet `POST /addresses/txs` then the same POST with `after_txid` reuse. Idle **30s**; **256** clients (evict idle-longest). Not an 8-script LRU and not a >5s process whale cache.
 
 Extra operator RAM is the kernel page cache of Class A `txout` / SH heads. Public explorer second-hit of a whale GET is nginx/CDN (`/api/address/` is cacheable).
 
@@ -428,9 +428,10 @@ The node reads that file and never creates it, so write it before each start (th
      curl -sK- --data-binary '{"id":1,"method":"getblockcount","params":[]}' http://127.0.0.1:8332/
    ```
 
-   returns the block count. The TCP listener, like Electrum and Esplora, binds
-   only after initial catch-up, so during IBD this is connection refused and
-   mempool retries. The cookie itself is checked at launch.
+   returns the block count. RPC binds at the start of catch-up, so during IBD
+   this answers with the height so far. Electrum and Esplora bind only after
+   catch-up, and until then mempool retries them. The cookie itself is checked
+   at launch.
 
 The file must be exactly `username:password` with **no trailing newline**, as Core writes it.
 
@@ -539,6 +540,6 @@ curl -sS -D- http://127.0.0.1:8080/api/blocks/tip/height | head
 
 Caddy: `reverse_proxy` to the same listen.
 
-`X-Rbitcoin-Client $connection` is how last-1 GET and last-bulk POST joins stick to one nginx connection; omit it on a public TCP expose. HTTP/1.1 browsers open several `$connection` ids (each GET can miss last-1); terminate **HTTP/2** on this location so one tab maps to one connection.
+`X-Rbitcoin-Client $connection` is how last-1 GET and last-bulk POST joins stick to one nginx connection; a TCP listen ignores it. HTTP/1.1 browsers open several `$connection` ids (each GET can miss last-1); terminate **HTTP/2** on this location so one tab maps to one connection.
 
 Every Esplora REST response includes `X-Powered-By: rbitcoin-esplora/<version>-<hex>` (mempool failover regex).

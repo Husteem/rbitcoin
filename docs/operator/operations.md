@@ -763,9 +763,9 @@ pread/pwrite**. Full modality matrix:
 ## Health probes and metrics
 
 `--health-listen [ADDR]` binds a small HTTP listener at the very start of
-`rbitcoin-node`, before the store opens. RPC binds before a catch-up that may
-wait for peers, so `stop`, `addnode`, and status calls remain available while it
-waits. Otherwise it binds after catch-up and the scripthash materialize.
+`rbitcoin-node`, before the store opens. RPC binds at the start of catch-up, so
+`stop`, `addnode`, and status calls are available while it runs or waits for
+peers.
 
 Electrum and Esplora bind only after catch-up finishes, tip work meets
 `--min-chain-work`, and (with `--sh-index`) that index materializes. On mainnet
@@ -774,8 +774,8 @@ those can take minutes (a schema backfill) to hours (IBD). Because
 deferred Electrum or Esplora listeners bind whenever tip work is still below
 `--min-chain-work` or `--sh-index` is still catching up. The health listener
 answers through all of it. A configured listener that cannot bind stops the node
-with exit 1 when its turn comes, so a busy RPC, Electrum, Esplora, or SV2 port
-can end a run after catch-up.
+with exit 1 when its turn comes, so a busy Electrum, Esplora, or SV2 port can
+end a run after catch-up.
 
 | Route | Answer |
 |-------|--------|
