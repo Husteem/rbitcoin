@@ -134,6 +134,9 @@ pub struct HeaderWalk {
     /// Peers retired from the walk after a reply made no useful progress.
     /// A block inv or a redial clears the bit. Not written to `header.adopt`.
     pub walk_quiet: HashSet<usize>,
+    /// This batch fills in headers from the [`refetch_point`]. They may not
+    /// reach the queue, and are progress all the same.
+    pub refetched: bool,
     /// Productive block peers with late headers. Prefer other header peers,
     /// but retain their advertised horizon and use them as a fallback.
     /// A header reply or disconnect clears this process-local preference.
@@ -654,9 +657,11 @@ pub fn settle_walk_peer(
             .challenger
             .as_ref()
             .is_some_and(|ch| challenger_work_before.is_none_or(|before| ch.tip.work > before));
+    let refetched = std::mem::take(&mut st.header_walk.refetched);
     let extended = st.header_walk.tip_hash() != tip_before
         || st.ordered.len() > queued_before
-        || fork_advanced;
+        || fork_advanced
+        || refetched;
     if extended {
         st.header_walk.walk_quiet.remove(&peer);
     }
@@ -669,7 +674,8 @@ pub fn settle_walk_peer(
     if below_floor(hub, &st.header_walk.tip_work()) {
         let stored_window = batch_len >= rbitcoin_net::codec::MAX_HEADERS_RESULTS
             && st.ordered.len() > queued_before;
-        let advanced = st.header_walk.tip_hash() != tip_before || stored_window || fork_advanced;
+        let advanced =
+            st.header_walk.tip_hash() != tip_before || stored_window || fork_advanced || refetched;
         if batch_len > 0 && !advanced {
             st.header_walk.walk_quiet.insert(peer);
             if st.header_walk.reserved == Some(peer) {
@@ -1401,8 +1407,40 @@ fn cut_back_to(st: &mut IbdWorkState, hub: &ChainHub, hash: BlockHash, height: u
     if height < hub.milestone.height {
         tip.milestone_hash = None;
     }
-    st.header_walk.checkpoints.retain(|c| c.height <= height);
+    keep_checkpoints_under(st, hub, hash, height);
     tip
+}
+
+/// Drop every walk checkpoint that is not `hash` or under it. A chain can
+/// leave from a confirmed or queued block the walk is not on, so a lower
+/// checkpoint is not always one of its ancestors.
+fn keep_checkpoints_under(st: &mut IbdWorkState, hub: &ChainHub, hash: BlockHash, height: u32) {
+    let confirmed = |hash: &BlockHash| {
+        let found = hub.query.height_of_hash(hash.as_byte_array());
+        found.is_ok_and(|height| height.is_some())
+    };
+    let (mut at, mut height) = (hash, height);
+    let checkpoints = &mut st.header_walk.checkpoints;
+    checkpoints.truncate(checkpoints.partition_point(|c| c.height <= height));
+    while let Some(last) = checkpoints.last() {
+        if last.height > height || (last.height == height && last.hash != at) {
+            checkpoints.pop();
+            continue;
+        }
+        if last.height == height {
+            return;
+        }
+        if confirmed(&at) {
+            // What is under a confirmed block is confirmed.
+            checkpoints.truncate(checkpoints.partition_point(|c| confirmed(&c.hash)));
+            return;
+        }
+        let Some(header) = hub.header_of(&at) else {
+            return;
+        };
+        at = header.prev_blockhash;
+        height -= 1;
+    }
 }
 
 pub fn rewind_above(st: &mut IbdWorkState, hub: &ChainHub, height: u32) {
@@ -1848,9 +1886,7 @@ fn promote_challenger(st: &mut IbdWorkState, hub: &ChainHub) {
         ch.checkpoints.push(checkpoint_at(&ch.tip));
     }
     forget_milestone_below(st, hub, ch.fork_height);
-    st.header_walk
-        .checkpoints
-        .retain(|c| c.height <= ch.fork_height);
+    keep_checkpoints_under(st, hub, ch.fork_hash, ch.fork_height);
     if st
         .header_walk
         .checkpoints
@@ -2195,9 +2231,6 @@ pub fn adopt_heavier(
     // Capture the fork's period and timestamps before the challenger is dropped.
     let mut tip = cut_back_to(st, hub, prev, fork_height);
     st.header_walk.challenger = None;
-    st.header_walk
-        .checkpoints
-        .retain(|c| c.height <= fork_height);
     recompute_witness(st);
     let mut link = prev;
     for hdr in headers {
@@ -2624,7 +2657,7 @@ pub fn between_checkpoints(st: &IbdWorkState, headers: &[Header]) -> usize {
 
 /// [`between_checkpoints`] for a batch that starts at the [`refetch_point`],
 /// or `0`.
-fn refetched_prefix(st: &IbdWorkState, hub: &ChainHub, headers: &[Header]) -> usize {
+pub fn refetched_prefix(st: &IbdWorkState, hub: &ChainHub, headers: &[Header]) -> usize {
     let from_point = headers.first().is_some_and(|first| {
         refetch_point(st, hub).is_some_and(|(hash, _)| hash == first.prev_blockhash)
     });
@@ -2709,12 +2742,7 @@ pub fn path_agree(st: &IbdWorkState, start_h: u32, headers: &[Header], slots: bo
 /// The whole reply stays writable below the work floor, and when it does not
 /// build on the candidate. On a proven candidate, only the prefix through the
 /// checkpoint the reply actually met is on the chain toward the milestone.
-/// The same holds, at any work, for headers the walk skipped.
 pub fn proven_header_prefix(st: &IbdWorkState, hub: &ChainHub, headers: &[Header]) -> usize {
-    let refetched = refetched_prefix(st, hub, headers);
-    if refetched > 0 {
-        return refetched;
-    }
     if headers.is_empty()
         || !st.header_walk.proven
         || below_floor(hub, &st.header_walk.tip_work())
@@ -4615,6 +4643,7 @@ pub fn parse_adopt(bytes: &[u8]) -> Option<HeaderWalk> {
         last_adopt_height: None,
         off_path: std::collections::HashMap::new(),
         walk_quiet: HashSet::new(),
+        refetched: false,
         header_timeout_peers: HashSet::new(),
         reserved: None,
         challenge: None,

@@ -84,7 +84,7 @@ pub fn ordered_live_has_header_room(live: usize, need_ready_headroom: bool) -> b
 /// Until then the event stays on the peer queue. The permit keeps that room
 /// from the other senders: drop it under the state lock, just before
 /// [`apply_peer_event`]. `None` for the permit when the header thread is gone,
-/// or when more than [`CTRL_WAITING_MAX`] events wait.
+/// or when it is full and more than [`CTRL_WAITING_MAX`] events wait.
 pub async fn next_ctrl_event<'a>(
     header_cmd: &'a HeaderCmdTx,
     ctrl_rx: &mut mpsc::UnboundedReceiver<PeerEvent>,
@@ -368,6 +368,12 @@ pub fn on_headers_batch(
             added += 1;
         }
         stored.push(hdr);
+    }
+    // Another chain can hold the path over these, up from the confirmed tip,
+    // and then no slot names them to the rewind.
+    if let Some(last) = stored.last().filter(|_| st.header_walk.refetched) {
+        let last = last.block_hash();
+        st.reorg.register_explore(std::iter::empty(), Some(last));
     }
     super::header_walk::note_stored_candidate(st, hub, peer, &stored, headers.len());
     added
@@ -888,6 +894,7 @@ fn plan_linked(
     linked: bool,
     inflight: super::header_walk::InFlight,
 ) -> HeaderPlan {
+    st.header_walk.refetched = false;
     let class = super::header_walk::classify_linked(st, hub, ask, &headers, linked);
     let mut headers = headers;
     let keep = match class {
@@ -918,10 +925,15 @@ fn plan_linked(
             headers.len()
         }
         super::header_walk::HeaderClass::Refill => {
-            if super::header_walk::reject_refill_miss(st, hub, &headers) {
+            let refetched = super::header_walk::refetched_prefix(st, hub, &headers);
+            if refetched > 0 {
+                st.header_walk.refetched = true;
+                refetched
+            } else if super::header_walk::reject_refill_miss(st, hub, &headers) {
                 return HeaderPlan::Done;
+            } else {
+                super::header_walk::proven_header_prefix(st, hub, &headers)
             }
-            super::header_walk::proven_header_prefix(st, hub, &headers)
         }
         super::header_walk::HeaderClass::Fork => {
             if super::header_walk::suppress_competing_chain(st, hub, peer, &headers) {
