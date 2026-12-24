@@ -995,6 +995,26 @@ fn a_reorg_with_every_slot_taken_keeps_what_pays_most() {
     in_pool(&[&parent, &child, &residents[2]]);
 }
 
+/// The pool is over its limit of txs when a block is undone, as two packages
+/// that overlap can leave it. The cheapest tx is the parent of one in the
+/// block, and nothing leaves before that child is back (#2626).
+#[test]
+fn a_reorg_over_the_limit_waits_for_the_child_in_the_block() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let paying = |i: usize, fee: u64| spend_true(cbs[i], fee * 1_000, op_true_script());
+    let pool = [paying(0, 1), paying(1, 10), paying(2, 20), paying(3, 30)];
+    for tx in &pool {
+        hub.admit(tx).unwrap();
+    }
+    hub.lock_write().store.live_limit = 3;
+    let left = pool[0].output[0].value.to_sat();
+    let child = spend_vout(OutPoint::new(pool[0].compute_txid(), 0), left - 100_000);
+    assert_eq!(hub.reorg_reaccept(std::slice::from_ref(&child)), 1);
+    let want = [&pool[0], &child, &pool[3]].map(Transaction::compute_txid);
+    let live: BTreeSet<Txid> = hub.list_live().iter().map(|t| t.0).collect();
+    assert_eq!(live, BTreeSet::from(want));
+}
+
 /// The pool is at its limit of txs. A peer's tx enters between the cheap
 /// parent and the child that pays for it, once of a package and once of a
 /// 1p1c pair. It takes neither parent's slot, and the trim that ends each of

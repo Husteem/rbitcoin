@@ -2574,6 +2574,7 @@ fn a_pool_with_no_slot_left_makes_room_for_the_next_tx() {
         (dir, mp, ids, spend_tx(ops[4], 50_000), utxos)
     };
     let (_dir, mut mp, ids, new, utxos) = full();
+    let new_op = new.input[0].previous_output;
     let r = mp.accept_tx(&new, &utxos, TIP_OK).expect("it pays most");
     assert_eq!(
         BTreeSet::from_iter(r.evicted),
@@ -2612,6 +2613,15 @@ fn a_pool_with_no_slot_left_makes_room_for_the_next_tx() {
         BTreeSet::from_iter(mp.take_failed_evictions()),
         BTreeSet::from_iter(ids[..2].to_vec())
     );
+
+    // A member that leaves for a later one is not among those.
+    let (_dir, mut mp, ids, _, utxos) = full();
+    mp.store.live_limit = 3;
+    let cheap = spend_tx(new_op, 85_000);
+    let child = spend_tx(OutPoint::new(cheap.compute_txid(), 0), 10_000);
+    mp.accept_package(&[cheap, child], &utxos, TIP_OK)
+        .unwrap_err();
+    assert_eq!(mp.take_failed_evictions(), vec![ids[0]]);
 
     let (_dir, mut mp, ids, _, _) = full();
     assert_eq!(

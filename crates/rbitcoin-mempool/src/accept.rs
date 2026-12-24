@@ -329,6 +329,14 @@ impl PackageMembers {
     pub(crate) fn intersects<'a>(&self, ids: impl IntoIterator<Item = &'a Txid>) -> bool {
         ids.into_iter().any(|id| self.contains(id))
     }
+
+    /// What `accepted` and then `extra` evicted, without the members.
+    pub(crate) fn evictions(&self, accepted: &[AcceptResult], extra: Vec<Txid>) -> Vec<Txid> {
+        let mut out: Vec<Txid> = accepted.iter().flat_map(|r| r.evicted.clone()).collect();
+        out.extend(extra);
+        out.retain(|id| !self.contains(id));
+        out
+    }
 }
 
 /// Side effects of a recordable accept failure (recent-invalid / compact-block extra).
@@ -2179,15 +2187,8 @@ impl ActiveMempool {
             compacted?;
         }
         self.last_evicted.clear();
-        // Only a pool loaded over its limit, or a reserve used up, gets here.
-        // An open package or pair does not hold this trim back, or a run of
-        // them would keep the pool shut. The insert itself then checks that
-        // no parent of `tx` left.
-        let made_room = if self.store.is_full() && !self.reorg_open {
-            self.evict_over(true)
-        } else {
-            Vec::new()
-        };
+        // The insert itself then checks that no parent of `tx` left.
+        let made_room = self.make_room();
         let mut committed = self.insert_after_script(&body, prep, trim, deltas);
         match &mut committed {
             Ok(r) => {
@@ -2821,14 +2822,10 @@ impl ActiveMempool {
         self.reorg_open || self.tentative.values().flatten().any(|id| Some(*id) != own)
     }
 
-    /// Disconnected txs are about to return. If no package is open, they find the whole reserve
-    /// free. Returns every txid dropped for that.
+    /// Disconnected txs are about to return. The trim waits for them, unless
+    /// no slot is left for even one. Returns every txid dropped for that.
     pub fn begin_reorg(&mut self) -> Vec<Txid> {
-        let gone = if self.batch_open(None) {
-            Vec::new()
-        } else {
-            self.evict_to_budget(None)
-        };
+        let gone = self.make_room();
         self.reorg_open = true;
         gone
     }
@@ -2846,6 +2843,16 @@ impl ActiveMempool {
     pub fn evict_to_budget(&mut self, own: Option<u64>) -> Vec<Txid> {
         let slots = !self.batch_open(own);
         self.evict_over(slots)
+    }
+
+    /// Trim to the limits when no slot is left at all: in a pool loaded over
+    /// its limit, or with the reserve used up. An open package or pair does
+    /// not hold this back, or a run of them would keep the pool shut.
+    fn make_room(&mut self) -> Vec<Txid> {
+        if self.reorg_open || !self.store.is_full() {
+            return Vec::new();
+        }
+        self.evict_over(true)
     }
 
     fn evict_over(&mut self, slots: bool) -> Vec<Txid> {
@@ -3124,8 +3131,6 @@ impl ActiveMempool {
             None
         };
         let mut accepted: Vec<AcceptResult> = Vec::with_capacity(txs.len());
-        // What any member or the trim cost others.
-        let mut gone: Vec<Txid> = Vec::new();
         // A parked member stays parked, as Core's package admit leaves the
         // orphanage alone. Promote waits until every member is committed, so
         // this walk cannot admit a later member and then roll it back as a
@@ -3143,28 +3148,24 @@ impl ActiveMempool {
                 member_eviction,
                 Some(Arc::clone(&package)),
             ) {
-                Ok(mut r) => {
-                    gone.append(&mut r.evicted);
-                    accepted.push(r);
-                }
+                Ok(r) => accepted.push(r),
                 Err(e) => {
-                    gone.append(&mut self.last_evicted);
+                    let failed = std::mem::take(&mut self.last_evicted);
                     self.restore_undone(utxos, tip);
                     self.rollback_accepted_package(&accepted, utxos, tip);
-                    self.last_evicted = gone;
+                    self.last_evicted = package.evictions(&accepted, failed);
                     return Err(e);
                 }
             }
         }
-        gone.extend(self.evict_to_budget(None));
+        let gone = self.evict_to_budget(None);
         if accepted.iter().any(|r| !self.graph.contains(&r.txid)) {
             self.rollback_accepted_package(&accepted, utxos, tip);
-            gone.retain(|id| !package.contains(id));
-            self.last_evicted = gone;
+            self.last_evicted = package.evictions(&accepted, gone);
             return Err(AcceptError::Policy("mempool full"));
         }
         if let Some(last) = accepted.last_mut() {
-            last.evicted = gone;
+            last.evicted.extend(gone);
         }
         let ids: Vec<Txid> = accepted.iter().map(|r| r.txid).collect();
         for id in ids {
