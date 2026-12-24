@@ -835,9 +835,6 @@ pub struct Query {
     seqsigwit_window_floor_cache: AtomicU32,
     /// This process created `seqsigwit.keep` and has not synced `store/` since.
     seqsigwit_window_dir_fresh: AtomicBool,
-    /// True while catch-up owns the chain (`ChainHub::begin_catch_up` in
-    /// rbitcoin-net). Only the IBD engine connects blocks then.
-    pub ibd_mode: AtomicBool,
     /// In prune+IBD mode, cap for recent witness kept in RAM.
     pub seqsigwit_ram_threshold_bytes: AtomicU64,
     /// Recent witness cache keyed by confirmed heights/create fks.
@@ -1231,7 +1228,6 @@ impl Query {
             seqsigwit_keep_heights: AtomicU32::new(Self::SEQSIGWIT_KEEP_HEIGHTS),
             seqsigwit_window_floor_cache: AtomicU32::new(u32::MAX),
             seqsigwit_window_dir_fresh: AtomicBool::new(false),
-            ibd_mode: AtomicBool::new(false),
             seqsigwit_ram_threshold_bytes: AtomicU64::new(
                 Self::DEFAULT_SEQSIGWIT_RAM_THRESHOLD_BYTES,
             ),
@@ -1553,14 +1549,6 @@ impl Query {
 
     pub fn prune_seqsigwit(&self) -> bool {
         self.prune_seqsigwit.load(AtomicOrdering::Acquire)
-    }
-
-    pub fn ibd_mode(&self) -> bool {
-        self.ibd_mode.load(AtomicOrdering::Acquire)
-    }
-
-    pub fn set_ibd_mode(&self, on: bool) {
-        self.ibd_mode.store(on, AtomicOrdering::Release);
     }
 
     pub fn seqsigwit_ram_threshold_bytes(&self) -> u64 {

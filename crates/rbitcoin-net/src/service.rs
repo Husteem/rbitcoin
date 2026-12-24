@@ -263,7 +263,7 @@ impl P2PNode {
 
         // DNS for remembered `--connect` / `addnode add` runs on the blocking
         // pool (`PeerHub::redial_remembered_off_runtime`). Catch-up dials its
-        // own sessions, so the pass waits while it owns the chain.
+        // own sessions, so the pass waits while it runs.
         let retry_peers = peers.clone();
         let retry_hub = Arc::clone(&hub);
         let retry_shutdown = shutdown.clone();
@@ -281,7 +281,7 @@ impl P2PNode {
                 if retry_shutdown.load(Ordering::SeqCst) {
                     break;
                 }
-                if retry_hub.catch_up_owns_chain() {
+                if retry_hub.catch_up_running() {
                     continue;
                 }
                 retry_peers.redial_remembered_off_runtime().await;

@@ -2636,65 +2636,11 @@ pub fn catch_up_after_err(
     CatchUp::Incomplete
 }
 
-/// A stored header path with more work than the confirmed tip.
-///
-/// Hash and height come from one confirmed row. A missing row or a read
-/// error stays in catch-up. The scan climbs to genesis, not the 32-hop
-/// IBD seed window.
-#[doc(hidden)]
-pub fn stored_header_chain_heavier_than_tip(hub: &ChainHub) -> bool {
-    let Some(tip_h) = hub.tip_height() else {
-        return true;
-    };
-    let rec = match hub
-        .query
-        .header_at_height(rbitcoin_primitives::Height(tip_h))
-    {
-        Ok(Some((_, rec))) => rec,
-        Ok(None) => {
-            warn!("node: startup tip header missing — catch-up");
-            return true;
-        }
-        Err(e) => {
-            warn!("node: startup tip header read failed: {e} — catch-up");
-            return true;
-        }
-    };
-    let invalid: Vec<[u8; 32]> = hub
-        .invalid_blocks()
-        .into_iter()
-        .map(bitcoin::hashes::Hash::to_byte_array)
-        .collect();
-    match hub
-        .query
-        .has_heavier_header_chain_than_tip(rec.hash, tip_h, &invalid)
-    {
-        Ok(heavier) => heavier,
-        Err(e) => {
-            warn!("node: startup header scan failed: {e} — catch-up");
-            true
-        }
-    }
-}
-
-#[doc(hidden)]
-pub fn startup_skip_from_hub(hub: &ChainHub) -> bool {
-    // Genesis stays in catch-up, same as a catch-up that accepts nothing.
-    // The header walk runs only when age and work would already skip.
-    let Some(tip_h) = hub.tip_height() else {
-        return false;
-    };
-    if tip_h == 0 || hub.tip_is_stale_for_ibd() || !hub.meets_minimum_chain_work() {
-        return false;
-    }
-    !stored_header_chain_heavier_than_tip(hub)
-}
-
 pub async fn startup_follows_without_catch_up(hub: &Arc<ChainHub>) -> bool {
     let hub = Arc::clone(hub);
     let joined = tokio::task::spawn_blocking(move || {
         let _region = BlockingRegion::enter();
-        startup_skip_from_hub(&hub)
+        hub.tip_is_current()
     })
     .await;
     match joined {

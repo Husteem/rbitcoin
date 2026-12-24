@@ -655,8 +655,19 @@ fn header_path_empty(ordered_empty: bool, headers_done: bool) -> bool {
 type AddrCooldown = HashMap<rbitcoin_net::NetAddr, Instant>;
 type AddrStrikes = HashMap<rbitcoin_net::NetAddr, u8>;
 
+/// Why startup's search for a first peer ended without one.
+enum NoFirstPeer {
+    Cancelled,
+    /// A block from `submitblock` or a peer that dialed us left nothing to
+    /// catch up to.
+    TipCurrent,
+    /// [`Peerless::GiveUp`] ran out of dials.
+    GaveUp,
+}
+
 /// Startup's search for the first peers.
 struct FirstPeers<'a, C> {
+    hub: &'a Arc<ChainHub>,
     dials: &'a mut dial::Dials,
     peer_sess: &'a mut PeerBookSession,
     perms: Option<&'a rbitcoin_net::peers::PeerHub>,
@@ -669,14 +680,13 @@ struct FirstPeers<'a, C> {
 impl<C: Fn() -> bool> FirstPeers<'_, C> {
     /// Dial waves of untried addresses until one settles with a peer. After
     /// `initial_dial_waves` waves, or with the book used up,
-    /// [`Peerless::GiveUp`] is an error once the last dial ends, and
-    /// [`Peerless::Redial`] waits and sweeps the book again. `None` is a cancel.
+    /// [`Peerless::GiveUp`] ends once the last dial ends, and
+    /// [`Peerless::Redial`] waits and sweeps the book again.
     async fn connect(
         mut self,
         cfg: &IbdConfig,
         named: usize,
-        tip_h: Option<u32>,
-    ) -> Result<Option<(Vec<peer_io::PeerSlot>, AddrCooldown, AddrStrikes)>, NetError> {
+    ) -> Result<(Vec<peer_io::PeerSlot>, AddrCooldown, AddrStrikes), NoFirstPeer> {
         // Cap to ~2× live target (never the whole book). With DNS/peers
         // persistence the book can be 300+ addresses; dialing them all at once
         // saturates FDs and yields 100+ "ready" slots that immediately die.
@@ -691,7 +701,7 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
         let mut dark = 0u32;
         while self.slots.is_empty() {
             if (self.cancelled)() {
-                return Ok(None);
+                return Err(NoFirstPeer::Cancelled);
             }
             waves += 1;
             self.peer_sess.pull_shared();
@@ -701,13 +711,11 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
                 tried.clone(),
                 &alive_dial_addrs(&[], self.perms),
                 &[],
-                tip_h,
+                self.hub.tip_height(),
             );
             tried.extend(wave.iter().copied());
             let settled = |s: &mut Self| s.dials.settle() || s.dials.can_start_wave();
-            if !self.gather(settled).await {
-                return Ok(None);
-            }
+            self.gather(settled).await?;
             if !self.slots.is_empty() {
                 break;
             }
@@ -723,16 +731,12 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
                 if wave.is_empty() && self.dials.i2p_full() {
                     // The book may hold untried I2P rows this wave left out.
                     waves -= 1;
-                    if !self.gather(Self::found_or_i2p_room).await {
-                        return Ok(None);
-                    }
+                    self.gather(Self::found_or_i2p_room).await?;
                     continue;
                 }
-                if !self.gather(Self::found_or_all_ended).await {
-                    return Ok(None);
-                }
+                self.gather(Self::found_or_all_ended).await?;
                 if self.slots.is_empty() {
-                    return Err(NetError::Protocol("no peers connected"));
+                    return Err(NoFirstPeer::GaveUp);
                 }
                 continue;
             }
@@ -747,15 +751,10 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
             }
             waves = 0;
             let until = Instant::now() + delay;
-            if !self
-                .gather(|s| !s.slots.is_empty() || Instant::now() >= until)
-                .await
-            {
-                return Ok(None);
-            }
+            self.wait_dark(until).await?;
         }
         self.slots.sort_by_key(|s| s.id);
-        Ok(Some((self.slots, self.cooldown, self.strikes)))
+        Ok((self.slots, self.cooldown, self.strikes))
     }
 
     fn found_or_i2p_room(&mut self) -> bool {
@@ -766,37 +765,78 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
         !self.slots.is_empty() || !self.dials.in_flight()
     }
 
-    /// Take dials as they end until `done`. False is a cancel.
-    async fn gather(&mut self, mut done: impl FnMut(&mut Self) -> bool) -> bool {
-        loop {
-            // A ban that landed while a dial was handshaking is not rechecked
-            // by the dial itself. Drop that slot here, so a wave whose only
-            // success is banned dials the next wave instead of starting IBD
-            // with no peers.
-            let perms = self.perms;
-            self.slots.retain(|s| {
-                let banned = dial::dial_result_banned(perms, s.net);
-                if banned {
-                    warn!("ibd: drop banned initial peer[{}] {}", s.id, s.net);
+    /// Wait until a carried dial brings a peer or `until`. A tip that is or
+    /// becomes current by then ends the search.
+    async fn wait_dark(&mut self, until: Instant) -> Result<(), NoFirstPeer> {
+        let mut judged = None;
+        while self.slots.is_empty() && Instant::now() < until {
+            let tip = self.hub.tip_hash();
+            if judged != Some(tip) {
+                judged = Some(tip);
+                let current = self.tip_is_current().await;
+                // A dial may have ended while the header scan ran.
+                self.take_ended(Duration::ZERO).await;
+                if current && self.slots.is_empty() && !(self.cancelled)() {
+                    return Err(NoFirstPeer::TipCurrent);
                 }
-                !banned
-            });
+            }
+            let step = until.min(Instant::now() + Duration::from_millis(50));
+            self.gather(|s| !s.slots.is_empty() || Instant::now() >= step)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn tip_is_current(&self) -> bool {
+        let hub = Arc::clone(self.hub);
+        tokio::task::spawn_blocking(move || {
+            let _region = rbitcoin_net::BlockingRegion::enter();
+            hub.tip_is_current()
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// Take dials as they end until `done`.
+    async fn gather(&mut self, mut done: impl FnMut(&mut Self) -> bool) -> Result<(), NoFirstPeer> {
+        loop {
+            self.drop_banned();
             if (self.cancelled)() {
-                return false;
+                return Err(NoFirstPeer::Cancelled);
             }
             if done(self) {
-                return true;
+                return Ok(());
             }
-            let ended = self.dials.wait_finished(Duration::from_millis(50)).await;
-            apply_dial_result(
-                self.peer_sess.book_mut(),
-                &ended,
-                &mut self.cooldown,
-                &mut self.strikes,
-                Instant::now(),
-            );
-            self.slots.extend(ended.slots);
+            self.take_ended(Duration::from_millis(50)).await;
         }
+    }
+
+    /// A ban that landed while a dial was handshaking is not rechecked by the
+    /// dial itself. Drop that slot here, so a wave whose only success is
+    /// banned dials the next wave instead of starting IBD with no peers.
+    fn drop_banned(&mut self) {
+        let perms = self.perms;
+        self.slots.retain(|s| {
+            let banned = dial::dial_result_banned(perms, s.net);
+            if banned {
+                warn!("ibd: drop banned initial peer[{}] {}", s.id, s.net);
+            }
+            !banned
+        });
+    }
+
+    /// Take the dials that end within `wait`.
+    async fn take_ended(&mut self, wait: Duration) {
+        let ended = self.dials.wait_finished(wait).await;
+        apply_dial_result(
+            self.peer_sess.book_mut(),
+            &ended,
+            &mut self.cooldown,
+            &mut self.strikes,
+            Instant::now(),
+        );
+        self.slots.extend(ended.slots);
+        self.drop_banned();
     }
 }
 
@@ -889,8 +929,7 @@ pub async fn ibd_outcome_cancellable(
             }
         }
     }
-    // Only this engine connects blocks until catch-up returns.
-    let _catch_up = hub.begin_catch_up();
+    let catch_up = hub.begin_catch_up_dial();
 
     if peers.is_empty() {
         return Err(NetError::Protocol("no peers for ibd"));
@@ -934,6 +973,7 @@ pub async fn ibd_outcome_cancellable(
         connect: cfg.connect.clone(),
     });
     let first = FirstPeers {
+        hub: &hub,
         dials: &mut dials,
         peer_sess: &mut peer_sess,
         perms: perms.as_deref(),
@@ -942,15 +982,39 @@ pub async fn ibd_outcome_cancellable(
         cooldown: HashMap::new(),
         strikes: HashMap::new(),
     };
-    let Some(first) = first.connect(&cfg, peers.len(), hub.tip_height()).await? else {
-        warn!("ibd: cancel during initial dial — stopping");
-        dials.shutdown().await;
-        return Ok(IbdOutcome {
-            accepted: 0,
-            caught_up: false,
-        });
+    let (initial_slots, boot_cooldown, boot_strikes) = match first.connect(&cfg, peers.len()).await
+    {
+        Ok(first) => first,
+        Err(NoFirstPeer::GaveUp) => return Err(NetError::Protocol("no peers connected")),
+        Err(end) => {
+            let caught_up = matches!(end, NoFirstPeer::TipCurrent);
+            if caught_up {
+                info!(
+                    "ibd: tip={:?} is current with no peer — exiting IBD",
+                    hub.tip_height()
+                );
+            } else {
+                warn!("ibd: cancel during initial dial — stopping");
+            }
+            dials.shutdown().await;
+            return Ok(IbdOutcome {
+                accepted: 0,
+                caught_up,
+            });
+        }
     };
-    let (initial_slots, boot_cooldown, boot_strikes) = first;
+    // Only this engine connects blocks from here until catch-up returns. A
+    // tip connect may still hold the lock, so wait for it off the reactor.
+    let _catch_up = {
+        let hub = Arc::clone(&hub);
+        tokio::task::spawn_blocking(move || {
+            let _region = rbitcoin_net::BlockingRegion::enter();
+            hub.catch_up_takes_chain(&catch_up);
+            catch_up
+        })
+        .await
+        .map_err(|_| NetError::Protocol("catch-up lease"))?
+    };
     let init_peer_tip = initial_slots
         .iter()
         .map(|s| s.peer_height)

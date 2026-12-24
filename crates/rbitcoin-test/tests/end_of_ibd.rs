@@ -1584,3 +1584,73 @@ async fn genesis_peer_journey() {
     wait_tip(rpc, 1, &hash).await;
     stop_run_p2p(rpc, node).await;
 }
+
+async fn submit_block(rpc: SocketAddr, block: &bitcoin::Block) {
+    let hex = bitcoin::consensus::encode::serialize_hex(block);
+    let out = jsonrpc(rpc, "submitblock", json!([hex])).await;
+    assert!(
+        out["error"].is_null() && out["result"].is_null(),
+        "submitblock refused: {out}"
+    );
+}
+
+/// The block producer of a small private chain restarts after days offline
+/// while its only `--connect` peer is gone. It connects the blocks its miner
+/// submits and the ones an inbound peer holds. Its tip is still old, so it
+/// stays in catch-up. The first block with a current time ends catch-up:
+/// Electrum opens and the next block connects too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn end_of_ibd_producer_restarts_without_its_peer() {
+    let wall = llvm_cov_wall(90, 180);
+    tokio::time::timeout(wall, producer_without_peer_journey())
+        .await
+        .expect("end_of_ibd_producer_restarts_without_its_peer wall");
+}
+
+async fn producer_without_peer_journey() {
+    let blocks = regtest_chain(6);
+    let dir = TestDatadir::new().unwrap();
+    let before = start_miner(dir.path().as_path()).await;
+    load_chain(&before, &blocks[..=3]);
+    before.hub.query.flush().unwrap();
+    before.shutdown().await;
+
+    // The peer's host is up and its node is not: every dial is hung up on.
+    let gone = tokio::net::TcpListener::bind(any_port()).await.unwrap();
+    let mut cfg = syncer_cfg(dir.path().as_path(), gone.local_addr().unwrap());
+    cfg.max_tip_age_secs = None;
+    let node = spawn_run_p2p(cfg);
+    let rpc = published_listener(dir.path().as_path(), "rpc", Duration::from_secs(30)).await;
+    let p2p = published_listener(dir.path().as_path(), "p2p", Duration::from_secs(30)).await;
+    drop(gone.accept().await.expect("catch-up dials its peer"));
+    let hang_up = tokio::spawn(async move { while gone.accept().await.is_ok() {} });
+
+    submit_block(rpc, &blocks[4]).await;
+    wait_height(rpc, 4).await;
+
+    let holder_dir = TestDatadir::new().unwrap();
+    let mut holder = start_miner(holder_dir.path().as_path()).await;
+    load_chain(&holder, &blocks);
+    holder.follow_from(p2p).await.unwrap();
+    wait_height(rpc, 6).await;
+    holder.shutdown().await;
+    assert!(
+        !published_path(dir.path().as_path(), "electrum").exists(),
+        "an old tip is still catch-up"
+    );
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as u32;
+    let fresh = mine_regtest_block(blocks[6].block_hash(), now - 60, 7, vec![]);
+    submit_block(rpc, &fresh).await;
+    published_listener(dir.path().as_path(), "electrum", Duration::from_secs(20)).await;
+    let next = mine_regtest_block(fresh.block_hash(), now - 30, 8, vec![]);
+    submit_block(rpc, &next).await;
+    wait_height(rpc, 8).await;
+    let info = jsonrpc(rpc, "getblockchaininfo", json!([])).await;
+    assert_eq!(info["result"]["initialblockdownload"], false, "{info}");
+    stop_run_p2p(rpc, node).await;
+    hang_up.abort();
+}

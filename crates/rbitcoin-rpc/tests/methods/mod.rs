@@ -9951,7 +9951,8 @@ fn submit_reject_reason_hashps_signet_gate_and_catch_up_warmup() {
             op_true_script(),
             vec![],
         );
-        let lease = hub.begin_catch_up();
+        let lease = hub.begin_catch_up_dial();
+        hub.catch_up_takes_chain(&lease);
         let e = rpc_err(&ctx, "submitblock", vec![json!(block_hex(&b1))]);
         assert_eq!(e["code"], ERR_IN_WARMUP, "{e}");
         assert_eq!(hub.tip_height(), Some(0));

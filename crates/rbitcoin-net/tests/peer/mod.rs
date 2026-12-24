@@ -2816,7 +2816,8 @@ async fn blocktxn_refused_during_catch_up_keeps_the_session() {
     let _ = sent(&mut ann_rx);
     let _ = sent(&mut other_rx);
 
-    let _lease = hub.begin_catch_up();
+    let _lease = hub.begin_catch_up_dial();
+    hub.catch_up_takes_chain(&_lease);
     let bt = BlockTransactions {
         block_hash: hash,
         transactions: vec![a.txdata[1].clone()],
@@ -2849,7 +2850,8 @@ async fn body_fallback_asks_no_peer_while_catch_up_owns_the_chain() {
     let mut follow = PeerFollowState::new();
     let hash = a.block_hash();
 
-    let _lease = hub.begin_catch_up();
+    let _lease = hub.begin_catch_up_dial();
+    hub.catch_up_takes_chain(&_lease);
     on_blocktxn_unconnectable(&hub, &ann_tx, &mut follow, Some(announcer.as_ref()), hash).unwrap();
     assert!(
         !asked_witness(&sent(&mut ann_rx), hash),
@@ -2913,7 +2915,8 @@ async fn compact_block_asks_nothing_while_catch_up_owns_the_chain() {
     // A solicited compact block, so the reconstruct path runs.
     follow.requested_blocks.ask(&hub, hash);
 
-    let _lease = hub.begin_catch_up();
+    let _lease = hub.begin_catch_up_dial();
+    hub.catch_up_takes_chain(&_lease);
     on_cmpctblock(
         &hub,
         &ann_tx,
