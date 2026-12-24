@@ -5068,7 +5068,11 @@ fn a_reorg_trims_the_clusters_returning_txs_join() {
     let lift = vec![json!(lifted), json!(0), json!(1_000_000)];
     rpc_ok(&ctx, "prioritisetransaction", lift);
 
+    let writes = || ctx.mempool.meter_unbroadcast_drops.load(Ordering::Relaxed);
+    let before = writes();
     rpc_ok(&ctx, "invalidateblock", vec![block]);
+    // Each write syncs the whole set, so 142 dropped txs share one.
+    assert_eq!(writes() - before, 1);
     let pool: std::collections::BTreeSet<String> =
         serde_json::from_value(rpc_ok0(&ctx, "getrawmempool")).unwrap();
     let mut want = ids(&chains[1]);
