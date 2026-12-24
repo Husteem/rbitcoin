@@ -7800,7 +7800,8 @@ impl MempoolHub {
     pub fn reorg_reaccept(self: &Arc<Self>, txs: &[Transaction]) -> usize {
         let utxo = self.utxo_provider();
         let batch = self.begin_tentative();
-        self.lock_write().begin_reorg();
+        let gone = self.lock_write().begin_reorg();
+        self.unindex_evicted(&gone);
         let mut admitted: Vec<(&Transaction, Vec<TxOut>)> = Vec::new();
         for tx in txs.iter().filter(|t| !t.is_coinbase()) {
             if let Ok(prevouts) = self.staged_reorg_admit(tx, &utxo, batch) {

@@ -940,7 +940,7 @@ fn incremental_body_and_slot_only_persist_due() {
         slots.write_all(&[0xab]).unwrap();
         slots.sync_all().unwrap();
     }
-    mp.testing_pin_full_slot_table();
+    mp.testing_set_slot_cap(mp.live_count());
     mp.set_now_ms(PERSIST_INTERVAL_MS * 2);
     mp.persist_due().unwrap();
     let on_disk = fs::read(dir.join("slots")).unwrap();
@@ -1042,7 +1042,7 @@ fn flush_generation_and_abandon_live_reopen_neighborhood() {
     put_live(&mut mp2, &Txid::from_byte_array([0x81; 32]), 1, 400);
     put_live(&mut mp2, &Txid::from_byte_array([0x82; 32]), 1, 400);
     mp2.flush().unwrap();
-    mp2.testing_pin_full_slot_table();
+    mp2.testing_set_slot_cap(mp2.live_count());
     assert_eq!(mp2.abandon_live().unwrap(), 2);
     drop(mp2);
     let mp2 = Mempool::open_or_create(&dir2).unwrap();

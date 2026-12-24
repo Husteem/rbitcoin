@@ -6,6 +6,6 @@ Fixed
   pool now drops what pays least once, after all of them are back. It holds up
   to 983,040 transactions; the rest of the table is left for a reorg or a
   package (#2626).
-- **A cheap transaction no longer takes the slot of one that pays more** when
-  the slot table is full, and a package that fails no longer costs another
-  transaction its place (#2626).
+- **At that limit, a cheap transaction no longer takes the slot of one that
+  pays more.** A package with a member that is refused no longer costs another
+  transaction its place either (#2626).

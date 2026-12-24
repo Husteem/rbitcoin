@@ -990,23 +990,23 @@ fn package_member_cannot_replace_a_parent_of_an_earlier_member() {
     );
 }
 
-/// The trim for a slot picks a chunk that is no member, but `unlink_tree`
-/// removes its descendants too, and one is a member. The package fails.
+/// A package extends a pooled chain past the live limit. The trim drops its
+/// last member, the tail of the chain, so the package fails and the parent
+/// stays.
 #[test]
-fn package_slot_eviction_does_not_remove_a_descendant_member() {
+fn a_package_over_the_live_limit_leaves_its_pool_parent() {
     let dir = tmp_dir();
     let (ops, utxos) = chain_coins(&[100_000]);
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     let parent = spend_tx(ops[0], 99_000);
     mp.accept_tx(&parent, &utxos, TIP_OK).unwrap();
     mp.store.live_limit = 2;
-    // Equal feerates keep parent and child in separate chunks; the worst
-    // chunk names only the parent, whose descendant is the package member.
+    // Equal feerates keep each tx in a chunk of its own.
     let first = spend_tx(out_of(&parent, 0), 98_000);
     let second = spend_tx(out_of(&first, 0), 97_000);
     let err = mp
         .accept_package(&[first.clone(), second.clone()], &utxos, TIP_OK)
-        .expect_err("package cannot evict its member through the parent");
+        .expect_err("the trim drops the last member");
     assert_eq!(err.to_string(), "policy: mempool full");
     assert_eq!(
         package_live_set(&mp),
@@ -2495,7 +2495,7 @@ fn maybe_compact_runs_when_dead_catches_live_or_nothing_live_remains() {
                 .slot,
         );
     }
-    mp.store.testing_pin_full_slot_table();
+    mp.store.testing_set_slot_cap(mp.store.live_count());
     mp.store.mark_slot_dead(slots[0]).unwrap();
     let (_f, live, dead) = mp.store.slot_stats();
     assert_eq!((mp.store.meta().slot_cap, live, dead), (4, 3, 1));
@@ -2528,11 +2528,10 @@ fn maybe_compact_runs_when_dead_catches_live_or_nothing_live_remains() {
     );
 }
 
-/// The slot table is full and the pool is at its weight limit. A new tx
-/// that pays less than every resident would take a resident's slot and then
-/// be dropped by the weight trim. It is refused before the resident leaves.
+/// The pool is at its live limit and its weight limit. A new tx that pays
+/// less than every resident is the one the trim drops.
 #[test]
-fn slot_cap_keeps_the_resident_when_the_trim_would_drop_the_new_tx() {
+fn a_tx_that_pays_less_than_every_resident_takes_no_slot() {
     let dir = tmp_dir();
     let (ops, utxos) = chain_coins(&[100_000, 100_000, 100_000, 100_000]);
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
@@ -2553,6 +2552,56 @@ fn slot_cap_keeps_the_resident_when_the_trim_would_drop_the_new_tx() {
     for tx in &residents {
         assert!(mp.graph.contains(&tx.compute_txid()), "resident stays");
     }
+}
+
+/// A pool saved with every slot taken is over its live limit when it loads.
+/// The next admit makes room before it needs a slot, and says what left. A
+/// reorg starts with the same room.
+#[test]
+fn a_pool_with_no_slot_left_makes_room_for_the_next_tx() {
+    let full = || {
+        let dir = tmp_dir();
+        let (ops, utxos) = chain_coins(&[100_000; 5]);
+        let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+        let ids = [90_000, 80_000, 70_000, 60_000].map(|value| {
+            let op = ops[(90_000 - value) as usize / 10_000];
+            mp.accept_tx(&spend_tx(op, value), &utxos, TIP_OK)
+                .unwrap()
+                .txid
+        });
+        mp.store.testing_set_slot_cap(4);
+        mp.store.slot_max = 4;
+        mp.store.live_limit = 2;
+        (dir, mp, ids, spend_tx(ops[4], 50_000), utxos)
+    };
+    let (_dir, mut mp, ids, new, utxos) = full();
+    let r = mp.accept_tx(&new, &utxos, TIP_OK).expect("it pays most");
+    assert_eq!(
+        BTreeSet::from_iter(r.evicted),
+        BTreeSet::from_iter(ids[..3].to_vec())
+    );
+    assert_eq!(package_live_set(&mp), BTreeSet::from([ids[3], r.txid]));
+
+    let (_dir, mut mp, ids, new, utxos) = full();
+    let low = ver_tx(&[new.input[0].previous_output], 2, vec![pay(99_900)]);
+    mp.accept_tx(&low, &utxos, TIP_OK).unwrap_err();
+    assert_eq!(
+        BTreeSet::from_iter(mp.take_failed_evictions()),
+        BTreeSet::from_iter(ids[..2].to_vec())
+    );
+
+    // The room it makes can cost the new tx its own parent.
+    let (_dir, mut mp, ids, _, utxos) = full();
+    let orphaned = spend_tx(OutPoint::new(ids[0], 0), 10_000);
+    mp.accept_tx(&orphaned, &utxos, TIP_OK).unwrap_err();
+    assert_eq!(package_live_set(&mp), BTreeSet::from([ids[2], ids[3]]));
+
+    let (_dir, mut mp, ids, _, _) = full();
+    assert_eq!(
+        BTreeSet::from_iter(mp.begin_reorg()),
+        BTreeSet::from_iter(ids[..2].to_vec())
+    );
+    assert_eq!(mp.end_reorg(), Vec::new());
 }
 
 /// A pool pinned at its slot cap reuses the slot each admit evicts, so the
@@ -2888,12 +2937,11 @@ fn spared_tail_trim_takes_its_lower_feerate_sibling() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Free-slot eviction. A session reaches it only when the slot table is
-/// at `MAX_SLOT_CAP` (1_048_576) and every row is live. The pin pretends
-/// the table is already there. Weight-budget eviction is the full-pool
-/// journey; this is the slot-table stop.
+/// A session reaches the live limit only with close to a million txs, so the
+/// pin lowers it. Weight-budget eviction is the full-pool journey; this is
+/// the stop at the live limit.
 #[test]
-fn a_full_pinned_slot_table_evicts_one_chunk_then_stops() {
+fn a_pool_at_its_live_limit_evicts_one_chunk_then_stops() {
     let dir = tmp_dir();
     let (ops, utxos) = chain_coins(&[100_000, 90_000, 80_000]);
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
@@ -2904,7 +2952,7 @@ fn a_full_pinned_slot_table_evicts_one_chunk_then_stops() {
     mp.accept_tx(&mid, &utxos, TIP_OK).unwrap();
     rbitcoin_mempool::testutil::pin_live_limit(&mut mp.store);
     mp.accept_tx(&incoming, &utxos, TIP_OK).unwrap();
-    assert_eq!(mp.live_count(), 2, "one eviction frees the pinned table");
+    assert_eq!(mp.live_count(), 2, "one eviction is enough");
     assert!(mp.graph.contains(&incoming.compute_txid()));
 }
 

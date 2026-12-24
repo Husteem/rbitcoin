@@ -2178,9 +2178,21 @@ impl ActiveMempool {
             }
             compacted?;
         }
-        let committed = self.insert_after_script(&body, prep, trim, deltas);
-        if let Ok(r) = &committed {
-            self.inherit_tentative(r.txid, tx);
+        self.last_evicted.clear();
+        // Only a pool loaded over its limit, or a reserve used up, gets here.
+        // The insert itself then checks that no parent of `tx` left.
+        let made_room = if trim && self.store.is_full() {
+            self.evict_to_budget()
+        } else {
+            Vec::new()
+        };
+        let mut committed = self.insert_after_script(&body, prep, trim, deltas);
+        match &mut committed {
+            Ok(r) => {
+                r.evicted.extend(made_room);
+                self.inherit_tentative(r.txid, tx);
+            }
+            Err(_) => self.last_evicted.extend(made_room),
         }
         committed
     }
@@ -2803,8 +2815,11 @@ impl ActiveMempool {
 
     /// Disconnected txs are about to return. No admit in between trims for a
     /// slot, so none takes a parent whose child is still to come.
-    pub fn begin_reorg(&mut self) {
+    /// They find the whole reserve free. Returns every txid dropped for that.
+    pub fn begin_reorg(&mut self) -> Vec<Txid> {
+        let gone = self.evict_to_budget();
         self.reorg_open = true;
+        gone
     }
 
     /// The one trim after the disconnected txs returned.
@@ -2813,8 +2828,9 @@ impl ActiveMempool {
         self.evict_to_budget()
     }
 
-    /// Remove lowest-feerate chunks until the pool is within its limits, as
-    /// Core `LimitMempoolSize` does. Returns every txid dropped.
+    /// Remove lowest-feerate chunks until the pool is within its limits. Core
+    /// `LimitMempoolSize` does so for the size; the limit on the number of txs
+    /// is ours. Returns every txid dropped.
     pub fn evict_to_budget(&mut self) -> Vec<Txid> {
         let mut gone = Vec::new();
         while self.over_limits() {
