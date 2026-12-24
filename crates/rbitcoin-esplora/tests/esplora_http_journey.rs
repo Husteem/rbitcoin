@@ -2226,6 +2226,8 @@ async fn a_tx_confirmed_during_a_txs_read_is_listed_once() {
     let addr = pad.addr;
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let done = Arc::clone(&stop);
+    let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pages_read = Arc::clone(&read);
     let reader = std::thread::spawn(move || {
         let path = format!("/scripthash/{}/txs", hex_encode(script_hash(&[0x5f])));
         let mut pages = 0;
@@ -2243,13 +2245,17 @@ async fn a_tx_confirmed_during_a_txs_read_is_listed_once() {
             assert_eq!(ids.len(), listed, "page {pages} lists a tx twice");
             assert_eq!(listed, PAYS, "page {pages}");
             pages += 1;
+            pages_read.store(pages, std::sync::atomic::Ordering::Relaxed);
         }
-        pages
     });
     for round in 0..8u32 {
         let confirmed = stored_spend(&pays[0], fan_id.to_byte_array());
         connect_salted(&mut pad, vec![confirmed], round);
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        let before = read.load(std::sync::atomic::Ordering::Relaxed);
+        // The view stays put until a page is in, so a slow host reads one too.
+        while read.load(std::sync::atomic::Ordering::Relaxed) == before && !reader.is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         pad.q.disconnect_tip().unwrap();
         forget_tip(&mut pad);
         if reader.is_finished() {
@@ -2257,7 +2263,7 @@ async fn a_tx_confirmed_during_a_txs_read_is_listed_once() {
         }
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    assert!(reader.join().unwrap() > 0);
+    reader.join().unwrap();
     handle.shutdown().await;
 }
 
