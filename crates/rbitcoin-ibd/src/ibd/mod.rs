@@ -554,10 +554,10 @@ impl PeerBookSession {
         shared: Option<std::sync::Arc<std::sync::Mutex<rbitcoin_net::seeds::AddrMan>>>,
         pins: &[rbitcoin_net::NetAddr],
     ) -> Self {
-        let mut book = rbitcoin_net::seeds::AddrMan::new();
+        let mut book = rbitcoin_net::seeds::AddrMan::new().empty_for_pins();
         if let Some(ref s) = shared {
             let g = s.lock().unwrap_or_else(|e| e.into_inner());
-            book = g.empty_like();
+            book = g.empty_for_pins();
             for &pin in pins {
                 if g.entry_of(&pin).is_some() {
                     book.copy_row_from(&g, pin);
@@ -607,10 +607,12 @@ impl PeerBookSession {
         if let Some(ref s) = self.shared {
             if let Ok(mut g) = s.lock() {
                 if self.pinned {
+                    let mut book = self.book.clone();
                     for &pin in &self.seen {
+                        book.merge_seen_from(&g, pin);
                         g.evict_one(pin);
-                        if self.book.entry_of(&pin).is_some() {
-                            g.copy_row_from(&self.book, pin);
+                        if book.entry_of(&pin).is_some() {
+                            g.copy_row_from(&book, pin);
                         }
                     }
                     return;

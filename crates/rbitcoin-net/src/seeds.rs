@@ -442,6 +442,8 @@ pub struct AddrMan {
     /// `--i2p-sam`. Default off.
     pub i2p_reachable: bool,
     pub cjdns_reachable: bool,
+    /// The catch-up book of `--connect` targets: a proxied name is a peer.
+    names_dialable: bool,
     /// Netgroup of the peer that taught each learned row. RAM only: a row
     /// loaded from the `peers` file, a seed, or a row first added by a dial
     /// has none; a learned row keeps its source after the node connects to
@@ -475,9 +477,11 @@ impl AddrMan {
         Self::default()
     }
 
-    /// An empty book that groups and dials like this one.
-    pub fn empty_like(&self) -> Self {
+    /// An empty book for `--connect` targets that groups and dials like this
+    /// one, and dials names too.
+    pub fn empty_for_pins(&self) -> Self {
         Self {
+            names_dialable: true,
             asmap: self.asmap.clone(),
             only_net: self.only_net.clone(),
             onion_reachable: self.onion_reachable,
@@ -583,7 +587,7 @@ impl AddrMan {
 
     #[doc(hidden)]
     pub fn dialable(&self, addr: NetAddr) -> bool {
-        !matches!(addr, NetAddr::Name { .. })
+        (self.names_dialable || !matches!(addr, NetAddr::Name { .. }))
             && !matches!(addr, NetAddr::I2p { port, .. } if port != 0)
             && self.reachable(OnlyNet::of(addr))
     }
@@ -601,26 +605,27 @@ impl AddrMan {
         }
     }
 
-    /// The networks whose recent dials all go nowhere: this many rows failed
-    /// within [`DIAL_ATTEMPT_RECENT`]. A host with no route to a network
-    /// fails each row at once, and only the row itself is paced.
-    fn failing_nets(&self, now: Instant) -> Vec<OnlyNet> {
-        const FAILED_ROWS: usize = 3;
-        let failed: Vec<OnlyNet> = self
+    /// The networks with this many rows dialled within
+    /// [`DIAL_ATTEMPT_RECENT`]. When such a network still has no peer, the
+    /// host may have no route to it: each dial then fails at once, and only
+    /// the row itself is paced.
+    fn tried_nets(&self, now: Instant) -> Vec<OnlyNet> {
+        const TRIED_ROWS: usize = 3;
+        let tried: Vec<OnlyNet> = self
             .last_attempt
             .iter()
-            .filter(|(a, t)| attempt_is_recent(**t, now) && self.flags_of(a).failed_last_connect())
+            .filter(|(_, t)| attempt_is_recent(**t, now))
             .map(|(a, _)| OnlyNet::of(*a))
             .collect();
         OnlyNet::ALL
             .into_iter()
-            .filter(|net| failed.iter().filter(|f| *f == net).count() >= FAILED_ROWS)
+            .filter(|net| tried.iter().filter(|t| *t == net).count() >= TRIED_ROWS)
             .collect()
     }
 
     /// Reachable dial candidates with independent fresh opportunities for
     /// networks absent from full-relay/manual peers and pending dials. A
-    /// network in [`Self::failing_nets`] gets none until a failure is old.
+    /// network in [`Self::tried_nets`] gets none until a dial is old.
     /// Existing tiers, recent-attempt pacing and netgroup exclusions apply.
     pub fn take_dial_candidates_net(
         &self,
@@ -673,7 +678,7 @@ impl AddrMan {
             .into_iter()
             .chain(overlay.into_iter().map(|(_, a)| a))
             .collect();
-        let mut offered = self.failing_nets(now);
+        let mut offered = self.tried_nets(now);
         let mut offers = Vec::new();
         for &addr in &pool {
             let net = OnlyNet::of(addr);

@@ -1266,9 +1266,9 @@ fn fixed_seed_reachability_and_overlay_dial_batching() {
     assert_eq!(paced.take_dial_candidates_net(8, &empty, &[], &[]).len(), 5);
 }
 
-/// A network this host cannot reach fails every dial. It loses the one free
-/// slot after three rows, not after the whole book, and gets it back once one
-/// of those failures is old.
+/// A network this host cannot reach never brings a peer. It loses the one free
+/// slot after three dials, not after the whole book, and gets it back once one
+/// of them is old.
 #[test]
 fn a_network_without_a_route_frees_the_last_slot() {
     let empty = HashSet::new();
@@ -1284,8 +1284,8 @@ fn a_network_without_a_route_frees_the_last_slot() {
         if OnlyNet::of(got) == OnlyNet::Ipv4 {
             break;
         }
+        // All that tip-follow records of a dial it queues.
         unrouted.note_attempt_addr(got);
-        unrouted.note_connect_failed_addr(got, false);
         lost.push(got);
     }
     assert_eq!(lost.len(), 3, "{lost:?}");

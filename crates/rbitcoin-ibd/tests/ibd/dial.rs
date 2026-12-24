@@ -1021,6 +1021,31 @@ fn dial_wave_with_connect_targets_dials_only_them() {
     assert!(wave.is_empty(), "{wave:?}");
 }
 
+/// Behind a proxy a `--connect` name is dialled by name. Catch-up picks it,
+/// also when it is the one cooling, and the shared book never lists it.
+#[test]
+fn dial_wave_picks_a_proxied_connect_name() {
+    let name = rbitcoin_net::NetAddr::name("peer.example", 8333).unwrap();
+    let shared = Arc::new(std::sync::Mutex::new(AddrMan::new()));
+    let sess = rbitcoin_ibd::PeerBookSession::pinned(Some(Arc::clone(&shared)), &[name]);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _rt = rt.enter();
+    let wave =
+        |exclude| dials_to(&[name], None).start_wave(sess.book(), 8, exclude, &[], &[], None);
+    assert_eq!(wave(HashSet::new()), [name]);
+    let now = Instant::now();
+    let cooldown = HashMap::from([(name, now + Duration::from_secs(60))]);
+    let mut exclude = HashSet::from([name]);
+    let none = HashSet::new();
+    let pick = admit_cooldown_fallback(sess.book(), &mut exclude, &[], &cooldown, now, &none);
+    assert_eq!(pick, Some(name));
+    assert_eq!(wave(exclude), [name]);
+    drop(sess);
+    assert!(shared.lock().unwrap().is_empty());
+}
+
 /// A banned book row is excluded before selection: refused at dial
 /// time it would still spend its netgroup in every wave while its
 /// rank is unchanged. Nothing is dialled, like above.

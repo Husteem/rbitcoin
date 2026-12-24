@@ -1052,15 +1052,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     } else if config.listen.proxy.is_some() {
         proxied_connect_names(&config.listen.connect_dns, config.network)
     } else {
-        resolve_connect_dns(&config.listen.connect_dns, config.network).await
+        resolve_connect_dns(&config, &node.peers).await
     };
-    if config.trust_peer_host.is_some() {
-        for addr in &dns_resolved {
-            if let rbitcoin_net::NetAddr::Ip(sock) = addr {
-                node.peers.note_trust_resolved(*sock);
-            }
-        }
-    }
     for c in &config.listen.connect {
         addrman.add_addr(*c);
     }
@@ -1233,8 +1226,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     let mut pins = config.listen.connect.clone();
     pins.extend(dns_resolved);
     if pinned_only && pins.is_empty() {
-        let hosts = &config.listen.connect_dns;
-        let resolve = || resolve_connect_dns(hosts, config.network);
+        let resolve = || resolve_connect_dns(&config, &node.peers);
         pins = await_connect_dns(&node.hub, &shutdown, peerless, resolve).await;
     }
     let pinned = pinned_only.then_some(pins.as_slice());
@@ -2217,13 +2209,18 @@ fn lookup_peer_host(host: &str, port: u16) -> Result<NetAddr, String> {
         .map_err(|e| e.to_string())
 }
 
-pub async fn resolve_connect_dns(hosts: &[String], network: Network) -> Vec<rbitcoin_net::NetAddr> {
+/// Look the `--connect` names up. The `--trust-peer` name's address is noted
+/// on `peers`, which refuses a dial to any other.
+pub async fn resolve_connect_dns(
+    config: &NodeConfig,
+    peers: &rbitcoin_net::PeerHub,
+) -> Vec<NetAddr> {
+    let hosts = config.listen.connect_dns.clone();
     if hosts.is_empty() {
         return Vec::new();
     }
-    let hosts = hosts.to_vec();
-    let port = network.default_p2p_port();
-    tokio::task::spawn_blocking(move || {
+    let port = config.network.default_p2p_port();
+    let found: Vec<NetAddr> = tokio::task::spawn_blocking(move || {
         hosts
             .iter()
             .filter_map(|h| match lookup_peer_host(h, port) {
@@ -2236,7 +2233,13 @@ pub async fn resolve_connect_dns(hosts: &[String], network: Network) -> Vec<rbit
             .collect()
     })
     .await
-    .unwrap_or_default()
+    .unwrap_or_default();
+    if config.trust_peer_host.is_some() {
+        for sock in found.iter().filter_map(|a| a.socket_addr()) {
+            peers.note_trust_resolved(sock);
+        }
+    }
+    found
 }
 
 /// `--connect` names of which none resolved at start-up: look them up again,
@@ -2255,6 +2258,9 @@ where
     if peerless == Peerless::GiveUp {
         return Vec::new();
     }
+    // The hub redials the names itself outside catch-up, and would sync a
+    // half-done chain on the tip path.
+    let _catch_up = hub.begin_catch_up_dial();
     for dark in 1u32.. {
         if startup_follows_without_catch_up(hub).await {
             break;
@@ -2881,8 +2887,8 @@ pub async fn run_ibd_or_skip(
     let mut targets = ibd_targets.to_vec();
     // An empty pinned list is a failed resolve, not a reason to wait for the
     // peers file.
-    let wait_for_discovery =
-        pinned.is_none() && awaiting_dialable && matches!(peerless, Peerless::Redial { .. });
+    let awaiting_dialable = awaiting_dialable && pinned.is_none();
+    let wait_for_discovery = awaiting_dialable && matches!(peerless, Peerless::Redial { .. });
     if targets.is_empty() {
         if wait_for_discovery {
             info!("ibd: no dialable address yet — keeping catch-up open while discovery continues");

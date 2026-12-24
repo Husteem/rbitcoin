@@ -537,6 +537,8 @@ async fn unresolved_connect_names_are_looked_up_again() {
     let lookups = std::cell::Cell::new(0);
     let sd = Shutdown::new();
     let resolve = || {
+        // The hub's own redial of the names would sync outside catch-up.
+        assert!(n.node.hub.catch_up_running());
         lookups.set(lookups.get() + 1);
         std::future::ready(if lookups.get() == 3 {
             vec![found]
@@ -552,6 +554,24 @@ async fn unresolved_connect_names_are_looked_up_again() {
     sd.request();
     let got = await_connect_dns(&n.node.hub, &sd, redial, resolve).await;
     assert_eq!((got, lookups.get()), (vec![], 3));
+}
+
+/// Catch-up dials the socket a `--trust-peer` name resolved to, so each
+/// lookup tells the hub which one that is.
+#[tokio::test]
+async fn a_resolved_trust_peer_name_may_be_dialed() {
+    let mut cfg = NodeConfig::default();
+    cfg.trust_peer_host = Some("localhost:18444".into());
+    cfg.listen.connect_dns = vec!["localhost:18444".into()];
+    let (peers, _rx) = peer_hub_with_dialer();
+    peers.set_connect_hosts(cfg.listen.connect_dns.clone(), 18444);
+    peers.set_trust_peer(None, cfg.trust_peer_host.clone());
+    let found = resolve_connect_dns(&cfg, &peers).await;
+    let dial = |addr| peers.dial_net(addr, PeerConnType::Manual);
+    assert_eq!(found.len(), 1);
+    dial(found[0]).expect("the resolved address");
+    let other = NetAddr::Ip("198.51.100.7:18444".parse().unwrap());
+    assert!(dial(other).is_err());
 }
 
 #[test]
@@ -2762,6 +2782,27 @@ fn refill_outbound_groups_noban_and_overlay_opportunities() {
     refill_outbound_full_relay(&NodeConfig::default(), &peers, &shared, 16);
     assert!(dial_sockets(&mut rx).is_empty());
     drop(held);
+
+    // An IPv4-only host: every IPv6 dial ends at once. The last slot goes to
+    // an IPv4 row after three of them (#2787).
+    let (peers, mut rx) = peer_hub_with_dialer();
+    let live = NetAddr::Ip("45.1.0.1:18444".parse().unwrap());
+    let _live = register_peer(&peers, live, PeerConnType::OutboundFullRelay);
+    let v4: SocketAddr = "45.2.0.1:18444".parse().unwrap();
+    let mut rows: Vec<SocketAddr> = (1..=6)
+        .map(|i| format!("[2606:470{i}::1]:18444").parse().unwrap())
+        .collect();
+    rows.push(v4);
+    let shared = book_with(&rows, &[], &[]);
+    let dialed: Vec<SocketAddr> = (0..4)
+        .flat_map(|_| {
+            refill_outbound_full_relay(&NodeConfig::default(), &peers, &shared, 2);
+            dial_sockets(&mut rx)
+        })
+        .collect();
+    assert_eq!(dialed.len(), 4, "{dialed:?}");
+    assert!(dialed[..3].iter().all(SocketAddr::is_ipv6), "{dialed:?}");
+    assert_eq!(dialed[3], v4);
 
     // Manual peers hold their /16; inbound peers do not.
     let (peers, mut rx) = peer_hub_with_dialer();
