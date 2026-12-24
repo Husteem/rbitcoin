@@ -5099,7 +5099,7 @@ impl MempoolHub {
 
     /// Package-level fee/trim failure, as Core: only this pair is cached. The
     /// child stays parked for every announcer, and can still enter with
-    /// another witness of the parent, or once the parent finds a better pair.
+    /// another witness of the parent.
     fn record_failed_pair_fee(&self, key: Wtxid) {
         self.note_reconsiderable_reject(key);
     }

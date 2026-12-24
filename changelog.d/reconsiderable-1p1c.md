@@ -24,10 +24,8 @@ Changed
   alone if it now clears the floor). Failed packages (other than parent
   failure, unresolved prevout, concurrent duplicate, durable store fault, or
   `mempool full`) record the package hash as reconsiderable; non-hard
-  package/pool failures (fee, trim, cluster limit, RBF) drop only the sending
-  peer's announcement (and mark the child wtxid reconsiderable only when it was
-  the last announcer, preventing a stuffed-witness parent from censoring
-  another peer's parked child), while hard child-specific failures evict the
+  package/pool failures (fee, trim, cluster limit, RBF) leave the child parked
+  for every announcer, while hard child-specific failures evict the
   child globally. The orphanage also caps
   global announcement latency score at 3,000 (`1` per announcement plus
   `vin.len() / 10` per unique orphan), evicting the oldest announcement from
