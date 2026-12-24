@@ -1296,6 +1296,15 @@ fn a_catch_up_pool_does_not_report_a_mined_tx_as_pooled() {
     assert_eq!(raw["blockhash"], json!(hash), "{raw}");
     assert_eq!(raw["confirmations"], json!(1), "{raw}");
     assert_eq!(raw["in_mempool"], json!(false), "{raw}");
+    // Its block can be pruned while the pool still has the transaction.
+    ctx.query
+        .set_pruneheight(hub.tip_height().map(Height))
+        .unwrap();
+    let pruned = rpc_ok(&ctx, "getrawtransaction", vec![id.clone(), json!(true)]);
+    assert_eq!(pruned, raw);
+    let (status, body) = rest_text(&ctx, &format!("/rest/tx/{txid}.hex"), "");
+    assert_eq!((status.as_u16(), body.trim()), (200, hex.as_str()));
+    ctx.query.set_pruneheight(None).unwrap();
     let raw = rpc_ok(
         &ctx,
         "getrawtransaction",

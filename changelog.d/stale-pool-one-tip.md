@@ -4,8 +4,8 @@ Changed
   restart that has to catch up, the saved mempool can hold transactions that
   are already mined. `getmempoolentry`, `getmempoolinfo`,
   `getmempoolancestors`, `getmempooldescendants`, `getmempoolcluster`,
-  `getmempoolfeeratediagram` and `gettxspendingprevout` now return `-10` until
-  the pool has been checked, as `getrawmempool` already did (#2356).
+  `getmempoolfeeratediagram` and `gettxspendingprevout` now return `-10` while
+  such a pool is not empty, as `getrawmempool` already did (#2356).
 
 Fixed
 

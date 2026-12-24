@@ -575,7 +575,8 @@ impl RawTxHit {
 }
 
 /// Mempool hit, otherwise the chain row. A pool that is not maintained may
-/// hold mined transactions, so there the chain answers first. No `blockhash`.
+/// hold mined transactions, so there the chain answers first, with the pool's
+/// copy when the block is pruned. No `blockhash`.
 /// The caller already refused the genesis coinbase.
 pub(crate) fn locate_raw_tx(ctx: &RpcContext, want: [u8; 32]) -> Result<Option<RawTxHit>, Value> {
     let tid = Txid::from_byte_array(want);
@@ -596,10 +597,12 @@ pub(crate) fn locate_raw_tx(ctx: &RpcContext, want: [u8; 32]) -> Result<Option<R
     if pooled.is_some() && confirmed_tx_header(ctx, fk)?.is_none() {
         return Ok(pooled);
     }
-    let tx = ctx
-        .query
-        .reconstruct_tx(fk)
-        .map_err(|e| map_query(e, ERR_INVALID_ADDRESS_OR_KEY, RAW_TX_PRUNED))?;
+    let tx = match (ctx.query.reconstruct_tx(fk), pooled) {
+        (Err(rbitcoin_store::StoreError::Pruned { .. }), Some(RawTxHit::Mempool(tx))) => tx,
+        (stored, _) => {
+            stored.map_err(|e| map_query(e, ERR_INVALID_ADDRESS_OR_KEY, RAW_TX_PRUNED))?
+        }
+    };
     Ok(Some(RawTxHit::Chain { tx, fk }))
 }
 
