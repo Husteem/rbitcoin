@@ -13,7 +13,7 @@ use bitcoin::{
 use rbitcoin_ibd::ibd::confirm::{ConfirmRejectClass, RejectParent};
 use rbitcoin_ibd::ibd::events::{
     apply_block_framed, apply_cascade_reject, apply_confirm_reject, complete_stored_headers,
-    disconnect_all_peers, drain_ready_peer_and_body_events, on_empty_headers,
+    disconnect_all_peers, drain_ready_peer_and_body_events, next_ctrl_event, on_empty_headers,
     on_known_headers_batch, ordered_live_has_header_room, FramedBody,
 };
 use rbitcoin_ibd::ibd::header_walk::InFlight;
@@ -282,9 +282,12 @@ fn known_batch_asks_only_for_a_full_window() {
 
 /// A headers message that arrives while the header thread's queue is full
 /// waits on the ctrl channel. It is written once the thread has room, not
-/// dropped with a failed send.
+/// dropped with a failed send. That holds for the loop's drain and for its
+/// wait between turns.
 #[test]
 fn ctrl_headers_wait_for_a_full_header_queue_and_are_written() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
     let (dir, hub) = open("drain-full-queue");
     let hub = Arc::new(hub);
     let (s0, _peer_rx) = peer(0, 10);
@@ -305,13 +308,13 @@ fn ctrl_headers_wait_for_a_full_header_queue_and_are_written() {
     let (body_tx, mut body_rx) = mpsc::unbounded_channel();
     let mut book = AddrMan::new();
     let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
-    let mut drain = |shared: &Mutex<IbdWorkState>| {
+    let mut drain = |shared: &Mutex<IbdWorkState>, ctrl_rx: &mut _| {
         let mut st = shared.lock().unwrap();
         drain_ready_peer_and_body_events(
             &mut st,
             hub.as_ref(),
             &mut body_rx,
-            &mut ctrl_rx,
+            ctrl_rx,
             &AtomicU32::new(0),
             &LoopStats::default(),
             &mut book,
@@ -320,14 +323,31 @@ fn ctrl_headers_wait_for_a_full_header_queue_and_are_written() {
         )
         .unwrap();
     };
-    drain(&shared);
+    drain(&shared, &mut ctrl_rx);
     assert!(
         hub.header_of(&hash).is_none(),
         "the headers are not written while the queue is full"
     );
-    assert!(matches!(rx.try_recv(), Ok(HeaderCmd::Ask)));
+    {
+        let mut wait = std::pin::pin!(next_ctrl_event(&tx, &mut ctrl_rx));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            wait.as_mut().poll(&mut cx).is_pending(),
+            "a full header queue leaves the headers on the ctrl channel"
+        );
+        assert!(matches!(rx.try_recv(), Ok(HeaderCmd::Ask)));
+        let Poll::Ready((Some(ev), room)) = wait.as_mut().poll(&mut cx) else {
+            panic!("room on the header queue lets the headers through");
+        };
+        assert!(
+            tx.try_send(HeaderCmd::Report).is_err(),
+            "the room is kept for the event that was taken"
+        );
+        drop(room);
+        ctrl_tx.send(ev).unwrap();
+    }
     let join = spawn_header_thread(Arc::clone(&shared), Arc::clone(&hub), rx);
-    drain(&shared);
+    drain(&shared, &mut ctrl_rx);
     shared.lock().unwrap().header_cmd = None;
     drop(tx);
     drop(ctrl_tx);

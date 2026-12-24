@@ -469,9 +469,9 @@ pub const HEADER_CMD_BOUND: usize = 64;
 
 pub type HeaderCmdTx = tokio::sync::mpsc::Sender<HeaderCmd>;
 
-/// Send `cmd` to the header thread. A full channel leaves the event on the
-/// peer queue; the coordination loop stops pulling header events until there
-/// is room.
+/// Send `cmd` to the header thread. A full channel drops it, so the
+/// coordination loop takes a header event off the peer queue only while there
+/// is room (`next_ctrl_event` and the ready drain).
 pub fn enqueue_header_cmd(st: &mut IbdWorkState, cmd: HeaderCmd) {
     let Some(tx) = st.header_cmd.clone() else {
         return;

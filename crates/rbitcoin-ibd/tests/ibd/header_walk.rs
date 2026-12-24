@@ -5580,6 +5580,8 @@ impl WithheldCandidate {
             .collect();
         let tip = *confirmed.last().unwrap();
         let candidate = headers_on(tip, 1..=3);
+        // A queued header is always a stored one.
+        assert_eq!(hub.ensure_headers_batch(&candidate).unwrap().len(), 3);
         let (s0, rx) = slot(0);
         let mut st = IbdWorkState::new(vec![s0], Some(tip.block_hash()), Some(LOCATOR_FIXTURE_TIP));
         ensure_origin(&mut st, &hub);
@@ -5666,9 +5668,10 @@ fn headers_on(parent: Header, salts: std::ops::RangeInclusive<u32>) -> Vec<Heade
 /// chain (`FindForkInGlobalIndex`), up to a reply window. With no match it
 /// sends the headers after genesis, which is `chain[0]` here.
 fn core_reply(chain: &[Header], locator: &[BlockHash], window: usize) -> Vec<Header> {
+    let hashes: Vec<BlockHash> = chain.iter().map(Header::block_hash).collect();
     let from = locator
         .iter()
-        .find_map(|hash| chain.iter().position(|hdr| hdr.block_hash() == *hash))
+        .find_map(|hash| hashes.iter().position(|h| h == hash))
         .map_or(1, |at| at + 1);
     chain[from..].iter().take(window).copied().collect()
 }
@@ -6469,6 +6472,169 @@ fn a_full_reply_prefix_does_not_leave_an_unproved_stall() {
         send_getheaders(&mut st, &hub).unwrap(),
         "the next header is not already stored, so the walk can ask"
     );
+}
+
+/// Core peers on `chains`, one per slot, answer every ask this node sends, and
+/// the main loop looks for a rewind, until `done`.
+fn serve_headers(
+    st: IbdWorkState,
+    hub: &ChainHub,
+    rxs: &mut [mpsc::UnboundedReceiver<PeerCmd>],
+    chains: &[Vec<Header>],
+    done: impl Fn(&IbdWorkState) -> bool,
+) -> IbdWorkState {
+    let shared = Mutex::new(st);
+    for _ in 0..48 {
+        let _ = send_getheaders(&mut shared.lock().unwrap(), hub).unwrap();
+        for (peer, rx) in rxs.iter_mut().enumerate() {
+            while let Ok(cmd) = rx.try_recv() {
+                let mut st = shared.lock().unwrap();
+                if let PeerCmd::GetHeaders { locator } = cmd {
+                    let window = rbitcoin_net::codec::MAX_HEADERS_RESULTS;
+                    let reply = core_reply(&chains[peer], &locator, window);
+                    apply(&mut st, hub, peer, reply);
+                }
+                if done(&st) {
+                    drop(st);
+                    return shared.into_inner().unwrap();
+                }
+            }
+        }
+        rbitcoin_ibd::ibd::reorg::consider_disconnected_heavier(&shared, hub).unwrap();
+        if done(&shared.lock().unwrap()) {
+            break;
+        }
+    }
+    shared.into_inner().unwrap()
+}
+
+/// The first header peer's chain has blocks confirmed and headers above them.
+/// A heavier chain forks at genesis, under the confirmed tip, and its first
+/// window has less work, so that window is weighed and not written. Once a
+/// later window wins, the skipped headers are asked for from the fork, written,
+/// and the confirmed tip rewinds to the fork. The losing peer refilling the
+/// queue in between does not stop that.
+#[test]
+fn a_chain_that_wins_in_a_later_window_has_its_first_headers_fetched() {
+    let (_dir, hub, gen) = hw_hub("challenger-refetch");
+    let gen_hdr = hub.header_of(&gen).unwrap();
+    let shared = Arc::new(hub);
+    let mined = shared
+        .mine(3, bitcoin::ScriptBuf::from_bytes(vec![0x51]), vec![])
+        .unwrap();
+    let mut hub = Arc::into_inner(shared).expect("mine released the hub");
+    set_min_work(&mut hub, [0xff; 32]);
+    let confirmed: Vec<Header> = mined.iter().map(|h| hub.header_of(h).unwrap()).collect();
+    let tip = *confirmed.last().unwrap();
+    hub.clock.set_mock(i64::from(tip.time) + 100_000);
+    let losing: Vec<Header> = std::iter::once(gen_hdr)
+        .chain(confirmed)
+        .chain(headers_after(tip, 2_000, 10))
+        .collect();
+    let refill = losing[4..].to_vec();
+    let winning: Vec<Header> = std::iter::once(gen_hdr)
+        .chain(headers_after(gen_hdr, 6_000, 90))
+        .collect();
+    let chains = [losing, winning.clone()];
+    let won = |st: &IbdWorkState| st.header_walk.tip_hash() == Some(winning[4_000].block_hash());
+
+    let (s0, rx0) = slot(0);
+    let (s1, rx1) = slot(1);
+    let mut rxs = [rx0, rx1];
+    let st = IbdWorkState::new(vec![s0, s1], hub.tip_hash(), hub.tip_height());
+    let mut st = serve_headers(st, &hub, &mut rxs, &chains, won);
+    assert!(won(&st), "the second window wins");
+    let after_fork = |st: &IbdWorkState, queue: &str| {
+        let named = header_ask_locator(st, &hub).refill;
+        let reply = core_reply(&chains[1], &named, 2_000);
+        assert_eq!(reply[0].prev_blockhash, gen, "{queue}: asked from the fork");
+    };
+    assert!(st.ordered.is_empty());
+    after_fork(&st, "empty queue");
+    apply(&mut st, &hub, 0, refill);
+    assert!(!st.ordered.is_empty(), "the losing peer refills the queue");
+    after_fork(&st, "losing queue");
+    // A queue that ends short of the next checkpoint, over one not stored.
+    let queued = st.ordered.split_off(100);
+    let at = checkpoint_at(&WalkTip {
+        hash: Some(winning[2].block_hash()),
+        height: 2,
+        header: Some(winning[2]),
+        ..WalkTip::default()
+    });
+    st.header_walk.checkpoints.insert(1, at);
+    after_fork(&st, "short losing queue");
+    st.header_walk.checkpoints.remove(1);
+    st.ordered.extend(queued);
+
+    // The peer has used up its budget of headers off the download path.
+    let spent = (0..OFF_PATH_HEADER_BUDGET)
+        .map(|n| {
+            let mut hash = [0xee; 32];
+            hash[..4].copy_from_slice(&n.to_le_bytes());
+            BlockHash::from_byte_array(hash)
+        })
+        .collect();
+    st.header_walk.off_path.insert(1, spent);
+    release_lane(&mut st.header_walk.walk);
+    let refetched = |_: &IbdWorkState| hub.header_of(&winning[2_000].block_hash()).is_some();
+    let st = serve_headers(st, &hub, &mut rxs, &chains, refetched);
+    assert!(refetched(&st), "the skipped headers are written");
+    assert!(
+        !st.header_walk.walk_quiet.contains(&1),
+        "a peer that filled in headers is still asked for more"
+    );
+    let st = serve_headers(st, &hub, &mut rxs, &chains, |_| hub.tip_height() == Some(0));
+    assert_eq!(
+        hub.tip_height(),
+        Some(0),
+        "the confirmed tip rewinds to the fork, walk at {}",
+        st.header_walk.tip_height()
+    );
+    for (height, hdr) in winning.iter().enumerate().take(2_001) {
+        assert!(
+            hub.header_of(&hdr.block_hash()).is_some(),
+            "header {height} is stored"
+        );
+    }
+    assert!(
+        st.slots.iter().any(|s| s.id == 1 && s.alive),
+        "the peer that filled in the headers is kept"
+    );
+    assert_a_fork_at_a_checkpoint_keeps_that_checkpoint();
+}
+
+/// The rival leaves the walk at one of its checkpoints. When it wins, that
+/// checkpoint is there once and still names the peer that supplied it.
+fn assert_a_fork_at_a_checkpoint_keeps_that_checkpoint() {
+    let (_dir, mut hub, gen) = hw_hub("challenger-at-checkpoint");
+    let gen_hdr = hub.header_of(&gen).unwrap();
+    set_min_work(&mut hub, [0xff; 32]);
+    hub.clock.set_mock(i64::from(gen_hdr.time) + 100_000);
+    let losing: Vec<Header> = std::iter::once(gen_hdr)
+        .chain(headers_after(gen_hdr, 4_000, 10))
+        .collect();
+    let fork = losing[2_000];
+    let winning: Vec<Header> = losing[..=2_000]
+        .iter()
+        .copied()
+        .chain(headers_after(fork, 4_000, 90))
+        .collect();
+    let (s0, rx0) = slot(0);
+    let (s1, rx1) = slot(1);
+    let first = s0.net;
+    let end = winning[6_000].block_hash();
+    let st = IbdWorkState::new(vec![s0, s1], hub.tip_hash(), hub.tip_height());
+    let mut rxs = [rx0, rx1];
+    let st = serve_headers(st, &hub, &mut rxs, &[losing, winning], |st| {
+        st.header_walk.tip_hash() == Some(end)
+    });
+    assert_eq!(st.header_walk.tip_hash(), Some(end), "the rival wins");
+    let checkpoints = &st.header_walk.checkpoints;
+    let heights: Vec<u32> = checkpoints.iter().map(|c| c.height).collect();
+    assert_eq!(heights, [2_000, 4_000, 6_000]);
+    assert_eq!(checkpoints[0].hash, fork.block_hash());
+    assert_eq!(checkpoints[0].supplied_by, Some(first));
 }
 
 #[test]

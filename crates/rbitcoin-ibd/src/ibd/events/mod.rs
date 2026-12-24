@@ -13,7 +13,7 @@ use super::exit::{
     should_reseed_work_path_on_empty_lag,
 };
 use super::peer_io::{note_block_progress, note_block_rx, PeerCmd, PeerEvent};
-use super::state::IbdWorkState;
+use super::state::{HeaderCmd, HeaderCmdTx, IbdWorkState};
 use super::status::LoopStats;
 use super::{CONTIG_DENSIFY_AHEAD, MAX_ORDERED_HEADERS, MAX_PEER_POOL, ORDERED_HEADERS_SOFT_CAP};
 use bitcoin::hashes::Hash;
@@ -73,6 +73,18 @@ const BODY_DRAIN_TIME_BUDGET: Duration = Duration::from_millis(40);
 #[doc(hidden)]
 pub fn ordered_live_has_header_room(live: usize, need_ready_headroom: bool) -> bool {
     live < MAX_ORDERED_HEADERS && (live < ORDERED_HEADERS_SOFT_CAP || need_ready_headroom)
+}
+
+/// The next header or control event, once the header thread has room for it.
+/// Until then the event stays on the peer queue. The permit keeps that room
+/// from the other senders: drop it under the state lock, just before
+/// [`apply_peer_event`]. `None` for the permit when the header thread is gone.
+pub async fn next_ctrl_event<'a>(
+    header_cmd: &'a HeaderCmdTx,
+    ctrl_rx: &mut mpsc::UnboundedReceiver<PeerEvent>,
+) -> (Option<PeerEvent>, Option<mpsc::Permit<'a, HeaderCmd>>) {
+    let room = header_cmd.reserve().await.ok();
+    (ctrl_rx.recv().await, room)
 }
 
 // Perf meter only. `drain_events` is not a session result; the drain returns `Ok(true)` either way.
@@ -315,6 +327,8 @@ pub fn on_headers_batch(
     if super::header_walk::refuse_invalid_batch(st, peer, &headers) {
         return 0;
     }
+    // Below the confirmed tip these take no path slot, but they were asked for.
+    let refetched = super::header_walk::between_checkpoints(st, &headers);
     let accepted = accepted_headers(&headers, fks);
     let mut added = 0usize;
     let mut batch_prev: Option<(BlockHash, u32)> = None;
@@ -328,7 +342,10 @@ pub fn on_headers_batch(
         });
         if let Some(h) = height {
             note_header_path(st, hub, hash, h, prev);
-            if !st.is_on_path(&hash, h) && super::header_walk::note_off_path(st, hub, peer, hash) {
+            if !refetched
+                && !st.is_on_path(&hash, h)
+                && super::header_walk::note_off_path(st, hub, peer, hash)
+            {
                 disconnect_peer(st, peer);
             }
             if st.is_on_path(&hash, h) {
