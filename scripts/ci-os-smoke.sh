@@ -54,6 +54,8 @@ case "${CI_OS_SMOKE_UNAME:-$(uname -s)}" in
     STORE_PLATFORM_SKIPS+=(concurrent_readers_during_append_and_grow)
     # `mod io_session_iocp` is #[cfg(windows)] — the tests do not exist elsewhere.
     STORE_PLATFORM_FILTERS+=(io_session_iocp)
+    # A sealed `tx.head` lookup through the session (#2824).
+    STORE_PLATFORM_FILTERS+=(tx_head_mphf::index_batch_held_session_submits_g_pages)
     # Linux and Windows only: Darwin opens no session by default.
     STORE_PLATFORM_FILTERS+=(uring_session::default_kind_follows_os)
     PRIMITIVES_PLATFORM_FILTERS+=(loc_simd::)

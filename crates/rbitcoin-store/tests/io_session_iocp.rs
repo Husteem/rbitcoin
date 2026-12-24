@@ -30,9 +30,18 @@ fn open_overlapped(path: &Path) -> std::fs::File {
 
 /// Closing overlapped files leaves their HANDLE values in the bind set.
 /// The next open gets one of those values for a new file. That file must be
-/// bound again, or its read never posts a completion.
+/// bound again, or its read never posts a completion. One that cannot be
+/// bound, like a sealed segment's `.mphf`, is read all the same.
 #[test]
 fn recycled_handle_pread_completes() {
+    recycled_handle_pread(open_overlapped);
+    recycled_handle_pread(|path| {
+        drop(open_overlapped(path));
+        std::fs::File::open(path).expect("plain")
+    });
+}
+
+fn recycled_handle_pread(open: impl Fn(&Path) -> std::fs::File) {
     // Fill the low free slots, bind each file, then close them. The next
     // CreateFile gets one of those values (a lower hole would already have
     // been consumed). That value is in the bind set and names a new file.
@@ -58,7 +67,7 @@ fn recycled_handle_pread_completes() {
     let mut missed = Vec::new();
     let (path, f) = loop {
         let path = tmp(&format!("recycle-reused-{}", missed.len()));
-        let f = open_overlapped(&path);
+        let f = open(&path);
         if bound.contains(&IoHandle::from_file(&f).as_raw_handle()) {
             break (path, f);
         }
@@ -69,7 +78,7 @@ fn recycled_handle_pread_completes() {
         );
     };
     let h = IoHandle::from_file(&f);
-    assert!(h.pwrite(0, b"hello") > 0);
+    std::fs::write(&path, b"hello").unwrap();
     let mut buf = [0u8; 5];
     eng.push_pread(h, 0, &mut buf, 7).unwrap();
     assert!(
@@ -94,6 +103,32 @@ fn associate_twice_same_port_ok() {
     let mut eng = IocpEngine::open(8).unwrap();
     eng.associate(h).unwrap();
     eng.associate(h).unwrap();
+    drop(f);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Each thread has its own port, and a file stays bound to the first port it
+/// joins. The other threads' transfers on that file complete too.
+#[test]
+fn one_file_serves_two_engines() {
+    let path = tmp("two-engines");
+    let f = open_overlapped(&path);
+    let h = IoHandle::from_file(&f);
+    let mut first = IocpEngine::open(8).unwrap();
+    let mut second = IocpEngine::open(8).unwrap();
+    first.push_pwrite(h, 0, b"hello", 1).unwrap();
+    assert!(first.wait_one_cqe_timeout(2000));
+    assert_eq!(first.harvest_ready(), [(1, 5)]);
+    second.push_pwrite(h, 5, b" you", 2).unwrap();
+    assert!(second.wait_one_cqe_timeout(2000));
+    assert_eq!(second.harvest_ready(), [(2, 4)]);
+    for (eng, ud) in [(&mut second, 3), (&mut first, 4)] {
+        let mut buf = [0u8; 9];
+        eng.push_pread(h, 0, &mut buf, ud).unwrap();
+        assert!(eng.wait_one_cqe_timeout(2000));
+        assert_eq!(eng.harvest_ready(), [(ud, 9)]);
+        assert_eq!(&buf, b"hello you");
+    }
     drop(f);
     let _ = std::fs::remove_file(&path);
 }
