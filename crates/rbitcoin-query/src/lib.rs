@@ -851,6 +851,10 @@ pub struct Query {
     /// unlink, at a sweep, and on shutdown flush. A failed write leaves
     /// the flag set.
     seqsigwit_pins_dirty: AtomicBool,
+    /// Per height, the clock value of its last unpin
+    /// ([`Self::seqsigwit_unpin_epoch`]).
+    seqsigwit_unpin_epochs: Mutex<HashMap<u32, u64>>,
+    seqsigwit_unpin_clock: AtomicU64,
     /// Heights whose keep file this process wrote and has not yet stat'd.
     keep_pending: Mutex<Vec<u32>>,
     /// Header hashes on the best header path.
@@ -1062,6 +1066,72 @@ pub(crate) fn header_read_failed_height(height: u32) -> bool {
     HEADER_READ_FAIL_HEIGHT.with(|slot| slot.get() == height)
 }
 
+/// A fetched body that does not match Class A in a `getblockfrompeer`
+/// restore.
+const RESTORE_MISMATCH: StoreError = StoreError::Rejected("seqsigwit restore: body mismatch");
+
+/// The height was unpinned after the restore's request was admitted.
+const RESTORE_UNPINNED: StoreError =
+    StoreError::Rejected("seqsigwit restore: height unpinned since the request");
+
+/// BIP141 for a restored body at `height`, as a connect checks it: no
+/// witness before segwit, and once segwit is active a body with witness
+/// data or a commitment output must commit to its witnesses. Txids, the
+/// merkle root and stored outputs say nothing about witness bytes, so a
+/// commitment-free body with witness added fails here.
+fn restore_witness_committed(
+    params: &rbitcoin_consensus::ChainParams,
+    height: u32,
+    block: &Block,
+) -> bool {
+    let has_witness = block
+        .txdata
+        .iter()
+        .any(|tx| tx.input.iter().any(|i| !i.witness.is_empty()));
+    let segwit = params.segwit_active_at(height);
+    if rbitcoin_consensus::block::reject_witness_before_segwit(has_witness, segwit).is_err() {
+        return false;
+    }
+    if !segwit
+        || !(has_witness || rbitcoin_consensus::block::coinbase_has_witness_commitment(block))
+    {
+        return true;
+    }
+    let wtxids: Vec<[u8; 32]> = block.txdata[1..]
+        .iter()
+        .map(|tx| tx.compute_wtxid().to_byte_array())
+        .collect();
+    rbitcoin_consensus::block::check_witness_commitment_with_wtxids(block, &wtxids).is_ok()
+}
+
+/// One fetched input for a seqsigwit restore, checked against its stamped
+/// edge: a coinbase input has no parent, any other spends the edge's parent
+/// and vout.
+fn restore_input(inp: &TxIn, e: &rbitcoin_store::InputEdge) -> Result<InputRecord, QueryError> {
+    let sequence = inp.sequence.to_consensus_u32();
+    let script_sig = inp.script_sig.to_bytes();
+    let witness = inp.witness.to_vec();
+    if inp.previous_output.is_null() {
+        if !e.parent.is_null() {
+            return Err(RESTORE_MISMATCH);
+        }
+        return Ok(InputRecord::coinbase(sequence, script_sig, witness));
+    }
+    if e.parent.is_null() || e.vout != inp.previous_output.vout {
+        return Err(RESTORE_MISMATCH);
+    }
+    Ok(InputRecord {
+        prev_txid: inp.previous_output.txid.to_byte_array(),
+        parent: rbitcoin_store::InputParent::Prevout {
+            create_fk: e.parent,
+            vout: e.vout,
+        },
+        sequence,
+        script_sig,
+        witness,
+    })
+}
+
 fn seqsigwit_material_eq(left: &[InputRecord], right: &[InputRecord]) -> bool {
     left.len() == right.len()
         && left.iter().zip(right).all(|(a, b)| {
@@ -1235,6 +1305,8 @@ impl Query {
             seqsigwit_append_cache: Mutex::new(U64Map::default()),
             seqsigwit_pins: Mutex::new(seqsigwit_keep::PinSet::default()),
             seqsigwit_pins_dirty: AtomicBool::new(false),
+            seqsigwit_unpin_epochs: Mutex::new(HashMap::new()),
+            seqsigwit_unpin_clock: AtomicU64::new(0),
             keep_pending: Mutex::new(Vec::new()),
             milestone_path: Mutex::new(MilestonePath::default()),
         };
@@ -2268,6 +2340,28 @@ impl Query {
     /// sidecar is rewritten, then the RAM map. The same hash is a no-op.
     #[doc(hidden)]
     pub fn publish_seqsigwit_pin(&self, height: u32, hash: [u8; 32]) -> Result<(), QueryError> {
+        self.publish_seqsigwit_pin_at(height, hash, None)
+    }
+
+    /// `height` was not unpinned since its unpin epoch was `epoch`.
+    fn require_unpin_epoch(&self, height: u32, epoch: u64) -> Result<(), QueryError> {
+        if self.seqsigwit_unpin_epoch(height) == epoch {
+            Ok(())
+        } else {
+            Err(RESTORE_UNPINNED)
+        }
+    }
+
+    /// [`Self::publish_seqsigwit_pin`]. With `epoch`, the height's unpin
+    /// epoch must still be that value, checked under the pin map that an
+    /// unpin advances it under: a restore asked before an unpin of the
+    /// height does not pin it again.
+    fn publish_seqsigwit_pin_at(
+        &self,
+        height: u32,
+        hash: [u8; 32],
+        epoch: Option<u64>,
+    ) -> Result<(), QueryError> {
         let confirmed = self.block_hash_at(height)?;
         if confirmed != hash {
             return Err(StoreError::Corrupt("seqsigwit window miss"));
@@ -2276,6 +2370,9 @@ impl Query {
         let mut pins = self.pins_lock();
         if pins.hash_of(height) == Some(hash) {
             return Ok(());
+        }
+        if let Some(e) = epoch {
+            self.require_unpin_epoch(height, e)?;
         }
         let mut next = pins.clone();
         next.insert(height, hash);
@@ -2300,13 +2397,64 @@ impl Query {
         Ok(height >= next)
     }
 
+    /// `height`'s unpin epoch: 0 until its first unpin, then a value from
+    /// one clock shared by all heights, set by each unpin that removes the
+    /// height's pin. A `getblockfrompeer` restore records it at admission
+    /// and is refused once it has moved.
+    #[doc(hidden)]
+    pub fn seqsigwit_unpin_epoch(&self, height: u32) -> u64 {
+        self.seqsigwit_unpin_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&height)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Start a new unpin epoch for `height`. [`Self::unpin_seqsigwit_pin`]
+    /// calls it under the pin map, just before the pin leaves RAM, and only
+    /// when the pin is removed.
+    #[doc(hidden)]
+    pub fn note_seqsigwit_unpinned(&self, height: u32) {
+        let mut g = self
+            .seqsigwit_unpin_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let next = self
+            .seqsigwit_unpin_clock
+            .fetch_add(1, AtomicOrdering::AcqRel)
+            + 1;
+        g.insert(height, next);
+    }
+
+    /// [`Self::unpin_seqsigwit_pin`] for whatever block `height` is pinned to.
+    #[doc(hidden)]
+    pub fn unpin_seqsigwit_height(&self, height: u32) -> Result<bool, QueryError> {
+        self.unpin_seqsigwit_pin(height, None)
+    }
+
     /// Sidecar first. A below-window file is deleted after that write. A
     /// failed delete puts the pin back. This holds the pin map until both
     /// finish, so another thread cannot observe the pin after the file is
     /// gone.
+    ///
+    /// `expect` is the block the caller named. When `height` is pinned to
+    /// another block by the time this runs (a reorg replaced the pin, and
+    /// `getblockfrompeer` pinned the new block), nothing is removed and the
+    /// answer is `false`.
+    ///
+    /// A removal starts a new unpin epoch for `height`
+    /// ([`Self::note_seqsigwit_unpinned`]) before the pin leaves RAM, so any
+    /// thread that sees the height unpinned also sees the new epoch. A call
+    /// that removes nothing, or fails, leaves the epoch alone.
     #[doc(hidden)]
-    pub fn unpin_seqsigwit_height(&self, height: u32) -> Result<bool, QueryError> {
-        if !self.seqsigwit_pin_contains(height) {
+    pub fn unpin_seqsigwit_pin(
+        &self,
+        height: u32,
+        expect: Option<[u8; 32]>,
+    ) -> Result<bool, QueryError> {
+        let pinned = self.pins_lock().hash_of(height);
+        if pinned.is_none() || expect.is_some_and(|e| pinned != Some(e)) {
             return Ok(false);
         }
         if self.unpin_strands_tweak_index(height)? {
@@ -2318,6 +2466,9 @@ impl Query {
         let Some(hash) = pins.hash_of(height) else {
             return Ok(false);
         };
+        if expect.is_some_and(|e| e != hash) {
+            return Ok(false);
+        }
         let mut next = pins.clone();
         next.remove(height);
         self.write_seqsigwit_pins(&next)?;
@@ -2337,6 +2488,7 @@ impl Query {
                 return Err(e);
             }
         }
+        self.note_seqsigwit_unpinned(height);
         *pins = next;
         Ok(true)
     }
@@ -2375,15 +2527,162 @@ impl Query {
 
     /// IBD sends this on the confirm-write channel. With no channel the
     /// caller is not on that thread, so this does not unpin. Tip mode runs
-    /// [`Self::unpin_seqsigwit_height`] on the tip-accept thread.
+    /// [`Self::unpin_seqsigwit_pin`] on the tip-accept thread. `expect` is as
+    /// there: the hash travels with the height, so the writer checks it.
     #[doc(hidden)]
-    pub fn request_seqsigwit_unpin(&self, height: u32) -> Result<bool, QueryError> {
+    pub fn request_seqsigwit_unpin(
+        &self,
+        height: u32,
+        expect: Option<[u8; 32]>,
+    ) -> Result<bool, QueryError> {
         let Some(tx) = self.confirm_write_sender() else {
             return Err(StoreError::Cancelled("confirm write stopped"));
         };
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         tx.send(crate::ConfirmWriteMsg::Unpin {
             height,
+            expect,
+            reply: reply_tx,
+        })
+        .map_err(|_| StoreError::Cancelled("confirm write stopped"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| StoreError::Cancelled("confirm write stopped"))?
+    }
+
+    /// `getblockfrompeer` restore of one pruned best-chain height: `block` is
+    /// the fetched body. It is checked against Class A (block hash, merkle
+    /// root, and each transaction's txid, input and output counts, and
+    /// outputs) and against BIP141 at `height` under `params` (no witness
+    /// before segwit; any witness, or a commitment, needs a valid commitment
+    /// with a 32-byte nonce), then its scriptSig and witness are
+    /// written as `{height}.ssw`, `seqsigwit.keep/` is synced, and the pin is
+    /// published. Nothing else moves: no confirm, no reconnect, no tip,
+    /// spentness, or `pruneheight` change. A mismatch is
+    /// [`StoreError::Rejected`] and writes nothing. So is a restore whose
+    /// `epoch`, the height's unpin epoch when its request was admitted, is
+    /// no longer current: an unpin of the height since then means the
+    /// operator removed what this request asked for. An existing pin for
+    /// this hash is a no-op. Runs where pins are published: the tip-accept
+    /// thread, or the confirm-write thread through
+    /// [`Self::request_seqsigwit_restore`].
+    #[doc(hidden)]
+    pub fn restore_seqsigwit_height(
+        &self,
+        params: &rbitcoin_consensus::ChainParams,
+        height: u32,
+        epoch: u64,
+        block: &Block,
+    ) -> Result<(), QueryError> {
+        // Checked before the file is written, and again under the pin map
+        // at the publish below.
+        self.require_restorable(height, epoch)?;
+        let (first, n_tx, hash) = self.block_span_at(height)?;
+        if block.block_hash().to_byte_array() != hash {
+            return Err(RESTORE_MISMATCH);
+        }
+        if self.pins_lock().hash_of(height) == Some(hash) {
+            return Ok(());
+        }
+        if !block.check_merkle_root()
+            || !restore_witness_committed(params, height, block)
+            || block.txdata.len() != n_tx as usize
+        {
+            return Err(RESTORE_MISMATCH);
+        }
+        let first = first.get().ok_or(StoreError::InvalidFk)?;
+        let mut rows: Vec<(Fk, Vec<InputRecord>)> = Vec::with_capacity(block.txdata.len());
+        for (i, tx) in block.txdata.iter().enumerate() {
+            let fk = Fk::new(first + i as u64).ok_or(StoreError::InvalidFk)?;
+            rows.push((fk, self.restore_tx_inputs(fk, tx)?));
+        }
+        let refs: Vec<(Fk, &[InputRecord])> =
+            rows.iter().map(|(fk, ins)| (*fk, ins.as_slice())).collect();
+        // Not in the tip-seal pending list: the sync below makes the file
+        // durable, and an unpin may delete it before the next seal.
+        self.write_retained_file(Height(height), hash, &refs)?;
+        self.sync_spill_dir()?;
+        self.publish_seqsigwit_pin_at(height, hash, Some(epoch))
+    }
+
+    /// [`Self::restore_seqsigwit_height`] at `height` with the request's
+    /// unpin `epoch`: the height is below the keep window, and was not
+    /// unpinned since the request was admitted.
+    fn require_restorable(&self, height: u32, epoch: u64) -> Result<(), QueryError> {
+        if !self.prune_seqsigwit() || self.pruneheight().is_none_or(|ph| height > ph.0) {
+            return Err(StoreError::Rejected(
+                "seqsigwit restore: height is not below the keep window",
+            ));
+        }
+        self.require_unpin_epoch(height, epoch)
+    }
+
+    /// One fetched transaction for [`Self::restore_seqsigwit_height`]: its
+    /// txid, input and output counts, and outputs must match row `fk`. Its
+    /// inputs, with their scriptSig and witness, are returned for the keep
+    /// file.
+    fn restore_tx_inputs(&self, fk: Fk, tx: &Transaction) -> Result<Vec<InputRecord>, QueryError> {
+        let rec = self.get_tx(fk)?;
+        if rec.txid != tx.compute_txid().to_byte_array()
+            || rec.input_count as usize != tx.input.len()
+            || rec.output_count as usize != tx.output.len()
+        {
+            return Err(RESTORE_MISMATCH);
+        }
+        let vouts: Vec<u32> = (0..rec.output_count).collect();
+        let outs = self.store.get_tx_outputs_at(fk, &vouts)?;
+        let same_out = |((_, o), w): (&(u32, rbitcoin_store::OutputRecord), &TxOut)| {
+            o.value == w.value.to_sat() && o.script == w.script_pubkey.as_bytes()
+        };
+        if outs.len() != tx.output.len() || !outs.iter().zip(&tx.output).all(same_out) {
+            return Err(RESTORE_MISMATCH);
+        }
+        let edges = self
+            .store
+            .input_edges(fk)?
+            .ok_or(StoreError::Corrupt("seqsigwit restore: unstamped inputs"))?;
+        if edges.len() != tx.input.len() {
+            return Err(RESTORE_MISMATCH);
+        }
+        tx.input
+            .iter()
+            .zip(&edges)
+            .map(|(inp, e)| restore_input(inp, e))
+            .collect()
+    }
+
+    /// The header `hash` has a Class A body: on the active chain or archived.
+    #[doc(hidden)]
+    pub fn has_class_a_body(&self, hash: &[u8; 32]) -> Result<bool, QueryError> {
+        let Some((header_fk, rec)) = self.get_header_by_hash(hash)? else {
+            return Ok(false);
+        };
+        if rec.hash != *hash {
+            return Ok(false);
+        }
+        Ok(self.store.header_txs.get_range(header_fk)?.is_some())
+    }
+
+    /// IBD sends a restore on the confirm-write channel. With no channel the
+    /// caller is not on that thread, so this does not restore. Tip mode runs
+    /// [`Self::restore_seqsigwit_height`] on the tip-accept thread.
+    #[doc(hidden)]
+    pub fn request_seqsigwit_restore(
+        &self,
+        params: Arc<rbitcoin_consensus::ChainParams>,
+        height: u32,
+        epoch: u64,
+        block: Arc<Block>,
+    ) -> Result<(), QueryError> {
+        let Some(tx) = self.confirm_write_sender() else {
+            return Err(StoreError::Cancelled("confirm write stopped"));
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        tx.send(crate::ConfirmWriteMsg::Restore {
+            params,
+            height,
+            epoch,
+            block,
             reply: reply_tx,
         })
         .map_err(|_| StoreError::Cancelled("confirm write stopped"))?;
@@ -2564,8 +2863,24 @@ impl Query {
         self.sync_spill_dir()
     }
 
-    /// One `{height}.ssw`, synced. The caller fsyncs `seqsigwit.keep` after the batch.
+    /// One `{height}.ssw`, synced, and listed for the next tip seal's check.
+    /// The caller fsyncs `seqsigwit.keep` after the batch.
     fn write_retained_height(
+        &self,
+        height: Height,
+        block_hash: [u8; 32],
+        rows: &[(Fk, &[InputRecord])],
+    ) -> Result<(), QueryError> {
+        self.write_retained_file(height, block_hash, rows)?;
+        self.keep_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(height.0);
+        Ok(())
+    }
+
+    /// [`Self::write_retained_height`] without the pending-list entry.
+    fn write_retained_file(
         &self,
         height: Height,
         block_hash: [u8; 32],
@@ -2600,10 +2915,6 @@ impl Query {
         let path = self.seqsigwit_spill_file(height.0)?;
         seqsigwit_keep::write_synced(&path, &image)?;
         note_keep_write();
-        self.keep_pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(height.0);
         Ok(())
     }
 

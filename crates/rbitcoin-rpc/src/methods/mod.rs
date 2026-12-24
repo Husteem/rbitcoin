@@ -822,6 +822,7 @@ pub fn dispatch_inner(ctx: &RpcContext, method: &str, params: RpcParams) -> Resu
             params.reject_unknown(&[])?;
             clearbanned(ctx)
         }
+        "getblockfrompeer" => getblockfrompeer(ctx, &params),
         "addconnection" => addconnection(ctx, &params),
         "addpeeraddress" => addpeeraddress(ctx, &params),
         "getnodeaddresses" => getnodeaddresses(ctx, &params),
@@ -988,6 +989,7 @@ pub const METHOD_LIST: &[&str] = &[
     "setban",
     "listbanned",
     "clearbanned",
+    "getblockfrompeer",
     "addconnection",
     "addpeeraddress",
     "getnodeaddresses",
@@ -1225,6 +1227,17 @@ pub const NAMED_HELP: &[(&str, &str)] = &[
         "clearbanned",
         "clearbanned\n\
          Drop every manual ban. Automatic discouragement is not affected.",
+    ),
+    (
+        "getblockfrompeer",
+        "getblockfrompeer \"blockhash\" peer_id\n\
+         Attempt to fetch block from a given peer. The header must already be \
+         known (submitheader or headers sync) and the body must be missing. \
+         Returns {} once the getdata is queued; the block arrives later and is \
+         validated like any other. Under --prune-seqsigwit, the first call for \
+         an unpinned in-window block pins it and does not fetch; an \
+         already-pinned block returns Block already downloaded; a below-window \
+         best-chain block is fetched and then pinned until unpinseqsigwit.",
     ),
     (
         "getorphantxs",

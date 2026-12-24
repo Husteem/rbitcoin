@@ -112,6 +112,40 @@ pub fn outbound_queued_bytes(out: &PeerOut) -> usize {
     }
 }
 
+/// `getblockfrompeer` asks one session holds before its heartbeat drains them.
+pub const MAX_BLOCK_FETCHES: usize = 16;
+
+/// Moved-ask marks one session keeps. A reply for the hash, or this session
+/// asking for it again, spends a mark; this is only a bound. A mark lost to
+/// the clear leaves the hash in flight here until the body or the stall
+/// timeout settles it, and a late reply is then unrequested.
+const MAX_MOVED_BLOCK_ASKS: usize = 1024;
+
+/// Why [`PeerHub::fetch_block_from`] did not queue a block ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchBlockError {
+    /// No live, handshaken session with that id.
+    NoPeer,
+    /// The peer did not signal `NODE_WITNESS`.
+    PreSegwit,
+    /// The session has no writer yet, or has lost it.
+    NotFullyConnected,
+    /// [`MAX_BLOCK_FETCHES`] asks already wait on this session.
+    QueueFull,
+}
+
+impl FetchBlockError {
+    /// Core's `getblockfrompeer` message for this case.
+    pub fn message(self) -> &'static str {
+        match self {
+            FetchBlockError::NoPeer => "Peer does not exist",
+            FetchBlockError::PreSegwit => "Pre-SegWit peer",
+            FetchBlockError::NotFullyConnected => "Peer not fully connected",
+            FetchBlockError::QueueFull => "Too many block requests queued for this peer",
+        }
+    }
+}
+
 /// Session writer payload: application messages or pre-encoded v2 block bytes.
 #[derive(Debug)]
 pub enum PeerOut {
@@ -650,6 +684,16 @@ pub struct LivePeer {
     pub v2_transport_ready: AtomicBool,
     /// Block hashes this session already asked other high-bandwidth peers to send.
     hb_body_fanned: Mutex<HashSet<BlockHash>>,
+    /// Asks this session made that `getblockfrompeer` moved to another
+    /// session. The heartbeat drops them from its blocks in flight; the mark
+    /// stays so a late reply from this peer is ignored, not penalized.
+    moved_block_asks: Mutex<HashSet<BlockHash>>,
+    /// `getblockfrompeer` hashes the session has not asked for yet. The
+    /// session heartbeat drains them through its own getdata path.
+    block_fetches: Mutex<Vec<BlockHash>>,
+    /// A tip-follow session task runs for this peer, so its heartbeat drains
+    /// `block_fetches`. Catch-up engine sessions never set it.
+    tip_follow: AtomicBool,
     /// Plain v1 framing on a `v1@` wallet-sync listener.
     pub v1_transport: AtomicBool,
     /// Peer sent BIP155 `sendaddrv2` (use `addrv2` for self-announce / GETADDR).
@@ -818,6 +862,16 @@ impl LivePeer {
 
     pub fn handshake_complete(&self) -> bool {
         self.handshake_complete.load(Ordering::Acquire)
+    }
+
+    /// The tip-follow session task runs for this peer.
+    pub fn mark_tip_follow(&self) {
+        self.tip_follow.store(true, Ordering::Release);
+    }
+
+    /// A tip-follow heartbeat drains this peer's `getblockfrompeer` asks.
+    pub fn tip_follow(&self) -> bool {
+        self.tip_follow.load(Ordering::Acquire)
     }
 
     pub fn mark_v2_transport_ready(&self) {
@@ -1600,6 +1654,65 @@ impl LivePeer {
         true
     }
 
+    /// Queue an operator `getblockfrompeer` ask. A hash already queued, or
+    /// already in flight from this session, is not queued twice. `false` when
+    /// [`MAX_BLOCK_FETCHES`] are already waiting.
+    pub fn queue_block_fetch(&self, hash: BlockHash) -> bool {
+        // Already in flight here: queued anyway, past the cap, so the
+        // heartbeat marks that ask as the operator's without asking again.
+        let in_flight = self.block_download_owns(&hash);
+        let mut g = self.block_fetches.lock().unwrap_or_else(|e| e.into_inner());
+        if g.contains(&hash) {
+            return true;
+        }
+        if !in_flight && g.len() >= MAX_BLOCK_FETCHES {
+            return false;
+        }
+        g.push(hash);
+        true
+    }
+
+    /// The operator asks waiting here, oldest first. They stay queued.
+    pub fn queued_block_fetches(&self) -> Vec<BlockHash> {
+        self.block_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Operator asks queued since the last heartbeat, oldest first.
+    pub fn take_block_fetches(&self) -> Vec<BlockHash> {
+        std::mem::take(&mut *self.block_fetches.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// `hash` is queued here, or this session has it in flight.
+    pub fn block_fetch_pending(&self, hash: &BlockHash) -> bool {
+        self.block_download_owns(hash)
+            || self
+                .block_fetches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(hash)
+    }
+
+    /// The oldest operator ask still waiting. It stays queued, and counts
+    /// toward [`MAX_BLOCK_FETCHES`], until [`Self::finish_block_fetch`].
+    pub fn next_block_fetch(&self) -> Option<BlockHash> {
+        self.block_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .first()
+            .copied()
+    }
+
+    /// The heartbeat sent or skipped `hash`: it leaves the queue.
+    pub fn finish_block_fetch(&self, hash: &BlockHash) {
+        let mut g = self.block_fetches.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = g.iter().position(|h| h == hash) {
+            g.remove(i);
+        }
+    }
+
     /// CIDR/bind table plus operator `--trusted`.
     pub fn session_noban(&self) -> bool {
         self.peer_hub().is_some_and(|h| h.is_noban())
@@ -1689,6 +1802,63 @@ impl LivePeer {
         } else if front_left {
             d.since = Some(since.max(now));
         }
+    }
+
+    /// Core `RemoveBlockRequest(hash, std::nullopt)` for this peer: another
+    /// session took over the ask for `hash`, so it leaves this download
+    /// window. The oldest block leaving restarts the window at `now`; the
+    /// last one ends it.
+    pub fn drop_block_request(&self, hash: &BlockHash) {
+        let now = self.clock_now();
+        let mut d = self
+            .block_download
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(i) = d.queue.iter().position(|h| h == hash) else {
+            return;
+        };
+        d.queue.remove(i);
+        let Some(since) = d.since else {
+            return;
+        };
+        if d.queue.is_empty() {
+            // End the window under this guard, so a request recorded right
+            // after cannot be cleared with it.
+            d.since = None;
+            if let Some(h) = self.peer_hub() {
+                h.peers_downloading_from.fetch_sub(1, Ordering::Relaxed);
+            }
+        } else if i == 0 {
+            d.since = Some(since.max(now));
+        }
+    }
+
+    /// Another session took over this session's ask for `hash`.
+    pub fn note_block_ask_moved(&self, hash: BlockHash) {
+        let mut g = self
+            .moved_block_asks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if g.len() >= MAX_MOVED_BLOCK_ASKS {
+            g.clear();
+        }
+        g.insert(hash);
+    }
+
+    /// `hash` was moved off this session and not asked here again since.
+    pub fn block_ask_moved(&self, hash: &BlockHash) -> bool {
+        self.moved_block_asks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(hash)
+    }
+
+    /// This session dropped `hash`, or asks for it again.
+    pub fn clear_block_ask_moved(&self, hash: &BlockHash) {
+        self.moved_block_asks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(hash);
     }
 
     pub fn end_block_download(&self) {
@@ -2321,6 +2491,10 @@ pub struct PeerHub {
     /// Live outbound full-relay catch-up sessions. Catch-up dials its own
     /// sessions outside `live`, so it reports their count here.
     catch_up_full_outbound: AtomicUsize,
+    /// Held while a `getblockfrompeer` ask is sent and taken off the session
+    /// that had it, so two sessions taking the same hash at once see each
+    /// other's ask.
+    operator_fetch: Mutex<()>,
     /// Addresses we advertise (`getnetworkinfo.localaddresses`).
     external_endpoints: Mutex<Vec<ExternalEndpoint>>,
     pub p2p_onion: Mutex<Option<(String, u16)>>,
@@ -2677,6 +2851,7 @@ impl PeerHub {
             peer_timeout_secs: AtomicU64::new(60),
             peers_downloading_from: AtomicUsize::new(0),
             catch_up_full_outbound: AtomicUsize::new(0),
+            operator_fetch: Mutex::new(()),
             external_endpoints: Mutex::new(Vec::new()),
             p2p_onion: Mutex::new(None),
             tor_wallet_onions: Mutex::new(Vec::new()),
@@ -4388,6 +4563,9 @@ impl PeerHub {
             wanted_services: AtomicBool::new(false),
             v2_transport_ready: AtomicBool::new(false),
             hb_body_fanned: Mutex::new(HashSet::new()),
+            moved_block_asks: Mutex::new(HashSet::new()),
+            block_fetches: Mutex::new(Vec::new()),
+            tip_follow: AtomicBool::new(false),
             v1_transport: AtomicBool::new(false),
             wants_addrv2: AtomicBool::new(false),
             wtxid_relay: AtomicBool::new(false),
@@ -4483,6 +4661,13 @@ impl PeerHub {
             .unwrap_or_else(|e| e.into_inner())
             .values()
             .any(|p| p.handshake_complete() && p.wtxid_relay())
+    }
+
+    /// Serializes `getblockfrompeer` takeovers. See `operator_fetch`.
+    pub fn operator_fetch_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.operator_fetch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn live_peers(&self) -> Vec<Arc<LivePeer>> {
@@ -5447,6 +5632,37 @@ impl PeerHub {
             .collect();
         rows.sort_unstable_by_key(|(id, _)| *id);
         rows.into_iter().map(|(_, a)| a).collect()
+    }
+
+    /// Core `PeerManager::FetchBlock`: queue a `getdata` for `hash` on the
+    /// session `id` (`getpeerinfo.id`). The session's heartbeat sends it, so
+    /// the ask joins that session's blocks in flight and the body takes the
+    /// normal receive path. The caller checks the header and the body.
+    pub fn fetch_block_from(&self, id: u64, hash: BlockHash) -> Result<(), FetchBlockError> {
+        let p = self.fetch_peer(id)?;
+        if !p.queue_block_fetch(hash) {
+            return Err(FetchBlockError::QueueFull);
+        }
+        Ok(())
+    }
+
+    /// The session `id` a `getblockfrompeer` ask could go to: live,
+    /// handshaken, `NODE_WITNESS`, with a writer and a tip-follow heartbeat.
+    /// Checked before any pin or fetch.
+    pub fn fetch_peer(&self, id: u64) -> Result<Arc<LivePeer>, FetchBlockError> {
+        let Some(p) = self.get(id) else {
+            return Err(FetchBlockError::NoPeer);
+        };
+        if p.stop.load(Ordering::SeqCst) || !p.handshake_complete() {
+            return Err(FetchBlockError::NoPeer);
+        }
+        if p.services & bitcoin::p2p::ServiceFlags::WITNESS.to_u64() == 0 {
+            return Err(FetchBlockError::PreSegwit);
+        }
+        if p.writer().is_none() || !p.tip_follow() {
+            return Err(FetchBlockError::NotFullyConnected);
+        }
+        Ok(p)
     }
 
     pub fn disconnect_id(&self, id: u64) -> bool {

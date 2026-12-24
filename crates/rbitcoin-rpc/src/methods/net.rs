@@ -366,6 +366,127 @@ pub fn clearbanned(ctx: &RpcContext) -> Result<Value, Value> {
     Ok(Value::Null)
 }
 
+/// Core `getblockfrompeer "blockhash" peer_id`: ask one peer for a block
+/// whose header we have. Returns `{}` once the ask is queued (or, for an
+/// in-window `--prune-seqsigwit` height, once its pin is durable); a body
+/// arrives later on the normal receive path.
+///
+/// Under `--prune-seqsigwit` this is how a height is pinned:
+/// - already pinned: `Block already downloaded`;
+/// - in the keep window: its `{height}.ssw` is pinned, no `getdata`;
+/// - below the window: the body is fetched, checked against Class A, and its
+///   witness kept and pinned until `unpinseqsigwit`;
+/// - not on the active chain but in Class A: `-8`;
+/// - header only: the body is fetched, not pinned.
+///
+/// `peer_id` is checked before any pin or fetch.
+pub fn getblockfrompeer(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
+    use bitcoin::hashes::Hash;
+    params.reject_unknown(&["blockhash", "peer_id"])?;
+    let hash_hex = params.req_str(0, "blockhash")?;
+    let peer_id: i64 = params.req_core_int(1, "peer_id")?;
+    let hash = parse_hash32_display(hash_hex)?;
+    if !chain::knows_header(ctx, &hash) {
+        return Err(rpc_error(ERR_MISC, "Block header missing"));
+    }
+    let downloaded = || rpc_error(ERR_MISC, "Block already downloaded");
+    let typed = bitcoin::BlockHash::from_byte_array(hash);
+    let q = &ctx.query;
+    if !q.prune_seqsigwit() {
+        if chain::block_body_available(ctx, &hash) {
+            return Err(downloaded());
+        }
+        return fetch_from_peer(ctx, peer_id, typed);
+    }
+    let height = q
+        .height_of_hash(&hash)
+        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
+    let Some(height) = height.map(|h| h.0) else {
+        if ctx.chain.already_have(typed) || ctx.chain.held_body(&typed).is_some() {
+            return Err(downloaded());
+        }
+        if q.has_class_a_body(&hash)
+            .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
+        {
+            return Err(rpc_error(
+                ERR_INVALID_PARAMETER,
+                "Block is not on the active chain",
+            ));
+        }
+        return fetch_from_peer(ctx, peer_id, typed);
+    };
+    if q.seqsigwit_pin_contains(height) {
+        return Err(downloaded());
+    }
+    let peer = checked_fetch_peer(ctx, peer_id)?;
+    if q.pruneheight().is_none_or(|ph| height > ph.0) {
+        publish_seqsigwit_pin(ctx, height, hash)?;
+        return Ok(json!({}));
+    }
+    // One restore per hash, held by the peer last asked: asking this peer
+    // again while its ask is pending queues nothing; naming another peer
+    // moves the restore there once that peer takes the ask.
+    let admit = ctx
+        .chain
+        .admit_seqsigwit_restore(
+            typed,
+            height,
+            peer.id,
+            |h, owner| {
+                ctx.peers
+                    .get(owner)
+                    .is_some_and(|p| p.block_fetch_pending(h))
+            },
+            || ctx.peers.fetch_block_from(peer.id, typed),
+        )
+        .map_err(|e| rpc_error(ERR_MISC, e.message()))?;
+    match admit {
+        rbitcoin_net::chain::SeqsigwitRestoreAdmit::Pending
+        | rbitcoin_net::chain::SeqsigwitRestoreAdmit::Queued => Ok(json!({})),
+        rbitcoin_net::chain::SeqsigwitRestoreAdmit::Full => {
+            Err(rpc_error(ERR_MISC, "Too many seqsigwit restores pending"))
+        }
+    }
+}
+
+fn checked_fetch_peer(
+    ctx: &RpcContext,
+    peer_id: i64,
+) -> Result<Arc<rbitcoin_net::LivePeer>, Value> {
+    let no_peer = || rpc_error(ERR_MISC, rbitcoin_net::FetchBlockError::NoPeer.message());
+    let id = u64::try_from(peer_id).map_err(|_| no_peer())?;
+    ctx.peers
+        .fetch_peer(id)
+        .map_err(|e| rpc_error(ERR_MISC, e.message()))
+}
+
+fn fetch_from_peer(
+    ctx: &RpcContext,
+    peer_id: i64,
+    hash: bitcoin::BlockHash,
+) -> Result<Value, Value> {
+    let peer = checked_fetch_peer(ctx, peer_id)?;
+    ctx.peers
+        .fetch_block_from(peer.id, hash)
+        .map_err(|e| rpc_error(ERR_MISC, e.message()))?;
+    Ok(json!({}))
+}
+
+/// Publish an in-window pin where pins are published, as `unpinseqsigwit`
+/// does: the confirm-write thread while IBD holds that channel, else the
+/// tip-accept thread. Returns once `seqsigwit.pins` is durable.
+fn publish_seqsigwit_pin(ctx: &RpcContext, height: u32, hash: [u8; 32]) -> Result<(), Value> {
+    let res = match ctx.query.request_seqsigwit_pin(height, hash) {
+        Err(rbitcoin_store::StoreError::Cancelled(_)) if !ctx.query.confirm_write_attached() => {
+            rbitcoin_net::tip_accept::run_on_tip_accept(|| {
+                ctx.query.publish_seqsigwit_pin(height, hash)
+            })
+        }
+        other => other,
+    };
+    res.map_err(|e| rpc_error(ERR_MISC, e.to_string()))
+}
+
 pub fn addconnection(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["address", "connection_type", "v2transport"])?;
     let hub = &ctx.peers;

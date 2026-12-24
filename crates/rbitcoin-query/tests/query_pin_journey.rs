@@ -813,7 +813,7 @@ fn seqsigwit_pin_request_uses_the_confirm_write_channel() {
     assert_eq!(q.seqsigwit_pin_count(), 0);
     q.publish_seqsigwit_pin(0, hash).unwrap();
     assert_eq!(q.seqsigwit_pin_count(), 1);
-    assert!(matches!(q.request_seqsigwit_unpin(0).unwrap_err(), StoreError::Cancelled(_)));
+    assert!(matches!(q.request_seqsigwit_unpin(0, None).unwrap_err(), StoreError::Cancelled(_)));
     assert_eq!(q.seqsigwit_pin_count(), 1);
     assert!(q.unpin_seqsigwit_height(0).unwrap());
     assert_eq!(q.seqsigwit_pin_count(), 0);
@@ -834,15 +834,20 @@ fn seqsigwit_pin_request_uses_the_confirm_write_channel() {
     });
     assert_eq!(q.seqsigwit_pin_count(), 1);
     std::thread::scope(|scope| {
-        let worker = scope.spawn(|| q.request_seqsigwit_unpin(0).unwrap());
+        let worker = scope.spawn(|| q.request_seqsigwit_unpin(0, Some(hash)).unwrap());
         let msg = rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("unpin is a confirm-write item");
-        let rbitcoin_query::ConfirmWriteMsg::Unpin { height, reply } = msg else {
+        let rbitcoin_query::ConfirmWriteMsg::Unpin {
+            height,
+            expect,
+            reply,
+        } = msg
+        else {
             panic!("unpin request arrived as another confirm-write item");
         };
-        assert_eq!(height, 0);
-        reply.send(q.unpin_seqsigwit_height(height)).unwrap();
+        assert_eq!((height, expect), (0, Some(hash)), "the hash travels with the unpin");
+        reply.send(q.unpin_seqsigwit_pin(height, expect)).unwrap();
         assert!(worker.join().unwrap());
     });
     assert_eq!(q.seqsigwit_pin_count(), 0);
@@ -1092,4 +1097,274 @@ fn seqsigwit_pin_unpin_sync_rollback_and_spill_read_race() {
     rbitcoin_query::set_seqsigwit_spill_read_hook_for_test(None);
     assert!(got.unwrap().is_none());
     assert!(!q.seqsigwit_pin_contains(0) && !path.exists());
+}
+
+/// [`connect_range`] with no witness, keeping each height's wire block. A
+/// height above 0 has its real merkle root, so its block checks out.
+/// With `witness`, each coinbase carries it as its witness reserved value
+/// and commits to it, so the body is a segwit block.
+fn connect_wire_range(q: &Query, n: u32, witness: Option<[u8; 32]>) -> Vec<bitcoin::Block> {
+    let mut prev = Fk::NULL;
+    let mut parent_hash: Option<[u8; 32]> = None;
+    let mut blocks = Vec::new();
+    for h in 0..n {
+        let (mut header, mut ta) = coinbase_block(h, prev, parent_hash);
+        ta.inputs[0].script_sig = fixture_coinbase_script_sig(h);
+        if let Some(nonce) = witness {
+            ta.inputs[0].witness = vec![nonce.to_vec()];
+            ta.outputs
+                .push(rbitcoin_store::OutputRecord::unspent(0, witness_commitment_script(&nonce)));
+            ta.tx.output_count = 2;
+        }
+        bind_fixture_txid(&mut ta);
+        let ph = parent_hash.unwrap_or([0u8; 32]);
+        if h > 0 {
+            header.merkle_root = ta.tx.txid;
+            header.hash = rbitcoin_store::block_header_hash(
+                header.version,
+                &ph,
+                &header.merkle_root,
+                header.timestamp,
+                header.bits,
+                header.nonce,
+            );
+        }
+        let block = bitcoin::Block {
+            header: bitcoin::block::Header {
+                version: bitcoin::block::Version::from_consensus(header.version),
+                prev_blockhash: bitcoin::BlockHash::from_byte_array(ph),
+                merkle_root: bitcoin::TxMerkleNode::from_byte_array(header.merkle_root),
+                time: header.timestamp,
+                bits: bitcoin::CompactTarget::from_consensus(header.bits),
+                nonce: header.nonce,
+            },
+            txdata: vec![rbitcoin_query::testutil::tx_apply_to_tx(&ta)],
+        };
+        if h > 0 {
+            assert_eq!(block.block_hash().to_byte_array(), header.hash);
+        }
+        assert!(block.check_witness_commitment());
+        parent_hash = Some(header.hash);
+        prev = q.connect_block(Height(h), &header, &[ta]).unwrap();
+        blocks.push(block);
+    }
+    blocks
+}
+
+/// The commitment output of a coinbase-only block: its witness root is the
+/// coinbase's all-zero wtxid.
+fn witness_commitment_script(nonce: &[u8; 32]) -> Vec<u8> {
+    let root = bitcoin::WitnessMerkleNode::from_byte_array([0u8; 32]);
+    let commitment = bitcoin::Block::compute_witness_commitment(&root, nonce);
+    let mut script = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+    script.extend_from_slice(&commitment.to_byte_array());
+    script
+}
+
+/// `getblockfrompeer` restore: a fetched body for a pruned height is checked
+/// against Class A, its scriptSig and witness are written to the keep file,
+/// and the height is pinned. A body that does not match writes nothing, and
+/// a height in the keep window is not a restore.
+#[test]
+fn seqsigwit_restore_pins_a_pruned_height_from_a_fetched_body() {
+    let (_dir, q) = temp_query("pin-restore");
+    let params = rbitcoin_consensus::ChainParams::regtest();
+    q.set_prune_seqsigwit(true).unwrap();
+    let blocks = connect_wire_range(&q, 3, None);
+    q.set_pruneheight(Some(Height(1))).unwrap();
+    q.clear_seqsigwit_ram_window();
+    let fk = q.block_tx_fks(Height(1)).unwrap()[0];
+    let tx = q.get_tx(fk).unwrap();
+    let keep = q.store().path().join("seqsigwit.keep/1.ssw");
+    assert!(!keep.exists());
+    assert!(matches!(
+        q.tx_input_at_fk(fk, &tx, 0).unwrap_err(),
+        StoreError::Pruned { .. }
+    ));
+
+    // A body whose transactions do not match the header's merkle root.
+    let mut bad = blocks[1].clone();
+    bad.txdata[0].input[0].script_sig = bitcoin::ScriptBuf::from_bytes(vec![0x51]);
+    assert!(matches!(
+        q.restore_seqsigwit_height(&params, 1, q.seqsigwit_unpin_epoch(1), &bad).unwrap_err(),
+        StoreError::Rejected(_)
+    ));
+    // The right body at the wrong height.
+    assert!(matches!(
+        q.restore_seqsigwit_height(&params, 0, q.seqsigwit_unpin_epoch(0), &blocks[1]).unwrap_err(),
+        StoreError::Rejected(_)
+    ));
+    assert!(!keep.exists(), "a mismatch writes no keep file");
+    assert_eq!(q.seqsigwit_pin_count(), 0, "and no pin");
+
+    q.restore_seqsigwit_height(&params, 1, q.seqsigwit_unpin_epoch(1), &blocks[1]).unwrap();
+    q.clear_seqsigwit_ram_window();
+    assert!(keep.is_file());
+    assert!(q.seqsigwit_pin_contains(1));
+    assert_eq!(
+        q.seqsigwit_pin_height_of(&blocks[1].block_hash().to_byte_array()),
+        Some(1)
+    );
+    let ins = q.tx_input_at_fk(fk, &tx, 0).unwrap();
+    assert_eq!(ins.script_sig, fixture_coinbase_script_sig(1));
+    q.restore_seqsigwit_height(&params, 1, q.seqsigwit_unpin_epoch(1), &blocks[1]).unwrap();
+    assert_eq!(q.seqsigwit_pin_count(), 1, "a repeat is a no-op");
+
+    assert!(matches!(
+        q.restore_seqsigwit_height(&params, 2, q.seqsigwit_unpin_epoch(2), &blocks[2]).unwrap_err(),
+        StoreError::Rejected(_)
+    ));
+    let asked = q.seqsigwit_unpin_epoch(1);
+    assert!(q.unpin_seqsigwit_height(1).unwrap());
+    assert!(!keep.exists());
+    assert!(
+        matches!(
+            q.restore_seqsigwit_height(&params, 1, asked, &blocks[1]).unwrap_err(),
+            StoreError::Rejected("seqsigwit restore: height unpinned since the request")
+        ),
+        "a restore asked before the unpin does not pin the height again"
+    );
+    assert!(!keep.exists());
+    assert!(!q.seqsigwit_pin_contains(1));
+    q.restore_seqsigwit_height(&params, 1, q.seqsigwit_unpin_epoch(1), &blocks[1]).unwrap();
+    assert!(q.seqsigwit_pin_contains(1), "unpin then restore again");
+}
+
+/// A restored segwit body keeps its exact witness bytes. A copy whose
+/// witness alone differs fails the commitment and writes nothing. A
+/// restored height is not owed to the tip seal, so unpinning it right after
+/// does not fail the next seal.
+#[test]
+fn seqsigwit_restore_keeps_the_witness_and_lets_an_unpin_reach_the_seal() {
+    const NONCE: [u8; 32] = [0x5a; 32];
+    let (_dir, q) = temp_query("pin-restore-witness");
+    let params = rbitcoin_consensus::ChainParams::regtest();
+    q.set_prune_seqsigwit(true).unwrap();
+    let blocks = connect_wire_range(&q, 3, Some(NONCE));
+    q.set_pruneheight(Some(Height(1))).unwrap();
+    q.flush_tip(None).unwrap();
+    q.clear_seqsigwit_ram_window();
+    let fk = q.block_tx_fks(Height(1)).unwrap()[0];
+    let tx = q.get_tx(fk).unwrap();
+    let keep = q.store().path().join("seqsigwit.keep/1.ssw");
+
+    let mut changed = blocks[1].clone();
+    changed.txdata[0].input[0].witness = bitcoin::Witness::from_slice(&[[0x5bu8; 32]]);
+    assert_eq!(changed.block_hash(), blocks[1].block_hash());
+    assert!(matches!(
+        q.restore_seqsigwit_height(&params, 1, q.seqsigwit_unpin_epoch(1), &changed).unwrap_err(),
+        StoreError::Rejected(_)
+    ));
+    assert!(!keep.exists(), "a changed witness writes no keep file");
+    assert_eq!(q.seqsigwit_pin_count(), 0, "and no pin");
+
+    q.restore_seqsigwit_height(&params, 1, q.seqsigwit_unpin_epoch(1), &blocks[1]).unwrap();
+    q.clear_seqsigwit_ram_window();
+    let ins = q.tx_input_at_fk(fk, &tx, 0).unwrap();
+    assert_eq!(ins.witness, vec![NONCE.to_vec()]);
+    assert_eq!(ins.script_sig, fixture_coinbase_script_sig(1));
+
+    assert!(q.unpin_seqsigwit_height(1).unwrap());
+    assert!(!keep.exists());
+    q.flush_tip(None).unwrap();
+}
+
+/// An unpin that names a block removes only that block's pin. When the
+/// height is pinned to another block by the time the writer runs it, the
+/// pin stays and the answer is `false`. Only an unpin that removes the pin
+/// starts a new unpin epoch for the height.
+#[test]
+fn seqsigwit_unpin_by_hash_leaves_another_blocks_pin() {
+    let (_dir, q) = temp_query("pin-unpin-by-hash");
+    q.set_prune_seqsigwit(true).unwrap();
+    let blocks = connect_wire_range(&q, 3, None);
+    let hash = blocks[2].block_hash().to_byte_array();
+    q.publish_seqsigwit_pin(2, hash).unwrap();
+
+    assert!(!q.unpin_seqsigwit_pin(2, Some([0x33; 32])).unwrap());
+    assert!(q.seqsigwit_pin_contains(2), "another block's pin stays");
+    assert!(!q.unpin_seqsigwit_pin(1, None).unwrap());
+    assert_eq!(q.seqsigwit_unpin_epoch(2), 0, "an unpin that removes nothing keeps the epoch");
+    assert_eq!(q.seqsigwit_unpin_epoch(1), 0);
+    assert!(q.unpin_seqsigwit_pin(2, Some(hash)).unwrap());
+    assert!(!q.seqsigwit_pin_contains(2));
+    assert!(q.seqsigwit_unpin_epoch(2) > 0, "a removal starts a new epoch");
+    assert_eq!(q.seqsigwit_unpin_epoch(1), 0, "for its height only");
+}
+
+/// Txids, the merkle root and stored outputs do not cover witness bytes. A
+/// body for a height with no witness commitment, with witness added to an
+/// input, is refused by the same BIP141 rules a connect applies: after
+/// segwit for having no commitment, before segwit for having witness at
+/// all. Nothing is written or pinned; the untouched body still restores.
+#[test]
+fn seqsigwit_restore_refuses_witness_a_body_does_not_commit_to() {
+    let (_dir, q) = temp_query("pin-restore-injected-witness");
+    q.set_prune_seqsigwit(true).unwrap();
+    let blocks = connect_wire_range(&q, 3, None);
+    q.set_pruneheight(Some(Height(1))).unwrap();
+    let keep = q.store().path().join("seqsigwit.keep/1.ssw");
+    let mut injected = blocks[1].clone();
+    injected.txdata[0].input[0].witness = bitcoin::Witness::from_slice(&[vec![0xee; 520]]);
+    assert_eq!(injected.block_hash(), blocks[1].block_hash());
+
+    let segwit = rbitcoin_consensus::ChainParams::regtest();
+    let mut pre_segwit = rbitcoin_consensus::ChainParams::regtest();
+    pre_segwit.segwit_height_overlay = Some(10);
+    for params in [&segwit, &pre_segwit] {
+        assert!(matches!(
+            q.restore_seqsigwit_height(params, 1, q.seqsigwit_unpin_epoch(1), &injected).unwrap_err(),
+            StoreError::Rejected(_)
+        ));
+    }
+    assert!(!keep.exists(), "injected witness writes no keep file");
+    assert_eq!(q.seqsigwit_pin_count(), 0, "and no pin");
+
+    q.restore_seqsigwit_height(&pre_segwit, 1, q.seqsigwit_unpin_epoch(1), &blocks[1]).unwrap();
+    assert!(q.seqsigwit_pin_contains(1));
+}
+
+/// During IBD a restore goes to the confirm-write thread as
+/// `ConfirmWriteMsg::Restore`; with no channel it is refused, not applied on
+/// the caller.
+#[test]
+fn seqsigwit_restore_request_uses_the_confirm_write_channel() {
+    let (_dir, q) = temp_query("pin-restore-request");
+    let params = std::sync::Arc::new(rbitcoin_consensus::ChainParams::regtest());
+    q.set_prune_seqsigwit(true).unwrap();
+    let blocks = connect_wire_range(&q, 2, None);
+    q.set_pruneheight(Some(Height(1))).unwrap();
+    let body = std::sync::Arc::new(blocks[1].clone());
+    assert!(matches!(
+        q.request_seqsigwit_restore(std::sync::Arc::clone(&params), 1, 0, std::sync::Arc::clone(&body))
+            .unwrap_err(),
+        StoreError::Cancelled("confirm write stopped")
+    ));
+    assert_eq!(q.seqsigwit_pin_count(), 0);
+
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    q.attach_confirm_write(tx);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| q.request_seqsigwit_restore(params, 1, 0, body).unwrap());
+        let msg = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("restore is a confirm-write item");
+        let rbitcoin_query::ConfirmWriteMsg::Restore {
+            params,
+            height,
+            epoch,
+            block,
+            reply,
+        } = msg
+        else {
+            panic!("restore request arrived as another confirm-write item");
+        };
+        assert_eq!(height, 1);
+        reply
+            .send(q.restore_seqsigwit_height(&params, height, epoch, &block))
+            .unwrap();
+        worker.join().unwrap();
+    });
+    assert!(q.seqsigwit_pin_contains(1));
+    q.detach_confirm_write();
 }

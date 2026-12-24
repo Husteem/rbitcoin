@@ -116,12 +116,14 @@ pub fn listseqsigwitpins(ctx: &RpcContext, params: &RpcParams) -> Result<Value, 
 pub fn unpinseqsigwit(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["blockhash"])?;
     let arg = params.req_str(0, "blockhash")?;
-    let height = pin_arg_height(ctx, arg)?;
-    let removed = match ctx.query.request_seqsigwit_unpin(height) {
+    let (height, expect) = pin_arg_height(ctx, arg)?;
+    let removed = match ctx.query.request_seqsigwit_unpin(height, expect) {
         Ok(removed) => removed,
         Err(rbitcoin_store::StoreError::Cancelled(_)) if !ctx.query.confirm_write_attached() => {
-            rbitcoin_net::tip_accept::run_on_tip_accept(|| ctx.query.unpin_seqsigwit_height(height))
-                .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
+            rbitcoin_net::tip_accept::run_on_tip_accept(|| {
+                ctx.query.unpin_seqsigwit_pin(height, expect)
+            })
+            .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
         }
         Err(e) => return Err(rpc_error(ERR_MISC, e.to_string())),
     };
@@ -134,18 +136,22 @@ pub fn unpinseqsigwit(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Val
     Ok(json!(true))
 }
 
-fn pin_arg_height(ctx: &RpcContext, arg: &str) -> Result<u32, Value> {
+/// The pinned height `arg` names, and the block when `arg` is a hash: the
+/// unpin then removes only that block's pin.
+fn pin_arg_height(ctx: &RpcContext, arg: &str) -> Result<(u32, Option<[u8; 32]>), Value> {
     let hash = arg.len() == 64 && arg.bytes().all(|b| b.is_ascii_hexdigit());
     if hash {
         let bytes = parse_hash32_display(arg)?;
         return ctx
             .query
             .seqsigwit_pin_height_of(&bytes)
+            .map(|h| (h, Some(bytes)))
             .ok_or_else(|| rpc_error(ERR_INVALID_ADDRESS_OR_KEY, "Seqsigwit pin not found"));
     }
     if !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_digit()) {
         return arg
             .parse::<u32>()
+            .map(|h| (h, None))
             .map_err(|_| rpc_error(ERR_INVALID_PARAMETER, "Block height out of range"));
     }
     Err(rpc_error(
@@ -1667,8 +1673,21 @@ pub fn getblock_unknown_hash(
     Err(rpc_error(ERR_INVALID_ADDRESS_OR_KEY, "Block not found"))
 }
 
+/// `getblock` would serve this body: active chain, archived (once-confirmed
+/// and disconnected), held side-branch body, or the live tip body cache.
+pub(crate) fn block_body_available(ctx: &RpcContext, hash: &[u8; 32]) -> bool {
+    if ctx.query.height_of_hash(hash).ok().flatten().is_some() {
+        return true;
+    }
+    let typed = BlockHash::from_byte_array(*hash);
+    if ctx.chain.already_have(typed) || ctx.chain.held_body(&typed).is_some() {
+        return true;
+    }
+    matches!(ctx.query.reconstruct_archived_block(hash), Ok(Some(_)))
+}
+
 /// A header row, or a side-branch body held in RAM.
-fn knows_header(ctx: &RpcContext, hash: &[u8; 32]) -> bool {
+pub(crate) fn knows_header(ctx: &RpcContext, hash: &[u8; 32]) -> bool {
     let typed = BlockHash::from_byte_array(*hash);
     ctx.chain.knows_header(&typed) || ctx.query.get_header_by_hash(hash).ok().flatten().is_some()
 }

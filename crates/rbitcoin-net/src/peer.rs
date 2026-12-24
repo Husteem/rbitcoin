@@ -876,7 +876,28 @@ pub fn stash_pending_block(
 pub struct RequestedBlocks {
     hashes: HashSet<BlockHash>,
     asks: HashMap<BlockHash, BlockAsk>,
+    /// Asked by `getblockfrompeer` ([`queue_operator_block_fetches`]).
+    operator: HashSet<BlockHash>,
+    /// Asked only by a compact block's full-block fallback
+    /// ([`Self::ask_fallback`]): a `notfound` settles it, as it does an
+    /// operator ask. Another ask for the hash takes it over.
+    fallback: HashSet<BlockHash>,
+    /// Full-block `getdata`s per hash this session's peer has not answered
+    /// yet, header-path and operator alike. Not cleared by
+    /// [`Self::remove`]: an ask that moved away and back still has its
+    /// first `getdata` on the wire.
+    unanswered: HashMap<BlockHash, u32>,
+    /// [`Self::unanswered`] reached [`MAX_UNANSWERED_GETDATA`] and stopped
+    /// counting: no count is known, so no `notfound` settles an ask here.
+    unanswered_overflow: bool,
 }
+
+/// Hashes [`RequestedBlocks::unanswered`] counts. Only a peer that leaves
+/// `getdata`s unanswered reaches it (every body and `notfound` answers
+/// one); its counts are then dropped, not guessed. Its `notfound`s are left
+/// to the download timeout, as in Core, and every full-block `getdata` is
+/// taken as possibly still on the wire.
+const MAX_UNANSWERED_GETDATA: usize = 1024;
 
 impl RequestedBlocks {
     pub fn hashes(&self) -> &HashSet<BlockHash> {
@@ -913,8 +934,25 @@ impl RequestedBlocks {
     /// is held before an earlier one for the hash drops, so the hash stays
     /// asked even if the set cleared since that earlier ask.
     pub fn ask(&mut self, hub: &ChainHub, hash: BlockHash) {
+        self.fallback.remove(&hash);
         self.hashes.insert(hash);
         self.asks.insert(hash, hub.ask_block(hash));
+    }
+
+    /// [`Self::ask`] for a compact block's full-block fallback. A hash this
+    /// session had not asked for is marked as the fallback's own, so its
+    /// `notfound` settles it; a hash already asked keeps its owner, so a
+    /// repeat fallback for the fallback's own ask keeps the mark.
+    pub fn ask_fallback(&mut self, hub: &ChainHub, hash: BlockHash) {
+        let own = !self.hashes.contains(&hash) || self.fallback.contains(&hash);
+        self.ask(hub, hash);
+        if own {
+            self.fallback.insert(hash);
+        }
+    }
+
+    pub fn is_fallback(&self, hash: &BlockHash) -> bool {
+        self.fallback.contains(hash)
     }
 
     /// Put back an ask taken out by [`Self::remove`].
@@ -927,7 +965,65 @@ impl RequestedBlocks {
     /// it releases the body to other sessions.
     pub fn remove(&mut self, hash: &BlockHash) -> Option<BlockAsk> {
         self.hashes.remove(hash);
+        self.operator.remove(hash);
+        self.fallback.remove(hash);
         self.asks.remove(hash)
+    }
+
+    /// `hash` was asked by `getblockfrompeer`. Header-path cleanup leaves
+    /// it: the operator picked this body, on the header path or not. Its
+    /// reply, a move to another session, a timeout, a `notfound`, or the
+    /// session's end settle it.
+    pub fn mark_operator(&mut self, hash: BlockHash) {
+        if self.hashes.contains(&hash) {
+            self.operator.insert(hash);
+        }
+    }
+
+    pub fn is_operator(&self, hash: &BlockHash) -> bool {
+        self.operator.contains(hash)
+    }
+
+    /// A full-block `getdata` for `hash` went out ([`send_block_getdata`]).
+    /// Marking an ask the operator's sends nothing, so it counts nothing.
+    pub fn note_getdata(&mut self, hash: BlockHash) {
+        if self.unanswered_overflow {
+            return;
+        }
+        if self.unanswered.len() >= MAX_UNANSWERED_GETDATA && !self.unanswered.contains_key(&hash) {
+            self.unanswered_overflow = true;
+            self.unanswered = HashMap::new();
+            return;
+        }
+        *self.unanswered.entry(hash).or_default() += 1;
+    }
+
+    /// A full-block `getdata` for `hash` may be unanswered. After an
+    /// overflow of [`Self::unanswered`] nothing is known, so this is
+    /// always `true`: a compact partial's expiry then sends no second full
+    /// `getdata`, and the download timeout handles a peer that answers
+    /// none.
+    pub fn full_getdata_outstanding(&self, hash: &BlockHash) -> bool {
+        self.unanswered_overflow || self.unanswered.contains_key(hash)
+    }
+
+    /// The peer answered one `getdata` for `hash` (a body or a `notfound`).
+    /// Peers answer in order, so this is the oldest. Returns how many
+    /// `getdata`s for `hash` are still unanswered; after an overflow the
+    /// count is unknown, and this is never 0.
+    pub fn answer_getdata(&mut self, hash: &BlockHash) -> u32 {
+        if self.unanswered_overflow {
+            return u32::MAX;
+        }
+        let Some(n) = self.unanswered.get_mut(hash) else {
+            return 0;
+        };
+        *n -= 1;
+        let left = *n;
+        if left == 0 {
+            self.unanswered.remove(hash);
+        }
+        left
     }
 
     /// Release the hub ask while the getdata stays in flight on this
@@ -2206,6 +2302,7 @@ pub async fn on_heartbeat(
         s.request_disconnect();
     }
     let now = s.clock_now();
+    release_moved_block_asks(follow, session);
     s.sync_block_download(now, |h| follow.block_in_flight(h));
     // Blocks in flight, or a frame already read and still waiting to decode,
     // suspend the ping timeout. A due ping still sends. The next TCP read
@@ -2240,6 +2337,7 @@ pub async fn on_heartbeat(
         ph.note_heartbeat_lap();
         ph.on_session_heartbeat();
     }
+    queue_operator_block_fetches(hub, out_tx, follow, s)?;
     // A block or compact frame already sits in `decode_q`, even when it is
     // behind a front held for the send budget. Expiring the ask here forgets
     // it before that frame is applied.
@@ -2703,6 +2801,7 @@ pub async fn peer_session_with(
     let follow = &mut owned_follow;
     if let Some(s) = meta.session.as_ref() {
         follow.wtxid_relay = s.wtxid_relay();
+        s.mark_tip_follow();
     }
     let mut requested_since: Option<std::time::Instant> = None;
     // Heavy decodes wait for a pool-sized permit on the decode task. This
@@ -3529,6 +3628,11 @@ pub fn maybe_expire_pending_cmpct(
             follow.requested_blocks.remove(&hash);
             continue;
         }
+        // The full body is already asked for (an operator ask promoted the
+        // partial): that ask stays in flight, and is not sent again.
+        if follow.requested_blocks.full_getdata_outstanding(&hash) {
+            continue;
+        }
         queue_block_getdata(
             hub,
             out,
@@ -3539,6 +3643,126 @@ pub fn maybe_expire_pending_cmpct(
         )?;
     }
     Ok(true)
+}
+
+/// `getblockfrompeer` asks queued on `session` since the last heartbeat.
+///
+/// Each goes out through [`queue_block_getdata`], so the body is a block this
+/// session requested: the normal receive path checks and accepts it, and the
+/// stall timeout applies. A body we already have, or one already in flight
+/// from this session, is not asked again, except a body we have that a
+/// seqsigwit restore reserved on this session. While catch-up owns the chain the
+/// asks stay queued: the send helper would drop them, and the heartbeat after
+/// catch-up sends them. Asks share the session's [`MAX_SERVE_BLOCKS`]
+/// in-flight budget, compact blocks awaiting `blocktxn` included; the rest
+/// wait for a later heartbeat. An ask leaves the
+/// queue only once it is sent or skipped, so waiting asks stay under
+/// [`crate::peers::MAX_BLOCK_FETCHES`].
+///
+/// An ask another session holds is moved here, as Core's `FetchBlock` calls
+/// `RemoveBlockRequest(hash, std::nullopt)`: once this session's `getdata` is
+/// sent, the previous session's download window drops the hash and the
+/// session is marked. It drops the hash from its own blocks in flight through
+/// [`release_moved_block_asks`]; that releases only its own
+/// [`crate::chain::BlockAsk`], and this session's ask keeps the body asked.
+/// Sending and moving happen under [`crate::peers::PeerHub::operator_fetch_guard`],
+/// so two sessions taking the same hash at once see each other's ask.
+#[doc(hidden)]
+pub fn queue_operator_block_fetches(
+    hub: &ChainHub,
+    out: &PeerOutTx,
+    follow: &mut PeerFollowState,
+    session: &crate::peers::LivePeer,
+) -> Result<(), NetError> {
+    if hub.catch_up_owns_chain() {
+        return Ok(());
+    }
+    mark_operator_asks_in_flight(follow, session);
+    let peers = session.peer_hub();
+    while let Some(hash) = session.next_block_fetch() {
+        // A stale entry for an ask moved off this session is not "already
+        // asked here": drop it so this ask goes out.
+        release_moved_block_ask(follow, Some(session), hash);
+        // A seqsigwit restore reserved here asks for a body we have. The
+        // check and the drop run under the reservation lock, so a restore
+        // moved here meanwhile keeps its queued ask.
+        let stored = hub.already_have(hash) || hub.held_body(&hash).is_some();
+        if stored
+            && hub.finish_unless_seqsigwit_restore_for(&hash, session.id, || {
+                session.finish_block_fetch(&hash)
+            })
+        {
+            continue;
+        }
+        if follow.requested_blocks.contains(&hash) {
+            // Already asked here, maybe by the header path: no second
+            // getdata, but the ask is now the operator's pick. A body only
+            // half-received as a compact block is asked for in full below,
+            // so a `blocktxn` fallback cannot drop the operator's pick.
+            follow.requested_blocks.mark_operator(hash);
+            session.finish_block_fetch(&hash);
+            continue;
+        }
+        // Counted each pass: a release above can free room, and each send
+        // takes one.
+        if !room_for_operator_ask(follow, &hash) {
+            break;
+        }
+        let _moving = peers.as_ref().map(|ph| ph.operator_fetch_guard());
+        // Checked again under the guard: a seqsigwit restore that moved to
+        // another session since the check above, which that session may
+        // already have asked, leaves nothing to ask for here.
+        if hub.already_have(hash)
+            && hub.finish_unless_seqsigwit_restore_for(&hash, session.id, || {
+                session.finish_block_fetch(&hash)
+            })
+        {
+            continue;
+        }
+        let sent = send_block_getdata(
+            hub,
+            out,
+            Some(session),
+            &mut follow.requested_blocks,
+            &[hash],
+            false,
+        )?;
+        if !sent {
+            // Catch-up took the chain after the check above. The ask stays
+            // queued and nothing is taken off another session.
+            break;
+        }
+        rbitcoin_log::info!("p2p: getblockfrompeer {hash} from peer={}", session.id);
+        follow.requested_blocks.mark_operator(hash);
+        session.finish_block_fetch(&hash);
+        for p in peers.iter().flat_map(|ph| ph.live_peers()) {
+            if p.id != session.id && p.block_download_owns(&hash) {
+                p.drop_block_request(&hash);
+                p.note_block_ask_moved(hash);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The in-flight budget has room for asking `hash` in full. A compact
+/// partial is counted already, so asking for it in full takes no more room.
+fn room_for_operator_ask(follow: &PeerFollowState, hash: &BlockHash) -> bool {
+    follow.pending_cmpct.contains_key(hash) || follow.blocks_in_flight_count() < MAX_SERVE_BLOCKS
+}
+
+/// Queued operator asks this session already has in flight (sent by the
+/// header path, or asked before) become the operator's pick here, before
+/// any room check: a marker queued behind asks that wait for room is not
+/// skipped while the in-flight budget is full.
+fn mark_operator_asks_in_flight(follow: &mut PeerFollowState, session: &crate::peers::LivePeer) {
+    for hash in session.queued_block_fetches() {
+        release_moved_block_ask(follow, Some(session), hash);
+        if follow.requested_blocks.contains(&hash) {
+            follow.requested_blocks.mark_operator(hash);
+            session.finish_block_fetch(&hash);
+        }
+    }
 }
 
 /// Every tip-follow body `getdata` goes through here. While catch-up owns
@@ -3554,14 +3778,43 @@ pub fn queue_block_getdata(
     want: &[BlockHash],
     compact: bool,
 ) -> Result<(), NetError> {
+    send_block_getdata(hub, out, session, requested_blocks, want, compact).map(|_| ())
+}
+
+/// Catch-up owns the chain, so the IBD engine fetches bodies: drop this
+/// session's ask for `hash`, leaving none in flight to time the peer out.
+/// An operator ask waits on the session for the first heartbeat after
+/// catch-up, as a queued one does.
+fn drop_ask_for_catch_up(
+    requested_blocks: &mut RequestedBlocks,
+    session: Option<&crate::peers::LivePeer>,
+    hash: &BlockHash,
+) {
+    if let Some(s) = session.filter(|_| requested_blocks.is_operator(hash)) {
+        s.queue_block_fetch(*hash);
+    }
+    requested_blocks.remove(hash);
+}
+
+/// [`queue_block_getdata`], reporting whether a `getdata` went out: `false`
+/// while catch-up owns the chain or when `want` is empty.
+#[doc(hidden)]
+pub fn send_block_getdata(
+    hub: &ChainHub,
+    out: &PeerOutTx,
+    session: Option<&crate::peers::LivePeer>,
+    requested_blocks: &mut RequestedBlocks,
+    want: &[BlockHash],
+    compact: bool,
+) -> Result<bool, NetError> {
     if hub.catch_up_owns_chain() {
         for hash in want {
-            requested_blocks.remove(hash);
+            drop_ask_for_catch_up(requested_blocks, session, hash);
         }
-        return Ok(());
+        return Ok(false);
     }
     if want.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let inv: Vec<Inventory> = want
         .iter()
@@ -3573,16 +3826,83 @@ pub fn queue_block_getdata(
             }
         })
         .collect();
-    for h in want {
+    for (h, item) in want.iter().zip(&inv) {
         requested_blocks.ask(hub, *h);
+        if matches!(item, Inventory::WitnessBlock(_)) {
+            requested_blocks.note_getdata(*h);
+        }
     }
     if let Some(s) = session {
+        for h in want {
+            s.clear_block_ask_moved(h);
+        }
         s.note_blocks_requested(want);
     }
     for chunk in inv.chunks(MAX_INV_SIZE.min(500)) {
         out.send(NetworkMessage::GetData(chunk.to_vec()))?;
     }
-    Ok(())
+    Ok(true)
+}
+
+/// Hand a fetched pruned body to [`rbitcoin_query::Query::restore_seqsigwit_height`]
+/// where pins are published: the confirm-write thread while IBD holds that
+/// channel, else the tip-accept thread. The outcome is logged and returned
+/// (`true` once pinned); a body that does not match Class A writes nothing,
+/// and neither does one whose height was unpinned after `epoch`, the unpin
+/// epoch its request was admitted at.
+async fn restore_seqsigwit_from_peer(
+    hub: &ChainHub,
+    height: u32,
+    epoch: u64,
+    block: &Block,
+    session: &crate::peers::LivePeer,
+) -> bool {
+    let hash = block.block_hash();
+    let peer = session.id;
+    let block = Arc::new(block.clone());
+    let params = Arc::new(hub.params.clone());
+    let query = Arc::clone(&hub.query);
+    let res = if query.confirm_write_attached() {
+        let (q, b, p) = (Arc::clone(&query), Arc::clone(&block), Arc::clone(&params));
+        match tokio::task::spawn_blocking(move || q.request_seqsigwit_restore(p, height, epoch, b))
+            .await
+        {
+            Ok(Err(rbitcoin_store::StoreError::Cancelled(_)))
+                if !query.confirm_write_attached() =>
+            {
+                None
+            }
+            Ok(r) => Some(r),
+            Err(_) => Some(Err(rbitcoin_store::StoreError::Cancelled(
+                "seqsigwit restore task",
+            ))),
+        }
+    } else {
+        None
+    };
+    let res = match res {
+        Some(r) => r,
+        None => {
+            crate::tip_accept::run_on_tip_accept_async(move || {
+                query.restore_seqsigwit_height(&params, height, epoch, &block)
+            })
+            .await
+        }
+    };
+    match res {
+        Ok(()) => {
+            rbitcoin_log::info!(
+                "seqsigwit: restored and pinned height {height} ({hash}) from peer={peer}"
+            );
+            true
+        }
+        Err(e) => {
+            rbitcoin_log::warn!(
+                "seqsigwit: restore of height {height} ({hash}) from peer={peer} failed: {e}"
+            );
+            false
+        }
+    }
 }
 
 #[doc(hidden)]
@@ -3943,6 +4263,70 @@ pub struct PeerFollowState {
     pending_no_base_kids: HashMap<BlockHash, HashSet<BlockHash>>,
 }
 
+/// Core `RemoveBlockRequest(hash, std::nullopt)` as the session that lost
+/// the ask sees it: another session took `hash` over, so it leaves this
+/// session's blocks in flight and download window. A body this session
+/// receives afterwards is unrequested. The session's own mark decides, and
+/// it stays set so a late reply is still known as moved (see
+/// [`consume_moved_block_ask`]). Dropping this session's ask leaves the new
+/// owner's in place. `true` when `hash` is marked moved.
+#[doc(hidden)]
+pub fn release_moved_block_ask(
+    follow: &mut PeerFollowState,
+    session: Option<&crate::peers::LivePeer>,
+    hash: BlockHash,
+) -> bool {
+    let Some(s) = session.filter(|s| s.block_ask_moved(&hash)) else {
+        return false;
+    };
+    if follow.block_in_flight(&hash) {
+        drop(follow.requested_blocks.remove(&hash));
+        if follow.pending_cmpct.contains_key(&hash) {
+            drop_pending_cmpct(follow, session, hash);
+        }
+        s.drop_block_request(&hash);
+    }
+    true
+}
+
+/// A reply for `hash` arrived: [`release_moved_block_ask`], then spend the
+/// mark. `true` when the ask had moved off this session, before or after its
+/// heartbeat released it.
+#[doc(hidden)]
+pub fn consume_moved_block_ask(
+    follow: &mut PeerFollowState,
+    session: Option<&crate::peers::LivePeer>,
+    hash: BlockHash,
+) -> bool {
+    let moved = release_moved_block_ask(follow, session, hash);
+    if moved {
+        session.inspect(|s| s.clear_block_ask_moved(&hash));
+    }
+    moved
+}
+
+/// [`release_moved_block_ask`] for every block this session has in flight.
+#[doc(hidden)]
+pub fn release_moved_block_asks(
+    follow: &mut PeerFollowState,
+    session: Option<&crate::peers::LivePeer>,
+) {
+    let Some(s) = session else {
+        return;
+    };
+    let moved: Vec<BlockHash> = follow
+        .requested_blocks
+        .hashes()
+        .iter()
+        .chain(follow.pending_cmpct.keys())
+        .copied()
+        .filter(|h| s.block_ask_moved(h))
+        .collect();
+    for h in moved {
+        release_moved_block_ask(follow, session, h);
+    }
+}
+
 impl PeerFollowState {
     /// Core `vBlocksInFlight`: a body asked by `getdata`, or a compact
     /// block waiting on `blocktxn`.
@@ -3952,6 +4336,17 @@ impl PeerFollowState {
 
     pub fn block_in_flight(&self, hash: &BlockHash) -> bool {
         self.requested_blocks.contains(hash) || self.pending_cmpct.contains_key(hash)
+    }
+
+    /// Distinct bodies in flight: asked by `getdata`, or a compact block
+    /// waiting on `blocktxn`. A hash in both counts once.
+    pub fn blocks_in_flight_count(&self) -> usize {
+        self.requested_blocks.len()
+            + self
+                .pending_cmpct
+                .keys()
+                .filter(|h| !self.requested_blocks.contains(h))
+                .count()
     }
 
     /// `(marks, roots, kid_links)` currently held in `pending_no_base` and
@@ -4599,7 +4994,10 @@ pub fn handle_peer_inventory_msg(
                 "inventory messages are not on the sync inventory path",
             ));
         }
-        NetworkMessage::NotFound(items) => on_notfound(hub, session, items),
+        NetworkMessage::NotFound(items) => {
+            settle_operator_block_notfound(follow, session, items);
+            on_notfound(hub, session, items);
+        }
         NetworkMessage::FilterLoad(_)
         | NetworkMessage::FilterAdd(_)
         | NetworkMessage::FilterClear => on_bloom_forbidden(follow, session)?,
@@ -6324,6 +6722,39 @@ pub fn on_notfound(hub: &ChainHub, session: Option<&crate::peers::LivePeer>, ite
     mp.note_tx_not_found(s.id, hashes);
 }
 
+/// The peer has no body for a `getblockfrompeer` ask: settle that ask on
+/// this session, so the call can be repeated (here or on another peer) at
+/// once instead of waiting out the download timeout. A compact fallback's
+/// own ask ([`RequestedBlocks::ask_fallback`]) settles the same way, so
+/// the peer is not timed out for it. For other block asks a `notfound`
+/// changes nothing, as in Core. A
+/// `notfound` that answers an earlier `getdata` for the hash (one sent
+/// before the ask moved away and back) leaves the newer ask in flight.
+#[doc(hidden)]
+pub fn settle_operator_block_notfound(
+    follow: &mut PeerFollowState,
+    session: Option<&crate::peers::LivePeer>,
+    items: &[Inventory],
+) {
+    for item in items {
+        let (Inventory::Block(h) | Inventory::WitnessBlock(h) | Inventory::CompactBlock(h)) = item
+        else {
+            continue;
+        };
+        let unanswered = follow.requested_blocks.answer_getdata(h);
+        let settles =
+            follow.requested_blocks.is_operator(h) || follow.requested_blocks.is_fallback(h);
+        if unanswered > 0 || !settles {
+            continue;
+        }
+        drop_pending_cmpct(follow, session, *h);
+        drop(follow.requested_blocks.remove(h));
+        if let Some(s) = session {
+            s.drop_block_request(h);
+        }
+    }
+}
+
 #[doc(hidden)]
 pub fn on_inv_txid(
     hub: &ChainHub,
@@ -7393,9 +7824,7 @@ fn apply_headers(
         s.request_disconnect();
         return Ok(());
     }
-    for hash in &apply.drop_asks {
-        follow.requested_blocks.remove(hash);
-    }
+    drop_header_path_asks(&mut follow.requested_blocks, &apply.drop_asks);
     // The batch is already persisted. A spent send budget does not claim
     // bodies or queue another locator. The 120s poll can ask again.
     if session.is_some_and(|s| s.send_over_budget()) {
@@ -7610,6 +8039,8 @@ pub async fn on_block(
     block: &Block,
 ) -> Result<(), NetError> {
     let hash = block.block_hash();
+    consume_moved_block_ask(follow, session, hash);
+    follow.requested_blocks.answer_getdata(&hash);
     let merkle = crate::compact::block_txid_merkle(&block.txdata);
     let mutated = if merkle.is_none_or(|(root, _)| root != block.header.merkle_root.to_byte_array())
     {
@@ -7640,8 +8071,24 @@ pub async fn on_block(
     // return. A duplicate must not take the process-wide tip-accept lane.
     if hub.already_have(hash) {
         drop_pending_cmpct(follow, session, hash);
+        let operator_ask = follow.requested_blocks.is_operator(&hash);
         let ask = follow.requested_blocks.remove(&hash);
         hub.drop_held(hash);
+        // A `getblockfrompeer` restore of a pruned height: a body this
+        // session asked for, from the peer the restore is reserved on. A copy
+        // nobody asked this session for is only a duplicate, so one ask is
+        // one restore. The body is not accepted or connected again: only its
+        // witness is kept. A failed restore keeps the reservation for
+        // another ask. The body leaves the download window now, not at a
+        // later heartbeat, so that ask can go out at once.
+        if let Some(s) = session.filter(|_| operator_ask) {
+            if let Some((height, admitted)) = hub.seqsigwit_restore_for(&hash, s.id) {
+                s.drop_block_request(&hash);
+                if restore_seqsigwit_from_peer(hub, height, admitted, block, s).await {
+                    hub.finish_seqsigwit_restore(&hash, admitted);
+                }
+            }
+        }
         return drain_after_accept(hub, out_tx, follow, session, hash, ask, false).await;
     }
     let prev = block.header.prev_blockhash;
@@ -7882,6 +8329,7 @@ pub async fn on_cmpctblock(
     let hash = hsi.header.block_hash();
     // The early rejects can move the peer's best block to this one.
     let best_before = session.and_then(|s| s.best_known());
+    consume_moved_block_ask(follow, session, hash);
     if on_cmpctblock_reject_early(hub, follow, session, &hsi, hash)? {
         return Ok(());
     }
@@ -7964,9 +8412,10 @@ pub async fn on_cmpctblock(
     }
     // The IBD engine fetches bodies while catch-up owns the chain. The
     // header is kept; the body is not rebuilt, and no `getblocktxn` or
-    // `getdata` goes out for it.
+    // `getdata` goes out for it. An operator ask waits for the heartbeat
+    // after catch-up.
     if hub.catch_up_owns_chain() {
-        follow.requested_blocks.remove(&hash);
+        drop_ask_for_catch_up(&mut follow.requested_blocks, session, &hash);
         return Ok(());
     }
     if !follow.requested_blocks.contains(&hash)
@@ -8127,13 +8576,15 @@ pub async fn on_cmpctblock_reconstruct(
         Some(CmpctReconstruct::Block(block, fill)) => {
             on_cmpct_got_block(hub, out_tx, follow, session, hsi, hash, block, fill).await
         }
-        Some(CmpctReconstruct::GetData) => on_cmpct_need_getdata(out_tx, session, hash),
+        Some(CmpctReconstruct::GetData) => {
+            on_cmpct_need_getdata(hub, out_tx, &mut follow.requested_blocks, session, hash)
+        }
         Some(CmpctReconstruct::NeedTxn(partial, fill)) => {
             on_cmpct_need_txn(hub, out_tx, follow, session, hsi, hash, partial, fill)
         }
         None => {
             log_cmpct_getdata(hash, 0);
-            out_tx.send(NetworkMessage::GetData(vec![Inventory::WitnessBlock(hash)]))
+            send_cmpct_full_block_fallback(hub, out_tx, &mut follow.requested_blocks, session, hash)
         }
     }
 }
@@ -8219,13 +8670,42 @@ fn apply_cmpct_accept(
 
 #[doc(hidden)]
 pub fn on_cmpct_need_getdata(
+    hub: &ChainHub,
     out_tx: &PeerOutTx,
+    requested_blocks: &mut RequestedBlocks,
     session: Option<&crate::peers::LivePeer>,
     hash: BlockHash,
 ) -> Result<(), NetError> {
     log_cmpct_getdata(hash, 0);
     if let Some(s) = session {
         s.note_failed_cmpct(hash);
+    }
+    send_cmpct_full_block_fallback(hub, out_tx, requested_blocks, session, hash)
+}
+
+/// A compact block's full-block fallback `getdata`, recorded as
+/// [`send_block_getdata`] records a witness-block ask: the body is asked on
+/// this session and joins its download window, so it keeps its in-flight
+/// charge and download timeout after a compact partial for it expires, and
+/// a `notfound` settles it ([`settle_operator_block_notfound`]). An
+/// ask the operator moved to another session stays moved: the heartbeat
+/// releases it here as before. Catch-up can take the chain while the
+/// reconstruct waits; then nothing is sent, as in [`send_block_getdata`].
+fn send_cmpct_full_block_fallback(
+    hub: &ChainHub,
+    out_tx: &PeerOutTx,
+    requested_blocks: &mut RequestedBlocks,
+    session: Option<&crate::peers::LivePeer>,
+    hash: BlockHash,
+) -> Result<(), NetError> {
+    if hub.catch_up_owns_chain() {
+        drop_ask_for_catch_up(requested_blocks, session, &hash);
+        return Ok(());
+    }
+    requested_blocks.ask_fallback(hub, hash);
+    requested_blocks.note_getdata(hash);
+    if let Some(s) = session {
+        s.note_blocks_requested(&[hash]);
     }
     out_tx.send(NetworkMessage::GetData(vec![Inventory::WitnessBlock(hash)]))
 }
@@ -8249,7 +8729,13 @@ pub fn on_cmpct_need_txn(
     drop_connected_pending_cmpct(hub, follow, session);
     if follow.pending_cmpct.len() >= MAX_PENDING_CMPCT {
         log_cmpct_getdata(hash, missing_n);
-        return out_tx.send(NetworkMessage::GetData(vec![Inventory::WitnessBlock(hash)]));
+        return send_cmpct_full_block_fallback(
+            hub,
+            out_tx,
+            &mut follow.requested_blocks,
+            session,
+            hash,
+        );
     }
     let may_fill = session.is_none_or(|s| s.try_cmpct_fill(hash));
     if !may_fill {
@@ -8296,6 +8782,11 @@ pub async fn on_blocktxn(
     bt: &BlockTransactions,
 ) -> Result<(), NetError> {
     let hash = bt.block_hash;
+    // The ask moved to another session: this reply is not ours to use, and
+    // the peer did nothing wrong by sending it.
+    if consume_moved_block_ask(follow, session, hash) {
+        return Ok(());
+    }
     if let Some(mp) = hub.mempool() {
         if follow.pending_cmpct.contains_key(&hash) {
             mp.try_note_extra_compact_txs(bt.transactions.iter());
@@ -10286,10 +10777,23 @@ fn asks_off_path(requested: &HashSet<BlockHash>, path: &[BlockHash]) -> Vec<Bloc
         .collect()
 }
 
+/// The asks a header batch moved off the connecting path. A
+/// `getblockfrompeer` ask stays ([`RequestedBlocks::mark_operator`]).
+fn drop_header_path_asks(requested: &mut RequestedBlocks, drop: &[BlockHash]) {
+    for hash in drop {
+        if !requested.is_operator(hash) {
+            requested.remove(hash);
+        }
+    }
+}
+
+/// `getblockfrompeer` asks stay ([`RequestedBlocks::mark_operator`]).
 #[doc(hidden)]
 pub fn release_asks_off_path(requested: &mut RequestedBlocks, path: &[BlockHash]) {
     for h in asks_off_path(requested.hashes(), path) {
-        requested.remove(&h);
+        if !requested.is_operator(&h) {
+            requested.remove(&h);
+        }
     }
 }
 
@@ -10299,7 +10803,8 @@ pub fn release_asks_off_path(requested: &mut RequestedBlocks, path: &[BlockHash]
 /// message, is a parked, unconnected header that reaches a header we have,
 /// every ask that cannot be on such a path goes too: one parked under an
 /// unknown parent, or neither parked nor stored. A stored header this session
-/// did not park may be on the path, so it stays.
+/// did not park may be on the path, so it stays. A `getblockfrompeer` ask
+/// stays as well ([`RequestedBlocks::mark_operator`]).
 fn release_asks_on_stored_cmpct(
     hub: &ChainHub,
     follow: &mut PeerFollowState,
@@ -10320,6 +10825,7 @@ fn release_asks_on_stored_cmpct(
     let gone: Vec<BlockHash> = requested
         .iter()
         .copied()
+        .filter(|h| !follow.requested_blocks.is_operator(h))
         .filter(|h| hub.has_block(h) || (connects && off_path(h)))
         .collect();
     for h in gone {
