@@ -2963,7 +2963,16 @@ fn invalidate_reorg_evicts_mempool_and_updates_catch_up_pool() {
         let fork_hex = rbitcoin_rpc::methods::hash_hex_display(&fork_tip.to_byte_array());
         assert_eq!(gbt["previousblockhash"], fork_hex, "{gbt}");
         assert_eq!(gbt["height"].as_u64(), Some(103), "{gbt}");
-        assert_eq!(mp.template_prev(), Some(fork_tip.to_byte_array()));
+        // Later connects do not move the slot of a pool that is not
+        // maintained, so the reorg leaves it empty and the store tip answers.
+        assert_eq!(mp.template_prev(), None);
+        let mined = hub.confirm_empty_regtest(1);
+        assert!(mined.is_ok(), "{mined:?}");
+        let next = hub.tip_hash().unwrap();
+        assert_ne!(next, fork_tip);
+        let gbt = rpc_ok(&ctx, "getblocktemplate", vec![json!({"rules": ["segwit"]})]);
+        let next_hex = rbitcoin_rpc::methods::hash_hex_display(&next.to_byte_array());
+        assert_eq!(gbt["previousblockhash"], next_hex, "{gbt}");
     }
 }
 
