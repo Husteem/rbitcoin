@@ -611,7 +611,11 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
 pub struct ElectrumConn {
     pub protocol: String,
     pub header_sub: bool,
-    pub sh_subs: HashSet<[u8; 32]>,
+    /// Subscribed scripthashes, each with the [`pool_side`] its last status
+    /// read. A tx can leave the pool, or a pool parent confirm, with no
+    /// announce or block that names the script, so each height scanned also
+    /// restatuses the scripts whose pool side moved.
+    pub sh_subs: HashMap<[u8; 32], String>,
     pub sh_join: Option<Arc<ShJoinSlot>>,
     /// Subscribed outpoints, each with the pool side its last status sent
     /// read. A spender can leave the pool, a rollback put one back, or a
@@ -644,7 +648,7 @@ impl ElectrumConn {
         Self {
             protocol: String::new(),
             header_sub: false,
-            sh_subs: HashSet::new(),
+            sh_subs: HashMap::new(),
             sh_join: None,
             outpoint_subs: HashMap::new(),
             outpoint_tip: None,
@@ -750,7 +754,7 @@ where
                                         &mut writer,
                                         &query,
                                         mempool.clone(),
-                                        &conn.sh_subs,
+                                        &mut conn.sh_subs,
                                         &mut last_sent_status,
                                         None,
                                     )
@@ -794,7 +798,7 @@ where
                     &mut writer,
                     &query,
                     mempool.clone(),
-                    &conn.sh_subs,
+                    &mut conn.sh_subs,
                     &mut last_sent_status,
                     scan,
                 )
@@ -1310,7 +1314,7 @@ fn read_conn(conn: &mut ElectrumConn, method: &str) -> ElectrumConn {
     ElectrumConn {
         protocol: conn.protocol.clone(),
         header_sub: conn.header_sub,
-        sh_subs: HashSet::new(),
+        sh_subs: HashMap::new(),
         sh_join: if method_uses_sh_join(method) {
             conn.sh_join.take()
         } else {
@@ -1987,7 +1991,7 @@ async fn on_tip_notes<W: AsyncWrite + Unpin>(
             writer,
             query,
             mempool.clone(),
-            &conn.sh_subs,
+            &mut conn.sh_subs,
             last_sent_status,
             heights,
         )
@@ -2044,12 +2048,11 @@ async fn on_mempool_announce<W: AsyncWrite + Unpin>(
         )
         .await?;
     }
-    let mut touched: Vec<[u8; 32]> = ann
+    let mut touched: Vec<([u8; 32], String)> = ann
         .scripthashes
         .iter()
-        .chain(ann.replaced_scripthashes.iter())
-        .filter(|sh| conn.sh_subs.contains(*sh))
-        .copied()
+        .chain(ann.removed_scripthashes.iter())
+        .filter_map(|sh| Some((*sh, conn.sh_subs.get(sh)?.clone())))
         .collect();
     touched.sort_unstable();
     touched.dedup();
@@ -2070,7 +2073,7 @@ async fn on_mempool_announce<W: AsyncWrite + Unpin>(
         rescan.sh = true;
         return Ok(());
     };
-    push_sh_notes(writer, &conn.sh_subs, last_sent_status, statuses).await
+    push_sh_notes(writer, &mut conn.sh_subs, last_sent_status, statuses).await
 }
 
 /// Reconcile subscribed outpoints and scripthashes after the mempool announce
@@ -2092,7 +2095,7 @@ async fn on_mempool_lag<W: AsyncWrite + Unpin>(
             writer,
             query,
             Some(Arc::clone(mp)),
-            &conn.sh_subs,
+            &mut conn.sh_subs,
             last_sent_status,
             None,
         )
@@ -3159,21 +3162,48 @@ pub async fn write_line<W: AsyncWrite + Unpin>(
     write_bytes_within(writer, &s, deadline).await
 }
 
+/// A status read of one subscribed scripthash.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct ShNote {
+    pub sh: [u8; 32],
+    pub status: String,
+    /// The [`pool_side`] read before the status.
+    pub pool: String,
+}
+
+/// The status of a script's pool rows alone, `""` when it has none. Read it
+/// before the full status: a pool change between the two then costs one more
+/// read at the next block, and is not missed.
+#[doc(hidden)]
+pub fn pool_side(mempool: Option<&MempoolHub>, sh: &[u8; 32]) -> String {
+    let mut rows = Vec::new();
+    if let Some(mp) = mempool {
+        append_mempool_history(&mut rows, mp, sh);
+    }
+    scripthash_status(&rows)
+}
+
+/// The statuses of `subs`, each given with the [`pool_side`] it last read.
+/// With `heights`, only of those a block at one of them touches or whose pool
+/// side moved.
 #[doc(hidden)]
 pub fn restatus_notes(
     query: &Query,
     mempool: Option<&MempoolHub>,
-    subs: &[[u8; 32]],
+    subs: &[([u8; 32], String)],
     heights: Option<&[u32]>,
-) -> Vec<([u8; 32], String)> {
+) -> Vec<ShNote> {
     let mut out = Vec::new();
     // Each height's touch set is the block's scripthashes, kept for recent
     // blocks and shared by every connection ([`Query::block_touch`]); a sub
     // is checked by a set lookup. A height whose set cannot be read could
     // have touched any script, so every sub is read again.
     let mut touches: Option<Option<Vec<Arc<rbitcoin_query::BlockTouch>>>> = None;
-    for sh in subs {
+    for (sh, last_pool) in subs {
+        let pool = pool_side(mempool, sh);
         let hit = match heights {
+            _ if pool != *last_pool => true,
             None => true,
             Some(hs) => touches
                 .get_or_insert_with(|| {
@@ -3197,7 +3227,11 @@ pub fn restatus_notes(
                 .map(|h| scripthash_status(&h))
         };
         if let Some(status) = status {
-            out.push((*sh, status));
+            out.push(ShNote {
+                sh: *sh,
+                status,
+                pool,
+            });
         }
     }
     out
@@ -3209,9 +3243,9 @@ pub fn restatus_notes(
 pub fn settled_restatus_notes(
     query: &Query,
     mempool: Option<&MempoolHub>,
-    subs: &[[u8; 32]],
+    subs: &[([u8; 32], String)],
     heights: Option<&[u32]>,
-) -> Option<Vec<([u8; 32], String)>> {
+) -> Option<Vec<ShNote>> {
     // A degraded or rebuilding index reads as an empty history. Pushing that
     // would tell a wallet its address emptied, so hold instead: the caller
     // reads every sub again once the index serves.
@@ -3265,10 +3299,10 @@ fn last_sent_outgrew(last_sent: usize, subs: usize) -> bool {
 #[doc(hidden)]
 pub fn drop_unsubscribed_status(
     last_sent: &mut HashMap<[u8; 32], String>,
-    sh_subs: &HashSet<[u8; 32]>,
+    sh_subs: &HashMap<[u8; 32], String>,
 ) {
     if last_sent_outgrew(last_sent.len(), sh_subs.len()) {
-        last_sent.retain(|k, _| sh_subs.contains(k));
+        last_sent.retain(|k, _| sh_subs.contains_key(k));
     }
 }
 
@@ -3302,7 +3336,7 @@ pub fn record_sent_status(last_sent: &mut HashMap<[u8; 32], String>, sh: [u8; 32
 #[doc(hidden)]
 pub fn take_new_status(
     last_sent: &mut HashMap<[u8; 32], String>,
-    sh_subs: &HashSet<[u8; 32]>,
+    sh_subs: &HashMap<[u8; 32], String>,
     sh: [u8; 32],
     status: String,
 ) -> Option<String> {
@@ -3320,12 +3354,12 @@ pub async fn emit_sh_notes<W: AsyncWrite + Unpin>(
     writer: &mut ConnWrite<W>,
     query: &Arc<Query>,
     mempool: Option<Arc<MempoolHub>>,
-    sh_subs: &HashSet<[u8; 32]>,
+    sh_subs: &mut HashMap<[u8; 32], String>,
     last_sent: &mut HashMap<[u8; 32], String>,
     heights: Option<Vec<u32>>,
 ) -> Result<bool, std::io::Error> {
     let q = Arc::clone(query);
-    let subs: Vec<[u8; 32]> = sh_subs.iter().copied().collect();
+    let subs: Vec<_> = sh_subs.iter().map(|(sh, p)| (*sh, p.clone())).collect();
     let notes = budgeted_blocking(query, move || {
         settled_restatus_notes(&q, mempool.as_deref(), &subs, heights.as_deref())
     })
@@ -3343,11 +3377,14 @@ pub async fn emit_sh_notes<W: AsyncWrite + Unpin>(
 #[doc(hidden)]
 pub async fn push_sh_notes<W: AsyncWrite + Unpin>(
     writer: &mut ConnWrite<W>,
-    sh_subs: &HashSet<[u8; 32]>,
+    sh_subs: &mut HashMap<[u8; 32], String>,
     last_sent: &mut HashMap<[u8; 32], String>,
-    notes: Vec<([u8; 32], String)>,
+    notes: Vec<ShNote>,
 ) -> Result<(), std::io::Error> {
-    for (sh, status) in notes {
+    for ShNote { sh, status, pool } in notes {
+        if let Some(last_pool) = sh_subs.get_mut(&sh) {
+            *last_pool = pool;
+        }
         let Some(status) = take_new_status(last_sent, sh_subs, sh, status) else {
             continue;
         };
@@ -4188,12 +4225,13 @@ fn dispatch_method(
         }
         "blockchain.scripthash.subscribe" => {
             let sh = param_scripthash(params, 0)?;
-            if !sh_subs.contains(&sh) && sh_subs.len() >= config.max_scripthash_subs {
+            if !sh_subs.contains_key(&sh) && sh_subs.len() >= config.max_scripthash_subs {
                 return Err(format!(
                     "too many scripthash subscriptions (max {})",
                     config.max_scripthash_subs
                 ));
             }
+            let pool = pool_side(mempool, &sh);
             let status = if let Some(mp) = mempool {
                 scripthash_status_full_slot(query, mp, &sh, sh_join)?
             } else {
@@ -4202,12 +4240,12 @@ fn dispatch_method(
                     .map_err(|e| e.to_string())?;
                 scripthash_status(&hist)
             };
-            sh_subs.insert(sh);
+            sh_subs.insert(sh, pool);
             Ok(status_json(status))
         }
         "blockchain.scripthash.unsubscribe" => {
             let sh = param_scripthash(params, 0)?;
-            Ok(json!(sh_subs.remove(&sh)))
+            Ok(json!(sh_subs.remove(&sh).is_some()))
         }
         "blockchain.scripthash.get_mempool" => {
             let sh = param_scripthash(params, 0)?;

@@ -1017,7 +1017,7 @@ async fn drain_lines(stream: &mut TcpStream, window: Duration) -> Vec<Value> {
 /// The mempool notify path probes the sub sets with each accepted tx's
 /// scripthashes and outpoints. Funding the watched hash pushes its new
 /// status, and an RBF replacement that stops paying it must push again via
-/// replaced_scripthashes (the hash is no longer in the replacement's own
+/// removed_scripthashes (the hash is no longer in the replacement's own
 /// scripthashes). The spent outpoint is pushed with its spender at each
 /// accept, before any block. A ping after each accept shows nothing else was
 /// pushed.
@@ -1105,7 +1105,7 @@ async fn electrum_mempool_notify_follows_funding_and_rbf_on() {
     assert_eq!(ping["id"], 3, "one push per sub per accepted tx: {ping}");
 
     // RBF the spend to a different script: the watched hash is only in
-    // replaced_scripthashes, and its status must be pushed again.
+    // removed_scripthashes, and its status must be pushed again.
     let other = ScriptBuf::from_bytes(vec![0x53]);
     let replacement = spend(vec![pays(&other, 49_9990_0000)]);
     mp.admit(&replacement).expect("accept replacement");
@@ -1122,7 +1122,60 @@ async fn electrum_mempool_notify_follows_funding_and_rbf_on() {
     let ping = rpc(&mut stream, 4, "server.ping", json!([])).await;
     assert_eq!(ping["id"], 4, "one push per sub per accepted tx: {ping}");
 
+    replacement_frees_the_second_payers_coin(&mut stream, &mp, &replacement).await;
+
     handle.shutdown().await;
+}
+
+/// Two payers join one tx, and a replacement drops the second. That one's coin
+/// is free again, and its script is in neither tx's outputs nor in the
+/// replacement's inputs.
+async fn replacement_frees_the_second_payers_coin(
+    stream: &mut TcpStream,
+    mp: &Arc<rbitcoin_net::MempoolHub>,
+    funding: &bitcoin::Transaction,
+) {
+    use bitcoin::script::ScriptBuf;
+    use bitcoin::{OutPoint, TxOut};
+
+    let pays = |spk: &ScriptBuf, sat: u64| rbitcoin_consensus::testutil::tx_out(sat, spk.clone());
+    let other = ScriptBuf::from_bytes(vec![0x53]);
+    let join = |coins: &[OutPoint], outputs: Vec<TxOut>| {
+        let inputs = coins.iter().copied();
+        rbitcoin_consensus::testutil::tx_v2(
+            inputs
+                .map(rbitcoin_consensus::testutil::tx_in_out_rbf)
+                .collect(),
+            outputs,
+        )
+    };
+    let second = ScriptBuf::from_bytes(vec![0x55]);
+    let split = join(
+        &[OutPoint::new(funding.compute_txid(), 0)],
+        vec![pays(&other, 20_0000_0000), pays(&second, 20_0000_0000)],
+    );
+    mp.admit(&split).expect("accept split");
+    let second_sh = electrum_scripthash_hex(second.as_bytes());
+    let v = rpc(
+        stream,
+        5,
+        "blockchain.scripthash.subscribe",
+        json!([second_sh.clone()]),
+    )
+    .await;
+    let unspent = v["result"].clone();
+    assert!(unspent.is_string(), "{v}");
+    let [a, b] = [0, 1].map(|vout| OutPoint::new(split.compute_txid(), vout));
+    let payee = ScriptBuf::from_bytes(vec![0x56]);
+    mp.admit(&join(&[a, b], vec![pays(&payee, 39_9990_0000)]))
+        .expect("accept joint spend");
+    let push = read_notify(stream, "second payer spends").await;
+    assert_eq!(push["params"][0], second_sh, "{push}");
+    assert_ne!(push["params"][1], unspent, "{push}");
+    mp.admit(&join(&[a], vec![pays(&payee, 19_9900_0000)]))
+        .expect("accept replacement of the joint spend");
+    let push = read_notify(stream, "second payer's coin is free").await;
+    assert_eq!(push["params"], json!([second_sh, unspent]), "{push}");
 }
 
 /// Overflowing `MempoolHub::announce` past its 256-slot buffer while a client
@@ -1163,7 +1216,7 @@ async fn park_and_lag_mempool(
         let _ = mp.announce.send(MempoolAnnounce {
             txid: bitcoin::Txid::from_byte_array(txid),
             replaced: vec![],
-            replaced_scripthashes: vec![],
+            removed_scripthashes: vec![],
             scripthashes: vec![],
             outpoints: Default::default(),
         });
@@ -1283,7 +1336,7 @@ async fn electrum_mempool_lag_reconciles_scripthash_and_outpoint_subs_on() {
     let retained_tail = MempoolAnnounce {
         txid: first.compute_txid(),
         replaced: vec![],
-        replaced_scripthashes: vec![],
+        removed_scripthashes: vec![],
         scripthashes: vec![watched_sh_bytes],
         outpoints: vec![watched_op].into(),
     };

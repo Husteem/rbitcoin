@@ -1110,14 +1110,15 @@ impl TxOrigin {
 /// Broadcast unit for mempool accepts (P2P inv, Electrum status, Esplora WS).
 ///
 /// `replaced` lists conflict txids removed by full-RBF/RBFR when admitting `txid`
-/// (empty when there was no replacement). `replaced_scripthashes` are output
-/// scripthashes of those bodies **before** removal (wallet address-track RBF).
+/// (empty when there was no replacement). `removed_scripthashes` are the output
+/// and spent-input scripthashes of those bodies, and of the ones the size limit
+/// evicted for it: a wallet's coin can be free again.
 /// Subscribers that only care about new inventory can ignore both.
 #[derive(Clone, Debug)]
 pub struct MempoolAnnounce {
     pub txid: Txid,
     pub replaced: Vec<Txid>,
-    pub replaced_scripthashes: Vec<[u8; 32]>,
+    pub removed_scripthashes: Vec<[u8; 32]>,
     /// Output + spent-input scripthashes of the **new** body (Electrum notify filter).
     pub scripthashes: Vec<[u8; 32]>,
     /// Outpoints whose status this accept may have changed: the inputs and
@@ -1153,18 +1154,17 @@ impl MempoolShIndex {
     }
 
     #[doc(hidden)]
-    pub fn remove(&mut self, txid: &Txid) {
-        let Some(shs) = self.by_tx.remove(txid) else {
-            return;
-        };
-        for sh in shs {
-            if let Some(set) = self.by_sh.get_mut(&sh) {
+    pub fn remove(&mut self, txid: &Txid) -> Vec<[u8; 32]> {
+        let shs = self.by_tx.remove(txid).unwrap_or_default();
+        for sh in &shs {
+            if let Some(set) = self.by_sh.get_mut(sh) {
                 set.remove(txid);
                 if set.is_empty() {
-                    self.by_sh.remove(&sh);
+                    self.by_sh.remove(sh);
                 }
             }
         }
+        shs
     }
 
     #[doc(hidden)]
@@ -2920,15 +2920,17 @@ impl MempoolHub {
     }
 
     #[doc(hidden)]
-    pub fn unindex_txid(&self, txid: &Txid) {
-        self.unindex_txids(std::slice::from_ref(txid));
+    pub fn unindex_txid(&self, txid: &Txid) -> Vec<[u8; 32]> {
+        self.unindex_txids(std::slice::from_ref(txid))
     }
 
     /// [`Self::unindex_txid`] for txs that left together. The unbroadcast file
-    /// is replaced whole and synced, so they share one write.
-    fn unindex_txids(&self, gone: &[Txid]) {
+    /// is replaced whole and synced, so they share one write. Returns the
+    /// scripthashes they were indexed under.
+    fn unindex_txids(&self, gone: &[Txid]) -> Vec<[u8; 32]> {
+        let mut scripthashes = Vec::new();
         for txid in gone {
-            self.sh_index.lock().unwrap().remove(txid);
+            scripthashes.extend(self.sh_index.lock().unwrap().remove(txid));
             self.remove_relay_maps(txid);
             self.local_origin.lock().unwrap().txs.remove(txid);
         }
@@ -2946,6 +2948,7 @@ impl MempoolHub {
             #[cfg(debug_assertions)]
             self.meter_unbroadcast_drops.fetch_add(1, Ordering::Relaxed);
         }
+        scripthashes
     }
 
     pub fn relay_now_secs(&self) -> u64 {
@@ -3919,6 +3922,7 @@ impl MempoolHub {
         tx: &Transaction,
         r: &AcceptResult,
         scripthashes: Vec<[u8; 32]>,
+        removed_scripthashes: Vec<[u8; 32]>,
     ) {
         let mut outpoints: Vec<OutPoint> = std::iter::once(tx)
             .chain(r.replaced_txs.iter())
@@ -3933,7 +3937,7 @@ impl MempoolHub {
         let _ = self.announce.send(MempoolAnnounce {
             txid: r.txid,
             replaced: r.replaced.clone(),
-            replaced_scripthashes: r.replaced_scripthashes.clone(),
+            removed_scripthashes,
             scripthashes,
             outpoints: outpoints.into(),
         });
@@ -5305,9 +5309,7 @@ impl MempoolHub {
                         let publish = crate::reactor::off_pool(move || {
                             if hub.relay_indexed(&result.txid) {
                                 hub.unindex_evicted(&result.evicted);
-                                for old in &result.replaced {
-                                    hub.unindex_txid(old);
-                                }
+                                hub.unindex_replaced(&result);
                                 None
                             } else {
                                 Some((result, prevouts, tx_pub))
@@ -5423,13 +5425,14 @@ impl MempoolHub {
     ///
     /// A `prioritisetransaction` delta stays until the tx is mined.
     #[doc(hidden)]
-    pub fn unindex_evicted(&self, gone: &[Txid]) {
+    pub fn unindex_evicted(&self, gone: &[Txid]) -> Vec<[u8; 32]> {
         if gone.is_empty() {
-            return;
+            return Vec::new();
         }
         self.note_template_update();
-        self.unindex_txids(gone);
+        let scripthashes = self.unindex_txids(gone);
         self.publish_fee_floor();
+        scripthashes
     }
 
     #[doc(hidden)]
@@ -5507,17 +5510,21 @@ impl MempoolHub {
         self.note_published_chunk_fees(std::slice::from_ref(&r.txid));
     }
 
+    /// Drop what `r` replaced from the index, and return its scripthashes.
+    fn unindex_replaced(&self, r: &AcceptResult) -> Vec<[u8; 32]> {
+        let replaced = r.replaced.iter();
+        replaced.flat_map(|old| self.unindex_txid(old)).collect()
+    }
+
     /// Relay index for one committed tx. Fee-flow metering is separate so a
     /// pair can be one chunk sample.
     fn index_for_relay(&self, tx: &Transaction, r: &AcceptResult, prevouts: &[TxOut]) {
-        for old in &r.replaced {
-            self.unindex_txid(old);
-        }
+        let mut removed = self.unindex_replaced(r);
         debug_assert!(
             !r.evicted.contains(&r.txid),
             "a successful admit is not in its own eviction set"
         );
-        self.unindex_evicted(&r.evicted);
+        removed.extend(self.unindex_evicted(&r.evicted));
         let seq = self.next_relay_seq.fetch_add(1, Ordering::Relaxed);
         let w = tx.compute_wtxid();
         self.insert_relay_maps(r.txid, w, seq, r.accept_secs);
@@ -5532,7 +5539,7 @@ impl MempoolHub {
             .get(&r.txid)
             .cloned()
             .unwrap_or_default();
-        self.publish_announce(tx, r, shs);
+        self.publish_announce(tx, r, shs, removed);
         self.note_template_update();
     }
 
@@ -7153,10 +7160,8 @@ impl MempoolHub {
         for (i, (tx, r)) in txs.iter().zip(accepted.iter()).enumerate() {
             self.meter_accept_wall(per, true);
             self.push_recent(tx, r);
-            for old in &r.replaced {
-                self.unindex_txid(old);
-            }
-            self.unindex_evicted(&r.evicted);
+            let mut removed = self.unindex_replaced(r);
+            removed.extend(self.unindex_evicted(&r.evicted));
             // Same relay-age clock as an individual admit (`mempool_limit.py` INV).
             let seq = self.next_relay_seq.fetch_add(1, Ordering::Relaxed);
             self.insert_relay_maps(r.txid, tx.compute_wtxid(), seq, r.accept_secs);
@@ -7173,7 +7178,7 @@ impl MempoolHub {
                 .get(&r.txid)
                 .cloned()
                 .unwrap_or_default();
-            self.publish_announce(tx, r, shs);
+            self.publish_announce(tx, r, shs, removed);
             ids.push(r.txid);
         }
         self.note_template_update();
@@ -9377,7 +9382,6 @@ impl MempoolHub {
                     // individual admit already named who it replaced.
                     if let Ok(prev) = &slot {
                         ok.replaced = prev.replaced.clone();
-                        ok.replaced_scripthashes = prev.replaced_scripthashes.clone();
                         ok.replaced_txs = prev.replaced_txs.clone();
                     }
                     slot = Ok(ok);
@@ -9435,7 +9439,6 @@ impl MempoolHub {
                 .accept_time_txid(&txid)
                 .unwrap_or_else(|| self.relay_now_secs()),
             replaced: Vec::new(),
-            replaced_scripthashes: Vec::new(),
             replaced_txs: Vec::new(),
             replaced_accept_secs: Default::default(),
             replaced_heights: Default::default(),
@@ -9846,7 +9849,7 @@ impl MempoolHub {
             let _ = self.announce.send(MempoolAnnounce {
                 txid,
                 replaced: Vec::new(),
-                replaced_scripthashes: Vec::new(),
+                removed_scripthashes: Vec::new(),
                 scripthashes: Vec::new(),
                 outpoints: Arc::default(),
             });

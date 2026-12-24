@@ -385,7 +385,7 @@ async fn force_announce_picks_peers(
     let announce = |txid| rbitcoin_net::tx_relay::MempoolAnnounce {
         txid,
         replaced: vec![],
-        replaced_scripthashes: vec![],
+        removed_scripthashes: vec![],
         scripthashes: vec![],
         outpoints: Default::default(),
     };
