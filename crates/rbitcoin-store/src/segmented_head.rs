@@ -81,6 +81,8 @@ pub struct SealPublish {
     pub pack: crate::tx_head_mphf::TxHeadMphf,
 }
 
+const SEAL_GONE: StoreError = StoreError::Corrupt("tx.head background seal worker disconnected");
+
 /// Multi-segment keyless address head with seal-time binary fuse8.
 pub struct SegmentedTxHead {
     pub dir: PathBuf,
@@ -507,7 +509,11 @@ impl SegmentedTxHead {
         self.insert_many_with(entries, collect)
     }
 
-    /// Insert; `collect` runs on the seal sidecar at roll (not on this thread).
+    /// Insert; `collect` runs on the seal sidecar at roll (not on this
+    /// thread, except to retry a seal that failed).
+    ///
+    /// After an error the caller presents the same rows again. The ones
+    /// already placed stay as they are, also when their segment has rolled.
     pub fn insert_many_with(
         &self,
         entries: &mut [([u8; 32], Fk)],
@@ -532,11 +538,11 @@ impl SegmentedTxHead {
                 return Err(StoreError::Corrupt("tx.head tail sealed unexpectedly"));
             }
             let count = last.count.load(Ordering::Relaxed);
-            if count >= self.max_keys {
-                self.roll_tail_background_locked(collect.clone())?;
+            let first_fk = last.first_fk;
+            if entries[i].1 .0 < first_fk {
+                i += Self::place_behind_tail(&segs, &mut entries[i..])?;
                 continue;
             }
-            let first_fk = last.first_fk;
             let span_end = first_fk.saturating_add(self.max_keys);
             let take = entries[i..]
                 .iter()
@@ -594,6 +600,34 @@ impl SegmentedTxHead {
             }
         }
         Ok(())
+    }
+
+    /// The leading rows of a batch presented again whose segment has rolled
+    /// since. A seal reads its whole fk span from `txid.body`, so a sealed
+    /// segment has them. Returns how many rows that segment covers.
+    fn place_behind_tail(
+        segs: &[Arc<Segment>],
+        entries: &mut [([u8; 32], Fk)],
+    ) -> Result<usize, StoreError> {
+        let fk = entries[0].1 .0;
+        let span = |s: &Segment| s.first_fk..s.first_fk + s.count.load(Ordering::Relaxed);
+        let seg = segs
+            .iter()
+            .rev()
+            .find(|s| span(s).contains(&fk))
+            .ok_or(StoreError::Corrupt("tx.head insert fk before segment"))?;
+        let covered = span(seg);
+        let n = entries
+            .iter()
+            .take_while(|(_, fk)| covered.contains(&fk.0))
+            .count();
+        if let Some(head) = seg.head.as_ref() {
+            for (_mixed, fk) in &mut entries[..n] {
+                *fk = Fk(fk.0 - seg.first_fk + 1);
+            }
+            head.insert_many_in_place(&mut entries[..n])?;
+        }
+        Ok(n)
     }
 }
 
@@ -979,7 +1013,7 @@ impl SegmentedTxHead {
         if first_fk == 0 {
             return Err(StoreError::InvalidFk);
         }
-        let file_id = self.next_file_id.fetch_add(1, Ordering::Relaxed);
+        let file_id = self.next_file_id.load(Ordering::Relaxed);
         let path = segment_head_path(&self.dir, file_id);
         let _ = std::fs::remove_file(&path);
         let head = AddressHead::create_with_layout(&path, self.layout)?;
@@ -995,19 +1029,18 @@ impl SegmentedTxHead {
             pack: None,
             fuse: None,
         });
-        {
-            let mut guard = self.segments.write().unwrap_or_else(|e| e.into_inner());
-            let mut new_list = (**guard).clone();
-
-            if let Some(last) = new_list.last() {
-                if !last.sealed && last.count.load(Ordering::Relaxed) == 0 {
-                    let fid = last.file_id;
-                    new_list.pop();
-                    let _ = std::fs::remove_file(segment_head_path(&self.dir, fid));
-                }
-            }
-            new_list.push(seg);
-            *guard = Arc::new(new_list);
+        let mut new_list = (*self.segments_snapshot()).clone();
+        let empty_tail = new_list
+            .pop_if(|last| !last.sealed && last.count.load(Ordering::Relaxed) == 0)
+            .map(|last| last.file_id);
+        new_list.push(seg);
+        // `meta` first. A failed write leaves the list as it was, so the
+        // caller's retry rolls again.
+        self.persist_list_locked(&new_list)?;
+        self.next_file_id.store(file_id + 1, Ordering::Relaxed);
+        *self.segments.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(new_list);
+        if let Some(fid) = empty_tail {
+            let _ = std::fs::remove_file(segment_head_path(&self.dir, fid));
         }
 
         rbitcoin_log::info!(
@@ -1015,7 +1048,6 @@ impl SegmentedTxHead {
             self.layout.bits,
             self.layout.slots(),
         );
-        self.persist_meta_locked()?;
         Ok(())
     }
 
@@ -1029,15 +1061,12 @@ impl SegmentedTxHead {
             return Ok(());
         };
         match rx.try_recv() {
-            Ok(Ok(p)) => self.apply_seal_publish_locked(p),
-            Ok(Err(e)) => Err(e),
+            Ok(sealed) => self.publish_seal_locked(sealed),
             Err(mpsc::TryRecvError::Empty) => {
                 *self.seal_rx.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
                 Ok(())
             }
-            Err(mpsc::TryRecvError::Disconnected) => Err(StoreError::Corrupt(
-                "tx.head background seal worker disconnected",
-            )),
+            Err(mpsc::TryRecvError::Disconnected) => self.publish_seal_locked(Err(SEAL_GONE)),
         }
     }
 
@@ -1050,12 +1079,22 @@ impl SegmentedTxHead {
         let Some(rx) = rx else {
             return Ok(());
         };
-        match rx.recv() {
-            Ok(Ok(p)) => self.apply_seal_publish_locked(p),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(StoreError::Corrupt(
-                "tx.head background seal worker disconnected",
-            )),
+        self.publish_seal_locked(rx.recv().unwrap_or(Err(SEAL_GONE)))
+    }
+
+    /// Publish what the seal worker returned. A failed seal is not the
+    /// caller's error: the segment still answers probes from its open table,
+    /// and the next roll or the next open seals it.
+    fn publish_seal_locked(
+        &self,
+        sealed: Result<SealPublish, StoreError>,
+    ) -> Result<(), StoreError> {
+        match sealed {
+            Ok(p) => self.apply_seal_publish_locked(p),
+            Err(e) => {
+                rbitcoin_log::warn!("store: tx.head seal failed, the next roll retries it: {e}");
+                Ok(())
+            }
         }
     }
 
@@ -1121,9 +1160,16 @@ impl SegmentedTxHead {
         Ok(())
     }
 
+    /// Open a new tail and seal the old one in the background. A segment
+    /// whose own seal failed is sealed here first: open takes one unsealed
+    /// segment behind the tail, not two.
     #[doc(hidden)]
     pub fn roll_tail_background_locked(&self, collect: SealCollect) -> Result<(), StoreError> {
         self.wait_seal_locked()?;
+        for (file_id, first_fk, count) in self.unsealed_nontail_ranges() {
+            let sealed = collect_and_seal(&self.dir, file_id, first_fk, count, collect.clone())?;
+            self.apply_seal_publish_locked(sealed)?;
+        }
         let segs = self.segments_snapshot();
         let last = segs
             .last()
@@ -1139,7 +1185,6 @@ impl SegmentedTxHead {
         let first_fk = last.first_fk;
         let next_fk = first_fk.saturating_add(count);
         self.open_new_locked(next_fk)?;
-        self.persist_meta_locked()?;
         self.spawn_seal(file_id, first_fk, count, collect);
         Ok(())
     }
@@ -1310,7 +1355,10 @@ impl SegmentedTxHead {
 
     #[doc(hidden)]
     pub fn persist_meta_locked(&self) -> Result<(), StoreError> {
-        let segs = self.segments_snapshot();
+        self.persist_list_locked(&self.segments_snapshot())
+    }
+
+    fn persist_list_locked(&self, segs: &[Arc<Segment>]) -> Result<(), StoreError> {
         let descs: Vec<(u64, u64, u32, u32)> = segs
             .iter()
             .map(|s| {

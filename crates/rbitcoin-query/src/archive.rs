@@ -1943,14 +1943,36 @@ impl Query {
         Ok((true, loc, ranges))
     }
 
-    /// Drain write-behind `tx.head` inserts (page-grouped).
+    /// Drain write-behind `tx.head` inserts (page-grouped). A batch that
+    /// fails stays owed.
     pub fn drain_pending_tx_head(&self) -> Result<u64, QueryError> {
         let batch = self.store.txs.take_pending_queued();
-        let n = self.store.txs.head_insert_queued(&batch)?;
+        let n = self
+            .store
+            .txs
+            .head_insert_queued(&batch)
+            .inspect_err(|_| self.store.txs.head_note_pending(&batch))?;
         if let Some(max_fk) = batch.iter().filter_map(|(_, fk)| fk.get()).max() {
             self.note_head_drain_fk(max_fk);
         }
         Ok(n)
+    }
+
+    /// Make `tx.head` hold every connected create before a tip lookup, which
+    /// reads parents from nowhere else. An insert that failed after its block
+    /// became the tip still owes its rows. While it does, a miss says nothing
+    /// about the block being looked up.
+    pub fn settle_tx_head(&self) -> Result<(), QueryError> {
+        if !self.tx_index_enabled() || self.head_covers_fence() {
+            return Ok(());
+        }
+        self.drain_pending_tx_head()?;
+        if self.head_covers_fence() {
+            return Ok(());
+        }
+        Err(StoreError::Corrupt(
+            "invariant: tx.head misses a connected create",
+        ))
     }
 
     #[doc(hidden)]

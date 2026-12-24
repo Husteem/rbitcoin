@@ -4283,6 +4283,10 @@ impl TxTable {
         if batch.is_empty() {
             return Ok(0);
         }
+        #[cfg(debug_assertions)]
+        if self.pending_head.take_insert_fault() {
+            return Err(StoreError::Corrupt("injected tx.head insert failure"));
+        }
         self.head_insert_many(batch)?;
         Ok(batch.len() as u64)
     }
