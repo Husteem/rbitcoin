@@ -94,6 +94,7 @@ Table file headers **22–31** remain `schema_file_openable`. A 22 binary refuse
 **27→28 open:** rewrite `store/meta` to 28 and sync its directory. No table rewrite. A 27 binary refuses 28 `meta`. That binary does not read `spend.pages`, so leaving it on 27 would let it write spends under a live log. This binary continues from 28 to 31.
 **26→27 open** (schema 27 binaries): rewrote `store/meta` to 27. No table rewrite. A 26 binary refuses 27 `meta`. The sync lands before a witness stem cut, so a crash cannot leave schema 26 beside an empty witness locator. This binary continues from 27 to 31.
 **24→25 open:** rewrite `meta` to 31; create or zero-extend `txstat.body` to `create.loc` count. Do **not** rewrite `txout.body`. Unlink leftover `txfixed.body`. A 24 binary refuses 25 `meta`.
+**Sealed scripthash `.mphf` `SHMX` footer (no `SCHEMA_VERSION` bump; stays 31):** newly written `scripthash.head/NN.mphf` and `scripthash.ovf/NNNNNN.mphf` append a 24 B `SHMX` footer (magic, version `1u32` LE, SipHash-2-4 `k0, k1` u64 LE) after the `n` tag words. Existing footerless files soft-open with a `warn!` and the legacy unkeyed `lo ^ hi` mix; the next seal or rematerialize writes `SHMX`. Older v0.10.x binaries reject a footered file as `Corrupt("sh mphf: tag length")` on clean open (fail-closed); if `scripthash.dirty` is also present after an unclean stop, `open_scripthash` wipes and rebuilds the scripthash index only (Class A is kept), and that older binary's rebuild still uses the unkeyed mix.
 **Endianness:** little-endian for all multi-byte integers.
 
 Older versions and migration notes live in [`SCHEMA_HISTORY.md`](./SCHEMA_HISTORY.md).
@@ -187,6 +188,7 @@ live `SCHEMA_VERSION`, not from 17.
 | SH `key_len` ≠ 40 or raw-u64 pages | Yes | 17 already refuses leftovers |
 | `txid.body` not dense 32 B/fk | Yes | Soft-open only if dual-read is explicit |
 | Fuse8 envelope v3 | No | Soft-migrate like v1→v2 (log + rewrite; no wipe) |
+| Sealed SH `.mphf` `SHMX` footer | No | Soft-open footerless files with `warn!` and legacy `lo ^ hi` mix; older v0.10.x binaries fail closed on length mismatch |
 | Independent rolls / L2 strong / no DONTCACHE | No | Writer/RAM only |
 
 Parked size work that is **not** a live-layout tweak: seqsigwit Δfk; drop 8-align
@@ -788,8 +790,12 @@ pages if `n ≥ 257`). One write per key. No half-empty 4 KiB.
 
 - Key = first **16 B** of `SHA256(scriptPubKey)` (Electrum hash; wire APIs still use 32 B).
 - **Main (sealed):** `scripthash.head/NN.mphf` (`BDZ3` 32 B header, packed 2-bit
-  `g[m]`, occupancy bitvector `[m]`, then `n` mix64(key16) tags) + `NN.val`
-  (`n × 8` pack8). Packed `g` is FdOnly 4 KiB pages; occupancy is a
+  `g[m]`, occupancy bitvector `[m]`, `n` 8 B tag words, then a 24 B `SHMX` footer:
+  magic `SHMX`, version `1u32` LE, and per-file SipHash-2-4 key `k0, k1` u64 LE) +
+  `NN.val` (`n × 8` pack8). Files written without the `SHMX` footer soft-open with
+  a `warn!` and the legacy unkeyed `lo ^ hi` mix. Older binaries reject a footered
+  file on `tag length`. Pass-1 `scripthash.unsorted/multi/NN.fuse8` stays on the
+  deduplicated unkeyed `lo ^ hi` mix. Packed `g` is FdOnly 4 KiB pages; occupancy is a
   read-only map of the header+`g`+occ prefix (not tags; `HEADER+g` is not
   8-aligned, so rank popcounts bytes). MPHF maps into `[0, n)`; a miss fails the
   tag check (no main `.fuse8`). Record count is immutable after seal. Existing
@@ -806,7 +812,9 @@ pages if `n ≥ 257`). One write per key. No half-empty 4 KiB.
   insert. Seal deletes it. Open deletes a large ingest whose sidecar is 0 and
   whose slots are empty. Load ≥ ~0.80 **seals** to L0
   `SHSR`+fuse (`scripthash.ovf/NNNNNN`, FORMAT_VER=2, rec = key16‖pack8).
-  ≥8 L0 files **compact once** to L1 MPHF+val+fuse8. L1 is **never rewritten**.
+  ≥8 L0 files **compact once** to L1 `scripthash.ovf/NNNNNN.mphf` (same `BDZ3` +
+  tags + `SHMX` footer layout) + `.val` + `.fuse8` (the L1 `.fuse8` uses the
+  same tag key as its paired `.mphf`). L1 is **never rewritten**.
   A later L0 stack of 8 **warns** (`wipe store/scripthash*` + rematerialize).
   Body offs are not copied. Do not fold ovf locators into `scripthash.body/NN`
   except via rematerialize.

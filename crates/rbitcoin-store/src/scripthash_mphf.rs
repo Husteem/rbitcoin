@@ -1,10 +1,13 @@
 //! Sealed SH shard: compact BDZ MPHF + dense 8 B pack8 locators.
 //!
-//! `base.mphf` is BDZ3 (2-bit `g` + occupancy) then `n` mix64(key16) tags
-//! (not loaded into RAM). `base.val` is `n × 8` pack8. A key not in the set
-//! fails the tag check.
+//! `base.mphf` is BDZ3 (2-bit `g` + occupancy), `n` 8 B tag words
+//! (not loaded into RAM), then a 24 B `SHMX` footer carrying this file's
+//! SipHash-2-4 key `(k0, k1)`. Files written without that footer still open
+//! with the legacy unkeyed `lo ^ hi` mix. `base.val` is `n × 8` pack8. A key
+//! not in the set fails the tag check.
 
-use rbitcoin_primitives::le_u64;
+use bitcoin_hashes::siphash24;
+use rbitcoin_primitives::{le_u32, le_u64};
 
 use crate::bdz::BdzMphf;
 use crate::durability::Durable as _;
@@ -14,12 +17,70 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+const MIX_FOOTER_MAGIC: &[u8; 4] = b"SHMX";
+const MIX_FOOTER_VERSION: u32 = 1;
+const MAX_MIX_SALTS: usize = 32;
+const SEEDS_PER_SALT: u32 = 8;
+
+/// Trailing `SHMX` footer length in bytes: magic, version, and SipHash `(k0, k1)`.
+#[doc(hidden)]
+pub const MIX_FOOTER_LEN: usize = 24;
+
+#[derive(Clone, Copy)]
+enum MixKey {
+    Legacy,
+    Keyed { k0: u64, k1: u64 },
+}
+
+impl MixKey {
+    fn generate() -> Self {
+        let mut raw = [0u8; 16];
+        getrandom::fill(&mut raw).expect("CSPRNG for sh mphf mix key");
+        Self::Keyed {
+            k0: le_u64!(raw, 0),
+            k1: le_u64!(raw, 8),
+        }
+    }
+
+    fn from_footer(footer: &[u8; MIX_FOOTER_LEN]) -> Result<Self, StoreError> {
+        if &footer[0..4] != MIX_FOOTER_MAGIC {
+            return Err(StoreError::Corrupt("sh mphf: bad mix footer magic"));
+        }
+        if le_u32!(footer, 4) != MIX_FOOTER_VERSION {
+            return Err(StoreError::Corrupt("sh mphf: bad mix footer version"));
+        }
+        Ok(Self::Keyed {
+            k0: le_u64!(footer, 8),
+            k1: le_u64!(footer, 16),
+        })
+    }
+
+    fn write_footer(self, dst: &mut [u8]) {
+        let Self::Keyed { k0, k1 } = self else {
+            unreachable!("new mphf heads always write a keyed SHMX footer");
+        };
+        dst[0..4].copy_from_slice(MIX_FOOTER_MAGIC);
+        dst[4..8].copy_from_slice(&MIX_FOOTER_VERSION.to_le_bytes());
+        dst[8..16].copy_from_slice(&k0.to_le_bytes());
+        dst[16..24].copy_from_slice(&k1.to_le_bytes());
+    }
+
+    #[inline]
+    fn mix(self, key: &ShHeadKey) -> u64 {
+        match self {
+            Self::Legacy => mix_key16(key),
+            Self::Keyed { k0, k1 } => siphash24::Hash::hash_to_u64_with_keys(k0, k1, key),
+        }
+    }
+}
+
 pub struct MphfHead {
     pub base: PathBuf,
     pub mphf_file: File,
     pub val_file: File,
     pub mphf: BdzMphf,
     pub tags_off: u64,
+    mix: MixKey,
 }
 
 pub fn mphf_path(base: &Path) -> PathBuf {
@@ -43,10 +104,6 @@ pub fn mix_key16(key: &ShHeadKey) -> u64 {
     lo ^ hi
 }
 
-pub fn mix64_keys(recs: &[(ShHeadKey, u64)]) -> Vec<u64> {
-    recs.iter().map(|(k, _)| mix_key16(k)).collect()
-}
-
 impl MphfHead {
     pub fn exists(base: &Path) -> bool {
         mphf_path(base).is_file() && val_path(base).is_file()
@@ -68,33 +125,48 @@ impl MphfHead {
         crate::file::sync_file_data(&self.val_file, || val_path(&self.base))
     }
 
+    #[doc(hidden)]
+    pub fn mix_key(&self, key: &ShHeadKey) -> u64 {
+        self.mix.mix(key)
+    }
+
     pub fn write_pack8(
         base: impl AsRef<Path>,
         recs: &[(ShHeadKey, u64)],
-    ) -> Result<Self, StoreError> {
-        let keys = mix64_keys(recs);
-        Self::write_pack8_mixed(base, recs, &keys)
-    }
-
-    pub fn write_pack8_mixed(
-        base: impl AsRef<Path>,
-        recs: &[(ShHeadKey, u64)],
-        keys: &[u64],
     ) -> Result<Self, StoreError> {
         let base = base.as_ref();
         if let Some(parent) = base.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let mphf = BdzMphf::build_compact(keys)?;
         let n = recs.len();
+        let mut keys = vec![0u64; n];
+        let mut last_err = StoreError::Corrupt("bdz mphf: graph did not peel");
+        let mut built = None;
+        for _ in 0..MAX_MIX_SALTS {
+            let mix = MixKey::generate();
+            for (dst, (k, _)) in keys.iter_mut().zip(recs.iter()) {
+                *dst = mix.mix(k);
+            }
+            match BdzMphf::build_compact_with_max_seeds(&keys, SEEDS_PER_SALT) {
+                Ok(mphf) => {
+                    built = Some((mix, mphf));
+                    break;
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        let Some((mix, mphf)) = built else {
+            return Err(last_err);
+        };
         let mut val = vec![0u8; n.saturating_mul(8)];
-        let mut tags = vec![0u8; n.saturating_mul(8)];
+        let mut tags = vec![0u8; n.saturating_mul(8).saturating_add(MIX_FOOTER_LEN)];
         for (i, (_k, w)) in recs.iter().enumerate() {
             let ku = keys[i];
             let slot = mphf.index(ku)? as usize;
             tags[slot * 8..slot * 8 + 8].copy_from_slice(&ku.to_le_bytes());
             val[slot * 8..slot * 8 + 8].copy_from_slice(&w.to_le_bytes());
         }
+        mix.write_footer(&mut tags[n * 8..]);
         let mp = mphf_path(base);
         let staging = crate::file::tmp_sidecar_path(&mp);
         mphf.write_compact_to(&staging)?;
@@ -119,7 +191,7 @@ impl MphfHead {
         if self.mphf.n() == 0 {
             return Err(StoreError::Corrupt("sh mphf: empty shard has key"));
         }
-        self.mphf.index(mix_key16(key))
+        self.mphf.index(self.mix_key(key))
     }
 
     /// Overwrite pack8 words by MPHF slot (pass-2 pack; does not rebuild BDZ).
@@ -183,15 +255,33 @@ impl MphfHead {
             .metadata()
             .map_err(|e| StoreError::io(&mp, e))?
             .len();
-        if mphf_len != tags_off + n.saturating_mul(8) {
+        let Some(tag_bytes) = n.checked_mul(8) else {
             return Err(StoreError::Corrupt("sh mphf: tag length"));
-        }
+        };
+        let Some(legacy_len) = tags_off.checked_add(tag_bytes) else {
+            return Err(StoreError::Corrupt("sh mphf: tag length"));
+        };
+        let mix = if mphf_len == legacy_len {
+            rbitcoin_log::warn!(
+                "store: {} has no SHMX footer; opening with legacy unkeyed tags (next seal or rematerialize writes keyed SHMX)",
+                mp.display()
+            );
+            MixKey::Legacy
+        } else if legacy_len.checked_add(MIX_FOOTER_LEN as u64) == Some(mphf_len) {
+            let mut footer = [0u8; MIX_FOOTER_LEN];
+            pread_file_exact(&mphf_file, legacy_len, &mut footer)
+                .map_err(|e| StoreError::io(&mp, e))?;
+            MixKey::from_footer(&footer)?
+        } else {
+            return Err(StoreError::Corrupt("sh mphf: tag length"));
+        };
         Ok(Self {
             base,
             mphf_file,
             val_file,
             mphf,
             tags_off,
+            mix,
         })
     }
 
@@ -251,7 +341,7 @@ impl MphfHead {
         if self.mphf.n() == 0 {
             return Ok(None);
         }
-        let ku = mix_key16(key);
+        let ku = self.mix_key(key);
         let slot = u64::from(self.mphf.index(ku)?);
         let mut tag = [0u8; 8];
         pread_file_exact(&self.mphf_file, self.tags_off + slot * 8, &mut tag)

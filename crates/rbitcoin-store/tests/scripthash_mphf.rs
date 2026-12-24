@@ -56,7 +56,7 @@ fn sh_mphf_two_keys_get_and_miss() {
     let compact = BdzMphf::read_compact_from(&mphf_path(&base)).unwrap();
     assert_eq!(
         raw.len() as u64,
-        compact.trailer_off() + (recs.len() as u64) * 8
+        compact.trailer_off() + (recs.len() as u64) * 8 + MIX_FOOTER_LEN as u64
     );
     assert_eq!(h.get(&key(1)).unwrap().unwrap(), a);
     assert_eq!(h.get(&key(2)).unwrap().unwrap(), b);
@@ -282,7 +282,145 @@ fn sh_mphf_duplicate_key16_does_not_clone_sort_mix64() {
         Err(StoreError::Corrupt(m)) if m.contains("mix64 collision") => {
             panic!("mix64 clone-sort is not the collision path: {m}")
         }
-        Err(StoreError::Corrupt(_)) | Ok(_) => {}
+        Err(StoreError::Corrupt(m)) if m.contains("graph did not peel") => {}
+        Ok(_) => panic!("duplicate key16 must fail peel"),
         Err(e) => panic!("unexpected {e}"),
     }
+}
+
+fn colliding_lo_xor_hi_key(tag: u8, mix: u64) -> ShHeadKey {
+    let lo = (u64::from(tag) << 8) | 0x20;
+    let hi = lo ^ mix;
+    let mut k = [0u8; SH_HEAD_KEY_LEN];
+    k[0..8].copy_from_slice(&lo.to_le_bytes());
+    k[8..16].copy_from_slice(&hi.to_le_bytes());
+    k
+}
+
+#[test]
+fn sh_mphf_colliding_lo_xor_hi_keys_build_lookup_and_reopen() {
+    let dir = tmp("sh-mphf-collide");
+    let base = dir.join("00");
+    let mix = 0x1122_3344_5566_7788u64;
+    let k1 = colliding_lo_xor_hi_key(1, mix);
+    let k2 = colliding_lo_xor_hi_key(2, mix);
+    let k3 = colliding_lo_xor_hi_key(3, mix);
+    assert_ne!(k1, k2);
+    assert_eq!(k1[0], k2[0]);
+    assert_eq!(mix_key16(&k1), mix_key16(&k2));
+    assert_eq!(mix_key16(&k1), mix_key16(&k3));
+
+    let a = ShHeadValue::inline_one(Fk(11));
+    let b = ShHeadValue::inline_one(Fk(22));
+    let c = ShHeadValue::inline_one(Fk(33));
+    let h = MphfHead::write_pack8(&base, &[(k1, pack8(&a).unwrap()), (k2, pack8(&b).unwrap())])
+        .unwrap();
+    assert_eq!(h.get(&k1).unwrap().unwrap(), a);
+    assert_eq!(h.get(&k2).unwrap().unwrap(), b);
+    assert!(h.get(&k3).unwrap().is_none());
+    assert_ne!(
+        h.slot_for_key16(&k1).unwrap(),
+        h.slot_for_key16(&k2).unwrap()
+    );
+    assert!(h.update_value(&k1, &c).unwrap());
+    assert!(!h.update_value(&k3, &c).unwrap());
+    h.flush().unwrap();
+    drop(h);
+
+    let h2 = MphfHead::open(&base).unwrap();
+    assert_eq!(h2.get(&k1).unwrap().unwrap(), c);
+    assert_eq!(h2.get(&k2).unwrap().unwrap(), b);
+    assert!(h2.get(&k3).unwrap().is_none());
+}
+
+#[test]
+fn sh_mphf_opens_legacy_footerless_and_rejects_bad_footer() {
+    let dir = tmp("sh-mphf-footer");
+    let k1 = key(1);
+    let k2 = key(2);
+    let a = ShHeadValue::inline_one(Fk(11));
+    let b = ShHeadValue::inline_one(Fk(22));
+    let recs = [(k1, pack8(&a).unwrap()), (k2, pack8(&b).unwrap())];
+
+    // Legacy footerless file (n = 2) still opens with unkeyed mix_key16.
+    let legacy_base = dir.join("legacy");
+    let legacy_keys: Vec<u64> = recs.iter().map(|(k, _)| mix_key16(k)).collect();
+    let legacy_mphf = BdzMphf::build_compact(&legacy_keys).unwrap();
+    let mut legacy_tags = vec![0u8; recs.len() * 8];
+    let mut legacy_val = vec![0u8; recs.len() * 8];
+    for (i, (_k, w)) in recs.iter().enumerate() {
+        let slot = legacy_mphf.index(legacy_keys[i]).unwrap() as usize;
+        legacy_tags[slot * 8..slot * 8 + 8].copy_from_slice(&legacy_keys[i].to_le_bytes());
+        legacy_val[slot * 8..slot * 8 + 8].copy_from_slice(&w.to_le_bytes());
+    }
+    legacy_mphf
+        .write_compact_to(&mphf_path(&legacy_base))
+        .unwrap();
+    let mut f = OpenOptions::new()
+        .append(true)
+        .open(mphf_path(&legacy_base))
+        .unwrap();
+    std::io::Write::write_all(&mut f, &legacy_tags).unwrap();
+    drop(f);
+    std::fs::write(val_path(&legacy_base), &legacy_val).unwrap();
+
+    let h = MphfHead::open(&legacy_base).unwrap();
+    assert_eq!(h.mix_key(&k1), mix_key16(&k1));
+    assert_eq!(h.get(&k1).unwrap().unwrap(), a);
+    assert_eq!(h.get(&k2).unwrap().unwrap(), b);
+    assert!(h.get(&key(9)).unwrap().is_none());
+
+    // Legacy footerless empty shard (n = 0).
+    let empty_base = dir.join("empty-legacy");
+    let empty_mphf = BdzMphf::build_compact(&[]).unwrap();
+    empty_mphf
+        .write_compact_to(&mphf_path(&empty_base))
+        .unwrap();
+    std::fs::write(val_path(&empty_base), []).unwrap();
+    let he = MphfHead::open(&empty_base).unwrap();
+    assert!(he.is_empty());
+    assert_eq!(he.mix_key(&k1), mix_key16(&k1));
+
+    // Keyed file footer validation: SipHash matches footer key, bad magic, bad version, truncated, extended.
+    let keyed_base = dir.join("keyed");
+    let hk = MphfHead::write_pack8(&keyed_base, &recs).unwrap();
+    let raw = std::fs::read(mphf_path(&keyed_base)).unwrap();
+    let footer_at = raw.len() - MIX_FOOTER_LEN;
+    let fk0 = u64::from_le_bytes(raw[footer_at + 8..footer_at + 16].try_into().unwrap());
+    let fk1 = u64::from_le_bytes(raw[footer_at + 16..footer_at + 24].try_into().unwrap());
+    assert_eq!(
+        hk.mix_key(&k1),
+        bitcoin_hashes::siphash24::Hash::hash_to_u64_with_keys(fk0, fk1, &k1)
+    );
+    drop(hk);
+
+    let mut bad_magic = raw.clone();
+    bad_magic[footer_at] ^= 0x01;
+    std::fs::write(mphf_path(&keyed_base), &bad_magic).unwrap();
+    assert!(matches!(
+        MphfHead::open(&keyed_base),
+        Err(StoreError::Corrupt(m)) if m.contains("bad mix footer magic")
+    ));
+
+    let mut bad_ver = raw.clone();
+    bad_ver[footer_at + 4..footer_at + 8].copy_from_slice(&2u32.to_le_bytes());
+    std::fs::write(mphf_path(&keyed_base), &bad_ver).unwrap();
+    assert!(matches!(
+        MphfHead::open(&keyed_base),
+        Err(StoreError::Corrupt(m)) if m.contains("bad mix footer version")
+    ));
+
+    std::fs::write(mphf_path(&keyed_base), &raw[..raw.len() - 1]).unwrap();
+    assert!(matches!(
+        MphfHead::open(&keyed_base),
+        Err(StoreError::Corrupt(m)) if m.contains("tag length")
+    ));
+
+    let mut extended = raw;
+    extended.push(0);
+    std::fs::write(mphf_path(&keyed_base), &extended).unwrap();
+    assert!(matches!(
+        MphfHead::open(&keyed_base),
+        Err(StoreError::Corrupt(m)) if m.contains("tag length")
+    ));
 }
