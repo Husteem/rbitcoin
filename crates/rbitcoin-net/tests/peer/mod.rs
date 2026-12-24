@@ -15490,6 +15490,92 @@ async fn compact_full_block_fallback_outlives_an_expired_partial() {
     let _ = std::fs::remove_dir_all(dir.path());
 }
 
+/// A heartbeat promoted an automatic compact request to the operator's ask,
+/// then catch-up took the chain before the compact block came: the block
+/// is not rebuilt, and the operator's ask waits on the session for the
+/// first heartbeat after catch-up instead of being dropped.
+#[tokio::test]
+async fn promoted_compact_ask_waits_out_catch_up() {
+    let (_dir, hub, [a, _]) = compact_spend_pair("promoted-compact-catch-up");
+    let hash = a.block_hash();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (peer, out_tx, mut out_rx) = fetch_session(&peers, 18519);
+    let mut follow = PeerFollowState::new();
+    follow.cmpct_version = 2;
+    queue_block_getdata(
+        &hub,
+        &out_tx,
+        Some(peer.as_ref()),
+        &mut follow.requested_blocks,
+        &[hash],
+        true,
+    )
+    .unwrap();
+    peers.fetch_block_from(peer.id, hash).unwrap();
+    queue_operator_block_fetches(&hub, &out_tx, &mut follow, &peer).unwrap();
+    assert!(follow.requested_blocks.is_operator(&hash));
+    assert!(peer.queued_block_fetches().is_empty());
+    let _ = sent(&mut out_rx);
+
+    let lease = hub.begin_catch_up_dial();
+    hub.catch_up_takes_chain(&lease);
+    on_cmpctblock(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(peer.as_ref()),
+        &CmpctBlock {
+            compact_block: HeaderAndShortIds::from_block(&a, 0xbeef, 2, &[]).unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!asked_witness(&sent(&mut out_rx), hash));
+    assert!(!follow.requested_blocks.contains(&hash));
+    assert_eq!(
+        peer.queued_block_fetches(),
+        vec![hash],
+        "the operator's ask waits"
+    );
+    drop(lease);
+}
+
+/// Catch-up can take the chain while a compact reconstruct waits for its
+/// permit: the full-block fallback then sends nothing, and an operator ask
+/// waits on the session for the first heartbeat after catch-up.
+#[tokio::test]
+async fn compact_full_block_fallback_defers_to_catch_up() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("compact-fallback-catch-up");
+    hub.ensure_genesis().unwrap();
+    let picked = BlockHash::from_byte_array([0x91; 32]);
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (peer, out_tx, mut out_rx) = fetch_session(&peers, 18524);
+    let mut follow = PeerFollowState::new();
+    follow.requested_blocks.ask(&hub, picked);
+    follow.requested_blocks.mark_operator(picked);
+
+    let lease = hub.begin_catch_up_dial();
+    hub.catch_up_takes_chain(&lease);
+    on_cmpct_need_getdata(
+        &hub,
+        &out_tx,
+        &mut follow.requested_blocks,
+        Some(peer.as_ref()),
+        picked,
+    )
+    .unwrap();
+    assert!(sent(&mut out_rx).is_empty(), "no getdata during catch-up");
+    assert!(!follow.requested_blocks.contains(&picked));
+    assert!(!follow.requested_blocks.full_getdata_outstanding(&picked));
+    assert_eq!(
+        peer.queued_block_fetches(),
+        vec![picked],
+        "the operator's ask waits"
+    );
+    drop(lease);
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
 /// A `notfound` for a compact fallback's own ask settles it, so the peer is
 /// not timed out for a body it said it lacks. A fallback for a hash the
 /// header path already asked keeps that ask, which a `notfound` leaves

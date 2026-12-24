@@ -3781,6 +3781,21 @@ pub fn queue_block_getdata(
     send_block_getdata(hub, out, session, requested_blocks, want, compact).map(|_| ())
 }
 
+/// Catch-up owns the chain, so the IBD engine fetches bodies: drop this
+/// session's ask for `hash`, leaving none in flight to time the peer out.
+/// An operator ask waits on the session for the first heartbeat after
+/// catch-up, as a queued one does.
+fn drop_ask_for_catch_up(
+    requested_blocks: &mut RequestedBlocks,
+    session: Option<&crate::peers::LivePeer>,
+    hash: &BlockHash,
+) {
+    if let Some(s) = session.filter(|_| requested_blocks.is_operator(hash)) {
+        s.queue_block_fetch(*hash);
+    }
+    requested_blocks.remove(hash);
+}
+
 /// [`queue_block_getdata`], reporting whether a `getdata` went out: `false`
 /// while catch-up owns the chain or when `want` is empty.
 #[doc(hidden)]
@@ -3794,12 +3809,7 @@ pub fn send_block_getdata(
 ) -> Result<bool, NetError> {
     if hub.catch_up_owns_chain() {
         for hash in want {
-            // An operator ask waits on the session for the first heartbeat
-            // after catch-up, as a queued one does.
-            if let Some(s) = session.filter(|_| requested_blocks.is_operator(hash)) {
-                s.queue_block_fetch(*hash);
-            }
-            requested_blocks.remove(hash);
+            drop_ask_for_catch_up(requested_blocks, session, hash);
         }
         return Ok(false);
     }
@@ -8400,9 +8410,10 @@ pub async fn on_cmpctblock(
     }
     // The IBD engine fetches bodies while catch-up owns the chain. The
     // header is kept; the body is not rebuilt, and no `getblocktxn` or
-    // `getdata` goes out for it.
+    // `getdata` goes out for it. An operator ask waits for the heartbeat
+    // after catch-up.
     if hub.catch_up_owns_chain() {
-        follow.requested_blocks.remove(&hash);
+        drop_ask_for_catch_up(&mut follow.requested_blocks, session, &hash);
         return Ok(());
     }
     if !follow.requested_blocks.contains(&hash)
@@ -8676,7 +8687,8 @@ pub fn on_cmpct_need_getdata(
 /// charge and download timeout after a compact partial for it expires, and
 /// a `notfound` settles it ([`settle_operator_block_notfound`]). An
 /// ask the operator moved to another session stays moved: the heartbeat
-/// releases it here as before.
+/// releases it here as before. Catch-up can take the chain while the
+/// reconstruct waits; then nothing is sent, as in [`send_block_getdata`].
 fn send_cmpct_full_block_fallback(
     hub: &ChainHub,
     out_tx: &PeerOutTx,
@@ -8684,6 +8696,10 @@ fn send_cmpct_full_block_fallback(
     session: Option<&crate::peers::LivePeer>,
     hash: BlockHash,
 ) -> Result<(), NetError> {
+    if hub.catch_up_owns_chain() {
+        drop_ask_for_catch_up(requested_blocks, session, &hash);
+        return Ok(());
+    }
     requested_blocks.ask_fallback(hub, hash);
     requested_blocks.note_getdata(hash);
     if let Some(s) = session {
