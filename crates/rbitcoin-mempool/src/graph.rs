@@ -1483,6 +1483,7 @@ impl TxGraph {
         self.worst_chunks.clear();
         self.worst_rep_rate.clear();
         self.over_limit.clear();
+        self.joins.clear();
         self.spends.clear();
         self.conflicts.clear();
         self.created.clear();
