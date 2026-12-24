@@ -349,14 +349,24 @@ fn ctrl_headers_wait_for_a_full_header_queue_and_are_written() {
     {
         // A flood does not pile up behind a full queue.
         let (flood_tx, mut flood_rx) = mpsc::unbounded_channel();
-        for _ in 0..=CTRL_WAITING_MAX {
-            let flood = PeerEvent::Headers {
-                peer: 0,
-                headers: Vec::new(),
-            };
-            flood_tx.send(flood).unwrap();
-        }
+        let flood = |n: usize| {
+            for _ in 0..n {
+                let headers = Vec::new();
+                flood_tx
+                    .send(PeerEvent::Headers { peer: 0, headers })
+                    .unwrap();
+            }
+        };
+        flood(CTRL_WAITING_MAX + 4);
         tx.try_send(HeaderCmd::Report).unwrap();
+        // While bodies keep the loop busy, only its drain takes these.
+        drain(&shared, &mut flood_rx);
+        assert_eq!(
+            flood_rx.len(),
+            CTRL_WAITING_MAX,
+            "the drain keeps the bound"
+        );
+        flood(1);
         let mut cx = Context::from_waker(Waker::noop());
         let mut take = || {
             let next = std::pin::pin!(next_ctrl_event(&tx, &mut flood_rx));

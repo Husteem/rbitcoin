@@ -2355,10 +2355,7 @@ pub fn classify_linked(
     if on_top && under {
         return HeaderClass::Refill;
     }
-    if under
-        && between_checkpoints(st, headers)
-        && refetch_point(st, hub).is_some_and(|(hash, _)| hash == prev)
-    {
+    if under && refetched_prefix(st, hub, headers) > 0 {
         return HeaderClass::Refill;
     }
     if ignore_below_floor(st, hub, headers) {
@@ -2608,23 +2605,34 @@ pub fn refetch_point(st: &IbdWorkState, hub: &ChainHub) -> Option<(BlockHash, u3
     Some((at.hash, at.height))
 }
 
-/// Whether this batch starts at one walk checkpoint and passes through a later
-/// one, so its headers are the walk's own.
+/// How many headers of a batch that starts at one walk checkpoint lead to the
+/// last later one it meets. Those are the walk's own. Headers past it are not
+/// proved, and a batch that meets none is `0`.
 #[doc(hidden)]
-pub fn between_checkpoints(st: &IbdWorkState, headers: &[Header]) -> bool {
+pub fn between_checkpoints(st: &IbdWorkState, headers: &[Header]) -> usize {
     let Some(prev) = headers.first().map(|h| h.prev_blockhash) else {
-        return false;
+        return 0;
     };
     let checkpoints = &st.header_walk.checkpoints;
-    checkpoints
-        .iter()
-        .find(|c| c.hash == prev)
-        .is_some_and(|c| {
-            matches!(
-                path_agree(st, c.height, headers, false),
-                PathAgree::Checkpoint(_)
-            )
-        })
+    checkpoints.iter().find(|c| c.hash == prev).map_or(0, |c| {
+        match path_agree(st, c.height, headers, false) {
+            PathAgree::Checkpoint(met) => (met - c.height) as usize,
+            PathAgree::Short | PathAgree::Diverges => 0,
+        }
+    })
+}
+
+/// [`between_checkpoints`] for a batch that starts at the [`refetch_point`],
+/// or `0`.
+fn refetched_prefix(st: &IbdWorkState, hub: &ChainHub, headers: &[Header]) -> usize {
+    let from_point = headers.first().is_some_and(|first| {
+        refetch_point(st, hub).is_some_and(|(hash, _)| hash == first.prev_blockhash)
+    });
+    if from_point {
+        between_checkpoints(st, headers)
+    } else {
+        0
+    }
 }
 
 /// A checkpoint this batch meets is an ancestor of the milestone walk.
@@ -2701,7 +2709,12 @@ pub fn path_agree(st: &IbdWorkState, start_h: u32, headers: &[Header], slots: bo
 /// The whole reply stays writable below the work floor, and when it does not
 /// build on the candidate. On a proven candidate, only the prefix through the
 /// checkpoint the reply actually met is on the chain toward the milestone.
+/// The same holds, at any work, for headers the walk skipped.
 pub fn proven_header_prefix(st: &IbdWorkState, hub: &ChainHub, headers: &[Header]) -> usize {
+    let refetched = refetched_prefix(st, hub, headers);
+    if refetched > 0 {
+        return refetched;
+    }
     if headers.is_empty()
         || !st.header_walk.proven
         || below_floor(hub, &st.header_walk.tip_work())

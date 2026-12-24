@@ -149,7 +149,8 @@ pub fn drain_ready_peer_and_body_events(
     let ctrl_t0 = Instant::now();
     let mut ctrl_n = 0u64;
     while ctrl_n < CTRL_DRAIN_EVENT_BUDGET && ctrl_t0.elapsed() < CTRL_DRAIN_TIME_BUDGET {
-        if st.header_cmd.as_ref().is_some_and(|tx| tx.capacity() == 0) {
+        let full = st.header_cmd.as_ref().is_some_and(|tx| tx.capacity() == 0);
+        if full && ctrl_rx.len() <= CTRL_WAITING_MAX {
             break;
         }
         match ctrl_rx.try_recv() {
@@ -343,7 +344,7 @@ pub fn on_headers_batch(
     let mut added = 0usize;
     let mut batch_prev: Option<(BlockHash, u32)> = None;
     let mut stored = Vec::with_capacity(accepted.len());
-    for (hdr, fk) in accepted {
+    for (i, (hdr, fk)) in accepted.into_iter().enumerate() {
         let hash = hdr.block_hash();
         let prev = hdr.prev_blockhash;
         st.header_fks.insert(hash, fk);
@@ -352,7 +353,7 @@ pub fn on_headers_batch(
         });
         if let Some(h) = height {
             note_header_path(st, hub, hash, h, prev);
-            if !refetched
+            if i >= refetched
                 && !st.is_on_path(&hash, h)
                 && super::header_walk::note_off_path(st, hub, peer, hash)
             {

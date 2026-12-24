@@ -6574,6 +6574,27 @@ fn a_chain_that_wins_in_a_later_window_has_its_first_headers_fetched() {
     st.header_walk.checkpoints.insert(1, at);
     after_fork(&st, "short losing queue");
     st.header_walk.checkpoints.remove(1);
+    // A checkpoint one header above the fork, and the next one past a full
+    // reply. The first proves its header, not another chain sent on top of it.
+    let at = checkpoint_at(&WalkTip {
+        hash: Some(winning[1].block_hash()),
+        height: 1,
+        header: Some(winning[1]),
+        ..WalkTip::default()
+    });
+    let next = std::mem::replace(&mut st.header_walk.checkpoints[1], at);
+    assert_eq!(next.height, 2_000);
+    let suffix = headers_after(winning[1], 1_999, 70);
+    let mut mixed = vec![winning[1]];
+    mixed.extend(&suffix);
+    apply(&mut st, &hub, 0, mixed);
+    let stored = |h: &Header| hub.header_of(&h.block_hash()).is_some();
+    assert!(stored(&winning[1]), "the proved header is written");
+    assert!(
+        !stored(&suffix[0]) && !stored(&suffix[1_998]),
+        "headers past the checkpoint are not"
+    );
+    st.header_walk.checkpoints[1] = next;
     st.ordered.extend(queued);
     // The rival's first headers are stored through a height, from an earlier
     // try: the confirmed tip's own height, then one above it.
