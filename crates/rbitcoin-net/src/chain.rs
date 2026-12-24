@@ -1130,14 +1130,26 @@ enum CatchUpPhase {
 
 /// Catch-up runs while this lives. It dials first
 /// ([`ChainHub::begin_catch_up_dial`]) and then owns the chain
-/// ([`ChainHub::catch_up_takes_chain`]). Dropping it hands block connects to
-/// tip-follow.
+/// ([`ChainHub::catch_up_takes_chain`]). Dropping it gives the chain back;
+/// dropping the last one hands over to tip-follow. Start-up holds one around
+/// the engine's own.
 #[must_use = "catch-up runs only while the lease lives"]
-pub struct CatchUpLease(Arc<RwLock<CatchUpPhase>>);
+pub struct CatchUpLease(Arc<RwLock<CatchUp>>);
+
+struct CatchUp {
+    phase: CatchUpPhase,
+    leases: u32,
+}
 
 impl Drop for CatchUpLease {
     fn drop(&mut self) {
-        *self.0.write().unwrap() = CatchUpPhase::Idle;
+        let mut g = self.0.write().unwrap();
+        g.leases -= 1;
+        g.phase = if g.leases == 0 {
+            CatchUpPhase::Idle
+        } else {
+            CatchUpPhase::Dialing
+        };
     }
 }
 
@@ -1233,7 +1245,7 @@ pub struct ChainHub {
     pub finished_ibd: AtomicBool,
     /// `-blocksonly`. A fresh tip must not enable tx relay.
     pub blocks_only: AtomicBool,
-    catch_up: Arc<RwLock<CatchUpPhase>>,
+    catch_up: Arc<RwLock<CatchUp>>,
     /// A follow-session block inv during IBD. The walk asks its header peer.
     pub header_inv_challenge: AtomicBool,
     /// Txids and wtxids of one tip body. Announced `getdata` builds this
@@ -1460,7 +1472,10 @@ impl ChainHub {
             chain_work_prefix: RwLock::new(Vec::new()),
             finished_ibd: AtomicBool::new(false),
             blocks_only: AtomicBool::new(false),
-            catch_up: Arc::new(RwLock::new(CatchUpPhase::Idle)),
+            catch_up: Arc::new(RwLock::new(CatchUp {
+                phase: CatchUpPhase::Idle,
+                leases: 0,
+            })),
             header_inv_challenge: AtomicBool::new(false),
             tip_wtx: std::sync::Mutex::new(None),
             #[cfg(debug_assertions)]
@@ -1942,7 +1957,9 @@ impl ChainHub {
     /// [`Self::catch_up_takes_chain`]: with no peer the IBD engine has no
     /// block to connect.
     pub fn begin_catch_up_dial(&self) -> CatchUpLease {
-        *self.catch_up.write().unwrap() = CatchUpPhase::Dialing;
+        let mut g = self.catch_up.write().unwrap();
+        g.leases += 1;
+        g.phase = CatchUpPhase::Dialing;
         CatchUpLease(Arc::clone(&self.catch_up))
     }
 
@@ -1953,18 +1970,18 @@ impl ChainHub {
     /// [`NetError::CatchUpOwnsChain`].
     pub fn catch_up_takes_chain(&self, lease: &CatchUpLease) {
         let _guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
-        *lease.0.write().unwrap() = CatchUpPhase::OwnsChain;
+        lease.0.write().unwrap().phase = CatchUpPhase::OwnsChain;
     }
 
     /// Only the IBD engine connects blocks. Not [`Self::in_ibd`], which is
     /// Core's relay latch and stays true into tip-follow.
     pub fn catch_up_owns_chain(&self) -> bool {
-        *self.catch_up.read().unwrap() == CatchUpPhase::OwnsChain
+        self.catch_up.read().unwrap().phase == CatchUpPhase::OwnsChain
     }
 
     /// A [`CatchUpLease`] is live, dialing or owning the chain.
     pub fn catch_up_running(&self) -> bool {
-        *self.catch_up.read().unwrap() != CatchUpPhase::Idle
+        self.catch_up.read().unwrap().phase != CatchUpPhase::Idle
     }
 
     /// Nothing is known to download: the tip is above genesis, recent, meets

@@ -1225,6 +1225,9 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     let pinned_only = config.trust_peer_set() || config.listen.has_pinned_connect();
     let mut pins = config.listen.connect.clone();
     pins.extend(dns_resolved);
+    // The hub redials the pins itself outside catch-up, and would sync a
+    // half-done chain on the tip path before the engine takes over.
+    let starting = node.hub.begin_catch_up_dial();
     if pinned_only && pins.is_empty() {
         let resolve = || resolve_connect_dns(&config, &node.peers);
         pins = await_connect_dns(&node.hub, &shutdown, peerless, resolve).await;
@@ -1249,6 +1252,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         config.bq_assign_stop_bytes,
     )
     .await;
+    drop(starting);
 
     // Catch-up may have waited for a peer discovered after the startup book
     // was read. Refresh the follow dial list before tip mode; IBD disconnects
@@ -2258,9 +2262,6 @@ where
     if peerless == Peerless::GiveUp {
         return Vec::new();
     }
-    // The hub redials the names itself outside catch-up, and would sync a
-    // half-done chain on the tip path.
-    let _catch_up = hub.begin_catch_up_dial();
     for dark in 1u32.. {
         if startup_follows_without_catch_up(hub).await {
             break;
@@ -2270,7 +2271,11 @@ where
             _ = shutdown.cancelled() => break,
             _ = tokio::time::sleep(peerless.dark_delay(dark)) => {}
         }
-        let found = resolve().await;
+        let found = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            found = resolve() => found,
+        };
         if !found.is_empty() {
             return found;
         }

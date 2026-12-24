@@ -516,6 +516,10 @@ async fn unresolved_connect(root: &Path, book: &[SocketAddr]) {
     cfg.listen.connect_dns = vec!["peer.invalid:18444".into()];
     // Genesis is an old tip: this start is not caught up without a peer.
     cfg.max_tip_age_secs = None;
+    // Tip-follow binds Esplora.
+    cfg.listen.esplora = Some(rbitcoin_esplora::EsploraListen::Tcp(
+        rbitcoin_test::listeners::any_port(),
+    ));
     let mut join = spawn_run(cfg);
     let rpc = published_listener(&dir, "rpc", Duration::from_secs(40), &mut join).await;
     let until = Instant::now() + Duration::from_secs(4);
@@ -527,6 +531,7 @@ async fn unresolved_connect(root: &Path, book: &[SocketAddr]) {
         assert_eq!(info["result"]["initialblockdownload"], true, "{info}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    assert!(!dir.join("run/esplora.addr").exists(), "catch-up is open");
     stop_node(rpc, join).await;
     assert_eq!(connected_rows(&dir, book), 0);
 }

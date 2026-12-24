@@ -537,8 +537,6 @@ async fn unresolved_connect_names_are_looked_up_again() {
     let lookups = std::cell::Cell::new(0);
     let sd = Shutdown::new();
     let resolve = || {
-        // The hub's own redial of the names would sync outside catch-up.
-        assert!(n.node.hub.catch_up_running());
         lookups.set(lookups.get() + 1);
         std::future::ready(if lookups.get() == 3 {
             vec![found]
@@ -551,7 +549,14 @@ async fn unresolved_connect_names_are_looked_up_again() {
     let give_up = rbitcoin_ibd::Peerless::GiveUp;
     let got = await_connect_dns(&n.node.hub, &sd, give_up, resolve).await;
     assert_eq!((got, lookups.get()), (vec![], 3));
-    sd.request();
+    // A lookup that never answers does not hold a shutdown up.
+    let slow = || {
+        sd.request();
+        std::future::pending()
+    };
+    let wait = await_connect_dns(&n.node.hub, &sd, redial, slow);
+    let got = tokio::time::timeout(Duration::from_secs(20), wait).await;
+    assert_eq!(got.expect("shutdown ends the lookup"), vec![]);
     let got = await_connect_dns(&n.node.hub, &sd, redial, resolve).await;
     assert_eq!((got, lookups.get()), (vec![], 3));
 }
