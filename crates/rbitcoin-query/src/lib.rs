@@ -1066,6 +1066,36 @@ pub(crate) fn header_read_failed_height(height: u32) -> bool {
 /// restore.
 const RESTORE_MISMATCH: StoreError = StoreError::Rejected("seqsigwit restore: body mismatch");
 
+/// BIP141 for a restored body at `height`, as a connect checks it: no
+/// witness before segwit, and once segwit is active a body with witness
+/// data or a commitment output must commit to its witnesses. Txids, the
+/// merkle root and stored outputs say nothing about witness bytes, so a
+/// commitment-free body with witness added fails here.
+fn restore_witness_committed(
+    params: &rbitcoin_consensus::ChainParams,
+    height: u32,
+    block: &Block,
+) -> bool {
+    let has_witness = block
+        .txdata
+        .iter()
+        .any(|tx| tx.input.iter().any(|i| !i.witness.is_empty()));
+    let segwit = params.segwit_active_at(height);
+    if rbitcoin_consensus::block::reject_witness_before_segwit(has_witness, segwit).is_err() {
+        return false;
+    }
+    if !segwit
+        || !(has_witness || rbitcoin_consensus::block::coinbase_has_witness_commitment(block))
+    {
+        return true;
+    }
+    let wtxids: Vec<[u8; 32]> = block.txdata[1..]
+        .iter()
+        .map(|tx| tx.compute_wtxid().to_byte_array())
+        .collect();
+    rbitcoin_consensus::block::check_witness_commitment_with_wtxids(block, &wtxids).is_ok()
+}
+
 /// One fetched input for a seqsigwit restore, checked against its stamped
 /// edge: a coinbase input has no parent, any other spends the edge's parent
 /// and vout.
@@ -2426,8 +2456,10 @@ impl Query {
 
     /// `getblockfrompeer` restore of one pruned best-chain height: `block` is
     /// the fetched body. It is checked against Class A (block hash, merkle
-    /// root, witness commitment, and each transaction's txid, input and
-    /// output counts, and outputs), then its scriptSig and witness are
+    /// root, and each transaction's txid, input and output counts, and
+    /// outputs) and against BIP141 at `height` under `params` (no witness
+    /// before segwit; any witness, or a commitment, needs a valid commitment
+    /// with a 32-byte nonce), then its scriptSig and witness are
     /// written as `{height}.ssw`, `seqsigwit.keep/` is synced, and the pin is
     /// published. Nothing else moves: no confirm, no reconnect, no tip,
     /// spentness, or `pruneheight` change. A mismatch is
@@ -2436,7 +2468,12 @@ impl Query {
     /// thread, or the confirm-write thread through
     /// [`Self::request_seqsigwit_restore`].
     #[doc(hidden)]
-    pub fn restore_seqsigwit_height(&self, height: u32, block: &Block) -> Result<(), QueryError> {
+    pub fn restore_seqsigwit_height(
+        &self,
+        params: &rbitcoin_consensus::ChainParams,
+        height: u32,
+        block: &Block,
+    ) -> Result<(), QueryError> {
         if !self.prune_seqsigwit() || self.pruneheight().is_none_or(|ph| height > ph.0) {
             return Err(StoreError::Rejected(
                 "seqsigwit restore: height is not below the keep window",
@@ -2450,7 +2487,7 @@ impl Query {
             return Ok(());
         }
         if !block.check_merkle_root()
-            || !block.check_witness_commitment()
+            || !restore_witness_committed(params, height, block)
             || block.txdata.len() != n_tx as usize
         {
             return Err(RESTORE_MISMATCH);
@@ -2522,6 +2559,7 @@ impl Query {
     #[doc(hidden)]
     pub fn request_seqsigwit_restore(
         &self,
+        params: Arc<rbitcoin_consensus::ChainParams>,
         height: u32,
         block: Arc<Block>,
     ) -> Result<(), QueryError> {
@@ -2530,6 +2568,7 @@ impl Query {
         };
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         tx.send(crate::ConfirmWriteMsg::Restore {
+            params,
             height,
             block,
             reply: reply_tx,

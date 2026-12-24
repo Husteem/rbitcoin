@@ -1163,6 +1163,7 @@ fn witness_commitment_script(nonce: &[u8; 32]) -> Vec<u8> {
 #[test]
 fn seqsigwit_restore_pins_a_pruned_height_from_a_fetched_body() {
     let (_dir, q) = temp_query("pin-restore");
+    let params = rbitcoin_consensus::ChainParams::regtest();
     q.set_prune_seqsigwit(true).unwrap();
     let blocks = connect_wire_range(&q, 3, None);
     q.set_pruneheight(Some(Height(1))).unwrap();
@@ -1180,18 +1181,18 @@ fn seqsigwit_restore_pins_a_pruned_height_from_a_fetched_body() {
     let mut bad = blocks[1].clone();
     bad.txdata[0].input[0].script_sig = bitcoin::ScriptBuf::from_bytes(vec![0x51]);
     assert!(matches!(
-        q.restore_seqsigwit_height(1, &bad).unwrap_err(),
+        q.restore_seqsigwit_height(&params, 1, &bad).unwrap_err(),
         StoreError::Rejected(_)
     ));
     // The right body at the wrong height.
     assert!(matches!(
-        q.restore_seqsigwit_height(0, &blocks[1]).unwrap_err(),
+        q.restore_seqsigwit_height(&params, 0, &blocks[1]).unwrap_err(),
         StoreError::Rejected(_)
     ));
     assert!(!keep.exists(), "a mismatch writes no keep file");
     assert_eq!(q.seqsigwit_pin_count(), 0, "and no pin");
 
-    q.restore_seqsigwit_height(1, &blocks[1]).unwrap();
+    q.restore_seqsigwit_height(&params, 1, &blocks[1]).unwrap();
     q.clear_seqsigwit_ram_window();
     assert!(keep.is_file());
     assert!(q.seqsigwit_pin_contains(1));
@@ -1201,16 +1202,16 @@ fn seqsigwit_restore_pins_a_pruned_height_from_a_fetched_body() {
     );
     let ins = q.tx_input_at_fk(fk, &tx, 0).unwrap();
     assert_eq!(ins.script_sig, fixture_coinbase_script_sig(1));
-    q.restore_seqsigwit_height(1, &blocks[1]).unwrap();
+    q.restore_seqsigwit_height(&params, 1, &blocks[1]).unwrap();
     assert_eq!(q.seqsigwit_pin_count(), 1, "a repeat is a no-op");
 
     assert!(matches!(
-        q.restore_seqsigwit_height(2, &blocks[2]).unwrap_err(),
+        q.restore_seqsigwit_height(&params, 2, &blocks[2]).unwrap_err(),
         StoreError::Rejected(_)
     ));
     assert!(q.unpin_seqsigwit_height(1).unwrap());
     assert!(!keep.exists());
-    q.restore_seqsigwit_height(1, &blocks[1]).unwrap();
+    q.restore_seqsigwit_height(&params, 1, &blocks[1]).unwrap();
     assert!(q.seqsigwit_pin_contains(1), "unpin then restore again");
 }
 
@@ -1222,6 +1223,7 @@ fn seqsigwit_restore_pins_a_pruned_height_from_a_fetched_body() {
 fn seqsigwit_restore_keeps_the_witness_and_lets_an_unpin_reach_the_seal() {
     const NONCE: [u8; 32] = [0x5a; 32];
     let (_dir, q) = temp_query("pin-restore-witness");
+    let params = rbitcoin_consensus::ChainParams::regtest();
     q.set_prune_seqsigwit(true).unwrap();
     let blocks = connect_wire_range(&q, 3, Some(NONCE));
     q.set_pruneheight(Some(Height(1))).unwrap();
@@ -1235,13 +1237,13 @@ fn seqsigwit_restore_keeps_the_witness_and_lets_an_unpin_reach_the_seal() {
     changed.txdata[0].input[0].witness = bitcoin::Witness::from_slice(&[[0x5bu8; 32]]);
     assert_eq!(changed.block_hash(), blocks[1].block_hash());
     assert!(matches!(
-        q.restore_seqsigwit_height(1, &changed).unwrap_err(),
+        q.restore_seqsigwit_height(&params, 1, &changed).unwrap_err(),
         StoreError::Rejected(_)
     ));
     assert!(!keep.exists(), "a changed witness writes no keep file");
     assert_eq!(q.seqsigwit_pin_count(), 0, "and no pin");
 
-    q.restore_seqsigwit_height(1, &blocks[1]).unwrap();
+    q.restore_seqsigwit_height(&params, 1, &blocks[1]).unwrap();
     q.clear_seqsigwit_ram_window();
     let ins = q.tx_input_at_fk(fk, &tx, 0).unwrap();
     assert_eq!(ins.witness, vec![NONCE.to_vec()]);
@@ -1252,18 +1254,51 @@ fn seqsigwit_restore_keeps_the_witness_and_lets_an_unpin_reach_the_seal() {
     q.flush_tip(None).unwrap();
 }
 
+/// Txids, the merkle root and stored outputs do not cover witness bytes. A
+/// body for a height with no witness commitment, with witness added to an
+/// input, is refused by the same BIP141 rules a connect applies: after
+/// segwit for having no commitment, before segwit for having witness at
+/// all. Nothing is written or pinned; the untouched body still restores.
+#[test]
+fn seqsigwit_restore_refuses_witness_a_body_does_not_commit_to() {
+    let (_dir, q) = temp_query("pin-restore-injected-witness");
+    q.set_prune_seqsigwit(true).unwrap();
+    let blocks = connect_wire_range(&q, 3, None);
+    q.set_pruneheight(Some(Height(1))).unwrap();
+    let keep = q.store().path().join("seqsigwit.keep/1.ssw");
+    let mut injected = blocks[1].clone();
+    injected.txdata[0].input[0].witness = bitcoin::Witness::from_slice(&[vec![0xee; 520]]);
+    assert_eq!(injected.block_hash(), blocks[1].block_hash());
+
+    let segwit = rbitcoin_consensus::ChainParams::regtest();
+    let mut pre_segwit = rbitcoin_consensus::ChainParams::regtest();
+    pre_segwit.segwit_height_overlay = Some(10);
+    for params in [&segwit, &pre_segwit] {
+        assert!(matches!(
+            q.restore_seqsigwit_height(params, 1, &injected).unwrap_err(),
+            StoreError::Rejected(_)
+        ));
+    }
+    assert!(!keep.exists(), "injected witness writes no keep file");
+    assert_eq!(q.seqsigwit_pin_count(), 0, "and no pin");
+
+    q.restore_seqsigwit_height(&pre_segwit, 1, &blocks[1]).unwrap();
+    assert!(q.seqsigwit_pin_contains(1));
+}
+
 /// During IBD a restore goes to the confirm-write thread as
 /// `ConfirmWriteMsg::Restore`; with no channel it is refused, not applied on
 /// the caller.
 #[test]
 fn seqsigwit_restore_request_uses_the_confirm_write_channel() {
     let (_dir, q) = temp_query("pin-restore-request");
+    let params = std::sync::Arc::new(rbitcoin_consensus::ChainParams::regtest());
     q.set_prune_seqsigwit(true).unwrap();
     let blocks = connect_wire_range(&q, 2, None);
     q.set_pruneheight(Some(Height(1))).unwrap();
     let body = std::sync::Arc::new(blocks[1].clone());
     assert!(matches!(
-        q.request_seqsigwit_restore(1, std::sync::Arc::clone(&body))
+        q.request_seqsigwit_restore(std::sync::Arc::clone(&params), 1, std::sync::Arc::clone(&body))
             .unwrap_err(),
         StoreError::Cancelled("confirm write stopped")
     ));
@@ -1272,11 +1307,12 @@ fn seqsigwit_restore_request_uses_the_confirm_write_channel() {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     q.attach_confirm_write(tx);
     std::thread::scope(|scope| {
-        let worker = scope.spawn(|| q.request_seqsigwit_restore(1, body).unwrap());
+        let worker = scope.spawn(|| q.request_seqsigwit_restore(params, 1, body).unwrap());
         let msg = rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("restore is a confirm-write item");
         let rbitcoin_query::ConfirmWriteMsg::Restore {
+            params,
             height,
             block,
             reply,
@@ -1286,7 +1322,7 @@ fn seqsigwit_restore_request_uses_the_confirm_write_channel() {
         };
         assert_eq!(height, 1);
         reply
-            .send(q.restore_seqsigwit_height(height, &block))
+            .send(q.restore_seqsigwit_height(&params, height, &block))
             .unwrap();
         worker.join().unwrap();
     });

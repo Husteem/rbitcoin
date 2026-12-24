@@ -253,6 +253,7 @@ pub enum ConfirmWriteMsg {
     /// then publish the pin (`Query::restore_seqsigwit_height`). Applied like
     /// `Pin`, out of band from batches.
     Restore {
+        params: std::sync::Arc<rbitcoin_consensus::ChainParams>,
         height: u32,
         block: std::sync::Arc<bitcoin::Block>,
         reply: std::sync::mpsc::Sender<Result<(), rbitcoin_store::StoreError>>,

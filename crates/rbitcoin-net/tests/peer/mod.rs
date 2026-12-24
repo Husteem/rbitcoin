@@ -14825,7 +14825,7 @@ async fn operator_block_fetch_back_to_a_session_with_a_stale_moved_entry() {
 /// The body that comes back is not accepted again. Its witness is checked
 /// against Class A and kept, and the height is pinned. The same body with no
 /// reservation, or from another session, is only a duplicate. A restore that
-/// fails keeps its reservation.
+/// fails keeps its reservation, and the same peer can be asked again at once.
 #[tokio::test]
 async fn operator_block_fetch_restores_and_pins_a_pruned_height() {
     use rbitcoin_net::chain::SeqsigwitRestoreAdmit;
@@ -14907,15 +14907,33 @@ async fn operator_block_fetch_restores_and_pins_a_pruned_height() {
     );
 
     // A restore the store refuses (the height named is in the keep window)
-    // pins nothing and stays reserved for another ask.
+    // pins nothing and stays reserved. Its body has left the download
+    // window, so asking the same peer again sends a new `getdata` at once.
     let h2 = blocks[1].block_hash();
-    hub.admit_seqsigwit_restore(h2, 3, peer.id, pending, || Ok::<(), ()>(()))
-        .unwrap();
+    let ask_again = || {
+        hub.admit_seqsigwit_restore(h2, 3, peer.id, pending, || {
+            peers.fetch_block_from(peer.id, h2)
+        })
+        .unwrap()
+    };
+    assert_eq!(ask_again(), SeqsigwitRestoreAdmit::Queued);
+    queue_operator_block_fetches(&hub, &out_tx, &mut follow, &peer).unwrap();
+    assert!(asked_witness(&sent(&mut out_rx), h2));
     on_block(&hub, &out_tx, &mut follow, Some(peer.as_ref()), &blocks[1])
         .await
         .unwrap();
     assert!(!hub.query.seqsigwit_pin_contains(2));
     assert_eq!(hub.seqsigwit_restore_reserved(&h2), Some((3, peer.id)));
+    assert!(
+        !peer.block_fetch_pending(&h2),
+        "the consumed body is out of the download window"
+    );
+    assert_eq!(ask_again(), SeqsigwitRestoreAdmit::Queued, "not Pending");
+    queue_operator_block_fetches(&hub, &out_tx, &mut follow, &peer).unwrap();
+    assert!(
+        asked_witness(&sent(&mut out_rx), h2),
+        "the retry is asked again"
+    );
     let _ = std::fs::remove_dir_all(dir.path());
 }
 

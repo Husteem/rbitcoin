@@ -3693,10 +3693,11 @@ async fn restore_seqsigwit_from_peer(
     let hash = block.block_hash();
     let peer = session.id;
     let block = Arc::new(block.clone());
+    let params = Arc::new(hub.params.clone());
     let query = Arc::clone(&hub.query);
     let res = if query.confirm_write_attached() {
-        let (q, b) = (Arc::clone(&query), Arc::clone(&block));
-        match tokio::task::spawn_blocking(move || q.request_seqsigwit_restore(height, b)).await {
+        let (q, b, p) = (Arc::clone(&query), Arc::clone(&block), Arc::clone(&params));
+        match tokio::task::spawn_blocking(move || q.request_seqsigwit_restore(p, height, b)).await {
             Ok(Err(rbitcoin_store::StoreError::Cancelled(_)))
                 if !query.confirm_write_attached() =>
             {
@@ -3714,7 +3715,7 @@ async fn restore_seqsigwit_from_peer(
         Some(r) => r,
         None => {
             crate::tip_accept::run_on_tip_accept_async(move || {
-                query.restore_seqsigwit_height(height, &block)
+                query.restore_seqsigwit_height(&params, height, &block)
             })
             .await
         }
@@ -7869,9 +7870,12 @@ pub async fn on_block(
         // A `getblockfrompeer` restore of a pruned height, from the peer it
         // was asked of. The body is not accepted or connected again: only
         // its witness is kept. The reservation goes once the pin is
-        // published; a failed restore keeps it for another ask.
+        // published; a failed restore keeps it for another ask. The body
+        // leaves the download window now, not at a later heartbeat, so that
+        // ask can go out at once.
         if let Some(s) = session {
             if let Some(height) = hub.seqsigwit_restore_for(&hash, s.id) {
+                s.drop_block_request(&hash);
                 if restore_seqsigwit_from_peer(hub, height, block, s).await {
                     hub.finish_seqsigwit_restore(&hash, s.id);
                 }
