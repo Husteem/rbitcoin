@@ -52,7 +52,7 @@ fn recycled_handle_pread(open: impl Fn(&Path) -> std::fs::File) {
         let p = tmp(&format!("recycle-fill-{i}"));
         let f = open_overlapped(&p);
         let h = IoHandle::from_file(&f);
-        eng.associate(h).unwrap();
+        assert!(eng.associate(h));
         bound.push(h.as_raw_handle());
         held.push((p, f));
     }
@@ -101,8 +101,8 @@ fn associate_twice_same_port_ok() {
     let h = IoHandle::from_file(&f);
     assert!(h.pwrite(0, b"ab") > 0);
     let mut eng = IocpEngine::open(8).unwrap();
-    eng.associate(h).unwrap();
-    eng.associate(h).unwrap();
+    assert!(eng.associate(h));
+    assert!(eng.associate(h));
     drop(f);
     let _ = std::fs::remove_file(&path);
 }
@@ -134,35 +134,13 @@ fn one_file_serves_two_engines() {
 }
 
 #[test]
-fn associate_non_overlapped_is_error() {
-    let path = tmp("sync");
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&path)
-        .expect("sync tmp");
-    let h = IoHandle::from_file(&f);
-    let mut eng = IocpEngine::open(8).unwrap();
-    let err = eng.associate(h).unwrap_err();
-    let s = err.to_string();
-    assert!(
-        s.contains("FILE_FLAG_OVERLAPPED"),
-        "expected overlapped hint, got {s}"
-    );
-    drop(f);
-    let _ = std::fs::remove_file(&path);
-}
-
-#[test]
 fn positional_pread_on_associated_handle_skips_completion_port() {
     let path = tmp("xfer-skip");
     let f = open_overlapped(&path);
     let h = IoHandle::from_file(&f);
     assert!(h.pwrite(0, b"hello") > 0);
     let mut eng = IocpEngine::open(8).unwrap();
-    eng.associate(h).unwrap();
+    assert!(eng.associate(h));
     let mut buf = [0u8; 5];
     assert_eq!(h.pread(0, &mut buf), 5);
     assert_eq!(&buf, b"hello");
