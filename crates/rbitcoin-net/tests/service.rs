@@ -212,6 +212,7 @@ async fn only_a_manual_dial_reaches_a_discouraged_address() {
     let peers = rbitcoin_net::peers::PeerHub::new();
     let bad = std::net::SocketAddr::from(([1, 2, 3, 4], 8333));
     let gone = std::net::SocketAddr::from(([1, 2, 3, 5], 8333));
+    let cjdns: std::net::SocketAddr = "[fc00::1]:8333".parse().unwrap();
     peers.note_misbehavior_addr(bad.ip());
     let (_node_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("feeler-target");
     let node = P2PNode::start(
@@ -224,7 +225,8 @@ async fn only_a_manual_dial_reaches_a_discouraged_address() {
     .await
     .unwrap();
     let book = Arc::new(std::sync::Mutex::new(rbitcoin_net::seeds::AddrMan::new()));
-    for addr in [bad, gone, node.local_addr] {
+    book.lock().unwrap().set_cjdns_reachable(true);
+    for addr in [bad, gone, cjdns, node.local_addr] {
         book.lock().unwrap().add(addr);
     }
     peers.set_addrman(Arc::clone(&book));
@@ -271,11 +273,15 @@ async fn only_a_manual_dial_reaches_a_discouraged_address() {
         !flags(bad).failed_last_connect(),
         "a refusal of our own is not a failed dial"
     );
-    for (addr, typ) in [(bad, PeerConnType::Manual), (gone, PeerConnType::Feeler)] {
+    for (addr, typ) in [
+        (bad, PeerConnType::Manual),
+        (gone, PeerConnType::Feeler),
+        (cjdns, PeerConnType::Feeler),
+    ] {
         dial(addr, typ).await.unwrap_err();
         assert!(
             flags(addr).failed_last_connect(),
-            "the failed {typ:?} dial is recorded"
+            "the failed {typ:?} dial of {addr} is recorded"
         );
     }
     let direct = rbitcoin_net::socks::Dialer::Direct;

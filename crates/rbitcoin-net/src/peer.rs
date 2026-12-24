@@ -5131,21 +5131,22 @@ pub fn on_sendaddrv2(follow: &mut PeerFollowState, session: Option<&crate::peers
     punish_disconnect(&mut follow.ban_score, session);
 }
 
-/// v1 `addr` is learned only as an addr-fetch session's `getaddr` reply.
+/// v1 `addr` is learned only as an addr-fetch session's `getaddr` reply. From
+/// any other peer it only shows which addresses that peer has.
 #[doc(hidden)]
 pub fn on_addr_list(
     follow: &mut PeerFollowState,
     session: Option<&crate::peers::LivePeer>,
     list: &[(u32, bitcoin::p2p::address::Address)],
 ) -> Result<(), NetError> {
-    if let Some(s) = session {
-        s.join_addr_relay();
-    }
-    let Some(s) = session.filter(|s| s.conn_type == crate::peers::PeerConnType::AddrFetch) else {
+    let Some(s) = session.filter(|s| s.join_addr_relay()) else {
         return Ok(());
     };
+    let fetch = s.conn_type == crate::peers::PeerConnType::AddrFetch;
     if list.len() > MAX_ADDR_TO_SEND {
-        misbehaving(&mut follow.ban_score, session);
+        if fetch {
+            misbehaving(&mut follow.ban_score, session);
+        }
         return Ok(());
     }
     let v2: Vec<_> = list
@@ -5160,8 +5161,27 @@ pub fn on_addr_list(
             })
         })
         .collect();
-    learn_addrfetch_reply(s, &v2, list.len());
+    if fetch {
+        learn_addrfetch_reply(s, &v2, list.len());
+    } else if let Some(ph) = s.peer_hub() {
+        accept_addr_rows(s, &ph, &v2, s.clock_now());
+    }
     Ok(())
+}
+
+/// The rows of `list` that the session's token bucket covers. The peer that
+/// sent them has them, so they are not relayed back to it.
+fn accept_addr_rows<'a>(
+    s: &crate::peers::LivePeer,
+    ph: &crate::peers::PeerHub,
+    list: &'a [bitcoin::p2p::address::AddrV2Message],
+    now: u64,
+) -> &'a [bitcoin::p2p::address::AddrV2Message] {
+    let allow = s.take_addr_tokens(list.len(), now.saturating_mul(1000));
+    for a in &list[..allow] {
+        s.note_addr_known(ph.addr_relay_id(&a.addr, a.port));
+    }
+    &list[..allow]
 }
 
 /// Core `ProcessMessage` ADDR/ADDRV2 on an addr-fetch session: the reply to
@@ -5175,11 +5195,8 @@ fn learn_addrfetch_reply(
     if let Some(ph) = s.peer_hub() {
         // Node time, as the bucket's start (`connected_at`) is.
         let now = s.clock_now();
-        let allow = s.take_addr_tokens(list.len(), now.saturating_mul(1000));
-        for a in &list[..allow] {
-            s.note_addr_known(ph.addr_relay_id(&a.addr, a.port));
-        }
-        if ph.learn_addrv2(s.net, &list[..allow], now) > 0 {
+        let rows = accept_addr_rows(s, &ph, list, now);
+        if ph.learn_addrv2(s.net, rows, now) > 0 {
             ph.note_addrfetch_rows(s.net);
             if n > 1 {
                 ph.note_addrfetch_reply();
@@ -5221,13 +5238,9 @@ pub fn on_addrv2(
     };
     // Node time, as the bucket's start (`connected_at`) is.
     let now = s.clock_now();
-    let allow = s.take_addr_tokens(n, now.saturating_mul(1000));
-    for a in &list[..allow] {
-        s.note_addr_known(ph.addr_relay_id(&a.addr, a.port));
-    }
     // One sanitized copy for the book and the relay, as Core
     // `ProcessAddrs` rewrites an insane time before `RelayAddress`.
-    let rows: Vec<bitcoin::p2p::address::AddrV2Message> = list[..allow]
+    let rows: Vec<bitcoin::p2p::address::AddrV2Message> = accept_addr_rows(s, &ph, list, now)
         .iter()
         .map(|a| {
             let mut a = a.clone();

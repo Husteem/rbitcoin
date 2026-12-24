@@ -1068,7 +1068,14 @@ async fn hostile_addr_relay(
             let row = [hostile_addr(port, addr_time)];
             // A bucket refills one address in ten seconds.
             peers.set_mock_now(next_day + 10 * u64::from(port - 100));
-            on_addrv2(&mut PeerFollowState::new(), Some(teller.as_ref()), &row).unwrap();
+            let mut follow_teller = PeerFollowState::new();
+            if port % 2 == 0 {
+                on_addrv2(&mut follow_teller, Some(teller.as_ref()), &row).unwrap();
+            } else {
+                let sock = SocketAddr::from(([9, 9, 9, 9], port));
+                let v1 = [(addr_time, Address::new(&sock, ServiceFlags::NETWORK))];
+                on_addr_list(&mut follow_teller, Some(teller.as_ref()), &v1).unwrap();
+            }
             on_addrv2(follow, Some(peer.as_ref()), &row).unwrap();
         }
         assert!(

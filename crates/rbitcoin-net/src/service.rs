@@ -1065,7 +1065,7 @@ pub async fn run_outbound_session(
             return Err(NetError::Encode("feeler requires ip:port target".into()));
         };
         let out = feeler_dial(addr, magic, local, &hub, &peers, &user_agent, &dialer).await;
-        peers.note_dial_result(crate::NetAddr::Ip(addr), out.as_ref().err());
+        peers.note_dial_result(crate::NetAddr::from_socket(addr), out.as_ref().err());
         return out;
     }
     let peer_net = peer.net_addr();
