@@ -4165,6 +4165,20 @@ impl ChainHub {
     /// invalid through the marked ancestor, so before `reconsiderblock hash`
     /// clears `ancestors`, mark the side branches that leave them elsewhere.
     fn mark_branches_beside(&self, hash: BlockHash, ancestors: &HashSet<BlockHash>) {
+        // The ancestors from `hash` down to the deepest marked one. A branch
+        // that leaves the others is not invalid.
+        let mut invalid = Vec::new();
+        let mut marked = 0;
+        let mut walk = hash;
+        while let Some(prev) = self.prev_of(&walk).filter(|prev| ancestors.contains(prev)) {
+            invalid.push(prev);
+            if self.invalidated.set.read().unwrap().contains(&prev) {
+                marked = invalid.len();
+            }
+            walk = prev;
+        }
+        invalid.truncate(marked);
+        let invalid: HashSet<BlockHash> = invalid.into_iter().collect();
         let mut tips: Vec<BlockHash> = self.fork_tips.read().unwrap().iter().collect();
         tips.extend(self.header_tips.read().unwrap().hashes());
         tips.extend(self.held_bodies.read().unwrap().keys());
@@ -4176,10 +4190,8 @@ impl ChainHub {
                 let Some(parent) = self.prev_of(&child) else {
                     break;
                 };
-                if parent != hash && ancestors.contains(&parent) {
-                    if self.header_ancestry_invalid(parent) {
-                        beside.push(child);
-                    }
+                if invalid.contains(&parent) {
+                    beside.push(child);
                     break;
                 }
                 if self.is_connected(&parent) {
