@@ -3673,12 +3673,18 @@ pub fn queue_operator_block_fetches(
     if hub.catch_up_owns_chain() {
         return Ok(());
     }
-    mark_operator_asks_in_flight(follow, session);
     let peers = session.peer_hub();
+    mark_operator_asks_in_flight(follow, session);
     while let Some(hash) = session.next_block_fetch() {
+        if !session.block_fetch_queued(&hash) {
+            continue;
+        }
         // A stale entry for an ask moved off this session is not "already
         // asked here": drop it so this ask goes out.
         release_moved_block_ask(follow, Some(session), hash);
+        if !session.block_fetch_queued(&hash) {
+            continue;
+        }
         // A seqsigwit restore reserved here asks for a body we have. The
         // check and the drop run under the reservation lock, so a restore
         // moved here meanwhile keeps its queued ask.
@@ -3697,6 +3703,7 @@ pub fn queue_operator_block_fetches(
             // so a `blocktxn` fallback cannot drop the operator's pick.
             follow.requested_blocks.mark_operator(hash);
             session.finish_block_fetch(&hash);
+            move_block_ask_off_other_sessions(session, hash);
             continue;
         }
         // Counted each pass: a release above can free room, and each send
@@ -3705,6 +3712,11 @@ pub fn queue_operator_block_fetches(
             break;
         }
         let _moving = peers.as_ref().map(|ph| ph.operator_fetch_guard());
+        // A newer request on another session took this queued ask off while
+        // this pass waited for the guard.
+        if !session.block_fetch_queued(&hash) {
+            continue;
+        }
         // Checked again under the guard: a seqsigwit restore that moved to
         // another session since the check above, which that session may
         // already have asked, leaves nothing to ask for here.
@@ -3731,14 +3743,22 @@ pub fn queue_operator_block_fetches(
         rbitcoin_log::info!("p2p: getblockfrompeer {hash} from peer={}", session.id);
         follow.requested_blocks.mark_operator(hash);
         session.finish_block_fetch(&hash);
-        for p in peers.iter().flat_map(|ph| ph.live_peers()) {
-            if p.id != session.id && p.block_download_owns(&hash) {
-                p.drop_block_request(&hash);
-                p.note_block_ask_moved(hash);
-            }
-        }
+        move_block_ask_off_other_sessions(session, hash);
     }
     Ok(())
+}
+
+/// An ask on another session's download window loses to this operator pick.
+fn move_block_ask_off_other_sessions(session: &crate::peers::LivePeer, hash: BlockHash) {
+    let Some(peers) = session.peer_hub() else {
+        return;
+    };
+    for p in peers.live_peers() {
+        if p.id != session.id && p.block_download_owns(&hash) {
+            p.drop_block_request(&hash);
+            p.note_block_ask_moved(hash);
+        }
+    }
 }
 
 /// The in-flight budget has room for asking `hash` in full. A compact
@@ -3753,10 +3773,17 @@ fn room_for_operator_ask(follow: &PeerFollowState, hash: &BlockHash) -> bool {
 /// skipped while the in-flight budget is full.
 fn mark_operator_asks_in_flight(follow: &mut PeerFollowState, session: &crate::peers::LivePeer) {
     for hash in session.queued_block_fetches() {
+        if !session.block_fetch_queued(&hash) {
+            continue;
+        }
         release_moved_block_ask(follow, Some(session), hash);
+        if !session.block_fetch_queued(&hash) {
+            continue;
+        }
         if follow.requested_blocks.contains(&hash) {
             follow.requested_blocks.mark_operator(hash);
             session.finish_block_fetch(&hash);
+            move_block_ask_off_other_sessions(session, hash);
         }
     }
 }

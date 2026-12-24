@@ -1691,10 +1691,12 @@ impl LivePeer {
 
     /// Requeue an ask this session still owns before catch-up took the
     /// chain. A hash another session moved off this session is dropped, not
-    /// reclaimed, and so is a hash another live session already has queued
-    /// or in flight: that ask is newer, and this old ask must not pull it
-    /// back after catch-up. The check and push are ordered with a takeover
-    /// by the shared call lock and this session's state lock.
+    /// reclaimed, and so is a hash another live session already has queued:
+    /// that ask is newer, and this old ask must not pull it back after
+    /// catch-up. A non-operator download on another session (a compact
+    /// partial or fallback) does not block the operator's requeue. The check
+    /// and push are ordered with a takeover by the shared call lock and this
+    /// session's state lock.
     pub fn requeue_block_fetch(&self, hash: BlockHash) -> bool {
         let Some(hub) = self.peer_hub() else {
             let mut state = self.block_fetch_state();
@@ -1707,7 +1709,7 @@ impl LivePeer {
         if hub
             .live_peers()
             .iter()
-            .any(|p| p.id != self.id && p.block_fetch_pending(&hash))
+            .any(|p| p.id != self.id && p.block_fetch_queued(&hash))
         {
             return false;
         }
@@ -5693,12 +5695,21 @@ impl PeerHub {
             return Err(FetchBlockError::QueueFull);
         }
         // A newer operator request supersedes older unsent asks on other
-        // sessions. An in-flight download keeps running until this session's
-        // `getdata` actually goes out, so a full budget or catch-up cannot
-        // leave the hash unfetched.
+        // sessions. If this session already has the hash in flight, the
+        // takeover is complete now; otherwise an in-flight download elsewhere
+        // keeps running until this session's `getdata` actually goes out, so
+        // a full budget or catch-up cannot leave the hash unfetched.
+        let target_in_flight = p.block_download_owns(&hash);
         for other in self.live_peers() {
-            if other.id != p.id && other.block_fetch_queued(&hash) {
+            if other.id == p.id {
+                continue;
+            }
+            if other.block_fetch_queued(&hash) {
                 other.finish_block_fetch(&hash);
+            }
+            if target_in_flight && other.block_fetch_pending(&hash) {
+                other.drop_block_request(&hash);
+                other.note_block_ask_moved(hash);
             }
         }
         Ok(())

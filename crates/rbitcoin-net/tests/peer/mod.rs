@@ -15811,6 +15811,83 @@ async fn catch_up_does_not_requeue_over_a_newer_peer_request() {
     let _ = std::fs::remove_dir_all(dir.path());
 }
 
+/// A non-operator compact fallback on another session does not stop the
+/// operator's ask from requeueing over catch-up.
+#[tokio::test]
+async fn catch_up_requeues_an_operator_ask_over_a_compact_fallback() {
+    let (dir, hub) =
+        rbitcoin_net::chain::tiny_regtest_hub_labeled("getblockfrompeer-catch-up-fallback");
+    hub.ensure_genesis().unwrap();
+    let hash = BlockHash::from_byte_array([0x9a; 32]);
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (a, a_tx, mut a_rx) = fetch_session(&peers, 18538);
+    let (c, c_tx, _c_rx) = fetch_session(&peers, 18539);
+    let mut a_follow = PeerFollowState::new();
+    let mut c_follow = PeerFollowState::new();
+    peers.fetch_block_from(a.id, hash).unwrap();
+    heartbeat_once(&hub, &a_tx, &mut a_follow, &a).await;
+    assert!(a_follow.requested_blocks.is_operator(&hash));
+    let _ = sent(&mut a_rx);
+
+    on_cmpct_need_getdata(&hub, &c_tx, &mut c_follow, Some(c.as_ref()), hash).unwrap();
+    assert!(c.block_download_owns(&hash));
+    assert!(c_follow.requested_blocks.is_fallback(&hash));
+
+    let lease = hub.begin_catch_up_dial();
+    hub.catch_up_takes_chain(&lease);
+    on_cmpct_need_getdata(&hub, &a_tx, &mut a_follow, Some(a.as_ref()), hash).unwrap();
+    assert_eq!(
+        a.queued_block_fetches(),
+        vec![hash],
+        "the operator's ask requeues despite C's non-operator fallback"
+    );
+    on_cmpct_need_getdata(&hub, &c_tx, &mut c_follow, Some(c.as_ref()), hash).unwrap();
+    assert!(c.queued_block_fetches().is_empty());
+    drop(lease);
+
+    heartbeat_once(&hub, &a_tx, &mut a_follow, &a).await;
+    assert!(a_follow.requested_blocks.is_operator(&hash));
+    assert!(a.block_download_owns(&hash));
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// Marking an already in-flight compact/header ask as the operator's pick
+/// takes the download window off the other session.
+#[tokio::test]
+async fn mark_only_operator_pick_takes_over_another_sessions_window() {
+    let (dir, hub) =
+        rbitcoin_net::chain::tiny_regtest_hub_labeled("getblockfrompeer-mark-takeover");
+    hub.ensure_genesis().unwrap();
+    let hash = BlockHash::from_byte_array([0x9b; 32]);
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (a, a_tx, _a_rx) = fetch_session(&peers, 18540);
+    let (b, b_tx, _b_rx) = fetch_session(&peers, 18541);
+    let mut a_follow = PeerFollowState::new();
+    let mut b_follow = PeerFollowState::new();
+    peers.fetch_block_from(a.id, hash).unwrap();
+    heartbeat_once(&hub, &a_tx, &mut a_follow, &a).await;
+    assert!(a.block_download_owns(&hash));
+
+    peers.fetch_block_from(b.id, hash).unwrap();
+    queue_block_getdata(
+        &hub,
+        &b_tx,
+        Some(b.as_ref()),
+        &mut b_follow.requested_blocks,
+        &[hash],
+        false,
+    )
+    .unwrap();
+    assert!(b.block_download_owns(&hash));
+    assert!(!b_follow.requested_blocks.is_operator(&hash));
+    heartbeat_once(&hub, &b_tx, &mut b_follow, &b).await;
+    assert!(b_follow.requested_blocks.is_operator(&hash));
+    assert!(b.block_download_owns(&hash));
+    assert!(!a.block_download_owns(&hash));
+    assert!(a.block_ask_moved(&hash));
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
 /// Concurrent requests for one hash serialize their takeovers, so one
 /// surviving queue remains instead of both cancelling each other.
 #[test]
