@@ -256,8 +256,8 @@ standing peer who announced the tx is asked without waiting out the minute.
 The node then announces the tx on its normal schedule, like any other, except to
 the peer who sent it back. An inbound peer still waits 30 seconds, counted from
 the end of the private broadcast. Until that broadcast ends, the tx stays in the
-mempool and is not INV'd, even if the one-shot failed. Confirmation can still
-arrive in a block.
+mempool and is not INV'd, even if the one-shot failed or the node restarts: a
+restart sends it in another round. Confirmation can still arrive in a block.
 
 A tx that has not come back is sent again in another round to two peers drawn at
 random, 2 to 3.5 minutes after the last round, up to 1,000 rounds.

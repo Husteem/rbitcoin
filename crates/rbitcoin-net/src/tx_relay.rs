@@ -356,9 +356,16 @@ pub fn is_stale(computed_at: Instant, now: Instant, dirty: bool, max_age: Durati
             .unwrap_or(true)
 }
 
+/// Local txs no peer has requested yet.
 #[doc(hidden)]
-pub fn load_unbroadcast_file(dir: &Path) -> HashSet<Txid> {
-    let Ok(bytes) = std::fs::read(dir.join("unbroadcast")) else {
+pub const UNBROADCAST_FILE: &str = "unbroadcast";
+/// Local txs whose private broadcast has not ended.
+const PRIVATE_BROADCAST_FILE: &str = "private_broadcast";
+
+/// The txids in `name` under the mempool directory. No file is an empty set.
+#[doc(hidden)]
+pub fn load_txid_file(dir: &Path, name: &str) -> HashSet<Txid> {
+    let Ok(bytes) = std::fs::read(dir.join(name)) else {
         return HashSet::new();
     };
     bytes
@@ -374,13 +381,17 @@ pub fn load_unbroadcast_file(dir: &Path) -> HashSet<Txid> {
 }
 
 #[doc(hidden)]
-pub fn persist_unbroadcast_file(dir: &Path, set: &HashSet<Txid>) {
+pub fn persist_txid_file(
+    dir: &Path,
+    name: &str,
+    set: &HashSet<Txid>,
+) -> Result<(), rbitcoin_store::StoreError> {
     let mut buf = Vec::with_capacity(set.len() * 32);
     for t in set {
         buf.extend_from_slice(&t.to_byte_array());
     }
     // Replaced whole: a crash keeps the previous set, never a truncated one.
-    let _ = rbitcoin_store::file::write_synced_tmp_rename(&dir.join("unbroadcast"), &buf);
+    rbitcoin_store::file::write_synced_tmp_rename(&dir.join(name), &buf)
 }
 
 /// Depths the refresh evaluates. Every other confirm target is
@@ -1462,8 +1473,8 @@ struct LocalOrigin {
 
 #[derive(Clone, Copy)]
 enum IsolatedTurn {
-    /// Marked under the admit write lock, not yet handed to the loop, or
-    /// isolated broadcast was off when its submit finished.
+    /// Marked under the admit write lock or reloaded at open, not yet handed
+    /// to the loop, or isolated broadcast was off when its submit finished.
     Held,
     /// Waiting for the isolated loop. The number is submit order.
     Waiting {
@@ -1823,6 +1834,8 @@ pub struct MempoolHub {
     /// Wakes local broadcasts when a [`Tentative`] admit settles.
     tentative_settled: tokio::sync::Notify,
     local_origin: Mutex<LocalOrigin>,
+    /// What [`PRIVATE_BROADCAST_FILE`] holds. Taken before `local_origin`.
+    private_saved: Mutex<HashSet<Txid>>,
     pub isolated_broadcast: AtomicBool,
     /// Wakes the isolated loop when a local tx is queued for it.
     isolated_wake: tokio::sync::Notify,
@@ -2564,11 +2577,16 @@ impl MempoolHub {
         }
         let (announce, _) = broadcast::channel(256);
         let (inv_flush, _) = broadcast::channel(16);
-        let unbroadcast = if persist {
-            load_unbroadcast_file(&dir_buf)
-        } else {
-            HashSet::new()
+        let load = |name| match persist {
+            true => load_txid_file(&dir_buf, name),
+            false => HashSet::new(),
         };
+        let unbroadcast = load(UNBROADCAST_FILE);
+        let private_saved = load(PRIVATE_BROADCAST_FILE);
+        let mut local_origin = LocalOrigin::default();
+        for txid in private_saved.iter().filter(|t| mp.graph.contains(t)) {
+            local_origin.mark(*txid);
+        }
         let hub = Self {
             dir: dir_buf,
             inner: RwLock::new(mp),
@@ -2649,7 +2667,8 @@ impl MempoolHub {
             tentative_waiters: AtomicUsize::new(0),
             next_tentative: AtomicU64::new(0),
             tentative_settled: tokio::sync::Notify::new(),
-            local_origin: Mutex::new(LocalOrigin::default()),
+            local_origin: Mutex::new(local_origin),
+            private_saved: Mutex::new(private_saved),
             isolated_broadcast: AtomicBool::new(false),
             isolated_wake: tokio::sync::Notify::new(),
             #[cfg(debug_assertions)]
@@ -2942,7 +2961,7 @@ impl MempoolHub {
             u.early.remove(txid);
         }
         if dropped {
-            persist_unbroadcast_file(&self.dir, &u.live);
+            let _ = persist_txid_file(&self.dir, UNBROADCAST_FILE, &u.live);
             #[cfg(debug_assertions)]
             self.meter_unbroadcast_drops.fetch_add(1, Ordering::Relaxed);
         }
@@ -4010,6 +4029,7 @@ impl MempoolHub {
     }
 
     pub fn flush(&self) -> Result<(), String> {
+        self.persist_private_broadcast();
         self.lock_write()
             .flush()
             .map_err(|e| format!("mempool flush: {e}"))
@@ -4018,6 +4038,7 @@ impl MempoolHub {
     /// Time-based sidecar persist (5 s), which fsyncs under the write lock.
     /// No-op when clean or too soon.
     pub fn persist_due(&self) -> Result<(), String> {
+        self.persist_private_broadcast();
         self.lock_write()
             .persist_due()
             .map_err(|e| format!("mempool persist: {e}"))
@@ -4438,6 +4459,32 @@ impl MempoolHub {
         }
     }
 
+    /// Bring [`PRIVATE_BROADCAST_FILE`] up to date, so a restart keeps a
+    /// local tx off standing peers until its private broadcast ends. An admit
+    /// calls this under the pool write lock that committed the tx, so no later
+    /// pool write reaches the disk before the list names it. A tx that ends or
+    /// leaves is dropped at the next [`Self::persist_due`]: until then a
+    /// restart only repeats its broadcast.
+    fn persist_private_broadcast(&self) {
+        if !self.isolated_broadcast() {
+            return;
+        }
+        let mut saved = self.private_saved.lock().unwrap();
+        let now: HashSet<Txid> = {
+            let origin = self.local_origin.lock().unwrap();
+            if origin.txs.len() == saved.len() && saved.iter().all(|t| origin.txs.contains_key(t)) {
+                return;
+            }
+            origin.txs.keys().copied().collect()
+        };
+        match persist_txid_file(&self.dir, PRIVATE_BROADCAST_FILE, &now) {
+            Ok(()) => *saved = now,
+            Err(e) => rbitcoin_log::warn!(
+                "private broadcast list not saved, a restart would announce these txs to peers: {e}"
+            ),
+        }
+    }
+
     /// Runs under the write lock that commits `result`. A tx a peer relayed
     /// erases the parked copy of the same wtxid, as Core's `MempoolAcceptedTx`
     /// on the peer path. A local admit is marked local. Neither it nor an
@@ -4465,7 +4512,10 @@ impl MempoolHub {
             return;
         };
         match origin {
-            TxOrigin::Local => self.local_origin.lock().unwrap().mark(r.txid),
+            TxOrigin::Local => {
+                self.local_origin.lock().unwrap().mark(r.txid);
+                self.persist_private_broadcast();
+            }
             TxOrigin::Relay(Some(_)) if remove_orphan => {
                 let wtxid = tx.compute_wtxid();
                 if !g.orphanage.is_in_flight(&wtxid) {
@@ -9587,7 +9637,7 @@ impl MempoolHub {
             return;
         }
         u.live.insert(txid);
-        persist_unbroadcast_file(&self.dir, &u.live);
+        let _ = persist_txid_file(&self.dir, UNBROADCAST_FILE, &u.live);
         drop(u);
         // A peer whose own relay flag is off may have read the accept-time
         // release before this note and skipped it. The note itself queues the
@@ -9770,8 +9820,20 @@ impl MempoolHub {
         f();
     }
 
+    /// Turning it on also queues every held local tx: the ones reloaded at
+    /// open have not finished their private broadcast.
     pub fn set_isolated_broadcast(&self, on: bool) {
         self.isolated_broadcast.store(on, Ordering::Relaxed);
+        if !on {
+            return;
+        }
+        let mut origin = self.local_origin.lock().unwrap();
+        let held: Vec<Txid> = origin.txs.keys().copied().collect();
+        for txid in &held {
+            origin.queue(txid);
+        }
+        drop(origin);
+        self.isolated_wake.notify_one();
     }
 
     /// One finished isolated-broadcast lap. The counter is the wait.
@@ -9823,7 +9885,7 @@ impl MempoolHub {
     pub fn mark_broadcast(&self, txid: &Txid) {
         let mut u = self.unbroadcast.lock().unwrap();
         if u.live.remove(txid) {
-            persist_unbroadcast_file(&self.dir, &u.live);
+            let _ = persist_txid_file(&self.dir, UNBROADCAST_FILE, &u.live);
             return;
         }
         u.early.insert(*txid);
