@@ -2660,7 +2660,7 @@ fn fee_look_copies_one_output() {
 
 /// The peer 1p1c path commits both members before the trim. When the
 /// trim drops them, the conflict the parent replaced comes back and the
-/// sending peer's orphan announcement is dropped.
+/// child stays parked.
 #[test]
 fn failed_1p1c_trim_restores_the_conflict() {
     let (_store, q, cbs) = pad_cbs(1);
@@ -2702,7 +2702,24 @@ fn failed_1p1c_trim_restores_the_conflict() {
         hub.contains(&victim_id),
         "the conflict the parent replaced must be restored"
     );
-    assert_eq!(hub.orphan_count(), 0);
+    assert_eq!(
+        hub.orphan_count(),
+        1,
+        "another parent can still pair with it"
+    );
+
+    // A smaller child that pays more brings the parent back before a block.
+    let better = spend_vout(
+        OutPoint::new(parent_id, 0),
+        parent.output[0].value.to_sat() - 1_000_000,
+    );
+    assert!(matches!(
+        peer_tx(&hub, &better, 7),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    peer_tx(&hub, &parent, 7).expect("the better pair stays");
+    assert!(hub.contains(&parent_id) && hub.contains(&better.compute_txid()));
+    assert!(!hub.contains(&victim_id));
 }
 
 /// Failed restore drops stale trust marks; weight-budget trim and slot-table
@@ -5119,14 +5136,10 @@ fn assert_anchor_rolling_floor_and_block_reset(q: &Arc<Query>, cbs: &[Txid]) {
     ));
     assert!(peer_tx(&hub2, &p4, 7).is_err());
     assert!(hub2.try_reconsiderable_reject(&package_hash(&p4, &c4)));
-    assert!(hub2.try_reconsiderable_reject(&c4.compute_wtxid()));
-    assert_eq!(
-        hub2.orphan_count(),
-        0,
-        "single-announcer low-fee child evicted"
-    );
-    // Re-prioritising child with a net positive delta re-parks it, yet the pair
-    // still stays blocked until the next block clears the cached package hash.
+    assert!(!hub2.try_reconsiderable_reject(&c4.compute_wtxid()));
+    assert_eq!(hub2.orphan_count(), 1, "the pair failed, not the child");
+    // A net positive delta for the child does not help: the pair stays blocked
+    // until the next block clears the cached package hash.
     hub2.prioritise_tx(c4.compute_txid(), 60_000);
     assert!(matches!(
         peer_tx(&hub2, &c4, 7),
@@ -9997,7 +10010,9 @@ fn reconsiderable_1p1c_modified_fees_prioritise_bypass_and_floor_decay() {
     peer_tx(&hub, &p_dec, 7).expect("decayed floor admits dust-free parent alone");
     assert!(hub.contains(&p_dec.compute_txid()));
     assert!(!hub.contains(&c_dec.compute_txid()));
-    assert_eq!(hub.orphan_count(), 0);
+    let g = hub.lock_read();
+    assert!(!g.orphanage.contains_wtxid(&c_dec.compute_wtxid()));
+    assert!(g.orphanage.contains_wtxid(&c_neg.compute_wtxid()));
 }
 
 /// Reconsiderable rejects suppress `inv` re-downloads while still allowing
@@ -10087,7 +10102,7 @@ fn assert_resent_reconsiderable_parent_rules(
     cb: Txid,
 ) {
     // 3. Resent reconsiderable parent with another witness while txid is already
-    //    pooled marks the bad witness hard-rejected and erases peer's pooled orphans.
+    //    pooled erases the peer's pooled orphans. The witness is not a reject.
     let live_p = spend_true(cb, 10_000, op_true_script());
     let mut alt_p = live_p.clone();
     alt_p.input[0].witness = Witness::from_slice(&[vec![0x01]]);
@@ -10110,7 +10125,10 @@ fn assert_resent_reconsiderable_parent_rules(
         peer_tx(mp, &alt_p, peer_id),
         Err(AcceptError::Policy("txn-same-nonwitness-data-in-mempool"))
     ));
-    assert!(mp.try_recent_reject(&alt_p.compute_wtxid()));
+    assert!(
+        !mp.try_recent_reject(&alt_p.compute_wtxid()),
+        "known, not bad"
+    );
     assert_eq!(mp.orphan_count(), 0);
 
     // Exact resend of pooled reconsiderable parent answers Duplicate and keeps parked orphan.
@@ -10339,8 +10357,8 @@ fn assert_segwit_and_nonsegwit_reject_rules(
 }
 
 /// Anti-censorship fee-pair eviction and 1p1c failure matrix:
-/// - Multi-announcer fee failure drops ONLY the sending peer's announcement and
-///   keeps the honest co-announcer's orphan (and does NOT mark child reconsiderable).
+/// - A fee failure caches only the pair. The child stays parked for every
+///   announcer and is NOT marked reconsiderable.
 /// - Child script failure and out-of-range parent vout return the parent's own fee
 ///   error (ban score 0), cache package hash, drop the bad child, and retry the next
 ///   candidate from the same peer.
@@ -10352,8 +10370,8 @@ fn reconsiderable_1p1c_anti_censorship_and_failure_matrix() {
 
     // 1. Anti-censorship: peer 8 parks honest child; attacker peer 7 co-announces
     //    the child and sends an oversized stuffed-witness version of the parent so
-    //    the pair fails fee. Only peer 7's announcement is dropped; child stays
-    //    parked for peer 8 and is NOT marked reconsiderable, so peer 8 succeeds.
+    //    the pair fails fee. The child stays parked for both and is NOT marked
+    //    reconsiderable, so peer 8 succeeds.
     let (honest_p, honest_c) = cpfp_pair(cbs[0], 0, 200, false);
     let mut stuffed_p = honest_p.clone();
     stuffed_p.input[0].witness = Witness::from_slice(&[vec![0x51; 20_000]]);
@@ -10382,7 +10400,7 @@ fn reconsiderable_1p1c_anti_censorship_and_failure_matrix() {
         .lock_read()
         .orphanage
         .has_announcer_for(&honest_c.compute_wtxid(), 8));
-    assert!(!hub
+    assert!(hub
         .lock_read()
         .orphanage
         .has_announcer_for(&honest_c.compute_wtxid(), 7));
@@ -10394,6 +10412,74 @@ fn reconsiderable_1p1c_anti_censorship_and_failure_matrix() {
     assert_1p1c_child_and_parent_failure_matrix(&hub, cbs[1], cbs[2]);
     assert_1p1c_cluster_anti_censorship(&hub, cbs[3]);
     assert_1p1c_cap_and_missing_prevout_matrix(&hub, cbs[4], cbs[5], cbs[6], cbs[7]);
+}
+
+/// Two ways a peer could keep an honest 1p1c pair out until the next block
+/// (Core #36506). It relays the pair's child with a padded copy of the parent,
+/// or sends a parent we already have without its witness.
+#[test]
+fn a_bad_copy_of_the_parent_does_not_block_the_honest_pair() {
+    use bitcoin::hashes::Hash;
+    use rbitcoin_net::peer::on_inv_wtxid;
+    let RelayNode {
+        _store,
+        _mp_dir,
+        hub,
+        mp,
+        peer,
+        _peers,
+        cbs,
+    } = relay_node_with_peer();
+    let attacker = peer.id + 1;
+
+    // The attacker is first, so no one else has announced the child yet.
+    let (parent, child) = cpfp_pair(cbs[0], 0, 200, false);
+    let mut padded = parent.clone();
+    padded.input[0].witness = Witness::from_slice(&[vec![0x51; 20_000]]);
+    assert!(matches!(
+        peer_tx(&mp, &child, attacker),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    let err = peer_tx(&mp, &padded, attacker).expect_err("the padded pair is too cheap");
+    assert!(
+        matches!(err, AcceptError::Policy("min relay fee")),
+        "{err:?}"
+    );
+    // The honest peer's announcement of the child counts, and its parent
+    // finds the child.
+    let mut capped = false;
+    let ask = on_inv_wtxid(&hub, Some(&peer), true, &child.compute_wtxid(), &mut capped);
+    if ask.is_some() {
+        let _ = peer_tx(&mp, &child, peer.id);
+    }
+    peer_tx(&mp, &parent, peer.id).expect("the honest pair enters");
+    assert!(mp.contains(&parent.compute_txid()) && mp.contains(&child.compute_txid()));
+
+    // The stripped copy's wtxid is the txid. It is a known tx, not a bad one.
+    let p2wsh = ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::hash(op_true_script().as_bytes()));
+    let fund = spend_true(cbs[1], 10_000, p2wsh);
+    mp.admit(&fund).expect("p2wsh fund");
+    let value = fund.output[0].value.to_sat() - 10_000;
+    let mut known = v2_spend(
+        &[OutPoint::new(fund.compute_txid(), 0)],
+        vec![pay_true(value)],
+    );
+    let stripped = known.clone();
+    known.input[0].witness = Witness::from_slice(&[op_true_script().into_bytes()]);
+    peer_tx(&mp, &known, peer.id).expect("parent with its witness");
+    assert!(matches!(
+        peer_tx(&mp, &stripped, attacker),
+        Err(AcceptError::Policy("txn-same-nonwitness-data-in-mempool"))
+    ));
+    mp.set_expiry_hours(1);
+    mp.note_mock_now(mp.relay_now_secs() + 3_605);
+    assert!(mp.expire_stale() > 0 && !mp.contains(&known.compute_txid()));
+    let spender = spend_vout(OutPoint::new(known.compute_txid(), 0), value - 10_000);
+    let parked = peer_tx(&mp, &spender, peer.id);
+    assert!(
+        matches!(parked, Err(AcceptError::Orphaned { fresh: true, .. })),
+        "{parked:?}"
+    );
 }
 
 fn assert_1p1c_child_and_parent_failure_matrix(
@@ -10542,7 +10628,7 @@ fn assert_1p1c_cluster_anti_censorship(hub: &Arc<MempoolHub>, cb_cluster: Txid) 
             .has_announcer_for(&big_c.compute_wtxid(), 8),
         "honest co-announcer must stay parked after ClusterTooLarge"
     );
-    assert!(!hub
+    assert!(hub
         .lock_read()
         .orphanage
         .has_announcer_for(&big_c.compute_wtxid(), 7));
