@@ -244,8 +244,10 @@ pub enum ConfirmWriteMsg {
         hash: [u8; 32],
         reply: std::sync::mpsc::Sender<Result<(), rbitcoin_store::StoreError>>,
     },
+    /// `Query::unpin_seqsigwit_pin`: `expect` is the block the caller named.
     Unpin {
         height: u32,
+        expect: Option<[u8; 32]>,
         reply: std::sync::mpsc::Sender<Result<bool, rbitcoin_store::StoreError>>,
     },
     /// `getblockfrompeer` restore of a pruned height from a fetched body:

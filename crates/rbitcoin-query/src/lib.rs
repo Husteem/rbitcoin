@@ -2362,13 +2362,29 @@ impl Query {
         Ok(height >= next)
     }
 
+    /// [`Self::unpin_seqsigwit_pin`] for whatever block `height` is pinned to.
+    #[doc(hidden)]
+    pub fn unpin_seqsigwit_height(&self, height: u32) -> Result<bool, QueryError> {
+        self.unpin_seqsigwit_pin(height, None)
+    }
+
     /// Sidecar first. A below-window file is deleted after that write. A
     /// failed delete puts the pin back. This holds the pin map until both
     /// finish, so another thread cannot observe the pin after the file is
     /// gone.
+    ///
+    /// `expect` is the block the caller named. When `height` is pinned to
+    /// another block by the time this runs (a reorg replaced the pin, and
+    /// `getblockfrompeer` pinned the new block), nothing is removed and the
+    /// answer is `false`.
     #[doc(hidden)]
-    pub fn unpin_seqsigwit_height(&self, height: u32) -> Result<bool, QueryError> {
-        if !self.seqsigwit_pin_contains(height) {
+    pub fn unpin_seqsigwit_pin(
+        &self,
+        height: u32,
+        expect: Option<[u8; 32]>,
+    ) -> Result<bool, QueryError> {
+        let pinned = self.pins_lock().hash_of(height);
+        if pinned.is_none() || expect.is_some_and(|e| pinned != Some(e)) {
             return Ok(false);
         }
         if self.unpin_strands_tweak_index(height)? {
@@ -2380,6 +2396,9 @@ impl Query {
         let Some(hash) = pins.hash_of(height) else {
             return Ok(false);
         };
+        if expect.is_some_and(|e| e != hash) {
+            return Ok(false);
+        }
         let mut next = pins.clone();
         next.remove(height);
         self.write_seqsigwit_pins(&next)?;
@@ -2437,15 +2456,21 @@ impl Query {
 
     /// IBD sends this on the confirm-write channel. With no channel the
     /// caller is not on that thread, so this does not unpin. Tip mode runs
-    /// [`Self::unpin_seqsigwit_height`] on the tip-accept thread.
+    /// [`Self::unpin_seqsigwit_pin`] on the tip-accept thread. `expect` is as
+    /// there: the hash travels with the height, so the writer checks it.
     #[doc(hidden)]
-    pub fn request_seqsigwit_unpin(&self, height: u32) -> Result<bool, QueryError> {
+    pub fn request_seqsigwit_unpin(
+        &self,
+        height: u32,
+        expect: Option<[u8; 32]>,
+    ) -> Result<bool, QueryError> {
         let Some(tx) = self.confirm_write_sender() else {
             return Err(StoreError::Cancelled("confirm write stopped"));
         };
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         tx.send(crate::ConfirmWriteMsg::Unpin {
             height,
+            expect,
             reply: reply_tx,
         })
         .map_err(|_| StoreError::Cancelled("confirm write stopped"))?;

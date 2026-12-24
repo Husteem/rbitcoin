@@ -14867,6 +14867,18 @@ async fn operator_block_fetch_restores_and_pins_a_pruned_height() {
         "no reservation, no pin"
     );
 
+    // Reserved on this peer, but never asked of it: the body is only a
+    // duplicate, so a peer cannot run restores by sending a body unasked.
+    hub.admit_seqsigwit_restore(h1, 1, peer.id, pending, || Ok::<(), ()>(()))
+        .unwrap();
+    on_block(&hub, &out_tx, &mut follow, Some(peer.as_ref()), b1)
+        .await
+        .unwrap();
+    assert!(
+        !hub.query.seqsigwit_pin_contains(1),
+        "a body this session was not asked for is not a restore"
+    );
+
     let admit = hub
         .admit_seqsigwit_restore(h1, 1, peer.id, pending, || {
             peers.fetch_block_from(peer.id, h1)
@@ -14939,7 +14951,8 @@ async fn operator_block_fetch_restores_and_pins_a_pruned_height() {
 
 /// Restore admission is one step under the reservation lock. The same peer
 /// with its ask pending queues nothing; a failed admission leaves the
-/// previous reservation; another peer takes it over. At the cap a new hash
+/// previous reservation; another peer takes it over; a pinned restore
+/// clears the reservation whichever peer holds it. At the cap a new hash
 /// drops only reservations whose ask has ended, and is refused otherwise.
 #[test]
 fn seqsigwit_restore_admission_keeps_other_reservations() {
@@ -14971,11 +14984,15 @@ fn seqsigwit_restore_admission_keeps_other_reservations() {
     );
     assert_eq!(hub.seqsigwit_restore_reserved(&h(0)), Some((5, 2)));
     assert_eq!(hub.seqsigwit_restore_for(&h(0), 1), None);
-    hub.finish_seqsigwit_restore(&h(0), 1);
+    hub.finish_seqsigwit_restore(&h(0));
     assert_eq!(
         hub.seqsigwit_restore_reserved(&h(0)),
-        Some((5, 2)),
-        "only the owner's restore finishes it"
+        None,
+        "a pinned restore clears the reservation, whichever peer holds it"
+    );
+    assert_eq!(
+        hub.admit_seqsigwit_restore(h(0), 5, 2, live, ok),
+        Ok(Admit::Queued)
     );
 
     let cap = rbitcoin_net::chain::ChainHub::MAX_SEQSIGWIT_RESTORES as u32;
@@ -14997,6 +15014,82 @@ fn seqsigwit_restore_admission_keeps_other_reservations() {
     );
     assert_eq!(hub.seqsigwit_restore_reserved(&ended), None);
     assert_eq!(hub.seqsigwit_restore_reserved(&h(0)), Some((5, 2)));
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// A `getblockfrompeer` ask is the operator's pick, on the header path or
+/// not: header-path cleanup that drops off-path asks leaves it.
+#[tokio::test]
+async fn operator_block_fetch_survives_off_path_ask_cleanup() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("getblockfrompeer-off-path");
+    hub.ensure_genesis().unwrap();
+    let picked = BlockHash::from_byte_array([0x81; 32]);
+    let automatic = BlockHash::from_byte_array([0x82; 32]);
+    let on_path = BlockHash::from_byte_array([0x83; 32]);
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (peer, out_tx, mut out_rx) = fetch_session(&peers, 18488);
+    let mut follow = PeerFollowState::new();
+
+    peers.fetch_block_from(peer.id, picked).unwrap();
+    queue_operator_block_fetches(&hub, &out_tx, &mut follow, &peer).unwrap();
+    assert!(asked_witness(&sent(&mut out_rx), picked));
+    assert!(follow.requested_blocks.is_operator(&picked));
+    follow.requested_blocks.ask(&hub, automatic);
+    assert!(!follow.requested_blocks.is_operator(&automatic));
+
+    release_asks_off_path(&mut follow.requested_blocks, &[on_path]);
+    assert!(
+        follow.requested_blocks.contains(&picked),
+        "the operator's ask stays"
+    );
+    assert!(
+        !follow.requested_blocks.contains(&automatic),
+        "a header-path ask off the path goes"
+    );
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// A peer that answers a `getblockfrompeer` ask with `notfound` settles it:
+/// the hash leaves this session's blocks in flight and download window, and
+/// asking again sends a new `getdata` at once. A `notfound` for a header-path
+/// ask changes nothing, as in Core.
+#[tokio::test]
+async fn operator_block_fetch_settles_on_notfound() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("getblockfrompeer-notfound");
+    hub.ensure_genesis().unwrap();
+    let picked = BlockHash::from_byte_array([0x84; 32]);
+    let automatic = BlockHash::from_byte_array([0x85; 32]);
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (peer, out_tx, mut out_rx) = fetch_session(&peers, 18489);
+    let mut follow = PeerFollowState::new();
+
+    peers.fetch_block_from(peer.id, picked).unwrap();
+    queue_operator_block_fetches(&hub, &out_tx, &mut follow, &peer).unwrap();
+    assert!(asked_witness(&sent(&mut out_rx), picked));
+    follow.requested_blocks.ask(&hub, automatic);
+    peer.note_blocks_requested(&[automatic]);
+
+    settle_operator_block_notfound(
+        &mut follow,
+        Some(peer.as_ref()),
+        &[
+            Inventory::WitnessBlock(picked),
+            Inventory::WitnessBlock(automatic),
+        ],
+    );
+    assert!(!follow.block_in_flight(&picked));
+    assert!(!peer.block_download_owns(&picked));
+    assert!(
+        follow.block_in_flight(&automatic) && peer.block_download_owns(&automatic),
+        "a header-path ask is left to the download timeout"
+    );
+
+    peers.fetch_block_from(peer.id, picked).unwrap();
+    queue_operator_block_fetches(&hub, &out_tx, &mut follow, &peer).unwrap();
+    assert!(
+        asked_witness(&sent(&mut out_rx), picked),
+        "asking again sends a new getdata"
+    );
     let _ = std::fs::remove_dir_all(dir.path());
 }
 

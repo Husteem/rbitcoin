@@ -813,7 +813,7 @@ fn seqsigwit_pin_request_uses_the_confirm_write_channel() {
     assert_eq!(q.seqsigwit_pin_count(), 0);
     q.publish_seqsigwit_pin(0, hash).unwrap();
     assert_eq!(q.seqsigwit_pin_count(), 1);
-    assert!(matches!(q.request_seqsigwit_unpin(0).unwrap_err(), StoreError::Cancelled(_)));
+    assert!(matches!(q.request_seqsigwit_unpin(0, None).unwrap_err(), StoreError::Cancelled(_)));
     assert_eq!(q.seqsigwit_pin_count(), 1);
     assert!(q.unpin_seqsigwit_height(0).unwrap());
     assert_eq!(q.seqsigwit_pin_count(), 0);
@@ -834,15 +834,20 @@ fn seqsigwit_pin_request_uses_the_confirm_write_channel() {
     });
     assert_eq!(q.seqsigwit_pin_count(), 1);
     std::thread::scope(|scope| {
-        let worker = scope.spawn(|| q.request_seqsigwit_unpin(0).unwrap());
+        let worker = scope.spawn(|| q.request_seqsigwit_unpin(0, Some(hash)).unwrap());
         let msg = rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("unpin is a confirm-write item");
-        let rbitcoin_query::ConfirmWriteMsg::Unpin { height, reply } = msg else {
+        let rbitcoin_query::ConfirmWriteMsg::Unpin {
+            height,
+            expect,
+            reply,
+        } = msg
+        else {
             panic!("unpin request arrived as another confirm-write item");
         };
-        assert_eq!(height, 0);
-        reply.send(q.unpin_seqsigwit_height(height)).unwrap();
+        assert_eq!((height, expect), (0, Some(hash)), "the hash travels with the unpin");
+        reply.send(q.unpin_seqsigwit_pin(height, expect)).unwrap();
         assert!(worker.join().unwrap());
     });
     assert_eq!(q.seqsigwit_pin_count(), 0);
@@ -1252,6 +1257,23 @@ fn seqsigwit_restore_keeps_the_witness_and_lets_an_unpin_reach_the_seal() {
     assert!(q.unpin_seqsigwit_height(1).unwrap());
     assert!(!keep.exists());
     q.flush_tip(None).unwrap();
+}
+
+/// An unpin that names a block removes only that block's pin. When the
+/// height is pinned to another block by the time the writer runs it, the
+/// pin stays and the answer is `false`.
+#[test]
+fn seqsigwit_unpin_by_hash_leaves_another_blocks_pin() {
+    let (_dir, q) = temp_query("pin-unpin-by-hash");
+    q.set_prune_seqsigwit(true).unwrap();
+    let blocks = connect_wire_range(&q, 3, None);
+    let hash = blocks[2].block_hash().to_byte_array();
+    q.publish_seqsigwit_pin(2, hash).unwrap();
+
+    assert!(!q.unpin_seqsigwit_pin(2, Some([0x33; 32])).unwrap());
+    assert!(q.seqsigwit_pin_contains(2), "another block's pin stays");
+    assert!(q.unpin_seqsigwit_pin(2, Some(hash)).unwrap());
+    assert!(!q.seqsigwit_pin_contains(2));
 }
 
 /// Txids, the merkle root and stored outputs do not cover witness bytes. A

@@ -3137,7 +3137,7 @@ fn confirm_writer_seals_the_tip_when_batches_stop() {
         let sealed = std::thread::scope(|s| {
             s.spawn(|| {
                 while !done.load(Ordering::Relaxed) {
-                    let _ = hub.query.request_seqsigwit_unpin(u32::MAX);
+                    let _ = hub.query.request_seqsigwit_unpin(u32::MAX, None);
                     std::thread::sleep(Duration::from_millis(20));
                 }
             });

@@ -1573,13 +1573,12 @@ impl ChainHub {
             .map(|(h, _)| *h)
     }
 
-    /// `peer`'s restore of `hash` is pinned: drop its reservation, and
-    /// only its own.
-    pub fn finish_seqsigwit_restore(&self, hash: &BlockHash, peer: u64) {
-        let mut g = self.seqsigwit_restores();
-        if g.get(hash).is_some_and(|(_, owner)| *owner == peer) {
-            g.remove(hash);
-        }
+    /// The restore of `hash` is pinned: drop its reservation, whichever peer
+    /// holds it now. A restore moved to another peer while this one was
+    /// being written has nothing left to do; left reserved, its body could
+    /// pin the height again after an `unpinseqsigwit`.
+    pub fn finish_seqsigwit_restore(&self, hash: &BlockHash) {
+        self.seqsigwit_restores().remove(hash);
     }
 
     pub fn already_have_or_asked_block(&self, hash: &BlockHash) -> bool {

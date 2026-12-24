@@ -2284,8 +2284,12 @@ pub fn drain_script_ok_write_queue(
                 let _ = reply.send(query.publish_seqsigwit_pin(height, hash));
                 continue;
             }
-            Ok(rbitcoin_query::ConfirmWriteMsg::Unpin { height, reply }) => {
-                let _ = reply.send(query.unpin_seqsigwit_height(height));
+            Ok(rbitcoin_query::ConfirmWriteMsg::Unpin {
+                height,
+                expect,
+                reply,
+            }) => {
+                let _ = reply.send(query.unpin_seqsigwit_pin(height, expect));
                 continue;
             }
             Ok(rbitcoin_query::ConfirmWriteMsg::Restore {
@@ -2603,8 +2607,12 @@ pub fn spawn_confirm_engine(
                             seal_owed();
                             continue;
                         }
-                        Ok(rbitcoin_query::ConfirmWriteMsg::Unpin { height, reply }) => {
-                            let _ = reply.send(hub_wb.query.unpin_seqsigwit_height(height));
+                        Ok(rbitcoin_query::ConfirmWriteMsg::Unpin {
+                            height,
+                            expect,
+                            reply,
+                        }) => {
+                            let _ = reply.send(hub_wb.query.unpin_seqsigwit_pin(height, expect));
                             seal_owed();
                             continue;
                         }

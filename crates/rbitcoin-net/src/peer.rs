@@ -876,6 +876,8 @@ pub fn stash_pending_block(
 pub struct RequestedBlocks {
     hashes: HashSet<BlockHash>,
     asks: HashMap<BlockHash, BlockAsk>,
+    /// Asked by `getblockfrompeer` ([`queue_operator_block_fetches`]).
+    operator: HashSet<BlockHash>,
 }
 
 impl RequestedBlocks {
@@ -927,7 +929,22 @@ impl RequestedBlocks {
     /// it releases the body to other sessions.
     pub fn remove(&mut self, hash: &BlockHash) -> Option<BlockAsk> {
         self.hashes.remove(hash);
+        self.operator.remove(hash);
         self.asks.remove(hash)
+    }
+
+    /// `hash` was asked by `getblockfrompeer`. Header-path cleanup leaves
+    /// it: the operator picked this body, on the header path or not. Its
+    /// reply, a move to another session, a timeout, a `notfound`, or the
+    /// session's end settle it.
+    pub fn mark_operator(&mut self, hash: BlockHash) {
+        if self.hashes.contains(&hash) {
+            self.operator.insert(hash);
+        }
+    }
+
+    pub fn is_operator(&self, hash: &BlockHash) -> bool {
+        self.operator.contains(hash)
     }
 
     /// Release the hub ask while the getdata stays in flight on this
@@ -3608,6 +3625,7 @@ pub fn queue_operator_block_fetches(
             break;
         }
         rbitcoin_log::info!("p2p: getblockfrompeer {hash} from peer={}", session.id);
+        follow.requested_blocks.mark_operator(hash);
         session.finish_block_fetch(&hash);
         for p in peers.iter().flat_map(|ph| ph.live_peers()) {
             if p.id != session.id && p.block_download_owns(&hash) {
@@ -4819,7 +4837,10 @@ pub fn handle_peer_inventory_msg(
                 "inventory messages are not on the sync inventory path",
             ));
         }
-        NetworkMessage::NotFound(items) => on_notfound(hub, session, items),
+        NetworkMessage::NotFound(items) => {
+            settle_operator_block_notfound(follow, session, items);
+            on_notfound(hub, session, items);
+        }
         NetworkMessage::FilterLoad(_)
         | NetworkMessage::FilterAdd(_)
         | NetworkMessage::FilterClear => on_bloom_forbidden(follow, session)?,
@@ -6548,6 +6569,31 @@ pub fn on_notfound(hub: &ChainHub, session: Option<&crate::peers::LivePeer>, ite
     mp.note_tx_not_found(s.id, hashes);
 }
 
+/// The peer has no body for a `getblockfrompeer` ask: settle that ask on
+/// this session, so the call can be repeated (here or on another peer) at
+/// once instead of waiting out the download timeout. Only operator asks:
+/// for other block asks a `notfound` changes nothing, as in Core.
+#[doc(hidden)]
+pub fn settle_operator_block_notfound(
+    follow: &mut PeerFollowState,
+    session: Option<&crate::peers::LivePeer>,
+    items: &[Inventory],
+) {
+    for item in items {
+        let (Inventory::Block(h) | Inventory::WitnessBlock(h) | Inventory::CompactBlock(h)) = item
+        else {
+            continue;
+        };
+        if !follow.requested_blocks.is_operator(h) {
+            continue;
+        }
+        drop(follow.requested_blocks.remove(h));
+        if let Some(s) = session {
+            s.drop_block_request(h);
+        }
+    }
+}
+
 #[doc(hidden)]
 pub fn on_inv_txid(
     hub: &ChainHub,
@@ -7617,9 +7663,7 @@ fn apply_headers(
         s.request_disconnect();
         return Ok(());
     }
-    for hash in &apply.drop_asks {
-        follow.requested_blocks.remove(hash);
-    }
+    drop_header_path_asks(&mut follow.requested_blocks, &apply.drop_asks);
     // The batch is already persisted. A spent send budget does not claim
     // bodies or queue another locator. The 120s poll can ask again.
     if session.is_some_and(|s| s.send_over_budget()) {
@@ -7865,19 +7909,21 @@ pub async fn on_block(
     // return. A duplicate must not take the process-wide tip-accept lane.
     if hub.already_have(hash) {
         drop_pending_cmpct(follow, session, hash);
+        let operator_ask = follow.requested_blocks.is_operator(&hash);
         let ask = follow.requested_blocks.remove(&hash);
         hub.drop_held(hash);
-        // A `getblockfrompeer` restore of a pruned height, from the peer it
-        // was asked of. The body is not accepted or connected again: only
-        // its witness is kept. The reservation goes once the pin is
-        // published; a failed restore keeps it for another ask. The body
-        // leaves the download window now, not at a later heartbeat, so that
-        // ask can go out at once.
-        if let Some(s) = session {
+        // A `getblockfrompeer` restore of a pruned height: a body this
+        // session asked for, from the peer the restore is reserved on. A copy
+        // nobody asked this session for is only a duplicate, so one ask is
+        // one restore. The body is not accepted or connected again: only its
+        // witness is kept. A failed restore keeps the reservation for
+        // another ask. The body leaves the download window now, not at a
+        // later heartbeat, so that ask can go out at once.
+        if let Some(s) = session.filter(|_| operator_ask) {
             if let Some(height) = hub.seqsigwit_restore_for(&hash, s.id) {
                 s.drop_block_request(&hash);
                 if restore_seqsigwit_from_peer(hub, height, block, s).await {
-                    hub.finish_seqsigwit_restore(&hash, s.id);
+                    hub.finish_seqsigwit_restore(&hash);
                 }
             }
         }
@@ -10527,9 +10573,22 @@ fn asks_off_path(requested: &HashSet<BlockHash>, path: &[BlockHash]) -> Vec<Bloc
 }
 
 #[doc(hidden)]
+/// The asks a header batch moved off the connecting path. A
+/// `getblockfrompeer` ask stays ([`RequestedBlocks::mark_operator`]).
+fn drop_header_path_asks(requested: &mut RequestedBlocks, drop: &[BlockHash]) {
+    for hash in drop {
+        if !requested.is_operator(hash) {
+            requested.remove(hash);
+        }
+    }
+}
+
+/// `getblockfrompeer` asks stay ([`RequestedBlocks::mark_operator`]).
 pub fn release_asks_off_path(requested: &mut RequestedBlocks, path: &[BlockHash]) {
     for h in asks_off_path(requested.hashes(), path) {
-        requested.remove(&h);
+        if !requested.is_operator(&h) {
+            requested.remove(&h);
+        }
     }
 }
 
@@ -10539,7 +10598,8 @@ pub fn release_asks_off_path(requested: &mut RequestedBlocks, path: &[BlockHash]
 /// message, is a parked, unconnected header that reaches a header we have,
 /// every ask that cannot be on such a path goes too: one parked under an
 /// unknown parent, or neither parked nor stored. A stored header this session
-/// did not park may be on the path, so it stays.
+/// did not park may be on the path, so it stays. A `getblockfrompeer` ask
+/// stays as well ([`RequestedBlocks::mark_operator`]).
 fn release_asks_on_stored_cmpct(
     hub: &ChainHub,
     follow: &mut PeerFollowState,
@@ -10560,6 +10620,7 @@ fn release_asks_on_stored_cmpct(
     let gone: Vec<BlockHash> = requested
         .iter()
         .copied()
+        .filter(|h| !follow.requested_blocks.is_operator(h))
         .filter(|h| hub.has_block(h) || (connects && off_path(h)))
         .collect();
     for h in gone {
