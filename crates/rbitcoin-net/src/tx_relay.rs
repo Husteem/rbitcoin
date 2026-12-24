@@ -9266,8 +9266,9 @@ impl MempoolHub {
         self.trim_over_budget();
         let live: Vec<Txid> = txs.iter().map(|tx| tx.compute_txid()).collect();
         self.kick_isolated_if_live(&live);
-        let package_kept =
-            rest.len() >= 2 && rest.iter().all(|tx| self.try_contains(&tx.compute_txid()));
+        // `try_contains` alone answers false while another thread has the pool.
+        let kept = |txid: &Txid| self.contains(txid) || self.try_contains(txid);
+        let package_kept = rest.len() >= 2 && rest.iter().all(|tx| kept(&tx.compute_txid()));
         let fee_with = package_kept.then(|| rest.iter().map(|tx| tx.compute_txid()).collect());
         let mut rows = Vec::with_capacity(txs.len());
         for (tx, mut slot) in txs.iter().zip(out) {
@@ -9275,7 +9276,7 @@ impl MempoolHub {
             let in_package = fee_with
                 .as_ref()
                 .is_some_and(|ids: &Vec<Txid>| ids.contains(&id));
-            if self.try_contains(&id) {
+            if kept(&id) {
                 if let Some(mut ok) = self.live_accept_result(&id) {
                     // `live_accept_result` only rebuilds fee and weight. The
                     // individual admit already named who it replaced.

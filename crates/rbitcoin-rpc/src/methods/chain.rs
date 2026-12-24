@@ -214,47 +214,44 @@ pub(crate) fn in_ibd(ctx: &RpcContext) -> bool {
     ctx.chain.in_ibd()
 }
 
+/// Core `getblockchaininfo`. The tip fields describe one block, as Core's
+/// under `cs_main`.
 pub fn getblockchaininfo(ctx: &RpcContext) -> Result<Value, Value> {
-    let tip = ctx.query.tip_height().map(|h| h.0).unwrap_or(0);
-    let best = if let Some(h) = ctx.query.tip_height() {
-        ctx.query
-            .header_at_height(h)
-            .ok()
-            .flatten()
-            .map(|(_, r)| hash_hex_display(&r.hash))
-            .unwrap_or_default()
-    } else {
-        String::new()
+    let at_tip = ctx.query.tip_height().map(|_| {
+        ctx.pinned_chain_read(|view, rec| {
+            let mediantime = rbitcoin_query::median_time_past(ctx.query.as_ref(), view.height)
+                .unwrap_or(rec.timestamp);
+            Ok((mediantime, chainwork_hex(ctx, Some(view.height))))
+        })
+    });
+    let (tip, best, time, mediantime, chainwork, bits) = match at_tip.transpose()? {
+        Some((view, rec, (mediantime, chainwork))) => (
+            view.height.0,
+            hash_hex_display(&view.hash),
+            rec.timestamp,
+            mediantime,
+            chainwork,
+            Some(rec.bits),
+        ),
+        None => (0, String::new(), 0, 0, chainwork_hex(ctx, None), None),
     };
-    let ibd = in_ibd(ctx);
     let headers = ctx.chain.best_header_height();
     let verificationprogress = if headers == 0 {
         1.0
     } else {
         (tip as f64 / headers as f64).clamp(0.0, 1.0)
     };
-    let (time, mediantime) = if let Some(h) = ctx.query.tip_height() {
-        if let Ok(Some((_, rec))) = ctx.query.header_at_height(h) {
-            let mtp =
-                rbitcoin_query::median_time_past(ctx.query.as_ref(), h).unwrap_or(rec.timestamp);
-            (rec.timestamp, mtp)
-        } else {
-            (0u32, 0u32)
-        }
-    } else {
-        (0u32, 0u32)
-    };
     let mut info = json!({
         "chain": chain_name(ctx.network),
         "blocks": tip,
         "headers": headers,
         "bestblockhash": best,
-        "difficulty": core_f64_json(difficulty_at_tip(ctx).unwrap_or(0.0)),
+        "difficulty": core_f64_json(bits.map_or(0.0, difficulty_from_bits)),
         "time": time,
         "mediantime": mediantime,
         "verificationprogress": verificationprogress,
-        "initialblockdownload": ibd,
-        "chainwork": chainwork_hex(ctx, ctx.query.tip_height()),
+        "initialblockdownload": in_ibd(ctx),
+        "chainwork": chainwork,
         "size_on_disk": ctx.query.store().datadir_bytes(),
         "pruned": ctx.query.prune_seqsigwit(),
         "seqsigwit_keep_heights": ctx.query.seqsigwit_keep_heights(),
@@ -267,11 +264,9 @@ pub fn getblockchaininfo(ctx: &RpcContext) -> Result<Value, Value> {
     if let Some(h) = ctx.query.pruneheight() {
         info["pruneheight"] = json!(h.0);
     }
-    if let Some(h) = ctx.query.tip_height() {
-        if let Ok(Some((_, rec))) = ctx.query.header_at_height(h) {
-            info["bits"] = json!(format!("{:08x}", rec.bits));
-            info["target"] = json!(target_hex(rec.bits));
-        }
+    if let Some(bits) = bits {
+        info["bits"] = json!(format!("{bits:08x}"));
+        info["target"] = json!(target_hex(bits));
     }
     Ok(info)
 }

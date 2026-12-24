@@ -4961,6 +4961,32 @@ fn submit_package_rpc_admits_zero_fee_anchor() {
     assert!(hub.try_contains(&child.compute_txid()));
 }
 
+/// Other threads that use the pool lock while a package is answered do
+/// not turn an admitted member into "mempool full".
+#[test]
+fn submit_package_waits_for_a_busy_pool() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(30);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    drop(hub.lock_write());
+                }
+            });
+        }
+        let rows: Vec<_> = cbs[..20]
+            .iter()
+            .flat_map(|cb| {
+                let tx = spend_true(*cb, 10_000, op_true_script());
+                block_on_test(hub.submit_package_rpc_eval_async(vec![tx], true)).rows
+            })
+            .collect();
+        stop.store(true, Ordering::Relaxed);
+        assert!(rows.iter().all(|r| r.result.is_ok()), "{rows:?}");
+    });
+}
+
 /// A package that replaces an anchor pair and then fails puts the pair back.
 /// Restoring the 0-fee parent must not bounce it as dust.
 #[test]

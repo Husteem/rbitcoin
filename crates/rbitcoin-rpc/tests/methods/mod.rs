@@ -1261,6 +1261,82 @@ fn getnetworkinfo_networks_version_and_localrelay() {
     assert_eq!(rpc_ok0(&ctx, "getnetworkinfo")["localrelay"], true);
 }
 
+/// A restart catch-up does not strip the pool, so a mined tx stays in it until
+/// maintenance starts. Its reads say it is mined, or refuse.
+#[test]
+fn a_catch_up_pool_does_not_report_a_mined_tx_as_pooled() {
+    let (ctx, _dir, hub) = ctx_from_mature_pad_relay(300_000_000, false);
+    let (hex, mined) = mature_coinbase_spend_hex(&ctx, 50_0000_0000 - 1_000);
+    let txid = mined.compute_txid();
+    send_raw_ok(&ctx, &hex);
+    let child = tx_v2(
+        vec![tx_in_rbf(txid, 0)],
+        vec![tx_out(50_0000_0000 - 3_000, op_true_script())],
+    );
+    let child_id = child.compute_txid().to_string();
+    send_raw_ok(&ctx, &serialize_hex(&child));
+
+    let tip = hub.tip_header().unwrap();
+    let block = rbitcoin_consensus::mine_regtest_paying(
+        hub.tip_hash().unwrap(),
+        tip.time + 1,
+        hub.tip_height().unwrap() + 1,
+        op_true_script(),
+        vec![mined],
+    );
+    let hash = block.block_hash().to_string();
+    hub.accept_block(block).unwrap();
+    assert!(
+        ctx.mempool.contains(&txid),
+        "the leftover this test is about"
+    );
+
+    let id = json!(txid.to_string());
+    let raw = rpc_ok(&ctx, "getrawtransaction", vec![id.clone(), json!(true)]);
+    assert_eq!(raw["blockhash"], json!(hash), "{raw}");
+    assert_eq!(raw["confirmations"], json!(1), "{raw}");
+    assert_eq!(raw["in_mempool"], json!(false), "{raw}");
+    let raw = rpc_ok(
+        &ctx,
+        "getrawtransaction",
+        vec![json!(child_id), json!(true)],
+    );
+    assert_eq!(raw["in_mempool"], json!(true), "{raw}");
+    for method in [
+        "getmempoolentry",
+        "getmempoolancestors",
+        "getmempooldescendants",
+        "getmempoolcluster",
+    ] {
+        assert_err_code(
+            &ctx,
+            method,
+            vec![id.clone()],
+            ERR_CLIENT_IN_INITIAL_DOWNLOAD,
+        );
+    }
+    for method in [
+        "getmempoolinfo",
+        "getmempoolfeeratediagram",
+        "getrawmempool",
+    ] {
+        assert_err_code(&ctx, method, vec![], ERR_CLIENT_IN_INITIAL_DOWNLOAD);
+    }
+    let spent = json!([{ "txid": id, "vout": 0 }]);
+    assert_err_code(
+        &ctx,
+        "gettxspendingprevout",
+        vec![spent.clone()],
+        ERR_CLIENT_IN_INITIAL_DOWNLOAD,
+    );
+
+    assert!(ctx.mempool.begin_pool_maintenance());
+    assert_eq!(rpc_ok0(&ctx, "getrawmempool"), json!([child_id]));
+    assert_eq!(rpc_ok0(&ctx, "getmempoolinfo")["size"], json!(1));
+    let row = rpc_ok(&ctx, "gettxspendingprevout", vec![spent]);
+    assert_eq!(row[0]["spendingtxid"], json!(child_id), "{row}");
+}
+
 /// Relay-off and `-blocksonly` mempool admission, listing, template, and
 /// `generate` lifecycle (both unmaintained and paused-after-maintenance pools).
 #[test]
