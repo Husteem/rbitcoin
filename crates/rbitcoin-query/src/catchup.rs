@@ -247,11 +247,10 @@ impl Query {
     /// named creates no block range committed, which open then cut: their
     /// postings would attach to the creates that take those numbers, and a
     /// resumed collect would skip them. Start runs this before any append
-    /// reuses a cut number. `--sh-index` off leaves the files in place.
+    /// reuses a cut number, so that case goes with `--sh-index` off too: once
+    /// a later run has reused the numbers, nothing shows it any more. An index
+    /// that lacks only its marks stays in place with the flag off.
     pub fn discard_unproven_scripthash_head(&self) -> Result<(), QueryError> {
-        if !self.sh_index_enabled() {
-            return Ok(());
-        }
         let count = self.store.txs.count();
         let unsorted = rbitcoin_store::unsorted_shard_dir(self.store.path());
         let collected = rbitcoin_store::unsorted_marks_last_fk(
@@ -269,7 +268,7 @@ impl Query {
                 "scripthash index names creates through {named} but the archive \
                  holds {count}; deleting it so tip entry can materialize from Class A"
             );
-        } else if !durable || count == 0 || floor > 0 {
+        } else if !self.sh_index_enabled() || !durable || count == 0 || floor > 0 {
             return Ok(());
         } else {
             rbitcoin_log::warn!(
