@@ -8086,7 +8086,7 @@ impl MempoolHub {
     /// - Esplora tx, status, outspend(s), `/utxo`, script stats and the
     ///   `/internal` batches, and Electrum `outpoint_status`
     ///   ([`pool_settle`], [`require_settled`]).
-    /// - Electrum `get_balance` and `listunspent` (`ReadSettle`),
+    /// - Electrum `get_balance`, `listunspent` and open `get_history` (`ReadSettle`),
     ///   `pool_status_changed` and `settled_restatus_notes` (drop the tick
     ///   and read again on the next one).
     /// - RPC `gettxout` and REST `getutxos` (`lookup_utxos_pinned`).

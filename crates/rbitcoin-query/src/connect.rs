@@ -1273,11 +1273,15 @@ impl Query {
 
     /// Durable watermark plus pending jobs (RAM records already collected),
     /// never above the live tip (reorg may leave pending jobs until mempool reaccept).
+    ///
+    /// The order of the reads keeps the answer covered while they move. Tip
+    /// first: a stale job of a disconnected height cannot meet the tip that
+    /// replaces it. Watermark last: a job that leaves the queue has moved it.
     pub fn sh_visible_through_height(&self) -> Option<u32> {
-        let vis = self
-            .sh_indexed_through_height()
-            .max(self.sh_pending_max_height())?;
-        self.tip_height().map(|tip| vis.min(tip.0))
+        let tip = self.tip_height()?;
+        let pending = self.sh_pending_max_height();
+        let vis = pending.max(self.sh_indexed_through_height())?;
+        Some(vis.min(tip.0))
     }
 
     /// Apply queued SH write-behind jobs in height order (one Class B appender).

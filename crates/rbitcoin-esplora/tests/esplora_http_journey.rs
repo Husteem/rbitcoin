@@ -2202,6 +2202,65 @@ async fn outspend_after_a_connect_past_the_pinned_view_is_not_unspent() {
     handle.shutdown().await;
 }
 
+/// Blocks connect and disconnect while `/scripthash/:h/txs` is read over and
+/// over. The payment they confirm is listed once in every page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tx_confirmed_during_a_txs_read_is_listed_once() {
+    use bitcoin::hashes::Hash;
+    const PAYS: usize = 30;
+    let (_dir, mut pad, handle) = reorg_pad("txs-once").await;
+    let sats = 50_0000_0000 / PAYS as u64;
+    let prev = tx_in_rbf(bitcoin::Txid::from_byte_array(pad.cbs[0]), 0);
+    let fan = tx_v2(vec![prev], (0..PAYS).map(|_| op_true_out(sats - 1_000)).collect());
+    let fan_id = fan.compute_txid();
+    pad.connect(vec![stored_spend(&fan, pad.cbs[0])]);
+    let spk = bitcoin::ScriptBuf::from_bytes(vec![0x5f]);
+    let pays: Vec<_> = (0..PAYS as u32)
+        .map(|vout| tx_v2(vec![tx_in_rbf(fan_id, vout)], vec![tx_out(sats - 5_000, spk.clone())]))
+        .collect();
+    for tx in &pays {
+        pad.hub.admit(tx).expect("spend of a confirmed output");
+    }
+
+    let rt = tokio::runtime::Handle::current();
+    let addr = pad.addr;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = Arc::clone(&stop);
+    let reader = std::thread::spawn(move || {
+        let path = format!("/scripthash/{}/txs", hex_encode(script_hash(&[0x5f])));
+        let mut pages = 0;
+        while !done.load(std::sync::atomic::Ordering::Relaxed) {
+            let (status, body) = rt.block_on(http_get(addr, &path));
+            // A disconnect can end the view a page is pinned to.
+            if status == 503 {
+                continue;
+            }
+            assert_eq!(status, 200, "{body}");
+            let mut ids = txids_of(&body);
+            let listed = ids.len();
+            ids.sort();
+            ids.dedup();
+            assert_eq!(ids.len(), listed, "page {pages} lists a tx twice");
+            assert_eq!(listed, PAYS, "page {pages}");
+            pages += 1;
+        }
+        pages
+    });
+    for round in 0..8u32 {
+        let confirmed = stored_spend(&pays[0], fan_id.to_byte_array());
+        connect_salted(&mut pad, vec![confirmed], round);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        pad.q.disconnect_tip().unwrap();
+        forget_tip(&mut pad);
+        if reader.is_finished() {
+            break;
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(reader.join().unwrap() > 0);
+    handle.shutdown().await;
+}
+
 /// `tx_status` reads the status on the view it pinned and asks the mempool
 /// only for an unconfirmed answer. A tx dropped after the row was found is
 /// `200 {"confirmed":false}` once the pool is unchanged, as any txid the
@@ -3350,10 +3409,21 @@ async fn coin_reads_refuse_until_a_disconnect_reaccepts() {
         assert_eq!((st, body.as_str()), (503, "chain view moved"), "{path}");
         assert_eq!(header_value(&raw, "retry-after").as_deref(), Some("1"), "{path}");
     }
+    // A script nothing pays yet is refused too: its first payment can be the
+    // transaction that is in neither place.
+    let unpaid = hex_encode(script_hash(&[0x5f]));
+    for path in [
+        format!("/scripthash/{unpaid}/utxo"),
+        format!("/scripthash/{unpaid}"),
+    ] {
+        let (st, body) = http_get(pad.addr, &path).await;
+        assert_eq!((st, body.as_str()), (503, "chain view moved"), "{path}");
+    }
     let esh = rbitcoin_electrum::server::electrum_scripthash_hex(&FUNDED_SCRIPT);
     for (id, method) in [
         (1, "blockchain.scripthash.get_balance"),
         (2, "blockchain.scripthash.listunspent"),
+        (3, "blockchain.scripthash.get_history"),
     ] {
         let r = pad.electrum_call(id, method, json!([esh])).await;
         assert_eq!(r["error"]["message"], "chain view moved", "{method}: {r}");

@@ -741,6 +741,10 @@ pub struct Query {
     /// Durable scripthash posting-list loads. Debug builds only.
     #[cfg(debug_assertions)]
     pub sh_posting_loads: AtomicU64,
+    /// Creates read to tell whether electrs indexes a script. Debug builds only.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub sh_script_probes: AtomicU64,
     /// Most outputs one scripthash create decode held at once
     /// ([`Self::expand_create_fks_wave`]). Debug builds only.
     #[cfg(debug_assertions)]
@@ -1185,6 +1189,8 @@ impl Query {
             block_touch_cache: Mutex::new(VecDeque::new()),
             #[cfg(debug_assertions)]
             sh_posting_loads: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            sh_script_probes: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             sh_decode_wave_peak: AtomicU64::new(0),
             #[cfg(debug_assertions)]
@@ -3221,6 +3227,13 @@ impl Query {
     #[cfg(debug_assertions)]
     pub fn sample_reset_sh_posting_loads(&self) -> u64 {
         self.sh_posting_loads.swap(0, AtomicOrdering::Relaxed)
+    }
+
+    /// Sample-and-reset the creates read to classify a script.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn sample_reset_sh_script_probes(&self) -> u64 {
+        self.sh_script_probes.swap(0, AtomicOrdering::Relaxed)
     }
 
     /// Sample-and-reset the most outputs one scripthash create decode held.

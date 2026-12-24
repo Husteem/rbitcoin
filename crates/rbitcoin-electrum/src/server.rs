@@ -1480,7 +1480,7 @@ fn dispatch_off_worker(
     // re-pin on that sample is refused again. A read at a named block never
     // meets the pool.
     let at_block = matches!(take_trailing_asof(method, params), Ok((_, Some(_))));
-    let reads_settled = method_reads_settled(method) && !at_block;
+    let reads_settled = !at_block && method_reads_settled(method, params);
     let read = |work: &mut ElectrumConn| {
         let refused = std::cell::Cell::new(false);
         let settle = reads_settled.then(|| ReadSettle::sample(mp, Some(&refused)));
@@ -3565,12 +3565,16 @@ where
 }
 
 /// Methods whose answer [`rbitcoin_net::require_settled`] guards. They
-/// sample the settle generation before the request's view is pinned.
-fn method_reads_settled(method: &str) -> bool {
-    matches!(
-        method,
-        "blockchain.scripthash.get_balance" | "blockchain.scripthash.listunspent"
-    )
+/// sample the settle generation before the request's view is pinned. A
+/// history window with a `to_height` never meets the pool.
+fn method_reads_settled(method: &str, params: &Value) -> bool {
+    match method {
+        "blockchain.scripthash.get_balance" | "blockchain.scripthash.listunspent" => true,
+        "blockchain.scripthash.get_history" => {
+            parse_get_history_window(params).is_ok_and(|(_, include_mempool)| include_mempool)
+        }
+        _ => false,
+    }
 }
 
 /// A coin read's settle generation ([`rbitcoin_net::pool_settle`]), sampled
@@ -4052,6 +4056,7 @@ fn dispatch_method(
             if is_asof || asof.is_some() {
                 include_mempool = false;
             }
+            let settle = include_mempool.then(|| settle(false));
             let mut hist = sh_at_view(
                 query,
                 pinned,
@@ -4076,10 +4081,13 @@ fn dispatch_method(
             )?;
             // Confirmed rows are height-asc from the filter. Mempool (if any) is
             // appended as a tail — Electrum Cash: only when to_height is -1/omitted.
-            if include_mempool {
+            if let Some(settle) = settle {
                 if let Some(mp) = mempool {
                     append_mempool_history(&mut hist, mp, &sh);
                 }
+                // A block that confirmed a payment since the pin took it out
+                // of the pool: it is in neither part.
+                settle.require(mempool).map_err(|e| e.to_string())?;
             }
             let arr: Vec<Value> = hist.iter().map(history_row_json).collect();
             Ok(Value::Array(arr))
@@ -4119,10 +4127,9 @@ fn dispatch_method(
                         .map_err(|e| e.to_string())?;
                 }
                 // A coin whose spend is re-entering the pool counts as
-                // confirmed and no delta takes it off.
-                if b.confirmed != 0 || b.unconfirmed != 0 {
-                    settle.require(mempool).map_err(|e| e.to_string())?;
-                }
+                // confirmed and no delta takes it off. A first payment that a
+                // block is confirming can be in neither part.
+                settle.require(mempool).map_err(|e| e.to_string())?;
             }
             Ok(json!({"confirmed": b.confirmed, "unconfirmed": b.unconfirmed}))
         }

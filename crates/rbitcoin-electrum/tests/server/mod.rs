@@ -2248,14 +2248,21 @@ async fn ping_then_null_push(pad: &mut PoolPad, hold: rbitcoin_net::tx_relay::Te
     assert_eq!(push["params"][1], Value::Null, "{push}");
 }
 
-fn coin_read_calls(sh: &Value) -> [(&'static str, Value); 3] {
+/// The coin reads of `sh`, and of a script nothing pays yet: its first payment
+/// can be in neither part of a read that straddles a connect.
+fn coin_read_calls(sh: &Value) -> [(&'static str, Value); 7] {
     let mut txid = [0u8; 32];
     txid[31] = 0xce;
     let op = json!([rbitcoin_primitives::display_hash_hex(txid), 0]);
+    let unpaid = json!(electrum_scripthash_hex(&[0x52]));
     [
         ("blockchain.scripthash.listunspent", json!([sh])),
         ("blockchain.scripthash.get_balance", json!([sh])),
         ("blockchain.outpoint.get_status", op),
+        ("blockchain.scripthash.get_history", json!([sh])),
+        ("blockchain.scripthash.get_history", json!([unpaid, 0, -1])),
+        ("blockchain.scripthash.listunspent", json!([unpaid])),
+        ("blockchain.scripthash.get_balance", json!([unpaid])),
     ]
 }
 
@@ -2287,33 +2294,36 @@ async fn coin_reads_connect_hold_wait_asof_bypass_and_refusal() {
         assert!(r["error"].is_null(), "{method} across a hold: {r}");
     }
 
-    // 2. Named-block `asof:` reads never meet the pool, so a hold does not stall them.
+    // 2. Named-block `asof:` reads never meet the pool, so a hold does not
+    // stall them. Neither does a history window with a `to_height`.
     pad.mp.set_settle_wait_max(Duration::from_secs(3));
     let mut tip = [0u8; 32];
     tip[0] = 0x44;
     let asof = format!("asof:{}", rbitcoin_primitives::display_hash_hex(tip));
     let mp = Arc::clone(&pad.mp);
-    for (i, method) in [
-        "blockchain.scripthash.listunspent",
-        "blockchain.scripthash.get_balance",
+    for (i, (method, params)) in [
+        ("blockchain.scripthash.listunspent", json!([sh, asof])),
+        ("blockchain.scripthash.get_balance", json!([sh, asof])),
+        ("blockchain.scripthash.get_history", json!([sh, asof])),
+        ("blockchain.scripthash.get_history", json!([sh, 0, 1])),
     ]
     .into_iter()
     .enumerate()
     {
         let hold = mp.template_hold();
         let t0 = Instant::now();
-        let r = pad.call(i as u32 + 10, method, json!([sh, asof])).await;
+        let r = pad.call(i as u32 + 10, method, params.clone()).await;
         let took = t0.elapsed();
         drop(hold);
-        assert!(r["error"].is_null(), "{method} asof across a hold: {r}");
+        assert!(r["error"].is_null(), "{method} {params} across a hold: {r}");
         assert!(
             took < Duration::from_millis(1500),
-            "{method} asof waited out the hold: {took:?}"
+            "{method} {params} waited out the hold: {took:?}"
         );
     }
 
     // 3. A full hold (`template_hold`: disconnect, reorg) that outlasts a zero
-    // wait bound refuses every coin read, then releasing it lets all three
+    // wait bound refuses every coin read, then releasing it lets them
     // answer. A block connect holds reads only from its tip move to its strip
     // (`no_false_unspent_between_the_tip_move_and_the_strip` and
     // `coin_reads_refuse_until_a_disconnect_reaccepts` in the Esplora suite

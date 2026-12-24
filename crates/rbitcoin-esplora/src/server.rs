@@ -1325,6 +1325,13 @@ impl AppState {
             let mut slot = None;
             return f(&mut slot);
         };
+        // Taken before `f` reads. A fault, a rebuild step or an unlink batch
+        // under the read gets the request a 503, and what it read may be
+        // short: neither the cache nor a waiting request gets it.
+        let guard = self.query.sh_read_enter();
+        let sound = |slot: Option<Arc<ShJoinSlot>>| {
+            slot.filter(|_| guard.as_ref().is_some_and(|g| g.still_valid()))
+        };
         let inflight = {
             let mut g = self.sh_join.lock().unwrap_or_else(|p| p.into_inner());
             sweep_clients(&mut g.clients, Instant::now());
@@ -1335,7 +1342,7 @@ impl AppState {
                 let mut slot = c.last_sh.as_ref().map(|(_, s, _)| s.clone());
                 drop(g);
                 let r = f(&mut slot);
-                if let Some(s) = slot {
+                if let Some(s) = sound(slot) {
                     let mut g = self.sh_join.lock().unwrap_or_else(|p| p.into_inner());
                     if let Some(c) = g.clients.get_mut(id) {
                         publish_last_sh(c, sh, s, seq);
@@ -1378,7 +1385,7 @@ impl AppState {
                 let mut slot = (*d).clone().flatten();
                 drop(d);
                 let r = f(&mut slot);
-                if let Some(s) = slot {
+                if let Some(s) = sound(slot) {
                     let mut g = self.sh_join.lock().unwrap_or_else(|p| p.into_inner());
                     if let Some(c) = g.clients.get_mut(id) {
                         publish_last_sh(c, sh, s, seq);
@@ -1401,6 +1408,7 @@ impl AppState {
             inf: Arc::clone(&inf),
         };
         let r = f(&mut slot);
+        let slot = sound(slot);
         inf.finish(slot.clone());
         {
             let mut g = self.sh_join.lock().unwrap_or_else(|p| p.into_inner());

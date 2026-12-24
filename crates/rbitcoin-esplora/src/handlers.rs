@@ -1649,9 +1649,10 @@ pub fn sh_stats_json(
     } else {
         zeros
     };
-    // A funded script may hold a coin whose spend is re-entering the pool
+    // A funded script may hold a coin whose spend is re-entering the pool,
+    // and an unfunded one a first payment that a block is confirming
     // ([`crate::tx_json::require_settled`]).
-    if asof.is_none() && chain.funded_txo_count > 0 {
+    if asof.is_none() {
         crate::tx_json::require_settled(st.mempool.as_deref(), settle0).map_err(store_err)?;
     }
     let mut obj = json!({
@@ -1993,17 +1994,14 @@ pub fn combined_txs(
     // that page is not a chain cursor. A tx in the pool for some other script
     // must not restart this script's first page.
     let mempool = if asof.is_none() {
-        match mempool_page_json(st, sh, after) {
-            Ok(page) => page,
-            Err(e) => return store_err(e),
-        }
+        mempool_page(st, sh, after)
     } else {
         MempoolPage::Absent
     };
-    let mut out = Vec::new();
+    let mut pooled = Vec::new();
     let chain_after = match mempool {
         MempoolPage::OnPage(rows) => {
-            out.extend(rows);
+            pooled = rows;
             None
         }
         MempoolPage::PastPage => match after {
@@ -2031,6 +2029,12 @@ pub fn combined_txs(
     };
     let Some(items) = rows_or_cursor_missing(page) else {
         return after_txid_not_found();
+    };
+    // Rendered on the pinned view, so a row that a block confirmed since the
+    // pool was read is only on the chain page.
+    let mut out = match mempool_rows_json(st, &pooled, view.as_ref()) {
+        Ok(rows) => rows,
+        Err(e) => return store_err(e),
     };
     let Some(view) = view else {
         return json_reply_here(out);
@@ -2345,13 +2349,8 @@ fn build_multi_mempool_rows(
     entries: &[([u8; 32], i64)],
     view: Option<&ChainView>,
 ) -> Result<Vec<Value>, rbitcoin_query::QueryError> {
-    let mut rows = Vec::with_capacity(entries.len());
-    if let Some(mp) = st.mempool.as_ref() {
-        for &(txid, fee) in entries {
-            push_mempool_tx_json(st, mp, txid, fee, view, &mut rows)?;
-        }
-        sort_txs_newest_first(&mut rows);
-    }
+    let mut rows = mempool_rows_json(st, entries, view)?;
+    sort_txs_newest_first(&mut rows);
     Ok(rows)
 }
 
@@ -2989,10 +2988,10 @@ pub fn mempool_txs_json(
     st: &AppState,
     sh: &[u8; 32],
 ) -> Result<Vec<Value>, rbitcoin_query::QueryError> {
-    Ok(match mempool_page_json(st, sh, None)? {
-        MempoolPage::OnPage(rows) => rows,
-        MempoolPage::Absent | MempoolPage::PastPage => Vec::new(),
-    })
+    match mempool_page(st, sh, None) {
+        MempoolPage::OnPage(rows) => mempool_rows_json(st, &rows, None),
+        MempoolPage::Absent | MempoolPage::PastPage => Ok(Vec::new()),
+    }
 }
 
 /// Where `after` sits in this script's mempool index.
@@ -3000,8 +2999,9 @@ pub fn mempool_txs_json(
 pub enum MempoolPage {
     /// Not in the index. The caller keeps `after` as a chain cursor.
     Absent,
-    /// Rows that stay on the page. A cursor on the page is already dropped.
-    OnPage(Vec<Value>),
+    /// Txid and fee of the rows that stay on the page. A cursor on the page
+    /// is already dropped.
+    OnPage(Vec<([u8; 32], i64)>),
     /// In the index, past the first [`MEMPOOL_TX_PAGE`] rows. No body loaded.
     PastPage,
 }
@@ -3021,38 +3021,45 @@ pub fn txid_on_chain(st: &AppState, id: &[u8; 32]) -> Result<bool, rbitcoin_quer
     Ok(st.query.tx_fk_by_txid(id)?.is_some())
 }
 
-/// Mempool JSON that stays on this `/txs` page.
+/// Mempool rows that stay on this `/txs` page.
 ///
 /// A cursor outside the index loads nothing. A cursor on the first page
 /// keeps the tail. A cursor past that page loads nothing and is [`MempoolPage::PastPage`],
 /// so a mempool-only tx is not mistaken for a chain cursor.
 #[doc(hidden)]
-pub fn mempool_page_json(
-    st: &AppState,
-    sh: &[u8; 32],
-    after: Option<[u8; 32]>,
-) -> Result<MempoolPage, rbitcoin_query::QueryError> {
+pub fn mempool_page(st: &AppState, sh: &[u8; 32], after: Option<[u8; 32]>) -> MempoolPage {
     let Some(mp) = st.mempool.as_ref() else {
-        return Ok(MempoolPage::Absent);
+        return MempoolPage::Absent;
     };
     if let Some(id) = after {
         if !mempool_indexes(st, sh, &id) {
-            return Ok(MempoolPage::Absent);
+            return MempoolPage::Absent;
         }
     }
     let mut rows = mp.scripthash_mempool_fees(sh);
     rows.truncate(MEMPOOL_TX_PAGE);
     if let Some(id) = after {
         let Some(i) = rows.iter().position(|(txid, _)| *txid == id) else {
-            return Ok(MempoolPage::PastPage);
+            return MempoolPage::PastPage;
         };
         rows.drain(..=i);
     }
-    let mut out = Vec::new();
-    for (txid, fee) in rows {
-        push_mempool_tx_json(st, mp, txid, fee, None, &mut out)?;
+    MempoolPage::OnPage(rows)
+}
+
+/// [`push_mempool_tx_json`] for each row, in order.
+fn mempool_rows_json(
+    st: &AppState,
+    rows: &[([u8; 32], i64)],
+    view: Option<&ChainView>,
+) -> Result<Vec<Value>, rbitcoin_query::QueryError> {
+    let mut out = Vec::with_capacity(rows.len());
+    if let Some(mp) = st.mempool.as_ref() {
+        for &(txid, fee) in rows {
+            push_mempool_tx_json(st, mp, txid, fee, view, &mut out)?;
+        }
     }
-    Ok(MempoolPage::OnPage(out))
+    Ok(out)
 }
 
 /// The mempool row's JSON, staying consistent with `view` when pinned.
