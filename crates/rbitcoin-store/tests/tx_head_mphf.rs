@@ -20,7 +20,12 @@ fn index_batch_held_session_submits_g_pages() {
     let serial = fd.index_batch(&keys[..8], &mut IoCtx::none()).unwrap();
     // The pool, then this platform's own engine (IOCP on Windows).
     for kind in [SessionKind::Pool, resolved_session_kind()] {
-        let mut session = UringSession::try_open_kind(kind, 32).expect("session");
+        let mut session = match UringSession::try_open_kind(kind, 32) {
+            Ok(session) => session,
+            // A host may refuse the ring. The other engines always open.
+            Err(_) if kind == SessionKind::Uring => continue,
+            Err(e) => panic!("{kind:?}: {e}"),
+        };
         let mut ctx = IoCtx::held(&mut session);
         let batch = fd.index_batch(&keys[..8], &mut ctx).unwrap();
         session.drain_all().unwrap();
