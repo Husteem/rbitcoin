@@ -5423,8 +5423,11 @@ impl MempoolHub {
             return;
         }
         let map = Arc::make_mut(&mut *deltas);
+        let mut g = self.lock_write();
         for tid in txids {
-            map.remove(tid);
+            if map.remove(tid).is_some() {
+                g.graph.set_fee_delta(*tid, 0);
+            }
         }
     }
 
@@ -7937,14 +7940,18 @@ impl MempoolHub {
     }
 
     /// Additive `prioritisetransaction` delta (sat). Zero total drops the entry.
+    /// The pool ranks its evictions on the same total, set under this lock so
+    /// that two calls cannot leave the older one there.
     pub fn prioritise_tx(&self, txid: Txid, fee_delta: i64) {
         let mut m = self.fee_deltas.lock().unwrap();
         let map = Arc::make_mut(&mut *m);
         let e = map.entry(txid).or_insert(0);
         *e = e.saturating_add(fee_delta);
-        if *e == 0 {
+        let total = *e;
+        if total == 0 {
             map.remove(&txid);
         }
+        self.lock_write().graph.set_fee_delta(txid, total);
         drop(m);
         self.note_template_update();
     }

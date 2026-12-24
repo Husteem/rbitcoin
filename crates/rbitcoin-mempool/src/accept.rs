@@ -1293,19 +1293,36 @@ impl ActiveMempool {
         self.graph.len()
     }
 
-    pub fn mempool_min_fee_sat_kvb(&self) -> u64 {
-        let near_full = self
-            .graph
+    /// One more standard tx may not fit.
+    fn near_full(&self) -> bool {
+        self.graph
             .total_weight()
             .saturating_add(policy::MAX_STANDARD_TX_WEIGHT)
-            > self.max_weight;
+            > self.max_weight
+    }
+
+    pub fn mempool_min_fee_sat_kvb(&self) -> u64 {
         relay_floor(
             self.min_relay_sat_kvb,
             self.rolling_min_sat_kvb,
             self.rolling_updated_ms,
             unix_ms(),
-            near_full,
+            self.near_full(),
         )
+    }
+
+    /// Keep the decay the rolling floor has reached while the pool has room.
+    /// A near-full pool stops the decay, so without this the insert that
+    /// fills it would bring an old eviction rate back in full. A started
+    /// half-life goes on counting.
+    fn keep_floor_decay(&mut self) {
+        let elapsed = unix_ms().saturating_sub(self.rolling_updated_ms);
+        if self.near_full() || elapsed < ROLLING_FEE_HALFLIFE_MS {
+            return;
+        }
+        self.rolling_min_sat_kvb =
+            decayed_relay_floor(self.rolling_min_sat_kvb, self.min_relay_sat_kvb, elapsed);
+        self.rolling_updated_ms += elapsed - elapsed % ROLLING_FEE_HALFLIFE_MS;
     }
 
     #[doc(hidden)]
@@ -2237,7 +2254,7 @@ impl ActiveMempool {
         // trim that would not drop it.
         let spare = prep.restoring || !conflict_set.is_empty();
         let mut evicted = match self.ensure_free_slot(
-            (trim_now && !spare).then_some((fee_sat, adj_weight, weight)),
+            (trim_now && !spare).then_some((modified_fee_sat, adj_weight, weight)),
             &protected,
         ) {
             Ok(evicted) => evicted,
@@ -2287,6 +2304,7 @@ impl ActiveMempool {
             parents: BTreeSet::new(),
             children: BTreeSet::new(),
         };
+        self.keep_floor_decay();
         self.graph.insert(entry, tx);
         let seq = self.sequence.advance();
         admitted = Some(seq);
@@ -2806,7 +2824,7 @@ impl ActiveMempool {
     /// headroom — mainnet 4k-slot stall); if at max cap, **evict** worst chunks.
     /// Never surface as store corruption.
     ///
-    /// `trimmed` is the fee, adjusted weight and weight of the tx the slot is
+    /// `trimmed` is the modified fee, adjusted weight and weight of the tx the slot is
     /// for, when its admit trims at once. A tx that trim would drop takes no
     /// resident's slot.
     #[doc(hidden)]
@@ -3000,7 +3018,7 @@ impl ActiveMempool {
     /// `spared`, so evicting its tree leaves `spared` in, keyed like
     /// [`TxGraph::worst_chunks`] to compare with the other clusters' tails.
     fn spared_cluster_victim(&self, spared: &Txid) -> Option<((u64, Txid), Chunk)> {
-        let c = self.graph.cluster_of(spared)?;
+        let c = self.graph.ranked_cluster_of(spared)?;
         if !c.chunks.last()?.txids.contains(spared) {
             return None;
         }

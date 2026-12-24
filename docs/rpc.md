@@ -445,7 +445,7 @@ Its `next` has the template's bits for the next block. `next` and `networkhashps
 
 All networks. Local mining fee delta (sat). Dummy must be 0.
 
-Selector re-chunks on modified fee, so a negative delta on a child leaves that child's parent in the template. The feerate announced to peers is base fee plus this delta.
+Selector re-chunks on modified fee, so a negative delta on a child leaves that child's parent in the template. The feerate announced to peers is base fee plus this delta. A full pool evicts on it too: a lifted transaction is not dropped for its low base fee.
 
 ### `savemempool` / `importmempool`
 

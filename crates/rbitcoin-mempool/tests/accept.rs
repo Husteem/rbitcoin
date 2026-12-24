@@ -350,6 +350,22 @@ fn mempool_under_pressure() {
         100,
         "one more standard tx exactly filling must let the floor decay"
     );
+    // The pool refills with cheap txs. The old spike stays decayed.
+    let refill = OutPoint {
+        txid: Txid::from_byte_array([0xed; 32]),
+        vout: 0,
+    };
+    let coin = coin(rbitcoin_consensus::testutil::op_true_out(100_000));
+    let refill_utxos = MapUtxoProvider {
+        map: HashMap::from([(refill, coin)]),
+    };
+    mp.accept_tx(&spend_tx(refill, 99_900), &refill_utxos, TIP_OK)
+        .expect("pays the decayed floor");
+    assert_eq!(
+        mp.mempool_min_fee_sat_kvb(),
+        100 + INCREMENTAL_RELAY_FEE_RATE_SAT_PER_KVB,
+        "a near-full pool must not bring the decayed spike back"
+    );
 
     mp.max_weight = policy::MAX_STANDARD_TX_WEIGHT.saturating_mul(64);
     // 4001 legacy CHECKSIG × witness scale 4 = 16004, over Core's 16000
