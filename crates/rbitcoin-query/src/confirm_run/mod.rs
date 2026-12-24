@@ -257,6 +257,8 @@ pub enum ConfirmWriteMsg {
     Restore {
         params: std::sync::Arc<rbitcoin_consensus::ChainParams>,
         height: u32,
+        /// The height's unpin epoch when the request was admitted.
+        epoch: u64,
         block: std::sync::Arc<bitcoin::Block>,
         reply: std::sync::mpsc::Sender<Result<(), rbitcoin_store::StoreError>>,
     },

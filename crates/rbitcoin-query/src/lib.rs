@@ -1070,6 +1070,10 @@ pub(crate) fn header_read_failed_height(height: u32) -> bool {
 /// restore.
 const RESTORE_MISMATCH: StoreError = StoreError::Rejected("seqsigwit restore: body mismatch");
 
+/// The height was unpinned after the restore's request was admitted.
+const RESTORE_UNPINNED: StoreError =
+    StoreError::Rejected("seqsigwit restore: height unpinned since the request");
+
 /// BIP141 for a restored body at `height`, as a connect checks it: no
 /// witness before segwit, and once segwit is active a body with witness
 /// data or a commitment output must commit to its witnesses. Txids, the
@@ -2336,6 +2340,28 @@ impl Query {
     /// sidecar is rewritten, then the RAM map. The same hash is a no-op.
     #[doc(hidden)]
     pub fn publish_seqsigwit_pin(&self, height: u32, hash: [u8; 32]) -> Result<(), QueryError> {
+        self.publish_seqsigwit_pin_at(height, hash, None)
+    }
+
+    /// `height` was not unpinned since its unpin epoch was `epoch`.
+    fn require_unpin_epoch(&self, height: u32, epoch: u64) -> Result<(), QueryError> {
+        if self.seqsigwit_unpin_epoch(height) == epoch {
+            Ok(())
+        } else {
+            Err(RESTORE_UNPINNED)
+        }
+    }
+
+    /// [`Self::publish_seqsigwit_pin`]. With `epoch`, the height's unpin
+    /// epoch must still be that value, checked under the pin map that an
+    /// unpin advances it under: a restore asked before an unpin of the
+    /// height does not pin it again.
+    fn publish_seqsigwit_pin_at(
+        &self,
+        height: u32,
+        hash: [u8; 32],
+        epoch: Option<u64>,
+    ) -> Result<(), QueryError> {
         let confirmed = self.block_hash_at(height)?;
         if confirmed != hash {
             return Err(StoreError::Corrupt("seqsigwit window miss"));
@@ -2344,6 +2370,9 @@ impl Query {
         let mut pins = self.pins_lock();
         if pins.hash_of(height) == Some(hash) {
             return Ok(());
+        }
+        if let Some(e) = epoch {
+            self.require_unpin_epoch(height, e)?;
         }
         let mut next = pins.clone();
         next.insert(height, hash);
@@ -2371,7 +2400,7 @@ impl Query {
     /// `height`'s unpin epoch: 0 until its first unpin, then a value from
     /// one clock shared by all heights, set by each unpin that removes the
     /// height's pin. A `getblockfrompeer` restore records it at admission
-    /// and again when it starts writing.
+    /// and is refused once it has moved.
     #[doc(hidden)]
     pub fn seqsigwit_unpin_epoch(&self, height: u32) -> u64 {
         self.seqsigwit_unpin_epochs
@@ -2530,8 +2559,11 @@ impl Query {
     /// written as `{height}.ssw`, `seqsigwit.keep/` is synced, and the pin is
     /// published. Nothing else moves: no confirm, no reconnect, no tip,
     /// spentness, or `pruneheight` change. A mismatch is
-    /// [`StoreError::Rejected`] and writes nothing. An existing pin for this
-    /// hash is a no-op. Runs where pins are published: the tip-accept
+    /// [`StoreError::Rejected`] and writes nothing. So is a restore whose
+    /// `epoch`, the height's unpin epoch when its request was admitted, is
+    /// no longer current: an unpin of the height since then means the
+    /// operator removed what this request asked for. An existing pin for
+    /// this hash is a no-op. Runs where pins are published: the tip-accept
     /// thread, or the confirm-write thread through
     /// [`Self::request_seqsigwit_restore`].
     #[doc(hidden)]
@@ -2539,13 +2571,12 @@ impl Query {
         &self,
         params: &rbitcoin_consensus::ChainParams,
         height: u32,
+        epoch: u64,
         block: &Block,
     ) -> Result<(), QueryError> {
-        if !self.prune_seqsigwit() || self.pruneheight().is_none_or(|ph| height > ph.0) {
-            return Err(StoreError::Rejected(
-                "seqsigwit restore: height is not below the keep window",
-            ));
-        }
+        // Checked before the file is written, and again under the pin map
+        // at the publish below.
+        self.require_restorable(height, epoch)?;
         let (first, n_tx, hash) = self.block_span_at(height)?;
         if block.block_hash().to_byte_array() != hash {
             return Err(RESTORE_MISMATCH);
@@ -2571,7 +2602,19 @@ impl Query {
         // durable, and an unpin may delete it before the next seal.
         self.write_retained_file(Height(height), hash, &refs)?;
         self.sync_spill_dir()?;
-        self.publish_seqsigwit_pin(height, hash)
+        self.publish_seqsigwit_pin_at(height, hash, Some(epoch))
+    }
+
+    /// [`Self::restore_seqsigwit_height`] at `height` with the request's
+    /// unpin `epoch`: the height is below the keep window, and was not
+    /// unpinned since the request was admitted.
+    fn require_restorable(&self, height: u32, epoch: u64) -> Result<(), QueryError> {
+        if !self.prune_seqsigwit() || self.pruneheight().is_none_or(|ph| height > ph.0) {
+            return Err(StoreError::Rejected(
+                "seqsigwit restore: height is not below the keep window",
+            ));
+        }
+        self.require_unpin_epoch(height, epoch)
     }
 
     /// One fetched transaction for [`Self::restore_seqsigwit_height`]: its
@@ -2628,6 +2671,7 @@ impl Query {
         &self,
         params: Arc<rbitcoin_consensus::ChainParams>,
         height: u32,
+        epoch: u64,
         block: Arc<Block>,
     ) -> Result<(), QueryError> {
         let Some(tx) = self.confirm_write_sender() else {
@@ -2637,6 +2681,7 @@ impl Query {
         tx.send(crate::ConfirmWriteMsg::Restore {
             params,
             height,
+            epoch,
             block,
             reply: reply_tx,
         })

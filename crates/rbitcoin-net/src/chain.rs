@@ -1565,14 +1565,15 @@ impl ChainHub {
             .map(|&(height, peer, _)| (height, peer))
     }
 
-    /// The height to restore when `hash` is reserved for `peer`. The
-    /// reservation stays until [`Self::finish_seqsigwit_restore`], so a
-    /// restore that fails can be asked again.
-    pub fn seqsigwit_restore_for(&self, hash: &BlockHash, peer: u64) -> Option<u32> {
+    /// The height to restore, and the height's unpin epoch when the request
+    /// was admitted, when `hash` is reserved for `peer`. The reservation
+    /// stays until [`Self::finish_seqsigwit_restore`], so a restore that
+    /// fails can be asked again.
+    pub fn seqsigwit_restore_for(&self, hash: &BlockHash, peer: u64) -> Option<(u32, u64)> {
         self.seqsigwit_restores()
             .get(hash)
             .filter(|(_, owner, _)| *owner == peer)
-            .map(|(h, _, _)| *h)
+            .map(|&(h, _, admitted)| (h, admitted))
     }
 
     /// `height`'s unpin epoch now ([`Query::seqsigwit_unpin_epoch`]). A

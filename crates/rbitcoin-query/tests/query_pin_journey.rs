@@ -1186,18 +1186,18 @@ fn seqsigwit_restore_pins_a_pruned_height_from_a_fetched_body() {
     let mut bad = blocks[1].clone();
     bad.txdata[0].input[0].script_sig = bitcoin::ScriptBuf::from_bytes(vec![0x51]);
     assert!(matches!(
-        q.restore_seqsigwit_height(&params, 1, &bad).unwrap_err(),
+        q.restore_seqsigwit_height(&params, 1, q.seqsigwit_unpin_epoch(1), &bad).unwrap_err(),
         StoreError::Rejected(_)
     ));
     // The right body at the wrong height.
     assert!(matches!(
-        q.restore_seqsigwit_height(&params, 0, &blocks[1]).unwrap_err(),
+        q.restore_seqsigwit_height(&params, 0, q.seqsigwit_unpin_epoch(0), &blocks[1]).unwrap_err(),
         StoreError::Rejected(_)
     ));
     assert!(!keep.exists(), "a mismatch writes no keep file");
     assert_eq!(q.seqsigwit_pin_count(), 0, "and no pin");
 
-    q.restore_seqsigwit_height(&params, 1, &blocks[1]).unwrap();
+    q.restore_seqsigwit_height(&params, 1, q.seqsigwit_unpin_epoch(1), &blocks[1]).unwrap();
     q.clear_seqsigwit_ram_window();
     assert!(keep.is_file());
     assert!(q.seqsigwit_pin_contains(1));
@@ -1207,16 +1207,26 @@ fn seqsigwit_restore_pins_a_pruned_height_from_a_fetched_body() {
     );
     let ins = q.tx_input_at_fk(fk, &tx, 0).unwrap();
     assert_eq!(ins.script_sig, fixture_coinbase_script_sig(1));
-    q.restore_seqsigwit_height(&params, 1, &blocks[1]).unwrap();
+    q.restore_seqsigwit_height(&params, 1, q.seqsigwit_unpin_epoch(1), &blocks[1]).unwrap();
     assert_eq!(q.seqsigwit_pin_count(), 1, "a repeat is a no-op");
 
     assert!(matches!(
-        q.restore_seqsigwit_height(&params, 2, &blocks[2]).unwrap_err(),
+        q.restore_seqsigwit_height(&params, 2, q.seqsigwit_unpin_epoch(2), &blocks[2]).unwrap_err(),
         StoreError::Rejected(_)
     ));
+    let asked = q.seqsigwit_unpin_epoch(1);
     assert!(q.unpin_seqsigwit_height(1).unwrap());
     assert!(!keep.exists());
-    q.restore_seqsigwit_height(&params, 1, &blocks[1]).unwrap();
+    assert!(
+        matches!(
+            q.restore_seqsigwit_height(&params, 1, asked, &blocks[1]).unwrap_err(),
+            StoreError::Rejected("seqsigwit restore: height unpinned since the request")
+        ),
+        "a restore asked before the unpin does not pin the height again"
+    );
+    assert!(!keep.exists());
+    assert!(!q.seqsigwit_pin_contains(1));
+    q.restore_seqsigwit_height(&params, 1, q.seqsigwit_unpin_epoch(1), &blocks[1]).unwrap();
     assert!(q.seqsigwit_pin_contains(1), "unpin then restore again");
 }
 
@@ -1242,13 +1252,13 @@ fn seqsigwit_restore_keeps_the_witness_and_lets_an_unpin_reach_the_seal() {
     changed.txdata[0].input[0].witness = bitcoin::Witness::from_slice(&[[0x5bu8; 32]]);
     assert_eq!(changed.block_hash(), blocks[1].block_hash());
     assert!(matches!(
-        q.restore_seqsigwit_height(&params, 1, &changed).unwrap_err(),
+        q.restore_seqsigwit_height(&params, 1, q.seqsigwit_unpin_epoch(1), &changed).unwrap_err(),
         StoreError::Rejected(_)
     ));
     assert!(!keep.exists(), "a changed witness writes no keep file");
     assert_eq!(q.seqsigwit_pin_count(), 0, "and no pin");
 
-    q.restore_seqsigwit_height(&params, 1, &blocks[1]).unwrap();
+    q.restore_seqsigwit_height(&params, 1, q.seqsigwit_unpin_epoch(1), &blocks[1]).unwrap();
     q.clear_seqsigwit_ram_window();
     let ins = q.tx_input_at_fk(fk, &tx, 0).unwrap();
     assert_eq!(ins.witness, vec![NONCE.to_vec()]);
@@ -1303,14 +1313,14 @@ fn seqsigwit_restore_refuses_witness_a_body_does_not_commit_to() {
     pre_segwit.segwit_height_overlay = Some(10);
     for params in [&segwit, &pre_segwit] {
         assert!(matches!(
-            q.restore_seqsigwit_height(params, 1, &injected).unwrap_err(),
+            q.restore_seqsigwit_height(params, 1, q.seqsigwit_unpin_epoch(1), &injected).unwrap_err(),
             StoreError::Rejected(_)
         ));
     }
     assert!(!keep.exists(), "injected witness writes no keep file");
     assert_eq!(q.seqsigwit_pin_count(), 0, "and no pin");
 
-    q.restore_seqsigwit_height(&pre_segwit, 1, &blocks[1]).unwrap();
+    q.restore_seqsigwit_height(&pre_segwit, 1, q.seqsigwit_unpin_epoch(1), &blocks[1]).unwrap();
     assert!(q.seqsigwit_pin_contains(1));
 }
 
@@ -1326,7 +1336,7 @@ fn seqsigwit_restore_request_uses_the_confirm_write_channel() {
     q.set_pruneheight(Some(Height(1))).unwrap();
     let body = std::sync::Arc::new(blocks[1].clone());
     assert!(matches!(
-        q.request_seqsigwit_restore(std::sync::Arc::clone(&params), 1, std::sync::Arc::clone(&body))
+        q.request_seqsigwit_restore(std::sync::Arc::clone(&params), 1, 0, std::sync::Arc::clone(&body))
             .unwrap_err(),
         StoreError::Cancelled("confirm write stopped")
     ));
@@ -1335,13 +1345,14 @@ fn seqsigwit_restore_request_uses_the_confirm_write_channel() {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     q.attach_confirm_write(tx);
     std::thread::scope(|scope| {
-        let worker = scope.spawn(|| q.request_seqsigwit_restore(params, 1, body).unwrap());
+        let worker = scope.spawn(|| q.request_seqsigwit_restore(params, 1, 0, body).unwrap());
         let msg = rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("restore is a confirm-write item");
         let rbitcoin_query::ConfirmWriteMsg::Restore {
             params,
             height,
+            epoch,
             block,
             reply,
         } = msg
@@ -1350,7 +1361,7 @@ fn seqsigwit_restore_request_uses_the_confirm_write_channel() {
         };
         assert_eq!(height, 1);
         reply
-            .send(q.restore_seqsigwit_height(&params, height, &block))
+            .send(q.restore_seqsigwit_height(&params, height, epoch, &block))
             .unwrap();
         worker.join().unwrap();
     });

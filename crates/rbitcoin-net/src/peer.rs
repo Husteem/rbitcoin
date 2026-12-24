@@ -878,11 +878,17 @@ pub struct RequestedBlocks {
     asks: HashMap<BlockHash, BlockAsk>,
     /// Asked by `getblockfrompeer` ([`queue_operator_block_fetches`]).
     operator: HashSet<BlockHash>,
-    /// Operator `getdata`s per hash this session's peer has not answered
-    /// yet. Not cleared by [`Self::remove`]: an ask that moved away and back
-    /// still has its first `getdata` on the wire.
-    operator_unanswered: HashMap<BlockHash, u32>,
+    /// Full-block `getdata`s per hash this session's peer has not answered
+    /// yet, header-path and operator alike. Not cleared by
+    /// [`Self::remove`]: an ask that moved away and back still has its
+    /// first `getdata` on the wire.
+    unanswered: HashMap<BlockHash, u32>,
 }
+
+/// Hashes [`RequestedBlocks::unanswered`] holds before entries for hashes no
+/// longer asked here are dropped. Only a peer that leaves `getdata`s
+/// unanswered reaches it.
+const MAX_UNANSWERED_GETDATA: usize = 1024;
 
 impl RequestedBlocks {
     pub fn hashes(&self) -> &HashSet<BlockHash> {
@@ -951,22 +957,27 @@ impl RequestedBlocks {
         self.operator.contains(hash)
     }
 
-    /// An operator `getdata` for `hash` went out.
-    pub fn note_operator_getdata(&mut self, hash: BlockHash) {
-        *self.operator_unanswered.entry(hash).or_default() += 1;
+    /// A full-block `getdata` for `hash` went out ([`send_block_getdata`]).
+    /// Marking an ask the operator's sends nothing, so it counts nothing.
+    pub fn note_getdata(&mut self, hash: BlockHash) {
+        if self.unanswered.len() >= MAX_UNANSWERED_GETDATA {
+            let hashes = &self.hashes;
+            self.unanswered.retain(|h, _| hashes.contains(h));
+        }
+        *self.unanswered.entry(hash).or_default() += 1;
     }
 
     /// The peer answered one `getdata` for `hash` (a body or a `notfound`).
     /// Peers answer in order, so this is the oldest. Returns how many
-    /// operator `getdata`s for `hash` are still unanswered.
-    pub fn answer_operator_getdata(&mut self, hash: &BlockHash) -> u32 {
-        let Some(n) = self.operator_unanswered.get_mut(hash) else {
+    /// `getdata`s for `hash` are still unanswered.
+    pub fn answer_getdata(&mut self, hash: &BlockHash) -> u32 {
+        let Some(n) = self.unanswered.get_mut(hash) else {
             return 0;
         };
         *n -= 1;
         let left = *n;
         if left == 0 {
-            self.operator_unanswered.remove(hash);
+            self.unanswered.remove(hash);
         }
         left
     }
@@ -3617,6 +3628,7 @@ pub fn queue_operator_block_fetches(
     if hub.catch_up_owns_chain() {
         return Ok(());
     }
+    mark_operator_asks_in_flight(follow, session);
     let peers = session.peer_hub();
     while let Some(hash) = session.next_block_fetch() {
         // A stale entry for an ask moved off this session is not "already
@@ -3633,9 +3645,11 @@ pub fn queue_operator_block_fetches(
         {
             continue;
         }
-        if follow.block_in_flight(&hash) {
+        if follow.requested_blocks.contains(&hash) {
             // Already asked here, maybe by the header path: no second
-            // getdata, but the ask is now the operator's pick.
+            // getdata, but the ask is now the operator's pick. A body only
+            // half-received as a compact block is asked for in full below,
+            // so a `blocktxn` fallback cannot drop the operator's pick.
             follow.requested_blocks.mark_operator(hash);
             session.finish_block_fetch(&hash);
             continue;
@@ -3671,7 +3685,6 @@ pub fn queue_operator_block_fetches(
         }
         rbitcoin_log::info!("p2p: getblockfrompeer {hash} from peer={}", session.id);
         follow.requested_blocks.mark_operator(hash);
-        follow.requested_blocks.note_operator_getdata(hash);
         session.finish_block_fetch(&hash);
         for p in peers.iter().flat_map(|ph| ph.live_peers()) {
             if p.id != session.id && p.block_download_owns(&hash) {
@@ -3681,6 +3694,20 @@ pub fn queue_operator_block_fetches(
         }
     }
     Ok(())
+}
+
+/// Queued operator asks this session already has in flight (sent by the
+/// header path, or asked before) become the operator's pick here, before
+/// any room check: a marker queued behind asks that wait for room is not
+/// skipped while the in-flight budget is full.
+fn mark_operator_asks_in_flight(follow: &mut PeerFollowState, session: &crate::peers::LivePeer) {
+    for hash in session.queued_block_fetches() {
+        release_moved_block_ask(follow, Some(session), hash);
+        if follow.requested_blocks.contains(&hash) {
+            follow.requested_blocks.mark_operator(hash);
+            session.finish_block_fetch(&hash);
+        }
+    }
 }
 
 /// Every tip-follow body `getdata` goes through here. While catch-up owns
@@ -3729,8 +3756,11 @@ pub fn send_block_getdata(
             }
         })
         .collect();
-    for h in want {
+    for (h, item) in want.iter().zip(&inv) {
         requested_blocks.ask(hub, *h);
+        if matches!(item, Inventory::WitnessBlock(_)) {
+            requested_blocks.note_getdata(*h);
+        }
     }
     if let Some(s) = session {
         for h in want {
@@ -3747,10 +3777,13 @@ pub fn send_block_getdata(
 /// Hand a fetched pruned body to [`rbitcoin_query::Query::restore_seqsigwit_height`]
 /// where pins are published: the confirm-write thread while IBD holds that
 /// channel, else the tip-accept thread. The outcome is logged and returned
-/// (`true` once pinned); a body that does not match Class A writes nothing.
+/// (`true` once pinned); a body that does not match Class A writes nothing,
+/// and neither does one whose height was unpinned after `epoch`, the unpin
+/// epoch its request was admitted at.
 async fn restore_seqsigwit_from_peer(
     hub: &ChainHub,
     height: u32,
+    epoch: u64,
     block: &Block,
     session: &crate::peers::LivePeer,
 ) -> bool {
@@ -3761,7 +3794,9 @@ async fn restore_seqsigwit_from_peer(
     let query = Arc::clone(&hub.query);
     let res = if query.confirm_write_attached() {
         let (q, b, p) = (Arc::clone(&query), Arc::clone(&block), Arc::clone(&params));
-        match tokio::task::spawn_blocking(move || q.request_seqsigwit_restore(p, height, b)).await {
+        match tokio::task::spawn_blocking(move || q.request_seqsigwit_restore(p, height, epoch, b))
+            .await
+        {
             Ok(Err(rbitcoin_store::StoreError::Cancelled(_)))
                 if !query.confirm_write_attached() =>
             {
@@ -3779,7 +3814,7 @@ async fn restore_seqsigwit_from_peer(
         Some(r) => r,
         None => {
             crate::tip_accept::run_on_tip_accept_async(move || {
-                query.restore_seqsigwit_height(&params, height, &block)
+                query.restore_seqsigwit_height(&params, height, epoch, &block)
             })
             .await
         }
@@ -6632,7 +6667,7 @@ pub fn settle_operator_block_notfound(
         else {
             continue;
         };
-        let unanswered = follow.requested_blocks.answer_operator_getdata(h);
+        let unanswered = follow.requested_blocks.answer_getdata(h);
         if unanswered > 0 || !follow.requested_blocks.is_operator(h) {
             continue;
         }
@@ -7929,7 +7964,7 @@ pub async fn on_block(
 ) -> Result<(), NetError> {
     let hash = block.block_hash();
     consume_moved_block_ask(follow, session, hash);
-    follow.requested_blocks.answer_operator_getdata(&hash);
+    follow.requested_blocks.answer_getdata(&hash);
     let merkle = crate::compact::block_txid_merkle(&block.txdata);
     let mutated = if merkle.is_none_or(|(root, _)| root != block.header.merkle_root.to_byte_array())
     {
@@ -7971,11 +8006,10 @@ pub async fn on_block(
         // another ask. The body leaves the download window now, not at a
         // later heartbeat, so that ask can go out at once.
         if let Some(s) = session.filter(|_| operator_ask) {
-            if let Some(height) = hub.seqsigwit_restore_for(&hash, s.id) {
+            if let Some((height, admitted)) = hub.seqsigwit_restore_for(&hash, s.id) {
                 s.drop_block_request(&hash);
-                let epoch = hub.seqsigwit_unpin_epoch(height);
-                if restore_seqsigwit_from_peer(hub, height, block, s).await {
-                    hub.finish_seqsigwit_restore(&hash, epoch);
+                if restore_seqsigwit_from_peer(hub, height, admitted, block, s).await {
+                    hub.finish_seqsigwit_restore(&hash, admitted);
                 }
             }
         }

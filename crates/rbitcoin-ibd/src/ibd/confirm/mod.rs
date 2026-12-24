@@ -2295,10 +2295,11 @@ pub fn drain_script_ok_write_queue(
             Ok(rbitcoin_query::ConfirmWriteMsg::Restore {
                 params,
                 height,
+                epoch,
                 block,
                 reply,
             }) => {
-                let _ = reply.send(query.restore_seqsigwit_height(&params, height, &block));
+                let _ = reply.send(query.restore_seqsigwit_height(&params, height, epoch, &block));
                 continue;
             }
             Ok(rbitcoin_query::ConfirmWriteMsg::ClearArchived { hash, reply }) => {
@@ -2619,11 +2620,12 @@ pub fn spawn_confirm_engine(
                         Ok(rbitcoin_query::ConfirmWriteMsg::Restore {
                             params,
                             height,
+                            epoch,
                             block,
                             reply,
                         }) => {
                             let _ = reply.send(
-                                hub_wb.query.restore_seqsigwit_height(&params, height, &block),
+                                hub_wb.query.restore_seqsigwit_height(&params, height, epoch, &block),
                             );
                             seal_owed();
                             continue;

@@ -15209,6 +15209,117 @@ async fn operator_block_fetch_late_notfound_keeps_the_newer_ask() {
     let _ = std::fs::remove_dir_all(dir.path());
 }
 
+/// The header path's `getdata` counts too. An ask the header path sent,
+/// that `getblockfrompeer` made the operator's, moved away and brought back
+/// with a second `getdata`: the first `getdata`'s late `notfound` leaves the
+/// newer ask, and only the second settles it.
+#[tokio::test]
+async fn operator_block_fetch_late_header_path_notfound_keeps_the_newer_ask() {
+    let (dir, hub) =
+        rbitcoin_net::chain::tiny_regtest_hub_labeled("getblockfrompeer-late-header-notfound");
+    hub.ensure_genesis().unwrap();
+    let picked = BlockHash::from_byte_array([0x8a; 32]);
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (peer, out_tx, mut out_rx) = fetch_session(&peers, 18512);
+    let mut follow = PeerFollowState::new();
+    let notfound = [Inventory::WitnessBlock(picked)];
+
+    queue_block_getdata(
+        &hub,
+        &out_tx,
+        Some(peer.as_ref()),
+        &mut follow.requested_blocks,
+        &[picked],
+        false,
+    )
+    .unwrap();
+    assert!(asked_witness(&sent(&mut out_rx), picked));
+    peers.fetch_block_from(peer.id, picked).unwrap();
+    queue_operator_block_fetches(&hub, &out_tx, &mut follow, &peer).unwrap();
+    assert!(follow.requested_blocks.is_operator(&picked));
+    // The ask moves away and back: a second getdata for the same hash.
+    drop(follow.requested_blocks.remove(&picked));
+    peer.drop_block_request(&picked);
+    peers.fetch_block_from(peer.id, picked).unwrap();
+    queue_operator_block_fetches(&hub, &out_tx, &mut follow, &peer).unwrap();
+    assert!(asked_witness(&sent(&mut out_rx), picked));
+
+    settle_operator_block_notfound(&mut follow, Some(peer.as_ref()), &notfound);
+    assert!(
+        follow.block_in_flight(&picked) && peer.block_download_owns(&picked),
+        "the header-path getdata's notfound leaves the newer ask"
+    );
+    settle_operator_block_notfound(&mut follow, Some(peer.as_ref()), &notfound);
+    assert!(!follow.block_in_flight(&picked));
+    assert!(!peer.block_download_owns(&picked));
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// A body only half-received as a compact block is asked for in full, as
+/// the operator's pick, so a later `blocktxn` fallback cannot drop it.
+#[tokio::test]
+async fn operator_block_fetch_asks_a_compact_partial_in_full() {
+    let (dir, hub) =
+        rbitcoin_net::chain::tiny_regtest_hub_labeled("getblockfrompeer-compact-partial");
+    hub.ensure_genesis().unwrap();
+    let mut block = regtest_genesis();
+    block.header.time += 1;
+    let picked = block.block_hash();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (peer, out_tx, mut out_rx) = fetch_session(&peers, 18513);
+    let mut follow = PeerFollowState::new();
+    follow.pending_cmpct.insert(
+        picked,
+        pending_cmpct_stub(&block, std::time::Instant::now()),
+    );
+
+    peers.fetch_block_from(peer.id, picked).unwrap();
+    queue_operator_block_fetches(&hub, &out_tx, &mut follow, &peer).unwrap();
+    assert!(asked_witness(&sent(&mut out_rx), picked));
+    assert!(follow.requested_blocks.is_operator(&picked));
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// With the in-flight budget full, an operator call for a body the header
+/// path already fetches is still marked, even queued behind an ask that
+/// waits for room: header cleanup then leaves it.
+#[tokio::test]
+async fn operator_block_fetch_marks_an_in_flight_ask_behind_a_full_budget() {
+    let (dir, hub) =
+        rbitcoin_net::chain::tiny_regtest_hub_labeled("getblockfrompeer-mark-behind-full");
+    hub.ensure_genesis().unwrap();
+    let picked = BlockHash::from_byte_array([0x8b; 32]);
+    let waiting = BlockHash::from_byte_array([0x8c; 32]);
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (peer, out_tx, mut out_rx) = fetch_session(&peers, 18514);
+    let mut follow = PeerFollowState::new();
+    let mut in_flight = vec![picked];
+    in_flight.extend((1..MAX_SERVE_BLOCKS as u8).map(|i| BlockHash::from_byte_array([i; 32])));
+    for h in &in_flight {
+        follow.requested_blocks.ask(&hub, *h);
+    }
+    peer.note_blocks_requested(&in_flight);
+    assert_eq!(follow.blocks_in_flight_count(), MAX_SERVE_BLOCKS);
+
+    peers.fetch_block_from(peer.id, waiting).unwrap();
+    peers.fetch_block_from(peer.id, picked).unwrap();
+    queue_operator_block_fetches(&hub, &out_tx, &mut follow, &peer).unwrap();
+    assert!(sent(&mut out_rx).is_empty(), "no room: nothing is sent");
+    assert!(follow.requested_blocks.is_operator(&picked));
+    assert_eq!(
+        peer.queued_block_fetches(),
+        vec![waiting],
+        "the waiting ask stays queued"
+    );
+
+    release_asks_off_path(&mut follow.requested_blocks, &[waiting]);
+    assert!(
+        follow.requested_blocks.contains(&picked),
+        "the operator's pick stays"
+    );
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
 #[test]
 fn operator_block_fetch_queue_is_bounded() {
     let peers = rbitcoin_net::peers::PeerHub::new();

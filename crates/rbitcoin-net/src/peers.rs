@@ -1672,6 +1672,14 @@ impl LivePeer {
         true
     }
 
+    /// The operator asks waiting here, oldest first. They stay queued.
+    pub fn queued_block_fetches(&self) -> Vec<BlockHash> {
+        self.block_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Operator asks queued since the last heartbeat, oldest first.
     pub fn take_block_fetches(&self) -> Vec<BlockHash> {
         std::mem::take(&mut *self.block_fetches.lock().unwrap_or_else(|e| e.into_inner()))
