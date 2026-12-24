@@ -1139,7 +1139,14 @@ pub async fn block_template(State(st): State<AppState>) -> Response {
         }
         match st.gbt_build.enter() {
             FlightSlot::Wait(waiter) => match waiter.wait().await {
-                Some(GbtFlightOutcome::Reply(reply)) => return gbt_bytes_response(reply),
+                Some(GbtFlightOutcome::Reply(tip, reply)) => {
+                    // The build can wait for reply budget past a block that
+                    // this request came after.
+                    let now = rbitcoin_net::sample_template_prev(st.mempool.clone()).await;
+                    if now.is_none_or(|now| now == tip) {
+                        return gbt_bytes_response(reply);
+                    }
+                }
                 Some(GbtFlightOutcome::BudgetExceeded) => {
                     return (StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded")
                         .into_response();
@@ -1327,7 +1334,7 @@ async fn block_template_step(
     let shared = st.reply_bytes.share(bytes, permit);
     let outcome = if same_tip {
         st.publish_gbt_cache(built_at, tip, updates, shared.clone());
-        GbtFlightOutcome::Reply(shared.clone())
+        GbtFlightOutcome::Reply(tip, shared.clone())
     } else {
         GbtFlightOutcome::Retry
     };

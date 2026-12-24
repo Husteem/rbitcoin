@@ -3394,6 +3394,7 @@ pub(crate) fn gbt_app(ctx: Arc<rbitcoin_rpc::methods::RpcContext>) -> AppState {
 
 /// Template selection runs after the disk permit is dropped, so one budget
 /// still serves `getbestblockhash` while the template is being chosen.
+/// A block that connects meanwhile is the tip the reply builds on.
 #[cfg(debug_assertions)]
 #[test]
 fn template_selection_does_not_hold_the_store_permit() {
@@ -3418,6 +3419,11 @@ fn template_selection_does_not_hold_the_store_permit() {
     let _clear = Clear(Arc::clone(&gate));
     rt.block_on(async {
         let (ctx, _dir, _mp) = gbt_prev_ctx();
+        ctx.chain
+            .attach_mempool(Arc::clone(&ctx.mempool))
+            .ok()
+            .unwrap();
+        assert!(ctx.mempool.begin_pool_maintenance());
         ctx.query.set_api_read_budget(1);
         let gbt_state = gbt_app(Arc::clone(&ctx));
         let body = serde_json::json!({
@@ -3454,12 +3460,21 @@ fn template_selection_does_not_hold_the_store_permit() {
             !gbt.is_finished(),
             "template returned before selection was released"
         );
+        // A block connects before the pool is read. The template must not
+        // pair that pool with the tip before it.
+        let spk = bitcoin::ScriptBuf::from_bytes(vec![0x51]);
+        let mined = ctx.chain.generate_pool_for_rpc_async(1, spk).await.unwrap();
         _clear.0.release();
         let response = timeout(Duration::from_secs(5), gbt)
             .await
             .expect("template finishes after selection")
             .expect("join");
         assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["result"]["previousblockhash"], mined[0].to_string());
     });
 }
 
