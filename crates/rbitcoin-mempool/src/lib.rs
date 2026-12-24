@@ -61,6 +61,7 @@ pub mod store;
 #[cfg(feature = "testutil")]
 #[doc(hidden)]
 pub mod testutil;
+mod trim;
 
 pub use accept::{
     check_mempool_structural, check_transaction, trust_keeps_structural, AcceptError,

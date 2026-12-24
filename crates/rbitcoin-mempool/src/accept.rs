@@ -1088,9 +1088,31 @@ impl ActiveMempool {
         Self::open_with_limit_persist(dir, max_weight, true)
     }
 
-    /// Overlay Core `-limitclustercount` / `-limitclustersize`.
-    pub fn set_cluster_limits(&mut self, count: Option<u32>, size_kvb: Option<u32>) {
+    /// Overlay Core `-limitclustercount` / `-limitclustersize`, and drop what
+    /// a loaded pool holds over them. Returns every txid dropped.
+    pub fn set_cluster_limits(&mut self, count: Option<u32>, size_kvb: Option<u32>) -> Vec<Txid> {
         self.graph.set_cluster_limits(count, size_kvb);
+        let over = self.graph.trim_reloaded();
+        self.drop_over_limit(over)
+    }
+
+    /// Trim the clusters that the txs of a disconnected block joined past the
+    /// limits. Runs once, after the whole block. Returns every txid dropped.
+    pub fn trim_joined_clusters(&mut self) -> Vec<Txid> {
+        let over = self.graph.trim_joined();
+        self.drop_over_limit(over)
+    }
+
+    fn drop_over_limit(&mut self, mut over: Vec<Txid>) -> Vec<Txid> {
+        if over.is_empty() {
+            return over;
+        }
+        let size_limit = Removal::Committed(RemovalReason::SizeLimit);
+        if let Err(e) = self.remove_live_txids(&over, size_limit) {
+            rbitcoin_log::warn!("mempool: cluster trim stopped: {e}");
+        }
+        over.retain(|t| !self.graph.contains(t));
+        over
     }
 
     /// On a chain that enforces BIP 54, refuse what no block there can hold:
@@ -2747,9 +2769,7 @@ impl ActiveMempool {
                 .graph
                 .connected_weight_except(&parent_txids, &conflict_set);
             let combined_w = base_w.saturating_add(prep.weight);
-            if n_members + 1 > self.graph.cluster_count_limit()
-                || combined_w.saturating_add(3) / 4 > self.graph.cluster_vsize_limit()
-            {
+            if self.graph.over_cluster_limits(n_members + 1, combined_w) {
                 return Err(AcceptError::ClusterTooLarge {
                     count: n_members + 1,
                     weight: combined_w,

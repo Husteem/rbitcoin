@@ -7744,6 +7744,8 @@ impl MempoolHub {
                 admitted.push((tx, prevouts));
             }
         }
+        let gone = self.lock_write().trim_joined_clusters();
+        self.unindex_evicted(&gone);
         self.evict_after_reorg();
         self.trim_over_budget();
         admitted.retain(|(tx, _)| self.contains(&tx.compute_txid()));
@@ -8661,7 +8663,12 @@ impl MempoolHub {
 
     /// Cluster count/size overlay (`None` = keep default).
     pub fn set_cluster_limits(&self, count: Option<u32>, size_kvb: Option<u32>) {
-        self.lock_write().set_cluster_limits(count, size_kvb);
+        let gone = self.lock_write().set_cluster_limits(count, size_kvb);
+        if !gone.is_empty() {
+            let n = gone.len();
+            rbitcoin_log::info!("mempool: dropped {n} tx(s) over the cluster limits");
+        }
+        self.unindex_evicted(&gone);
     }
 
     /// True once no live non-trust entry lacks evidence for the current rules.
