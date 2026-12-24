@@ -450,6 +450,26 @@ fn take_dial_recent_attempt_pacing_and_fallbacks() {
     assert!(edge.recently_attempted(addr(1), now));
 }
 
+/// A proven row whose last dial failed outlives every untried one, and
+/// goes once only proven rows are left.
+fn assert_proven_row_outlives_untried_ones() {
+    let mut proven = AddrMan::new();
+    for i in 1..=3 {
+        proven.add(addr(i));
+    }
+    proven.note_connected_addr(net(addr(1)));
+    proven.note_connect_failed_addr(net(addr(1)), true);
+    assert!(proven.flags_of(&net(addr(1))).failed_last_connect());
+    assert!(!proven.flags_of(&net(addr(1))).is_incompatible());
+    assert!(proven.add_learned(addr(9), addr(9), 3));
+    assert!(proven.entry_of(&net(addr(1))).is_some());
+    assert!(proven.entry_of(&net(addr(2))).is_none());
+    proven.note_connected_addr(net(addr(3)));
+    proven.note_connected_addr(net(addr(9)));
+    assert!(proven.add_learned(addr(10), addr(10), 3));
+    assert!(proven.entry_of(&net(addr(1))).is_none());
+}
+
 #[test]
 fn add_and_add_learned_eviction_priority_at_cap() {
     // 1. Incompatible evicted before failed-last-connect.
@@ -473,6 +493,8 @@ fn add_and_add_learned_eviction_priority_at_cap() {
     assert_eq!(good.len(), 3);
     assert!(good.entry_of(&net(addr(9))).is_none());
     assert!(!good.add_learned(addr(1), addr(1), 3));
+
+    assert_proven_row_outlives_untried_ones();
 
     // 3. Oldest new evicted after incompat/failed.
     let mut new_book = AddrMan::new();

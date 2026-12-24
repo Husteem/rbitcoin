@@ -8,4 +8,4 @@ Discouragement was keyed by the TCP address. An onion or I2P session's version s
 
 An outbound dial checks that same key, including a feeler and an IBD dial. A netgroup paused after an inbound slot eviction still cannot take another inbound slot. It does not refuse dials to the rest of the prefix.
 
-**Regression:** `rbitcoin-net` `overlay_misbehavior_discourages_that_net`, `overlay_refusal_ignores_the_port`, `slot_evict_does_not_block_an_outbound_dial`, `feeler_does_not_dial_a_discouraged_address`, `ibd_dial_refuses_a_discouraged_net`.
+**Regression:** `rbitcoin-net` `overlay_misbehavior_discourages_that_net`, `overlay_refusal_ignores_the_port`, `slot_evict_does_not_block_an_outbound_dial`, `only_a_manual_dial_reaches_a_discouraged_address`, `ibd_dial_refuses_a_discouraged_net`.

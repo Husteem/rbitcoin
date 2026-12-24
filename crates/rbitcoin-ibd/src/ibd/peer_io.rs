@@ -1424,7 +1424,9 @@ pub async fn spawn_peer(
     perms: Option<Arc<rbitcoin_net::peers::PeerHub>>,
     conn_type: rbitcoin_net::peers::PeerConnType,
 ) -> Result<PeerSlot, NetError> {
-    if perms.as_ref().is_some_and(|p| p.net_discouraged(addr)) {
+    // Core checks discouragement only for a peer it picked itself.
+    let manual = conn_type == rbitcoin_net::peers::PeerConnType::Manual;
+    if !manual && perms.as_ref().is_some_and(|p| p.net_discouraged(addr)) {
         return Err(NetError::Protocol("discouraged"));
     }
     if perms.as_ref().is_some_and(|p| p.net_banned(addr)) {

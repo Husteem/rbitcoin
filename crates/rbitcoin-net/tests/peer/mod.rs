@@ -10221,18 +10221,6 @@ async fn tx_inv_drains_one_thousand_under_the_count_cap() {
     );
 }
 
-/// FNV-1a of the address bytes. Duplicated here so a broken mixer in
-/// `addr_relay_key` cannot satisfy the assertion by changing both sides.
-fn addr_key_oracle(msg: &bitcoin::p2p::address::AddrV2Message) -> u64 {
-    let raw = bitcoin::consensus::encode::serialize(msg);
-    let mut h = 0xcbf29ce484222325u64;
-    for b in raw {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
 #[test]
 fn invalid_script_is_scored_and_policy_is_not() {
     use rbitcoin_mempool::AcceptError;

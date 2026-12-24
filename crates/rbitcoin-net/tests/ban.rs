@@ -7,7 +7,7 @@ use rbitcoin_net::{NetAddr, PeerHub};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-fn ver() -> VersionMessage {
+pub(crate) fn ver() -> VersionMessage {
     let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18444);
     VersionMessage {
         version: 70016,

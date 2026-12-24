@@ -39,7 +39,14 @@ fn reg_v2(
         rbitcoin_net::peers::PeerConnType::Inbound,
     );
     peer.set_wants_addrv2();
+    join_addr_relay(&peer);
     peer
+}
+
+/// An inbound peer hears relayed addresses only once it has sent an address
+/// message. An empty `addrv2` is one.
+fn join_addr_relay(peer: &rbitcoin_net::peers::LivePeer) {
+    on_addrv2(&mut PeerFollowState::new(), Some(peer), &[]).unwrap();
 }
 
 fn addrv2_row(time: u32, addr: AddrV2, port: u16) -> AddrV2Message {
@@ -94,6 +101,7 @@ async fn addrv2_relay_filters_time_and_own_addresses() {
         rbitcoin_net::peers::PeerConnType::Inbound,
     );
     dst.set_wants_addrv2();
+    join_addr_relay(&dst);
     let (_dst_tx, mut dst_rx) = dst.open_out();
     peers.set_mock_now(peer.connected_at_secs() + 10_000);
     let t = peers.now_secs() as u32 - 60;
@@ -165,6 +173,7 @@ async fn addrv2_relay_filters_time_and_own_addresses() {
         rbitcoin_net::peers::PeerConnType::Inbound,
     );
     dst.set_wants_addrv2();
+    join_addr_relay(&dst);
     let (_, mut dst_rx) = dst.open_out();
     peers.set_mock_now(now);
     let _ = drain_addrv2(&mut dst_rx);
@@ -224,6 +233,7 @@ async fn addrv2_relay_filters_time_and_own_addresses() {
         rbitcoin_net::peers::PeerConnType::Inbound,
     );
     clear.set_wants_addrv2();
+    join_addr_relay(&clear);
     let (_, mut clear_rx) = clear.open_out();
     let onion_net: rbitcoin_net::NetAddr =
         "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion:8333"
@@ -918,6 +928,7 @@ async fn hostile_addr_relay(
         let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 22000);
         let dst = peers.register(a, a, ver, true, rbitcoin_net::peers::PeerConnType::Inbound);
         dst.set_wants_addrv2();
+        join_addr_relay(&dst);
         let (_, rx) = dst.open_out();
         neigh.push((dst.id, rx));
         let quiet_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 23000);
@@ -987,71 +998,96 @@ async fn hostile_addr_relay(
             let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 22000 + i);
             let p = peers.register(a, a, ver, true, rbitcoin_net::peers::PeerConnType::Inbound);
             p.set_wants_addrv2();
+            join_addr_relay(&p);
             let (_, rx) = p.open_out();
             neigh.push((p.id, rx));
         }
+        // Wants addrv2 but has sent no address message: it may be a
+        // block-relay-only connection.
+        let silent_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 23001);
+        let silent = peers.register(
+            silent_addr,
+            silent_addr,
+            ver,
+            true,
+            rbitcoin_net::peers::PeerConnType::Inbound,
+        );
+        silent.set_wants_addrv2();
+        let (_, mut silent_rx) = silent.open_out();
 
-        let n = neigh.len();
-        let mut even_port = None;
-        let mut odd_port = None;
-        let mut wrap_port = None;
-        for port in 1..20_000u16 {
-            let key = addr_key_oracle(&hostile_addr(port, addr_time));
-            if (key as usize) < n * n {
-                continue;
-            }
-            let start = (key as usize) % n;
-            if key & 1 == 0 {
-                even_port.get_or_insert(port);
-            } else if start + 1 == n {
-                wrap_port.get_or_insert(port);
-            } else if start != 0 {
-                odd_port.get_or_insert(port);
-            }
-            if even_port.is_some() && odd_port.is_some() && wrap_port.is_some() {
-                break;
-            }
-        }
-        let ports = [
-            even_port.expect("an even relay key"),
-            odd_port.expect("an odd relay key whose next neighbor does not wrap"),
-            wrap_port.expect("an odd relay key whose next neighbor wraps"),
-        ];
-        for port in ports {
-            let msg = hostile_addr(port, addr_time);
-            on_addrv2(follow, Some(peer.as_ref()), std::slice::from_ref(&msg)).unwrap();
-            let key = addr_key_oracle(&msg);
-            let n_dest = if key & 1 == 0 { 1 } else { 2 };
-            let start = (key as usize) % n;
-            let mut expect = Vec::new();
-            for step in 0..n_dest {
-                let idx = if step == 0 {
-                    start
-                } else if start + 1 == n {
-                    0
-                } else {
-                    start + 1
-                };
-                expect.push(neigh[idx].0);
-            }
-            expect.sort_unstable();
-            let mut got_ids = Vec::new();
+        let mut relay = |follow: &mut PeerFollowState, port: u16, time: u32| -> Vec<u64> {
+            on_addrv2(follow, Some(peer.as_ref()), &[hostile_addr(port, time)]).unwrap();
+            let mut got = Vec::new();
             for (id, rx) in &mut neigh {
-                while rx.try_recv().is_ok() {
-                    got_ids.push(*id);
-                }
+                got.extend(drain_addrv2(rx).iter().map(|_| *id));
             }
-            got_ids.sort_unstable();
-            assert_eq!(
-                got_ids, expect,
-                "port {port} key {key:#x} start {start} must select those neighbors"
-            );
-            assert!(src_rx.try_recv().is_err(), "a peer does not relay to itself");
+            got
+        };
+        let ports = 1..=60u16;
+        let first: Vec<Vec<u64>> = ports
+            .clone()
+            .map(|port| relay(follow, port, addr_time))
+            .collect();
+        for heard in [1, 2] {
             assert!(
-                quiet_rx.try_recv().is_err(),
-                "a peer that did not ask for addrv2 is skipped"
+                first.iter().any(|ids| ids.len() == heard),
+                "some addresses reach {heard} neighbors: {first:?}"
             );
         }
+        assert!(first.iter().all(|ids| (1..=2).contains(&ids.len())), "{first:?}");
+        let used: std::collections::HashSet<u64> = first.iter().flatten().copied().collect();
+        assert_eq!(used.len(), 4, "every neighbor is chosen for some address");
+        // The same addresses with another time go to the same neighbors, and
+        // those have them.
+        for port in ports.clone() {
+            assert_eq!(
+                relay(follow, port, addr_time + 1),
+                Vec::<u64>::new(),
+                "port {port} is not sent again"
+            );
+        }
+        // A day later the choice has changed.
+        let next_day = now + 24 * 60 * 60;
+        peers.set_mock_now(next_day);
+        let addr_time = (next_day - 60) as u32;
+        let mut moved = 0;
+        for (port, before) in ports.zip(&first) {
+            let after = relay(follow, port, addr_time);
+            assert!(
+                after.iter().all(|id| !before.contains(id)),
+                "port {port} goes only to a neighbor that lacks it"
+            );
+            moved += after.len();
+        }
+        assert!(moved > 0, "no address changed neighbors after a day");
+        assert!(src_rx.try_recv().is_err(), "a peer does not relay to itself");
+        // A neighbor that sent an address is not sent it back.
+        let teller = reg_v2(peers, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 22100));
+        let (_, mut teller_rx) = teller.open_out();
+        for port in 101..=140 {
+            let row = [hostile_addr(port, addr_time)];
+            // A bucket refills one address in ten seconds.
+            peers.set_mock_now(next_day + 10 * u64::from(port - 100));
+            on_addrv2(&mut PeerFollowState::new(), Some(teller.as_ref()), &row).unwrap();
+            on_addrv2(follow, Some(peer.as_ref()), &row).unwrap();
+        }
+        assert!(
+            drain_addrv2(&mut teller_rx).is_empty(),
+            "a neighbor is not sent an address it told us"
+        );
+        for (_, rx) in &mut neigh {
+            let _ = drain_addrv2(rx);
+        }
+        peers.unregister(teller.id);
+        let _ = drain_addrv2(&mut src_rx);
+        assert!(
+            quiet_rx.try_recv().is_err(),
+            "a peer that did not ask for addrv2 is skipped"
+        );
+        assert!(
+            silent_rx.try_recv().is_err(),
+            "an inbound peer that sent no address message is skipped"
+        );
 
         on_addrv2(follow, Some(peer.as_ref()), &[hostile_addr(8333, addr_time)]).unwrap();
         let mut reached = 0usize;

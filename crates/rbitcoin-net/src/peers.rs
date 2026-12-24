@@ -660,6 +660,11 @@ pub struct LivePeer {
     /// `getpeerinfo.addr_processed` / `addr_rate_limited`.
     pub addr_processed: AtomicU64,
     pub addr_rate_limited: AtomicU64,
+    /// An inbound peer has sent `addr`, `addrv2`, or `getaddr`.
+    addr_relay_asked: AtomicBool,
+    /// Ids ([`PeerHub::addr_relay_id`]) of the addresses this peer sent us or
+    /// was sent (Core `m_addr_known`).
+    addr_known: Mutex<CappedSet<u64>>,
     /// Unix seconds when this session was registered.
     pub connected_at: AtomicU64,
     /// Unix seconds the connection was created (Core `m_connected`). The
@@ -894,6 +899,36 @@ impl LivePeer {
         } else {
             crate::v1::Transport::V2
         }
+    }
+
+    /// An `addr`, `addrv2`, or `getaddr` arrived. False when this session
+    /// takes no part in address relay and the message is to be ignored (Core
+    /// `SetupAddressRelay`).
+    pub(crate) fn join_addr_relay(&self) -> bool {
+        self.addr_relay_asked.store(true, Ordering::Relaxed);
+        self.in_addr_relay()
+    }
+
+    /// Core `m_addr_relay_enabled`. An inbound peer takes part once it has
+    /// sent an address message: until then it may be a block-relay-only
+    /// connection, which drops what we send.
+    pub(crate) fn in_addr_relay(&self) -> bool {
+        !matches!(
+            self.conn_type,
+            PeerConnType::BlockRelay | PeerConnType::Feeler
+        ) && (!self.inbound || self.addr_relay_asked.load(Ordering::Relaxed))
+    }
+
+    /// Remember that this peer has the address. False when it already did.
+    pub(crate) fn note_addr_known(&self, id: u64) -> bool {
+        /// Core's `m_addr_known` filter size.
+        const ADDR_KNOWN_MAX: usize = 5_000;
+        let mut known = self.addr_known.lock().unwrap_or_else(|e| e.into_inner());
+        if known.contains(&id) {
+            return false;
+        }
+        known.insert(id, ADDR_KNOWN_MAX);
+        true
     }
 
     pub fn set_wants_addrv2(&self) {
@@ -3427,6 +3462,68 @@ impl PeerHub {
         *self.addrman.lock().unwrap_or_else(|e| e.into_inner()) = Some(am);
     }
 
+    /// Keyed id of one address for relay: its host and port, not its time or
+    /// services. The key is this process's, so no peer can predict it.
+    pub(crate) fn addr_relay_id(&self, addr: &bitcoin::p2p::address::AddrV2, port: u16) -> u64 {
+        use std::hash::BuildHasher;
+        self.netgroup_key.hash_one((addr, port))
+    }
+
+    /// Core `RelayAddress`: the one or two of `peers` that hear address `id`,
+    /// the same ones for 24 hours. The period starts at another time of day
+    /// for each address.
+    pub(crate) fn addr_relay_peers<'a>(
+        &self,
+        id: u64,
+        now: u64,
+        peers: &'a [Arc<LivePeer>],
+    ) -> impl Iterator<Item = &'a Arc<LivePeer>> {
+        use std::hash::BuildHasher;
+        const ROTATE_SECS: u64 = 24 * 60 * 60;
+        let period = now.wrapping_add(id) / ROTATE_SECS;
+        let draw = self.netgroup_key.hash_one((id, period));
+        let mut ranked: Vec<_> = peers
+            .iter()
+            .map(|p| (self.netgroup_key.hash_one((draw, p.id)), p))
+            .collect();
+        ranked.sort_unstable_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+        let take = if draw & 1 == 0 { 1 } else { 2 };
+        ranked.into_iter().take(take).map(|(_, p)| p)
+    }
+
+    /// Record how an outbound dial of `addr` ended, as catch-up does for its
+    /// own dials. Only an address already in the book is touched. As in Core
+    /// (`fCountFailure`), an unreachable address counts only while another
+    /// outbound session is up: otherwise this node may be the one offline.
+    pub(crate) fn note_dial_result(&self, addr: crate::NetAddr, failed: Option<&NetError>) {
+        if matches!(failed, Some(NetError::Protocol("banned" | "discouraged"))) {
+            return;
+        }
+        let v1_only = failed.is_some_and(NetError::peer_lacks_v2);
+        if failed.is_some()
+            && !v1_only
+            && !self
+                .live_peers()
+                .iter()
+                .any(|p| !p.inbound && p.handshake_complete())
+        {
+            return;
+        }
+        let g = self.addrman.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(am) = g.as_ref() else {
+            return;
+        };
+        let mut book = am.lock().unwrap_or_else(|e| e.into_inner());
+        if book.entry_of(&addr).is_none() {
+            return;
+        }
+        if failed.is_some() {
+            book.note_connect_failed_addr(addr, v1_only);
+        } else {
+            book.note_connected_addr(addr);
+        }
+    }
+
     /// Learn IPv4/IPv6/Tor v3/I2P/CJDNS rows from BIP155 `addrv2`.
     ///
     /// Rows for a net this process cannot dial are not stored. Unroutable
@@ -4568,6 +4665,8 @@ impl PeerHub {
             tip_follow: AtomicBool::new(false),
             v1_transport: AtomicBool::new(false),
             wants_addrv2: AtomicBool::new(false),
+            addr_relay_asked: AtomicBool::new(false),
+            addr_known: Mutex::new(CappedSet::new()),
             wtxid_relay: AtomicBool::new(false),
             version_payload_len: AtomicUsize::new(0),
             next_local_addr_send: AtomicU64::new(0),

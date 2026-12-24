@@ -157,6 +157,18 @@ impl From<io::Error> for NetError {
 }
 
 impl NetError {
+    /// The peer answered an outbound dial without a usable BIP324 v2
+    /// handshake, so dialing the address again will not help.
+    pub fn peer_lacks_v2(&self) -> bool {
+        match self {
+            NetError::V1Peer | NetError::Bip324(_) => true,
+            NetError::Protocol(s) => {
+                s.contains("v2") || s.contains("verack") || s.contains("version")
+            }
+            _ => false,
+        }
+    }
+
     pub fn from_consensus(e: rbitcoin_consensus::ConsensusError) -> Self {
         match e {
             rbitcoin_consensus::ConsensusError::Cancelled => NetError::Cancelled,

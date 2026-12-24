@@ -1231,7 +1231,15 @@ async fn ibd_dial_refuses_discouraged_and_banned_onion_on_any_port() {
         )
         .unwrap();
 
-    for (pk, expected) in [([4; 32], "discouraged"), ([5; 32], "banned")] {
+    let auto = rbitcoin_net::peers::PeerConnType::OutboundFullRelay;
+    let manual = rbitcoin_net::peers::PeerConnType::Manual;
+    for (pk, conn_type, expected) in [
+        ([4; 32], auto, Some("discouraged")),
+        ([5; 32], auto, Some("banned")),
+        // The operator named this peer: only a ban refuses it, as in Core.
+        ([4; 32], manual, None),
+        ([5; 32], manual, Some("banned")),
+    ] {
         let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
         let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
         let sinks = PeerEventSinks {
@@ -1251,15 +1259,16 @@ async fn ibd_dial_refuses_discouraged_and_banned_onion_on_any_port() {
                 sinks,
                 rbitcoin_net::socks::Dialer::Direct,
                 Some(Arc::clone(&peers)),
-                rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
+                conn_type,
             ),
         )
         .await
         .expect("a refused IBD dial returns before the connect");
-        assert!(
-            matches!(res, Err(NetError::Protocol(msg)) if msg == expected),
-            "expected {expected} refusal"
-        );
+        let refused = match res {
+            Err(NetError::Protocol(msg @ ("discouraged" | "banned"))) => Some(msg),
+            _ => None,
+        };
+        assert_eq!(refused, expected, "{conn_type:?}");
     }
 }
 

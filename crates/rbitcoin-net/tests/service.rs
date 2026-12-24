@@ -175,38 +175,118 @@ fn custom_signet_uses_challenge_derived_magic() {
     );
 }
 
-/// A feeler does not use `prepare_outbound_session`. It still must not
-/// open a socket to an address that misbehaved.
-#[tokio::test]
-async fn feeler_does_not_dial_a_discouraged_address() {
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    peers.set_mock_now(1_700_000_000);
-    let addr = std::net::SocketAddr::from(([1, 2, 3, 4], 8333));
-    peers.note_misbehavior_addr(addr.ip());
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("feeler-discouraged");
-    let result = tokio::time::timeout(
-        std::time::Duration::from_millis(200),
+/// One outbound dial, to its end.
+async fn dial_once_as(
+    hub: &Arc<rbitcoin_net::ChainHub>,
+    peers: &Arc<rbitcoin_net::peers::PeerHub>,
+    addr: std::net::SocketAddr,
+    typ: rbitcoin_net::peers::PeerConnType,
+    dialer: rbitcoin_net::socks::Dialer,
+) -> Result<(), NetError> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
         run_outbound_session(
             rbitcoin_net::peers::DialTarget::Socket(addr),
             None,
             Magic::REGTEST,
             std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
-            std::sync::Arc::new(hub),
-            peers,
+            Arc::clone(hub),
+            Arc::clone(peers),
             "/rbitcoin:test/".into(),
-            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            rbitcoin_net::peers::PeerConnType::Feeler,
-            rbitcoin_net::socks::Dialer::Direct,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            typ,
+            dialer,
         ),
     )
-    .await;
-    let err = result
-        .expect("a refused feeler returns before the connect")
+    .await
+    .expect("the dial ends")
+}
+
+/// A peer this node picked itself is not dialed after it misbehaved; one the
+/// operator named is, as in Core. The refused proxy then fails that dial. A
+/// failure is recorded only while another outbound session is up, for a
+/// session and for a feeler, and a feeler that connects is recorded too.
+#[tokio::test]
+async fn only_a_manual_dial_reaches_a_discouraged_address() {
+    use rbitcoin_net::peers::PeerConnType;
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let bad = std::net::SocketAddr::from(([1, 2, 3, 4], 8333));
+    let gone = std::net::SocketAddr::from(([1, 2, 3, 5], 8333));
+    peers.note_misbehavior_addr(bad.ip());
+    let (_node_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("feeler-target");
+    let node = P2PNode::start(
+        "127.0.0.1:0".parse().unwrap(),
+        q,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .unwrap();
+    let book = Arc::new(std::sync::Mutex::new(rbitcoin_net::seeds::AddrMan::new()));
+    for addr in [bad, gone, node.local_addr] {
+        book.lock().unwrap().add(addr);
+    }
+    peers.set_addrman(Arc::clone(&book));
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("discouraged-dial");
+    let hub = Arc::new(hub);
+    let (held, refused) = rbitcoin_net::testutil::bind_std_loopback();
+    drop(held);
+    let refused = rbitcoin_net::socks::Dialer::socks(refused, false);
+    let dial = |addr, typ| dial_once_as(&hub, &peers, addr, typ, refused.clone());
+    let flags = |addr| {
+        let net = rbitcoin_net::NetAddr::from_socket(addr);
+        book.lock().unwrap().flags_of(&net)
+    };
+    for typ in [PeerConnType::Feeler, PeerConnType::OutboundFullRelay] {
+        let err = dial(bad, typ).await.unwrap_err();
+        assert!(
+            matches!(err, NetError::Protocol("discouraged")),
+            "{typ:?} dialed a discouraged address, got {err:?}"
+        );
+    }
+    let err = dial(bad, PeerConnType::Manual).await.unwrap_err();
+    assert!(!matches!(err, NetError::Protocol(_)), "manual: {err:?}");
+    dial(gone, PeerConnType::Feeler).await.unwrap_err();
+    for addr in [bad, gone] {
+        assert!(
+            !flags(addr).failed_last_connect(),
+            "with no outbound session up, this node may be offline"
+        );
+    }
+
+    let other = std::net::SocketAddr::from(([5, 6, 7, 8], 8333));
+    let up = peers.register(
+        other,
+        other,
+        &crate::ban::ver(),
+        false,
+        PeerConnType::OutboundFullRelay,
+    );
+    up.mark_handshake_complete();
+    dial(bad, PeerConnType::OutboundFullRelay)
+        .await
         .unwrap_err();
     assert!(
-        matches!(err, NetError::Protocol("discouraged")),
-        "feeler dialed a discouraged address, got {err:?}"
+        !flags(bad).failed_last_connect(),
+        "a refusal of our own is not a failed dial"
     );
+    for (addr, typ) in [(bad, PeerConnType::Manual), (gone, PeerConnType::Feeler)] {
+        dial(addr, typ).await.unwrap_err();
+        assert!(
+            flags(addr).failed_last_connect(),
+            "the failed {typ:?} dial is recorded"
+        );
+    }
+    let direct = rbitcoin_net::socks::Dialer::Direct;
+    dial_once_as(&hub, &peers, node.local_addr, PeerConnType::Feeler, direct)
+        .await
+        .unwrap();
+    assert!(
+        flags(node.local_addr).has_connected(),
+        "the feeler that connected is recorded"
+    );
+    node.shutdown().await;
 }
 
 /// A ban that lands while a feeler connect is still pending must stop
@@ -2028,6 +2108,9 @@ async fn cancelled_outbound_preparation_releases_its_row_and_socket() {
     .unwrap();
     let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = DialTarget::Socket(remote.local_addr().unwrap());
+    let book = Arc::new(std::sync::Mutex::new(rbitcoin_net::seeds::AddrMan::new()));
+    book.lock().unwrap().add_addr(target.net_addr());
+    node.peers.set_addrman(Arc::clone(&book));
     let preparing = tokio::spawn(prepare_outbound_session(
         target.clone(),
         None,
@@ -2095,6 +2178,13 @@ async fn cancelled_outbound_preparation_releases_its_row_and_socket() {
     assert!(
         node.peers.is_target_live(&target),
         "handover retains the peer"
+    );
+    assert!(
+        book.lock()
+            .unwrap()
+            .flags_of(&target.net_addr())
+            .has_connected(),
+        "the completed dial is recorded in the address book"
     );
     assert!(node.peers.disconnect_id(completed.id));
     drop(remote_handshake);
