@@ -3472,9 +3472,10 @@ pub struct AskTips {
 /// ([`confirmed_tip_above_anchor`]), then the anchor ([`unproved_anchor`]).
 /// A peer that does not have the guess still sends the gap from the highest
 /// one it shares, and a peer that has the candidate does not answer above
-/// the guess. A [`refetch_point`] is named there when the queue has no anchor
-/// or one above it, unless it is the stored top, which is named already. A
-/// full queue is look-ahead and names none.
+/// the guess. A [`refetch_point`] is named ahead of an anchor under it, and
+/// in place of one above it. With no anchor it is named unless it is the
+/// stored top, which is named already. A full queue is look-ahead and names
+/// none.
 #[doc(hidden)]
 pub fn header_ask_locator(st: &IbdWorkState, hub: &ChainHub) -> AskTips {
     let mut tips = AskTips {
@@ -3488,12 +3489,20 @@ pub fn header_ask_locator(st: &IbdWorkState, hub: &ChainHub) -> AskTips {
                 tips.refill.extend(ch.tip.hash);
             }
         }
-        // An anchor above the refetch point is not stored, so a reply that
-        // starts there cannot be written.
-        let anchor = match (unproved_anchor(st, hub), refetch_point(st, hub)) {
-            (Some(anchor), Some(low)) if low.1 < anchor.1 => Some(low),
-            (None, Some(low)) if stored_top_hash(st, hub) != Some(low.0) => Some(low),
-            (anchor, _) => anchor,
+        let anchor = unproved_anchor(st, hub);
+        let anchor = match refetch_point(st, hub) {
+            // Everything under the point is stored, so a reply from an anchor
+            // under it has nothing new.
+            Some(point) if anchor.is_some_and(|anchor| point.1 > anchor.1) => {
+                tips.refill.push(point.0);
+                anchor
+            }
+            // An anchor above the point is not stored, so a reply that starts
+            // there cannot be written.
+            Some(point) if anchor.is_some() || stored_top_hash(st, hub) != Some(point.0) => {
+                Some(point)
+            }
+            _ => anchor,
         };
         if let Some((anchor, anchor_h)) = anchor {
             tips.refill

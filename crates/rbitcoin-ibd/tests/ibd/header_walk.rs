@@ -6669,7 +6669,7 @@ fn assert_a_fork_off_the_walk_drops_its_checkpoints(walk_len: u32, windows: &[us
         .unwrap();
     let mut hub = Arc::into_inner(shared).expect("mine released the hub");
     // A short window is only looked at above the work floor.
-    let full = walk_len % 2_000 == 0;
+    let full = walk_len.is_multiple_of(2_000);
     set_min_work(&mut hub, [if full { 0xff } else { 0 }; 32]);
     let confirmed: Vec<Header> = mined.iter().map(|h| hub.header_of(h).unwrap()).collect();
     let fork = confirmed[1];
@@ -6734,6 +6734,18 @@ fn assert_a_fork_off_the_walk_drops_its_checkpoints(walk_len: u32, windows: &[us
         assert_eq!(rewind_to, [winning[2_002].block_hash()]);
         finish_mark(&mut st, &hub, 1, &mark);
         assert!(!st.header_walk.walk_quiet.contains(&1), "that was progress");
+        // A short queue on the confirmed tip, with work enough to keep that
+        // tip, is above the fork and below what is stored of the rival.
+        for (n, hdr) in headers_after(confirmed[2], 100, 40).iter().enumerate() {
+            let hash = hdr.block_hash();
+            st.record_height(hash, 4 + n as u32);
+            st.ordered.push_back(hash);
+        }
+        let AskTips { mut refill, walk } = header_ask_locator(&st, &hub);
+        refill.extend(walk.into_iter().map(|(_, hash)| hash));
+        let reply = core_reply(&winning, &refill, 2_000);
+        assert_eq!(reply[0].prev_blockhash, winning[2_002].block_hash());
+        st.ordered.clear();
     }
     let chains = [losing, winning.clone()];
     let stored = |_: &IbdWorkState| hub.header_of(&winning[2_002].block_hash()).is_some();
