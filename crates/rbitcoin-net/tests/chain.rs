@@ -5393,6 +5393,34 @@ fn reconsider_skips_a_branch_that_fails() {
     assert!(hub.fork_tips.read().unwrap().iter().any(|h| h == tip));
 }
 
+/// A block fails connect under two header branches and one of them is
+/// reconsidered. The other stays rejected, also after a restart: its mark
+/// stands in for the failure on disk.
+#[test]
+fn a_branch_beside_a_reconsidered_one_is_still_rejected_after_restart() {
+    let (dir, hub) = tmp_genesis_hub();
+    let gen = hub.tip_header().unwrap();
+    let mut bad = mine(gen.block_hash(), gen.time + 1, 1);
+    let cb = &mut bad.txdata[0].output[0].value;
+    *cb = Amount::from_sat(cb.to_sat() + 1);
+    seal_merkle(&mut bad);
+    rbitcoin_consensus::grind_regtest_pow(&mut bad.header);
+    let kids = [2, 3].map(|dt| mine(bad.block_hash(), gen.time + dt, 2).header);
+    for header in [&bad.header, &kids[0], &kids[1]] {
+        hub.ensure_header(header).unwrap();
+        hub.note_header_tip(header);
+    }
+    hub.accept_received_block(bad).expect_err("excess coinbase");
+    let kids = kids.map(|h| h.block_hash());
+    assert!(kids.iter().all(|h| hub.is_block_invalid(h)));
+    run_on_tip_accept(|| hub.reconsider_block_inner(kids[0])).unwrap();
+    drop(hub);
+    let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).unwrap();
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
+    assert!(!hub.is_block_invalid(&kids[0]));
+    assert!(hub.is_block_invalid(&kids[1]));
+}
+
 /// Core `ActivateBestChainStep` after `invalidateblock`: a fork block that
 /// fails connect is marked invalid with its descendants, the next fork is
 /// tried, and the call succeeds (#1258).

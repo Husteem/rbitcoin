@@ -4164,6 +4164,7 @@ impl ChainHub {
     /// Core marks each block under a rejected one. Here a side block is only
     /// invalid through the marked ancestor, so before `reconsiderblock hash`
     /// clears `ancestors`, mark the side branches that leave them elsewhere.
+    /// A mark that stands in for a failure kept across restart is kept too.
     /// Only tracked branches: one that [`ForkTips`] and the header tips have
     /// evicted is not found, and only a new block on it could bring it back.
     fn mark_branches_beside(&self, hash: BlockHash, ancestors: &HashSet<BlockHash>) {
@@ -4180,7 +4181,16 @@ impl ChainHub {
             walk = prev;
         }
         invalid.truncate(marked);
-        let invalid: HashSet<BlockHash> = invalid.into_iter().collect();
+        // From here on up the block is under a failure kept across restart.
+        let kept = {
+            let failed = self.invalidated.failed.read().unwrap();
+            invalid.iter().rposition(|h| failed.contains(h))
+        };
+        let invalid: HashMap<BlockHash, bool> = invalid
+            .into_iter()
+            .enumerate()
+            .map(|(i, h)| (h, kept.is_some_and(|k| i <= k)))
+            .collect();
         let mut tips: Vec<BlockHash> = self.fork_tips.read().unwrap().iter().collect();
         tips.extend(self.header_tips.read().unwrap().hashes());
         tips.extend(self.held_bodies.read().unwrap().keys());
@@ -4193,8 +4203,11 @@ impl ChainHub {
                 let Some(parent) = self.prev_of(&child) else {
                     break;
                 };
-                if invalid.contains(&parent) {
+                if let Some(&kept) = invalid.get(&parent) {
                     beside.push(child);
+                    if kept {
+                        self.invalidated.keep_failed(child);
+                    }
                     break;
                 }
                 if self.is_connected(&parent) {
