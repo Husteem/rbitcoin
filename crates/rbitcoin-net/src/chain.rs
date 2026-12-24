@@ -1238,9 +1238,12 @@ pub struct ChainHub {
     /// Block hashes we already issued getdata for (any peer).
     pub asked_blocks: Arc<AskedBlocks>,
     /// `getblockfrompeer` restores of pruned heights: hash to (height, peer
-    /// id). The body, when it arrives, goes to the seqsigwit restore instead
-    /// of the duplicate path.
-    seqsigwit_restores: std::sync::Mutex<HashMap<BlockHash, (u32, u64)>>,
+    /// id, unpin epoch when admitted). The body, when it arrives, goes to the
+    /// seqsigwit restore instead of the duplicate path.
+    seqsigwit_restores: std::sync::Mutex<HashMap<BlockHash, (u32, u64, u64)>>,
+    /// Bumped by each successful `unpinseqsigwit`
+    /// ([`Self::note_seqsigwit_unpinned`]).
+    seqsigwit_unpin_epoch: AtomicU64,
     /// `prefix[h] = work through height h` on the best chain. Process cache;
     /// rebuilt from wire headers when short, truncated on disconnect.
     pub chain_work_prefix: RwLock<Vec<Work>>,
@@ -1473,6 +1476,7 @@ impl ChainHub {
             prefill_plan: std::sync::Mutex::new(None),
             asked_blocks: Arc::default(),
             seqsigwit_restores: std::sync::Mutex::new(HashMap::new()),
+            seqsigwit_unpin_epoch: AtomicU64::new(0),
             chain_work_prefix: RwLock::new(Vec::new()),
             finished_ibd: AtomicBool::new(false),
             blocks_only: AtomicBool::new(false),
@@ -1518,7 +1522,7 @@ impl ChainHub {
     /// entries whose body never came or whose restore failed.
     pub const MAX_SEQSIGWIT_RESTORES: usize = 1024;
 
-    fn seqsigwit_restores(&self) -> std::sync::MutexGuard<'_, HashMap<BlockHash, (u32, u64)>> {
+    fn seqsigwit_restores(&self) -> std::sync::MutexGuard<'_, HashMap<BlockHash, (u32, u64, u64)>> {
         self.seqsigwit_restores
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1543,24 +1547,26 @@ impl ChainHub {
         queue: impl FnOnce() -> Result<(), E>,
     ) -> Result<SeqsigwitRestoreAdmit, E> {
         let mut g = self.seqsigwit_restores();
-        if let Some(&(_, owner)) = g.get(&hash) {
+        if let Some(&(_, owner, _)) = g.get(&hash) {
             if owner == peer && pending(&hash, owner) {
                 return Ok(SeqsigwitRestoreAdmit::Pending);
             }
         } else if g.len() >= Self::MAX_SEQSIGWIT_RESTORES {
-            g.retain(|h, (_, owner)| pending(h, *owner));
+            g.retain(|h, (_, owner, _)| pending(h, *owner));
             if g.len() >= Self::MAX_SEQSIGWIT_RESTORES {
                 return Ok(SeqsigwitRestoreAdmit::Full);
             }
         }
         queue()?;
-        g.insert(hash, (height, peer));
+        g.insert(hash, (height, peer, self.seqsigwit_unpin_epoch()));
         Ok(SeqsigwitRestoreAdmit::Queued)
     }
 
     /// The restore reserved for `hash`: (height, peer id).
     pub fn seqsigwit_restore_reserved(&self, hash: &BlockHash) -> Option<(u32, u64)> {
-        self.seqsigwit_restores().get(hash).copied()
+        self.seqsigwit_restores()
+            .get(hash)
+            .map(|&(height, peer, _)| (height, peer))
     }
 
     /// The height to restore when `hash` is reserved for `peer`. The
@@ -1569,16 +1575,36 @@ impl ChainHub {
     pub fn seqsigwit_restore_for(&self, hash: &BlockHash, peer: u64) -> Option<u32> {
         self.seqsigwit_restores()
             .get(hash)
-            .filter(|(_, owner)| *owner == peer)
-            .map(|(h, _)| *h)
+            .filter(|(_, owner, _)| *owner == peer)
+            .map(|(h, _, _)| *h)
     }
 
-    /// The restore of `hash` is pinned: drop its reservation, whichever peer
-    /// holds it now. A restore moved to another peer while this one was
-    /// being written has nothing left to do; left reserved, its body could
-    /// pin the height again after an `unpinseqsigwit`.
-    pub fn finish_seqsigwit_restore(&self, hash: &BlockHash) {
-        self.seqsigwit_restores().remove(hash);
+    /// The unpin epoch now. A restore reads it before it starts and hands it
+    /// to [`Self::finish_seqsigwit_restore`].
+    pub fn seqsigwit_unpin_epoch(&self) -> u64 {
+        self.seqsigwit_unpin_epoch.load(Ordering::Acquire)
+    }
+
+    /// `unpinseqsigwit` removed a pin. Restores admitted from now on are
+    /// newer than any restore already being written.
+    pub fn note_seqsigwit_unpinned(&self) {
+        self.seqsigwit_unpin_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The restore of `hash` that started at unpin epoch `started` is
+    /// pinned: drop the hash's reservation, whichever peer holds it now, if
+    /// it was admitted no later than that epoch. A restore moved to another
+    /// peer while this one was being written has nothing left to do; left
+    /// reserved, its body could pin the height again after an
+    /// `unpinseqsigwit`. One admitted after an unpin is a new request and
+    /// stays.
+    pub fn finish_seqsigwit_restore(&self, hash: &BlockHash, started: u64) {
+        let mut g = self.seqsigwit_restores();
+        if g.get(hash)
+            .is_some_and(|&(_, _, admitted)| admitted <= started)
+        {
+            g.remove(hash);
+        }
     }
 
     pub fn already_have_or_asked_block(&self, hash: &BlockHash) -> bool {

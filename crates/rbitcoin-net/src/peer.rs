@@ -878,6 +878,10 @@ pub struct RequestedBlocks {
     asks: HashMap<BlockHash, BlockAsk>,
     /// Asked by `getblockfrompeer` ([`queue_operator_block_fetches`]).
     operator: HashSet<BlockHash>,
+    /// Operator `getdata`s per hash this session's peer has not answered
+    /// yet. Not cleared by [`Self::remove`]: an ask that moved away and back
+    /// still has its first `getdata` on the wire.
+    operator_unanswered: HashMap<BlockHash, u32>,
 }
 
 impl RequestedBlocks {
@@ -945,6 +949,26 @@ impl RequestedBlocks {
 
     pub fn is_operator(&self, hash: &BlockHash) -> bool {
         self.operator.contains(hash)
+    }
+
+    /// An operator `getdata` for `hash` went out.
+    pub fn note_operator_getdata(&mut self, hash: BlockHash) {
+        *self.operator_unanswered.entry(hash).or_default() += 1;
+    }
+
+    /// The peer answered one `getdata` for `hash` (a body or a `notfound`).
+    /// Peers answer in order, so this is the oldest. Returns how many
+    /// operator `getdata`s for `hash` are still unanswered.
+    pub fn answer_operator_getdata(&mut self, hash: &BlockHash) -> u32 {
+        let Some(n) = self.operator_unanswered.get_mut(hash) else {
+            return 0;
+        };
+        *n -= 1;
+        let left = *n;
+        if left == 0 {
+            self.operator_unanswered.remove(hash);
+        }
+        left
     }
 
     /// Release the hub ask while the getdata stays in flight on this
@@ -3626,6 +3650,7 @@ pub fn queue_operator_block_fetches(
         }
         rbitcoin_log::info!("p2p: getblockfrompeer {hash} from peer={}", session.id);
         follow.requested_blocks.mark_operator(hash);
+        follow.requested_blocks.note_operator_getdata(hash);
         session.finish_block_fetch(&hash);
         for p in peers.iter().flat_map(|ph| ph.live_peers()) {
             if p.id != session.id && p.block_download_owns(&hash) {
@@ -6572,7 +6597,9 @@ pub fn on_notfound(hub: &ChainHub, session: Option<&crate::peers::LivePeer>, ite
 /// The peer has no body for a `getblockfrompeer` ask: settle that ask on
 /// this session, so the call can be repeated (here or on another peer) at
 /// once instead of waiting out the download timeout. Only operator asks:
-/// for other block asks a `notfound` changes nothing, as in Core.
+/// for other block asks a `notfound` changes nothing, as in Core. A
+/// `notfound` that answers an earlier `getdata` for the hash (one sent
+/// before the ask moved away and back) leaves the newer ask in flight.
 #[doc(hidden)]
 pub fn settle_operator_block_notfound(
     follow: &mut PeerFollowState,
@@ -6584,9 +6611,11 @@ pub fn settle_operator_block_notfound(
         else {
             continue;
         };
-        if !follow.requested_blocks.is_operator(h) {
+        let unanswered = follow.requested_blocks.answer_operator_getdata(h);
+        if unanswered > 0 || !follow.requested_blocks.is_operator(h) {
             continue;
         }
+        drop_pending_cmpct(follow, session, *h);
         drop(follow.requested_blocks.remove(h));
         if let Some(s) = session {
             s.drop_block_request(h);
@@ -7879,6 +7908,7 @@ pub async fn on_block(
 ) -> Result<(), NetError> {
     let hash = block.block_hash();
     consume_moved_block_ask(follow, session, hash);
+    follow.requested_blocks.answer_operator_getdata(&hash);
     let merkle = crate::compact::block_txid_merkle(&block.txdata);
     let mutated = if merkle.is_none_or(|(root, _)| root != block.header.merkle_root.to_byte_array())
     {
@@ -7922,8 +7952,9 @@ pub async fn on_block(
         if let Some(s) = session.filter(|_| operator_ask) {
             if let Some(height) = hub.seqsigwit_restore_for(&hash, s.id) {
                 s.drop_block_request(&hash);
+                let epoch = hub.seqsigwit_unpin_epoch();
                 if restore_seqsigwit_from_peer(hub, height, block, s).await {
-                    hub.finish_seqsigwit_restore(&hash);
+                    hub.finish_seqsigwit_restore(&hash, epoch);
                 }
             }
         }

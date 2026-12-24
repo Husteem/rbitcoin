@@ -14952,7 +14952,8 @@ async fn operator_block_fetch_restores_and_pins_a_pruned_height() {
 /// Restore admission is one step under the reservation lock. The same peer
 /// with its ask pending queues nothing; a failed admission leaves the
 /// previous reservation; another peer takes it over; a pinned restore
-/// clears the reservation whichever peer holds it. At the cap a new hash
+/// clears the reservation whichever peer holds it, unless it was admitted
+/// after an unpin. At the cap a new hash
 /// drops only reservations whose ask has ended, and is refused otherwise.
 #[test]
 fn seqsigwit_restore_admission_keeps_other_reservations() {
@@ -14984,15 +14985,23 @@ fn seqsigwit_restore_admission_keeps_other_reservations() {
     );
     assert_eq!(hub.seqsigwit_restore_reserved(&h(0)), Some((5, 2)));
     assert_eq!(hub.seqsigwit_restore_for(&h(0), 1), None);
-    hub.finish_seqsigwit_restore(&h(0));
+    let started = hub.seqsigwit_unpin_epoch();
+    hub.finish_seqsigwit_restore(&h(0), started);
     assert_eq!(
         hub.seqsigwit_restore_reserved(&h(0)),
         None,
-        "a pinned restore clears the reservation, whichever peer holds it"
+        "a pinned restore clears a reservation from before it started, whichever peer holds it"
     );
+    hub.note_seqsigwit_unpinned();
     assert_eq!(
         hub.admit_seqsigwit_restore(h(0), 5, 2, live, ok),
         Ok(Admit::Queued)
+    );
+    hub.finish_seqsigwit_restore(&h(0), started);
+    assert_eq!(
+        hub.seqsigwit_restore_reserved(&h(0)),
+        Some((5, 2)),
+        "a request admitted after an unpin outlives a restore that started before it"
     );
 
     let cap = rbitcoin_net::chain::ChainHub::MAX_SEQSIGWIT_RESTORES as u32;
@@ -15090,6 +15099,42 @@ async fn operator_block_fetch_settles_on_notfound() {
         asked_witness(&sent(&mut out_rx), picked),
         "asking again sends a new getdata"
     );
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// A `notfound` answers the oldest `getdata` for the hash. When an ask moved
+/// off this session and back, the first `getdata` is still on the wire: its
+/// `notfound` leaves the newer ask in flight, and only the second settles it.
+#[tokio::test]
+async fn operator_block_fetch_late_notfound_keeps_the_newer_ask() {
+    let (dir, hub) =
+        rbitcoin_net::chain::tiny_regtest_hub_labeled("getblockfrompeer-late-notfound");
+    hub.ensure_genesis().unwrap();
+    let picked = BlockHash::from_byte_array([0x86; 32]);
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (peer, out_tx, mut out_rx) = fetch_session(&peers, 18490);
+    let mut follow = PeerFollowState::new();
+    let notfound = [Inventory::WitnessBlock(picked)];
+
+    peers.fetch_block_from(peer.id, picked).unwrap();
+    queue_operator_block_fetches(&hub, &out_tx, &mut follow, &peer).unwrap();
+    assert!(asked_witness(&sent(&mut out_rx), picked));
+    // The ask moves away, as another session's heartbeat takes it over.
+    drop(follow.requested_blocks.remove(&picked));
+    peer.drop_block_request(&picked);
+    // And back: a second getdata for the same hash.
+    peers.fetch_block_from(peer.id, picked).unwrap();
+    queue_operator_block_fetches(&hub, &out_tx, &mut follow, &peer).unwrap();
+    assert!(asked_witness(&sent(&mut out_rx), picked));
+
+    settle_operator_block_notfound(&mut follow, Some(peer.as_ref()), &notfound);
+    assert!(
+        follow.block_in_flight(&picked) && peer.block_download_owns(&picked),
+        "the first getdata's notfound leaves the newer ask"
+    );
+    settle_operator_block_notfound(&mut follow, Some(peer.as_ref()), &notfound);
+    assert!(!follow.block_in_flight(&picked));
+    assert!(!peer.block_download_owns(&picked));
     let _ = std::fs::remove_dir_all(dir.path());
 }
 

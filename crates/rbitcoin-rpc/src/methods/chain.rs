@@ -133,6 +133,9 @@ pub fn unpinseqsigwit(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Val
             "Seqsigwit pin not found",
         ));
     }
+    // A restore already being written must not clear a `getblockfrompeer`
+    // restore asked after this unpin.
+    ctx.chain.note_seqsigwit_unpinned();
     Ok(json!(true))
 }
 
