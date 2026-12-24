@@ -1008,14 +1008,14 @@ fn gbt_template_inner(
     chain: &rbitcoin_net::ChainHub,
     mempool: &rbitcoin_net::MempoolHub,
     blocksonly: bool,
-    warnings: Vec<String>,
+    warnings: impl Fn() -> Vec<String>,
 ) -> Result<Value, Value> {
     // Core builds the whole template under `cs_main`. Here a block can connect
     // between the header reads and the selection, so start over when one did.
     // That is rare, and reads its few header rows without a permit.
     loop {
         let gen = mempool.template_mark_gen();
-        let sketch = gbt_sketch(query, chain, mempool, blocksonly, warnings.clone())?;
+        let sketch = gbt_sketch(query, chain, mempool, blocksonly, warnings())?;
         // Selection and the transaction JSON do not read the store.
         rbitcoin_net::release_store_permit();
         #[cfg(debug_assertions)]
@@ -1028,13 +1028,9 @@ fn gbt_template_inner(
 }
 
 pub fn gbt_template(ctx: &RpcContext) -> Result<Value, Value> {
-    gbt_template_inner(
-        &ctx.query,
-        &ctx.chain,
-        &ctx.mempool,
-        ctx.blocksonly,
-        rpc_warnings(ctx),
-    )
+    gbt_template_inner(&ctx.query, &ctx.chain, &ctx.mempool, ctx.blocksonly, || {
+        rpc_warnings(ctx)
+    })
 }
 
 /// Build a block template directly from the node's chain and mempool hubs
@@ -1046,7 +1042,7 @@ pub fn gbt_template_from_hub(
     blocksonly: bool,
 ) -> Result<Value, Value> {
     let warnings =
-        rbitcoin_net::versionbit_warning_strings(chain.query.as_ref(), network, &chain.params);
+        || rbitcoin_net::versionbit_warning_strings(chain.query.as_ref(), network, &chain.params);
     gbt_template_inner(&chain.query, chain, mempool, blocksonly, warnings)
 }
 

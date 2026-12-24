@@ -3464,6 +3464,9 @@ fn template_selection_does_not_hold_the_store_permit() {
         // pair that pool with the tip before it.
         let spk = bitcoin::ScriptBuf::from_bytes(vec![0x51]);
         let mined = ctx.chain.generate_pool_for_rpc_async(1, spk).await.unwrap();
+        // A warning that starts meanwhile stands for one that block brings.
+        ctx.query.set_trust_peer(true);
+        ctx.peers.set_trust_peer(None, Some("peer.example".into()));
         _clear.0.release();
         let response = timeout(Duration::from_secs(5), gbt)
             .await
@@ -3475,6 +3478,8 @@ fn template_selection_does_not_hold_the_store_permit() {
             .unwrap();
         let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(reply["result"]["previousblockhash"], mined[0].to_string());
+        let warnings = reply["result"]["warnings"].to_string();
+        assert!(warnings.contains("peer.example"), "{reply}");
     });
 }
 
