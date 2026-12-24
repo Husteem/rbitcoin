@@ -3947,11 +3947,10 @@ impl ChainHub {
         let mut related: HashSet<BlockHash> = HashSet::new();
         related.insert(hash);
         let mut walk = hash;
-        for _ in 0..10_000 {
-            let Some(prev) = self.prev_of(&walk) else {
-                break;
-            };
-            // The zero parent has no header row. The next `prev_of` ends the walk.
+        // To the active chain however far it is: an ancestor left marked would
+        // keep `hash` off the chain. The zero parent has no header row, which
+        // ends the walk.
+        while let Some(prev) = self.prev_of(&walk) {
             related.insert(prev);
             if self.is_connected(&prev) {
                 break;
@@ -3972,9 +3971,15 @@ impl ChainHub {
                 inv.remove(h);
             }
         }
-        // A block that failed validation is marked but on no path.
-        let marked = self.invalidated.set.read().unwrap().clone();
-        let under: Vec<BlockHash> = marked
+        // A block that failed validation is marked but on no path. A block
+        // still on a path is not under `hash`, or the path was taken whole.
+        let mut marked = self.invalidated.set.read().unwrap().clone();
+        for path in self.invalidated.paths.read().unwrap().iter() {
+            for h in &path.hashes {
+                marked.remove(h);
+            }
+        }
+        let under: HashSet<BlockHash> = marked
             .into_iter()
             .filter(|h| self.descends_from(*h, hash))
             .collect();
@@ -4189,7 +4194,7 @@ impl ChainHub {
         taken
     }
 
-    /// Whether `ancestor` is under `hash`. Off the active chain this walks
+    /// Whether `ancestor` is an ancestor of `hash`. Off the active chain this walks
     /// the parents; from the first connected one on, heights decide.
     fn descends_from(&self, hash: BlockHash, ancestor: BlockHash) -> bool {
         let connected_at = |h: &BlockHash| self.query.published_height_of_hash(&h.to_byte_array());
