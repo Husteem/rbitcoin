@@ -5545,8 +5545,9 @@ impl MempoolHub {
 
     /// Run a peer's `admit`, then promote the orphans it unlocked. `admit`
     /// hands its result over itself: the peer that delivers a parent does not
-    /// wait for the orphans others parked on it, as in Core, which verifies
-    /// one orphan per turn of the peer that announced it.
+    /// wait for the orphans others parked on it. Core has the same aim with a
+    /// work set per announcer. Here the whole tree follows in this task, one
+    /// orphan per [`OrphanTurn::Shared`] turn.
     pub(crate) async fn admit_then_promote(
         self: &Arc<Self>,
         admit: impl std::future::Future<Output = ()>,
@@ -6124,15 +6125,29 @@ impl MempoolHub {
             }
             let from = origin.peer();
             let hub = Arc::clone(self);
-            let tx_p = tx;
-            let missing_p = missing;
-            return crate::reactor::off_pool(move || {
-                let parked = hub.lock_write().park_orphan_from(&tx_p, missing_p, from);
+            let tx_p = tx.clone();
+            let parked = crate::reactor::off_pool(move || {
+                let parked = {
+                    let mut g = hub.lock_write();
+                    // Its promotion may be over, and then none would find this.
+                    if missing.iter().any(|p| g.graph.contains(p)) {
+                        return None;
+                    }
+                    g.park_orphan_from(&tx_p, missing, from)
+                };
                 let us = t0.elapsed().as_micros() as u64;
                 hub.meter_accept_stages(lock_us, stages);
-                hub.finish_accept_err(us, parked)
+                Some(hub.finish_accept_err(us, parked))
             })
             .await;
+            return match parked {
+                Some(result) => result,
+                // A parent entered since the prepare.
+                None => {
+                    Box::pin(self.accept_with_utxo_async_inner(tx, origin, path, None, allow_pair))
+                        .await
+                }
+            };
         }
         enum PrepareFailStep {
             Done(AcceptError),
