@@ -552,7 +552,8 @@ A hot-store sidecar `seqsigwit.reloc` records the split. Opening without
 `--datadir-cold` then refuses. Do not leave a cold file in both places.
 
 `--prune-seqsigwit` is not this split. It writes `{store}/seqsigwit.prune` (the
-pruneheight) and keeps the 288-height window at
+pruneheight) and keeps the configured keep window
+(`--prune-seqsigwit-keep-heights`, default 288) plus pinned heights at
 `{store}/seqsigwit.keep/{height}.ssw` on the **hot** store. The witness stem
 (`seqsigwit.body`, `seqsigwit.loc`, and its off/ovf) stays a header, including
 when those files sit on `--datadir-cold`. Enabling the flag on an archive copies
