@@ -3701,6 +3701,10 @@ pub fn queue_operator_block_fetches(
             // getdata, but the ask is now the operator's pick. A body only
             // half-received as a compact block is asked for in full below,
             // so a `blocktxn` fallback cannot drop the operator's pick.
+            let _calls = peers.as_ref().map(|ph| ph.fetch_block_calls_guard());
+            if !session.block_fetch_queued(&hash) {
+                continue;
+            }
             follow.requested_blocks.mark_operator(hash);
             session.finish_block_fetch(&hash);
             move_block_ask_off_other_sessions(session, hash);
@@ -3712,11 +3716,6 @@ pub fn queue_operator_block_fetches(
             break;
         }
         let _moving = peers.as_ref().map(|ph| ph.operator_fetch_guard());
-        // A newer request on another session took this queued ask off while
-        // this pass waited for the guard.
-        if !session.block_fetch_queued(&hash) {
-            continue;
-        }
         // Checked again under the guard: a seqsigwit restore that moved to
         // another session since the check above, which that session may
         // already have asked, leaves nothing to ask for here.
@@ -3725,6 +3724,12 @@ pub fn queue_operator_block_fetches(
                 session.finish_block_fetch(&hash)
             })
         {
+            continue;
+        }
+        let _calls = peers.as_ref().map(|ph| ph.fetch_block_calls_guard());
+        // A newer request on another session took this queued ask off while
+        // this pass waited for the guards.
+        if !session.block_fetch_queued(&hash) {
             continue;
         }
         let sent = send_block_getdata(
@@ -3773,6 +3778,8 @@ fn room_for_operator_ask(follow: &PeerFollowState, hash: &BlockHash) -> bool {
 /// skipped while the in-flight budget is full.
 fn mark_operator_asks_in_flight(follow: &mut PeerFollowState, session: &crate::peers::LivePeer) {
     for hash in session.queued_block_fetches() {
+        let peers = session.peer_hub();
+        let _calls = peers.as_ref().map(|ph| ph.fetch_block_calls_guard());
         if !session.block_fetch_queued(&hash) {
             continue;
         }
