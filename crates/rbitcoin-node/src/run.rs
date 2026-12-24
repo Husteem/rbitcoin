@@ -336,6 +336,25 @@ pub fn spawn_fee_history_backfill(mempool: &Arc<MempoolHub>) {
     });
 }
 
+fn spawn_startup_notify(cmd: String) {
+    let spawned = std::thread::Builder::new()
+        .name("startup-notify".into())
+        .spawn(move || {
+            match std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&cmd)
+                .status()
+            {
+                Ok(st) if st.success() => {}
+                Ok(st) => warn!("startup-notify exited {st}: {cmd}"),
+                Err(e) => warn!("startup-notify failed: {e}: {cmd}"),
+            }
+        });
+    if let Err(e) = spawned {
+        warn!("startup-notify thread failed: {e}");
+    }
+}
+
 #[cfg(all(debug_assertions, feature = "testutil"))]
 thread_local! {
     /// `(calls to let through, then calls to fail)`.
@@ -1578,20 +1597,20 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         }
     }
 
+    let entering_follow =
+        tip_follow_ready && config.max_run_secs != Some(0) && !shutdown.requested();
+    if entering_follow {
+        status.enter(Phase::Following);
+    }
     if let Some(cmd) = config
         .startup_notify
         .as_deref()
         .filter(|_| !shutdown.requested())
     {
-        match std::process::Command::new("sh").arg("-c").arg(cmd).status() {
-            Ok(st) if st.success() => {}
-            Ok(st) => warn!("startup-notify exited {st}: {cmd}"),
-            Err(e) => warn!("startup-notify failed: {e}: {cmd}"),
-        }
+        spawn_startup_notify(cmd.to_owned());
     }
 
-    if tip_follow_ready && config.max_run_secs != Some(0) && !shutdown.requested() {
-        status.enter(Phase::Following);
+    if entering_follow {
         let deadline = config
             .max_run_secs
             .map(|s| Instant::now() + Duration::from_secs(s));
