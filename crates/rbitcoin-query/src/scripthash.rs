@@ -1351,10 +1351,17 @@ impl Query {
         {
             return Ok(());
         }
+        // A confirm write publishes a block before it writes the spend slots
+        // of the outputs the block spends. A join read in between answers
+        // this call only: under no block's hash, the next read joins again.
+        let tip_hash = match self.store.spend_annotate_pending() {
+            Some(from) if from <= view.height.0 => [0u8; 32],
+            _ => view.hash,
+        };
         let joined = self.sh_join(scripthash, ShJoinNeed::BALANCE, None, view)?;
         *slot = Some(Arc::new(ShJoinSlot {
             scripthash: *scripthash,
-            tip_hash: view.hash,
+            tip_hash,
             joined,
         }));
         Ok(())
