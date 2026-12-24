@@ -15040,6 +15040,35 @@ fn seqsigwit_restore_admission_keeps_other_reservations() {
     let _ = std::fs::remove_dir_all(dir.path());
 }
 
+/// After the unanswered counts overflow, a full-block `getdata` still on
+/// the wire for a hash asked here is still known: a compact partial's
+/// expiry does not ask for that body again. An answer clears it, and a
+/// partial with no full ask still falls back to one.
+#[test]
+fn full_getdata_outstanding_survives_unanswered_overflow() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("full-getdata-overflow");
+    let mut requested = RequestedBlocks::default();
+    let h = |i: u32| {
+        let mut b = [0xffu8; 32];
+        b[..4].copy_from_slice(&i.to_le_bytes());
+        BlockHash::from_byte_array(b)
+    };
+    let full = h(5000);
+    let compact_only = h(5001);
+    requested.ask(&hub, full);
+    requested.ask(&hub, compact_only);
+    requested.note_getdata(full);
+    for i in 0..1025 {
+        requested.note_getdata(h(i));
+    }
+    assert_ne!(requested.answer_getdata(&h(0)), 0, "the counts overflowed");
+    assert!(requested.full_getdata_outstanding(&full));
+    assert!(!requested.full_getdata_outstanding(&compact_only));
+    requested.answer_getdata(&full);
+    assert!(!requested.full_getdata_outstanding(&full));
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
 /// A repeat `getblockfrompeer` that finds its own ask still pending keeps
 /// that ask but takes the height's current unpin epoch: after an unpin it
 /// is a new request, which a restore that started before survives.
