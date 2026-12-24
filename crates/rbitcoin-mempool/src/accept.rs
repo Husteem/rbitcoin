@@ -2181,7 +2181,7 @@ impl ActiveMempool {
         self.last_evicted.clear();
         // Only a pool loaded over its limit, or a reserve used up, gets here.
         // The insert itself then checks that no parent of `tx` left.
-        let made_room = if trim && self.store.is_full() {
+        let made_room = if self.store.is_full() {
             self.evict_to_budget()
         } else {
             Vec::new()

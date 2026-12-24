@@ -7,5 +7,6 @@ Fixed
   to 983,040 transactions; the rest of the table is left for a reorg or a
   package (#2626).
 - **At that limit, a cheap transaction no longer takes the slot of one that
-  pays more.** A package with a member that is refused no longer costs another
-  transaction its place either (#2626).
+  pays more.** A package that fails a check of one of its members no longer
+  costs another transaction its place either. One that is too cheap for the
+  full pool still can, as before (#2626).

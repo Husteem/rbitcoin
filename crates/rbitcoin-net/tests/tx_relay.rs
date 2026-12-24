@@ -909,7 +909,7 @@ fn full_pool_evicts_by_the_prioritised_fee() {
     hub.admit(&fifty).unwrap();
     pool([&thirty, &fifty]);
 
-    // The slot check asks the same question before it frees a slot.
+    // The limit on the number of txs ranks by the same fee.
     rbitcoin_mempool::testutil::pin_live_limit(&mut hub.lock_write().store);
     let late = paying(6, 1);
     lift(&late, 200);
@@ -2866,7 +2866,7 @@ fn eviction_priority_and_relay_map_unindexing() {
     assert_eq!(hub.remove_for_block(&[low_id]), 0);
     assert_eq!(hub.fee_delta(&low_id), 0);
 
-    // 3. Full slot-table eviction unindexes the evicted tx from sh_index & relay_index.
+    // 3. An eviction at the live limit unindexes the evicted tx from sh_index & relay_index.
     let (_dir3, hub) = open_relay_hub(q);
     hub.note_mock_now(10);
     let first = spend_true(cbs[0], 2_000, spk.clone());
@@ -2874,7 +2874,7 @@ fn eviction_priority_and_relay_map_unindexing() {
     let first_id = first.compute_txid();
     hub.admit(&first).expect("first");
     rbitcoin_mempool::testutil::pin_live_limit(&mut hub.lock_write().store);
-    hub.admit(&second).expect("second evicts for a slot");
+    hub.admit(&second).expect("the trim drops the first");
     assert!(!hub.contains(&first_id) && hub.contains(&second.compute_txid()));
     assert!(!hub.sh_index.lock().unwrap().by_tx.contains_key(&first_id));
     {

@@ -2596,6 +2596,15 @@ fn a_pool_with_no_slot_left_makes_room_for_the_next_tx() {
     mp.accept_tx(&orphaned, &utxos, TIP_OK).unwrap_err();
     assert_eq!(package_live_set(&mp), BTreeSet::from([ids[2], ids[3]]));
 
+    // A package makes room too, before its first member.
+    let (_dir, mut mp, ids, new, utxos) = full();
+    mp.accept_package(std::slice::from_ref(&new), &utxos, TIP_OK)
+        .expect("it pays most");
+    assert_eq!(
+        package_live_set(&mp),
+        BTreeSet::from([ids[3], new.compute_txid()])
+    );
+
     let (_dir, mut mp, ids, _, _) = full();
     assert_eq!(
         BTreeSet::from_iter(mp.begin_reorg()),
@@ -2604,10 +2613,10 @@ fn a_pool_with_no_slot_left_makes_room_for_the_next_tx() {
     assert_eq!(mp.end_reorg(), Vec::new());
 }
 
-/// A pool pinned at its slot cap reuses the slot each admit evicts, so the
-/// dead payload that slot named stays in the body while the new admit appends.
-/// Dead slot counts stay at zero after every append, so a body that only
-/// compacts on dead slots grows with the churn. Sustained admission must
+/// A pool at its live limit reuses the slot the last trim freed, so the dead
+/// payload that slot named stays in the body while the new admit appends.
+/// One slot is dead after every admit, so a body that only compacts on dead
+/// slots grows with the churn. Sustained admission must
 /// compact the orphaned bytes too.
 #[test]
 fn sustained_slot_reuse_compacts_the_dead_body() {
@@ -2628,7 +2637,8 @@ fn sustained_slot_reuse_compacts_the_dead_body() {
         mp.accept_tx(&spend_tx(*op, 100_000 - fee), &utxos, TIP_OK)
             .unwrap();
     }
-    assert_eq!(mp.live_count(), 16);
+    let (_free, live, dead) = mp.store.slot_stats();
+    assert_eq!((live, dead), (16, 1), "each admit reused a slot");
     let body = mp.store.body_logical_len().unwrap();
     assert!(
         body <= live_body * 5 / 2 + 512,
