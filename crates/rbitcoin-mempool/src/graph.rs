@@ -346,7 +346,7 @@ impl TxGraph {
         }
     }
 
-    fn fee_delta(&self, txid: Txid) -> i64 {
+    pub(crate) fn fee_delta(&self, txid: Txid) -> i64 {
         self.fee_deltas.get(&txid).copied().unwrap_or(0)
     }
 

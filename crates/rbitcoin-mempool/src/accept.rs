@@ -2253,8 +2253,10 @@ impl ActiveMempool {
         // A spared insert (see the weight trim below) is not refused for a
         // trim that would not drop it.
         let spare = prep.restoring || !conflict_set.is_empty();
+        // The trim ranks on the delta set now, which can be newer than `deltas`.
+        let ranked_fee = policy::modified_fee_sat(fee_sat, self.graph.fee_delta(txid));
         let mut evicted = match self.ensure_free_slot(
-            (trim_now && !spare).then_some((modified_fee_sat, adj_weight, weight)),
+            (trim_now && !spare).then_some((ranked_fee, adj_weight, weight)),
             &protected,
         ) {
             Ok(evicted) => evicted,

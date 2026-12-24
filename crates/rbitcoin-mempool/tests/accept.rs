@@ -1097,6 +1097,57 @@ fn package_trim_refuses_before_evicting_a_resident() {
     assert!(mp.take_failed_evictions().is_empty());
 }
 
+/// The operator takes a delta back between the fee snapshot and the commit.
+/// The trim ranks the tx without it, so the tx takes no resident's slot.
+#[test]
+fn a_stale_fee_delta_does_not_cost_a_resident_its_slot() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000; 3]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let resident = spend_tx(ops[0], 80_000);
+    let cheap = spend_tx(ops[1], 99_000);
+    mp.accept_tx(&resident, &utxos, TIP_OK).unwrap();
+    mp.store.testing_pin_full_slot_table();
+    mp.max_weight = mp.graph.total_weight() - 1;
+    let lifted = HashMap::from([(cheap.compute_txid(), 1_000_000)]);
+    let incoming = IncomingDelta::FromSnapshot;
+    let prep = mp
+        .prepare_admit_with_deltas(
+            &cheap,
+            &utxos,
+            TIP_OK,
+            prepare_opts(false),
+            incoming,
+            &lifted,
+        )
+        .unwrap();
+    let err = mp
+        .commit_after_script_with_deltas(Arc::new(cheap), prep, &lifted)
+        .unwrap_err();
+    assert_eq!(err.to_string(), "policy: mempool full");
+    assert!(mp.graph.contains(&resident.compute_txid()));
+
+    // A delta that still stands does take the slot.
+    let late = spend_tx(ops[2], 99_000);
+    let late_id = late.compute_txid();
+    mp.graph.set_fee_delta(late_id, 1_000_000);
+    mp.max_weight = late.weight().to_wu();
+    let lifted = HashMap::from([(late_id, 1_000_000)]);
+    let prep = mp
+        .prepare_admit_with_deltas(
+            &late,
+            &utxos,
+            TIP_OK,
+            prepare_opts(false),
+            incoming,
+            &lifted,
+        )
+        .unwrap();
+    mp.commit_after_script_with_deltas(Arc::new(late), prep, &lifted)
+        .unwrap();
+    assert!(mp.graph.contains(&late_id) && mp.live_count() == 1);
+}
+
 /// A failed package reports slot evictions from its accepted members and
 /// omits the rolled-back members themselves.
 #[test]
