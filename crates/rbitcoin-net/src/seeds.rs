@@ -475,6 +475,18 @@ impl AddrMan {
         Self::default()
     }
 
+    /// An empty book that groups and dials like this one.
+    pub fn empty_like(&self) -> Self {
+        Self {
+            asmap: self.asmap.clone(),
+            only_net: self.only_net.clone(),
+            onion_reachable: self.onion_reachable,
+            i2p_reachable: self.i2p_reachable,
+            cjdns_reachable: self.cjdns_reachable,
+            ..Self::default()
+        }
+    }
+
     pub fn set_asmap(&mut self, asmap: Option<Arc<AsMap>>) {
         self.asmap = asmap;
     }
@@ -589,8 +601,26 @@ impl AddrMan {
         }
     }
 
+    /// The networks whose recent dials all go nowhere: this many rows failed
+    /// within [`DIAL_ATTEMPT_RECENT`]. A host with no route to a network
+    /// fails each row at once, and only the row itself is paced.
+    fn failing_nets(&self, now: Instant) -> Vec<OnlyNet> {
+        const FAILED_ROWS: usize = 3;
+        let failed: Vec<OnlyNet> = self
+            .last_attempt
+            .iter()
+            .filter(|(a, t)| attempt_is_recent(**t, now) && self.flags_of(a).failed_last_connect())
+            .map(|(a, _)| OnlyNet::of(*a))
+            .collect();
+        OnlyNet::ALL
+            .into_iter()
+            .filter(|net| failed.iter().filter(|f| *f == net).count() >= FAILED_ROWS)
+            .collect()
+    }
+
     /// Reachable dial candidates with independent fresh opportunities for
-    /// networks absent from full-relay/manual peers and pending dials.
+    /// networks absent from full-relay/manual peers and pending dials. A
+    /// network in [`Self::failing_nets`] gets none until a failure is old.
     /// Existing tiers, recent-attempt pacing and netgroup exclusions apply.
     pub fn take_dial_candidates_net(
         &self,
@@ -643,7 +673,7 @@ impl AddrMan {
             .into_iter()
             .chain(overlay.into_iter().map(|(_, a)| a))
             .collect();
-        let mut offered = Vec::new();
+        let mut offered = self.failing_nets(now);
         let mut offers = Vec::new();
         for &addr in &pool {
             let net = OnlyNet::of(addr);

@@ -994,11 +994,11 @@ fn dials_to(connect: &[rbitcoin_net::NetAddr], perms: Option<Arc<PeerHub>>) -> D
 }
 
 /// `--connect` targets are manual: Core holds them to no netgroup rule, so
-/// two in one /16 are both dialled. The book's automatic picks still take
-/// one per /16 and skip the /16s those targets hold. The runtime never runs,
-/// so nothing is dialled.
+/// two in one /16 are both dialled. A wave with targets never takes a book
+/// row, also when every target is excluded. The runtime never runs, so
+/// nothing is dialled.
 #[test]
-fn dial_wave_exempts_connect_targets_from_the_group_rule() {
+fn dial_wave_with_connect_targets_dials_only_them() {
     let pinned = [routable(45, 1, 1), routable(45, 1, 2)];
     let mut book = AddrMan::new();
     for a in [
@@ -1015,7 +1015,10 @@ fn dial_wave_exempts_connect_targets_from_the_group_rule() {
         .unwrap();
     let _rt = rt.enter();
     let wave = dials_to(&pinned, None).start_wave(&book, 8, HashSet::new(), &[], &[], Some(0));
-    assert_eq!(wave, vec![pinned[0], pinned[1], routable(45, 2, 1)]);
+    assert_eq!(wave, pinned);
+    let cooling = HashSet::from(pinned);
+    let wave = dials_to(&pinned, None).start_wave(&book, 8, cooling, &[], &[], Some(0));
+    assert!(wave.is_empty(), "{wave:?}");
 }
 
 /// A banned book row is excluded before selection: refused at dial
@@ -2312,11 +2315,18 @@ fn drop_banned_slots_removes_only_banned() {
     st.densify_ready_through = 9;
     st.header_walk.walk.peer = Some(1);
     st.header_walk.walk.at = Some(std::time::Instant::now());
+    st.header_walk.probe_open = Some(1);
+    st.header_walk.witness_lead.open = Some(1);
     st.perms = Some(hub);
     drop_banned_slots(&mut st);
     assert_eq!(
         st.header_walk.walk.peer, None,
         "the header lane no longer names the banned peer"
+    );
+    assert_eq!(
+        (st.header_walk.probe_open, st.header_walk.witness_lead.open),
+        (None, None),
+        "the banned peer owes no answer"
     );
     assert_eq!(st.slots.len(), 1);
     assert_eq!(st.slots[0].net, rbitcoin_net::NetAddr::from_socket(addr(2)));

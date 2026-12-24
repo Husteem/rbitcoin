@@ -75,7 +75,7 @@ Clean smoke:
 | `--discover-from-peers` | `discover_from_peers=` | **off** — with no clearnet `--external-ip`, announce to outbound clearnet peers the IP each one reports reaching us at, at the listen port. Never to inbound peers, never over Tor, I2P, CJDNS or `--proxy`. Needs discover on and a non-loopback `--listen`; a loopback bind ignores it with a warning. `--no-discover` has no effect and nothing is logged |
 | `--only-net NET` | `only_net=` | all nets; repeatable `ipv4` / `ipv6` / `onion` / `i2p` / `cjdns` |
 | `--cjdns-reachable` | `cjdns_reachable=` | **off** — `fc00::/8` is unroutable until set; `--only-net=cjdns` requires it |
-| `--connect ADDR` | `connect=` (repeatable) | seeds; `IP:port`, Tor v3 `.onion:port`, or `{52}.b32.i2p:port` |
+| `--connect ADDR` | `connect=` (repeatable) | seeds; `IP:port`, `host:port`, Tor v3 `.onion:port`, or `{52}.b32.i2p:port`. The node makes automatic connections only to these, in catch-up too: no seeds, no peers-file dials, as in Core. A name that does not resolve is logged and looked up again |
 | `--trust-peer ADDR` | `trustpeer=` | unset. One address, the same grammar as `--connect`. That address is the only dial target: no DNS or fixed seeds, no `--seed-node`, no peers-file dials, P2P listen off, `max-inbound` 0. A missing value, a second address, a different `--connect`, `--seed-node`, `--listen`, `--listen-onion`, or `--max-inbound` greater than 0 is a start error before the store opens. The same address also given as `--connect` is accepted. `addnode` / `addconnection` of any other address fails and names this peer. Consensus checks still run. Warn-and-apply versus warn-and-do-not-apply is the [`COMPAT.md`](../../COMPAT.md) row. A signet block that does not parse is warn-and-apply from that session. `--proxy` or `--onion` does not turn on isolated local-tx broadcast while this flag is set, so this node's own transactions are announced on that one session and no other peer is dialed. Bitcoin Core will not serve its active chain's headers to a peer that lacks the `download` permission while Core's tip has less work than Core's minimum chain work. Core answers `getheaders` with an empty `headers` message so the peer is not treated as unresponsive ([v31.1, `net_processing.cpp` around the `MinimumChainWork` check](https://github.com/bitcoin/bitcoin/blob/9be056a8a72b624dae9623b2f7bded92c2a21c91/src/net_processing.cpp#L4412-L4421)). From Core's side this node is inbound, so the Core operator grants `-whitelist=download@ADDR` (narrow) or `-whitelist=noban@ADDR` (`noban` includes `download`; this repo's `explicit_noban_implies_download` test pins that). A synced mainnet Core whose tip is already above minimum chain work serves headers without this grant. The grant matters while that Core is catching up, and on signet or testnet while its tip is below its own minimum chain work. The sentence configures Core, not rbitcoin |
 | `--proxy HOST:PORT` | `proxy=` | unset — SOCKS5 for all P2P outbound |
 | `--onion HOST:PORT` | `onion=` | unset — SOCKS5 for onion destinations |
@@ -1054,7 +1054,9 @@ slot/full/schema errors.
 - **Outbound diversity:** normal automatic filling gives fresh candidates
   from missing IPv4, IPv6, onion, I2P and CJDNS networks independent
   opportunities within the available slots. If several missing networks
-  compete for one slot, one is drawn at random. Full-relay and manual outbound
+  compete for one slot, one is drawn at random. A network with three failed
+  dials in the last ten minutes gets no such opportunity, so a host without
+  an IPv6 route still fills its slots. Full-relay and manual outbound
   peers represent a network; inbound and block-only peers do not. Pending
   dials temporarily hold their opportunity. Tiers, cooldown, configured
   reachability and `--only-net` still apply; unavailable networks reserve
@@ -1085,6 +1087,10 @@ slot/full/schema errors.
   groups. The node still starts. `--connect` is operator-pinned and skips the
   filter. We do not ship a mainnet map. Core publishes maps from the same
   `ip_asn.dat` used by `bitcoind -asmap`.
+- **`--connect` names at start-up.** When no name resolves, catch-up waits
+  and looks them up again, at most a minute apart. RPC is up meanwhile. A
+  node that is already caught up goes straight to tip-follow, which looks
+  the names up at each redial.
 - **Genesis `--connect` after a failed first catch-up.** If that attempt
   accepts no blocks and the tip is still height 0, the process enters
   tip-follow instead of staying in IBD. The peer that appears later is a

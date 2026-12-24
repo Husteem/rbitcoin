@@ -497,7 +497,7 @@ pub fn apply_peer_event(
                 addrs.retain(|(_, addr)| !peers.is_own_address(*addr));
             }
             learn_peer_addrs(
-                hub.query.trust_peer(),
+                st.pinned_only,
                 peer_book,
                 &addrs,
                 local_addr,
@@ -1366,9 +1366,10 @@ pub fn apply_peer_dead(
 
 /// Grow the IBD dial book from peer-advertised addresses.
 ///
-/// `--trust-peer` keeps the book at the pinned target: gossip is not a dial candidate.
+/// `--connect` and `--trust-peer` keep the book at the pinned targets: gossip is not a dial
+/// candidate.
 pub fn learn_peer_addrs(
-    trust_peer: bool,
+    pinned_only: bool,
     book: &mut AddrMan,
     addrs: &[(u32, rbitcoin_net::NetAddr)],
     local_addr: SocketAddr,
@@ -1376,7 +1377,7 @@ pub fn learn_peer_addrs(
     from_peer: usize,
     now: u64,
 ) {
-    if trust_peer {
+    if pinned_only {
         return;
     }
     inject_learned_addrs(book, addrs, local_addr, source, from_peer, now);

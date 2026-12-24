@@ -84,7 +84,8 @@ there is no `--maxblocksperpeer`).
 On a typical home uplink use **8**. That is also the floor on a tight link:
 more peers will not raise a saturated wire and can make `relative-slow` peel a
 mixed pack. A quiet `relative-slow` log on a uniformly slow line is intended
-(cluster gate). `--connect` a known-fast peer if you have one. While `hole=` is
+(cluster gate). `--connect` limits catch-up to the peers it names, so use it
+only for peers that are fast enough alone. While `hole=` is
 open, densify issues no new far getdata and tip+1 races the peers that will
 drain first — that is recovery on a slow line, not a reason to raise outbound.
 

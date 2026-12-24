@@ -519,6 +519,9 @@ pub struct PeerBookSession {
     pub shared: Option<std::sync::Arc<std::sync::Mutex<rbitcoin_net::seeds::AddrMan>>>,
     /// Shared rows this session has taken. A row it later drops stays out.
     seen: HashSet<rbitcoin_net::NetAddr>,
+    /// Only the `--connect` rows: [`Self::pull_shared`] takes no other and
+    /// [`Self::flush`] writes no other back.
+    pinned: bool,
 }
 
 impl PeerBookSession {
@@ -536,7 +539,40 @@ impl PeerBookSession {
         for &addr in seed_peers {
             book.add_addr(addr);
         }
-        Self { book, shared, seen }
+        Self {
+            book,
+            shared,
+            seen,
+            pinned: false,
+        }
+    }
+
+    /// A session that can dial only `pins`. Their rows keep what the shared
+    /// book knows about them.
+    #[doc(hidden)]
+    pub fn pinned(
+        shared: Option<std::sync::Arc<std::sync::Mutex<rbitcoin_net::seeds::AddrMan>>>,
+        pins: &[rbitcoin_net::NetAddr],
+    ) -> Self {
+        let mut book = rbitcoin_net::seeds::AddrMan::new();
+        if let Some(ref s) = shared {
+            let g = s.lock().unwrap_or_else(|e| e.into_inner());
+            book = g.empty_like();
+            for &pin in pins {
+                if g.entry_of(&pin).is_some() {
+                    book.copy_row_from(&g, pin);
+                }
+            }
+        }
+        for &pin in pins {
+            book.add_addr(pin);
+        }
+        Self {
+            book,
+            shared,
+            seen: pins.iter().copied().collect(),
+            pinned: true,
+        }
     }
 
     #[doc(hidden)]
@@ -552,6 +588,9 @@ impl PeerBookSession {
     /// Add the shared rows this session has not taken yet.
     #[doc(hidden)]
     pub fn pull_shared(&mut self) {
+        if self.pinned {
+            return;
+        }
         let Some(ref s) = self.shared else {
             return;
         };
@@ -567,6 +606,15 @@ impl PeerBookSession {
     pub fn flush(&self) {
         if let Some(ref s) = self.shared {
             if let Ok(mut g) = s.lock() {
+                if self.pinned {
+                    for &pin in &self.seen {
+                        g.evict_one(pin);
+                        if self.book.entry_of(&pin).is_some() {
+                            g.copy_row_from(&self.book, pin);
+                        }
+                    }
+                    return;
+                }
                 let mut book = self.book.clone();
                 for e in g.entries() {
                     // A row this session pulled before the shared book changed
@@ -960,7 +1008,12 @@ pub async fn ibd_outcome_cancellable(
             "ibd: tokio worker threads≈{workers} (peer decode: blocking pool; body queue: in-process; confirm: lookup+load+scripts+write OS threads)"
         );
     }
-    let mut peer_sess = PeerBookSession::new(cfg.peers.clone(), peers);
+    let pinned_only = !cfg.connect.is_empty();
+    let mut peer_sess = if pinned_only {
+        PeerBookSession::pinned(cfg.peers.clone(), &cfg.connect)
+    } else {
+        PeerBookSession::new(cfg.peers.clone(), peers)
+    };
 
     let mut dials = dial::Dials::new(dial::DialEnv {
         magic,
@@ -1054,6 +1107,7 @@ pub async fn ibd_outcome_cancellable(
     st.addr_cooldown = boot_cooldown;
     st.addr_strikes = boot_strikes;
     st.perms = perms;
+    st.pinned_only = pinned_only;
     let _full_outbound_guard = FullOutboundGuard(st.perms.clone());
     header_walk::restore_adopt(&mut st, hub.as_ref());
     let (header_tx, header_rx) = tokio::sync::mpsc::channel(state::HEADER_CMD_BOUND);
