@@ -4479,12 +4479,11 @@ fn chain_ops_reconsider_only_its_branch(
     let status = |hash: BlockHash| ops.status(hash);
     let fork = best();
 
-    // k1 shares its parent with the rejected j1..j3, and l2 shares j1 with
-    // j2..j3 and the held m2..m3: neither brings back what the operator
-    // rejected beside it.
+    // `j` and `k` fork from `fork`; `l` and `m` fork from `j[0]`. Bringing
+    // one of them back leaves the others the operator rejected.
     let j = ops.generate(3);
     let l = ops.side(j[0], 1);
-    // Another payout, or m2 would be l2 itself.
+    // Another payout, or `m[0]` would be `l[0]` itself.
     let p2wpkh = &ScriptBuf::from_bytes(vec![0x51]);
     let m = BranchOps { ctx, p2wpkh }.side(j[0], 2);
     assert_ne!(m[0], l[0]);

@@ -4182,6 +4182,7 @@ impl ChainHub {
         let mut tips: Vec<BlockHash> = self.fork_tips.read().unwrap().iter().collect();
         tips.extend(self.header_tips.read().unwrap().hashes());
         tips.extend(self.held_bodies.read().unwrap().keys());
+        tips.extend(*self.precious.read().unwrap());
         let mut seen = HashSet::new();
         let mut beside = Vec::new();
         for tip in tips {
