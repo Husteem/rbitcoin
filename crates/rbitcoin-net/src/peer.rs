@@ -3635,6 +3635,13 @@ pub fn queue_operator_block_fetches(
             break;
         }
         let _moving = peers.as_ref().map(|ph| ph.operator_fetch_guard());
+        // Checked again under the guard: a seqsigwit restore that moved to
+        // another session since the check above, which that session may
+        // already have asked, leaves nothing to ask for here.
+        if hub.already_have(hash) && hub.seqsigwit_restore_for(&hash, session.id).is_none() {
+            session.finish_block_fetch(&hash);
+            continue;
+        }
         let sent = send_block_getdata(
             hub,
             out,
@@ -7952,7 +7959,7 @@ pub async fn on_block(
         if let Some(s) = session.filter(|_| operator_ask) {
             if let Some(height) = hub.seqsigwit_restore_for(&hash, s.id) {
                 s.drop_block_request(&hash);
-                let epoch = hub.seqsigwit_unpin_epoch();
+                let epoch = hub.seqsigwit_unpin_epoch(height);
                 if restore_seqsigwit_from_peer(hub, height, block, s).await {
                     hub.finish_seqsigwit_restore(&hash, epoch);
                 }

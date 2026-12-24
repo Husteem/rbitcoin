@@ -1238,12 +1238,15 @@ pub struct ChainHub {
     /// Block hashes we already issued getdata for (any peer).
     pub asked_blocks: Arc<AskedBlocks>,
     /// `getblockfrompeer` restores of pruned heights: hash to (height, peer
-    /// id, unpin epoch when admitted). The body, when it arrives, goes to the
-    /// seqsigwit restore instead of the duplicate path.
+    /// id, the height's unpin epoch when admitted). The body, when it
+    /// arrives, goes to the seqsigwit restore instead of the duplicate path.
     seqsigwit_restores: std::sync::Mutex<HashMap<BlockHash, (u32, u64, u64)>>,
-    /// Bumped by each successful `unpinseqsigwit`
-    /// ([`Self::note_seqsigwit_unpinned`]).
-    seqsigwit_unpin_epoch: AtomicU64,
+    /// Per height: the last `unpinseqsigwit` of it, as a value of
+    /// `seqsigwit_unpin_clock` ([`Self::note_seqsigwit_unpinned`]). A
+    /// height never unpinned is epoch 0. One entry per height an operator
+    /// unpinned.
+    seqsigwit_unpin_epochs: std::sync::Mutex<HashMap<u32, u64>>,
+    seqsigwit_unpin_clock: AtomicU64,
     /// `prefix[h] = work through height h` on the best chain. Process cache;
     /// rebuilt from wire headers when short, truncated on disconnect.
     pub chain_work_prefix: RwLock<Vec<Work>>,
@@ -1476,7 +1479,8 @@ impl ChainHub {
             prefill_plan: std::sync::Mutex::new(None),
             asked_blocks: Arc::default(),
             seqsigwit_restores: std::sync::Mutex::new(HashMap::new()),
-            seqsigwit_unpin_epoch: AtomicU64::new(0),
+            seqsigwit_unpin_epochs: std::sync::Mutex::new(HashMap::new()),
+            seqsigwit_unpin_clock: AtomicU64::new(0),
             chain_work_prefix: RwLock::new(Vec::new()),
             finished_ibd: AtomicBool::new(false),
             blocks_only: AtomicBool::new(false),
@@ -1558,7 +1562,7 @@ impl ChainHub {
             }
         }
         queue()?;
-        g.insert(hash, (height, peer, self.seqsigwit_unpin_epoch()));
+        g.insert(hash, (height, peer, self.seqsigwit_unpin_epoch(height)));
         Ok(SeqsigwitRestoreAdmit::Queued)
     }
 
@@ -1579,25 +1583,37 @@ impl ChainHub {
             .map(|(h, _, _)| *h)
     }
 
-    /// The unpin epoch now. A restore reads it before it starts and hands it
-    /// to [`Self::finish_seqsigwit_restore`].
-    pub fn seqsigwit_unpin_epoch(&self) -> u64 {
-        self.seqsigwit_unpin_epoch.load(Ordering::Acquire)
+    /// `height`'s unpin epoch now. A restore reads it before it starts and
+    /// hands it to [`Self::finish_seqsigwit_restore`].
+    pub fn seqsigwit_unpin_epoch(&self, height: u32) -> u64 {
+        self.seqsigwit_unpin_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&height)
+            .copied()
+            .unwrap_or(0)
     }
 
-    /// `unpinseqsigwit` removed a pin. Restores admitted from now on are
-    /// newer than any restore already being written.
-    pub fn note_seqsigwit_unpinned(&self) {
-        self.seqsigwit_unpin_epoch.fetch_add(1, Ordering::AcqRel);
+    /// `unpinseqsigwit` is about to remove `height`'s pin. Called before the
+    /// removal: a restore for the height admitted from then on is newer
+    /// than any restore already being written. An unpin that then removes
+    /// nothing only keeps more reservations. Other heights are not touched.
+    pub fn note_seqsigwit_unpinned(&self, height: u32) {
+        let mut g = self
+            .seqsigwit_unpin_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let next = self.seqsigwit_unpin_clock.fetch_add(1, Ordering::AcqRel) + 1;
+        g.insert(height, next);
     }
 
-    /// The restore of `hash` that started at unpin epoch `started` is
-    /// pinned: drop the hash's reservation, whichever peer holds it now, if
-    /// it was admitted no later than that epoch. A restore moved to another
-    /// peer while this one was being written has nothing left to do; left
-    /// reserved, its body could pin the height again after an
-    /// `unpinseqsigwit`. One admitted after an unpin is a new request and
-    /// stays.
+    /// The restore of `hash` that started at its height's unpin epoch
+    /// `started` is pinned: drop the hash's reservation, whichever peer
+    /// holds it now, if it was admitted no later than that epoch. A restore
+    /// moved to another peer while this one was being written has nothing
+    /// left to do; left reserved, its body could pin the height again after
+    /// an `unpinseqsigwit`. One admitted after an unpin of that height is a
+    /// new request and stays.
     pub fn finish_seqsigwit_restore(&self, hash: &BlockHash, started: u64) {
         let mut g = self.seqsigwit_restores();
         if g.get(hash)

@@ -117,6 +117,10 @@ pub fn unpinseqsigwit(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Val
     params.reject_unknown(&["blockhash"])?;
     let arg = params.req_str(0, "blockhash")?;
     let (height, expect) = pin_arg_height(ctx, arg)?;
+    // Before the pin goes: a `getblockfrompeer` restore of this height can
+    // be admitted only once the pin is gone, so it gets the new epoch, and a
+    // restore already being written does not clear it.
+    ctx.chain.note_seqsigwit_unpinned(height);
     let removed = match ctx.query.request_seqsigwit_unpin(height, expect) {
         Ok(removed) => removed,
         Err(rbitcoin_store::StoreError::Cancelled(_)) if !ctx.query.confirm_write_attached() => {
@@ -133,9 +137,6 @@ pub fn unpinseqsigwit(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Val
             "Seqsigwit pin not found",
         ));
     }
-    // A restore already being written must not clear a `getblockfrompeer`
-    // restore asked after this unpin.
-    ctx.chain.note_seqsigwit_unpinned();
     Ok(json!(true))
 }
 

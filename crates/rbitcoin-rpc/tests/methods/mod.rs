@@ -10305,13 +10305,13 @@ fn getblockfrompeer_pins_an_in_window_height_without_a_fetch() {
     assert_eq!(rpc_message(&again), "Block already downloaded");
     assert_eq!(rpc_ok0(&ctx, "listseqsigwitpins"), json!([h2]));
 
-    let epoch = chain.seqsigwit_unpin_epoch();
+    let epoch = chain.seqsigwit_unpin_epoch(2);
     rpc_ok(&ctx, "unpinseqsigwit", vec![json!(h2)]);
-    assert_eq!(
-        chain.seqsigwit_unpin_epoch(),
-        epoch + 1,
-        "an unpin starts a new restore epoch"
+    assert!(
+        chain.seqsigwit_unpin_epoch(2) > epoch,
+        "an unpin starts a new restore epoch for its height"
     );
+    assert_eq!(chain.seqsigwit_unpin_epoch(1), 0, "and only its height");
     assert!(!ctx.query.seqsigwit_pin_contains(2));
     assert_eq!(call(&ctx).unwrap(), json!({}), "unpin then pin again");
     assert!(ctx.query.seqsigwit_pin_contains(2));

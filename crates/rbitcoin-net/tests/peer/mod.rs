@@ -14953,7 +14953,8 @@ async fn operator_block_fetch_restores_and_pins_a_pruned_height() {
 /// with its ask pending queues nothing; a failed admission leaves the
 /// previous reservation; another peer takes it over; a pinned restore
 /// clears the reservation whichever peer holds it, unless it was admitted
-/// after an unpin. At the cap a new hash
+/// after an unpin of that height (an unpin of another height does not
+/// count). At the cap a new hash
 /// drops only reservations whose ask has ended, and is refused otherwise.
 #[test]
 fn seqsigwit_restore_admission_keeps_other_reservations() {
@@ -14985,14 +14986,27 @@ fn seqsigwit_restore_admission_keeps_other_reservations() {
     );
     assert_eq!(hub.seqsigwit_restore_reserved(&h(0)), Some((5, 2)));
     assert_eq!(hub.seqsigwit_restore_for(&h(0), 1), None);
-    let started = hub.seqsigwit_unpin_epoch();
+    let started = hub.seqsigwit_unpin_epoch(5);
     hub.finish_seqsigwit_restore(&h(0), started);
     assert_eq!(
         hub.seqsigwit_restore_reserved(&h(0)),
         None,
         "a pinned restore clears a reservation from before it started, whichever peer holds it"
     );
-    hub.note_seqsigwit_unpinned();
+    // An unpin of another height, then the restore moves: still cleared.
+    hub.note_seqsigwit_unpinned(6);
+    assert_eq!(hub.seqsigwit_unpin_epoch(5), started);
+    assert_eq!(
+        hub.admit_seqsigwit_restore(h(0), 5, 1, live, ok),
+        Ok(Admit::Queued)
+    );
+    hub.finish_seqsigwit_restore(&h(0), started);
+    assert_eq!(
+        hub.seqsigwit_restore_reserved(&h(0)),
+        None,
+        "an unpin of another height does not keep a stale reservation"
+    );
+    hub.note_seqsigwit_unpinned(5);
     assert_eq!(
         hub.admit_seqsigwit_restore(h(0), 5, 2, live, ok),
         Ok(Admit::Queued)
@@ -15001,7 +15015,7 @@ fn seqsigwit_restore_admission_keeps_other_reservations() {
     assert_eq!(
         hub.seqsigwit_restore_reserved(&h(0)),
         Some((5, 2)),
-        "a request admitted after an unpin outlives a restore that started before it"
+        "a request admitted after an unpin of its height outlives a restore that started before it"
     );
 
     let cap = rbitcoin_net::chain::ChainHub::MAX_SEQSIGWIT_RESTORES as u32;
