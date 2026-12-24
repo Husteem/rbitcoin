@@ -1529,6 +1529,29 @@ pub fn collect_unsorted_covering_class_a(
     )
 }
 
+/// Drop a part-built index whose second scan ran past its first, which an
+/// older version could leave. Its rows can sit in another script's slot, so
+/// neither its postings nor a shard packed from them can be kept.
+fn discard_overrun_build(
+    table: &ScriptHashTable,
+    dir: &Path,
+    n_shards: usize,
+) -> Result<bool, StoreError> {
+    let keys = unsorted_done_last_fk(dir, n_shards);
+    let posts = read_phase_done(dir, POST_DONE_NAME, POST_DONE_MAGIC, n_shards);
+    let overrun = matches!((keys, posts), (Some(k), Some(p)) if p.last_fk > k);
+    if overrun {
+        rbitcoin_log::warn!(
+            "store: a part-built scripthash index has postings past its keys; starting it over"
+        );
+        // The marks in `dir` go last, so a crash in between repeats this.
+        table.reinit_empty_for_cold_materialize()?;
+        ColdProgress::clear(table.store_dir());
+        clear_unsorted_shard_dir(dir);
+    }
+    Ok(overrun)
+}
+
 pub fn collect_unsorted_covering_txs(
     txs: &TxTable,
     table: &ScriptHashTable,
@@ -1538,6 +1561,7 @@ pub fn collect_unsorted_covering_txs(
     any_sealed_shards: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<UnsortedCollect, StoreError> {
+    let any_sealed_shards = any_sealed_shards && !discard_overrun_build(table, dir, n_shards)?;
     let last = txs.settled_count();
     // `DONE.keys` names creates through `last`; they reach the device first.
     txs.sync_class_a_named(last)?;
@@ -1932,8 +1956,7 @@ pub fn collect_posts_covering(
             let d = done.expect("skip requires DONE.post");
             Ok(UnsortedCollect {
                 recs: d.counts.iter().sum(),
-                // An older version could write `DONE.post` above `DONE.keys`.
-                last_fk: d.last_fk.min(last),
+                last_fk: d.last_fk,
                 per_shard: d.counts,
             })
         }

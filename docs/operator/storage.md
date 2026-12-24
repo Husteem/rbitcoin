@@ -312,6 +312,7 @@ A spill whose magic is not `SHKSP01` or `SHPST01` is Corrupt — wipe `store/scr
 | No valid `DONE.keys` | Delete unsorted and restart pass 1. Seal rewrites the MPHF. |
 | `DONE.keys`, no `DONE.post` | Keep pass-1 MPHF; discard partial `post/` spills; pass 2 from fk 1 through the last create `DONE.keys` names; pack. Electrum stays down. |
 | `DONE.post`, some `.packed` | Pack only the unmarked shards. |
+| `DONE.post` past `DONE.keys` (left by v0.10.4 or older) | Drop the part-built index and start over. |
 | All `.packed`, include mark or SEAL | Tip write-behind from that floor. A second start does not collect. Electrum stays down until the floor covers the tip, then this process binds it. |
 | All `.packed`, neither mark, Class A has creates | Delete the head and materialize from Class A. A block-by-block replay from height 0 is not the rebuild. |
 | Complete head, no marks, no extract | Soft-migrate: write `.packed`. Missing `include_hwm` is set from the create count. |

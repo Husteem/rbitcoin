@@ -379,6 +379,7 @@ Open revalidation runs in `Query::open_or_create` **before** P2P can extend tip.
 - Direct IBD does not enqueue SH creates. Tip write-behind runs after `flush_class_c_tip`. Tip entry bulk-materializes from Class A.
   A block whose tip flush or enqueue failed has no job. The next block queues
   the missing heights before its own, so the watermark never passes a gap.
+  With nothing indexed yet, the index is marked degraded and rebuilt.
 - **Kill-safe without chain walks:** `scripthash.include_hwm` (and SEAL) advance
   only after the SH tables sync. Open re-queues every height above the highest
   one whose creates are all ≤ that floor. Replay is idempotent: per scripthash,

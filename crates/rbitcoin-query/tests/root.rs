@@ -802,6 +802,25 @@ fn a_block_whose_tip_flush_failed_is_indexed_with_the_next_one() {
         q.apply_sh_pending().unwrap();
     }
     assert_eq!(q.store().scripthash.include_hwm(), q.store().txs.count());
+
+    // The first block of all: nothing is indexed to go on from, so the index
+    // is rebuilt.
+    let (_dir, q) = temp_query("sh-wb-lost-genesis");
+    let (h0, t0) = pay(0, Fk::NULL, None);
+    q.commit_class_a_only(&h0, &[t0]).unwrap();
+    let block = q.store().path().join("tip_seal.tmp");
+    std::fs::create_dir(&block).unwrap();
+    q.confirm_block(Height(0), &h0.hash)
+        .expect_err("the tip seal cannot be written");
+    std::fs::remove_dir(&block).unwrap();
+    let (fk0, _) = q.get_header_by_hash(&h0.hash).unwrap().unwrap();
+    let (h1, t1) = pay(1, fk0, Some(h0.hash));
+    q.connect_block(Height(1), &h1, &[t1]).unwrap();
+    q.rebuild_sh_if_degraded(None).unwrap();
+    for h in 0..=1 {
+        let history = q.scripthash_history(&sh(h)).unwrap();
+        assert_eq!(history.len(), 1, "block {h} after a lost first block");
+    }
 }
 
 /// Tip mode: block 1's locator header write fails. The append fails and

@@ -1138,11 +1138,20 @@ impl Query {
         // then in the watermark.
         let queued = self.sh_pending_max_height();
         let held = queued.max(self.sh_indexed_through_height());
-        if let (Some(held), Some(first)) = (held, items.first()) {
-            if first.height.0 > held + 1 {
-                let missing = self.confirmed_items(held + 1, first.height.0 - 1)?;
+        let first = items.first().map_or(0, |item| item.height.0);
+        match held {
+            Some(held) if first > held + 1 => {
+                let missing = self.confirmed_items(held + 1, first - 1)?;
                 self.enqueue_sh_jobs(&missing, None)?;
             }
+            // Nothing is indexed to go on from. A walk from height 0 here
+            // would be the rebuild on the block path. With a floor and no
+            // watermark, the tail backfill is still running and covers it.
+            None if first > 0 && self.sh_inclusion_floor() == 0 => {
+                self.mark_sh_degraded(&format!("no rows below height {first}"));
+                return Ok(());
+            }
+            _ => {}
         }
         self.enqueue_sh_jobs(items, create_pins)
     }
@@ -1561,6 +1570,15 @@ impl Query {
         }
     }
 
+    /// The last create the index files name as included, `0` for none.
+    fn sh_inclusion_floor(&self) -> u64 {
+        self.sh_run.refresh_seal();
+        crate::sh_builder::durable_sh_inclusion_floor(
+            self.store.scripthash.include_hwm(),
+            self.sh_run.sealed_max_create_fk(),
+        )
+    }
+
     /// The connected blocks `from..=through`, read back from the store.
     fn confirmed_items(&self, from: u32, through: u32) -> Result<Vec<ConfirmPrepared>, QueryError> {
         let mut items = Vec::new();
@@ -1608,11 +1626,7 @@ impl Query {
         // No include mark and no SEAL: the head is not a prefix append can
         // extend. Tip entry deletes it and materializes. Walking every
         // height here is that rebuild on the per-block path.
-        self.sh_run.refresh_seal();
-        let floor = crate::sh_builder::durable_sh_inclusion_floor(
-            self.store.scripthash.include_hwm(),
-            self.sh_run.sealed_max_create_fk(),
-        );
+        let floor = self.sh_inclusion_floor();
         if floor == 0 {
             return Ok(());
         }
@@ -1635,11 +1649,7 @@ impl Query {
         let Some(tip) = self.tip_height() else {
             return Ok(None);
         };
-        self.sh_run.refresh_seal();
-        let floor = crate::sh_builder::durable_sh_inclusion_floor(
-            self.store.scripthash.include_hwm(),
-            self.sh_run.sealed_max_create_fk(),
-        );
+        let floor = self.sh_inclusion_floor();
         if floor == 0 {
             return Ok(None);
         }
