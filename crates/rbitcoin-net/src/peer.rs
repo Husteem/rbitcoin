@@ -3656,13 +3656,15 @@ pub fn maybe_expire_pending_cmpct(
 ///
 /// An ask another session holds is moved here, as Core's `FetchBlock` calls
 /// `RemoveBlockRequest(hash, std::nullopt)`: queueing the RPC drops older
-/// unsent asks on other sessions; once this session's `getdata` is sent, their
-/// download window drops the hash and the session is marked. Each losing
-/// session drops the hash from its own blocks in flight through
-/// [`release_moved_block_asks`]; that releases only its own
-/// [`crate::chain::BlockAsk`], and this session's ask keeps the body asked.
-/// Sending and moving happen under [`crate::peers::PeerHub::operator_fetch_guard`],
-/// so two sessions taking the same hash at once see each other's ask.
+/// unsent asks on other sessions; once this session asks for the hash (or
+/// already has it in flight and becomes the operator's pick), other sessions'
+/// download windows drop it and are marked. Each losing session drops the
+/// hash from its own blocks in flight through [`release_moved_block_asks`];
+/// that releases only its own [`crate::chain::BlockAsk`], and this session's
+/// ask keeps the body asked. Sends take
+/// [`crate::peers::PeerHub::operator_fetch_guard`], and takeovers and
+/// catch-up requeues share the fetch-call lock, so two sessions taking the
+/// same hash see each other's ask.
 #[doc(hidden)]
 pub fn queue_operator_block_fetches(
     hub: &ChainHub,
