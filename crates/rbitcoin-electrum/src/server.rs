@@ -3168,20 +3168,14 @@ pub async fn write_line<W: AsyncWrite + Unpin>(
 pub struct ShNote {
     pub sh: [u8; 32],
     pub status: String,
-    /// The [`pool_side`] read before the status.
+    /// The [`pool_side`] of the rows in that status.
     pub pool: String,
 }
 
-/// The status of a script's pool rows alone, `""` when it has none. Read it
-/// before the full status: a pool change between the two then costs one more
-/// read at the next block, and is not missed.
+/// The status of a script's pool rows alone, `""` when it has none.
 #[doc(hidden)]
 pub fn pool_side(mempool: Option<&MempoolHub>, sh: &[u8; 32]) -> String {
-    let mut rows = Vec::new();
-    if let Some(mp) = mempool {
-        append_mempool_history(&mut rows, mp, sh);
-    }
-    scripthash_status(&rows)
+    scripthash_status(&pool_rows(mempool, sh))
 }
 
 /// The statuses of `subs`, each given with the [`pool_side`] it last read.
@@ -3201,9 +3195,8 @@ pub fn restatus_notes(
     // have touched any script, so every sub is read again.
     let mut touches: Option<Option<Vec<Arc<rbitcoin_query::BlockTouch>>>> = None;
     for (sh, last_pool) in subs {
-        let pool = pool_side(mempool, sh);
         let hit = match heights {
-            _ if pool != *last_pool => true,
+            _ if pool_side(mempool, sh) != *last_pool => true,
             None => true,
             Some(hs) => touches
                 .get_or_insert_with(|| {
@@ -3218,15 +3211,7 @@ pub fn restatus_notes(
         if !hit {
             continue;
         }
-        let status = if let Some(mp) = mempool {
-            scripthash_status_full(query, mp, sh).ok()
-        } else {
-            query
-                .scripthash_history(sh)
-                .ok()
-                .map(|h| scripthash_status(&h))
-        };
-        if let Some(status) = status {
+        if let Ok((status, pool)) = scripthash_status_full(query, mempool, sh, &mut None) {
             out.push(ShNote {
                 sh: *sh,
                 status,
@@ -4231,15 +4216,7 @@ fn dispatch_method(
                     config.max_scripthash_subs
                 ));
             }
-            let pool = pool_side(mempool, &sh);
-            let status = if let Some(mp) = mempool {
-                scripthash_status_full_slot(query, mp, &sh, sh_join)?
-            } else {
-                let hist = query
-                    .scripthash_history_slot(&sh, sh_join)
-                    .map_err(|e| e.to_string())?;
-                scripthash_status(&hist)
-            };
+            let (status, pool) = scripthash_status_full(query, mempool, &sh, sh_join)?;
             sh_subs.insert(sh, pool);
             Ok(status_json(status))
         }
@@ -4945,17 +4922,35 @@ pub fn append_mempool_history(
     mp: &MempoolHub,
     sh: &[u8; 32],
 ) {
-    for item in mp.scripthash_mempool(sh) {
-        if history_has_txid(hist, &item.txid) {
-            continue;
+    append_pool_rows(hist, pool_rows(Some(mp), sh));
+}
+
+fn append_pool_rows(
+    hist: &mut Vec<rbitcoin_query::ScriptHashHistoryItem>,
+    rows: Vec<rbitcoin_query::ScriptHashHistoryItem>,
+) {
+    for row in rows {
+        if !history_has_txid(hist, &row.txid) {
+            hist.push(row);
         }
-        hist.push(rbitcoin_query::ScriptHashHistoryItem {
+    }
+}
+
+/// The script's pool txs as history rows, in `get_mempool` order.
+fn pool_rows(
+    mempool: Option<&MempoolHub>,
+    sh: &[u8; 32],
+) -> Vec<rbitcoin_query::ScriptHashHistoryItem> {
+    let items = mempool.map(|mp| mp.scripthash_mempool(sh));
+    let items = items.into_iter().flatten();
+    items
+        .map(|item| rbitcoin_query::ScriptHashHistoryItem {
             height: item.height,
             txid: item.txid,
             tx_fk: Fk::NULL,
             fee: Some(item.fee),
-        });
-    }
+        })
+        .collect()
 }
 
 /// Electrum protocol status: SHA-256 of `tx_hash:height:` for each row in
@@ -4975,28 +4970,23 @@ pub fn scripthash_status(hist: &[rbitcoin_query::ScriptHashHistoryItem]) -> Stri
     rbitcoin_primitives::hex_encode(hash.to_byte_array())
 }
 
+/// The status, and the [`pool_side`] of it, from one read of the pool. With
+/// two reads a tx that leaves and comes back could make them disagree for
+/// good.
 #[doc(hidden)]
 pub fn scripthash_status_full(
     query: &Query,
-    mp: &MempoolHub,
-    sh: &[u8; 32],
-) -> Result<String, String> {
-    let mut slot = None;
-    scripthash_status_full_slot(query, mp, sh, &mut slot)
-}
-
-#[doc(hidden)]
-pub fn scripthash_status_full_slot(
-    query: &Query,
-    mp: &MempoolHub,
+    mempool: Option<&MempoolHub>,
     sh: &[u8; 32],
     slot: &mut Option<Arc<ShJoinSlot>>,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     let mut hist = query
         .scripthash_history_slot(sh, slot)
         .map_err(|e| e.to_string())?;
-    append_mempool_history(&mut hist, mp, sh);
-    Ok(scripthash_status(&hist))
+    let rows = pool_rows(mempool, sh);
+    let pool = scripthash_status(&rows);
+    append_pool_rows(&mut hist, rows);
+    Ok((scripthash_status(&hist), pool))
 }
 
 /// Helper to compute electrum scripthash hex (reversed) from script bytes.

@@ -474,10 +474,10 @@ The error is for a longer hold, or a second tip move during that retry.
 ### scripthash.get_mempool / subscribe
 
 Status is sent on a mempool announce **and** when SH applies a height that creates or spends the hash.
-An announce names the scripts of the accepted tx and of every tx it replaced or the size limit evicted for it, outputs and spent coins both.
+An announce names the scripts of the accepted tx and of every tx it replaced, outputs and spent coins both, and of what the size limit evicted in the same commit.
 The height check is a set lookup in the script hashes of the outputs the block creates and spends, kept for the last 8 blocks and shared by every connection.
 Each height also restatuses the watches whose own mempool rows, or a row's height, are no longer the ones last read.
-A tx that leaves the mempool any other way (expiry, a block conflict, a package that is rolled back) is reported then, and so is a child whose mempool parent confirms.
+A tx that leaves the mempool any other way (expiry, a block conflict, a later trim to the size limit, a package that is rolled back) is reported then, and so is a child whose mempool parent confirms.
 That check reads the pool only.
 No posting list is loaded on a miss.
 Headers subscribe still uses the live tip.
