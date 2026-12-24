@@ -995,6 +995,53 @@ fn a_reorg_with_every_slot_taken_keeps_what_pays_most() {
     in_pool(&[&parent, &child, &residents[2]]);
 }
 
+/// The pool is at its limit of txs. A peer's tx enters between the cheap
+/// parent and the child that pays for it, once of a package and once of a
+/// 1p1c pair. It takes neither parent's slot, and the trim that ends each of
+/// them drops what pays least (#2626).
+#[test]
+fn a_package_and_a_pair_keep_their_parent_for_a_slot() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let paying = |i: usize, fee: u64| spend_true(cbs[i], fee * 1_000, op_true_script());
+    let family = |i: usize| {
+        let parent = paying(i, 1);
+        let left = parent.output[0].value.to_sat();
+        let child = spend_vout(OutPoint::new(parent.compute_txid(), 0), left - 100_000);
+        (parent, child)
+    };
+    let between = |child: &Transaction, tx: Transaction| {
+        let peer = Arc::clone(&hub);
+        hub.set_before_scripts(child.compute_txid(), move || {
+            peer.admit(&tx).expect("a peer's tx between the two");
+        });
+    };
+    let in_pool = |txs: &[&Transaction]| {
+        let want: BTreeSet<Txid> = txs.iter().map(|tx| tx.compute_txid()).collect();
+        let live: BTreeSet<Txid> = hub.list_live().iter().map(|t| t.0).collect();
+        assert_eq!(live, want);
+    };
+    let residents = [paying(0, 10), paying(1, 20), paying(2, 30)];
+    for tx in &residents {
+        hub.admit(tx).unwrap();
+    }
+    rbitcoin_mempool::testutil::pin_live_limit(&mut hub.lock_write().store);
+
+    let (parent, child) = family(3);
+    between(&child, paying(4, 25));
+    block_on_test(hub.accept_package_async(vec![parent.clone(), child.clone()]))
+        .expect("the child pays for both");
+    in_pool(&[&parent, &child, &residents[2]]);
+
+    hub.lock_write().store.live_limit = 5;
+    let (pair_parent, pair_child) = family(5);
+    keep_on_pair_path(&hub, &pair_parent, 1_000);
+    peer_tx(&hub, &pair_child, 7).expect_err("its parent is not here yet");
+    between(&pair_child, paying(6, 40));
+    peer_tx(&hub, &pair_parent, 7).expect("the parked child pays for it");
+    assert_eq!(hub.list_live().len(), 5, "the pair's own trim");
+    assert!(hub.contains(&pair_parent.compute_txid()) && hub.contains(&pair_child.compute_txid()));
+}
+
 #[tokio::test]
 async fn unreturned_isolated_tx_is_sent_again_until_the_cap() {
     let (_store, _mp_dir, _q, cbs, hub) = pad_relay_hub(12);
@@ -5418,7 +5465,7 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
     );
     block_on_test(hub3.accept_tx_defer_trim_async(paying_child.clone(), package))
         .expect("package child");
-    hub3.trim_over_budget();
+    hub3.trim_over_budget(package);
     hub3.settle(package);
     assert!(hub3.try_contains(&paying_parent.compute_txid()));
     assert!(hub3.try_contains(&paying_child.compute_txid()));

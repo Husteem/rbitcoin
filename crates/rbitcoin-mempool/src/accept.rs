@@ -2180,9 +2180,11 @@ impl ActiveMempool {
         }
         self.last_evicted.clear();
         // Only a pool loaded over its limit, or a reserve used up, gets here.
-        // The insert itself then checks that no parent of `tx` left.
-        let made_room = if self.store.is_full() {
-            self.evict_to_budget()
+        // An open package or pair does not hold this trim back, or a run of
+        // them would keep the pool shut. The insert itself then checks that
+        // no parent of `tx` left.
+        let made_room = if self.store.is_full() && !self.reorg_open {
+            self.evict_over(true)
         } else {
             Vec::new()
         };
@@ -2806,18 +2808,23 @@ impl ActiveMempool {
     }
 
     /// True when a trim has to drop something: the pool is over its weight, or
-    /// holds more txs than its slot table is meant for. The txs of a reorg
-    /// are let past that second limit until the trim that ends it.
-    fn over_limits(&self) -> bool {
+    /// at `slots` holds more txs than its slot table is meant for.
+    fn over_limits(&self, slots: bool) -> bool {
         self.graph.total_weight() > self.max_weight
-            || (!self.reorg_open && self.store.live_count() > self.store.live_limit)
+            || (slots && self.store.live_count() > self.store.live_limit)
     }
 
-    /// Disconnected txs are about to return. No admit in between trims for a
-    /// slot, so none takes a parent whose child is still to come.
-    /// They find the whole reserve free. Returns every txid dropped for that.
+    /// A reorg, or a package or pair other than `own`, has txs in the pool and
+    /// more to come. A trim for a slot waits for it: the worst chunk could be
+    /// a parent whose child is on its way.
+    fn batch_open(&self, own: Option<u64>) -> bool {
+        self.reorg_open || self.tentative.values().flatten().any(|id| Some(*id) != own)
+    }
+
+    /// Disconnected txs are about to return. They find the whole reserve
+    /// free. Returns every txid dropped for that.
     pub fn begin_reorg(&mut self) -> Vec<Txid> {
-        let gone = self.evict_to_budget();
+        let gone = self.evict_to_budget(None);
         self.reorg_open = true;
         gone
     }
@@ -2825,15 +2832,21 @@ impl ActiveMempool {
     /// The one trim after the disconnected txs returned.
     pub fn end_reorg(&mut self) -> Vec<Txid> {
         self.reorg_open = false;
-        self.evict_to_budget()
+        self.evict_to_budget(None)
     }
 
     /// Remove lowest-feerate chunks until the pool is within its limits. Core
     /// `LimitMempoolSize` does so for the size; the limit on the number of txs
-    /// is ours. Returns every txid dropped.
-    pub fn evict_to_budget(&mut self) -> Vec<Txid> {
+    /// is ours, and waits for every open batch but `own`. Returns every txid
+    /// dropped.
+    pub fn evict_to_budget(&mut self, own: Option<u64>) -> Vec<Txid> {
+        let slots = !self.batch_open(own);
+        self.evict_over(slots)
+    }
+
+    fn evict_over(&mut self, slots: bool) -> Vec<Txid> {
         let mut gone = Vec::new();
-        while self.over_limits() {
+        while self.over_limits(slots) {
             let n = self.evict_worst_chunk_once();
             if n.is_empty() {
                 break;
@@ -2853,11 +2866,12 @@ impl ActiveMempool {
     /// other chunk is left does `spare` go too.
     fn evict_to_budget_sparing(&mut self, spare: Option<Txid>) -> Vec<Txid> {
         let Some(spare) = spare else {
-            return self.evict_to_budget();
+            return self.evict_to_budget(None);
         };
+        let slots = !self.batch_open(None);
         let spared = |ch: &Chunk| ch.txids.contains(&spare);
         let mut gone = Vec::new();
-        while self.over_limits() {
+        while self.over_limits(slots) {
             let other = self
                 .graph
                 .worst_chunks
@@ -3131,7 +3145,7 @@ impl ActiveMempool {
                 }
             }
         }
-        let mut gone = self.evict_to_budget();
+        let mut gone = self.evict_to_budget(None);
         if accepted.iter().any(|r| !self.graph.contains(&r.txid)) {
             self.rollback_accepted_package(&accepted, utxos, tip);
             gone.retain(|id| !package.contains(id));

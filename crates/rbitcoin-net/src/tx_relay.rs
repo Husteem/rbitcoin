@@ -4490,11 +4490,12 @@ impl MempoolHub {
         child_res: &AcceptResult,
         prevouts_p: &[TxOut],
         prevouts_c: &[TxOut],
+        admit: Tentative,
     ) -> bool {
         let parent_id = parent_res.txid;
         let child_id = child_res.txid;
         let child_wtxid = child.compute_wtxid();
-        self.trim_over_budget();
+        self.trim_over_budget(admit);
         {
             let mut g = self.lock_write();
             if !g.graph.contains(&parent_id) || !g.graph.contains(&child_id) {
@@ -6399,6 +6400,7 @@ impl MempoolHub {
         child_res: AcceptResult,
         prevouts_p: Vec<TxOut>,
         prevouts_c: Vec<TxOut>,
+        admit: Tentative,
     ) -> PairOutcome {
         let hub = Arc::clone(self);
         let parent_id = parent_res.txid;
@@ -6414,6 +6416,7 @@ impl MempoolHub {
                 &child_pub_res,
                 &prevouts_p,
                 &prevouts_c,
+                admit,
             )
         })
         .await;
@@ -6564,7 +6567,7 @@ impl MempoolHub {
                 let child_pub = child.clone();
                 let prevouts_c = child_commit.prevouts;
                 self.publish_1p1c(
-                    parent_pub, child_pub, origin, parent_res, r, prevouts_p, prevouts_c,
+                    parent_pub, child_pub, origin, parent_res, r, prevouts_p, prevouts_c, admit,
                 )
                 .await
             }
@@ -6743,7 +6746,7 @@ impl MempoolHub {
         let hub = Arc::clone(self);
         let (indexed, accepted) = crate::reactor::off_pool(move || {
             let indexed =
-                hub.index_accepted_package(&txs, &accepted, &prevouts, stages, lock_us, t0);
+                hub.index_accepted_package(&txs, &accepted, &prevouts, stages, lock_us, t0, admit);
             (indexed, accepted)
         })
         .await;
@@ -7129,6 +7132,7 @@ impl MempoolHub {
 
     /// Trim and index. Does not promote.
     /// `Err` means trim dropped a member; the caller rolls the package back.
+    #[allow(clippy::too_many_arguments)] // one call site; stage inputs stay unbundled
     fn index_accepted_package(
         &self,
         txs: &[Transaction],
@@ -7137,8 +7141,9 @@ impl MempoolHub {
         stages: rbitcoin_mempool::AcceptStageUs,
         lock_us: u64,
         t0: Instant,
+        admit: Tentative,
     ) -> Result<Vec<Txid>, AcceptError> {
-        self.trim_over_budget();
+        self.trim_over_budget(admit);
         if accepted.iter().any(|r| !self.kept_after_trim(&r.txid)) {
             let us = t0.elapsed().as_micros() as u64;
             self.meter_accept_stages(lock_us, stages);
@@ -9316,9 +9321,10 @@ impl MempoolHub {
             reason = Self::note_package_eval(&txs, &rest, &mut out, admitted);
         }
         let hub = Arc::clone(self);
-        let rows =
-            crate::reactor::off_pool(move || hub.package_rows_after_eval(&txs, out, rest, reason))
-                .await;
+        let rows = crate::reactor::off_pool(move || {
+            hub.package_rows_after_eval(&txs, out, rest, reason, admit)
+        })
+        .await;
         guard.settle_async().await;
         rows
     }
@@ -9361,8 +9367,9 @@ impl MempoolHub {
         out: Vec<Result<AcceptResult, AcceptError>>,
         rest: Vec<Transaction>,
         mut reason: Option<&'static str>,
+        admit: Tentative,
     ) -> SubmitPackage {
-        self.trim_over_budget();
+        self.trim_over_budget(admit);
         let live: Vec<Txid> = txs.iter().map(|tx| tx.compute_txid()).collect();
         self.kick_isolated_if_live(&live);
         let kept = |txid: &Txid| self.kept_after_trim(txid);
@@ -9398,12 +9405,12 @@ impl MempoolHub {
         SubmitPackage { rows, reason }
     }
 
-    /// Core `LimitMempoolSize` after a package.
+    /// Core `LimitMempoolSize` after the last member of `admit`.
     #[doc(hidden)]
-    pub fn trim_over_budget(&self) {
+    pub fn trim_over_budget(&self, admit: Tentative) {
         let gone = {
             let mut g = self.lock_write();
-            g.evict_to_budget()
+            g.evict_to_budget(Some(admit.id))
         };
         self.unindex_evicted(&gone);
     }
