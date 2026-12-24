@@ -1529,7 +1529,9 @@ impl ChainHub {
     /// Check, admission and reservation happen under one lock, so concurrent
     /// calls see each other. `pending(hash, owner)` says whether `owner`
     /// still has the ask queued or in flight. A reservation `peer` already
-    /// holds with its ask pending is left alone. Otherwise `queue` admits
+    /// holds with its ask pending keeps that ask, and takes the height's
+    /// current unpin epoch: a repeat after an unpin is a new request.
+    /// Otherwise `queue` admits
     /// the ask on `peer`, and only then does the reservation move to `peer`:
     /// when `queue` fails the previous reservation is unchanged. A new hash
     /// at the cap first drops reservations whose ask has ended; if none
@@ -1543,8 +1545,9 @@ impl ChainHub {
         queue: impl FnOnce() -> Result<(), E>,
     ) -> Result<SeqsigwitRestoreAdmit, E> {
         let mut g = self.seqsigwit_restores();
-        if let Some(&(_, owner, _)) = g.get(&hash) {
-            if owner == peer && pending(&hash, owner) {
+        if let Some((_, owner, admitted)) = g.get_mut(&hash) {
+            if *owner == peer && pending(&hash, peer) {
+                *admitted = self.seqsigwit_unpin_epoch(height);
                 return Ok(SeqsigwitRestoreAdmit::Pending);
             }
         } else if g.len() >= Self::MAX_SEQSIGWIT_RESTORES {

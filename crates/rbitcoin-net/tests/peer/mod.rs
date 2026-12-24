@@ -15040,6 +15040,39 @@ fn seqsigwit_restore_admission_keeps_other_reservations() {
     let _ = std::fs::remove_dir_all(dir.path());
 }
 
+/// A repeat `getblockfrompeer` that finds its own ask still pending keeps
+/// that ask but takes the height's current unpin epoch: after an unpin it
+/// is a new request, which a restore that started before survives.
+#[test]
+fn seqsigwit_restore_pending_repeat_takes_the_current_epoch() {
+    use rbitcoin_net::chain::SeqsigwitRestoreAdmit as Admit;
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("seqsigwit-pending-epoch");
+    let hash = BlockHash::from_byte_array([0x8f; 32]);
+    let ok = || Ok::<(), ()>(());
+    assert_eq!(
+        hub.admit_seqsigwit_restore(hash, 5, 2, |_, _| true, ok),
+        Ok(Admit::Queued)
+    );
+    let started = hub.seqsigwit_unpin_epoch(5);
+    assert_eq!(hub.seqsigwit_restore_for(&hash, 2), Some((5, started)));
+    hub.query.note_seqsigwit_unpinned(5);
+    assert_eq!(
+        hub.admit_seqsigwit_restore(hash, 5, 2, |_, _| true, ok),
+        Ok(Admit::Pending)
+    );
+    assert_eq!(
+        hub.seqsigwit_restore_for(&hash, 2),
+        Some((5, hub.seqsigwit_unpin_epoch(5)))
+    );
+    hub.finish_seqsigwit_restore(&hash, started);
+    assert_eq!(
+        hub.seqsigwit_restore_reserved(&hash),
+        Some((5, 2)),
+        "the repeat after the unpin stays"
+    );
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
 /// The heartbeat drops a queued ask for a stored body only under the
 /// reservation lock, and not when the hash is reserved for a restore on
 /// that session.
@@ -15256,7 +15289,10 @@ async fn operator_block_fetch_late_header_path_notfound_keeps_the_newer_ask() {
 }
 
 /// A body only half-received as a compact block is asked for in full, as
-/// the operator's pick, so a later `blocktxn` fallback cannot drop it.
+/// the operator's pick, so a later `blocktxn` fallback cannot drop it. The
+/// partial already counts toward the in-flight budget, so this goes out
+/// even when the budget is full, and the partial's expiry does not ask for
+/// the body again.
 #[tokio::test]
 async fn operator_block_fetch_asks_a_compact_partial_in_full() {
     let (dir, hub) =
@@ -15272,12 +15308,123 @@ async fn operator_block_fetch_asks_a_compact_partial_in_full() {
         picked,
         pending_cmpct_stub(&block, std::time::Instant::now()),
     );
+    let others: Vec<BlockHash> = (1..MAX_SERVE_BLOCKS as u8)
+        .map(|i| BlockHash::from_byte_array([i; 32]))
+        .collect();
+    for h in &others {
+        follow.requested_blocks.ask(&hub, *h);
+    }
+    assert_eq!(follow.blocks_in_flight_count(), MAX_SERVE_BLOCKS);
 
     peers.fetch_block_from(peer.id, picked).unwrap();
     queue_operator_block_fetches(&hub, &out_tx, &mut follow, &peer).unwrap();
-    assert!(asked_witness(&sent(&mut out_rx), picked));
+    assert!(
+        asked_witness(&sent(&mut out_rx), picked),
+        "no extra room needed"
+    );
     assert!(follow.requested_blocks.is_operator(&picked));
+    assert_eq!(follow.blocks_in_flight_count(), MAX_SERVE_BLOCKS);
+
+    let later = std::time::Instant::now() + BLOCK_GETDATA_TIMEOUT + Duration::from_secs(1);
+    maybe_expire_pending_cmpct(&hub, &mut follow, Some(peer.as_ref()), &out_tx, later).unwrap();
+    assert!(!follow.pending_cmpct.contains_key(&picked));
+    assert!(
+        !asked_witness(&sent(&mut out_rx), picked),
+        "the partial's expiry does not ask again"
+    );
+    assert!(
+        follow.requested_blocks.is_operator(&picked),
+        "the full ask stays"
+    );
     let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// When catch-up takes the chain before a promoted ask's compact fallback
+/// goes out, the fallback sends nothing and the operator's ask waits on the
+/// session for the first heartbeat after catch-up.
+#[tokio::test]
+async fn operator_block_fetch_requeues_when_catch_up_blocks_a_fallback() {
+    let (dir, hub) =
+        rbitcoin_net::chain::tiny_regtest_hub_labeled("getblockfrompeer-catch-up-fallback");
+    hub.ensure_genesis().unwrap();
+    let picked = BlockHash::from_byte_array([0x8d; 32]);
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (peer, out_tx, mut out_rx) = fetch_session(&peers, 18515);
+    let mut follow = PeerFollowState::new();
+    queue_block_getdata(
+        &hub,
+        &out_tx,
+        Some(peer.as_ref()),
+        &mut follow.requested_blocks,
+        &[picked],
+        true,
+    )
+    .unwrap();
+    peers.fetch_block_from(peer.id, picked).unwrap();
+    queue_operator_block_fetches(&hub, &out_tx, &mut follow, &peer).unwrap();
+    assert!(follow.requested_blocks.is_operator(&picked));
+    assert!(peer.queued_block_fetches().is_empty());
+    let _ = sent(&mut out_rx);
+
+    let lease = hub.begin_catch_up_dial();
+    hub.catch_up_takes_chain(&lease);
+    queue_block_getdata(
+        &hub,
+        &out_tx,
+        Some(peer.as_ref()),
+        &mut follow.requested_blocks,
+        &[picked],
+        false,
+    )
+    .unwrap();
+    assert!(sent(&mut out_rx).is_empty());
+    assert!(!follow.requested_blocks.contains(&picked));
+    assert_eq!(
+        peer.queued_block_fetches(),
+        vec![picked],
+        "the operator's ask waits"
+    );
+    drop(lease);
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// The compact path's direct full-block fallbacks count as unanswered
+/// `getdata`s too, so an earlier operator `getdata`'s `notfound` does not
+/// settle the ask while the fallback is on the wire.
+#[test]
+fn compact_full_block_fallback_counts_as_unanswered() {
+    let (out_tx, _out_rx) = peer_out_channel();
+    let mut requested = RequestedBlocks::default();
+    let hash = BlockHash::from_byte_array([0x8e; 32]);
+    assert!(!requested.full_getdata_outstanding(&hash));
+    on_cmpct_need_getdata(&out_tx, &mut requested, None, hash).unwrap();
+    assert!(requested.full_getdata_outstanding(&hash));
+    assert_eq!(requested.answer_getdata(&hash), 0);
+}
+
+/// A peer that leaves too many `getdata`s unanswered loses its counts as a
+/// whole, not some of them: no count is guessed, so no `notfound` settles
+/// an ask on that session afterwards.
+#[test]
+fn unanswered_getdata_overflow_settles_nothing() {
+    let mut requested = RequestedBlocks::default();
+    let h = |i: u32| {
+        let mut b = [0u8; 32];
+        b[..4].copy_from_slice(&i.to_le_bytes());
+        BlockHash::from_byte_array(b)
+    };
+    for i in 0..1024 {
+        requested.note_getdata(h(i));
+    }
+    assert!(requested.full_getdata_outstanding(&h(0)));
+    requested.note_getdata(h(1024));
+    assert!(!requested.full_getdata_outstanding(&h(0)));
+    requested.note_getdata(h(1));
+    assert_ne!(
+        requested.answer_getdata(&h(1)),
+        0,
+        "an unknown count is never 0"
+    );
 }
 
 /// With the in-flight budget full, an operator call for a body the header

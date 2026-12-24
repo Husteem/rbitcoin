@@ -883,11 +883,15 @@ pub struct RequestedBlocks {
     /// [`Self::remove`]: an ask that moved away and back still has its
     /// first `getdata` on the wire.
     unanswered: HashMap<BlockHash, u32>,
+    /// [`Self::unanswered`] reached [`MAX_UNANSWERED_GETDATA`] and stopped
+    /// counting: no count is known, so no `notfound` settles an ask here.
+    unanswered_overflow: bool,
 }
 
-/// Hashes [`RequestedBlocks::unanswered`] holds before entries for hashes no
-/// longer asked here are dropped. Only a peer that leaves `getdata`s
-/// unanswered reaches it.
+/// Hashes [`RequestedBlocks::unanswered`] counts. Only a peer that leaves
+/// `getdata`s unanswered reaches it; its counts are then dropped, not
+/// guessed, and its `notfound`s are left to the download timeout, as in
+/// Core.
 const MAX_UNANSWERED_GETDATA: usize = 1024;
 
 impl RequestedBlocks {
@@ -960,17 +964,30 @@ impl RequestedBlocks {
     /// A full-block `getdata` for `hash` went out ([`send_block_getdata`]).
     /// Marking an ask the operator's sends nothing, so it counts nothing.
     pub fn note_getdata(&mut self, hash: BlockHash) {
-        if self.unanswered.len() >= MAX_UNANSWERED_GETDATA {
-            let hashes = &self.hashes;
-            self.unanswered.retain(|h, _| hashes.contains(h));
+        if self.unanswered_overflow {
+            return;
+        }
+        if self.unanswered.len() >= MAX_UNANSWERED_GETDATA && !self.unanswered.contains_key(&hash) {
+            self.unanswered_overflow = true;
+            self.unanswered = HashMap::new();
+            return;
         }
         *self.unanswered.entry(hash).or_default() += 1;
     }
 
+    /// A full-block `getdata` for `hash` is known to be unanswered.
+    pub fn full_getdata_outstanding(&self, hash: &BlockHash) -> bool {
+        self.unanswered.contains_key(hash)
+    }
+
     /// The peer answered one `getdata` for `hash` (a body or a `notfound`).
     /// Peers answer in order, so this is the oldest. Returns how many
-    /// `getdata`s for `hash` are still unanswered.
+    /// `getdata`s for `hash` are still unanswered; after an overflow the
+    /// count is unknown, and this is never 0.
     pub fn answer_getdata(&mut self, hash: &BlockHash) -> u32 {
+        if self.unanswered_overflow {
+            return u32::MAX;
+        }
         let Some(n) = self.unanswered.get_mut(hash) else {
             return 0;
         };
@@ -3584,6 +3601,11 @@ pub fn maybe_expire_pending_cmpct(
             follow.requested_blocks.remove(&hash);
             continue;
         }
+        // The full body is already asked for (an operator ask promoted the
+        // partial): that ask stays in flight, and is not sent again.
+        if follow.requested_blocks.full_getdata_outstanding(&hash) {
+            continue;
+        }
         queue_block_getdata(
             hub,
             out,
@@ -3656,7 +3678,7 @@ pub fn queue_operator_block_fetches(
         }
         // Counted each pass: a release above can free room, and each send
         // takes one.
-        if follow.blocks_in_flight_count() >= MAX_SERVE_BLOCKS {
+        if !room_for_operator_ask(follow, &hash) {
             break;
         }
         let _moving = peers.as_ref().map(|ph| ph.operator_fetch_guard());
@@ -3694,6 +3716,12 @@ pub fn queue_operator_block_fetches(
         }
     }
     Ok(())
+}
+
+/// The in-flight budget has room for asking `hash` in full. A compact
+/// partial is counted already, so asking for it in full takes no more room.
+fn room_for_operator_ask(follow: &PeerFollowState, hash: &BlockHash) -> bool {
+    follow.pending_cmpct.contains_key(hash) || follow.blocks_in_flight_count() < MAX_SERVE_BLOCKS
 }
 
 /// Queued operator asks this session already has in flight (sent by the
@@ -3739,6 +3767,11 @@ pub fn send_block_getdata(
 ) -> Result<bool, NetError> {
     if hub.catch_up_owns_chain() {
         for hash in want {
+            // An operator ask waits on the session for the first heartbeat
+            // after catch-up, as a queued one does.
+            if let Some(s) = session.filter(|_| requested_blocks.is_operator(hash)) {
+                s.queue_block_fetch(*hash);
+            }
             requested_blocks.remove(hash);
         }
         return Ok(false);
@@ -8499,12 +8532,15 @@ pub async fn on_cmpctblock_reconstruct(
         Some(CmpctReconstruct::Block(block, fill)) => {
             on_cmpct_got_block(hub, out_tx, follow, session, hsi, hash, block, fill).await
         }
-        Some(CmpctReconstruct::GetData) => on_cmpct_need_getdata(out_tx, session, hash),
+        Some(CmpctReconstruct::GetData) => {
+            on_cmpct_need_getdata(out_tx, &mut follow.requested_blocks, session, hash)
+        }
         Some(CmpctReconstruct::NeedTxn(partial, fill)) => {
             on_cmpct_need_txn(hub, out_tx, follow, session, hsi, hash, partial, fill)
         }
         None => {
             log_cmpct_getdata(hash, 0);
+            follow.requested_blocks.note_getdata(hash);
             out_tx.send(NetworkMessage::GetData(vec![Inventory::WitnessBlock(hash)]))
         }
     }
@@ -8592,6 +8628,7 @@ fn apply_cmpct_accept(
 #[doc(hidden)]
 pub fn on_cmpct_need_getdata(
     out_tx: &PeerOutTx,
+    requested_blocks: &mut RequestedBlocks,
     session: Option<&crate::peers::LivePeer>,
     hash: BlockHash,
 ) -> Result<(), NetError> {
@@ -8599,6 +8636,7 @@ pub fn on_cmpct_need_getdata(
     if let Some(s) = session {
         s.note_failed_cmpct(hash);
     }
+    requested_blocks.note_getdata(hash);
     out_tx.send(NetworkMessage::GetData(vec![Inventory::WitnessBlock(hash)]))
 }
 
@@ -8621,6 +8659,7 @@ pub fn on_cmpct_need_txn(
     drop_connected_pending_cmpct(hub, follow, session);
     if follow.pending_cmpct.len() >= MAX_PENDING_CMPCT {
         log_cmpct_getdata(hash, missing_n);
+        follow.requested_blocks.note_getdata(hash);
         return out_tx.send(NetworkMessage::GetData(vec![Inventory::WitnessBlock(hash)]));
     }
     let may_fill = session.is_none_or(|s| s.try_cmpct_fill(hash));
