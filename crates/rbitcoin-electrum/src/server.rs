@@ -3566,7 +3566,7 @@ where
 
 /// Methods whose answer [`rbitcoin_net::require_settled`] guards. They
 /// sample the settle generation before the request's view is pinned. A
-/// history window with a `to_height` never meets the pool.
+/// history window that ends at a height never meets the pool.
 fn method_reads_settled(method: &str, params: &Value) -> bool {
     match method {
         "blockchain.scripthash.get_balance" | "blockchain.scripthash.listunspent" => true,

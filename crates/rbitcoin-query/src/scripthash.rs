@@ -1904,15 +1904,15 @@ impl Query {
     /// script then counts as indexed: the read that reaches the create refuses
     /// it, and [`Self::expand_create_fks_wave`] leaves out a skipped script.
     fn sh_script_skipped(&self, scripthash: &[u8; 32], fk: Fk) -> Result<bool, QueryError> {
-        if let Some((_, skipped)) = LAST_SCRIPT_KIND.get().filter(|(sh, _)| sh == scripthash) {
-            return Ok(skipped);
-        }
         let n_out = match self.store.tx_create_loc_range_batch(&[fk])?.first() {
             Some(Some(loc)) => u64::from(loc.n_out),
             _ => 1,
         };
         if refuse_tx_outputs_past(n_out, self.sh_decode_cap()).is_err() {
             return Ok(false);
+        }
+        if let Some((_, skipped)) = LAST_SCRIPT_KIND.get().filter(|(sh, _)| sh == scripthash) {
+            return Ok(skipped);
         }
         #[cfg(debug_assertions)]
         self.sh_script_probes

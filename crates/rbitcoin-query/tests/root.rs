@@ -1970,13 +1970,11 @@ fn sh_views_of_a_skipped_script_load_no_posting_list() {
     assert_eq!(q.sample_reset_sh_script_probes(), 1);
 
     // Block 5's coinbase has 3 outputs. Past the cap it is not decoded, for a
-    // skipped script either: the read is refused.
+    // skipped script either, also on a thread that has just judged it: the
+    // read is refused.
+    assert_eq!(reads(&script_hash(&verif)).0, (0, 0, 0, 0));
     q.set_max_sh_creates(2);
-    let refused = std::thread::scope(|s| {
-        s.spawn(|| q.scripthash_history(&script_hash(&verif)).map(|h| h.len()))
-            .join()
-            .unwrap()
-    });
+    let refused = q.scripthash_history(&script_hash(&verif)).map(|h| h.len());
     assert!(
         matches!(
             refused,
