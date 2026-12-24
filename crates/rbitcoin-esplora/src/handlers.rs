@@ -1134,16 +1134,16 @@ pub async fn block_template(State(st): State<AppState>) -> Response {
     // the cache unless that build hit the reply-byte budget timeout (in which
     // case callers already waiting on it share the 503 immediately).
     loop {
-        if let Some(r) = block_template_step(&st, None).await {
-            return r;
-        }
+        let asked_on = match block_template_step(&st, None).await {
+            Ok(r) => return r,
+            Err(tip) => tip,
+        };
         match st.gbt_build.enter() {
             FlightSlot::Wait(waiter) => match waiter.wait().await {
                 Some(GbtFlightOutcome::Reply(tip, reply)) => {
                     // The build can wait for reply budget past a block that
                     // this request came after.
-                    let now = rbitcoin_net::sample_template_prev(st.mempool.clone()).await;
-                    if now.is_none_or(|now| now == tip) {
+                    if tip == asked_on {
                         return gbt_bytes_response(reply);
                     }
                 }
@@ -1156,7 +1156,7 @@ pub async fn block_template(State(st): State<AppState>) -> Response {
             FlightSlot::Lead(guard) => {
                 return block_template_step(&st, Some(guard))
                     .await
-                    .expect("a build step answers");
+                    .unwrap_or_else(|_| unreachable!("a build step answers"));
             }
         }
     }
@@ -1164,7 +1164,8 @@ pub async fn block_template(State(st): State<AppState>) -> Response {
 
 enum GbtStep {
     Done(Response),
-    Miss,
+    /// The tip the cache had no template for.
+    Miss([u8; 32]),
     Built {
         built_at: Instant,
         tip: [u8; 32],
@@ -1268,11 +1269,12 @@ async fn encode_value_with_holds(
 /// blocking task and into any off-thread `run_cpu` encode alongside the
 /// `ReplyBytes` permit, so a dropped request still holds both until the
 /// detached job finishes and concurrent waiters share the encoded cache entry
-/// or a reply-budget refusal.
+/// or a reply-budget refusal. `Err` is a miss without `build`, and the tip it
+/// was on.
 async fn block_template_step(
     st: &AppState,
     build: Option<FlightGuard<GbtFlightOutcome>>,
-) -> Option<Response> {
+) -> Result<Response, [u8; 32]> {
     let sample =
         rbitcoin_net::sample_template_prev_for_build(st.mempool.as_ref().map(Arc::clone)).await;
     let st_blocking = st.clone();
@@ -1285,14 +1287,14 @@ async fn block_template_step(
         };
         let bound = match &step {
             GbtStep::Built { value, .. } => json_encoded_len_bound(value),
-            GbtStep::Done(_) | GbtStep::Miss => 0,
+            GbtStep::Done(_) | GbtStep::Miss(_) => 0,
         };
         (step, bound, build)
     })
     .await
     {
         Ok(triple) => triple,
-        Err(e) => return Some((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()),
+        Err(e) => return Ok((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()),
     };
     let GbtStep::Built {
         built_at,
@@ -1303,8 +1305,8 @@ async fn block_template_step(
     } = step
     else {
         return match step {
-            GbtStep::Done(resp) => Some(resp),
-            GbtStep::Miss => None,
+            GbtStep::Done(resp) => Ok(resp),
+            GbtStep::Miss(tip) => Err(tip),
             GbtStep::Built { .. } => unreachable!(),
         };
     };
@@ -1322,13 +1324,11 @@ async fn block_template_step(
         if let Some(guard) = build {
             guard.finish(GbtFlightOutcome::BudgetExceeded);
         }
-        return Some((StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded").into_response());
+        return Ok((StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded").into_response());
     };
     let Ok((bytes, mut permit, build)) = encode_value_with_holds(value, bound, permit, build).await
     else {
-        return Some(
-            (StatusCode::INTERNAL_SERVER_ERROR, "json encode join failed").into_response(),
-        );
+        return Ok((StatusCode::INTERNAL_SERVER_ERROR, "json encode join failed").into_response());
     };
     st.reply_bytes.shrink(&mut permit, bytes.len());
     let shared = st.reply_bytes.share(bytes, permit);
@@ -1341,7 +1341,7 @@ async fn block_template_step(
     if let Some(guard) = build {
         guard.finish(outcome);
     }
-    Some(gbt_bytes_response(shared))
+    Ok(gbt_bytes_response(shared))
 }
 
 // Exactly 15s is the same hit as the next instant for every tested session.
@@ -1392,7 +1392,7 @@ fn block_template_sync(st: &AppState, build: bool) -> GbtStep {
         }
     }
     if !build {
-        return GbtStep::Miss;
+        return GbtStep::Miss(tip);
     }
     match (fun.0)() {
         Ok(value) => {

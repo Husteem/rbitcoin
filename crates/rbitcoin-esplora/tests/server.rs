@@ -2165,27 +2165,35 @@ async fn block_template_timeout_shares_503_with_concurrent_waiters(q: &Arc<Query
 }
 
 /// A build for the old tip still waits for reply budget when a block
-/// connects. A request that arrives after the block is not answered with it.
+/// connects. A request that arrives after the block is not answered with it,
+/// with or without a pool that keeps a template tip.
 #[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn block_template_waiter_gets_the_tip_it_asked_on() {
+    template_waiter_gets_the_tip_it_asked_on(true).await;
+    template_waiter_gets_the_tip_it_asked_on(false).await;
+}
+
+#[cfg(debug_assertions)]
+async fn template_waiter_gets_the_tip_it_asked_on(pool: bool) {
     let dir = rbitcoin_store::testutil::TempDir::labeled("gbt-old-tip").expect("dir");
     let hub = Arc::new(rbitcoin_net::testutil::regtest_hub(
         Query::open_or_create_tiny(dir.path().join("store")).unwrap(),
     ));
     hub.ensure_genesis().unwrap();
-    let mp =
-        rbitcoin_net::MempoolHub::open(dir.path().join("mempool"), Arc::clone(&hub.query)).unwrap();
-    hub.attach_mempool(Arc::clone(&mp)).ok().unwrap();
-    assert!(mp.begin_pool_maintenance());
-    let mp_fn = Arc::clone(&mp);
+    let hub_fn = Arc::clone(&hub);
     let budget = 4096;
     let mut st = gbt_test_state(&hub.query, budget, Duration::from_secs(20), move || {
-        let prev = mp_fn.template_prev().expect("a stripped tip");
-        let prev = <bitcoin::BlockHash as bitcoin::hashes::Hash>::from_byte_array(prev).to_string();
+        let prev = hub_fn.tip_hash().unwrap().to_string();
         Ok(json!({"height": 1, "previousblockhash": prev}))
     });
-    st.mempool = Some(mp);
+    if pool {
+        let mp = rbitcoin_net::MempoolHub::open(dir.path().join("mempool"), Arc::clone(&hub.query))
+            .unwrap();
+        hub.attach_mempool(Arc::clone(&mp)).ok().unwrap();
+        assert!(mp.begin_pool_maintenance());
+        st.mempool = Some(mp);
+    }
     let ask = |st: &AppState| {
         let st = st.clone();
         tokio::spawn(async move {

@@ -956,7 +956,8 @@ struct GbtSketch {
     warnings: Vec<String>,
 }
 
-/// Header and version-bit reads. The caller still holds the store permit.
+/// Header and version-bit reads. The caller holds the store permit on its
+/// first try, and none when it starts over.
 fn gbt_sketch(
     query: &rbitcoin_query::Query,
     chain: &rbitcoin_net::ChainHub,

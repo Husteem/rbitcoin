@@ -8163,7 +8163,12 @@ impl MempoolHub {
     /// [`Self::template_prev`] waits for the hold and reads the new tip.
     #[doc(hidden)]
     pub fn template_still_on(&self, gen: u64, prev: &[u8; 32]) -> bool {
-        let on = self.template_prev.try_lock().is_ok_and(|slot| {
+        let slot = match self.template_prev.try_lock() {
+            Ok(slot) => Some(slot),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        let on = slot.is_some_and(|slot| {
             slot.is_none_or(|tip| tip == *prev) && self.template_mark_gen() == gen
         });
         if !on {
