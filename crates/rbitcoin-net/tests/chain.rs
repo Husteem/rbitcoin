@@ -3164,9 +3164,12 @@ fn submit_header_child_is_headers_only_tip() {
         "a second invalid descendant must not hide the lower failure"
     );
     run_on_tip_accept(|| hub.reconsider_block_inner(interior)).unwrap();
-    assert_eq!(hub.best_header_height(), 6_999);
-    run_on_tip_accept(|| hub.reconsider_block_inner(higher)).unwrap();
-    assert_eq!(hub.best_header_height(), 10_003);
+    assert_eq!(
+        hub.best_header_height(),
+        10_003,
+        "its invalidated descendant is reconsidered too, as in Core"
+    );
+    assert!(!hub.is_block_invalid(&higher));
     run_on_tip_accept(|| hub.invalidate_block_inner(b1.block_hash())).unwrap();
     assert_eq!(
         hub.best_header_height(),
