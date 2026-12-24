@@ -64,6 +64,11 @@ pub fn disconnect_all_peers(st: &mut IbdWorkState) {
 /// Header/control events per turn (anti-livelock under multi-peer header spam).
 const CTRL_DRAIN_EVENT_BUDGET: u64 = 512;
 const CTRL_DRAIN_TIME_BUDGET: Duration = Duration::from_millis(5);
+/// Events that may wait on the peer queue for the header thread. Past this,
+/// one is taken without room and a headers batch may be dropped, so a header
+/// flood does not pile up behind a slow store write. Replies to our own asks
+/// stay well under it: at most two per peer.
+pub const CTRL_WAITING_MAX: usize = 512;
 /// Body path (framed/decoded blocks): process as much as possible so delivered
 /// bytes are not stranded behind headers. Soft wall so cancel/assign still run.
 const BODY_DRAIN_TIME_BUDGET: Duration = Duration::from_millis(40);
@@ -78,12 +83,17 @@ pub fn ordered_live_has_header_room(live: usize, need_ready_headroom: bool) -> b
 /// The next header or control event, once the header thread has room for it.
 /// Until then the event stays on the peer queue. The permit keeps that room
 /// from the other senders: drop it under the state lock, just before
-/// [`apply_peer_event`]. `None` for the permit when the header thread is gone.
+/// [`apply_peer_event`]. `None` for the permit when the header thread is gone,
+/// or when more than [`CTRL_WAITING_MAX`] events wait.
 pub async fn next_ctrl_event<'a>(
     header_cmd: &'a HeaderCmdTx,
     ctrl_rx: &mut mpsc::UnboundedReceiver<PeerEvent>,
 ) -> (Option<PeerEvent>, Option<mpsc::Permit<'a, HeaderCmd>>) {
-    let room = header_cmd.reserve().await.ok();
+    let room = if ctrl_rx.len() > CTRL_WAITING_MAX {
+        header_cmd.try_reserve().ok()
+    } else {
+        header_cmd.reserve().await.ok()
+    };
     (ctrl_rx.recv().await, room)
 }
 

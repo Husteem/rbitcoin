@@ -14,7 +14,7 @@ use rbitcoin_ibd::ibd::confirm::{ConfirmRejectClass, RejectParent};
 use rbitcoin_ibd::ibd::events::{
     apply_block_framed, apply_cascade_reject, apply_confirm_reject, complete_stored_headers,
     disconnect_all_peers, drain_ready_peer_and_body_events, next_ctrl_event, on_empty_headers,
-    on_known_headers_batch, ordered_live_has_header_room, FramedBody,
+    on_known_headers_batch, ordered_live_has_header_room, FramedBody, CTRL_WAITING_MAX,
 };
 use rbitcoin_ibd::ibd::header_walk::InFlight;
 use rbitcoin_ibd::ibd::peer_io::{PeerCmd, PeerEvent, PeerSlot};
@@ -345,6 +345,26 @@ fn ctrl_headers_wait_for_a_full_header_queue_and_are_written() {
         );
         drop(room);
         ctrl_tx.send(ev).unwrap();
+    }
+    {
+        // A flood does not pile up behind a full queue.
+        let (flood_tx, mut flood_rx) = mpsc::unbounded_channel();
+        for _ in 0..=CTRL_WAITING_MAX {
+            let flood = PeerEvent::Headers {
+                peer: 0,
+                headers: Vec::new(),
+            };
+            flood_tx.send(flood).unwrap();
+        }
+        tx.try_send(HeaderCmd::Report).unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut take = || {
+            let next = std::pin::pin!(next_ctrl_event(&tx, &mut flood_rx));
+            matches!(next.poll(&mut cx), Poll::Ready((Some(_), None)))
+        };
+        assert!(take(), "one past the bound is taken without room");
+        assert!(!take(), "the rest wait for room");
+        assert!(matches!(rx.try_recv(), Ok(HeaderCmd::Report)));
     }
     let join = spawn_header_thread(Arc::clone(&shared), Arc::clone(&hub), rx);
     drain(&shared, &mut ctrl_rx);

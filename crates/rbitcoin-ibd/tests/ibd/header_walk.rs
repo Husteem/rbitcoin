@@ -6544,11 +6544,20 @@ fn a_chain_that_wins_in_a_later_window_has_its_first_headers_fetched() {
     let st = IbdWorkState::new(vec![s0, s1], hub.tip_hash(), hub.tip_height());
     let mut st = serve_headers(st, &hub, &mut rxs, &chains, won);
     assert!(won(&st), "the second window wins");
-    let after_fork = |st: &IbdWorkState, queue: &str| {
-        let named = header_ask_locator(st, &hub).refill;
-        let reply = core_reply(&chains[1], &named, 2_000);
-        assert_eq!(reply[0].prev_blockhash, gen, "{queue}: asked from the fork");
+    let asked_from = |st: &IbdWorkState, fork: BlockHash, queue: &str| {
+        let AskTips {
+            mut refill,
+            mut walk,
+        } = header_ask_locator(st, &hub);
+        walk.sort_by_key(|(height, _)| std::cmp::Reverse(*height));
+        refill.extend(walk.into_iter().map(|(_, hash)| hash));
+        let reply = core_reply(&chains[1], &refill, 2_000);
+        assert_eq!(
+            reply[0].prev_blockhash, fork,
+            "{queue}: asked from the fork"
+        );
     };
+    let after_fork = |st: &IbdWorkState, queue: &str| asked_from(st, gen, queue);
     assert!(st.ordered.is_empty());
     after_fork(&st, "empty queue");
     apply(&mut st, &hub, 0, refill);
@@ -6566,6 +6575,23 @@ fn a_chain_that_wins_in_a_later_window_has_its_first_headers_fetched() {
     after_fork(&st, "short losing queue");
     st.header_walk.checkpoints.remove(1);
     st.ordered.extend(queued);
+    // The rival's first headers are stored through a height, from an earlier
+    // try: the confirmed tip's own height, then one above it.
+    let queued = std::mem::take(&mut st.ordered);
+    for height in [3usize, 4] {
+        hub.ensure_headers_batch(&winning[1..=height]).unwrap();
+        let stored = winning[height];
+        let at = checkpoint_at(&WalkTip {
+            hash: Some(stored.block_hash()),
+            height: height as u32,
+            header: Some(stored),
+            ..WalkTip::default()
+        });
+        st.header_walk.checkpoints.insert(1, at);
+        asked_from(&st, stored.block_hash(), "stored sibling");
+        st.header_walk.checkpoints.remove(1);
+    }
+    st.ordered = queued;
 
     // The peer has used up its budget of headers off the download path.
     let spent = (0..OFF_PATH_HEADER_BUDGET)

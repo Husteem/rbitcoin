@@ -471,7 +471,8 @@ pub type HeaderCmdTx = tokio::sync::mpsc::Sender<HeaderCmd>;
 
 /// Send `cmd` to the header thread. A full channel drops it, so the
 /// coordination loop takes a header event off the peer queue only while there
-/// is room (`next_ctrl_event` and the ready drain).
+/// is room, or once a flood of them waits (`next_ctrl_event` and the ready
+/// drain).
 pub fn enqueue_header_cmd(st: &mut IbdWorkState, cmd: HeaderCmd) {
     let Some(tx) = st.header_cmd.clone() else {
         return;

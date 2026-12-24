@@ -3426,9 +3426,9 @@ pub struct AskTips {
 /// ([`confirmed_tip_above_anchor`]), then the anchor ([`unproved_anchor`]).
 /// A peer that does not have the guess still sends the gap from the highest
 /// one it shares, and a peer that has the candidate does not answer above
-/// the guess. A [`refetch_point`] under the confirmed tip is named there when
-/// the queue has no anchor or one above it. A full queue is look-ahead and
-/// names none.
+/// the guess. A [`refetch_point`] is named there when the queue has no anchor
+/// or one above it, unless it is the stored top, which is named already. A
+/// full queue is look-ahead and names none.
 #[doc(hidden)]
 pub fn header_ask_locator(st: &IbdWorkState, hub: &ChainHub) -> AskTips {
     let mut tips = AskTips {
@@ -3446,7 +3446,7 @@ pub fn header_ask_locator(st: &IbdWorkState, hub: &ChainHub) -> AskTips {
         // starts there cannot be written.
         let anchor = match (unproved_anchor(st, hub), refetch_point(st, hub)) {
             (Some(anchor), Some(low)) if low.1 < anchor.1 => Some(low),
-            (None, Some(low)) if hub.tip_height().is_some_and(|tip_h| low.1 < tip_h) => Some(low),
+            (None, Some(low)) if stored_top_hash(st, hub) != Some(low.0) => Some(low),
             (anchor, _) => anchor,
         };
         if let Some((anchor, anchor_h)) = anchor {
