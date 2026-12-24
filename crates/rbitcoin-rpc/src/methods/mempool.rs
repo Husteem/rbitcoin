@@ -579,8 +579,11 @@ impl RawTxHit {
 /// The caller already refused the genesis coinbase.
 pub(crate) fn locate_raw_tx(ctx: &RpcContext, want: [u8; 32]) -> Result<Option<RawTxHit>, Value> {
     let tid = Txid::from_byte_array(want);
+    // Sampled before the pool: the purge that starts maintenance can drop a
+    // mined transaction right after it was read here.
+    let maintained = ctx.mempool.pool_maintained();
     let pooled = ctx.mempool.get_tx(&tid).map(RawTxHit::Mempool);
-    if pooled.is_some() && ctx.mempool.pool_maintained() {
+    if pooled.is_some() && maintained {
         return Ok(pooled);
     }
     let Some(fk) = ctx

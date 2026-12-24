@@ -4966,15 +4966,26 @@ fn submit_package_rpc_admits_zero_fee_anchor() {
 #[test]
 fn submit_package_waits_for_a_busy_pool() {
     let (_store, _dir, _q, cbs, hub) = pad_relay_hub(30);
+    struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
     let stop = std::sync::atomic::AtomicBool::new(false);
+    let started = std::sync::Barrier::new(5);
     std::thread::scope(|s| {
+        // A failed submit still ends the threads, so the scope can close.
+        let _stop = StopOnDrop(&stop);
         for _ in 0..4 {
             s.spawn(|| {
+                started.wait();
                 while !stop.load(Ordering::Relaxed) {
                     drop(hub.lock_write());
                 }
             });
         }
+        started.wait();
         let rows: Vec<_> = cbs[..20]
             .iter()
             .flat_map(|cb| {
@@ -4982,7 +4993,6 @@ fn submit_package_waits_for_a_busy_pool() {
                 block_on_test(hub.submit_package_rpc_eval_async(vec![tx], true)).rows
             })
             .collect();
-        stop.store(true, Ordering::Relaxed);
         assert!(rows.iter().all(|r| r.result.is_ok()), "{rows:?}");
     });
 }
