@@ -195,7 +195,7 @@ tokio::task_local! {
 enum OrphanTurn {
     /// Something waits for the promotion: a block connect, or a local submit.
     Now,
-    /// Nothing does. One orphan at a time in the whole hub, so peers cannot
+    /// Nothing does. One orphan at a time among the shared turns, so peers cannot
     /// fill the script pool with them.
     Shared,
 }
