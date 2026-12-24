@@ -2821,7 +2821,7 @@ impl ActiveMempool {
         self.reorg_open || self.tentative.values().flatten().any(|id| Some(*id) != own)
     }
 
-    /// Disconnected txs are about to return. They find the whole reserve
+    /// Disconnected txs are about to return. If no package is open, they find the whole reserve
     /// free. Returns every txid dropped for that.
     pub fn begin_reorg(&mut self) -> Vec<Txid> {
         let gone = self.evict_to_budget(None);
@@ -3120,6 +3120,8 @@ impl ActiveMempool {
             None
         };
         let mut accepted: Vec<AcceptResult> = Vec::with_capacity(txs.len());
+        // What any member or the trim cost others.
+        let mut gone: Vec<Txid> = Vec::new();
         // A parked member stays parked, as Core's package admit leaves the
         // orphanage alone. Promote waits until every member is committed, so
         // this walk cannot admit a later member and then roll it back as a
@@ -3137,15 +3139,20 @@ impl ActiveMempool {
                 member_eviction,
                 Some(Arc::clone(&package)),
             ) {
-                Ok(r) => accepted.push(r),
+                Ok(mut r) => {
+                    gone.append(&mut r.evicted);
+                    accepted.push(r);
+                }
                 Err(e) => {
+                    gone.append(&mut self.last_evicted);
                     self.restore_undone(utxos, tip);
                     self.rollback_accepted_package(&accepted, utxos, tip);
+                    self.last_evicted = gone;
                     return Err(e);
                 }
             }
         }
-        let mut gone = self.evict_to_budget(None);
+        gone.extend(self.evict_to_budget(None));
         if accepted.iter().any(|r| !self.graph.contains(&r.txid)) {
             self.rollback_accepted_package(&accepted, utxos, tip);
             gone.retain(|id| !package.contains(id));

@@ -2605,6 +2605,15 @@ fn a_pool_with_no_slot_left_makes_room_for_the_next_tx() {
         BTreeSet::from([ids[3], new.compute_txid()])
     );
 
+    // It says what left for it when a later member is refused.
+    let (_dir, mut mp, ids, new, utxos) = full();
+    let bad = spend_tx(OutPoint::new(new.compute_txid(), 0), 60_000);
+    mp.accept_package(&[new, bad], &utxos, TIP_OK).unwrap_err();
+    assert_eq!(
+        BTreeSet::from_iter(mp.take_failed_evictions()),
+        BTreeSet::from_iter(ids[..2].to_vec())
+    );
+
     let (_dir, mut mp, ids, _, _) = full();
     assert_eq!(
         BTreeSet::from_iter(mp.begin_reorg()),
