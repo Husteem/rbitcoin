@@ -10,7 +10,7 @@ APIs can still change before **1.0** (a named refuse or wipe, not a silent
 wipe), and there is no long-term support window yet. **1.0** is where that
 window, further hardening, and signed release binaries are planned.
 
-In-tree is **0.10.99** (pre-0.11.0). **0.10.x** (tag 0.10.0) is the published
+In-tree is **0.10.99** (pre-0.11.0). **0.10.x** (latest tag 0.10.4) is the published
 line. **`v0.10.x`** is the patch line. **0.9.x** (latest tag 0.9.2) is the
 previous published line.
 
@@ -30,7 +30,7 @@ point a wallet at that node unless you accept that peer. The fault list is
 | Version | Support |
 |---------|---------|
 | **0.10.99** (in-tree) | Untagged master toward **0.11.0**. Report against the git commit. |
-| **0.10.x** | Published line (0.10.0). No LTS. Report against the tag. |
+| **0.10.x** | Published line (0.10.4). No LTS. Report against the tag. |
 | **0.9.x** | Previous published line (0.9.2). No LTS. Report against the tag. |
 | **0.8.x** | Previous published line (0.8.0). Report against the tag. |
 | **0.7.x** | Previous published line (0.7.0). Report against the tag. |
