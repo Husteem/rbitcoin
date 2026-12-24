@@ -4480,9 +4480,14 @@ fn chain_ops_reconsider_only_its_branch(
     let fork = best();
 
     // k1 shares its parent with the rejected j1..j3, and l2 shares j1 with
-    // j2..j3: neither brings back what the operator rejected beside it.
+    // j2..j3 and the held m2..m3: neither brings back what the operator
+    // rejected beside it.
     let j = ops.generate(3);
     let l = ops.side(j[0], 1);
+    // Another payout, or m2 would be l2 itself.
+    let p2wpkh = &ScriptBuf::from_bytes(vec![0x51]);
+    let m = BranchOps { ctx, p2wpkh }.side(j[0], 2);
+    assert_ne!(m[0], l[0]);
     call("invalidateblock", j[0]);
     assert_eq!(best(), fork);
     let k = ops.side(fork, 1);
@@ -4493,8 +4498,13 @@ fn chain_ops_reconsider_only_its_branch(
     call("reconsiderblock", l[0]);
     assert_eq!(best(), l[0]);
     assert_eq!(status(j[2]).as_deref(), Some("invalid"));
+    assert_eq!(status(m[1]).as_deref(), Some("invalid"));
     call("reconsiderblock", j[1]);
     assert_eq!(best(), j[2]);
+    assert_eq!(status(m[1]).as_deref(), Some("invalid"));
+    call("reconsiderblock", m[0]);
+    assert_eq!(best(), j[2]);
+    assert_eq!(status(m[1]).as_deref(), Some("valid-headers"));
 
     // Core answers null for genesis and changes nothing.
     let genesis = hub.query.header_at_height(Height(0)).unwrap().unwrap().1.hash;

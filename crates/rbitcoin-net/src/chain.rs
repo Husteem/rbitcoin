@@ -3958,6 +3958,7 @@ impl ChainHub {
             walk = prev;
         }
 
+        self.mark_branches_beside(hash, &related);
         self.invalidated.set.write().unwrap().remove(&hash);
         let paths = self.take_reconsidered_paths(hash, &related);
         {
@@ -4158,6 +4159,36 @@ impl ChainHub {
             }
         }
         best.map(|(_, _, _, branch)| branch)
+    }
+
+    /// Core marks each block under a rejected one. Here a side block is only
+    /// invalid through the marked ancestor, so before `reconsiderblock hash`
+    /// clears `ancestors`, mark the side branches that leave them elsewhere.
+    fn mark_branches_beside(&self, hash: BlockHash, ancestors: &HashSet<BlockHash>) {
+        let mut tips: Vec<BlockHash> = self.fork_tips.read().unwrap().iter().collect();
+        tips.extend(self.header_tips.read().unwrap().hashes());
+        tips.extend(self.held_bodies.read().unwrap().keys());
+        let mut seen = HashSet::new();
+        let mut beside = Vec::new();
+        for tip in tips {
+            let mut child = tip;
+            while !ancestors.contains(&child) && seen.insert(child) {
+                let Some(parent) = self.prev_of(&child) else {
+                    break;
+                };
+                if parent != hash && ancestors.contains(&parent) {
+                    if self.header_ancestry_invalid(parent) {
+                        beside.push(child);
+                    }
+                    break;
+                }
+                if self.is_connected(&parent) {
+                    break;
+                }
+                child = parent;
+            }
+        }
+        self.invalidated.set.write().unwrap().extend(beside);
     }
 
     /// Take what `reconsiderblock hash` clears out of the invalidated paths:
