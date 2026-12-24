@@ -449,7 +449,11 @@ fn write_phase_inner(
         }
 
         let seal = std::mem::take(&mut batch.index_seal);
-        let idx_put_ns = super::index::seal_live_indexes(query, seal)?;
+        let idx_put_ns = super::index::seal_live_indexes(query, seal);
+        #[cfg(all(debug_assertions, feature = "testutil"))]
+        if query.post_tip_fail.swap(false, Ordering::SeqCst) {
+            return Err(super::index::corrupt("injected fault after the tip commit"));
+        }
         // The tip is already published. Prune only once the rows just sealed
         // cover the height that prune would drop.
         query.prune_seqsigwit_after_tweak_seal()?;

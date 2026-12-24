@@ -447,6 +447,15 @@ fn preferred_failure(
     })
 }
 
+/// `hash` is the connected block at `height`. An unreadable header counts as
+/// connected: neither candidate is judged on it.
+fn is_connected(query: &Query, height: u32, hash: &[u8; 32]) -> bool {
+    match query.height_of_hash(hash) {
+        Ok(at) => at == Some(rbitcoin_primitives::Height(height)),
+        Err(_) => true,
+    }
+}
+
 /// Puts a withdrawn loser back in the pool if the winner's write unwinds
 /// before the loser is cancelled or republished.
 struct RePublishLoser<'a>(&'a Arc<rbitcoin_consensus::script_pool::Wave>);
@@ -631,6 +640,12 @@ fn run_pair_loads(
                         loser: lose_hash,
                         loser_error: None,
                     }))
+                }
+                Err(e) if is_connected(query, height, &win_hash) => {
+                    // The tip moved before this fault, so the loser was not
+                    // judged: a re-load would check it against the new tip.
+                    lose.cancel_scripts();
+                    Err(preferred_failure((e, win_hash), None))
                 }
                 Err(e) => {
                     // The winner may have appended Class A, so the loser's

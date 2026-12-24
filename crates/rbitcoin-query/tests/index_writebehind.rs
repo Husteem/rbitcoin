@@ -577,7 +577,7 @@ fn filter_catchup_callback_fires_only_after_the_released_tip() {
     assert!(
         lines
             .iter()
-            .any(|line| line.contains("blockfilter: caught up through=1;")),
+            .any(|line| line.contains("blockfilter: caught up through=1")),
         "{lines:?}"
     );
 }

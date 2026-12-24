@@ -7593,6 +7593,55 @@ fn pair_winner_write_failure_promotes_an_unpublished_loser() {
     assert!(hub.held_body(&bad.block_hash()).is_none());
 }
 
+/// The pair winner's write fails after its block is the tip. The other
+/// candidate lost the race and is still valid, so it gets no verdict. The
+/// pair offered again (the retry after an io_uring fault) finishes the
+/// winner instead of checking either block against the new tip.
+#[test]
+fn pair_winner_that_fails_after_the_tip_leaves_the_loser_valid() {
+    let (_dir, hub) = tmp_genesis_hub();
+    hub.confirm_empty_regtest(1).unwrap();
+    let candidate = |script: u8| {
+        hub.assemble_block_to_script(ScriptBuf::from_bytes(vec![script]), vec![])
+            .unwrap()
+    };
+    let (a, b) = (candidate(0x51), candidate(0x52));
+    hub.hold_unconnected_body(b.clone());
+    hub.query.fail_next_write_after_tip();
+    let err = hub.accept_received_block(a.clone()).unwrap_err();
+    assert!(err.is_local_fault(), "{err:?}");
+    let tip = hub.tip_hash().unwrap();
+    let won = [a.block_hash(), b.block_hash()]
+        .iter()
+        .position(|h| *h == tip)
+        .expect("one candidate is the tip");
+    for block in [&a, &b] {
+        assert!(!hub.is_block_invalid(&block.block_hash()));
+    }
+    let input = |block: &Block| {
+        let (pres, pre) = rbitcoin_query::pres_for_tip(&block.txdata, true, |_| false);
+        (Arc::new(block.clone()), pre, pres)
+    };
+    let ((a, a_pre, a_pres), (b, b_pre, b_pres)) = (input(&a), input(&b));
+    let run = rbitcoin_query::accept_and_connect_block_pair_preverified(
+        &hub.query,
+        &hub.params,
+        hub.milestone,
+        Height(2),
+        a,
+        &a_pre,
+        a_pres,
+        b,
+        &b_pre,
+        b_pres,
+        None,
+    )
+    .unwrap_or_else(|f| panic!("offered again: {}", f.error));
+    assert_eq!(run.winner, won);
+    assert!(run.loser_error.is_none());
+    assert_eq!(hub.tip_hash(), Some(tip));
+}
+
 /// A side block held as a body (a `submitblock` that lost a race) gets its
 /// header row when its parent has one. A peer that extends it then sends a
 /// header that connects, instead of one the store refused as "header parent

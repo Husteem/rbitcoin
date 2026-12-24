@@ -2,8 +2,8 @@
 //!
 //! The confirm batch and the post-IBD window both produce [`IndexRows`].
 //! A commit that finds the watermark or `confirmed[h]` moved returns
-//! [`IndexCommit::moved`]. The live path treats that as corrupt. The
-//! materialize treats it as a re-plan.
+//! [`IndexCommit::moved`]. The live path then leaves
+//! the rows to the index builder. The materialize treats it as a re-plan.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;

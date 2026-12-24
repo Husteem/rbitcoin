@@ -724,6 +724,9 @@ pub struct Query {
     /// One header read returns [`StoreError::Cancelled`]. Tests only.
     #[cfg(all(debug_assertions, feature = "testutil"))]
     pub header_read_cancel: std::sync::atomic::AtomicBool,
+    /// Test hook: the next confirm write fails after its tip commit.
+    #[cfg(all(debug_assertions, feature = "testutil"))]
+    pub post_tip_fail: std::sync::atomic::AtomicBool,
     /// Opt-in: the next [`Self::lookup_tx_fk`] fails. Debug builds only.
     #[cfg(all(debug_assertions, feature = "testutil"))]
     txid_lookup_fail: std::sync::Mutex<Option<[u8; 32]>>,
@@ -1251,6 +1254,8 @@ impl Query {
             trust_peer: std::sync::atomic::AtomicBool::new(false),
             #[cfg(all(debug_assertions, feature = "testutil"))]
             header_read_cancel: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(all(debug_assertions, feature = "testutil"))]
+            post_tip_fail: std::sync::atomic::AtomicBool::new(false),
             #[cfg(all(debug_assertions, feature = "testutil"))]
             txid_lookup_fail: std::sync::Mutex::new(None),
             height_by_hash: std::sync::RwLock::new(HeightByHashIndex::default()),
@@ -3379,6 +3384,15 @@ impl Query {
     #[doc(hidden)]
     pub fn fail_next_header_read_cancelled(&self) {
         self.header_read_cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The next confirm write fails between its tip commit and its spend
+    /// annotations, as a local fault there does.
+    #[cfg(all(debug_assertions, feature = "testutil"))]
+    #[doc(hidden)]
+    pub fn fail_next_write_after_tip(&self) {
+        self.post_tip_fail
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 

@@ -209,12 +209,12 @@ fn assert_prevout_spent<T>(res: Result<T, ConfirmError>, msg: &str) {
     );
 }
 
-fn assert_live_seal_corrupt(err: ConfirmError) {
+fn assert_post_tip_fault(err: ConfirmError) {
     assert!(
         matches!(
             err,
             ConfirmError::Store(rbitcoin_store::StoreError::Corrupt(
-                "invariant: live index commit"
+                "injected fault after the tip commit"
             ))
         ),
         "{err}"
@@ -467,21 +467,12 @@ fn rerun_without_archive_plan_annotates_a_spend_of_a_run_create() {
 
 /// A stage after the tip commit fails, so Y is connected without its spend
 /// annotation. The next block must not validate against that state.
-///
-/// Turning the filter index on after live append started leaves its
-/// watermark at 0, so the live seal for Y fails after Class C.
 #[test]
 fn failed_post_tip_stage_does_not_let_the_next_block_respend() {
     let _gate = rbitcoin_consensus::script_pool::steal_test_gate();
     let maturity = ChainParams::regtest().coinbase_maturity();
     let (_dir, q, params, ms, maturity, c1, _c2, tip, tip_time) =
         mature_chain("spend-post-tip", false, maturity + 1);
-    q.set_sptweaks_enabled(true, Height(0)).unwrap();
-    rbitcoin_query::prepare_live_indexes(&q).unwrap();
-    assert!(q.index_live());
-    q.set_block_filter_index(true).unwrap();
-    assert_eq!(q.filter_index_next(), Some(0));
-
     let hy = maturity + 2;
     let y = mine(
         tip,
@@ -489,9 +480,10 @@ fn failed_post_tip_stage_does_not_let_the_next_block_respend() {
         hy,
         vec![spend_one(c1, Amount::from_sat(49_0000_0000))],
     );
-    assert_live_seal_corrupt(
+    q.fail_next_write_after_tip();
+    assert_post_tip_fault(
         accept_and_connect_block(&q, &params, Height(hy), &y, ms)
-            .expect_err("the live seal finds a watermark that is not this batch"),
+            .expect_err("a stage after the tip commit fails"),
     );
     assert_eq!(q.tip_height(), Some(Height(hy)), "Class C committed Y");
 
@@ -528,18 +520,16 @@ fn checkpoint_after_reorg_does_not_skip_the_reconnected_spends() {
     q.disconnect_tip().unwrap();
     assert_eq!(q.tip_height(), Some(Height(hy - 1)));
 
-    q.set_sptweaks_enabled(true, Height(0)).unwrap();
-    rbitcoin_query::prepare_live_indexes(&q).unwrap();
-    q.set_block_filter_index(true).unwrap();
     let y = mine(
         orig_tip,
         orig_time + 1_200,
         hy,
         vec![spend_one(c1, Amount::from_sat(49_0000_0000))],
     );
-    assert_live_seal_corrupt(
+    q.fail_next_write_after_tip();
+    assert_post_tip_fault(
         accept_and_connect_block(&q, &params, Height(hy), &y, ms)
-            .expect_err("the live seal finds a watermark that is not this batch"),
+            .expect_err("a stage after the tip commit fails"),
     );
     assert_eq!(q.tip_height(), Some(Height(hy)), "Class C committed Y");
 

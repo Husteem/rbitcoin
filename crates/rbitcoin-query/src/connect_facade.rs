@@ -138,6 +138,10 @@ pub fn accept_and_connect_block_preverified(
 /// Two equal-work tip candidates. Both script waves run together; the first
 /// to pass strict scripts and commit is the tip. `height` is `tip + 1` for
 /// both. The loser is left to the caller (park or report).
+///
+/// A candidate that is already connected there (a retry after a fault past
+/// its tip move) is finished as [`accept_and_connect_block_preverified`]
+/// does, and is the winner.
 #[allow(clippy::too_many_arguments)]
 pub fn accept_and_connect_block_pair_preverified(
     query: &Query,
@@ -152,6 +156,37 @@ pub fn accept_and_connect_block_pair_preverified(
     b_pres: Arc<[TxPrecompute]>,
     phase: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<confirm_run::PairRun, Box<confirm_run::PairFailure>> {
+    let hashes = [&a, &b].map(|block| block.block_hash().to_byte_array());
+    let failed = |hash| {
+        move |error| {
+            Box::new(confirm_run::PairFailure {
+                error,
+                hash,
+                other: None,
+            })
+        }
+    };
+    for (winner, (hash, block, pre)) in [(hashes[0], &a, a_pre), (hashes[1], &b, b_pre)]
+        .into_iter()
+        .enumerate()
+    {
+        let at = query
+            .height_of_hash(&hash)
+            .map_err(|e| failed(hash)(e.into()))?;
+        if at == Some(height) {
+            let block = Arc::clone(block);
+            let fk = accept_and_connect_block_preverified(
+                query, params, height, block, milestone, pre, None,
+            )
+            .map_err(failed(hash))?;
+            return Ok(confirm_run::PairRun {
+                winner,
+                fks: vec![fk],
+                loser: hashes[1 - winner],
+                loser_error: None,
+            });
+        }
+    }
     let a_in: confirm_run::WireBlockIn = (height, a, Some(a_pres));
     let b_in: confirm_run::WireBlockIn = (height, b, Some(b_pres));
     confirm_run::confirm_wire_run_pair_preverified(

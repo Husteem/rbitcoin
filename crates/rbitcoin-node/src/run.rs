@@ -1340,6 +1340,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                     // when served filters reach the tip, not during materialize.
                     move || {
                         if advertise_later {
+                            info!("blockfilter: advertising NODE_COMPACT_FILTERS");
                             filter_peers.set_compact_filters_service(true);
                         }
                     },
