@@ -265,12 +265,6 @@ impl IocpEngine {
         !self.ready.is_empty()
     }
 
-    pub fn wait_idle(&mut self) -> Result<(), StoreError> {
-        // Caller harvests until pending is empty; one long wait then drain.
-        self.poll(100);
-        Ok(())
-    }
-
     #[doc(hidden)]
     pub fn poll(&mut self, timeout_ms: u32) {
         loop {

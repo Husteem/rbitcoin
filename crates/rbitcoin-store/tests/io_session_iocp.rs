@@ -251,3 +251,47 @@ fn with_thread_local_growing_entries_keeps_iocp_port_and_handle() {
     .join()
     .expect("iocp grow-entries worker panicked");
 }
+
+/// Every batch ends in `drain_all`, most often with nothing left to wait for.
+/// A sync is done when it is queued. Neither may cost a wait on the port.
+#[test]
+fn drain_waits_only_for_what_is_in_flight() {
+    use rbitcoin_store::uring_session::{
+        pack_ud, SessionKind, UringSession, KIND_BULK_FSYNC, KIND_BULK_PREAD,
+    };
+
+    let path = tmp("drain-idle");
+    let f = open_overlapped(&path);
+    let h = IoHandle::from_file(&f);
+    assert!(h.pwrite(0, b"hello") > 0);
+    let mut s = UringSession::try_open_kind(SessionKind::Iocp, 8).expect("iocp");
+    let mut drains = std::time::Duration::ZERO;
+    for _ in 0..20 {
+        s.begin_batch().expect("begin");
+        let ud = pack_ud(KIND_BULK_PREAD, s.epoch(), 0);
+        let mut buf = [0u8; 5];
+        // SAFETY: `buf` lives until the harvest below has its completion.
+        unsafe { s.push_pread(h, 0, &mut buf, ud) }.expect("pread");
+        let done = loop {
+            let done = s.harvest_ready().expect("harvest");
+            if !done.is_empty() {
+                break done;
+            }
+            s.submit_and_wait_one().expect("wait");
+        };
+        assert_eq!(done, [(ud, 5)]);
+        assert_eq!(&buf, b"hello");
+        let t0 = std::time::Instant::now();
+        s.drain_all().expect("drain, nothing in flight");
+        drains += t0.elapsed();
+        s.push_sync_data(h, pack_ud(KIND_BULK_FSYNC, s.epoch(), 1))
+            .expect("sync");
+        let t0 = std::time::Instant::now();
+        s.drain_all().expect("drain, one result queued");
+        drains += t0.elapsed();
+    }
+    // One 100 ms wait a round, for either drain, is 2 s.
+    assert!(drains.as_millis() < 1500, "20 rounds drained in {drains:?}");
+    drop(f);
+    let _ = std::fs::remove_file(&path);
+}
