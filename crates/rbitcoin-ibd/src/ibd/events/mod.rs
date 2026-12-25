@@ -13,7 +13,7 @@ use super::exit::{
     should_reseed_work_path_on_empty_lag,
 };
 use super::peer_io::{note_block_progress, note_block_rx, PeerCmd, PeerEvent};
-use super::state::IbdWorkState;
+use super::state::{HeaderCmd, HeaderCmdTx, IbdWorkState};
 use super::status::LoopStats;
 use super::{CONTIG_DENSIFY_AHEAD, MAX_ORDERED_HEADERS, MAX_PEER_POOL, ORDERED_HEADERS_SOFT_CAP};
 use bitcoin::hashes::Hash;
@@ -64,6 +64,11 @@ pub fn disconnect_all_peers(st: &mut IbdWorkState) {
 /// Header/control events per turn (anti-livelock under multi-peer header spam).
 const CTRL_DRAIN_EVENT_BUDGET: u64 = 512;
 const CTRL_DRAIN_TIME_BUDGET: Duration = Duration::from_millis(5);
+/// Events that may wait on the peer queue for the header thread. Past this,
+/// one is taken without room and a headers batch may be dropped, so a header
+/// flood does not pile up behind a slow store write. Replies to our own asks
+/// stay well under it: at most two per peer.
+pub const CTRL_WAITING_MAX: usize = 512;
 /// Body path (framed/decoded blocks): process as much as possible so delivered
 /// bytes are not stranded behind headers. Soft wall so cancel/assign still run.
 const BODY_DRAIN_TIME_BUDGET: Duration = Duration::from_millis(40);
@@ -73,6 +78,26 @@ const BODY_DRAIN_TIME_BUDGET: Duration = Duration::from_millis(40);
 #[doc(hidden)]
 pub fn ordered_live_has_header_room(live: usize, need_ready_headroom: bool) -> bool {
     live < MAX_ORDERED_HEADERS && (live < ORDERED_HEADERS_SOFT_CAP || need_ready_headroom)
+}
+
+/// The next header or control event, once the header thread has room for it.
+/// Until then the event stays on the peer queue. The permit keeps that room
+/// from the other senders: drop it under the state lock, just before
+/// [`apply_peer_event`]. `None` for the permit when the header thread is gone,
+/// or when it is full and more than [`CTRL_WAITING_MAX`] events wait.
+///
+/// The count is read once. The main loop drops this wait every turn tick, and
+/// its drain applies the same bound, so a burst can pass it for one tick.
+pub async fn next_ctrl_event<'a>(
+    header_cmd: &'a HeaderCmdTx,
+    ctrl_rx: &mut mpsc::UnboundedReceiver<PeerEvent>,
+) -> (Option<PeerEvent>, Option<mpsc::Permit<'a, HeaderCmd>>) {
+    let room = if ctrl_rx.len() > CTRL_WAITING_MAX {
+        header_cmd.try_reserve().ok()
+    } else {
+        header_cmd.reserve().await.ok()
+    };
+    (ctrl_rx.recv().await, room)
 }
 
 // Perf meter only. `drain_events` is not a session result; the drain returns `Ok(true)` either way.
@@ -127,7 +152,8 @@ pub fn drain_ready_peer_and_body_events(
     let ctrl_t0 = Instant::now();
     let mut ctrl_n = 0u64;
     while ctrl_n < CTRL_DRAIN_EVENT_BUDGET && ctrl_t0.elapsed() < CTRL_DRAIN_TIME_BUDGET {
-        if st.header_cmd.as_ref().is_some_and(|tx| tx.capacity() == 0) {
+        let full = st.header_cmd.as_ref().is_some_and(|tx| tx.capacity() == 0);
+        if full && ctrl_rx.len() <= CTRL_WAITING_MAX {
             break;
         }
         match ctrl_rx.try_recv() {
@@ -315,11 +341,13 @@ pub fn on_headers_batch(
     if super::header_walk::refuse_invalid_batch(st, peer, &headers) {
         return 0;
     }
+    // Below the confirmed tip these take no path slot, but they were asked for.
+    let refetched = super::header_walk::between_checkpoints(st, &headers);
     let accepted = accepted_headers(&headers, fks);
     let mut added = 0usize;
     let mut batch_prev: Option<(BlockHash, u32)> = None;
     let mut stored = Vec::with_capacity(accepted.len());
-    for (hdr, fk) in accepted {
+    for (i, (hdr, fk)) in accepted.into_iter().enumerate() {
         let hash = hdr.block_hash();
         let prev = hdr.prev_blockhash;
         st.header_fks.insert(hash, fk);
@@ -328,7 +356,10 @@ pub fn on_headers_batch(
         });
         if let Some(h) = height {
             note_header_path(st, hub, hash, h, prev);
-            if !st.is_on_path(&hash, h) && super::header_walk::note_off_path(st, hub, peer, hash) {
+            if i >= refetched
+                && !st.is_on_path(&hash, h)
+                && super::header_walk::note_off_path(st, hub, peer, hash)
+            {
                 disconnect_peer(st, peer);
             }
             if st.is_on_path(&hash, h) {
@@ -340,6 +371,12 @@ pub fn on_headers_batch(
             added += 1;
         }
         stored.push(hdr);
+    }
+    // Another chain can hold the path over these, up from the confirmed tip,
+    // and then no slot names them to the rewind.
+    if let Some(last) = stored.last().filter(|_| st.header_walk.refetched) {
+        let last = last.block_hash();
+        st.reorg.register_explore(std::iter::empty(), Some(last));
     }
     super::header_walk::note_stored_candidate(st, hub, peer, &stored, headers.len());
     added
@@ -860,6 +897,7 @@ fn plan_linked(
     linked: bool,
     inflight: super::header_walk::InFlight,
 ) -> HeaderPlan {
+    st.header_walk.refetched = false;
     let class = super::header_walk::classify_linked(st, hub, ask, &headers, linked);
     let mut headers = headers;
     let keep = match class {
@@ -890,10 +928,15 @@ fn plan_linked(
             headers.len()
         }
         super::header_walk::HeaderClass::Refill => {
-            if super::header_walk::reject_refill_miss(st, hub, &headers) {
+            let refetched = super::header_walk::refetched_prefix(st, hub, &headers);
+            if refetched > 0 {
+                st.header_walk.refetched = true;
+                refetched
+            } else if super::header_walk::reject_refill_miss(st, hub, &headers) {
                 return HeaderPlan::Done;
+            } else {
+                super::header_walk::proven_header_prefix(st, hub, &headers)
             }
-            super::header_walk::proven_header_prefix(st, hub, &headers)
         }
         super::header_walk::HeaderClass::Fork => {
             if super::header_walk::suppress_competing_chain(st, hub, peer, &headers) {

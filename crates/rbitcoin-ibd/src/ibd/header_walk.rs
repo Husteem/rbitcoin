@@ -134,6 +134,9 @@ pub struct HeaderWalk {
     /// Peers retired from the walk after a reply made no useful progress.
     /// A block inv or a redial clears the bit. Not written to `header.adopt`.
     pub walk_quiet: HashSet<usize>,
+    /// This batch fills in headers from the [`refetch_point`]. They may not
+    /// reach the queue, and are progress all the same.
+    pub refetched: bool,
     /// Productive block peers with late headers. Prefer other header peers,
     /// but retain their advertised horizon and use them as a fallback.
     /// A header reply or disconnect clears this process-local preference.
@@ -654,9 +657,11 @@ pub fn settle_walk_peer(
             .challenger
             .as_ref()
             .is_some_and(|ch| challenger_work_before.is_none_or(|before| ch.tip.work > before));
+    let refetched = std::mem::take(&mut st.header_walk.refetched);
     let extended = st.header_walk.tip_hash() != tip_before
         || st.ordered.len() > queued_before
-        || fork_advanced;
+        || fork_advanced
+        || refetched;
     if extended {
         st.header_walk.walk_quiet.remove(&peer);
     }
@@ -669,7 +674,8 @@ pub fn settle_walk_peer(
     if below_floor(hub, &st.header_walk.tip_work()) {
         let stored_window = batch_len >= rbitcoin_net::codec::MAX_HEADERS_RESULTS
             && st.ordered.len() > queued_before;
-        let advanced = st.header_walk.tip_hash() != tip_before || stored_window || fork_advanced;
+        let advanced =
+            st.header_walk.tip_hash() != tip_before || stored_window || fork_advanced || refetched;
         if batch_len > 0 && !advanced {
             st.header_walk.walk_quiet.insert(peer);
             if st.header_walk.reserved == Some(peer) {
@@ -1401,8 +1407,39 @@ fn cut_back_to(st: &mut IbdWorkState, hub: &ChainHub, hash: BlockHash, height: u
     if height < hub.milestone.height {
         tip.milestone_hash = None;
     }
-    st.header_walk.checkpoints.retain(|c| c.height <= height);
+    keep_checkpoints_under(st, hub, hash, height);
     tip
+}
+
+/// Drop every walk checkpoint that is not `hash` or under it. A chain can
+/// leave from a confirmed or queued block the walk is not on, so a lower
+/// checkpoint is not always one of its ancestors.
+fn keep_checkpoints_under(st: &mut IbdWorkState, hub: &ChainHub, hash: BlockHash, height: u32) {
+    let confirmed = |hash: &BlockHash| {
+        let found = hub.query.height_of_hash(hash.as_byte_array());
+        found.is_ok_and(|height| height.is_some())
+    };
+    let (mut at, mut height) = (hash, height);
+    let checkpoints = &mut st.header_walk.checkpoints;
+    checkpoints.truncate(checkpoints.partition_point(|c| c.height <= height));
+    while let Some(last) = checkpoints.last() {
+        if last.height > height || (last.height == height && last.hash != at) {
+            checkpoints.pop();
+            continue;
+        }
+        if last.height == height {
+            return;
+        }
+        let header = hub.header_of(&at).filter(|_| !confirmed(&at));
+        let Some(header) = header else {
+            // What is under a confirmed block is confirmed. Under a header
+            // that is not stored, that is all there is to go by.
+            checkpoints.truncate(checkpoints.partition_point(|c| confirmed(&c.hash)));
+            return;
+        };
+        at = header.prev_blockhash;
+        height -= 1;
+    }
 }
 
 pub fn rewind_above(st: &mut IbdWorkState, hub: &ChainHub, height: u32) {
@@ -1771,10 +1808,23 @@ pub fn note_challenger(
         work: parent_work,
         times: times_ending_at(st, hub, fork_hash),
         diff: diff_at(st, hub, fork_hash),
+        header: parent_header(st, hub, fork_hash),
         ..WalkTip::default()
     };
+    // The fork is a checkpoint too: the headers after it are not stored, so
+    // it is where they are asked for if this chain wins (`refetch_point`).
+    // From a checkpoint of the last challenger, this chain has that one's
+    // fork and the checkpoints up to there.
+    let last = st.header_walk.challenger.take();
+    let shared = last.and_then(|mut ch| {
+        let at = ch.checkpoints.iter().position(|c| c.hash == fork_hash)?;
+        ch.checkpoints.truncate(at + 1);
+        Some((ch.fork_hash, ch.fork_height, ch.checkpoints))
+    });
+    let (fork_hash, fork_height, mut checkpoints) =
+        shared.unwrap_or_else(|| (fork_hash, fork_height, vec![checkpoint_at(&tip)]));
     advance_tip(&mut tip, hub, headers);
-    let mut checkpoints = vec![checkpoint_at(&tip)];
+    checkpoints.push(checkpoint_at(&tip));
     if let Some(peer) = peer {
         stamp_supplier(&mut checkpoints, peer_net(st, peer));
     }
@@ -1844,9 +1894,15 @@ fn promote_challenger(st: &mut IbdWorkState, hub: &ChainHub) {
         ch.checkpoints.push(checkpoint_at(&ch.tip));
     }
     forget_milestone_below(st, hub, ch.fork_height);
-    st.header_walk
+    keep_checkpoints_under(st, hub, ch.fork_hash, ch.fork_height);
+    if st
+        .header_walk
         .checkpoints
-        .retain(|c| c.height <= ch.fork_height);
+        .last()
+        .is_some_and(|c| c.hash == ch.fork_hash)
+    {
+        ch.checkpoints.remove(0);
+    }
     recompute_witness(st);
     st.header_walk.checkpoints.extend(ch.checkpoints);
     let kept = st.header_walk.tip.milestone_hash;
@@ -2180,12 +2236,15 @@ pub fn adopt_heavier(
     let Some(fork_height) = height_of(st, hub, prev) else {
         return;
     };
+    // Under one of the challenger's own checkpoints is the challenger's chain,
+    // so the walk moves onto it before it is cut.
+    let challenger = st.header_walk.challenger.as_ref();
+    if challenger.is_some_and(|ch| ch.checkpoints.iter().any(|c| c.hash == prev)) {
+        promote_challenger(st, hub);
+    }
     // Capture the fork's period and timestamps before the challenger is dropped.
     let mut tip = cut_back_to(st, hub, prev, fork_height);
     st.header_walk.challenger = None;
-    st.header_walk
-        .checkpoints
-        .retain(|c| c.height <= fork_height);
     recompute_witness(st);
     let mut link = prev;
     for hdr in headers {
@@ -2274,7 +2333,8 @@ pub enum HeaderClass {
     WalkAbsorb,
     /// Continues the walk at the stored top. Write it and advance the walk.
     WalkStore,
-    /// Continues the stored top while the walk is ahead.
+    /// Continues the stored top while the walk is ahead, or fills in headers
+    /// the walk skipped ([`refetch_point`]).
     Refill,
     /// A competing chain, or a batch from before the walk has a tip.
     Fork,
@@ -2340,6 +2400,9 @@ pub fn classify_linked(
         return HeaderClass::WalkStore;
     }
     if on_top && under {
+        return HeaderClass::Refill;
+    }
+    if under && refetched_prefix(st, hub, headers) > 0 {
         return HeaderClass::Refill;
     }
     if ignore_below_floor(st, hub, headers) {
@@ -2567,6 +2630,55 @@ pub fn replace_unproved_queue(
         }
         PathAgree::Diverges => offer_alternate(st, hub, None, headers).unwrap_or(true),
         PathAgree::Short => true,
+    }
+}
+
+/// The highest walk checkpoint whose header is stored, when the walk tip's is
+/// not. The walk's own headers above it have to be asked for again: a chain
+/// that won only in a later window was weighed without being written, and a
+/// peer on it has no block of a confirmed tip that is on the losing side.
+///
+/// Every stored header's parent is stored, so the stored checkpoints are a
+/// prefix.
+#[doc(hidden)]
+pub fn refetch_point(st: &IbdWorkState, hub: &ChainHub) -> Option<(BlockHash, u32)> {
+    let tip = st.header_walk.tip_hash()?;
+    if hub.header_of(&tip).is_some() {
+        return None;
+    }
+    let checkpoints = &st.header_walk.checkpoints;
+    let stored = checkpoints.partition_point(|c| hub.header_of(&c.hash).is_some());
+    let at = checkpoints.get(stored.checked_sub(1)?)?;
+    Some((at.hash, at.height))
+}
+
+/// How many headers of a batch that starts at one walk checkpoint lead to the
+/// last later one it meets. Those are the walk's own. Headers past it are not
+/// proved, and a batch that meets none is `0`.
+#[doc(hidden)]
+pub fn between_checkpoints(st: &IbdWorkState, headers: &[Header]) -> usize {
+    let Some(prev) = headers.first().map(|h| h.prev_blockhash) else {
+        return 0;
+    };
+    let checkpoints = &st.header_walk.checkpoints;
+    checkpoints.iter().find(|c| c.hash == prev).map_or(0, |c| {
+        match path_agree(st, c.height, headers, false) {
+            PathAgree::Checkpoint(met) => (met - c.height) as usize,
+            PathAgree::Short | PathAgree::Diverges => 0,
+        }
+    })
+}
+
+/// [`between_checkpoints`] for a batch that starts at the [`refetch_point`],
+/// or `0`.
+pub fn refetched_prefix(st: &IbdWorkState, hub: &ChainHub, headers: &[Header]) -> usize {
+    let from_point = headers.first().is_some_and(|first| {
+        refetch_point(st, hub).is_some_and(|(hash, _)| hash == first.prev_blockhash)
+    });
+    if from_point {
+        between_checkpoints(st, headers)
+    } else {
+        0
     }
 }
 
@@ -3369,7 +3481,10 @@ pub struct AskTips {
 /// ([`confirmed_tip_above_anchor`]), then the anchor ([`unproved_anchor`]).
 /// A peer that does not have the guess still sends the gap from the highest
 /// one it shares, and a peer that has the candidate does not answer above
-/// the guess. A full queue is look-ahead and names none.
+/// the guess. A [`refetch_point`] is named ahead of an anchor under it, and
+/// in place of one above it. With no anchor it is named unless it is the
+/// stored top, which is named already. A full queue is look-ahead and names
+/// none.
 #[doc(hidden)]
 pub fn header_ask_locator(st: &IbdWorkState, hub: &ChainHub) -> AskTips {
     let mut tips = AskTips {
@@ -3383,7 +3498,22 @@ pub fn header_ask_locator(st: &IbdWorkState, hub: &ChainHub) -> AskTips {
                 tips.refill.extend(ch.tip.hash);
             }
         }
-        if let Some((anchor, anchor_h)) = unproved_anchor(st, hub) {
+        let anchor = unproved_anchor(st, hub);
+        let anchor = match refetch_point(st, hub) {
+            // Everything under the point is stored, so a reply from an anchor
+            // under it has nothing new.
+            Some(point) if anchor.is_some_and(|anchor| point.1 > anchor.1) => {
+                tips.refill.push(point.0);
+                anchor
+            }
+            // An anchor above the point is not stored, so a reply that starts
+            // there cannot be written.
+            Some(point) if anchor.is_some() || stored_top_hash(st, hub) != Some(point.0) => {
+                Some(point)
+            }
+            _ => anchor,
+        };
+        if let Some((anchor, anchor_h)) = anchor {
             tips.refill
                 .extend(confirmed_tip_above_anchor(st, hub, anchor_h));
             tips.refill.push(anchor);
@@ -4536,6 +4666,7 @@ pub fn parse_adopt(bytes: &[u8]) -> Option<HeaderWalk> {
         last_adopt_height: None,
         off_path: std::collections::HashMap::new(),
         walk_quiet: HashSet::new(),
+        refetched: false,
         header_timeout_peers: HashSet::new(),
         reserved: None,
         challenge: None,

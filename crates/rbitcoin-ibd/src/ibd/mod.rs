@@ -1732,7 +1732,7 @@ pub async fn ibd_outcome_cancellable(
                     Some(confirm_feed.as_ref()),
                 );
             }
-            peer_ev = ctrl_rx.recv() => {
+            (peer_ev, room) = events::next_ctrl_event(&header_tx, &mut ctrl_rx) => {
                 if cancelled() {
                     warn!("ibd: cancel requested — stopping IBD");
                     break;
@@ -1740,6 +1740,7 @@ pub async fn ibd_outcome_cancellable(
                 let Some(ev) = peer_ev else { break };
                 let mut st_guard = HeldShared::lock(&shared);
                 let st = &mut *st_guard;
+                drop(room);
                 apply_peer_event(
                     st,
                     hub.as_ref(),

@@ -390,10 +390,10 @@ fn retiring_a_block_drops_the_queue_above_its_parent_and_keeps_the_base() {
     st.header_walk.tip.hash = Some(failed);
     st.header_walk.tip.height = 2;
     st.header_walk.base_height = 0;
-    st.header_walk.checkpoints = vec![checkpoint(1, sentinel, None)];
+    st.header_walk.checkpoints = vec![checkpoint(1, parent, None)];
     retire_invalid(&mut st, &hub, failed, 2);
     assert_eq!(st.header_walk.checkpoints.len(), 1);
-    assert_eq!(st.header_walk.checkpoints[0].hash, sentinel);
+    assert_eq!(st.header_walk.checkpoints[0].hash, parent);
 
     arm(&mut st);
     st.header_walk.tip.hash = Some(failed);
