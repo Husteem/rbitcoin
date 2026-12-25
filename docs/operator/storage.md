@@ -297,6 +297,22 @@ Order-of-magnitude costs (mainnet-class SSD; not a warranty):
 
 Tip-follow readiness is **independent** of SH materialize (`tip_follow_ready` ≠ `sh_tip_ready`).
 
+### Address index files from 0.10.x
+
+Up to 0.10.x, a sealed index file finds a script by a 64-bit value that anyone can compute. Two scripts with the same value can be made on purpose. Paying both can make index builds fail, or make payments to them go missing from address lookups. Chain validation is not affected. From 0.11, each new file has its own random key, so such a pair cannot be prepared.
+
+After an upgrade the old files still work, and each logs this at every start:
+
+```text
+store: <file> has no SHMX footer; opening with legacy unkeyed tags (next seal or rematerialize writes keyed SHMX)
+```
+
+The node does not rebuild the index by itself. An old file stays as it is until you do, and only new files get a key. An attack takes deliberate work and none is known, so waiting for a convenient time is reasonable.
+
+To rebuild, start once with `--sh-index` and `RBITCOIN_SH_FORCE_REBUILD=1`, and unset the variable once the rebuild has finished. It takes hours on mainnet, and address lookups are unavailable until it is done. The chain is not touched. The same rebuild repairs an index that has already lost payments this way.
+
+**Going back to 0.10.x:** it cannot open a file with a key. A rebuild writes such files, and so can normal running when it merges overflow files. 0.10.x then stops at start with `sh mphf: tag length`, with or without `--sh-index`. On 0.10.3 or 0.10.4, start once with `RBITCOIN_SH_FORCE_REBUILD=1`. On 0.10.0 to 0.10.2, stop the node, remove `store/scripthash*`, and start again. Either way the index is built again from the chain data.
+
 ### Abort / resume (tip materialize)
 
 Keep **`store/scripthash.unsorted/`** until every shard has `scripthash.head/NN.packed`. That mark is the pack commit. Pass-1 `.mphf`+`.val` without it is not sealed.
