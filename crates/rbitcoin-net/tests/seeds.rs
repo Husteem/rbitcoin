@@ -684,9 +684,16 @@ fn source_group_fill_eviction_and_trim_recovery() {
     assert!(trimmed.add_learned(next(0), seed, share - 1));
 }
 
+/// Copy every row of `from` with `copy_row_from`, the call catch-up uses.
+fn copy_rows(to: &mut AddrMan, from: &AddrMan) {
+    for e in from.entries() {
+        to.copy_row_from(from, e.addr);
+    }
+}
+
 #[test]
-fn merge_from_sources_shares_trim_and_row_times() {
-    // 1. Merged rows keep their source; shared keeps ours; undialable overlay omitted.
+fn copied_rows_keep_sources_and_fill_past_a_share() {
+    // 1. Copied rows keep their source; shared keeps ours; undialable overlay omitted.
     let mut a = AddrMan::new();
     let mut b = AddrMan::new();
     b.set_onion_reachable(true);
@@ -699,7 +706,7 @@ fn merge_from_sources_shares_trim_and_row_times() {
     let (both, only_b) = (net(addr_n(0)), net(addr_n(1)));
     let (own, others) = (a.source_group_of(both), b.source_group_of(both));
     assert!(own.is_some() && own != others);
-    a.merge_from(&b);
+    copy_rows(&mut a, &b);
     assert_eq!(a.len(), 3);
     assert_eq!(a.source_tally(), (2, 2));
     assert_eq!(a.source_group_of(both), own);
@@ -713,14 +720,14 @@ fn merge_from_sources_shares_trim_and_row_times() {
     }
     let mut extra_b = AddrMan::new();
     assert!(extra_b.add_learned(addr_n(MAX_ADDR_MAN as u32), s1, MAX_ADDR_MAN));
-    roomy.merge_from(&extra_b);
+    copy_rows(&mut roomy, &extra_b);
     assert_eq!(roomy.source_tally(), (MAX_ROWS_PER_SOURCE_GROUP + 1, 1));
 }
 
 #[test]
-fn merge_from_keeps_connected_rows_and_trims_to_cap() {
+fn copied_connected_rows_survive_the_trim_to_cap() {
     let s1 = SocketAddr::from(([44, 1, 0, 1], 8333));
-    // 1. Shutdown merge keeps a connected row even from a group at its share.
+    // 1. A copy keeps a connected row even from a group at its share.
     let mut stale = AddrMan::new();
     for i in 0..MAX_ADDR_MAN as u32 {
         if (i as usize) < MAX_ROWS_PER_SOURCE_GROUP {
@@ -738,11 +745,12 @@ fn merge_from_keeps_connected_rows_and_trims_to_cap() {
     let connected = net(addr_n(100_001));
     assert!(live.add_learned_addr(connected, net(s1), MAX_ADDR_MAN));
     live.note_connected_addr(connected);
-    stale.merge_from(&live);
+    copy_rows(&mut stale, &live);
+    stale.trim_to_cap(MAX_ADDR_MAN);
     assert!(stale.flags_of(&connected).has_connected());
     assert_eq!(stale.len(), MAX_ADDR_MAN);
 
-    // 4. Trim keeps tried rows and drops overflow new rows.
+    // 2. Trim keeps tried rows and drops overflow new rows.
     let mut tried_a = AddrMan::new();
     for i in 0..MAX_ADDR_MAN {
         let x = addr_n(i as u32);
@@ -753,7 +761,8 @@ fn merge_from_keeps_connected_rows_and_trims_to_cap() {
     for i in 0..8 {
         new_b.add(addr_n(MAX_ADDR_MAN as u32 + i));
     }
-    tried_a.merge_from(&new_b);
+    copy_rows(&mut tried_a, &new_b);
+    tried_a.trim_to_cap(MAX_ADDR_MAN);
     assert_eq!(tried_a.len(), MAX_ADDR_MAN);
     assert!(tried_a.entry_of(&net(addr_n(0))).is_some());
     assert!(tried_a
@@ -762,15 +771,15 @@ fn merge_from_keeps_connected_rows_and_trims_to_cap() {
 }
 
 #[test]
-fn merge_from_keeps_newer_row_time_and_ipv4_sort() {
-    // Merge keeps newer row time + IPv4 sorts before IPv6.
+fn copied_rows_keep_newer_times_and_ipv4_sorts_first() {
+    // A copy keeps the newer row time. IPv4 sorts before IPv6.
     let mut shared = AddrMan::new();
     let row = net(addr(44));
     assert!(shared.add_learned_addr_at(row, row, 1_690_000_000, 0, 1_700_000_000, 8));
     let mut session = AddrMan::new();
     session.copy_row_from(&shared, row);
     session.note_disconnected_addr(row, 1_700_000_000);
-    shared.merge_from(&session);
+    copy_rows(&mut shared, &session);
     assert_eq!(shared.last_seen_of(&row), 1_700_000_000);
 
     let v4 = addr(1);
@@ -784,7 +793,7 @@ fn merge_from_keeps_newer_row_time_and_ipv4_sort() {
     let mut slow = PeerFlags::empty();
     slow.insert(PeerFlags::SLOW);
     slow_b.add_with_flags(addr(9), slow);
-    sorted.merge_from(&slow_b);
+    copy_rows(&mut sorted, &slow_b);
     assert!(sorted.flags(&addr(9)).is_slow());
     assert!(sorted.entry_of(&net(addr(9))).is_some() && !sorted.is_empty());
     assert_eq!(
