@@ -4,12 +4,18 @@ pub fn request(id: u64, method: &str, params: Value) -> String {
     json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string()
 }
 
-pub fn result_ok(line: &str) -> Result<Value, String> {
+/// The request id and result in a server line. `None` is a notification.
+pub fn reply(line: &str) -> Result<Option<(u64, Value)>, String> {
     let v: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
     if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
         return Err(err.to_string());
     }
-    Ok(v.get("result").cloned().unwrap_or(Value::Null))
+    if v.get("method").is_some() {
+        return Ok(None);
+    }
+    let id = v.get("id").and_then(Value::as_u64);
+    let id = id.ok_or_else(|| format!("reply without a request id: {line}"))?;
+    Ok(Some((id, v.get("result").cloned().unwrap_or(Value::Null))))
 }
 
 pub fn history_len(result: &Value) -> u64 {
@@ -60,12 +66,12 @@ mod tests {
     }
 
     #[test]
-    fn result_ok_and_error() {
+    fn reply_and_error() {
         assert_eq!(
-            result_ok(r#"{"jsonrpc":"2.0","id":1,"result":null}"#).unwrap(),
-            Value::Null
+            reply(r#"{"jsonrpc":"2.0","id":1,"result":null}"#).unwrap(),
+            Some((1, Value::Null))
         );
-        assert!(result_ok(r#"{"id":1,"error":{"code":-1,"message":"no"}}"#)
+        assert!(reply(r#"{"id":1,"error":{"code":-1,"message":"no"}}"#)
             .unwrap_err()
             .contains("no"));
         assert_eq!(history_len(&json!([1, 2, 3])), 3);
