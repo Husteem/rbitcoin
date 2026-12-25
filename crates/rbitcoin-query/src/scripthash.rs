@@ -41,6 +41,11 @@ thread_local! {
     /// A heavy join in the [`heavy_turn_job`] on this thread found the turn
     /// taken and refused.
     static HEAVY_TURN_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The last scripthash this thread classified, and whether electrs skips
+    /// it. The hash fixes the script, so the answer never goes stale: a
+    /// request that counts creates and then lists them reads one create.
+    static LAST_SCRIPT_KIND: std::cell::Cell<Option<([u8; 32], bool)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Run `f`, one blocking job of an API read, and report whether a heavy join
@@ -918,7 +923,7 @@ impl Query {
             };
             let height = heights[i].unwrap_or(0);
             for (vout, o) in outs.iter().enumerate() {
-                if script_hash(&o.script) != *scripthash {
+                if script_hash(&o.script) != *scripthash || electrs_skips_script(&o.script) {
                     continue;
                 }
                 out.push(ScriptHashOutpoint {
@@ -1894,17 +1899,36 @@ impl Query {
     /// Whether the outputs paying `scripthash` have a script electrs does
     /// not index ([`electrs_skips_script`]), read from `fk`, one of its
     /// creates. Every output of a scripthash has the same script.
+    ///
+    /// A create past [`Self::sh_decode_cap`] is not decoded to find out. The
+    /// script then counts as indexed: the read that reaches the create refuses
+    /// it, and [`Self::expand_create_fks_wave`] leaves out a skipped script.
     fn sh_script_skipped(&self, scripthash: &[u8; 32], fk: Fk) -> Result<bool, QueryError> {
+        let n_out = match self.store.tx_create_loc_range_batch(&[fk])?.first() {
+            Some(Some(loc)) => u64::from(loc.n_out),
+            _ => 1,
+        };
+        if refuse_tx_outputs_past(n_out, self.sh_decode_cap()).is_err() {
+            return Ok(false);
+        }
+        if let Some((_, skipped)) = LAST_SCRIPT_KIND.get().filter(|(sh, _)| sh == scripthash) {
+            return Ok(skipped);
+        }
+        #[cfg(debug_assertions)]
+        self.sh_script_probes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let loaded = super::load_creates_once(&self.store, &[fk], IdxBodyMode::Outs)?;
         let Some((_tx, outs, _rels)) = loaded.first().and_then(|c| c.decoded_outs.as_ref()) else {
             return Err(StoreError::Corrupt(
                 "invariant: SH create body missing after load",
             ));
         };
-        Ok(outs
+        let skipped = outs
             .iter()
             .find(|o| script_hash(&o.script) == *scripthash)
-            .is_some_and(|o| electrs_skips_script(&o.script)))
+            .is_some_and(|o| electrs_skips_script(&o.script));
+        LAST_SCRIPT_KIND.set(Some((*scripthash, skipped)));
+        Ok(skipped)
     }
 
     /// Best-chain creates of `scripthash` at `view`, oldest fk first,

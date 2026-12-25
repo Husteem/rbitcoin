@@ -393,3 +393,62 @@ fn connect_pin_try_lock_stays_out_while_flush_runs() {
     assert!(locked_out, "a running flush keeps the commit lock out");
     drop(dir);
 }
+
+/// A scripthash read pins a height the index covers, whatever moves under it.
+/// Each step holds a lock the read needs, so the read stops half way.
+#[test]
+fn visible_height_is_covered_while_a_job_or_the_tip_moves() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-visible-moves");
+    connect_coinbases(&q, 1);
+    assert_eq!(q.sh_visible_through_height(), Some(1));
+    // The sleeps let the read reach the held lock. A read that has not got
+    // there yet still sees a covered height.
+
+    // The worker finishes height 2 while the read waits for the queue.
+    let tip = q.header_at_height(Height(1)).unwrap().unwrap();
+    let h2 = header_rec(2, tip.0, Some(tip.1.hash));
+    q.commit_class_a_only(&h2, &[coinbase(2)]).unwrap();
+    q.confirm_block(Height(2), &h2.hash).unwrap();
+    q.release_index_writebehind(Height(2));
+    q.take_sh_job_for_apply().expect("height 2 is queued");
+    let seen = std::thread::scope(|s| {
+        let queue = q.sh.pending.lock().unwrap();
+        let read = s.spawn(|| q.sh_visible_through_height());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // The worker's last two steps for a job.
+        q.set_sh_indexed_through_height(Some(2));
+        q.finish_sh_job(Height(2));
+        drop(queue);
+        read.join().unwrap()
+    });
+    assert_eq!(seen, Some(2), "height 2 was covered the whole time");
+
+    // A reorg left the old height 3 queued. The read has seen it when the
+    // queue is cleared and the new height 3 becomes the tip, before its job.
+    let tip = q.header_at_height(Height(2)).unwrap().unwrap();
+    q.enqueue_sh_pending(
+        &[ConfirmPrepared {
+            height: Height(3),
+            header_fk: Fk(99),
+            tx_fks: Vec::new(),
+            hash: [3; 32],
+        }],
+        None,
+    )
+    .unwrap();
+    let h3 = header_rec(3, tip.0, Some(tip.1.hash));
+    q.commit_class_a_only(&h3, &[coinbase(3)]).unwrap();
+    let seen = std::thread::scope(|s| {
+        let applying = q.sh.applying.lock().unwrap();
+        let read = s.spawn(|| q.sh_visible_through_height());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        q.sh.pending.lock().unwrap().clear();
+        q.set_sh_index_enabled(false);
+        q.confirm_block(Height(3), &h3.hash).unwrap();
+        q.set_sh_index_enabled(true);
+        assert_eq!(q.tip_height(), Some(Height(3)));
+        drop(applying);
+        read.join().unwrap()
+    });
+    assert_eq!(seen, Some(2), "nothing covers the new height 3 yet");
+}

@@ -3801,3 +3801,53 @@ fn pure_route_json_and_fee_helpers() {
         );
     }
 }
+
+/// The index changed state while a client's read ran. The request is answered
+/// 503, and what it read is not kept for that client, nor handed to a request
+/// that waited for it: after a rebuild at the same tip it would be served as
+/// whole. A read the index stayed still under is kept.
+#[cfg(debug_assertions)]
+#[test]
+fn a_read_the_index_changed_under_is_not_kept_for_the_client() {
+    let (_dir, q) = temp_query("join-index-changed");
+    let mut prev = Fk::NULL;
+    let mut parent = None;
+    for h in 0..2 {
+        let (header, cb) = coinbase(h, prev, parent);
+        parent = Some(header.hash);
+        prev = q.connect_block(Height(h), &header, &[cb]).unwrap();
+    }
+    let q = Arc::new(q);
+    let cache = Arc::new(Mutex::new(JoinCache::default()));
+    let st = Arc::new(join_only_state(Arc::clone(&q), Arc::clone(&cache)));
+    let sh = script_hash(&[0x51]);
+    // The leader's read spans an unlink batch while a second request waits.
+    let (entered, entered_rx) = std::sync::mpsc::channel();
+    let (go, go_rx) = std::sync::mpsc::channel::<()>();
+    let (st_l, q_l) = (Arc::clone(&st), Arc::clone(&q));
+    let leader = std::thread::spawn(move || {
+        st_l.with_sh_join(Some("c1"), &sh, |s| {
+            q_l.scripthash_balance_slot(&sh, s).unwrap();
+            assert!(s.is_some());
+            entered.send(()).unwrap();
+            go_rx.recv().unwrap();
+            drop(q_l.freeze_sh_readers());
+        });
+    });
+    entered_rx.recv().unwrap();
+    let inf = cache.lock().unwrap().clients["c1"].inflight[&sh].clone();
+    let st_w = Arc::clone(&st);
+    let waiter = std::thread::spawn(move || st_w.with_sh_join(Some("c1"), &sh, |s| s.is_some()));
+    assert!(inf.wait_queued(Duration::from_secs(5)));
+    go.send(()).unwrap();
+    leader.join().unwrap();
+    assert!(!waiter.join().unwrap(), "the waiter was handed the read");
+    assert!(cache.lock().unwrap().last_sh_key("c1").is_none());
+
+    // The dropped freeze left the index degraded. Rebuilt, a read is kept.
+    assert!(q.rebuild_sh_if_degraded(None).unwrap());
+    st.with_sh_join(Some("c1"), &sh, |s| {
+        q.scripthash_balance_slot(&sh, s).unwrap();
+    });
+    assert_eq!(cache.lock().unwrap().last_sh_key("c1"), Some(sh));
+}

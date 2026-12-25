@@ -465,7 +465,7 @@ The stamp is the asof block.
 An unknown hash or one ahead of visible SH is `asof not on chain`.
 The prefix keeps it off the future positional-string landmine.
 Electrum `protocol_max` is **1.6**.
-While a connect, disconnect or reorg holds the pool, a non-empty `listunspent` and a nonzero `get_balance` answer the error `chain view moved`: a coin whose spend is re-entering the pool would read unspent.
+While a connect, disconnect or reorg holds the pool, `listunspent`, `get_balance` and a `get_history` that includes the mempool answer the error `chain view moved`: a coin whose spend is re-entering the pool would read unspent, and a payment the block confirms could be missing.
 A disconnect or reorg holds the pool from its first tip move until the disconnected transactions are back in it. A block connect holds it only from its tip move to the end of its pool strip; while the block is checked and its transactions are archived, reads answer from the previous tip and its pool.
 A read that arrives during such a hold first waits for it to end, up to 5 s.
 A read refused because the tip moved during it samples once more, which can wait up to another 5 s on a new hold, and answers at the new tip.
@@ -837,7 +837,7 @@ Stamp is visible SH (durable + pending write-behind), matching live tip while jo
 `?asof=<hash>` on `/`, `/utxo`, `/txs`, `/txs/chain`, `/txs/summary` gives a confirmed join at that ancestor **at or behind visible SH**, with **no** mempool.
 Headers are the asof hash.
 It is 404 if not on chain or ahead of visible SH.
-A non-empty `/utxo` and the stats of a funded script answer **503** `chain view moved` while a connect, disconnect or reorg holds the pool.
+`/utxo` and a script's stats answer **503** `chain view moved` while a connect, disconnect or reorg holds the pool.
 A read that arrives during such a hold first waits for it to end, up to 5 s (a block connect holds the pool from its tip move to the end of its pool strip).
 No read is answered from the new tip joined with the pool before its strip, so a just-confirmed transaction is not listed twice in `/utxo` or counted again in `mempool_stats`. The exception is a store fault between the tip move and the strip, which ends the hold with the pool unstripped. electrs can show both for a moment after any block.
 The error is for a longer hold or one that starts during the read.
