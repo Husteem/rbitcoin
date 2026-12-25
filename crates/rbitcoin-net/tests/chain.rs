@@ -1503,6 +1503,28 @@ fn fresh_tip_accept_maintains_pool_without_peer_relay() {
     assert!(!mp.relay_enabled());
 }
 
+/// A `-blocksonly` node never maintains its pool, so later connects do not
+/// move the template tip. A disconnect must not publish one that then stays
+/// behind the chain.
+#[test]
+fn an_unmaintained_pool_publishes_no_template_tip() {
+    let (dir, hub) = tmp_genesis_hub();
+    let mp =
+        rbitcoin_net::tx_relay::MempoolHub::open(dir.path().join("mp"), Arc::clone(&hub.query))
+            .unwrap();
+    assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
+    hub.set_blocks_only(true);
+    let chain = mine_chain(&hub, 3, hub.clock.now_secs() as u32);
+    assert!(!mp.pool_maintained());
+    assert_eq!(mp.template_prev(), None);
+    run_on_tip_accept(|| hub.invalidate_block_inner(chain[1].block_hash())).unwrap();
+    assert_eq!(hub.tip_hash(), Some(chain[0].block_hash()));
+    assert_eq!(mp.template_prev(), None);
+    run_on_tip_accept(|| hub.reconsider_block_inner(chain[1].block_hash())).unwrap();
+    assert_eq!(hub.tip_hash(), Some(chain[2].block_hash()));
+    assert_eq!(mp.template_prev(), None);
+}
+
 /// Catch-up can still be writing blocks after the connect that leaves IBD
 /// has latched maintenance. That writer has to strip and move the template
 /// mark while peer relay is still off. `connect_at` never sees those blocks.

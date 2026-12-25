@@ -2098,7 +2098,10 @@ impl Drop for TemplateHold<'_> {
             .unwrap_or_default();
         if !self.nested {
             if let Some(hash) = self.commit.lock().unwrap().take() {
-                if let Some(slot) = self.slot.as_mut() {
+                // Later connects move the slot only for a maintained pool.
+                // Without one, readers use the chain's own tip.
+                let maintained = self.hub.is_some_and(|hub| hub.pool_maintained());
+                if let Some(slot) = self.slot.as_mut().filter(|_| maintained) {
                     **slot = Some(hash);
                 }
                 // Before any send. A waiter blocked on this slot must read
@@ -8159,6 +8162,26 @@ impl MempoolHub {
                 *guard
             }
         }
+    }
+
+    /// Whether the pool has stayed stripped for `prev` since
+    /// [`Self::template_mark_gen`] read `gen`. A hold that is out or was
+    /// taken since says no. This thread's sample is then dropped, so its next
+    /// [`Self::template_prev`] waits for the hold and reads the new tip.
+    #[doc(hidden)]
+    pub fn template_still_on(&self, gen: u64, prev: &[u8; 32]) -> bool {
+        let slot = match self.template_prev.try_lock() {
+            Ok(slot) => Some(slot),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        let on = slot.is_some_and(|slot| {
+            slot.is_none_or(|tip| tip == *prev) && self.template_mark_gen() == gen
+        });
+        if !on {
+            TEMPLATE_PREV_SAMPLE.with(|c| c.set(None));
+        }
+        on
     }
 
     /// Readers parked in [`Self::template_prev`].

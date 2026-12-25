@@ -2164,6 +2164,67 @@ async fn block_template_timeout_shares_503_with_concurrent_waiters(q: &Arc<Query
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
+/// A build for the old tip still waits for reply budget when a block
+/// connects. A request that arrives after the block is not answered with it,
+/// with or without a pool that keeps a template tip.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn block_template_waiter_gets_the_tip_it_asked_on() {
+    template_waiter_gets_the_tip_it_asked_on(true).await;
+    template_waiter_gets_the_tip_it_asked_on(false).await;
+}
+
+#[cfg(debug_assertions)]
+async fn template_waiter_gets_the_tip_it_asked_on(pool: bool) {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("gbt-old-tip").expect("dir");
+    let hub = Arc::new(rbitcoin_net::testutil::regtest_hub(
+        Query::open_or_create_tiny(dir.path().join("store")).unwrap(),
+    ));
+    hub.ensure_genesis().unwrap();
+    let hub_fn = Arc::clone(&hub);
+    let budget = 4096;
+    let mut st = gbt_test_state(&hub.query, budget, Duration::from_secs(20), move || {
+        let prev = hub_fn.tip_hash().unwrap().to_string();
+        Ok(json!({"height": 1, "previousblockhash": prev}))
+    });
+    if pool {
+        let mp = rbitcoin_net::MempoolHub::open(dir.path().join("mempool"), Arc::clone(&hub.query))
+            .unwrap();
+        hub.attach_mempool(Arc::clone(&mp)).ok().unwrap();
+        assert!(mp.begin_pool_maintenance());
+        st.mempool = Some(mp);
+    }
+    let ask = |st: &AppState| {
+        let st = st.clone();
+        tokio::spawn(async move {
+            let resp = handlers::block_template(State(st)).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            body["previousblockhash"].as_str().unwrap().to_string()
+        })
+    };
+    let old = hub.tip_hash().unwrap().to_string();
+    let blocker = st.reply_bytes.try_take(budget).expect("fill budget");
+    let first = ask(&st);
+    wait_until("the first build waits for budget", || {
+        st.reply_bytes.wait_count() == 1
+    })
+    .await;
+    let spk = bitcoin::ScriptBuf::from_bytes(vec![0x51]);
+    let mined = hub.generate_pool_for_rpc_async(1, spk).await.unwrap();
+    let second = ask(&st);
+    wait_until("the second joins it", || {
+        st.gbt_build.followers_joined() == 1
+    })
+    .await;
+    drop(blocker);
+    assert_eq!(first.await.unwrap(), old);
+    assert_eq!(second.await.unwrap(), mined[0].to_string());
+}
+
 async fn block_template_cancel_during_run_cpu_keeps_holds(q: &Arc<Query>, pad: &str) {
     let val = json!({"height": 1, "pad": pad});
     let exact = serde_json::to_vec(&val).unwrap().len();

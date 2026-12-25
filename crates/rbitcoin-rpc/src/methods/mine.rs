@@ -956,7 +956,8 @@ struct GbtSketch {
     warnings: Vec<String>,
 }
 
-/// Header and version-bit reads. The caller still holds the store permit.
+/// Header and version-bit reads. The caller holds the store permit on its
+/// first try, and none when it starts over.
 fn gbt_sketch(
     query: &rbitcoin_query::Query,
     chain: &rbitcoin_net::ChainHub,
@@ -1007,24 +1008,29 @@ fn gbt_template_inner(
     chain: &rbitcoin_net::ChainHub,
     mempool: &rbitcoin_net::MempoolHub,
     blocksonly: bool,
-    warnings: Vec<String>,
+    warnings: impl Fn() -> Vec<String>,
 ) -> Result<Value, Value> {
-    let sketch = gbt_sketch(query, chain, mempool, blocksonly, warnings)?;
-    // Selection and the transaction JSON do not read the store.
-    rbitcoin_net::release_store_permit();
-    #[cfg(debug_assertions)]
-    wait_gbt_render_gate();
-    gbt_render(chain, mempool, sketch)
+    // Core builds the whole template under `cs_main`. Here a block can connect
+    // between the header reads and the selection, so start over when one did.
+    // That is rare, and reads its few header rows without a permit.
+    loop {
+        let gen = mempool.template_mark_gen();
+        let sketch = gbt_sketch(query, chain, mempool, blocksonly, warnings())?;
+        // Selection and the transaction JSON do not read the store.
+        rbitcoin_net::release_store_permit();
+        #[cfg(debug_assertions)]
+        wait_gbt_render_gate();
+        let selected = mempool_block_txs_for(chain, mempool);
+        if mempool.template_still_on(gen, &parse_hash32_display(&sketch.prev_hex)?) {
+            return gbt_render(chain, sketch, selected);
+        }
+    }
 }
 
 pub fn gbt_template(ctx: &RpcContext) -> Result<Value, Value> {
-    gbt_template_inner(
-        &ctx.query,
-        &ctx.chain,
-        &ctx.mempool,
-        ctx.blocksonly,
-        rpc_warnings(ctx),
-    )
+    gbt_template_inner(&ctx.query, &ctx.chain, &ctx.mempool, ctx.blocksonly, || {
+        rpc_warnings(ctx)
+    })
 }
 
 /// Build a block template directly from the node's chain and mempool hubs
@@ -1036,7 +1042,7 @@ pub fn gbt_template_from_hub(
     blocksonly: bool,
 ) -> Result<Value, Value> {
     let warnings =
-        rbitcoin_net::versionbit_warning_strings(chain.query.as_ref(), network, &chain.params);
+        || rbitcoin_net::versionbit_warning_strings(chain.query.as_ref(), network, &chain.params);
     gbt_template_inner(&chain.query, chain, mempool, blocksonly, warnings)
 }
 
@@ -1044,8 +1050,8 @@ pub fn gbt_template_from_hub(
 /// transaction for a single lookup per input when rendering `depends`.
 fn gbt_render(
     chain: &rbitcoin_net::ChainHub,
-    mempool: &rbitcoin_net::MempoolHub,
     sketch: GbtSketch,
+    selected: Vec<(Arc<Transaction>, Selected)>,
 ) -> Result<Value, Value> {
     let GbtSketch {
         prev_hex,
@@ -1060,7 +1066,6 @@ fn gbt_render(
         bits,
         warnings,
     } = sketch;
-    let selected = mempool_block_txs_for(chain, mempool);
     let mut fees = 0u64;
     let mut tx_json = Vec::with_capacity(selected.len());
     let mut positions = std::collections::HashMap::with_capacity(selected.len());
