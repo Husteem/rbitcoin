@@ -684,7 +684,7 @@ fn source_group_fill_eviction_and_trim_recovery() {
     assert!(trimmed.add_learned(next(0), seed, share - 1));
 }
 
-/// Copy every row of `from`, as a session reconciles its book with the live one.
+/// Copy every row of `from` with `copy_row_from`, the call catch-up uses.
 fn copy_rows(to: &mut AddrMan, from: &AddrMan) {
     for e in from.entries() {
         to.copy_row_from(from, e.addr);
