@@ -1046,22 +1046,25 @@ impl AddrMan {
 
     #[doc(hidden)]
     pub fn evict_for_learn(&mut self) -> bool {
-        let victim = self
-            .order
-            .iter()
-            .copied()
-            .find(|a| self.flags_of(a).is_incompatible())
-            .or_else(|| {
-                self.order
-                    .iter()
-                    .copied()
-                    .find(|a| self.flags_of(a).failed_last_connect())
-            });
-        if let Some(addr) = victim {
+        let first = |book: &Self, pred: fn(PeerFlags) -> bool| {
+            book.order.iter().copied().find(|a| pred(book.flags_of(a)))
+        };
+        // An address that has connected before outlives every untried one:
+        // one missed dial must not make it the first to go.
+        if let Some(addr) = first(self, PeerFlags::is_incompatible)
+            .or_else(|| first(self, |f| f.failed_last_connect() && !f.has_connected()))
+        {
             self.evict_one(addr);
             return true;
         }
-        self.evict_oldest_new()
+        if self.evict_oldest_new() {
+            return true;
+        }
+        let Some(addr) = first(self, PeerFlags::failed_last_connect) else {
+            return false;
+        };
+        self.evict_one(addr);
+        true
     }
 
     #[doc(hidden)]
@@ -1231,13 +1234,15 @@ impl AddrMan {
     }
 
     /// Dial failed. `incompatible` = no v2 / protocol reject; else network/timeout.
+    /// An address that has completed a v2 handshake is not v1-only: a full
+    /// peer closes during the handshake too, so that counts as a plain failure.
     pub fn note_connect_failed_addr(&mut self, addr: NetAddr, incompatible: bool) {
         if net_addr_unspecified(addr) {
             return;
         }
         self.add_addr(addr);
         if let Some(f) = self.by_addr.get_mut(&addr) {
-            if incompatible {
+            if incompatible && !f.has_connected() {
                 f.insert(PeerFlags::INCOMPATIBLE);
                 f.remove(PeerFlags::FAILED_LAST_CONNECT);
             } else {

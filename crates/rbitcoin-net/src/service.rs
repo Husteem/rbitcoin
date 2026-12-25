@@ -451,7 +451,9 @@ impl P2PNode {
             typ,
             self.dialer.clone(),
         )
-        .await?;
+        .await;
+        self.peers.note_dial_result(peer, prepared.as_ref().err());
+        let prepared = prepared?;
         let handle = tokio::spawn(async move {
             let _ = run_prepared_outbound(prepared).await;
         });
@@ -879,7 +881,8 @@ pub async fn prepare_outbound_session(
     // already dialling. A queued dial was counted when it was queued.
     let _dialing = in_flight.unwrap_or_else(|| peers.dial_in_flight(&peer));
     let peer_net = peer.net_addr();
-    if peers.net_discouraged(peer_net) {
+    // Core checks discouragement only for a peer it picked itself.
+    if typ != PeerConnType::Manual && peers.net_discouraged(peer_net) {
         return Err(NetError::Protocol("discouraged"));
     }
     if peers.net_banned(peer_net) {
@@ -1015,6 +1018,35 @@ pub async fn run_prepared_outbound(prepared: PreparedOutbound) -> Result<(), Net
     out
 }
 
+async fn feeler_dial(
+    peer_addr: SocketAddr,
+    magic: Magic,
+    local: SocketAddr,
+    hub: &ChainHub,
+    peers: &PeerHub,
+    user_agent: &str,
+    dialer: &crate::socks::Dialer,
+) -> Result<(), NetError> {
+    let peer_net = crate::NetAddr::Ip(peer_addr);
+    if peers.net_discouraged(peer_net) {
+        return Err(NetError::Protocol("discouraged"));
+    }
+    if peers.net_banned(peer_net) {
+        return Err(NetError::Protocol("banned"));
+    }
+    let connection = dialer.connect_net(peer_net).await?;
+    let _sam_session = connection.session;
+    let stream = connection.stream;
+    // A ban can land while the connect is pending: re-check before
+    // the handshake, the same publication rule the full session
+    // path applies after its handshake.
+    if peers.net_banned(peer_net) {
+        return Err(NetError::Protocol("banned"));
+    }
+    let height = hub.tip_height().map(|h| h as i32).unwrap_or(0);
+    crate::peer::run_feeler(stream, magic, local, peer_addr, height, user_agent, peers).await
+}
+
 #[allow(clippy::too_many_arguments)] // call-site args stay unbundled
 pub async fn run_outbound_session(
     peer: DialTarget,
@@ -1029,54 +1061,29 @@ pub async fn run_outbound_session(
     dialer: crate::socks::Dialer,
 ) -> Result<(), NetError> {
     if typ == PeerConnType::Feeler {
-        let peer_addr = match peer {
-            DialTarget::Socket(addr) => addr,
-            DialTarget::Domain { .. } => {
-                return Err(NetError::Encode("feeler requires ip:port target".into()))
-            }
+        let DialTarget::Socket(addr) = peer else {
+            return Err(NetError::Encode("feeler requires ip:port target".into()));
         };
-        let peer_net = crate::NetAddr::Ip(peer_addr);
-        if peers.net_discouraged(peer_net) {
-            return Err(NetError::Protocol("discouraged"));
-        }
-        if peers.net_banned(peer_net) {
-            return Err(NetError::Protocol("banned"));
-        }
-        let connection = dialer.connect_net(peer_net).await?;
-        let _sam_session = connection.session;
-        let stream = connection.stream;
-        // A ban can land while the connect is pending: re-check before
-        // the handshake, the same publication rule the full session
-        // path applies after its handshake.
-        if peers.net_banned(peer_net) {
-            return Err(NetError::Protocol("banned"));
-        }
-        let height = hub.tip_height().map(|h| h as i32).unwrap_or(0);
-        return crate::peer::run_feeler(
-            stream,
-            magic,
-            local,
-            peer_addr,
-            height,
-            &user_agent,
-            peers.as_ref(),
-        )
-        .await;
+        let out = feeler_dial(addr, magic, local, &hub, &peers, &user_agent, &dialer).await;
+        peers.note_dial_result(crate::NetAddr::from_socket(addr), out.as_ref().err());
+        return out;
     }
+    let peer_net = peer.net_addr();
     let prepared = prepare_outbound_session(
         peer,
         in_flight,
         magic,
         local,
         hub,
-        peers,
+        Arc::clone(&peers),
         user_agent,
         follow_live,
         typ,
         dialer,
     )
-    .await?;
-    run_prepared_outbound(prepared).await
+    .await;
+    peers.note_dial_result(peer_net, prepared.as_ref().err());
+    run_prepared_outbound(prepared?).await
 }
 
 /// Resolve P2P message magic, including BIP325 custom-Signet derivation.

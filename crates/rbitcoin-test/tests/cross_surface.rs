@@ -4623,6 +4623,10 @@ async fn outgoing_only_i2p_filters_saved_identity_from_gossip_and_getaddr() {
     )
     .await
     .unwrap();
+    // An inbound peer hears addresses once it has sent an address message.
+    write_v2_msg(&mut receiver.writer, NetworkMessage::AddrV2(Vec::new()))
+        .await
+        .unwrap();
     ibd_i2p_barrier(&mut receiver.reader, &mut receiver.writer, 972).await;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

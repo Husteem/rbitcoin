@@ -1157,17 +1157,6 @@ impl AddrTokenBucket {
     }
 }
 
-#[doc(hidden)]
-pub fn addr_relay_key(msg: &bitcoin::p2p::address::AddrV2Message) -> u64 {
-    let raw = bitcoin::consensus::encode::serialize(msg);
-    let mut h = 0xcbf29ce484222325u64;
-    for b in raw {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
 /// GetAddr returns at most this percent of AddrMan (then `MAX_ADDR_TO_SEND`).
 /// Interop size — do not change without a named reason to diverge
 /// (see COMPAT.md).
@@ -5142,18 +5131,22 @@ pub fn on_sendaddrv2(follow: &mut PeerFollowState, session: Option<&crate::peers
     punish_disconnect(&mut follow.ban_score, session);
 }
 
-/// v1 `addr` is learned only as an addr-fetch session's `getaddr` reply.
+/// v1 `addr` is learned only as an addr-fetch session's `getaddr` reply. From
+/// any other peer it only shows which addresses that peer has.
 #[doc(hidden)]
 pub fn on_addr_list(
     follow: &mut PeerFollowState,
     session: Option<&crate::peers::LivePeer>,
     list: &[(u32, bitcoin::p2p::address::Address)],
 ) -> Result<(), NetError> {
-    let Some(s) = session.filter(|s| s.conn_type == crate::peers::PeerConnType::AddrFetch) else {
+    let Some(s) = session.filter(|s| s.join_addr_relay()) else {
         return Ok(());
     };
+    let fetch = s.conn_type == crate::peers::PeerConnType::AddrFetch;
     if list.len() > MAX_ADDR_TO_SEND {
-        misbehaving(&mut follow.ban_score, session);
+        if fetch {
+            misbehaving(&mut follow.ban_score, session);
+        }
         return Ok(());
     }
     let v2: Vec<_> = list
@@ -5168,8 +5161,27 @@ pub fn on_addr_list(
             })
         })
         .collect();
-    learn_addrfetch_reply(s, &v2, list.len());
+    if fetch {
+        learn_addrfetch_reply(s, &v2, list.len());
+    } else if let Some(ph) = s.peer_hub() {
+        accept_addr_rows(s, &ph, &v2, s.clock_now());
+    }
     Ok(())
+}
+
+/// The rows of `list` that the session's token bucket covers. The peer that
+/// sent them has them, so they are not relayed back to it.
+fn accept_addr_rows<'a>(
+    s: &crate::peers::LivePeer,
+    ph: &crate::peers::PeerHub,
+    list: &'a [bitcoin::p2p::address::AddrV2Message],
+    now: u64,
+) -> &'a [bitcoin::p2p::address::AddrV2Message] {
+    let allow = s.take_addr_tokens(list.len(), now.saturating_mul(1000));
+    for a in &list[..allow] {
+        s.note_addr_known(ph.addr_relay_id(&a.addr, a.port));
+    }
+    &list[..allow]
 }
 
 /// Core `ProcessMessage` ADDR/ADDRV2 on an addr-fetch session: the reply to
@@ -5183,8 +5195,8 @@ fn learn_addrfetch_reply(
     if let Some(ph) = s.peer_hub() {
         // Node time, as the bucket's start (`connected_at`) is.
         let now = s.clock_now();
-        let allow = s.take_addr_tokens(list.len(), now.saturating_mul(1000));
-        if ph.learn_addrv2(s.net, &list[..allow], now) > 0 {
+        let rows = accept_addr_rows(s, &ph, list, now);
+        if ph.learn_addrv2(s.net, rows, now) > 0 {
             ph.note_addrfetch_rows(s.net);
             if n > 1 {
                 ph.note_addrfetch_reply();
@@ -5218,7 +5230,7 @@ pub fn on_addrv2(
         learn_addrfetch_reply(s, list, n);
         return Ok(());
     }
-    let Some(s) = session else {
+    let Some(s) = session.filter(|s| s.join_addr_relay()) else {
         return Ok(());
     };
     let Some(ph) = s.peer_hub() else {
@@ -5226,10 +5238,9 @@ pub fn on_addrv2(
     };
     // Node time, as the bucket's start (`connected_at`) is.
     let now = s.clock_now();
-    let allow = s.take_addr_tokens(n, now.saturating_mul(1000));
     // One sanitized copy for the book and the relay, as Core
     // `ProcessAddrs` rewrites an insane time before `RelayAddress`.
-    let rows: Vec<bitcoin::p2p::address::AddrV2Message> = list[..allow]
+    let rows: Vec<bitcoin::p2p::address::AddrV2Message> = accept_addr_rows(s, &ph, list, now)
         .iter()
         .map(|a| {
             let mut a = a.clone();
@@ -5250,19 +5261,19 @@ fn relay_addrv2(
     rows: &[bitcoin::p2p::address::AddrV2Message],
     now: u64,
 ) -> Result<(), NetError> {
-    let mut neighbors: Vec<_> = ph
+    let neighbors: Vec<_> = ph
         .live_peers()
         .into_iter()
-        .filter(|other| other.id != source_id && other.wants_addrv2() && other.writer().is_some())
+        .filter(|other| {
+            other.id != source_id
+                && other.wants_addrv2()
+                && other.in_addr_relay()
+                && other.writer().is_some()
+        })
         .collect();
-    if neighbors.is_empty() {
-        return Ok(());
-    }
-    neighbors.sort_by_key(|other| other.id);
     let own = ph.own_addrs();
     let min_relay_time = now.saturating_sub(ADDR_RELAY_MAX_AGE_SECS);
-    let mut batches: Vec<Vec<bitcoin::p2p::address::AddrV2Message>> =
-        vec![Vec::new(); neighbors.len()];
+    let mut batches: HashMap<u64, Vec<bitcoin::p2p::address::AddrV2Message>> = HashMap::new();
     for addr in rows {
         if u64::from(addr.time) <= min_relay_time {
             continue;
@@ -5273,31 +5284,19 @@ fn relay_addrv2(
         if crate::NetAddr::from_addrv2(addr).is_some_and(|a| own.contains(a)) {
             continue;
         }
-        let key = addr_relay_key(addr);
-        let n_dest = if neighbors.len() == 1 || key & 1 == 0 {
-            1
-        } else {
-            2
-        };
-        let start = (key as usize) % neighbors.len();
-        for step in 0..n_dest {
-            let idx = match step {
-                0 => start,
-                _ => {
-                    if start + 1 == neighbors.len() {
-                        0
-                    } else {
-                        start + 1
-                    }
-                }
-            };
-            batches[idx].push(addr.clone());
+        let id = ph.addr_relay_id(&addr.addr, addr.port);
+        for other in ph.addr_relay_peers(id, now, &neighbors) {
+            // A chosen peer that has the address is not replaced by another,
+            // or a repeated row would reach every peer in turn.
+            if other.note_addr_known(id) {
+                batches.entry(other.id).or_default().push(addr.clone());
+            }
         }
     }
-    for (other, batch) in neighbors.iter().zip(batches) {
-        if batch.is_empty() {
+    for other in &neighbors {
+        let Some(batch) = batches.remove(&other.id) else {
             continue;
-        }
+        };
         if let Some(tx) = other.writer() {
             let msg = NetworkMessage::AddrV2(batch);
             let sent = bitcoin::consensus::encode::serialize(&msg).len();
@@ -9255,6 +9254,7 @@ pub fn on_getaddr(
         if !s.inbound {
             return Ok(());
         }
+        s.join_addr_relay();
         if !s.take_getaddr() {
             return Ok(());
         }
@@ -9265,7 +9265,15 @@ pub fn on_getaddr(
         .unwrap_or_else(|| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
     let v2 = session.is_some_and(|s| s.wants_addrv2());
     let addrs = match session.and_then(|s| s.peer_hub()) {
-        Some(ph) => ph.addr_response_net(bind, v2),
+        Some(ph) => {
+            let addrs = ph.addr_response_net(bind, v2);
+            if let Some(s) = session {
+                for (_, a) in &addrs {
+                    s.note_addr_known(ph.addr_relay_id(&a.to_addrv2(), a.port()));
+                }
+            }
+            addrs
+        }
         None => Vec::new(),
     };
     queue_addr_list(session, out_tx, addrs, v2)?;

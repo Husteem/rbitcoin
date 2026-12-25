@@ -224,12 +224,7 @@ pub enum DialFailKind {
 pub fn classify_dial_err(e: &NetError) -> DialFailKind {
     match e {
         NetError::Protocol("banned") => DialFailKind::Banned,
-        NetError::V1Peer | NetError::Bip324(_) => DialFailKind::Incompatible,
-        NetError::Protocol(s)
-            if s.contains("v2") || s.contains("verack") || s.contains("version") =>
-        {
-            DialFailKind::Incompatible
-        }
+        e if e.peer_lacks_v2() => DialFailKind::Incompatible,
         _ => DialFailKind::Network,
     }
 }
