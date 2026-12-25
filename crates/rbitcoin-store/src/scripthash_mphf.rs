@@ -263,7 +263,7 @@ impl MphfHead {
         };
         let mix = if mphf_len == legacy_len {
             rbitcoin_log::warn!(
-                "store: {} is an address index file from 0.10.x or earlier. It still works, but it stays without a random key until the index is rebuilt (RBITCOIN_SH_FORCE_REBUILD=1). See \"Address index files from 0.10.x\" in docs/operator/storage.md",
+                "store: {} is an address index file from 0.10.x or earlier. It still works, but has no random key. An index rebuild (RBITCOIN_SH_FORCE_REBUILD=1) replaces every such file. See \"Address index files from 0.10.x\" in docs/operator/storage.md",
                 mp.display()
             );
             MixKey::Legacy
