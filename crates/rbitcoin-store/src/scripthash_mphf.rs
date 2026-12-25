@@ -263,7 +263,7 @@ impl MphfHead {
         };
         let mix = if mphf_len == legacy_len {
             rbitcoin_log::warn!(
-                "store: {} has no SHMX footer; opening with legacy unkeyed tags (next seal or rematerialize writes keyed SHMX)",
+                "store: {} is an address index file from 0.10.x or earlier. It still works, but it stays without a random key until the index is rebuilt (RBITCOIN_SH_FORCE_REBUILD=1). See \"Address index files from 0.10.x\" in docs/operator/storage.md",
                 mp.display()
             );
             MixKey::Legacy

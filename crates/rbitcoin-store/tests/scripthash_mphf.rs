@@ -364,7 +364,17 @@ fn sh_mphf_opens_legacy_footerless_and_rejects_bad_footer() {
     drop(f);
     std::fs::write(val_path(&legacy_base), &legacy_val).unwrap();
 
+    rbitcoin_log::capture_logs(true);
     let h = MphfHead::open(&legacy_base).unwrap();
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    let [(rbitcoin_log::Level::Warn, line)] = logs.as_slice() else {
+        panic!("one warning for an old file, got {logs:?}");
+    };
+    assert!(
+        line.contains("legacy.mphf") && line.contains("RBITCOIN_SH_FORCE_REBUILD=1"),
+        "the warning names the file and what replaces it: {line}"
+    );
     assert_eq!(h.mix_key(&k1), mix_key16(&k1));
     assert_eq!(h.get(&k1).unwrap().unwrap(), a);
     assert_eq!(h.get(&k2).unwrap().unwrap(), b);
