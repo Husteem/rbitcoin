@@ -377,6 +377,10 @@ Open revalidation runs in `Query::open_or_create` **before** P2P can extend tip.
   Main heads are sealed MPHF+pack8 (no fuse); new keys go to global ingest OA.
 - **No spend columns** — spentness is the `spent.body` annotation plus `is_confirmed_strong`.
 - Direct IBD does not enqueue SH creates. Tip write-behind runs after `flush_class_c_tip`. Tip entry bulk-materializes from Class A.
+  A block whose tip flush or enqueue failed has no job. The next block queues
+  the missing heights before its own, so the watermark never passes a gap.
+  If they cannot be read, neither is queued and the block after that tries again.
+  With nothing indexed yet, the index is marked degraded and rebuilt.
 - **Kill-safe without chain walks:** `scripthash.include_hwm` (and SEAL) advance
   only after the SH tables sync. Open re-queues every height above the highest
   one whose creates are all ≤ that floor. Replay is idempotent: per scripthash,
@@ -535,7 +539,7 @@ Two unsealed non-tail segments is **Corrupt** (`tx.head multiple unsealed non-ta
 
 **Ingest.** Direct IBD **defers** SH (no memtable, no confirm enqueue). After the horizon, two Class A `txout` scans run. Each worker owns a contiguous create-fk span and unsized maps (1.5 GiB estimate cap; spill the largest shard map while over budget; one writer, 1-slot queue) into `scripthash.unsorted/keys/NN/`. Those are `SHKSP01` files, first-fk delta singles. They are tmp+rename, not a kill-9 barrier: no `DONE.keys` still wipes unsorted.
 
-Merge folds those spills into one map, one walk to `scripthash.head/NN` + `multi/NN.fuse8`, and unlinks `keys/NN/`. Then fuse-hit `post` (`SHPST01` spills under `post/NN/`). Pack folds those spills then 2+ bodies. It unlinks each shard's extract as it seals.
+Merge folds those spills into one map, one walk to `scripthash.head/NN` + `multi/NN.fuse8`, and unlinks `keys/NN/`. Then fuse-hit `post` (`SHPST01` spills under `post/NN/`), through the last create `DONE.keys` names. The tail indexes the creates after it. Pack folds those spills then 2+ bodies. It unlinks each shard's extract as it seals.
 
 **Durable head on restart.** A **durable head** stays Tip when an include mark or SEAL names a prefix. Write-behind / `recover_sh_writebehind` fills the lag above that floor. Leftover `scripthash.runs` are discarded (not WarmOnly-merged). A pack-complete head with neither mark and Class A creates still on disk is deleted and bulk-materialized. A height walk from 0 is not that rebuild.
 
@@ -558,7 +562,7 @@ A `post/NN` **file**, or a spill whose first 8 B are not `SHPST01`, is **Corru
 
 **Empty head, leftover catalog.** Empty head plus leftover catalog: wipe leftover runs + SEAL, then Class A collect (not k-way from `scripthash.runs`). For a durable head, leftover runs are discarded and `SEAL` kept. A missing `include_hwm` bootstraps from SEAL. Inclusion HWM is `scripthash.include_hwm`.
 
-**Leftover live OA.** **Leftover live OA** at `scripthash.head` with no packed main shard, and a readable non-`SHSR` `ovf/NNNNNN`, are removed on open. A six-digit segment this open cannot read stays, and the next seal takes the id after the highest six-digit name. The body and a packed main index stay. `--sh-index` materializes the removed head.
+**Leftover live OA.** **Leftover live OA** at `scripthash.head` with no packed main shard, and a readable non-`SHSR` `ovf/NNNNNN`, are removed on open. A six-digit segment this open cannot read stays, and the next seal takes the id after the highest six-digit name, with or without `.mphf`. The body and a packed main index stay. `--sh-index` materializes the removed head.
 
 **First create and partial directory.** A first `create` writes `meta` last. `open_or_create` replaces a partial directory only when none of these already hold payload:
 

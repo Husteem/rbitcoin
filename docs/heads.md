@@ -20,7 +20,7 @@ spk hash    ──► scripthash.head/NN.mphf+.val  sealed BDZ3 main (2-bit g + 
             ──► scripthash.body/NN     dir-variant main slabs/pages (file variant: scripthash.body)
             ──► scripthash.ovf/ingest  incremental + post-seal new keys (key16+pack8)
             ──► scripthash.ovf/body    dir-variant ingest + sealed ovf slabs
-            ──► scripthash.ovf/NNNNNN  L0 SHSR pack8; compact once → L1 MPHF+fuse8
+            ──► scripthash.ovf/NNNNNN  L0 SHSR pack8; compact once → L1 MPHF+fuse8 (one id sequence for both)
 ```
 
 ## When to use which

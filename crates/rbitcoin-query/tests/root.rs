@@ -760,6 +760,82 @@ fn sh_writebehind_release_sync_ram_head_and_apply() {
     check_sh_wb_ram_head_apply_and_halt();
 }
 
+/// Tip mode: the seal after block 1 became the tip cannot be written, so its
+/// scripthash rows are not queued. Block 2 connects without a restart. Block
+/// 1's rows go in below block 2's, and no reader sees the gap.
+#[test]
+fn a_block_whose_tip_flush_failed_is_indexed_with_the_next_one() {
+    let (_dir, q) = temp_query("sh-wb-lost-job");
+    assert!(q.index_mode().expect("index mode cell").is_tip());
+    let pay = |h: u32, prev, parent| {
+        let (header, mut tx) = coinbase_block(h, prev, parent);
+        tx.outputs = vec![OutputRecord::unspent(25_0000_0000, vec![0x51 + h as u8])];
+        (header, tx)
+    };
+    let sh = |h: u32| script_hash(&[0x51 + h as u8]);
+    let (h0, t0) = pay(0, Fk::NULL, None);
+    let fk0 = q.connect_block(Height(0), &h0, &[t0]).unwrap();
+    q.apply_sh_pending().unwrap();
+    let (h1, t1) = pay(1, fk0, Some(h0.hash));
+    q.commit_class_a_only(&h1, &[t1]).unwrap();
+    let block = q.store().path().join("tip_seal.tmp");
+    std::fs::create_dir(&block).unwrap();
+    q.confirm_block(Height(1), &h1.hash)
+        .expect_err("the tip seal cannot be written");
+    std::fs::remove_dir(&block).unwrap();
+    assert_eq!(q.tip_height(), Some(Height(1)), "block 1 is the tip");
+    let (fk1, _) = q.get_header_by_hash(&h1.hash).unwrap().unwrap();
+    let (h2, t2) = pay(2, fk1, Some(h1.hash));
+    q.commit_class_a_only(&h2, &[t2]).unwrap();
+    // Block 1 cannot be read back when block 2 connects. That does not fail
+    // block 2. The index stays behind, and block 3 fills in both.
+    let row = |fk| {
+        let writer = rbitcoin_store::ClassCWrite::new();
+        q.store().confirmed.arr.set(&writer, 1, fk).unwrap();
+    };
+    row(0);
+    q.confirm_block(Height(2), &h2.hash).unwrap();
+    row(fk1.0);
+    assert_eq!(q.tip_height(), Some(Height(2)));
+    assert_eq!(q.sh_visible_through_height(), Some(0));
+    let (fk2, _) = q.get_header_by_hash(&h2.hash).unwrap().unwrap();
+    let (h3, t3) = pay(3, fk2, Some(h2.hash));
+    q.connect_block(Height(3), &h3, &[t3]).unwrap();
+    for stage in ["queued", "applied"] {
+        assert_eq!(q.sh_visible_through_height(), Some(3), "{stage}");
+        for h in 0..=3 {
+            let heights: Vec<i64> = q
+                .scripthash_history(&sh(h))
+                .unwrap()
+                .iter()
+                .map(|e| e.height)
+                .collect();
+            assert_eq!(heights, vec![i64::from(h)], "{stage}: block {h}");
+        }
+        q.apply_sh_pending().unwrap();
+    }
+    assert_eq!(q.store().scripthash.include_hwm(), q.store().txs.count());
+
+    // The first block of all: nothing is indexed to go on from, so the index
+    // is rebuilt.
+    let (_dir, q) = temp_query("sh-wb-lost-genesis");
+    let (h0, t0) = pay(0, Fk::NULL, None);
+    q.commit_class_a_only(&h0, &[t0]).unwrap();
+    let block = q.store().path().join("tip_seal.tmp");
+    std::fs::create_dir(&block).unwrap();
+    q.confirm_block(Height(0), &h0.hash)
+        .expect_err("the tip seal cannot be written");
+    std::fs::remove_dir(&block).unwrap();
+    let (fk0, _) = q.get_header_by_hash(&h0.hash).unwrap().unwrap();
+    let (h1, t1) = pay(1, fk0, Some(h0.hash));
+    q.connect_block(Height(1), &h1, &[t1]).unwrap();
+    q.rebuild_sh_if_degraded(None).unwrap();
+    for h in 0..=1 {
+        let history = q.scripthash_history(&sh(h)).unwrap();
+        assert_eq!(history.len(), 1, "block {h} after a lost first block");
+    }
+}
+
 /// Tip mode: block 1's locator header write fails. The append fails and
 /// latches, so the inline barrier never seals block 1 and the write-behind
 /// never names its create in `include_hwm`: a power cut would cut it.
