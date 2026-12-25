@@ -7,3 +7,6 @@ Fixed
   for every header.
 - **A stop no longer waits for idle index and confirm writers.** Each could add
   up to 200 ms.
+- **`gettxoutsetinfo` no longer inverts one.** The MuHash digest divided by the
+  product of removed coins. The scan never removes a coin, so each call did
+  about 6,100 multiplications of 3072-bit numbers for nothing.
