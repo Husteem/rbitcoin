@@ -4137,7 +4137,7 @@ impl PeerHub {
     }
 
     /// Drop every net a manual ban or a misbehavior key names. Each list is
-    /// swept once, not once per row.
+    /// locked once, not once per row.
     pub fn retain_unrefused(&self, nets: &mut Vec<crate::NetAddr>) {
         {
             let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());

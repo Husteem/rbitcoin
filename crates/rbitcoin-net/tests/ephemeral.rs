@@ -1061,7 +1061,7 @@ async fn ephemeral_broadcast_known_tx_one_shot() {
 async fn a_stalled_proxy_and_refused_rows_do_not_hold_the_broadcast() {
     use rbitcoin_net::peers::DiscourageKey;
 
-    // Many refused rows, so a draw that includes them cannot miss them.
+    // Many refused rows, so a draw that includes them hardly ever misses them.
     const REFUSED: u8 = 100;
     let row =
         |net: u8, last: u8| NetAddr::Ip(SocketAddr::from((Ipv4Addr::new(10, 0, net, last), 18444)));
