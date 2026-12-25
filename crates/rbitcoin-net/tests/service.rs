@@ -1365,6 +1365,11 @@ fn accept_retries_a_full_fd_table_and_stops_on_a_dead_listener() {
     assert!(!accept_error_ends_listen(&enobufs));
     assert!(!accept_error_ends_listen(&enomem));
     assert!(accept_error_ends_listen(&ebadf));
+    // macOS ENOBUFS, then EPROTO, ENETDOWN, ENETUNREACH and EHOSTUNREACH.
+    for errno in [55, 71, 100, 101, 113] {
+        let err = std::io::Error::from_raw_os_error(errno);
+        assert!(!accept_error_ends_listen(&err), "{err}");
+    }
 }
 
 #[test]

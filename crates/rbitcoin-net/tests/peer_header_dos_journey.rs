@@ -4227,6 +4227,139 @@ async fn cmpct_partial_of_a_connected_block_expires_without_an_ask() {
     }
 }
 
+/// The `blocktxn` we asked for may come after its partial is gone. That one
+/// reply is not scored. A second one was never asked for.
+#[tokio::test]
+async fn a_late_blocktxn_is_not_scored() {
+    let (_dir, hub) = open_tip_announce_hub("cmpct-late-blocktxn");
+    let hub = &hub;
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let peer = live_peer(&peers, 18690, 120, false);
+    let block = tip_child_spending(hub, 600, 1);
+    let hash = block.block_hash();
+    let (mut follow, msgs) = cmpct_from_peer(hub, &peer, hb_follow(), &block, true).await;
+    assert!(asks_blocktxn(&msgs), "{msgs:?}");
+    hub.accept_received_block(block.clone()).unwrap();
+    let (out_tx, _rx) = peer_out_channel();
+    let expired = std::time::Instant::now() + BLOCK_GETDATA_TIMEOUT;
+    maybe_expire_pending_cmpct(hub, &mut follow, Some(&peer), &out_tx, expired).unwrap();
+    assert!(follow.pending_cmpct.is_empty());
+    let reply = NetworkMessage::BlockTxn(BlockTxn {
+        transactions: BlockTransactions {
+            block_hash: hash,
+            transactions: vec![block.txdata[1].clone()],
+        },
+    });
+    push(hub, &out_tx, &mut follow, Some(&peer), reply.clone()).await;
+    assert_eq!(follow.ban_score, 0, "we asked for this one");
+    push(hub, &out_tx, &mut follow, Some(&peer), reply).await;
+    assert_eq!(follow.ban_score, 5, "one ask, one reply");
+}
+
+/// What one session's 50 ms heartbeat asks its peer for.
+async fn heartbeat_asks(
+    hub: &rbitcoin_net::chain::ChainHub,
+    peer: &rbitcoin_net::peers::LivePeer,
+    follow: &mut PeerFollowState,
+) -> Vec<BlockHash> {
+    let (out, mut rx) = peer_out_channel();
+    on_heartbeat(
+        hub,
+        &out,
+        follow,
+        Some(peer),
+        &mut None,
+        &mut None,
+        &mut None,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    asked_blocks(&mut rx)
+}
+
+/// Two peers announce a block and the first is asked for it. When that peer
+/// leaves, or is dropped for its silence, the second is asked at its next
+/// heartbeat, as Core's next `SendMessages` does (#2350). A peer that was
+/// asked and did not deliver is not asked again from here.
+#[tokio::test]
+async fn a_block_left_unserved_is_asked_of_the_other_announcer() {
+    for silent in [false, true] {
+        let (_dir, hub) = open_tip_announce_hub("unserved-block");
+        let hub = &hub;
+        let peers = rbitcoin_net::peers::PeerHub::new();
+        let first = live_peer(&peers, 18691, 121, true);
+        let second = live_peer(&peers, 18692, 122, false);
+        let block = mine_child(hub, 600, vec![]);
+        let hash = block.block_hash();
+        let announce = || NetworkMessage::Headers(vec![block.header]);
+        let (out, mut rx) = peer_out_channel();
+        let mut first_follow = PeerFollowState::new();
+        push(hub, &out, &mut first_follow, Some(&first), announce()).await;
+        assert_eq!(asked_blocks(&mut rx), [hash]);
+        let mut follow = PeerFollowState::new();
+        push(hub, &out, &mut follow, Some(&second), announce()).await;
+        assert!(asked_blocks(&mut rx).is_empty(), "one ask at a time");
+        assert!(heartbeat_asks(hub, &second, &mut follow).await.is_empty());
+
+        if silent {
+            let late = first.clock_now() + 2 * hub.params.btc.pow_target_spacing;
+            peers.set_mock_now(late);
+            heartbeat_asks(hub, &first, &mut first_follow).await;
+            assert!(first.stop.load(Ordering::SeqCst), "timed out");
+        }
+        drop(first_follow);
+        assert_eq!(
+            heartbeat_asks(hub, &second, &mut follow).await,
+            [hash],
+            "silent={silent}"
+        );
+        assert!(heartbeat_asks(hub, &second, &mut follow).await.is_empty());
+
+        push(hub, &out, &mut follow, Some(&second), NetworkMessage::Block(block)).await;
+        assert_eq!(hub.tip_hash(), Some(hash));
+
+        // A session that has not walked yet, so the pace of a second hides nothing.
+        let mut follow = PeerFollowState::new();
+        let next = mine_child(hub, 600, vec![]);
+        let headers = NetworkMessage::Headers(vec![next.header]);
+        push(hub, &out, &mut follow, Some(&second), headers).await;
+        assert_eq!(asked_blocks(&mut rx), [next.block_hash()]);
+        drop(follow.requested_blocks.remove(&next.block_hash()));
+        assert!(
+            heartbeat_asks(hub, &second, &mut follow).await.is_empty(),
+            "this peer was asked already"
+        );
+    }
+}
+
+/// One outbound peer at a time fills a compact block by `getblocktxn`. When
+/// it leaves with the reply owed, the next outbound announcer is asked for
+/// the block.
+#[tokio::test]
+async fn an_unfilled_compact_block_is_asked_of_the_other_announcer() {
+    let (_dir, hub) = open_tip_announce_hub("unserved-cmpct");
+    let hub = &hub;
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let first = live_peer(&peers, 18693, 123, false);
+    let second = live_peer(&peers, 18694, 124, false);
+    first.hb_to.store(true, Ordering::Relaxed);
+    second.hb_to.store(true, Ordering::Relaxed);
+    let block = tip_child_spending(hub, 600, 1);
+    let (first_follow, msgs) = cmpct_from_peer(hub, &first, hb_follow(), &block, false).await;
+    assert!(asks_blocktxn(&msgs), "{msgs:?}");
+    let (mut follow, msgs) = cmpct_from_peer(hub, &second, hb_follow(), &block, false).await;
+    assert!(!asks_blocktxn(&msgs) && getdata_of(&msgs).is_empty(), "{msgs:?}");
+    assert!(heartbeat_asks(hub, &second, &mut follow).await.is_empty());
+    drop(first_follow);
+    peers.unregister(first.id);
+    assert_eq!(
+        heartbeat_asks(hub, &second, &mut follow).await,
+        [block.block_hash()]
+    );
+}
+
 /// `getpeerinfo.inflight` lists a compact partial's height only while it
 /// waits for `blocktxn`. Every way the partial ends takes the height with it,
 /// a fallback full-block `getdata` included (#2259). A partial whose block
