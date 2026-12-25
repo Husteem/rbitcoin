@@ -8818,6 +8818,20 @@ fn a_late_probe_or_replay_answer_clears_its_miss() {
     assert_eq!(st.header_walk.header_misses.get(&2), Some(&1));
     apply(&mut st, &hub, 2, second);
     assert!(!st.header_walk.header_misses.contains_key(&2));
+
+    // Replies come in the order of the asks. The late empty answer to the
+    // replay is not taken for the answer to a walk ask sent after it.
+    let (_dir, hub, mut st, _rx2, _second, _locator) = two_batches("replay-late-empty");
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    assert_eq!(expire_header_ask(&mut st), None);
+    note_lane(&mut st, 2);
+    note_asked_tip(&mut st, 2);
+    apply(&mut st, &hub, 2, vec![]);
+    assert!(!st.header_walk.emptied.contains(&2));
+    assert_eq!(st.header_walk.walk.peer, Some(2), "still waiting");
+    apply(&mut st, &hub, 2, vec![]);
+    assert!(st.header_walk.emptied.contains(&2));
 }
 
 /// A peer whose chain ended at the path top announces the next path block
