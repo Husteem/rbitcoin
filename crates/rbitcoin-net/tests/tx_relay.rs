@@ -8668,6 +8668,120 @@ fn relay_node_with_peer() -> RelayNode {
     }
 }
 
+/// Another peer parks a tree of orphans on one parent. The peer that delivers
+/// the parent has its next tx handled before that tree is verified. The whole
+/// tree still enters the pool, and so does a spender that arrives just as its
+/// own parent does (#1346).
+#[test]
+fn a_parked_tree_does_not_hold_the_peer_that_delivers_its_parent() {
+    use rbitcoin_net::peer::{on_tx, PeerFollowState};
+    const KIDS: u32 = 20;
+    let RelayNode {
+        _store,
+        _mp_dir,
+        hub,
+        mp,
+        peer,
+        _peers,
+        cbs,
+    } = relay_node_with_peer();
+    let each = COINBASE_SAT / u64::from(KIDS) - 1_000;
+    let parent = v2_spend(
+        &[OutPoint::new(cbs[0], 0)],
+        (0..KIDS).map(|_| pay_true(each)).collect(),
+    );
+    let mut tree: Vec<Transaction> = (0..KIDS)
+        .map(|vout| spend_vout(OutPoint::new(parent.compute_txid(), vout), each - 1_000))
+        .collect();
+    tree.push(spend_vout(
+        OutPoint::new(tree[0].compute_txid(), 0),
+        each - 2_000,
+    ));
+    let late: Vec<Transaction> = tree[1..KIDS as usize]
+        .iter()
+        .map(|kid| spend_vout(OutPoint::new(kid.compute_txid(), 0), each - 2_000))
+        .collect();
+    for orphan in &tree {
+        let parked = mp.admit_from(orphan, TxOrigin::Relay(Some(peer.id + 1)));
+        assert!(
+            matches!(parked, Err(AcceptError::Orphaned { .. })),
+            "{parked:?}"
+        );
+    }
+    let next = spend_true(cbs[1], 1_000, op_true_script());
+
+    let (out_tx, _out_rx) = peer_out_channel();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut follow = PeerFollowState::new();
+        for tx in [&parent, &next] {
+            on_tx(&hub, &out_tx, &mut follow, Some(&peer), tx)
+                .await
+                .unwrap();
+            assert!(mp.contains(&tx.compute_txid()));
+            assert_ne!(mp.orphan_count(), 0, "it waited for the parked tree");
+        }
+        for tx in &late {
+            on_tx(&hub, &out_tx, &mut follow, Some(&peer), tx)
+                .await
+                .unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while mp.orphan_count() > 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    });
+    let stuck = tree.iter().chain(&late);
+    let stuck = stuck.filter(|tx| !mp.contains(&tx.compute_txid())).count();
+    assert_eq!((stuck, mp.orphan_count()), (0, 0));
+}
+
+/// The parent enters while its child's admit stands still, after each of that
+/// admit's steps in turn. No later promotion looks for a child that parks
+/// after its parent's one, so the child has to go in by itself.
+#[tokio::test]
+async fn a_child_is_not_left_parked_on_a_parent_that_just_entered() {
+    use rbitcoin_net::reactor::off_pool;
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(8);
+    for (steps, cb) in cbs.iter().enumerate() {
+        let parent = spend_true(*cb, 1_000, op_true_script());
+        let child = spend_vout(
+            OutPoint::new(parent.compute_txid(), 0),
+            parent.output[0].value.to_sat() - 1_000,
+        );
+        let mut late =
+            Box::pin(hub.accept_tx_from_work(child.clone(), TxOrigin::Relay(Some(7)), None));
+        let mut parked = None;
+        for _ in 0..steps {
+            // Its jobs run on one thread. While that is held, a poll can only
+            // queue the next one.
+            let (open, held) = std::sync::mpsc::channel::<()>();
+            let mut hold = Box::pin(off_pool(move || held.recv()));
+            let now = std::time::Duration::ZERO;
+            let _ = tokio::time::timeout(now, &mut hold).await;
+            let polled = tokio::time::timeout(now, &mut late).await;
+            open.send(()).unwrap();
+            hold.await.unwrap();
+            off_pool(|| ()).await;
+            if let Ok(done) = polled {
+                parked = Some(done);
+                break;
+            }
+        }
+        hub.accept_tx_from_async(parent, TxOrigin::Relay(Some(8)))
+            .await
+            .expect("parent");
+        if parked.is_none() {
+            let _ = late.await;
+        }
+        assert!(hub.contains(&child.compute_txid()), "stopped at {steps}");
+        assert_eq!(hub.orphan_count(), 0);
+    }
+}
+
 /// A received tx dropped unvalidated leaves a DEBUG line with the reason:
 /// a recent reject, and a tx already parked as an orphan. Neither is
 /// admitted or rejected again.

@@ -9142,8 +9142,10 @@ pub async fn on_tx(
             let hub_arc = hub.shared_arc();
             // The blocksonly note shares the admit task. Aborting this
             // session during script verify must not skip the rebroadcast.
-            let admitted = crate::reactor::finish_join(
-                crate::reactor::spawn_with_store_budget(async move {
+            let (settled, admitted) = tokio::sync::oneshot::channel();
+            let task = crate::reactor::spawn_with_store_budget(async move {
+                let mp = Arc::clone(&mp_task);
+                mp.admit_then_promote(async move {
                     let result = mp_task
                         .accept_tx_from_work(tx_task, crate::tx_relay::TxOrigin::Relay(from), None)
                         .await;
@@ -9156,11 +9158,14 @@ pub async fn on_tx(
                             }
                         }
                     }
-                    result
+                    let _ = settled.send(result);
                 })
-                .await,
-                "tx admit",
-            );
+                .await
+            });
+            let Ok(admitted) = admitted.await else {
+                crate::reactor::finish_join(task.await, "tx admit");
+                return Ok(());
+            };
             match admitted {
                 Ok(_r) => {
                     mp.resolve_tx_request(&txid, &wtxid, true);

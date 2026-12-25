@@ -190,6 +190,16 @@ tokio::task_local! {
     static ASYNC_PROMOTE_NOTES: std::sync::Mutex<Option<Vec<Txid>>>;
 }
 
+/// Whether promoted orphans wait for each other across tasks.
+#[derive(Clone, Copy)]
+enum OrphanTurn {
+    /// Something waits for the promotion: a block connect, or a local submit.
+    Now,
+    /// Nothing does. One orphan at a time among the shared turns, so peers cannot
+    /// fill the script pool with them.
+    Shared,
+}
+
 #[path = "parent_req.rs"]
 #[doc(hidden)]
 pub mod parent_req;
@@ -1722,6 +1732,9 @@ pub struct MempoolHub {
     /// Electrum, BlindBit, RPC): half the script workers, at least one, so
     /// their script work cannot fill the pool block validation shares.
     api_script_lane: Arc<tokio::sync::Semaphore>,
+    /// One orphan's admit under [`OrphanTurn::Shared`]. Fair, so the trees of
+    /// several parents alternate.
+    orphan_turn: tokio::sync::Mutex<()>,
     /// Own feerates (sat/kvB) of the 64 newest confirmed entries, for the N=1 floor.
     pub confirm_feerate_memory: Mutex<std::collections::VecDeque<u64>>,
     /// Per-block vsize-weighted p10 hurdle, bounded by txstat body bytes.
@@ -2574,6 +2587,7 @@ impl MempoolHub {
             recent_rejects: Mutex::new(RecentRejects::default()),
             recent_rejects_reconsiderable: Mutex::new(RecentRejects::default()),
             api_script_lane: Arc::new(tokio::sync::Semaphore::new(api_script_lane_permits())),
+            orphan_turn: tokio::sync::Mutex::new(()),
             confirm_feerate_memory: Mutex::new(std::collections::VecDeque::with_capacity(64)),
             block_p10_history: Mutex::new(FeeHistory::new(
                 FEE_HISTORY_TXSTAT_BYTE_BUDGET,
@@ -5529,38 +5543,67 @@ impl MempoolHub {
         }
         ASYNC_PROMOTE_NOTES
             .scope(std::sync::Mutex::new(Some(Vec::new())), async {
-                self.promote_children_async(roots).await;
-                loop {
-                    let batch = ASYNC_PROMOTE_NOTES.with(|slot| {
-                        slot.lock()
-                            .expect("promote notes")
-                            .as_mut()
-                            .map(std::mem::take)
-                            .unwrap_or_default()
-                    });
-                    if batch.is_empty() {
-                        break;
-                    }
-                    for id in batch {
-                        let hub = Arc::clone(self);
-                        let kids = crate::reactor::off_pool(move || {
-                            let mut g = hub.lock_write();
-                            g.claim_orphan_children(id)
-                        })
-                        .await;
-                        self.promote_children_async(kids).await;
-                    }
-                }
+                self.promote_children_async(roots, OrphanTurn::Now).await;
+                self.promote_noted(OrphanTurn::Now).await;
             })
             .await;
     }
 
-    async fn promote_children_async(self: &Arc<Self>, kids: Vec<OrphanSnapshot>) {
+    /// Run a peer's `admit`, then promote the orphans it unlocked. `admit`
+    /// hands its result over itself: the peer that delivers a parent does not
+    /// wait for the orphans others parked on it. Core has the same aim with a
+    /// work set per announcer. Here the whole tree follows in this task, one
+    /// orphan per [`OrphanTurn::Shared`] turn.
+    pub(crate) async fn admit_then_promote(
+        self: &Arc<Self>,
+        admit: impl std::future::Future<Output = ()>,
+    ) {
+        ASYNC_PROMOTE_NOTES
+            .scope(std::sync::Mutex::new(Some(Vec::new())), async {
+                admit.await;
+                self.promote_noted(OrphanTurn::Shared).await;
+            })
+            .await;
+    }
+
+    /// Promote the orphans of every txid noted in this task, and of those
+    /// this admits, until there are none.
+    async fn promote_noted(self: &Arc<Self>, turn: OrphanTurn) {
+        loop {
+            let batch = ASYNC_PROMOTE_NOTES.with(|slot| {
+                slot.lock()
+                    .expect("promote notes")
+                    .as_mut()
+                    .map(std::mem::take)
+                    .unwrap_or_default()
+            });
+            if batch.is_empty() {
+                break;
+            }
+            for id in batch {
+                let hub = Arc::clone(self);
+                let kids = crate::reactor::off_pool(move || {
+                    let mut g = hub.lock_write();
+                    g.claim_orphan_children(id)
+                })
+                .await;
+                self.promote_children_async(kids, turn).await;
+            }
+        }
+    }
+
+    async fn promote_children_async(self: &Arc<Self>, kids: Vec<OrphanSnapshot>, turn: OrphanTurn) {
         let mut work: VecDeque<_> = kids.into_iter().map(|c| (c, false)).collect();
         while let Some((child, retried)) = work.pop_front() {
             let wtxid = child.tx.compute_wtxid();
             let txid = child.tx.compute_txid();
-            let result = self.promote_one_orphan_async(&child).await;
+            let result = {
+                let _turn = match turn {
+                    OrphanTurn::Shared => Some(self.orphan_turn.lock().await),
+                    OrphanTurn::Now => None,
+                };
+                self.promote_one_orphan_async(&child).await
+            };
             let retry_later = !retried
                 && !work.is_empty()
                 && !child.announcers.is_empty()
@@ -6088,15 +6131,29 @@ impl MempoolHub {
             }
             let from = origin.peer();
             let hub = Arc::clone(self);
-            let tx_p = tx;
-            let missing_p = missing;
-            return crate::reactor::off_pool(move || {
-                let parked = hub.lock_write().park_orphan_from(&tx_p, missing_p, from);
+            let tx_p = tx.clone();
+            let parked = crate::reactor::off_pool(move || {
+                let parked = {
+                    let mut g = hub.lock_write();
+                    // Its promotion may be over, and then none would find this.
+                    if missing.iter().any(|p| g.graph.contains(p)) {
+                        return None;
+                    }
+                    g.park_orphan_from(&tx_p, missing, from)
+                };
                 let us = t0.elapsed().as_micros() as u64;
                 hub.meter_accept_stages(lock_us, stages);
-                hub.finish_accept_err(us, parked)
+                Some(hub.finish_accept_err(us, parked))
             })
             .await;
+            return match parked {
+                Some(result) => result,
+                // A parent entered since the prepare.
+                None => {
+                    Box::pin(self.accept_with_utxo_async_inner(tx, origin, path, None, allow_pair))
+                        .await
+                }
+            };
         }
         enum PrepareFailStep {
             Done(AcceptError),
