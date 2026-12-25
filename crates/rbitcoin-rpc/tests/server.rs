@@ -1509,11 +1509,12 @@ async fn waitforblock_positional_hash_returns_current_tip() {
     handle.shutdown().await;
 }
 
-/// Malformed named params fail before the HTTP wait arms. An unknown
-/// parameter on `waitfornewblock` used to sleep the default 30-second timeout
-/// before dispatch rejected it.
+/// Wrong-type or unknown `waitfor*` parameters and malformed request
+/// envelopes fail before the HTTP wait arms. An unknown parameter on
+/// `waitfornewblock` used to sleep the default 30-second timeout before
+/// dispatch rejected it.
 #[tokio::test]
-async fn waitfor_bad_named_params_fail_before_waiting() {
+async fn waitfor_bad_requests_fail_before_waiting() {
     let (ctx, _dir) = http_wait_ctx();
     let state = gbt_app(ctx);
     let missing = "00".repeat(32);
@@ -1557,6 +1558,40 @@ async fn waitfor_bad_named_params_fail_before_waiting() {
         assert!(
             t0.elapsed() < Duration::from_secs(1),
             "{method} slept after rejecting its params: {:?}",
+            t0.elapsed()
+        );
+    }
+    for (label, req, want_status) in [
+        (
+            "scalar params",
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "waitfornewblock",
+                "params": 1
+            }),
+            StatusCode::OK,
+        ),
+        (
+            "bad jsonrpc version",
+            serde_json::json!({
+                "jsonrpc": "3.0",
+                "id": 1,
+                "method": "waitfornewblock",
+                "params": [5_000]
+            }),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let t0 = Instant::now();
+        let (st, body) = timeout(Duration::from_secs(2), post_rpc_json_body(&state, &req))
+            .await
+            .unwrap_or_else(|_| panic!("{label} waited on its timeout"));
+        assert_eq!(st, want_status, "{label}: {body}");
+        assert_eq!(body["error"]["code"], -32600, "{label}: {body}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "{label} slept before the request error: {:?}",
             t0.elapsed()
         );
     }

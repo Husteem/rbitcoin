@@ -560,25 +560,25 @@ async fn satisfy_one_http_wait(
     ctx: &Arc<crate::methods::RpcContext>,
     parsed: &serde_json::Value,
 ) -> HttpWaitPrep {
-    use crate::methods::chain::{parse_waitfor, WaitFor};
-    use crate::methods::{tip_hash_height, RpcParams};
+    use crate::methods::chain::{parse_waitfor, WaitFor, WaitForMethod};
+    use crate::methods::tip_hash_height;
     let Some(method) = parsed.get("method").and_then(|m| m.as_str()) else {
         return HttpWaitPrep::Skip;
     };
-    if !matches!(
-        method,
-        "waitforblock" | "waitforblockheight" | "waitfornewblock" | "getblocktemplate"
-    ) {
+    if parse_envelope(parsed).is_err() {
         return HttpWaitPrep::Skip;
     }
-    let params = match parsed.get("params") {
-        Some(v) => RpcParams::from_json(v).unwrap_or_else(RpcParams::empty),
-        _ => RpcParams::empty(),
+    let params = match parse_params(parsed) {
+        Ok(params) => params,
+        Err(_) => return HttpWaitPrep::Skip,
     };
-    if method == "getblocktemplate" {
-        return satisfy_gbt_longpoll(ctx, parsed, params).await;
-    }
-    let Ok(wait) = parse_waitfor(method, &params) else {
+    let Some(wait_method) = WaitForMethod::from_name(method) else {
+        if method == "getblocktemplate" {
+            return satisfy_gbt_longpoll(ctx, parsed, params).await;
+        }
+        return HttpWaitPrep::Skip;
+    };
+    let Ok(wait) = parse_waitfor(wait_method, &params) else {
         return HttpWaitPrep::Skip;
     };
     let timeout_ms = wait.timeout_ms();

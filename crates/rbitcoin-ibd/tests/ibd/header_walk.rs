@@ -6523,8 +6523,8 @@ fn serve_headers(
     shared.into_inner().unwrap()
 }
 
-/// Deterministic chains shared by the late-winner scenarios. Building each
-/// chain once keeps their header work out of the per-test fixture path.
+/// Chains shared by the late-winner scenarios. Building each chain once
+/// keeps their header work out of the per-test fixture path.
 struct ChallengerFixture {
     dir: rbitcoin_query::testutil::TempDir,
     gen: BlockHash,
@@ -6806,8 +6806,7 @@ fn assert_a_fork_off_the_walk_drops_its_checkpoints(walk_len: u32, windows: &[us
         }
         let AskTips { mut refill, walk } = header_ask_locator(&st, &hub);
         refill.extend(walk.into_iter().map(|(_, hash)| hash));
-        let winning_hashes = chain_hashes(winning);
-        let reply = core_reply_hashed(winning, &winning_hashes, &refill, 2_000);
+        let reply = core_reply(winning, &refill, 2_000);
         assert_eq!(reply[0].prev_blockhash, winning[2_002].block_hash());
         st.ordered.clear();
     }
