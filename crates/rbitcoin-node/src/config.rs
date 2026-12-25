@@ -27,8 +27,9 @@ pub enum P2pListen {
     Socket(SocketAddr),
 }
 
-/// Parse Core BTC/kvB (`0.00000001`) to sat/kvB. Negatives and junk fail.
+/// Parse Core BTC/kvB (`0.00000001`) to sat/kvB. Negatives, >8 decimals, and junk fail.
 pub fn parse_btc_to_sat(s: &str) -> Result<u64, &'static str> {
+    const MAX_MONEY_SAT: u64 = 21_000_000 * 100_000_000;
     let s = s.trim();
     if s.is_empty() {
         return Err("empty");
@@ -43,24 +44,30 @@ pub fn parse_btc_to_sat(s: &str) -> Result<u64, &'static str> {
     if whole_s.is_empty() && frac_s.is_empty() {
         return Err("invalid");
     }
+    if frac_s.len() > 8
+        || !whole_s.bytes().all(|b| b.is_ascii_digit())
+        || !frac_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("invalid");
+    }
     let whole: u64 = if whole_s.is_empty() {
         0
     } else {
         whole_s.parse().map_err(|_| "invalid")?
     };
-    let mut frac = frac_s.to_string();
-    // One digit at a time. An empty pop ends the walk, so a short fraction
-    // cannot spin, and `>` keeps the eighth digit.
-    while frac.len() > 8 && frac.pop().is_some() {}
-    while frac.len() < 8 {
-        frac.push('0');
+    let mut frac_n: u64 = 0;
+    for b in frac_s.bytes() {
+        frac_n = frac_n * 10 + u64::from(b - b'0');
     }
-    let frac_n: u64 = if frac.is_empty() {
-        0
-    } else {
-        frac.parse().map_err(|_| "invalid")?
-    };
-    Ok(whole.saturating_mul(100_000_000).saturating_add(frac_n))
+    frac_n *= 10_u64.pow((8 - frac_s.len()) as u32);
+    let sat = whole
+        .checked_mul(100_000_000)
+        .and_then(|w| w.checked_add(frac_n))
+        .ok_or("invalid")?;
+    if sat > MAX_MONEY_SAT {
+        return Err("invalid");
+    }
+    Ok(sat)
 }
 
 /// Process datadir (Class A store, rpc.token / rpc.sock, debug.log, mempool).
@@ -890,6 +897,24 @@ impl NodeConfig {
         t
     }
 
+    pub(crate) fn ensure_whitebind_listener(
+        &mut self,
+        addr: SocketAddr,
+        is_v1: bool,
+    ) -> Result<(), NodeError> {
+        let listening = self.listen.p2p == P2pListen::Socket(addr)
+            || self.listen.p2p_extra.contains(&addr)
+            || self.listen.onion_bind == Some(addr);
+        if !listening {
+            if is_v1 {
+                self.listen.p2p_extra.push(addr);
+            } else {
+                self.push_p2p_listen(addr)?;
+            }
+        }
+        Ok(())
+    }
+
     #[doc(hidden)]
     pub fn push_p2p_listen(&mut self, addr: SocketAddr) -> Result<(), NodeError> {
         if self.listen.p2p == P2pListen::Socket(addr)
@@ -906,7 +931,7 @@ impl NodeConfig {
         Ok(())
     }
 
-    fn set_onion_bind(&mut self, addr: SocketAddr) -> Result<(), NodeError> {
+    pub(crate) fn set_onion_bind(&mut self, addr: SocketAddr) -> Result<(), NodeError> {
         if addr.ip().to_canonical().is_unspecified() || addr.port() == 0 {
             return Err(NodeError::Config(
                 "--listen ADDR:PORT=onion requires a specific IP and a nonzero port".into(),
@@ -1042,15 +1067,16 @@ impl NodeConfig {
         self.validate_only_net()?;
         self.validate_trust_peer()?;
         self.validate_hidden_inbound()?;
-        self.validate_v1_bind()?;
+        self.validate_whitebinds()?;
         self.validate_fixed_tor_bind()?;
         self.validate_wallet_overlays()?;
         self.validate_rpc_cookie()
     }
 
-    /// Keep the wallet's v1 listener separate from node and API listeners
-    /// that can receive traffic from overlay forwarders.
-    fn validate_v1_bind(&self) -> Result<(), NodeError> {
+    /// Require every `--net-permission-bind` grant to keep its listener, and
+    /// keep wallet v1 listeners separate from node and API listeners that can
+    /// receive traffic from overlay forwarders.
+    fn validate_whitebinds(&self) -> Result<(), NodeError> {
         let forwarded = [
             ("--listen", self.listen.p2p_bind_addr(self.network)),
             ("--listen=onion", self.listen.onion_bind),
@@ -1065,6 +1091,15 @@ impl NodeConfig {
         ];
         for g in &self.net_perms.whitebind {
             if !g.flags.has(rbitcoin_net::NetPermissionFlags::V1) {
+                let listening = self.listen.p2p == P2pListen::Socket(g.addr)
+                    || self.listen.p2p_extra.contains(&g.addr)
+                    || self.listen.onion_bind == Some(g.addr);
+                if !listening {
+                    return Err(NodeError::Config(format!(
+                        "--net-permission-bind {} has no listener: a later --listen=0 or --no-listen replaced it",
+                        g.addr
+                    )));
+                }
                 continue;
             }
             let port = g.addr.port();
@@ -1078,7 +1113,7 @@ impl NodeConfig {
             }
             if !self.listen.p2p_extra.contains(&g.addr) {
                 return Err(NodeError::Config(format!(
-                    "--net-permission-bind v1@{} has no listener: a later --listen or --listen=0 replaced it",
+                    "--net-permission-bind v1@{} has no listener: a later --listen=0 or --no-listen replaced it",
                     g.addr
                 )));
             }
@@ -2082,16 +2117,10 @@ impl NodeConfig {
             "net_permission_bind" => {
                 if !val.is_empty() {
                     let g = rbitcoin_net::parse_whitebind(val).map_err(NodeError::Init)?;
-                    let listening = self.listen.p2p == P2pListen::Socket(g.addr)
-                        || self.listen.p2p_extra.contains(&g.addr)
-                        || self.listen.onion_bind == Some(g.addr);
-                    if !listening {
-                        if g.flags.has(rbitcoin_net::NetPermissionFlags::V1) {
-                            self.listen.p2p_extra.push(g.addr);
-                        } else {
-                            self.push_p2p_listen(g.addr)?;
-                        }
-                    }
+                    self.ensure_whitebind_listener(
+                        g.addr,
+                        g.flags.has(rbitcoin_net::NetPermissionFlags::V1),
+                    )?;
                     self.net_perms.whitebind.push(g);
                 }
             }

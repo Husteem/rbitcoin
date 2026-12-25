@@ -159,7 +159,7 @@ impl NodeStatus {
             headers: 0,
             tip_age_secs: None,
             max_tip_age_secs: 0,
-            sh_lag: None,
+            sh: ShStatus::Off,
             electrum_listen: self.electrum_listen.load(Ordering::Acquire),
         };
         if phase != Phase::Following {
@@ -173,10 +173,25 @@ impl NodeStatus {
                 .tip_header()
                 .map(|h| chain.clock.now_secs().saturating_sub(u64::from(h.time)));
             snap.max_tip_age_secs = chain.max_tip_age_secs();
-            snap.sh_lag = self.sh_index.then(|| chain.query.sh_lag_heights());
+            snap.sh = if !self.sh_index {
+                ShStatus::Off
+            } else if chain.query.sh_degraded() {
+                ShStatus::Degraded
+            } else {
+                ShStatus::Lag(chain.query.sh_lag_heights())
+            };
         }
         snap
     }
+}
+
+/// Scripthash index readiness input for `/readyz`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ShStatus {
+    Off,
+    Degraded,
+    Lag(u32),
 }
 
 /// The inputs of one `/readyz` answer.
@@ -192,8 +207,8 @@ pub struct ReadySnapshot {
     /// off after the first exit — this one keeps reporting a stale tip.
     pub tip_age_secs: Option<u64>,
     pub max_tip_age_secs: u64,
-    /// `None` without `--sh-index`.
-    pub sh_lag: Option<u32>,
+    /// Scripthash index state (`Off` without `--sh-index`).
+    pub sh: ShStatus,
     /// Electrum accept task: off, up, or down.
     pub electrum_listen: u8,
 }
@@ -219,11 +234,12 @@ pub fn readiness(s: &ReadySnapshot) -> Result<(), String> {
     if behind > READY_LAG_BLOCKS {
         return Err(format!("tip {behind} blocks behind headers"));
     }
-    match s.sh_lag {
-        Some(lag) if lag > READY_LAG_BLOCKS => {
+    match s.sh {
+        ShStatus::Degraded => Err("scripthash index degraded".into()),
+        ShStatus::Lag(lag) if lag > READY_LAG_BLOCKS => {
             Err(format!("scripthash index {lag} blocks behind tip"))
         }
-        _ => Ok(()),
+        ShStatus::Off | ShStatus::Lag(_) => Ok(()),
     }
 }
 

@@ -909,10 +909,24 @@ fn tip_follow_wake_stale_reorg_and_blockmintxfee() {
         ("0", Ok(0)),
         ("0.025", Ok(2_500_000)),
         ("0.00000005", Ok(5)),
+        ("1.", Ok(100_000_000)),
+        (".5", Ok(50_000_000)),
+        ("0.00001000", Ok(1_000)),
+        ("21000000", Ok(2_100_000_000_000_000)),
         ("-0.0001", Err("must be non-negative")),
         ("nope", Err("invalid")),
-        ("0.123456789", Ok(12_345_678)),
+        ("0.123456789", Err("invalid")),
         ("0.12345678", Ok(12_345_678)),
+        ("0.00001000abc", Err("invalid")),
+        ("0.000000009", Err("invalid")),
+        ("0.000000000", Err("invalid")),
+        ("0.1.2", Err("invalid")),
+        ("+1", Err("invalid")),
+        ("0.+1", Err("invalid")),
+        (".", Err("invalid")),
+        ("", Err("empty")),
+        ("21000000.00000001", Err("invalid")),
+        ("99999999999999999999", Err("invalid")),
     ] {
         assert_eq!(parse_btc_to_sat(raw), want, "{raw}");
     }
@@ -4177,6 +4191,122 @@ async fn sigterm_ends_deferred_wallet_i2p_forward() {
     assert!(
         status.success(),
         "SIGTERM during deferred wallet I2P forward must exit cleanly: {status}"
+    );
+}
+
+/// A `--startup-notify` command that stays alive must not block entering
+/// `Phase::Following`, answering `/readyz` with 200, or handling RPC `stop`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_notify_does_not_block_readyz_or_rpc_stop() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    struct ReleaseGuard {
+        started: PathBuf,
+        release: PathBuf,
+        done: PathBuf,
+    }
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.release, b"go\n");
+            if self.started.exists() {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !self.done.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    let dir = scratch("startup-notify-detach");
+    plant_regtest_genesis(dir.path());
+    let started = dir.path().join("notify.started");
+    let release = dir.path().join("notify.release");
+    let done = dir.path().join("notify.done");
+    let _guard = ReleaseGuard {
+        started: started.clone(),
+        release: release.clone(),
+        done: done.clone(),
+    };
+
+    let mut cfg = tiny_regtest(dir.path());
+    cfg.listen.p2p = rbitcoin_node::config::P2pListen::Socket("127.0.0.1:0".parse().unwrap());
+    cfg.listen.use_seeds = false;
+    cfg.listen.health = Some("127.0.0.1:0".parse().unwrap());
+    cfg.rpc.listen = Some("127.0.0.1:0".parse().unwrap());
+    cfg.minimum_chain_work = Some([0u8; 32]);
+    cfg.max_tip_age_secs = Some(i64::MAX as u64);
+    cfg.startup_notify = Some(format!(
+        "touch '{}'; n=0; while [ -d '{}' ] && [ ! -f '{}' ] && [ $n -lt 400 ]; do sleep 0.05; n=$((n+1)); done; touch '{}'",
+        started.display(),
+        dir.path().display(),
+        release.display(),
+        done.display()
+    ));
+
+    let task = tokio::spawn(run_p2p(cfg));
+    let health = wait_published_listener(dir.path(), "health", Duration::from_secs(15)).await;
+    let rpc = wait_published_listener(dir.path(), "rpc", Duration::from_secs(15)).await;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !started.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "startup-notify never started within 15s"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !release.exists(),
+        "release marker must stay absent while probing"
+    );
+
+    let ready_deadline = Instant::now() + Duration::from_secs(3);
+    let mut ready_resp = String::new();
+    let ready_ok = loop {
+        let resp = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut s = TcpStream::connect(health).await.unwrap();
+            s.write_all(b"GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut raw = Vec::new();
+            s.read_to_end(&mut raw).await.unwrap();
+            String::from_utf8_lossy(&raw).into_owned()
+        })
+        .await
+        .unwrap_or_default();
+        if resp.starts_with("HTTP/1.1 200 OK") && resp.ends_with("\r\n\r\nok\n") {
+            break true;
+        }
+        ready_resp = resp;
+        if Instant::now() >= ready_deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(
+        ready_ok,
+        "/readyz must return 200 while startup-notify is still running, got: {ready_resp:?}"
+    );
+
+    let token = std::fs::read_to_string(dir.path().join("rpc.token"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let stop_resp = rpc_post(rpc, &token, r#"{"id":1,"method":"stop","params":[]}"#).await;
+    assert!(
+        stop_resp["error"].is_null() && stop_resp["result"].is_string(),
+        "stop RPC failed: {stop_resp}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("RPC stop must complete while startup-notify is still running")
+        .expect("run_p2p join")
+        .expect("run_p2p exit ok");
+    assert!(!release.exists(), "node exited before release was written");
+    assert!(
+        !done.exists(),
+        "startup-notify hook must still be blocked when run_p2p exits"
     );
 }
 

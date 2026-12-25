@@ -1131,6 +1131,13 @@ fn net_permission_bind_listener_reuse_and_v1_requirements() {
     assert!(err.contains("has no listener"), "{err}");
 
     let mut c = NodeConfig::default().with_network(Network::Regtest);
+    c.apply_kv("net-permission-bind", "noban@127.0.0.1:18445")
+        .unwrap();
+    c.apply_kv("listen", "0").unwrap();
+    let err = c.validate().unwrap_err().to_string();
+    assert!(err.contains("has no listener"), "{err}");
+
+    let mut c = NodeConfig::default().with_network(Network::Regtest);
     c.apply_kv("net-permission-bind", "v1,noban@127.0.0.1:18445")
         .unwrap();
     c.apply_kv("max-inbound", "0").unwrap();

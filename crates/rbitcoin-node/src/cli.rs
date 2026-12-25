@@ -143,15 +143,27 @@ pub fn apply_operator_kvs(
     kvs: Vec<(String, String)>,
 ) -> Result<(), ExitCode> {
     let mut saw_listen = false;
+    let mut restore_whitebinds_up_to: Option<usize> = None;
+    let mut saved_onion_bind: Option<std::net::SocketAddr> = None;
     let mut saw_connect = false;
     let mut saw_seednode = false;
     let file_external_count = config.listen.external_endpoints.len();
     for (key, val) in kvs {
-        if matches!(key.as_str(), "listen" | "no_listen") && !saw_listen {
+        let is_listen_off_flag = (key == "listen" && crate::config::is_listen_off(&val))
+            || (key == "no_listen" && crate::config::parse_conf_bool(&val).unwrap_or(false));
+        let resets_listen = key == "listen"
+            || (key == "no_listen" && crate::config::parse_conf_bool(&val).unwrap_or(false));
+        if resets_listen && !saw_listen {
+            saved_onion_bind = config.listen.onion_bind;
             config
                 .listen
                 .reset_p2p_listeners(crate::config::P2pListen::Auto);
             saw_listen = true;
+            restore_whitebinds_up_to = Some(config.net_perms.whitebind.len());
+        }
+        if is_listen_off_flag {
+            restore_whitebinds_up_to = None;
+            saved_onion_bind = None;
         }
         if key == "connect" && !saw_connect {
             config.listen.connect.clear();
@@ -178,6 +190,23 @@ pub fn apply_operator_kvs(
                 return Err(ExitCode::from(2));
             }
             Err(e) => return Err(cli_apply_err(e)),
+        }
+    }
+    if let Some(n) = restore_whitebinds_up_to {
+        let to_restore: Vec<(std::net::SocketAddr, bool)> = config.net_perms.whitebind[..n]
+            .iter()
+            .map(|g| (g.addr, g.flags.has(rbitcoin_net::NetPermissionFlags::V1)))
+            .collect();
+        for (addr, is_v1) in to_restore {
+            if saved_onion_bind == Some(addr) {
+                if config.listen.onion_bind != Some(addr) {
+                    if let Err(e) = config.set_onion_bind(addr) {
+                        return Err(cli_apply_err(e));
+                    }
+                }
+            } else if let Err(e) = config.ensure_whitebind_listener(addr, is_v1) {
+                return Err(cli_apply_err(e));
+            }
         }
     }
     merge_external_endpoints(&mut config.listen.external_endpoints, file_external_count);

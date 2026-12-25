@@ -20,7 +20,7 @@ fn following() -> ReadySnapshot {
         headers: 100,
         tip_age_secs: Some(0),
         max_tip_age_secs: 24 * 60 * 60,
-        sh_lag: None,
+        sh: ShStatus::Off,
         electrum_listen: rbitcoin_electrum::LISTEN_OFF,
     }
 }
@@ -55,22 +55,33 @@ fn readiness_reports_the_first_failing_gate() {
         },
         Err("initial block download".into()),
     ));
-    let behind = |n: u32, sh_lag: Option<u32>| ReadySnapshot {
+    let behind = |n: u32, sh: ShStatus| ReadySnapshot {
         headers: 100 + n,
-        sh_lag,
+        sh,
         ..following()
     };
-    cases.push((behind(READY_LAG_BLOCKS, None), Ok(())));
+    cases.push((behind(READY_LAG_BLOCKS, ShStatus::Off), Ok(())));
     cases.push((
-        behind(READY_LAG_BLOCKS + 1, Some(0)),
+        behind(READY_LAG_BLOCKS + 1, ShStatus::Lag(0)),
         Err(format!(
             "tip {} blocks behind headers",
             READY_LAG_BLOCKS + 1
         )),
     ));
-    cases.push((behind(0, Some(READY_LAG_BLOCKS)), Ok(())));
     cases.push((
-        behind(0, Some(READY_LAG_BLOCKS + 1)),
+        behind(READY_LAG_BLOCKS + 1, ShStatus::Degraded),
+        Err(format!(
+            "tip {} blocks behind headers",
+            READY_LAG_BLOCKS + 1
+        )),
+    ));
+    cases.push((
+        behind(0, ShStatus::Degraded),
+        Err("scripthash index degraded".into()),
+    ));
+    cases.push((behind(0, ShStatus::Lag(READY_LAG_BLOCKS)), Ok(())));
+    cases.push((
+        behind(0, ShStatus::Lag(READY_LAG_BLOCKS + 1)),
         Err(format!(
             "scripthash index {} blocks behind tip",
             READY_LAG_BLOCKS + 1
@@ -446,6 +457,79 @@ async fn listener_cap_readyz_reports_electrum_down() {
     drop(health);
     drop(electrum);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `/readyz` and `rbitcoin_ready` flip to 503 / 0 as soon as a `--sh-index`
+/// node's scripthash index degrades, even at lag 0. Nodes without `--sh-index`
+/// remain 200.
+#[tokio::test(flavor = "multi_thread")]
+async fn readyz_reports_degraded_scripthash_index() {
+    let (dir, hub) = tokio::task::spawn_blocking(|| {
+        let _blocking = rbitcoin_net::reactor::BlockingRegion::enter();
+        let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("health-sh-degraded");
+        hub.ensure_genesis().unwrap();
+        (dir, hub)
+    })
+    .await
+    .unwrap();
+    let hub = Arc::new(hub);
+    hub.set_minimum_chain_work(Some([0u8; 32]));
+    hub.clock
+        .set_mock(i64::from(hub.tip_header().unwrap().time));
+    let status = NodeStatus::new(Network::Regtest, true);
+    status.chain.set(Arc::clone(&hub)).ok().unwrap();
+    status.enter(Phase::Following);
+    let mut health = run_health("127.0.0.1:0".parse().unwrap(), Arc::clone(&status), true)
+        .await
+        .expect("health listen");
+
+    let ready = get_soon(health.local_addr, "/readyz").await;
+    assert_eq!(ready, "HTTP/1.1 200 OK|ok\n");
+    let metrics = get_soon(health.local_addr, "/metrics").await;
+    assert!(metrics.contains("rbitcoin_ready 1\n"), "{metrics}");
+
+    hub.query.mark_sh_degraded("test fault");
+    assert!(hub.query.sh_lag_heights() <= READY_LAG_BLOCKS);
+    let degraded = get_soon(health.local_addr, "/readyz").await;
+    assert_eq!(
+        degraded,
+        "HTTP/1.1 503 Service Unavailable|not ready: scripthash index degraded\n"
+    );
+    let metrics = get_soon(health.local_addr, "/metrics").await;
+    assert!(metrics.contains("rbitcoin_ready 0\n"), "{metrics}");
+
+    let status_off = NodeStatus::new(Network::Regtest, false);
+    status_off.chain.set(Arc::clone(&hub)).ok().unwrap();
+    status_off.enter(Phase::Following);
+    let mut health_off = run_health(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&status_off),
+        false,
+    )
+    .await
+    .expect("health listen");
+    assert_eq!(
+        get_soon(health_off.local_addr, "/readyz").await,
+        "HTTP/1.1 200 OK|ok\n"
+    );
+
+    health.task.abort();
+    let _ = (&mut health.task).await;
+    drop(health);
+    health_off.task.abort();
+    let _ = (&mut health_off.task).await;
+    drop(health_off);
+    drop(status);
+    drop(status_off);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while Arc::strong_count(&hub) > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("health tasks release chain hub");
+    drop(hub);
+    drop(dir);
 }
 
 async fn tcp_still_open(sock: &mut TcpStream) -> bool {

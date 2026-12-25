@@ -161,6 +161,130 @@ fn blocking_pool_and_cli_listener_external_ip_overrides() {
         ]
         .map(|endpoint| endpoint.parse().unwrap())
     );
+
+    use rbitcoin_node::config::P2pListen;
+    let p2p: std::net::SocketAddr = "127.0.0.1:18444".parse().unwrap();
+    let extra: std::net::SocketAddr = "127.0.0.1:18445".parse().unwrap();
+    let v1_extra: std::net::SocketAddr = "127.0.0.1:18446".parse().unwrap();
+
+    for (argv, want_p2p, want_extra) in [
+        (
+            &[
+                "--network=regtest",
+                "--net-permission-bind",
+                "noban@127.0.0.1:18445",
+                "--listen",
+                "127.0.0.1:18444",
+            ][..],
+            P2pListen::Socket(p2p),
+            &[extra][..],
+        ),
+        (
+            &[
+                "--network=regtest",
+                "--net-permission-bind",
+                "v1,noban@127.0.0.1:18445",
+                "--listen",
+                "127.0.0.1:18444",
+            ][..],
+            P2pListen::Socket(p2p),
+            &[extra][..],
+        ),
+        (
+            &[
+                "--network=regtest",
+                "--net-permission-bind",
+                "noban@127.0.0.1:18444",
+                "--listen",
+                "127.0.0.1:18444",
+            ][..],
+            P2pListen::Socket(p2p),
+            &[][..],
+        ),
+        (
+            &[
+                "--network=regtest",
+                "--net-permission-bind",
+                "noban@127.0.0.1:18445",
+                "--no-listen=0",
+            ][..],
+            P2pListen::Socket(extra),
+            &[][..],
+        ),
+    ] {
+        let cfg = ready(argv);
+        assert_eq!(cfg.listen.p2p, want_p2p, "{argv:?}");
+        assert_eq!(cfg.listen.p2p_extra.as_slice(), want_extra, "{argv:?}");
+        assert_eq!(cfg.net_perms.whitebind.len(), 1, "{argv:?}");
+        assert!(cfg.validate().is_ok(), "{argv:?}: {:?}", cfg.validate());
+    }
+
+    let cfg = ready(&[
+        "--network=regtest",
+        "--net-permission-bind",
+        "noban@127.0.0.1:18444",
+        "--listen",
+        "127.0.0.1:18444=onion",
+    ]);
+    assert_eq!(cfg.listen.onion_bind, Some(p2p));
+    assert!(cfg.listen.p2p_bind_addr(cfg.network).is_none() && cfg.listen.p2p_extra.is_empty());
+    assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+
+    let cfg = ready_conf(
+        dir.path(),
+        "wb.conf",
+        "network=regtest\nlisten=127.0.0.1:18333\nnet_permission_bind=noban@127.0.0.1:18445\nnet_permission_bind=v1,noban@127.0.0.1:18446\n",
+        &["--listen", "127.0.0.1:18444"],
+    );
+    assert_eq!(cfg.listen.p2p, P2pListen::Socket(p2p));
+    assert_eq!(cfg.listen.p2p_extra, [extra, v1_extra]);
+    assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+
+    for off in ["--no-listen", "--listen=0"] {
+        let cfg = ready(&[
+            "--network=regtest",
+            "--net-permission-bind",
+            "noban@127.0.0.1:18445",
+            off,
+        ]);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("has no listener"), "{off}: {err}");
+    }
+
+    let onion_wb_conf = dir.path().join("onion_wb.conf");
+    std::fs::write(
+        &onion_wb_conf,
+        "network=regtest\nlisten=127.0.0.1:18445=onion\nnet_permission_bind=addr@127.0.0.1:18445\n",
+    )
+    .unwrap();
+    let cfg = ready_config([
+        "rbitcoin-node",
+        "--conf",
+        onion_wb_conf.to_str().unwrap(),
+        "--listen=127.0.0.1:18444",
+    ]);
+    assert_eq!(cfg.listen.onion_bind, Some(extra));
+    assert_eq!(cfg.listen.p2p, P2pListen::Socket(p2p));
+    assert!(cfg.listen.p2p_extra.is_empty());
+    assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+
+    for (arg, want_exit) in [
+        ("--listen=127.0.0.1:18446=onion", ExitCode::from(2)),
+        ("--listen=127.0.0.1:18445", ExitCode::from(1)),
+    ] {
+        match operator_config_from_args(
+            [
+                "rbitcoin-node",
+                "--conf",
+                onion_wb_conf.to_str().unwrap(),
+                arg,
+            ],
+            &NodeEnv::default(),
+        ) {
+            Err(code) => assert_exit(code, want_exit),
+            Ok(other) => panic!("{arg} assembled: {other:?}"),
+        }
+    }
 }
 
 /// What argv and the conf file assemble before `run_node`. The smoke
@@ -484,6 +608,10 @@ fn operator_conf_and_argv() {
     assert!(cfg.listen.max_inbound_explicit);
     assert_eq!(cfg.listen.seednodes, vec!["127.0.0.1:8333".to_string()]);
     assert_eq!(cfg.mempool.min_relay_fee_btc.as_deref(), Some("0.00001000"));
+    assert_cli_exit2(&["--min-relay-tx-fee", "0.00001000abc"]);
+    assert_cli_exit2(&["--min-relay-tx-fee", "0.000000009"]);
+    assert_cli_exit2(&["--block-min-tx-fee", "0.00001000abc"]);
+    assert_cli_exit2(&["--block-min-tx-fee", "0.000000009"]);
     assert_eq!(cfg.rpc.listen, Some("127.0.0.1:18443".parse().unwrap()));
     assert_eq!(cfg.listen.electrum.unwrap().port(), 50001);
     assert_eq!(cfg.listen.health, Some("127.0.0.1:9332".parse().unwrap()));
