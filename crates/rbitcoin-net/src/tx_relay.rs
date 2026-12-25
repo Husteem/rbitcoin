@@ -977,6 +977,10 @@ pub fn is_hard_recent_reject(e: &AcceptError) -> bool {
             | AcceptError::RbfInsufficient
             | AcceptError::RbfInsufficientSibling
             | AcceptError::ClusterTooLarge { .. }
+            // Another witness of it is pooled, so the tx is known, not bad.
+            // Without a witness the wtxid is the txid, and a child that comes
+            // after the pooled one left would be refused for it.
+            | AcceptError::Policy("txn-same-nonwitness-data-in-mempool")
     )
 }
 
@@ -5053,12 +5057,6 @@ impl MempoolHub {
             (live_err, need_erase, Self::fee_floor_policy_err(&g))
         };
         if let Some(err) = live_err {
-            if matches!(
-                err,
-                AcceptError::Policy("txn-same-nonwitness-data-in-mempool")
-            ) {
-                self.note_recent_reject(pwtxid);
-            }
             if need_erase {
                 self.lock_write().erase_pooled_orphans(&pid, peer);
             }
@@ -5079,7 +5077,6 @@ impl MempoolHub {
         parent: &Transaction,
         child: &Transaction,
         utxo: &impl rbitcoin_mempool::UtxoProvider,
-        origin: TxOrigin,
         key: Wtxid,
     ) -> PairFloorStep {
         if self.is_recent_reject(&parent.compute_wtxid()) || self.is_reconsiderable_reject(&key) {
@@ -5097,7 +5094,7 @@ impl MempoolHub {
             rbitcoin_mempool::PackageFloorCheck::Clears
             | rbitcoin_mempool::PackageFloorCheck::NegativeFee => PairFloorStep::Ready { floor },
             rbitcoin_mempool::PackageFloorCheck::BelowFloor => {
-                self.record_failed_pair_fee(key, child, origin.peer());
+                self.record_failed_pair_fee(key);
                 PairFloorStep::StopParentErr
             }
             rbitcoin_mempool::PackageFloorCheck::MissingPrevout(missing) => {
@@ -5125,7 +5122,6 @@ impl MempoolHub {
         parent: &Transaction,
         child: &Transaction,
         key: Wtxid,
-        origin: TxOrigin,
         err: &AcceptError,
     ) -> bool {
         rbitcoin_log::debug!(
@@ -5138,7 +5134,7 @@ impl MempoolHub {
             return false;
         }
         if !is_hard_recent_reject(err) {
-            self.record_failed_pair_fee(key, child, origin.peer());
+            self.record_failed_pair_fee(key);
             false
         } else {
             self.record_failed_pair_child(key, child);
@@ -5146,31 +5142,11 @@ impl MempoolHub {
         }
     }
 
-    /// Package-level fee/trim failure: cache `key` and drop only `peer`'s
-    /// announcement of `child`. Only record `child`'s wtxid as reconsiderable
-    /// when no other announcer still keeps `child` parked (and `child` is not
-    /// already in the graph), so an attacker pairing a stuffed-witness parent
-    /// cannot censor another peer's honest orphan child.
-    fn record_failed_pair_fee(&self, key: Wtxid, child: &Transaction, peer: Option<u64>) {
+    /// Package-level fee/trim failure, as Core: only this pair is cached. The
+    /// child stays parked for every announcer, and can still enter with
+    /// another witness of the parent.
+    fn record_failed_pair_fee(&self, key: Wtxid) {
         self.note_reconsiderable_reject(key);
-        let wtxid = child.compute_wtxid();
-        let mark_reconsiderable = {
-            let mut g = self.lock_write();
-            let dropped = match peer {
-                Some(p) => {
-                    g.orphanage.remove_announcer(&wtxid, p);
-                    !g.orphanage.contains_wtxid(&wtxid)
-                }
-                None => {
-                    g.orphanage.remove_wtxid(&wtxid);
-                    true
-                }
-            };
-            dropped && !g.graph.contains(&child.compute_txid())
-        };
-        if mark_reconsiderable && !self.is_recent_reject(&wtxid) {
-            self.note_reconsiderable_reject(wtxid);
-        }
     }
 
     fn record_failed_pair_child(&self, key: Wtxid, child: &Transaction) {
@@ -5480,8 +5456,8 @@ impl MempoolHub {
     }
 
     /// Pair-child counterpart of [`Self::note_if_accept_failure`]: keeps hard
-    /// rejects and `extra_compact` side effects while deferring reconsiderable
-    /// fee-reject recording to `record_failed_pair_fee`'s last-announcer gate.
+    /// rejects and `extra_compact` side effects. A fee failure is the pair's,
+    /// not the child's, and `record_failed_pair_fee` records it.
     #[doc(hidden)]
     pub fn note_if_pair_child_failure(
         &self,
@@ -6348,7 +6324,7 @@ impl MempoolHub {
             let child_c = child.clone();
             let check = crate::reactor::off_pool_budgeted(move || {
                 let utxo = hub.utxo_provider();
-                hub.check_pair_floor(&parent_c, &child_c, &utxo, origin, key)
+                hub.check_pair_floor(&parent_c, &child_c, &utxo, key)
             })
             .await;
             let floor = match check {
@@ -6393,7 +6369,7 @@ impl MempoolHub {
                     let skipped_c = skipped.clone();
                     let next_candidate = crate::reactor::off_pool(move || {
                         let retry_next =
-                            hub.finish_pair_child_failure(&parent_c, &child_f, key, origin, &err);
+                            hub.finish_pair_child_failure(&parent_c, &child_f, key, &err);
                         if retry_next && attempt + 1 < MAX_1P1C_CANDIDATES_PER_PARENT {
                             hub.waiting_spender_for(&parent_c, peer, &skipped_c)
                         } else {
