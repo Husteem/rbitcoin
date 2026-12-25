@@ -4587,7 +4587,7 @@ fn testmempoolaccept_admitting_nothing_leaves_the_store_alone() {
     let (ctx, _dir, _hub) = mature_ctx();
     let spk = || op_true_script();
     let (parent_hex, parent) = zero_fee_parent(&ctx);
-    let bad_hex = script_failing_child(&parent, 50_000);
+    let (bad_hex, bad) = script_failing_child(&parent, 50_000);
     let (unrelated_hex, unrelated) = spend_generated_coinbase(&ctx, 2, 50_0000_0000 - 1_000, spk());
     let v4 = |height: u32| {
         let (_, mut tx) = spend_generated_coinbase(&ctx, height, 50_0000_0000 - 1_000, spk());
@@ -4596,10 +4596,11 @@ fn testmempoolaccept_admitting_nothing_leaves_the_store_alone() {
     };
     let dry_run = vec![json!([v4(3), v4(4)])];
     let ctx = Arc::new(ctx);
-    let sent = sendraw_while_tentative(
+    let sent = sendraw_while_staging(
         &ctx,
         "submitpackage",
         vec![json!([parent_hex, bad_hex])],
+        bad.compute_txid(),
         parent.compute_txid(),
         unrelated_hex,
     );
@@ -4615,8 +4616,8 @@ fn testmempoolaccept_admitting_nothing_leaves_the_store_alone() {
     let left = stats();
     assert_eq!(
         left,
-        (1, 1),
-        "the failed package left its parent's slot dead"
+        (1, 0),
+        "the failed package never touched the slot table"
     );
     let rows = dispatch(&ctx, "testmempoolaccept", dry_run).unwrap();
     assert_eq!(rows[0]["reject-reason"], "version", "{rows}");
@@ -7888,26 +7889,33 @@ fn unbroadcast_note_survives_request_drop_and_respects_getdata() {
     }
 }
 
-/// Runs `method` until it parks right after committing `held`, a member it
-/// may still take back. Sends `send_hex` over `sendrawtransaction` in that
-/// window, then lets `method` finish. Returns the broadcast's answer.
-fn sendraw_while_tentative(
+/// Runs `method` until `hook_txid` is about to run scripts (after `uncommitted`
+/// is staged but not yet committed). Sends `send_hex` over `sendrawtransaction`
+/// in that window, verifying the uncommitted parent is never exposed.
+fn sendraw_while_staging(
     ctx: &Arc<RpcContext>,
     method: &'static str,
     params: Vec<Value>,
-    held: Txid,
+    hook_txid: Txid,
+    uncommitted: Txid,
     send_hex: String,
 ) -> Result<Value, Value> {
     let mp = Arc::clone(&ctx.mempool);
     // As on a runner with one API script lane permit (macOS CI): the parked
-    // call takes that one. One more lets the broadcast reach the tentative
+    // call takes that one. One more lets the broadcast run in the staging
     // window instead of waiting on the lane, as these journeys need.
     let lane = mp.api_script_lane();
     let spare = lane.available_permits().saturating_sub(1) as u32;
     let _held = (spare > 0).then(|| lane.clone().try_acquire_many_owned(spare).unwrap());
     lane.add_permits(1);
-    mp.pause_after_tentative_commit
-        .store(true, Ordering::Release);
+    let (ran_tx, ran_rx) = std::sync::mpsc::channel();
+    let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+    mp.set_before_scripts(hook_txid, move || {
+        let _ = ran_tx.send(());
+        tokio::task::block_in_place(|| {
+            let _ = rel_rx.recv();
+        });
+    });
     let ctx = Arc::clone(ctx);
     request_task_runtime().block_on(async move {
         let ctx_op = Arc::clone(&ctx);
@@ -7915,35 +7923,22 @@ fn sendraw_while_tentative(
             dispatch_tip_connect(&ctx_op, method, RpcParams::positional(params)).await
         });
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !mp.contains(&held) || !mp.tentative_commit_parked.load(Ordering::Acquire) {
+        while ran_rx.try_recv().is_err() {
             assert!(
                 Instant::now() < deadline,
-                "{method} did not park after committing the member"
+                "{method} did not reach staging hook"
             );
             tokio::task::yield_now().await;
         }
-        let send = tokio::spawn(async move {
-            let params = RpcParams::positional(vec![json!(send_hex)]);
-            sendrawtransaction_async(&ctx, &params).await
-        });
-        while !send.is_finished() && mp.tentative_waiters() == 0 {
-            assert!(
-                Instant::now() < deadline,
-                "sendrawtransaction neither answered nor waited"
-            );
-            tokio::task::yield_now().await;
-        }
-        mp.pause_after_tentative_commit
-            .store(false, Ordering::Release);
-        while !op.is_finished() || !send.is_finished() {
-            assert!(
-                Instant::now() < deadline,
-                "{method} or sendrawtransaction did not finish after the release"
-            );
-            tokio::task::yield_now().await;
-        }
-        let _ = op.await.expect("join the parked call");
-        send.await.expect("join sendrawtransaction")
+        assert!(
+            !mp.contains(&uncommitted),
+            "{method} exposed uncommitted {uncommitted}"
+        );
+        let sent =
+            sendrawtransaction_async(&ctx, &RpcParams::positional(vec![json!(send_hex)])).await;
+        let _ = rel_tx.send(());
+        let _ = op.await.expect("join the staged call");
+        sent
     })
 }
 
@@ -7954,11 +7949,14 @@ fn one_equal_script() -> ScriptBuf {
 
 /// A spend of `parent`'s P2WSH [`one_equal_script`] output that fails its
 /// scripts, so only a parent already in the pool lets it get that far.
-fn script_failing_child(parent: &Transaction, fee_sat: u64) -> String {
+fn script_failing_child(parent: &Transaction, fee_sat: u64) -> (String, Transaction) {
     let mut bad = child_of(parent, fee_sat);
     bad.input[0].witness =
         bitcoin::Witness::from_slice(&[vec![0x02], one_equal_script().into_bytes()]);
-    rbitcoin_primitives::hex_encode(bitcoin::consensus::encode::serialize(&bad))
+    (
+        rbitcoin_primitives::hex_encode(bitcoin::consensus::encode::serialize(&bad)),
+        bad,
+    )
 }
 
 /// A 0-fee spend of the height-1 coinbase to a P2WSH [`one_equal_script`].
@@ -7967,56 +7965,56 @@ fn zero_fee_parent(ctx: &RpcContext) -> (String, Transaction) {
     mature_coinbase_spend(ctx, 50_0000_0000, spk)
 }
 
-/// `sendrawtransaction` racing with a tentative commit waits until the
-/// package or 1p1c pair finishes: (1) a failed package's 0-fee parent is
-/// rejected with `min relay fee not met`, (2) a local spender of a fee-rejected
-/// parent does not rescue it via `extra_compact` (missing inputs), and (3) a
-/// failed 1p1c pair's parent is rejected.
+/// `sendrawtransaction` racing with a package or 1p1c pair never sees an
+/// uncommitted parent: (1) a failed package's 0-fee parent is rejected with
+/// `min relay fee not met`, (2) a local spender sees missing inputs (-25), and
+/// (3) a failed 1p1c pair's parent is rejected.
 #[test]
 fn sendraw_during_tentative_commit_waits_for_package_or_pair() {
-    // 1. Member of a failed submitpackage sees the pool after rollback.
+    // 1. Member of a failed submitpackage sees the pool with no uncommitted parent.
     {
         let (ctx, _dir, _hub) = mature_ctx();
         let (parent_hex, parent) = zero_fee_parent(&ctx);
-        let bad_hex = script_failing_child(&parent, 50_000);
+        let (bad_hex, bad) = script_failing_child(&parent, 50_000);
         let ctx = Arc::new(ctx);
-        let sent = sendraw_while_tentative(
+        let sent = sendraw_while_staging(
             &ctx,
             "submitpackage",
             vec![json!([parent_hex.clone(), bad_hex])],
+            bad.compute_txid(),
             parent.compute_txid(),
             parent_hex,
         );
-        let err = sent.expect_err("the package took the parent back");
+        let err = sent.expect_err("the package never committed the parent");
         assert_eq!(err["message"], "min relay fee not met", "{err}");
         assert!(!ctx.mempool.contains(&parent.compute_txid()));
     }
 
-    // 2. Spender of a held parent waits; once the failed package rolls the
-    // 0-fee parent back, local sendrawtransaction sees missing inputs (-25).
+    // 2. Spender of a staged parent sees missing inputs (-25).
     {
         let (ctx, _dir, _hub) = mature_ctx();
         let (parent_hex, parent) = zero_fee_parent(&ctx);
-        let bad_hex = script_failing_child(&parent, 50_000);
+        let (bad_hex, bad) = script_failing_child(&parent, 50_000);
         let mut spender = child_of(&parent, 50_000);
         spender.input[0].witness =
             bitcoin::Witness::from_slice(&[vec![0x01], one_equal_script().into_bytes()]);
         let ctx = Arc::new(ctx);
-        let sent = sendraw_while_tentative(
+        let sent = sendraw_while_staging(
             &ctx,
             "submitpackage",
             vec![json!([parent_hex, bad_hex])],
+            bad.compute_txid(),
             parent.compute_txid(),
             serialize_hex(&spender),
         );
-        let err = sent.expect_err("the failed package took the parent back");
+        let err = sent.expect_err("the failed package never committed the parent");
         assert_eq!(err["code"], json!(-25), "{err}");
         assert_eq!(err["message"], "bad-txns-inputs-missingorspent", "{err}");
         assert!(!ctx.mempool.contains(&spender.compute_txid()));
         assert!(!ctx.mempool.contains(&parent.compute_txid()));
     }
 
-    // 3. Parent of a failed peer 1p1c pair sees the pool after rollback.
+    // 3. Parent of a failed peer 1p1c pair is never visible while the child stages.
     {
         let (ctx, _dir, _hub) = mature_ctx();
         ctx.mempool.set_relay_enabled(true);
@@ -8027,11 +8025,16 @@ fn sendraw_during_tentative_commit_waits_for_package_or_pair() {
         let ctx = Arc::new(ctx);
         let ctx_send = Arc::clone(&ctx);
         let mp = Arc::clone(&ctx.mempool);
-        let lane = mp.api_script_lane();
-        let spare = lane.available_permits().saturating_sub(1) as u32;
-        let _held = (spare > 0).then(|| lane.clone().try_acquire_many_owned(spare).unwrap());
-        lane.add_permits(1);
         let pid = parent.compute_txid();
+        let bad_id = bad.compute_txid();
+        let (ran_tx, ran_rx) = std::sync::mpsc::channel();
+        let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+        mp.set_before_scripts(bad_id, move || {
+            let _ = ran_tx.send(());
+            tokio::task::block_in_place(|| {
+                let _ = rel_rx.recv();
+            });
+        });
         let sent = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -8042,8 +8045,6 @@ fn sendraw_during_tentative_commit_waits_for_package_or_pair() {
                     .accept_tx_from_async(bad, rbitcoin_net::TxOrigin::Relay(Some(7)))
                     .await
                     .expect_err("bad child orphans");
-                mp.pause_after_tentative_commit
-                    .store(true, Ordering::Release);
                 let mp_op = Arc::clone(&mp);
                 let parent_op = parent.clone();
                 let op = tokio::spawn(async move {
@@ -8052,46 +8053,32 @@ fn sendraw_during_tentative_commit_waits_for_package_or_pair() {
                         .await
                 });
                 let deadline = Instant::now() + Duration::from_secs(10);
-                while !mp.contains(&pid) || !mp.tentative_commit_parked.load(Ordering::Acquire) {
+                while ran_rx.try_recv().is_err() {
                     assert!(
                         Instant::now() < deadline,
-                        "peer 1p1c did not park after committing the parent"
+                        "peer 1p1c did not reach child scripts"
                     );
                     tokio::task::yield_now().await;
                 }
-                let send = tokio::spawn(async move {
-                    let params = RpcParams::positional(vec![json!(parent_hex)]);
-                    sendrawtransaction_async(&ctx_send, &params).await
-                });
-                while !send.is_finished() && mp.tentative_waiters() == 0 {
-                    assert!(
-                        Instant::now() < deadline,
-                        "sendrawtransaction neither answered nor waited"
-                    );
-                    tokio::task::yield_now().await;
-                }
-                mp.pause_after_tentative_commit
-                    .store(false, Ordering::Release);
-                while !op.is_finished() || !send.is_finished() {
-                    assert!(
-                        Instant::now() < deadline,
-                        "peer 1p1c or sendrawtransaction did not finish after the release"
-                    );
-                    tokio::task::yield_now().await;
-                }
-                let _ = op.await.expect("join the parked 1p1c call");
-                send.await.expect("join sendrawtransaction")
+                assert!(!mp.contains(&pid), "1p1c exposed uncommitted parent");
+                let sent = sendrawtransaction_async(
+                    &ctx_send,
+                    &RpcParams::positional(vec![json!(parent_hex)]),
+                )
+                .await;
+                let _ = rel_tx.send(());
+                let _ = op.await.expect("join the 1p1c call");
+                sent
             });
-        let err = sent.expect_err("the pair took the parent back");
+        let err = sent.expect_err("the pair never committed the parent");
         assert_eq!(err["message"], "min relay fee not met", "{err}");
         assert!(!ctx.mempool.contains(&pid));
     }
 }
 
-/// Core stamps an entry's height under the lock that admits it. A block
-/// that connects after `submitpackage` commits the parent, and before the
-/// package indexes it, does not move the parent's height; in that window
-/// the entry already reports it.
+/// With atomic package commits, a block that connects while the child stages
+/// moves the commit tip for both members: both stamp the height their single
+/// commit write lock saw.
 #[test]
 fn entry_height_is_the_commit_tip_across_a_block() {
     let (ctx, _dir, _hub) = mature_ctx();
@@ -8105,8 +8092,12 @@ fn entry_height_is_the_commit_tip_across_a_block() {
     let admitted_at = rpc_ok0(&ctx, "getblockcount");
     let ctx = Arc::new(ctx);
     let mp = Arc::clone(&ctx.mempool);
-    mp.pause_after_tentative_commit
-        .store(true, Ordering::Release);
+    let (ran_tx, ran_rx) = std::sync::mpsc::channel();
+    let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+    mp.set_before_scripts(child.compute_txid(), move || {
+        let _ = ran_tx.send(());
+        let _ = rel_rx.recv();
+    });
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -8119,28 +8110,30 @@ fn entry_height_is_the_commit_tip_across_a_block() {
                 dispatch_tip_connect(&ctx_op, "submitpackage", RpcParams::positional(params)).await
             });
             let deadline = Instant::now() + Duration::from_secs(10);
-            while !mp.contains(&parent.compute_txid())
-                || !mp.tentative_commit_parked.load(Ordering::Acquire)
-            {
-                assert!(Instant::now() < deadline, "submitpackage did not park");
+            while ran_rx.try_recv().is_err() {
+                assert!(
+                    Instant::now() < deadline,
+                    "submitpackage did not reach child scripts"
+                );
                 tokio::task::yield_now().await;
             }
-            let entry = rpc_ok(&ctx, "getmempoolentry", vec![pid.clone()]);
-            assert_eq!(entry["height"], admitted_at, "committed, not yet indexed");
+            assert!(
+                !mp.contains(&parent.compute_txid()),
+                "uncommitted parent exposed"
+            );
             let empty = RpcParams::positional(vec![json!(addr), json!([])]);
             dispatch_tip_connect(&ctx, "generateblock", empty)
                 .await
                 .unwrap();
             let now = rpc_ok0(&ctx, "getblockcount");
             assert_eq!(now, admitted_at.as_u64().unwrap() + 1);
-            mp.pause_after_tentative_commit
-                .store(false, Ordering::Release);
+            let _ = rel_tx.send(());
             op.await
                 .expect("join submitpackage")
                 .expect("the package is accepted");
-            for (id, height) in [(pid, admitted_at.clone()), (cid, now)] {
+            for id in [pid, cid] {
                 let entry = rpc_ok(&ctx, "getmempoolentry", vec![id]);
-                assert_eq!(entry["height"], height, "the tip its own commit saw");
+                assert_eq!(entry["height"], now, "both members stamp the commit tip");
             }
         });
 }

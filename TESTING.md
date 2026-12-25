@@ -62,10 +62,10 @@ Do not open a pull request only to convert them.
 ### Waits
 
 A test waits on a signal the production path already publishes: the tip, the template generation, the stop bit, `active_commands`, a peer row, or a semaphore the server acquires.
-`store_budget_waiters`, `template_prev_waiters`, and `tentative_waiters` are that signal when the call is blocked where no other surface shows it.
+`store_budget_waiters` and `template_prev_waiters` are that signal when the call is blocked where no other surface shows it.
 
-Those calls are: the disk budget is full; `template_prev` is waiting on the tip mutex; or a local broadcast is waiting for a package that holds its txid to settle.
-All three are `cfg(debug_assertions)` counters, so only debug builds publish them.
+Those calls are: the disk budget is full; or `template_prev` is waiting on the tip mutex.
+Both are `cfg(debug_assertions)` counters, so only debug builds publish them.
 The assert is what a session sees after that wake.
 
 Any other counter, park note, or thread-local that exists only so the test can see a thread park is not a signal.

@@ -1372,6 +1372,8 @@ pub struct AdmitSpec {
     pub waive: bool,
     /// See [`rbitcoin_mempool::SiblingEviction`].
     pub sibling_eviction: rbitcoin_mempool::SiblingEviction,
+    /// Whether this admit may replace conflicting live transactions.
+    pub allow_replacement: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1383,27 +1385,6 @@ pub enum AcceptPath {
     /// orphan is returned to the promotion loop to settle in place rather than
     /// re-parked.
     Promote,
-    /// A `submitpackage` member. The caller trims afterwards, and an orphan
-    /// comes back instead of being parked.
-    PackageMember(Tentative),
-}
-
-impl AcceptPath {
-    /// The admit that holds a member this path commits until it settles.
-    fn tentative(self) -> Option<Tentative> {
-        match self {
-            AcceptPath::Relay | AcceptPath::Promote => None,
-            AcceptPath::PackageMember(admit) => Some(admit),
-        }
-    }
-
-    /// The prepare failure goes straight back to the caller.
-    fn returns_failure(self, e: &AcceptError) -> bool {
-        match self {
-            AcceptPath::Relay | AcceptPath::Promote => false,
-            AcceptPath::PackageMember(_) => matches!(e, AcceptError::Orphaned { .. }),
-        }
-    }
 }
 
 /// The promotion claims of one batch of orphans. Dropped with claims left, as
@@ -1470,60 +1451,16 @@ fn promote_outcome_of(
     }
 }
 
-/// One admit that commits members it may still take back: a package or a
-/// 1p1c pair. Its members are tentative
-/// until [`MempoolHub::settle`]. Core runs each of these under `cs_main`, so
-/// no other submit sees a member before the admit is done.
-///
-/// Every member it commits takes the admit's one accept time, as Core's
-/// `ProcessNewPackage` reads `GetTime()` once for the whole package.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Tentative {
-    id: u64,
-    accept_secs: u64,
-}
-
-/// Settles an admit when dropped, including when its task unwinds.
-///
-/// A package or 1p1c admit runs on a detached task. Its normal path
-/// settles explicitly; a panic after `hold_committed` would otherwise leave a
-/// mark that keeps every later broadcast waiting.
-#[doc(hidden)]
-pub struct TentativeGuard {
-    hub: Arc<MempoolHub>,
-    admit: Tentative,
-    armed: bool,
-}
-
-impl TentativeGuard {
-    #[doc(hidden)]
-    pub fn admit(&self) -> Tentative {
-        self.admit
-    }
-
-    /// Settle off the reactor and disarm the drop fallback.
-    #[doc(hidden)]
-    pub async fn settle_async(mut self) {
-        self.hub.settle_async(self.admit).await;
-        self.armed = false;
-    }
-}
-
-impl Drop for TentativeGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let hub = Arc::clone(&self.hub);
-            let admit = self.admit;
-            // A drop can run on a Tokio worker. `settle` takes the mempool
-            // write lock, which that thread may not hold.
-            crate::reactor::queue_off_pool(move || hub.settle(admit));
-        }
-    }
+/// Trim policy for one commit call.
+#[derive(Clone, Copy)]
+pub enum CommitTrim {
+    Immediate,
+    Defer { accept_secs: u64 },
 }
 
 /// [`MempoolHub::test_accept_async`] knobs. A dry run parks nothing, so a missing
 /// parent is `missing-inputs` even for a tx already parked. A package member
-/// evicts no TRUC sibling: Core allows no replacement in a package test.
+/// allows no replacement (Core `m_allow_replacement`).
 fn test_accept_spec(package: bool) -> AdmitSpec {
     AdmitSpec {
         report_orphans: false,
@@ -1536,6 +1473,7 @@ fn test_accept_spec(package: bool) -> AdmitSpec {
         } else {
             rbitcoin_mempool::SiblingEviction::On
         },
+        allow_replacement: !package,
     }
 }
 
@@ -1882,30 +1820,6 @@ pub struct MempoolHub {
     /// Core `ReattemptInitialBroadcast`: node second of the next pass. `0`
     /// schedules the first one.
     unbroadcast_reattempt_at: AtomicU64,
-    /// Test latch. A package or 1p1c pair parks right after it commits a
-    /// member it may still take back.
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub pause_after_tentative_commit: AtomicBool,
-    /// Set while an admit is parked on [`Self::pause_after_tentative_commit`].
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub tentative_commit_parked: AtomicBool,
-    /// Test latch. A local broadcast parks after its admit and before it
-    /// checks whether the admit's mark still holds the tx.
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub pause_after_broadcast_admit: AtomicBool,
-    /// Set while a broadcast is parked on [`Self::pause_after_broadcast_admit`].
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub broadcast_admit_parked: AtomicBool,
-    /// Local broadcasts waiting for the admit that holds their txid to settle.
-    #[cfg(all(debug_assertions, feature = "testutil"))]
-    tentative_waiters: AtomicUsize,
-    next_tentative: AtomicU64,
-    /// Wakes local broadcasts when a [`Tentative`] admit settles.
-    tentative_settled: tokio::sync::Notify,
     local_origin: Mutex<LocalOrigin>,
     /// What [`PRIVATE_BROADCAST_FILE`] holds. Taken before `local_origin`.
     private_saved: Mutex<HashSet<Txid>>,
@@ -2722,18 +2636,6 @@ impl MempoolHub {
             unbroadcast: Mutex::new(Unbroadcast { live: unbroadcast }),
             unbroadcast_file: Mutex::new(()),
             unbroadcast_reattempt_at: AtomicU64::new(0),
-            #[cfg(debug_assertions)]
-            pause_after_tentative_commit: AtomicBool::new(false),
-            #[cfg(debug_assertions)]
-            tentative_commit_parked: AtomicBool::new(false),
-            #[cfg(debug_assertions)]
-            pause_after_broadcast_admit: AtomicBool::new(false),
-            #[cfg(debug_assertions)]
-            broadcast_admit_parked: AtomicBool::new(false),
-            #[cfg(all(debug_assertions, feature = "testutil"))]
-            tentative_waiters: AtomicUsize::new(0),
-            next_tentative: AtomicU64::new(0),
-            tentative_settled: tokio::sync::Notify::new(),
             local_origin: Mutex::new(local_origin),
             private_saved: Mutex::new(private_saved),
             isolated_broadcast: AtomicBool::new(false),
@@ -4201,13 +4103,6 @@ impl MempoolHub {
         confirmed
     }
 
-    /// An admitted tx is still here, or a block has taken it. Waits for the
-    /// pool lock: [`Self::try_contains`] alone answers `false` while another
-    /// thread has it.
-    fn kept_after_trim(&self, txid: &Txid) -> bool {
-        self.contains(txid) || self.try_contains(txid)
-    }
-
     /// Run `hook` once, right after the next store read in
     /// [`Self::try_contains`].
     #[cfg(debug_assertions)]
@@ -4671,67 +4566,6 @@ impl MempoolHub {
         }
     }
 
-    /// Run `evict_to_budget` after a 1p1c pair commits, verify both members
-    /// survived under the write lock, remove `child_wtxid` from the orphanage,
-    /// and index/meter both members under that same write lock. Returns `false`
-    /// when trim dropped either member (leaving the orphan entry intact for
-    /// `record_failed_pair_fee`).
-    #[allow(clippy::too_many_arguments)]
-    fn finalize_and_index_1p1c(
-        &self,
-        parent: &Transaction,
-        child: &Transaction,
-        origin: TxOrigin,
-        parent_res: &AcceptResult,
-        child_res: &AcceptResult,
-        prevouts_p: &[TxOut],
-        prevouts_c: &[TxOut],
-        removed_p: &[[u8; 32]],
-        removed_c: &[[u8; 32]],
-        admit: Tentative,
-    ) -> bool {
-        let parent_id = parent_res.txid;
-        let child_id = child_res.txid;
-        let child_wtxid = child.compute_wtxid();
-        let (published, dirty, chunk_fees) = {
-            let mut g = self.lock_write();
-            let gone = g.evict_to_budget(Some(admit.id));
-            let (removed, dropped) = self.unindex_txids(&gone);
-            let mut dirty = UnbroadcastDirty {
-                added: false,
-                dropped,
-            };
-            if !gone.is_empty() {
-                self.note_template_update();
-            }
-            if !g.graph.contains(&parent_id) || !g.graph.contains(&child_id) {
-                self.publish_fee_floor_in(&g);
-                (false, dirty, Vec::new())
-            } else {
-                if matches!(origin, TxOrigin::Relay(Some(_)))
-                    && !g.orphanage.is_in_flight(&child_wtxid)
-                {
-                    g.orphanage.remove_wtxid(&child_wtxid);
-                }
-                let mut pair_removed = removed;
-                pair_removed.extend_from_slice(removed_p);
-                let u_p = self.publish_in_lock(&g, parent, parent_res, prevouts_p, &pair_removed);
-                let u_c = self.publish_in_lock(&g, child, child_res, prevouts_c, removed_c);
-                dirty.dropped |= u_p | u_c;
-                let chunk_fees = Self::chunk_fees_in(&g, &[parent_id, child_id]);
-                self.publish_fee_floor_in(&g);
-                (true, dirty, chunk_fees)
-            }
-        };
-        dirty.persist_in(self);
-        if !published {
-            return false;
-        }
-        self.note_fee_flow_rates(&chunk_fees);
-        let _ = self.expire_stale();
-        true
-    }
-
     fn pair_parent_spec() -> AdmitSpec {
         AdmitSpec {
             report_orphans: false,
@@ -4740,6 +4574,7 @@ impl MempoolHub {
             min_relay: Some(0),
             waive: false,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
+            allow_replacement: true,
         }
     }
 
@@ -4751,60 +4586,8 @@ impl MempoolHub {
             min_relay: Some(floor),
             waive: false,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
+            allow_replacement: true,
         }
-    }
-
-    #[allow(clippy::too_many_arguments)] // removed in PR #3 atomic pair commit
-    fn commit_pair_member(
-        &self,
-        tx: &Arc<Transaction>,
-        prep: rbitcoin_mempool::PreparedAdmit,
-        utxo: &impl rbitcoin_mempool::UtxoProvider,
-        origin: TxOrigin,
-        mark: AdmitUnbroadcast,
-        admit: Tentative,
-        remove_orphan: bool,
-    ) -> (CommitOutcome, Vec<[u8; 32]>) {
-        let sample = self.sample_chain_coins(tx, utxo);
-        let (committed, removed, dirty) = {
-            let mut g = self.lock_write();
-            let committed =
-                self.commit_rechecked(&mut g, Arc::clone(tx), prep, utxo, Some(admit), &sample);
-            let mut dirty = self.note_committed_inner(
-                &mut g,
-                tx,
-                origin,
-                mark,
-                &committed.result,
-                remove_orphan,
-            );
-            let mut removed = Vec::new();
-            match &committed.result {
-                Ok(r) => {
-                    // Only unindex `r.evicted` here. `r.replaced` rows stay
-                    // until `publish_in_lock` so a failed pair keeps the
-                    // victim's `local_origin`, `unbroadcast`, and relay rows
-                    // across rollback (PR #3 commits atomically in one lock).
-                    let (shs, dropped) = self.unindex_absent_in(&g, &[], &r.evicted);
-                    removed = shs;
-                    dirty.dropped |= dropped;
-                    if !removed.is_empty() || dropped {
-                        self.note_template_update();
-                        self.publish_fee_floor_in(&g);
-                    }
-                }
-                Err(_) if !committed.failed_evict.is_empty() => {
-                    dirty.dropped |= self.unindex_txids(&committed.failed_evict).1;
-                    self.note_template_update();
-                    self.publish_fee_floor_in(&g);
-                }
-                Err(_) => {}
-            }
-            Self::hold_committed(&mut g, admit, &committed.result);
-            (committed, removed, dirty)
-        };
-        dirty.persist_in(self);
-        (committed, removed)
     }
 
     /// Prepare under the read lock. Scripts are the caller's next step.
@@ -4848,6 +4631,7 @@ impl MempoolHub {
                     waive: spec.waive,
                     sibling_eviction: spec.sibling_eviction,
                     tested,
+                    allow_replacement: spec.allow_replacement,
                 },
                 spec.fee_delta,
                 &deltas,
@@ -4929,6 +4713,18 @@ impl MempoolHub {
     /// the write lock when the UTXO view stamp, tip, and creator set stay
     /// unchanged.
     fn sample_chain_coins(&self, tx: &Transaction, utxo: &impl UtxoProvider) -> SampledCoins {
+        self.sample_chain_coins_after(tx, utxo, &[])
+    }
+
+    /// Like [`Self::sample_chain_coins`], treating outputs of `batch_parents`
+    /// (earlier members of the same atomic batch commit) as expected pool
+    /// creators so child members stay off the store under `inner.write()`.
+    fn sample_chain_coins_after(
+        &self,
+        tx: &Transaction,
+        utxo: &impl UtxoProvider,
+        batch_parents: &[Txid],
+    ) -> SampledCoins {
         utxo.note_spender(tx);
         // Snapshot before the mempool read: lock order is fee_deltas then inner.
         let fee_deltas = self.snapshot_fee_deltas();
@@ -4939,7 +4735,10 @@ impl MempoolHub {
             let g = self.lock_read();
             tx.input
                 .iter()
-                .map(|inp| g.graph.creator(&inp.previous_output).is_some())
+                .map(|inp| {
+                    g.graph.creator(&inp.previous_output).is_some()
+                        || batch_parents.contains(&inp.previous_output.txid)
+                })
                 .collect()
         };
         let coins = tx
@@ -5047,6 +4846,26 @@ impl MempoolHub {
         })
     }
 
+    fn recheck_before_commit(
+        &self,
+        g: &ActiveMempool,
+        tx: &Transaction,
+        mut prep: rbitcoin_mempool::PreparedAdmit,
+        utxo: &impl UtxoProvider,
+        sample: &SampledCoins,
+    ) -> Result<(rbitcoin_mempool::PreparedAdmit, Vec<TxOut>), AcceptError> {
+        let tip = if self.sampled_coins_fresh(g, tx, utxo, sample) {
+            Self::apply_sampled_coins(tx, &mut prep, sample)?;
+            sample.tip
+        } else {
+            Self::recheck_chain_coins(g, tx, &mut prep, utxo)?;
+            self.chain_tip_ctx()
+        };
+        prep.recheck_structural(tx, tip)?;
+        let prevouts = prep.prevouts.clone();
+        Ok((prep, prevouts))
+    }
+
     /// Recheck coins and tip-dependent structural rules, then commit. A miss
     /// does not take the previous admit's eviction list: that admit already
     /// published it.
@@ -5059,31 +4878,21 @@ impl MempoolHub {
         body: Arc<Transaction>,
         mut prep: rbitcoin_mempool::PreparedAdmit,
         utxo: &impl UtxoProvider,
-        admit: Option<Tentative>,
+        trim: CommitTrim,
         sample: &SampledCoins,
     ) -> CommitOutcome {
         let tx: &Transaction = &body;
-        // A member of a tentative admit trims with the admit and takes its
-        // accept time. A restored conflict keeps its own.
-        let defer_trim = admit.is_some();
-        if let Some(admit) = admit {
-            prep.keep_accept_secs.get_or_insert(admit.accept_secs);
-        }
-        let tip = if self.sampled_coins_fresh(g, tx, utxo, sample) {
-            if let Err(e) = Self::apply_sampled_coins(tx, &mut prep, sample) {
-                return CommitOutcome::err(e);
+        let defer_trim = match trim {
+            CommitTrim::Immediate => false,
+            CommitTrim::Defer { accept_secs } => {
+                prep.keep_accept_secs.get_or_insert(accept_secs);
+                true
             }
-            sample.tip
-        } else {
-            if let Err(e) = Self::recheck_chain_coins(g, tx, &mut prep, utxo) {
-                return CommitOutcome::err(e);
-            }
-            self.chain_tip_ctx()
         };
-        if let Err(e) = prep.recheck_structural(tx, tip) {
-            return CommitOutcome::err(e);
-        }
-        let prevouts = prep.prevouts.clone();
+        let (prep, prevouts) = match self.recheck_before_commit(g, tx, prep, utxo, sample) {
+            Ok(ok) => ok,
+            Err(e) => return CommitOutcome::err(e),
+        };
         let result = if defer_trim {
             g.commit_after_script_defer_trim(body, prep, &sample.fee_deltas)
         } else {
@@ -5099,6 +4908,44 @@ impl MempoolHub {
             failed_evict,
             undone,
             prevouts,
+        }
+    }
+
+    fn commit_rechecked_batch(
+        &self,
+        g: &mut ActiveMempool,
+        body: Arc<Transaction>,
+        mut prep: rbitcoin_mempool::PreparedAdmit,
+        utxo: &impl UtxoProvider,
+        accept_secs: u64,
+        sample: &SampledCoins,
+    ) -> (CommitOutcome, Vec<rbitcoin_mempool::UnlinkedVictim>) {
+        let tx: &Transaction = &body;
+        prep.tested = None;
+        prep.keep_accept_secs.get_or_insert(accept_secs);
+        let (prep, prevouts) = match self.recheck_before_commit(g, tx, prep, utxo, sample) {
+            Ok(ok) => ok,
+            Err(e) => return (CommitOutcome::err(e), Vec::new()),
+        };
+        match g.commit_after_script_batch(body, prep, &sample.fee_deltas) {
+            Ok((r, victims)) => (
+                CommitOutcome {
+                    result: Ok(r),
+                    failed_evict: Vec::new(),
+                    undone: Vec::new(),
+                    prevouts,
+                },
+                victims,
+            ),
+            Err(e) => (
+                CommitOutcome {
+                    result: Err(e),
+                    failed_evict: g.take_failed_evictions(),
+                    undone: g.take_undone_replacements(),
+                    prevouts,
+                },
+                Vec::new(),
+            ),
         }
     }
 
@@ -5130,6 +4977,7 @@ impl MempoolHub {
             min_relay: None,
             waive: false,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::On,
+            allow_replacement: true,
         };
         let mut prep = match self.admit_staged(tx, &utxo, spec, None, &mut stages, &mut lock_us) {
             Ok(p) => p,
@@ -5146,7 +4994,7 @@ impl MempoolHub {
             &utxo,
             TxOrigin::Relay(None),
             mark,
-            None,
+            CommitTrim::Immediate,
             stages,
             lock_us,
             t0,
@@ -5177,7 +5025,7 @@ impl MempoolHub {
         utxo: &impl rbitcoin_mempool::UtxoProvider,
         origin: TxOrigin,
         mark: AdmitUnbroadcast,
-        admit: Option<Tentative>,
+        trim: CommitTrim,
         mut stages: rbitcoin_mempool::AcceptStageUs,
         mut lock_us: u64,
         t0: Instant,
@@ -5188,7 +5036,7 @@ impl MempoolHub {
             let t_lock = Instant::now();
             let mut g = self.lock_write();
             g.last_accept_stages = stages;
-            let committed = self.commit_rechecked(&mut g, body, prep, utxo, admit, &sample);
+            let committed = self.commit_rechecked(&mut g, body, prep, utxo, trim, &sample);
             let mut dirty = self.note_committed(&mut g, tx, origin, mark, &committed.result);
             let mut chunk_fees = Vec::new();
             match &committed.result {
@@ -5203,9 +5051,6 @@ impl MempoolHub {
                     self.publish_fee_floor_in(&g);
                 }
                 Err(_) => {}
-            }
-            if let Some(admit) = admit {
-                Self::hold_committed(&mut g, admit, &committed.result);
             }
             stages = g.last_accept_stages;
             lock_us = lock_us.saturating_add(t_lock.elapsed().as_micros() as u64);
@@ -5488,110 +5333,6 @@ impl MempoolHub {
             })
     }
 
-    /// Take back a 1p1c parent whose child did not commit. A spender of the
-    /// parent that another admit committed meanwhile keeps the parent in.
-    ///
-    /// The conflicts that parent unlinked are admitted again with scripts
-    /// awaited off the store permit.
-    #[doc(hidden)]
-    pub async fn rollback_1p1c_parent_async(self: &Arc<Self>, mut parent: AcceptResult) {
-        let victims = std::mem::take(&mut parent.replaced_txs);
-        let hub = Arc::clone(self);
-        crate::reactor::off_pool(move || hub.unlink_1p1c_parent(&parent)).await;
-        self.restore_replaced_async(victims).await;
-    }
-
-    /// Drop the 1p1c parent. Does not put its conflicts back. Callers that
-    /// still hold a store permit across this use [`Self::restore_replaced_async`]
-    /// afterwards. A parent a concurrent spender kept is left in place, and
-    /// its trust marks and replacement rows stay with it.
-    fn unlink_1p1c_parent(&self, parent: &AcceptResult) {
-        let mut gone = parent.evicted.clone();
-        let unsaved = {
-            let mut g = self.lock_write();
-            let spent = g
-                .graph
-                .descendant_set(&parent.txid)
-                .is_some_and(|d| d.len() > 1);
-            if !spent {
-                for id in &parent.replaced_trust {
-                    g.trust_kept.insert(*id);
-                }
-                g.kept_heights.extend(&parent.replaced_heights);
-                gone.extend(g.remove_txid_tree(&parent.txid, Removal::Undo));
-                g.forget_admits(std::slice::from_ref(parent));
-            }
-            let absent: Vec<Txid> = gone
-                .iter()
-                .copied()
-                .filter(|t| !g.graph.contains(t))
-                .collect();
-            let unsaved = self.unindex_txids(&absent).1;
-            if !absent.is_empty() {
-                self.note_template_update();
-                self.publish_fee_floor_in(&g);
-            }
-            unsaved
-        };
-        if unsaved {
-            self.persist_unbroadcast_drop();
-        }
-    }
-
-    /// Roll the package back, restoring replaced conflicts with scripts
-    /// awaited. Each takes a store permit only around its coin read.
-    #[doc(hidden)]
-    pub async fn abandon_package_async(self: &Arc<Self>, accepted: Vec<AcceptResult>) {
-        if accepted.is_empty() {
-            return;
-        }
-        let hub = Arc::clone(self);
-        let victims =
-            crate::reactor::off_pool(move || hub.unlink_package_accepted(&accepted)).await;
-        self.restore_replaced_async(victims).await;
-    }
-
-    /// Drop the package members and return the conflicts they replaced.
-    /// Does not put those conflicts back.
-    fn unlink_package_accepted(&self, accepted: &[AcceptResult]) -> Vec<Transaction> {
-        let victims: Vec<Transaction> = accepted
-            .iter()
-            .flat_map(|r| r.replaced_txs.iter().cloned())
-            .collect();
-        let mut gone: Vec<Txid> = accepted
-            .iter()
-            .flat_map(|r| r.evicted.iter().copied())
-            .collect();
-        let unsaved = {
-            let mut g = self.lock_write();
-            for id in accepted.iter().flat_map(|r| r.replaced_trust.iter()) {
-                g.trust_kept.insert(*id);
-            }
-            for r in accepted {
-                g.kept_heights.extend(&r.replaced_heights);
-            }
-            for r in accepted.iter().rev() {
-                gone.extend(g.remove_txid_tree(&r.txid, Removal::Undo));
-            }
-            g.forget_admits(accepted);
-            let absent: Vec<Txid> = gone
-                .iter()
-                .copied()
-                .filter(|t| !g.graph.contains(t))
-                .collect();
-            let unsaved = self.unindex_txids(&absent).1;
-            if !absent.is_empty() {
-                self.note_template_update();
-                self.publish_fee_floor_in(&g);
-            }
-            unsaved
-        };
-        if unsaved {
-            self.persist_unbroadcast_drop();
-        }
-        victims
-    }
-
     /// Put conflicts removed by a failed replacement back, with scripts off
     /// the store permit. Each conflict's coin read takes a permit and drops
     /// it before script verify.
@@ -5643,6 +5384,7 @@ impl MempoolHub {
             min_relay: Some(0),
             waive,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
+            allow_replacement: true,
         };
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
@@ -5686,8 +5428,14 @@ impl MempoolHub {
                 let sample = hub.sample_chain_coins(&tx_c, &utxo);
                 let (committed, published, unsaved, chunk_fees) = {
                     let mut g = hub.lock_write();
-                    let committed =
-                        hub.commit_rechecked(&mut g, Arc::clone(&tx_c), prep, &utxo, None, &sample);
+                    let committed = hub.commit_rechecked(
+                        &mut g,
+                        Arc::clone(&tx_c),
+                        prep,
+                        &utxo,
+                        CommitTrim::Immediate,
+                        &sample,
+                    );
                     match &committed.result {
                         Ok(r) => {
                             let wtxid = tx_c.compute_wtxid();
@@ -5695,11 +5443,9 @@ impl MempoolHub {
                                 hub.relay_index.lock().unwrap().wtxid_by_txid.get(&r.txid)
                                     == Some(&wtxid);
                             let (published, unsaved, chunk_fees) = if same_witness {
-                                let (shs, unsaved) =
+                                let (_, unsaved) =
                                     hub.unindex_absent_in(&g, &r.replaced, &r.evicted);
-                                if !shs.is_empty() || unsaved {
-                                    hub.note_template_update();
-                                }
+                                hub.note_template_update();
                                 (false, unsaved, Vec::new())
                             } else {
                                 let unsaved =
@@ -6150,11 +5896,6 @@ impl MempoolHub {
     ///
     /// `max_fee_sat_kvb` is the caller's cap (`0` inside `Some` is unlimited);
     /// `None` skips the cap. Peer relay passes `None`.
-    ///
-    /// A txid an unsettled [`Tentative`] admit holds, as a member or as the
-    /// spender of one, is answered once that admit settles, as Core answers
-    /// after `cs_main`. A txid that has left the pool by then is admitted
-    /// again, so a success always names a tx that was in the pool for good.
     pub async fn broadcast_local_async(
         self: &Arc<Self>,
         tx: Transaction,
@@ -6181,31 +5922,10 @@ impl MempoolHub {
         max_fee_sat_kvb: Option<u64>,
         mark: AdmitUnbroadcast,
     ) -> Result<LocalBroadcast, AcceptError> {
-        let txid = tx.compute_txid();
-        loop {
-            let admitted = LocalBroadcast::of(
-                self.admit_uncancellable(tx.clone(), TxOrigin::Local, mark, max_fee_sat_kvb)
-                    .await,
-            );
-            if let Err(e) = &admitted {
-                // A committed member still holds this tx's conflict or its
-                // parent's output. Wait for the admit to settle, then retry
-                // instead of answering a transient conflict.
-                let transient = matches!(
-                    e,
-                    AcceptError::RbfInsufficient | AcceptError::RbfInsufficientSibling
-                );
-                if transient && self.wait_any_tentative().await {
-                    continue;
-                }
-                return admitted;
-            }
-            #[cfg(debug_assertions)]
-            self.park_after_broadcast_admit().await;
-            if self.settled_in_pool(txid).await {
-                return admitted;
-            }
-        }
+        LocalBroadcast::of(
+            self.admit_uncancellable(tx, TxOrigin::Local, mark, max_fee_sat_kvb)
+                .await,
+        )
     }
 
     /// An Electrum or Esplora client's broadcast: Core's `-27` for a tx whose
@@ -6239,23 +5959,6 @@ impl MempoolHub {
         self.broadcast_local_async(tx, Some(DEFAULT_MAX_RAW_TX_FEE_SAT_KVB))
             .await
             .map_err(|e| BroadcastReject::of(&e))
-    }
-
-    /// Admit one `submitpackage` member, local origin, without trimming and
-    /// without parking or holding a blocking thread across scripts.
-    pub async fn accept_tx_defer_trim_async(
-        self: &Arc<Self>,
-        tx: Transaction,
-        admit: Tentative,
-    ) -> Result<AcceptResult, AcceptError> {
-        self.accept_with_utxo_async(
-            tx,
-            TxOrigin::Local,
-            AdmitUnbroadcast::Record,
-            AcceptPath::PackageMember(admit),
-            None,
-        )
-        .await
     }
 
     async fn accept_with_utxo_async(
@@ -6299,6 +6002,7 @@ impl MempoolHub {
                     min_relay: None,
                     waive,
                     sibling_eviction: rbitcoin_mempool::SiblingEviction::On,
+                    allow_replacement: true,
                 },
                 delta,
                 reconsiderable,
@@ -6359,7 +6063,7 @@ impl MempoolHub {
                 &utxo,
                 origin,
                 mark,
-                path.tentative(),
+                CommitTrim::Immediate,
                 stages,
                 lock_us,
                 t0,
@@ -6369,9 +6073,6 @@ impl MempoolHub {
         .await;
         match committed.result {
             Ok(r) => {
-                if path.tentative().is_some() {
-                    self.park_after_tentative_commit().await;
-                }
                 let txid = r.txid;
                 let hub = Arc::clone(self);
                 crate::reactor::off_pool(move || {
@@ -6472,15 +6173,6 @@ impl MempoolHub {
         t0: Instant,
         allow_pair: bool,
     ) -> Result<AcceptResult, AcceptError> {
-        if path.returns_failure(&e) {
-            let hub = Arc::clone(self);
-            return crate::reactor::off_pool(move || {
-                let us = t0.elapsed().as_micros() as u64;
-                hub.meter_accept_stages(lock_us, stages);
-                hub.finish_accept_err(us, e)
-            })
-            .await;
-        }
         if let AcceptError::Orphaned { missing, .. } = &e {
             let missing = missing.clone();
             let hub = Arc::clone(self);
@@ -6778,60 +6470,9 @@ impl MempoolHub {
         Err(parent_err)
     }
 
-    /// Index a committed 1p1c pair, or put its conflicts back when trim drops one.
-    #[allow(clippy::too_many_arguments)]
-    async fn publish_1p1c(
-        self: &Arc<Self>,
-        parent: Transaction,
-        child: Transaction,
-        origin: TxOrigin,
-        parent_res: AcceptResult,
-        child_res: AcceptResult,
-        prevouts_p: Vec<TxOut>,
-        prevouts_c: Vec<TxOut>,
-        removed_p: Vec<[u8; 32]>,
-        removed_c: Vec<[u8; 32]>,
-        admit: Tentative,
-    ) -> PairOutcome {
-        let hub = Arc::clone(self);
-        let parent_id = parent_res.txid;
-        let child_id = child_res.txid;
-        let parent_pub_res = parent_res.clone();
-        let child_pub_res = child_res.clone();
-        let trimmed = crate::reactor::off_pool(move || {
-            !hub.finalize_and_index_1p1c(
-                &parent,
-                &child,
-                origin,
-                &parent_pub_res,
-                &child_pub_res,
-                &prevouts_p,
-                &prevouts_c,
-                &removed_p,
-                &removed_c,
-                admit,
-            )
-        })
-        .await;
-        if trimmed {
-            let hub = Arc::clone(self);
-            let victims = crate::reactor::off_pool(move || {
-                hub.unlink_package_accepted(&[parent_res, child_res])
-            })
-            .await;
-            self.restore_replaced_async(victims).await;
-            let hub = Arc::clone(self);
-            crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
-            return PairOutcome::ChildFailed(AcceptError::Policy("mempool min fee"));
-        }
-        self.promote_orphans_async(parent_id).await;
-        self.promote_orphans_async(child_id).await;
-        PairOutcome::Admitted
-    }
-
-    /// Admit `parent` with the fee floor waived, then `child` at the pinned
-    /// package-check `floor`, rolling the parent back when the child does not
-    /// commit.
+    /// Stage `parent` and `child` scripts off-lock (child seeing `parent` via
+    /// `TestedMembers`), then commit, trim, and publish both atomically under
+    /// one write lock with synchronous in-lock rollback.
     async fn admit_pair_work(
         self: &Arc<Self>,
         parent: Transaction,
@@ -6839,23 +6480,6 @@ impl MempoolHub {
         origin: TxOrigin,
         mark: AdmitUnbroadcast,
         floor: u64,
-    ) -> PairOutcome {
-        let guard = self.begin_tentative_guard();
-        let outcome = self
-            .admit_pair_work_held(parent, child, origin, mark, floor, guard.admit())
-            .await;
-        guard.settle_async().await;
-        outcome
-    }
-
-    async fn admit_pair_work_held(
-        self: &Arc<Self>,
-        parent: Transaction,
-        child: &Transaction,
-        origin: TxOrigin,
-        mark: AdmitUnbroadcast,
-        floor: u64,
-        admit: Tentative,
     ) -> PairOutcome {
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
@@ -6883,41 +6507,14 @@ impl MempoolHub {
                 return PairOutcome::ParentFailed(e);
             }
         };
-        let hub = Arc::clone(self);
-        let parent_c = Arc::new(parent.clone());
-        let (parent_commit, removed_p) = crate::reactor::off_pool_budgeted(move || {
-            let utxo = hub.utxo_provider();
-            hub.commit_pair_member(&parent_c, prep_p, &utxo, origin, mark, admit, true)
-        })
-        .await;
-        let (parent_res, prevouts_p) = match parent_commit.result {
-            Ok(r) => (r, parent_commit.prevouts),
-            Err(e) => {
-                let hub = Arc::clone(self);
-                let undone = parent_commit.undone;
-                let parent_f = parent.clone();
-                let e = crate::reactor::off_pool(move || {
-                    if !matches!(e, AcceptError::MissingPrevout(_)) {
-                        hub.note_if_accept_failure(&parent_f, &e, origin);
-                    }
-                    e
-                })
-                .await;
-                self.restore_replaced_async(undone).await;
-                let hub = Arc::clone(self);
-                crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
-                return PairOutcome::ParentFailed(e);
-            }
-        };
-        self.park_after_tentative_commit().await;
-        // Pinned to the floor snapshotted with `package_clears_floor` so
-        // neither the parent's own weight nor a concurrent mid-pair eviction
-        // skews the child's fee check (trim still enforces budget afterwards).
+        let mut tested = rbitcoin_mempool::TestedMembers::default();
+        tested.push(Arc::new(parent.clone()));
+        tested.note_replaced(prep_p.staged_replaced.iter().copied());
         let prep_c = match self
             .stage_scripts(
                 child,
                 Self::pair_child_spec(floor),
-                None,
+                Some(Arc::new(tested)),
                 &mut stages,
                 &mut lock_us,
             )
@@ -6926,84 +6523,205 @@ impl MempoolHub {
             Ok(p) => p,
             Err(e) => {
                 let hub = Arc::clone(self);
-                let stages_f = stages;
-                let lock_f = lock_us;
-                let replaced = parent_res.replaced_txs.clone();
                 let child_f = child.clone();
                 let e = crate::reactor::off_pool(move || {
                     if !matches!(e, AcceptError::MissingPrevout(_)) {
                         hub.note_if_pair_child_failure(&child_f, &e, origin);
                     }
-                    hub.meter_accept_stages(lock_f, stages_f);
-                    hub.unlink_1p1c_parent(&parent_res);
+                    hub.meter_accept_stages(lock_us, stages);
                     e
                 })
                 .await;
-                self.restore_replaced_async(replaced).await;
-                let hub = Arc::clone(self);
-                crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
                 return PairOutcome::ChildFailed(e);
             }
         };
         let hub = Arc::clone(self);
+        let parent_c = Arc::new(parent.clone());
         let child_c = Arc::new(child.clone());
-        let (child_commit, removed_c) = crate::reactor::off_pool_budgeted(move || {
+        let child_wtxid = child.compute_wtxid();
+        let (outcome, dirty, chunk_fees, promoted) = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
-            hub.commit_pair_member(
-                &child_c,
-                prep_c,
-                &utxo,
-                origin,
-                AdmitUnbroadcast::Skip,
-                admit,
-                false,
-            )
+            let sample_p = hub.sample_chain_coins(&parent_c, &utxo);
+            let sample_c =
+                hub.sample_chain_coins_after(&child_c, &utxo, &[parent_c.compute_txid()]);
+            let accept_secs = hub.relay_now_secs();
+            let (outcome, dirty, chunk_fees, promoted) = {
+                let mut g = hub.lock_write();
+                g.last_accept_stages = stages;
+                let (p_commit, victims_p) = hub.commit_rechecked_batch(
+                    &mut g,
+                    Arc::clone(&parent_c),
+                    prep_p,
+                    &utxo,
+                    accept_secs,
+                    &sample_p,
+                );
+                let parent_res = match p_commit.result {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let unsaved = if p_commit.failed_evict.is_empty() {
+                            false
+                        } else {
+                            let u = hub.unindex_txids(&p_commit.failed_evict).1;
+                            hub.note_template_update();
+                            u
+                        };
+                        g.sync_deaths();
+                        hub.publish_fee_floor_in(&g);
+                        return (
+                            PairOutcome::ParentFailed(e),
+                            UnbroadcastDirty {
+                                added: false,
+                                dropped: unsaved,
+                            },
+                            Vec::new(),
+                            None,
+                        );
+                    }
+                };
+                let (c_commit, victims_c) = hub.commit_rechecked_batch(
+                    &mut g,
+                    Arc::clone(&child_c),
+                    prep_c,
+                    &utxo,
+                    accept_secs,
+                    &sample_c,
+                );
+                let child_res = match c_commit.result {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let mut gone = p_commit.failed_evict;
+                        gone.extend(c_commit.failed_evict);
+                        gone.extend(parent_res.evicted.iter().copied());
+                        gone.extend(g.rollback_batch(std::slice::from_ref(&parent_res), victims_p));
+                        let absent: Vec<Txid> =
+                            gone.into_iter().filter(|t| !g.graph.contains(t)).collect();
+                        let unsaved = hub.unindex_txids(&absent).1;
+                        if !absent.is_empty() {
+                            hub.note_template_update();
+                        }
+                        hub.publish_fee_floor_in(&g);
+                        return (
+                            PairOutcome::ChildFailed(e),
+                            UnbroadcastDirty {
+                                added: false,
+                                dropped: unsaved,
+                            },
+                            Vec::new(),
+                            None,
+                        );
+                    }
+                };
+                let parent_id = parent_res.txid;
+                let child_id = child_res.txid;
+                let trim_gone = g.evict_to_budget();
+                if !g.graph.contains(&parent_id) || !g.graph.contains(&child_id) {
+                    let mut all_victims = victims_p;
+                    all_victims.extend(victims_c);
+                    let mut gone = trim_gone;
+                    gone.extend(parent_res.evicted.iter().copied());
+                    gone.extend(child_res.evicted.iter().copied());
+                    gone.extend(g.rollback_batch(&[parent_res, child_res], all_victims));
+                    let absent: Vec<Txid> =
+                        gone.into_iter().filter(|t| !g.graph.contains(t)).collect();
+                    let unsaved = hub.unindex_txids(&absent).1;
+                    if !absent.is_empty() {
+                        hub.note_template_update();
+                    }
+                    hub.publish_fee_floor_in(&g);
+                    (
+                        PairOutcome::ChildFailed(AcceptError::Policy("mempool min fee")),
+                        UnbroadcastDirty {
+                            added: false,
+                            dropped: unsaved,
+                        },
+                        Vec::new(),
+                        None,
+                    )
+                } else {
+                    g.sync_deaths();
+                    let (trim_removed, mut unsaved) = hub.unindex_txids(&trim_gone);
+                    if !trim_gone.is_empty() {
+                        hub.note_template_update();
+                    }
+                    if matches!(origin, TxOrigin::Relay(Some(_)))
+                        && !g.orphanage.is_in_flight(&child_wtxid)
+                    {
+                        g.orphanage.remove_wtxid(&child_wtxid);
+                    }
+                    let mut dirty = hub.note_committed_inner(
+                        &mut g,
+                        &parent_c,
+                        origin,
+                        mark,
+                        &Ok(parent_res.clone()),
+                        true,
+                    );
+                    let d_c = hub.note_committed_inner(
+                        &mut g,
+                        &child_c,
+                        origin,
+                        AdmitUnbroadcast::Skip,
+                        &Ok(child_res.clone()),
+                        false,
+                    );
+                    dirty.added |= d_c.added;
+                    dirty.dropped |= d_c.dropped;
+                    unsaved |= hub.publish_in_lock(
+                        &g,
+                        &parent_c,
+                        &parent_res,
+                        &p_commit.prevouts,
+                        &trim_removed,
+                    );
+                    unsaved |=
+                        hub.publish_in_lock(&g, &child_c, &child_res, &c_commit.prevouts, &[]);
+                    dirty.dropped |= unsaved;
+                    let chunk_fees = Self::chunk_fees_in(&g, &[parent_id, child_id]);
+                    hub.publish_fee_floor_in(&g);
+                    (
+                        PairOutcome::Admitted,
+                        dirty,
+                        chunk_fees,
+                        Some((parent_id, child_id)),
+                    )
+                }
+            };
+            (outcome, dirty, chunk_fees, promoted)
         })
         .await;
         let hub = Arc::clone(self);
-        crate::reactor::off_pool(move || hub.meter_accept_stages(lock_us, stages)).await;
-        match child_commit.result {
-            Ok(r) => {
-                let parent_pub = parent;
-                let child_pub = child.clone();
-                let prevouts_c = child_commit.prevouts;
-                self.publish_1p1c(
-                    parent_pub, child_pub, origin, parent_res, r, prevouts_p, prevouts_c,
-                    removed_p, removed_c, admit,
-                )
-                .await
+        let parent_f = parent;
+        let child_f = child.clone();
+        let outcome = crate::reactor::off_pool(move || {
+            dirty.persist_in(&hub);
+            hub.meter_accept_stages(lock_us, stages);
+            match &outcome {
+                PairOutcome::Admitted => {
+                    hub.note_fee_flow_rates(&chunk_fees);
+                    let _ = hub.expire_stale();
+                }
+                PairOutcome::ParentFailed(e) if !matches!(e, AcceptError::MissingPrevout(_)) => {
+                    hub.note_if_accept_failure(&parent_f, e, origin);
+                }
+                PairOutcome::ChildFailed(e) if !matches!(e, AcceptError::MissingPrevout(_)) => {
+                    hub.note_if_pair_child_failure(&child_f, e, origin);
+                }
+                _ => {}
             }
-            Err(e) => {
-                let hub = Arc::clone(self);
-                let undone = child_commit.undone;
-                let replaced = parent_res.replaced_txs.clone();
-                let child_f = child.clone();
-                // Put the child's own conflicts back before dropping the
-                // parent. A spender of the parent that this commit evicted
-                // is what keeps the parent in.
-                let e = crate::reactor::off_pool(move || {
-                    if !matches!(e, AcceptError::MissingPrevout(_)) {
-                        hub.note_if_pair_child_failure(&child_f, &e, origin);
-                    }
-                    e
-                })
-                .await;
-                self.restore_replaced_async(undone).await;
-                let hub = Arc::clone(self);
-                crate::reactor::off_pool(move || hub.unlink_1p1c_parent(&parent_res)).await;
-                self.restore_replaced_async(replaced).await;
-                let hub = Arc::clone(self);
-                crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
-                PairOutcome::ChildFailed(e)
-            }
+            outcome
+        })
+        .await;
+        if let Some((pid, cid)) = promoted {
+            self.promote_orphans_async(pid).await;
+            self.promote_orphans_async(cid).await;
         }
+        outcome
     }
 
-    /// Package accept. Each member's scripts are awaited on the caller.
-    /// Isolated broadcast is queued after this function's trim.
-    ///
-    /// The whole admit, including `abandon_package` and the isolated kick,
-    /// runs on a task the request cannot cancel.
+    /// Package accept. Each member's scripts are staged off-lock, then the
+    /// whole package commits, trims, and publishes atomically under one write
+    /// lock with synchronous in-lock rollback.
     pub async fn accept_package_async(
         self: &Arc<Self>,
         txs: Vec<Transaction>,
@@ -7011,12 +6729,7 @@ impl MempoolHub {
         let hub = Arc::clone(self);
         crate::reactor::spawn_with_store_budget(async move {
             let _lane = hub.api_lane().await;
-            let guard = hub.begin_tentative_guard();
-            let accepted = hub
-                .admit_package_work(txs, guard.admit(), AdmitUnbroadcast::Skip)
-                .await;
-            guard.settle_async().await;
-            let accepted = accepted?;
+            let accepted = hub.admit_package_work(txs).await?;
             let ids: Vec<Txid> = accepted.iter().map(|r| r.txid).collect();
             let hub_k = Arc::clone(&hub);
             crate::reactor::off_pool(move || hub_k.kick_isolated_if_live(&ids)).await;
@@ -7026,13 +6739,11 @@ impl MempoolHub {
         .expect("package accept")
     }
 
-    /// [`Self::accept_package_async`] without the isolated kick, for a caller
-    /// that trims again afterwards. Callers spawn this with their own cleanup.
+    /// Stage every member off-lock, then commit, trim, and publish atomically
+    /// under one write lock.
     async fn admit_package_work(
         self: &Arc<Self>,
         txs: Vec<Transaction>,
-        admit: Tentative,
-        mark: AdmitUnbroadcast,
     ) -> Result<Vec<AcceptResult>, PackageReject> {
         let hub = Arc::clone(self);
         let txs_shape = txs.clone();
@@ -7055,9 +6766,8 @@ impl MempoolHub {
         let t0 = Instant::now();
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
-        let mut accepted: Vec<AcceptResult> = Vec::with_capacity(txs.len());
-        let mut prevouts: Vec<Vec<TxOut>> = Vec::with_capacity(txs.len());
-        let mut removed_shs: Vec<Vec<[u8; 32]>> = Vec::with_capacity(txs.len());
+        let mut tested = rbitcoin_mempool::TestedMembers::default();
+        let mut staged: Vec<rbitcoin_mempool::PreparedAdmit> = Vec::with_capacity(txs.len());
         for tx in &txs {
             let id = tx.compute_txid();
             let spec = AdmitSpec {
@@ -7067,12 +6777,13 @@ impl MempoolHub {
                 min_relay: member_min,
                 waive: false,
                 sibling_eviction: rbitcoin_mempool::SiblingEviction::for_package(txs.len()),
+                allow_replacement: true,
             };
             let prep = match self
                 .stage_scripts_scoped(
                     tx,
                     spec,
-                    None,
+                    Some(Arc::new(tested.clone())),
                     Some(Arc::clone(&package)),
                     &mut stages,
                     &mut lock_us,
@@ -7082,129 +6793,177 @@ impl MempoolHub {
                 Ok(p) => p,
                 Err(e) => {
                     let hub = Arc::clone(self);
-                    let stages_f = stages;
-                    let lock_f = lock_us;
-                    self.abandon_package_async(accepted).await;
                     let e = crate::reactor::off_pool(move || {
                         let us = t0.elapsed().as_micros() as u64;
-                        hub.meter_accept_stages(lock_f, stages_f);
+                        hub.meter_accept_stages(lock_us, stages);
                         hub.note_accept_failure(us, e)
                     })
                     .await;
                     return Err(PackageReject::member(id, e));
                 }
             };
-            let hub = Arc::clone(self);
-            let tx_c = Arc::new(tx.clone());
-            let committed = crate::reactor::off_pool_budgeted(move || {
-                let utxo = hub.utxo_provider();
-                let sample = hub.sample_chain_coins(&tx_c, &utxo);
-                let t_lock = Instant::now();
-                let (committed, member_removed, dirty, stages) = {
-                    let mut g = hub.lock_write();
-                    g.last_accept_stages = stages;
-                    let committed = hub.commit_rechecked(
-                        &mut g,
-                        Arc::clone(&tx_c),
-                        prep,
-                        &utxo,
-                        Some(admit),
-                        &sample,
-                    );
-                    let mut dirty =
-                        hub.note_committed(&mut g, &tx_c, TxOrigin::Local, mark, &committed.result);
-                    let mut member_removed = Vec::new();
-                    match &committed.result {
-                        Ok(r) => {
-                            // Only unindex `r.evicted` here. `r.replaced` rows
-                            // stay until `publish_in_lock` so a failed package
-                            // keeps the victim's `local_origin`, `unbroadcast`,
-                            // and relay rows across rollback (PR #3 commits
-                            // atomically in one lock).
-                            let (shs, dropped) = hub.unindex_absent_in(&g, &[], &r.evicted);
-                            member_removed = shs;
-                            dirty.dropped |= dropped;
-                            if !member_removed.is_empty() || dropped {
-                                hub.note_template_update();
-                                hub.publish_fee_floor_in(&g);
-                            }
-                        }
-                        Err(_) if !committed.failed_evict.is_empty() => {
-                            dirty.dropped |= hub.unindex_txids(&committed.failed_evict).1;
-                            hub.note_template_update();
-                            hub.publish_fee_floor_in(&g);
-                        }
-                        Err(_) => {}
-                    }
-                    Self::hold_committed(&mut g, admit, &committed.result);
-                    (committed, member_removed, dirty, g.last_accept_stages)
-                };
-                dirty.persist_in(&hub);
-                (
-                    committed,
-                    member_removed,
-                    stages,
-                    t_lock.elapsed().as_micros() as u64,
-                )
-            })
-            .await;
-            let (committed, member_removed, stages_c, lock_add) = committed;
-            stages = stages_c;
-            lock_us = lock_us.saturating_add(lock_add);
-            match committed.result {
-                Ok(r) => {
-                    prevouts.push(committed.prevouts);
-                    removed_shs.push(member_removed);
-                    accepted.push(r);
-                    self.park_after_tentative_commit().await;
-                }
-                Err(e) => {
-                    let undone = committed.undone;
-                    let stages_f = stages;
-                    let lock_f = lock_us;
-                    self.restore_replaced_async(undone).await;
-                    let hub = Arc::clone(self);
-                    crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
-                    self.abandon_package_async(accepted).await;
-                    let hub = Arc::clone(self);
-                    let e = crate::reactor::off_pool(move || {
-                        let us = t0.elapsed().as_micros() as u64;
-                        hub.meter_accept_stages(lock_f, stages_f);
-                        hub.note_accept_failure(us, e)
-                    })
-                    .await;
-                    return Err(PackageReject::member(id, e));
-                }
-            }
+            tested.push(Arc::new(tx.clone()));
+            tested.note_replaced(prep.staged_replaced.iter().copied());
+            staged.push(prep);
         }
         let hub = Arc::clone(self);
-        let (indexed, accepted) = crate::reactor::off_pool(move || {
-            let indexed = hub.index_accepted_package(
-                &txs,
-                &accepted,
-                &prevouts,
-                &removed_shs,
-                stages,
-                lock_us,
-                t0,
-                admit,
-            );
-            (indexed, accepted)
+        let txs_c = txs;
+        let (result, dirty, chunk_fees, stages_out, lock_out) =
+            crate::reactor::off_pool_budgeted(move || {
+                let utxo = hub.utxo_provider();
+                let bodies: Vec<Arc<Transaction>> =
+                    txs_c.iter().map(|t| Arc::new(t.clone())).collect();
+                let mut seen_txids: Vec<Txid> = Vec::with_capacity(bodies.len());
+                let samples: Vec<SampledCoins> = bodies
+                    .iter()
+                    .map(|b| {
+                        let s = hub.sample_chain_coins_after(b, &utxo, &seen_txids);
+                        seen_txids.push(b.compute_txid());
+                        s
+                    })
+                    .collect();
+                let accept_secs = hub.relay_now_secs();
+                let t_lock = Instant::now();
+                let (result, dirty, chunk_fees, stages_out) = {
+                    let mut g = hub.lock_write();
+                    g.last_accept_stages = stages;
+                    let mut accepted: Vec<AcceptResult> = Vec::with_capacity(bodies.len());
+                    let mut prevouts: Vec<Vec<TxOut>> = Vec::with_capacity(bodies.len());
+                    let mut all_victims: Vec<rbitcoin_mempool::UnlinkedVictim> = Vec::new();
+                    let mut fail: Option<(Txid, AcceptError, Vec<Txid>)> = None;
+                    for ((body, prep), sample) in bodies.iter().zip(staged).zip(samples.iter()) {
+                        let (committed, victims) = hub.commit_rechecked_batch(
+                            &mut g,
+                            Arc::clone(body),
+                            prep,
+                            &utxo,
+                            accept_secs,
+                            sample,
+                        );
+                        match committed.result {
+                            Ok(r) => {
+                                prevouts.push(committed.prevouts);
+                                accepted.push(r);
+                                all_victims.extend(victims);
+                            }
+                            Err(e) => {
+                                fail = Some((body.compute_txid(), e, committed.failed_evict));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some((id, e, failed_evict)) = fail {
+                        let mut gone: Vec<Txid> = failed_evict;
+                        for r in &accepted {
+                            gone.extend(r.evicted.iter().copied());
+                        }
+                        gone.extend(g.rollback_batch(&accepted, all_victims));
+                        let absent: Vec<Txid> =
+                            gone.into_iter().filter(|t| !g.graph.contains(t)).collect();
+                        let unsaved = hub.unindex_txids(&absent).1;
+                        if !absent.is_empty() {
+                            hub.note_template_update();
+                        }
+                        hub.publish_fee_floor_in(&g);
+                        (
+                            Err(PackageReject::member(id, e)),
+                            UnbroadcastDirty {
+                                added: false,
+                                dropped: unsaved,
+                            },
+                            Vec::new(),
+                            g.last_accept_stages,
+                        )
+                    } else {
+                        let trim_gone = g.evict_to_budget();
+                        if accepted.iter().any(|r| !g.graph.contains(&r.txid)) {
+                            let mut gone = trim_gone;
+                            for r in &accepted {
+                                gone.extend(r.evicted.iter().copied());
+                            }
+                            gone.extend(g.rollback_batch(&accepted, all_victims));
+                            let absent: Vec<Txid> =
+                                gone.into_iter().filter(|t| !g.graph.contains(t)).collect();
+                            let unsaved = hub.unindex_txids(&absent).1;
+                            if !absent.is_empty() {
+                                hub.note_template_update();
+                            }
+                            hub.publish_fee_floor_in(&g);
+                            (
+                                Err(PackageReject::whole(AcceptError::Policy("mempool full"))),
+                                UnbroadcastDirty {
+                                    added: false,
+                                    dropped: unsaved,
+                                },
+                                Vec::new(),
+                                g.last_accept_stages,
+                            )
+                        } else {
+                            g.sync_deaths();
+                            let (trim_removed, mut unsaved) = hub.unindex_txids(&trim_gone);
+                            if !trim_gone.is_empty() {
+                                hub.note_template_update();
+                            }
+                            let ids_for_fee: Vec<Txid> = accepted.iter().map(|r| r.txid).collect();
+                            let chunk_fees = Self::chunk_fees_in(&g, &ids_for_fee);
+                            let mut dirty = UnbroadcastDirty::default();
+                            for (i, ((body, r), prev)) in bodies
+                                .iter()
+                                .zip(accepted.iter())
+                                .zip(prevouts.iter())
+                                .enumerate()
+                            {
+                                let d = hub.note_committed(
+                                    &mut g,
+                                    body,
+                                    TxOrigin::Local,
+                                    AdmitUnbroadcast::Skip,
+                                    &Ok(r.clone()),
+                                );
+                                dirty.added |= d.added;
+                                dirty.dropped |= d.dropped;
+                                let extra = if i == 0 { trim_removed.as_slice() } else { &[] };
+                                unsaved |= hub.publish_in_lock(&g, body, r, prev, extra);
+                            }
+                            dirty.dropped |= unsaved;
+                            hub.publish_fee_floor_in(&g);
+                            (Ok(accepted), dirty, chunk_fees, g.last_accept_stages)
+                        }
+                    }
+                };
+                let lock_out = lock_us.saturating_add(t_lock.elapsed().as_micros() as u64);
+                (result, dirty, chunk_fees, stages_out, lock_out)
+            })
+            .await;
+        let us = t0.elapsed().as_micros() as u64;
+        let hub = Arc::clone(self);
+        let result = crate::reactor::off_pool(move || {
+            dirty.persist_in(&hub);
+            hub.meter_accept_stages(lock_out, stages_out);
+            match result {
+                Ok(accepted) => {
+                    hub.note_fee_flow_rates(&chunk_fees);
+                    let per = us / (accepted.len().max(1) as u64);
+                    for _ in 0..accepted.len() {
+                        hub.meter_accept_wall(per, true);
+                    }
+                    Ok(accepted)
+                }
+                Err(rej) => Err(PackageReject {
+                    member: rej.member,
+                    error: hub.note_accept_failure(us, rej.error),
+                }),
+            }
         })
         .await;
-        match indexed {
-            Err(e) => {
-                self.abandon_package_async(accepted).await;
-                let hub = Arc::clone(self);
-                crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
-                Err(PackageReject::whole(e))
-            }
-            Ok(ids) => {
-                for id in ids {
-                    self.promote_orphans_async(id).await;
+        match result {
+            Ok(accepted) => {
+                for r in &accepted {
+                    self.promote_orphans_async(r.txid).await;
                 }
                 Ok(accepted)
             }
+            Err(rej) => Err(rej),
         }
     }
 
@@ -7570,69 +7329,6 @@ impl MempoolHub {
     /// Core ancestor package size cap (count, not weight).
     pub fn max_package_count() -> usize {
         MAX_PACKAGE_COUNT
-    }
-
-    /// Trim and index under one write lock. Does not promote.
-    /// `Err` means trim dropped a member; the caller rolls the package back.
-    #[allow(clippy::too_many_arguments)] // one call site; stage inputs stay unbundled
-    fn index_accepted_package(
-        &self,
-        txs: &[Transaction],
-        accepted: &[AcceptResult],
-        prevouts: &[Vec<TxOut>],
-        removed_shs: &[Vec<[u8; 32]>],
-        stages: rbitcoin_mempool::AcceptStageUs,
-        lock_us: u64,
-        t0: Instant,
-        admit: Tentative,
-    ) -> Result<Vec<Txid>, AcceptError> {
-        let us = t0.elapsed().as_micros() as u64;
-        let (result, unsaved, chunk_fees) = {
-            let mut g = self.lock_write();
-            let gone = g.evict_to_budget(Some(admit.id));
-            let (trim_removed, mut unsaved) = self.unindex_txids(&gone);
-            if !gone.is_empty() {
-                self.note_template_update();
-            }
-            if accepted.iter().any(|r| !g.graph.contains(&r.txid)) {
-                self.publish_fee_floor_in(&g);
-                (
-                    Err(AcceptError::Policy("mempool full")),
-                    unsaved,
-                    Vec::new(),
-                )
-            } else {
-                let ids_for_fee: Vec<Txid> = accepted.iter().map(|r| r.txid).collect();
-                let chunk_fees = Self::chunk_fees_in(&g, &ids_for_fee);
-                let mut ids = Vec::with_capacity(accepted.len());
-                for (i, (tx, r)) in txs.iter().zip(accepted.iter()).enumerate() {
-                    let prev = prevouts.get(i).map(Vec::as_slice).unwrap_or(&[]);
-                    let mut extra = removed_shs.get(i).cloned().unwrap_or_default();
-                    if i == 0 && !trim_removed.is_empty() {
-                        extra.extend_from_slice(&trim_removed);
-                    }
-                    unsaved |= self.publish_in_lock(&g, tx, r, prev, &extra);
-                    ids.push(r.txid);
-                }
-                self.publish_fee_floor_in(&g);
-                (Ok(ids), unsaved, chunk_fees)
-            }
-        };
-        if unsaved {
-            self.persist_unbroadcast_drop();
-        }
-        self.meter_accept_stages(lock_us, stages);
-        match result {
-            Err(e) => Err(self.note_accept_failure(us, e)),
-            Ok(ids) => {
-                self.note_fee_flow_rates(&chunk_fees);
-                let per = us / (accepted.len().max(1) as u64);
-                for _ in 0..accepted.len() {
-                    self.meter_accept_wall(per, true);
-                }
-                Ok(ids)
-            }
-        }
     }
 
     /// Pool transactions one `generate` may put in the first block.
@@ -8305,7 +8001,7 @@ impl MempoolHub {
     /// given its orphans, and the count is of those.
     pub fn reorg_reaccept(self: &Arc<Self>, txs: &[Transaction]) -> usize {
         let utxo = self.utxo_provider();
-        let batch = self.begin_tentative();
+        let batch_secs = self.relay_now_secs();
         let unsaved = {
             let mut g = self.lock_write();
             let gone = g.begin_reorg();
@@ -8321,7 +8017,7 @@ impl MempoolHub {
         }
         let mut admitted: Vec<(&Transaction, Vec<TxOut>)> = Vec::new();
         for tx in txs.iter().filter(|t| !t.is_coinbase()) {
-            if let Ok(prevouts) = self.staged_reorg_admit(tx, &utxo, batch) {
+            if let Ok(prevouts) = self.staged_reorg_admit(tx, &utxo, batch_secs) {
                 admitted.push((tx, prevouts));
             }
         }
@@ -8373,7 +8069,7 @@ impl MempoolHub {
         self: &Arc<Self>,
         tx: &Transaction,
         utxo: &impl rbitcoin_mempool::UtxoProvider,
-        batch: Tentative,
+        accept_secs: u64,
     ) -> Result<Vec<TxOut>, AcceptError> {
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
@@ -8387,13 +8083,21 @@ impl MempoolHub {
             min_relay: Some(0),
             waive: false,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
+            allow_replacement: true,
         };
         let prep = self.admit_staged(tx, utxo, spec, None, &mut stages, &mut lock_us)?;
         let sample = self.sample_chain_coins(tx, utxo);
         let body = Arc::new(tx.clone());
         let (committed, unsaved) = {
             let mut g = self.lock_write();
-            let committed = self.commit_rechecked(&mut g, body, prep, utxo, Some(batch), &sample);
+            let committed = self.commit_rechecked(
+                &mut g,
+                body,
+                prep,
+                utxo,
+                CommitTrim::Defer { accept_secs },
+                &sample,
+            );
             let unsaved = match &committed.result {
                 Ok(r) => {
                     let (shs, unsaved) = self.unindex_absent_in(&g, &r.replaced, &r.evicted);
@@ -8821,130 +8525,6 @@ impl MempoolHub {
     #[cfg(all(debug_assertions, feature = "testutil"))]
     pub fn template_prev_waiters(&self) -> usize {
         self.template_prev_waiters.load(Ordering::SeqCst)
-    }
-
-    /// Local broadcasts waiting for the admit that holds their txid to settle.
-    #[cfg(all(debug_assertions, feature = "testutil"))]
-    pub fn tentative_waiters(&self) -> usize {
-        self.tentative_waiters.load(Ordering::SeqCst)
-    }
-
-    /// Start an admit whose members stay tentative until [`Self::settle`].
-    pub fn begin_tentative(&self) -> Tentative {
-        Tentative {
-            id: self.next_tentative.fetch_add(1, Ordering::Relaxed),
-            accept_secs: self.relay_now_secs(),
-        }
-    }
-
-    /// [`Self::begin_tentative`] with a drop guard for an admit on a task.
-    #[doc(hidden)]
-    pub fn begin_tentative_guard(self: &Arc<Self>) -> TentativeGuard {
-        TentativeGuard {
-            hub: Arc::clone(self),
-            admit: self.begin_tentative(),
-            armed: true,
-        }
-    }
-
-    /// `admit` is done: what it left in the pool stays. Wakes the local
-    /// broadcasts waiting on one of its members.
-    pub fn settle(&self, admit: Tentative) {
-        self.lock_write().settle_tentative(admit.id);
-        self.tentative_settled.notify_waiters();
-    }
-
-    /// [`Self::settle`] off the reactor.
-    pub async fn settle_async(self: &Arc<Self>, admit: Tentative) {
-        let hub = Arc::clone(self);
-        crate::reactor::off_pool(move || hub.settle(admit)).await;
-    }
-
-    /// Mark a member `admit` just committed, under that commit's write lock.
-    fn hold_committed(
-        g: &mut ActiveMempool,
-        admit: Tentative,
-        committed: &Result<AcceptResult, AcceptError>,
-    ) {
-        if let Ok(r) = committed {
-            g.hold_tentative(r.txid, admit.id);
-        }
-    }
-
-    /// Wait while an unsettled admit holds `txid`. True when `txid` is then
-    /// in the pool for good, false when it left.
-    async fn settled_in_pool(self: &Arc<Self>, txid: Txid) -> bool {
-        loop {
-            // `notify_waiters` leaves no permit for a future that has not been
-            // polled. Register before the read, or a settle while the read is
-            // in flight is lost and this waits forever.
-            let settled = self.tentative_settled.notified();
-            tokio::pin!(settled);
-            settled.as_mut().enable();
-            let hub = Arc::clone(self);
-            let (live, tentative) = crate::reactor::off_pool(move || {
-                let g = hub.lock_read();
-                (g.graph.contains(&txid), g.is_tentative(&txid))
-            })
-            .await;
-            // A tx the admit already removed is still inside that admit's
-            // rollback window: its conflicts are not back yet. Wait for the
-            // settle even though the txid is gone, then decide from the pool.
-            if !tentative {
-                return live;
-            }
-            #[cfg(all(debug_assertions, feature = "testutil"))]
-            self.tentative_waiters.fetch_add(1, Ordering::SeqCst);
-            #[cfg(all(debug_assertions, feature = "testutil"))]
-            let _leave = LeaveWait(&self.tentative_waiters);
-            settled.await;
-        }
-    }
-
-    /// Wait for the next admit to settle. True when one was in flight.
-    /// A transient conflict with a committed member is retried after this.
-    async fn wait_any_tentative(self: &Arc<Self>) -> bool {
-        // Register before the read, as in `settled_in_pool`.
-        let settled = self.tentative_settled.notified();
-        tokio::pin!(settled);
-        settled.as_mut().enable();
-        let hub = Arc::clone(self);
-        let held = crate::reactor::off_pool(move || hub.lock_read().tentative_len()).await;
-        if held == 0 {
-            return false;
-        }
-        #[cfg(all(debug_assertions, feature = "testutil"))]
-        self.tentative_waiters.fetch_add(1, Ordering::SeqCst);
-        #[cfg(all(debug_assertions, feature = "testutil"))]
-        let _leave = LeaveWait(&self.tentative_waiters);
-        settled.await;
-        true
-    }
-
-    /// [`Self::pause_after_tentative_commit`]. Returns at once unless a test
-    /// armed it.
-    async fn park_after_tentative_commit(&self) {
-        #[cfg(debug_assertions)]
-        if self.pause_after_tentative_commit.load(Ordering::Acquire) {
-            self.tentative_commit_parked.store(true, Ordering::Release);
-            while self.pause_after_tentative_commit.load(Ordering::Acquire) {
-                tokio::task::yield_now().await;
-            }
-            self.tentative_commit_parked.store(false, Ordering::Release);
-        }
-    }
-
-    /// [`Self::pause_after_broadcast_admit`]. Returns at once unless a test
-    /// armed it.
-    #[cfg(debug_assertions)]
-    async fn park_after_broadcast_admit(&self) {
-        if self.pause_after_broadcast_admit.load(Ordering::Acquire) {
-            self.broadcast_admit_parked.store(true, Ordering::Release);
-            while self.pause_after_broadcast_admit.load(Ordering::Acquire) {
-                tokio::task::yield_now().await;
-            }
-            self.broadcast_admit_parked.store(false, Ordering::Release);
-        }
     }
 
     /// `None` when connect holds the tip mutex. An armed thread-local sample
@@ -9889,44 +9469,335 @@ impl MempoolHub {
         txs: Vec<Transaction>,
         package_eval: bool,
     ) -> SubmitPackage {
-        let guard = self.begin_tentative_guard();
-        let admit = guard.admit();
-        let mut out = Vec::with_capacity(txs.len());
-        for tx in &txs {
-            out.push(self.accept_tx_defer_trim_async(tx.clone(), admit).await);
-        }
-        let hub = Arc::clone(self);
-        let txs_f = txs.clone();
-        let (out, rest) = crate::reactor::off_pool(move || {
-            let rest: Vec<Transaction> = txs_f
-                .iter()
-                .zip(out.iter())
-                .filter(|(tx, r)| {
-                    r.as_ref().err().is_some_and(package_rpc_retry)
-                        && !hub.contains(&tx.compute_txid())
-                })
-                .map(|(tx, _)| tx.clone())
-                .collect();
-            (out, rest)
-        })
-        .await;
-        let mut out = out;
-        let mut reason = None;
-        if package_eval && rest.len() >= 2 {
-            // `accept_package_async` kicks. This path trims once more below,
-            // so use the admit that does not kick and kick after that trim.
-            let admitted = self
-                .admit_package_work(rest.clone(), admit, AdmitUnbroadcast::Record)
+        let mut stages = rbitcoin_mempool::AcceptStageUs::default();
+        let mut lock_us = 0u64;
+        let t0 = Instant::now();
+        let mut pass1_tested = rbitcoin_mempool::TestedMembers::default();
+        let mut pass1: Vec<Result<rbitcoin_mempool::PreparedAdmit, AcceptError>> =
+            Vec::with_capacity(txs.len());
+        let mut pass1_indices: Vec<(usize, Transaction, rbitcoin_mempool::PreparedAdmit)> =
+            Vec::new();
+        for (i, tx) in txs.iter().enumerate() {
+            let spec = AdmitSpec {
+                report_orphans: true,
+                fee_delta: rbitcoin_mempool::IncomingDelta::FromSnapshot,
+                time_prepare_lock: false,
+                min_relay: None,
+                waive: false,
+                sibling_eviction: rbitcoin_mempool::SiblingEviction::On,
+                allow_replacement: true,
+            };
+            match self
+                .stage_scripts_scoped(
+                    tx,
+                    spec,
+                    Some(Arc::new(pass1_tested.clone())),
+                    None,
+                    &mut stages,
+                    &mut lock_us,
+                )
                 .await
-                .map_err(|r| r.error);
-            reason = Self::note_package_eval(&txs, &rest, &mut out, admitted);
+            {
+                Ok(prep) => {
+                    pass1_tested.push(Arc::new(tx.clone()));
+                    pass1_tested.note_replaced(prep.staged_replaced.iter().copied());
+                    pass1_indices.push((i, tx.clone(), prep.clone()));
+                    pass1.push(Ok(prep));
+                }
+                Err(e) => {
+                    pass1.push(Err(e));
+                }
+            }
+        }
+        let rest: Vec<(usize, Transaction)> = txs
+            .iter()
+            .enumerate()
+            .zip(pass1.iter())
+            .filter(|((_, _), r)| r.as_ref().err().is_some_and(package_rpc_retry))
+            .map(|((i, tx), _)| (i, tx.clone()))
+            .collect();
+        let rest_txs: Vec<Transaction> = rest.iter().map(|(_, tx)| tx.clone()).collect();
+        let mut pass2_staged: Option<Vec<(usize, Transaction, rbitcoin_mempool::PreparedAdmit)>> =
+            None;
+        let mut pass2_err: Option<AcceptError> = None;
+        if package_eval && rest_txs.len() >= 2 {
+            let hub = Arc::clone(self);
+            let rest_shape = rest_txs.clone();
+            let tested_snap = Arc::new(pass1_tested.clone());
+            let checked = crate::reactor::off_pool_budgeted(move || {
+                Self::check_package_shape(&rest_shape)?;
+                let package = PackageMembers::new(&rest_shape)?;
+                let utxo = hub.utxo_provider();
+                let sat_kvb = hub.min_relay_sat_kvb();
+                let g = hub.lock_read();
+                let bps = g.graph.bytes_per_sigop();
+                let member_min = if g.package_meets_min_relay_with_tested(
+                    &rest_shape,
+                    &utxo,
+                    sat_kvb,
+                    bps,
+                    Some(&tested_snap),
+                ) {
+                    Some(0)
+                } else {
+                    None
+                };
+                Ok::<_, AcceptError>((member_min, package))
+            })
+            .await;
+            match checked {
+                Ok((member_min, package)) => {
+                    let mut rest_tested = pass1_tested;
+                    let mut staged = Vec::with_capacity(rest.len());
+                    let mut failed = None;
+                    for (i, tx) in &rest {
+                        let spec = AdmitSpec {
+                            report_orphans: true,
+                            fee_delta: rbitcoin_mempool::IncomingDelta::FromSnapshot,
+                            time_prepare_lock: true,
+                            min_relay: member_min,
+                            waive: false,
+                            sibling_eviction: rbitcoin_mempool::SiblingEviction::for_package(
+                                rest.len(),
+                            ),
+                            allow_replacement: true,
+                        };
+                        match self
+                            .stage_scripts_scoped(
+                                tx,
+                                spec,
+                                Some(Arc::new(rest_tested.clone())),
+                                Some(Arc::clone(&package)),
+                                &mut stages,
+                                &mut lock_us,
+                            )
+                            .await
+                        {
+                            Ok(prep) => {
+                                rest_tested.push(Arc::new(tx.clone()));
+                                rest_tested.note_replaced(prep.staged_replaced.iter().copied());
+                                staged.push((*i, tx.clone(), prep));
+                            }
+                            Err(e) => {
+                                failed = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = failed {
+                        pass2_err = Some(e);
+                    } else {
+                        pass2_staged = Some(staged);
+                    }
+                }
+                Err(e) => {
+                    pass2_err = Some(e);
+                }
+            }
         }
         let hub = Arc::clone(self);
-        let rows = crate::reactor::off_pool(move || {
-            hub.package_rows_after_eval(&txs, out, rest, reason, admit)
+        let txs_c = txs;
+        let (rows, dirty, chunk_fees, promoted) = crate::reactor::off_pool_budgeted(move || {
+            let utxo = hub.utxo_provider();
+            let mut seen_txids: Vec<Txid> = Vec::new();
+            let mut sample_all = |v: Vec<(usize, Transaction, rbitcoin_mempool::PreparedAdmit)>| {
+                v.into_iter()
+                    .map(|(i, tx, prep)| {
+                        let body = Arc::new(tx);
+                        let sample = hub.sample_chain_coins_after(&body, &utxo, &seen_txids);
+                        seen_txids.push(body.compute_txid());
+                        (i, body, prep, sample)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let p1_items = sample_all(pass1_indices);
+            let p2_items = pass2_staged.map(sample_all);
+            let accept_secs = hub.relay_now_secs();
+            let (rows, dirty, chunk_fees, promoted) = {
+                let mut g = hub.lock_write();
+                g.last_accept_stages = stages;
+                let mut out: Vec<Result<AcceptResult, AcceptError>> = pass1
+                    .into_iter()
+                    .map(|r| match r {
+                        Ok(_) => Err(AcceptError::Policy("mempool full")),
+                        Err(e) => Err(e),
+                    })
+                    .collect();
+                let mut all_evicted: Vec<Txid> = Vec::new();
+                let mut p1_committed: Vec<(usize, Arc<Transaction>, AcceptResult, Vec<TxOut>)> =
+                    Vec::new();
+                for (i, body, prep, sample) in p1_items {
+                    let (committed, _victims) = hub.commit_rechecked_batch(
+                        &mut g,
+                        Arc::clone(&body),
+                        prep,
+                        &utxo,
+                        accept_secs,
+                        &sample,
+                    );
+                    match committed.result {
+                        Ok(r) => {
+                            all_evicted.extend(r.replaced.iter().copied());
+                            all_evicted.extend(r.evicted.iter().copied());
+                            out[i] = Ok(r.clone());
+                            p1_committed.push((i, body, r, committed.prevouts));
+                        }
+                        Err(e) => {
+                            all_evicted.extend(committed.failed_evict);
+                            out[i] = Err(e);
+                        }
+                    }
+                }
+                let mut p2_committed: Vec<(usize, Arc<Transaction>, AcceptResult, Vec<TxOut>)> =
+                    Vec::new();
+                let mut rest_err: Option<AcceptError> = pass2_err;
+                if let Some(items) = p2_items {
+                    let mut rest_accepted: Vec<AcceptResult> = Vec::with_capacity(items.len());
+                    let mut rest_victims: Vec<rbitcoin_mempool::UnlinkedVictim> = Vec::new();
+                    for (i, body, prep, sample) in items {
+                        let (committed, victims) = hub.commit_rechecked_batch(
+                            &mut g,
+                            Arc::clone(&body),
+                            prep,
+                            &utxo,
+                            accept_secs,
+                            &sample,
+                        );
+                        match committed.result {
+                            Ok(r) => {
+                                rest_accepted.push(r.clone());
+                                rest_victims.extend(victims);
+                                p2_committed.push((i, body, r, committed.prevouts));
+                            }
+                            Err(e) => {
+                                all_evicted.extend(committed.failed_evict);
+                                for r in &rest_accepted {
+                                    all_evicted.extend(r.evicted.iter().copied());
+                                }
+                                all_evicted.extend(g.rollback_batch(
+                                    &rest_accepted,
+                                    std::mem::take(&mut rest_victims),
+                                ));
+                                p2_committed.clear();
+                                rest_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if rest_err.is_none() {
+                        let trim_gone = g.evict_to_budget();
+                        all_evicted.extend(trim_gone);
+                        if rest_accepted.iter().any(|r| !g.graph.contains(&r.txid)) {
+                            for r in &rest_accepted {
+                                all_evicted.extend(r.evicted.iter().copied());
+                            }
+                            all_evicted.extend(g.rollback_batch(&rest_accepted, rest_victims));
+                            all_evicted.extend(g.evict_to_budget());
+                            p2_committed.clear();
+                            rest_err = Some(AcceptError::Policy("mempool full"));
+                        }
+                    } else {
+                        all_evicted.extend(g.evict_to_budget());
+                    }
+                } else {
+                    all_evicted.extend(g.evict_to_budget());
+                }
+                g.sync_deaths();
+                let absent_evicted: Vec<Txid> = all_evicted
+                    .into_iter()
+                    .filter(|t| !g.graph.contains(t))
+                    .collect();
+                let (evicted_shs, mut unsaved) = hub.unindex_txids(&absent_evicted);
+                if !absent_evicted.is_empty() {
+                    hub.note_template_update();
+                }
+                let mut dirty = UnbroadcastDirty::default();
+                let mut live_ids = Vec::new();
+                let mut published_first = false;
+                for (i, body, r, prev) in p1_committed.into_iter().chain(p2_committed) {
+                    if !g.graph.contains(&r.txid) {
+                        out[i] = Err(AcceptError::Policy("mempool full"));
+                        continue;
+                    }
+                    out[i] = Ok(r.clone());
+                    let d = hub.note_committed(
+                        &mut g,
+                        &body,
+                        TxOrigin::Local,
+                        AdmitUnbroadcast::Record,
+                        &Ok(r.clone()),
+                    );
+                    dirty.added |= d.added;
+                    dirty.dropped |= d.dropped;
+                    let extra = if !published_first {
+                        published_first = true;
+                        evicted_shs.as_slice()
+                    } else {
+                        &[]
+                    };
+                    unsaved |= hub.publish_in_lock(&g, &body, &r, &prev, extra);
+                    live_ids.push(r.txid);
+                }
+                dirty.dropped |= unsaved;
+                let chunk_fees = Self::chunk_fees_in(&g, &live_ids);
+                hub.publish_fee_floor_in(&g);
+                let admitted = rest_err.map_or_else(|| Ok(Vec::new()), Err);
+                let mut reason = if package_eval && rest_txs.len() >= 2 {
+                    Self::note_package_eval(&txs_c, &rest_txs, &mut out, admitted)
+                } else {
+                    None
+                };
+                let kept = |txid: &Txid| g.graph.contains(txid);
+                let package_kept =
+                    rest_txs.len() >= 2 && rest_txs.iter().all(|tx| kept(&tx.compute_txid()));
+                let fee_with =
+                    package_kept.then(|| rest_txs.iter().map(|tx| tx.compute_txid()).collect());
+                let mut rows = Vec::with_capacity(txs_c.len());
+                for (tx, mut slot) in txs_c.iter().zip(out) {
+                    let id = tx.compute_txid();
+                    let in_package = fee_with
+                        .as_ref()
+                        .is_some_and(|ids: &Vec<Txid>| ids.contains(&id));
+                    if kept(&id) {
+                        if slot.is_err() {
+                            if let Some(ok) = hub.live_accept_result_in(&g, &id) {
+                                slot = Ok(ok);
+                            }
+                        }
+                    } else if slot.is_ok() {
+                        reason = None;
+                        slot = Err(AcceptError::Policy("mempool full"));
+                    }
+                    rows.push(SubmitPackageRow {
+                        result: slot,
+                        fee_with: in_package.then(|| fee_with.clone().unwrap_or_default()),
+                    });
+                }
+                (SubmitPackage { rows, reason }, dirty, chunk_fees, live_ids)
+            };
+            (rows, dirty, chunk_fees, promoted)
         })
         .await;
-        guard.settle_async().await;
+        let us = t0.elapsed().as_micros() as u64;
+        let hub = Arc::clone(self);
+        let promoted_c = promoted.clone();
+        crate::reactor::off_pool(move || {
+            dirty.persist_in(&hub);
+            hub.meter_accept_stages(lock_us, stages);
+            hub.note_fee_flow_rates(&chunk_fees);
+            if !promoted_c.is_empty() {
+                let per = us / (promoted_c.len() as u64);
+                for _ in &promoted_c {
+                    hub.meter_accept_wall(per, true);
+                }
+            }
+            hub.kick_isolated_if_live(&promoted_c);
+            let _ = hub.expire_stale();
+        })
+        .await;
+        for id in promoted {
+            self.promote_orphans_async(id).await;
+        }
         rows
     }
 
@@ -9962,83 +9833,22 @@ impl MempoolHub {
         package_eval_reason(&e)
     }
 
-    fn package_rows_after_eval(
-        &self,
-        txs: &[Transaction],
-        out: Vec<Result<AcceptResult, AcceptError>>,
-        rest: Vec<Transaction>,
-        mut reason: Option<&'static str>,
-        admit: Tentative,
-    ) -> SubmitPackage {
-        self.trim_over_budget(admit);
-        let live: Vec<Txid> = txs.iter().map(|tx| tx.compute_txid()).collect();
-        self.kick_isolated_if_live(&live);
-        let kept = |txid: &Txid| self.kept_after_trim(txid);
-        let package_kept = rest.len() >= 2 && rest.iter().all(|tx| kept(&tx.compute_txid()));
-        let fee_with = package_kept.then(|| rest.iter().map(|tx| tx.compute_txid()).collect());
-        let mut rows = Vec::with_capacity(txs.len());
-        for (tx, mut slot) in txs.iter().zip(out) {
-            let id = tx.compute_txid();
-            let in_package = fee_with
-                .as_ref()
-                .is_some_and(|ids: &Vec<Txid>| ids.contains(&id));
-            if kept(&id) {
-                if let Some(mut ok) = self.live_accept_result(&id) {
-                    // `live_accept_result` only rebuilds fee and weight. The
-                    // individual admit already named who it replaced.
-                    if let Ok(prev) = &slot {
-                        ok.replaced = prev.replaced.clone();
-                        ok.replaced_txs = prev.replaced_txs.clone();
-                    }
-                    slot = Ok(ok);
-                }
-            } else if slot.is_ok() {
-                // Core's post-trim recheck names the package `transaction failed`.
-                reason = None;
-                slot = Err(AcceptError::Policy("mempool full"));
-            }
-            rows.push(SubmitPackageRow {
-                result: slot,
-                fee_with: in_package.then(|| fee_with.clone().unwrap_or_default()),
-            });
-        }
-        SubmitPackage { rows, reason }
-    }
-
-    /// Core `LimitMempoolSize` after the last member of `admit`.
-    #[doc(hidden)]
-    pub fn trim_over_budget(&self, admit: Tentative) {
-        let unsaved = {
-            let mut g = self.lock_write();
-            let gone = g.evict_to_budget(Some(admit.id));
-            if gone.is_empty() {
-                false
-            } else {
-                let u = self.unindex_txids(&gone).1;
-                self.note_template_update();
-                self.publish_fee_floor_in(&g);
-                u
-            }
-        };
-        if unsaved {
-            self.persist_unbroadcast_drop();
-        }
-    }
-
     #[doc(hidden)]
     pub fn live_accept_result(&self, txid: &Txid) -> Option<AcceptResult> {
-        let (txid, fee_sat, weight, slot, seq) = {
-            let g = self.lock_read();
-            let e = g.graph.get(txid)?;
-            (
-                e.txid,
-                e.fee_sat,
-                e.adjusted_weight(g.graph.bytes_per_sigop()),
-                e.slot,
-                // Already live: no row before now belongs to this result.
-                g.mempool_sequence(),
-            )
-        };
+        let g = self.lock_read();
+        self.live_accept_result_in(&g, txid)
+    }
+
+    fn live_accept_result_in(&self, g: &ActiveMempool, txid: &Txid) -> Option<AcceptResult> {
+        let e = g.graph.get(txid)?;
+        let (txid, fee_sat, weight, slot, seq) = (
+            e.txid,
+            e.fee_sat,
+            e.adjusted_weight(g.graph.bytes_per_sigop()),
+            e.slot,
+            // Already live: no row before now belongs to this result.
+            g.mempool_sequence(),
+        );
         let began = seq;
         Some(AcceptResult {
             txid,

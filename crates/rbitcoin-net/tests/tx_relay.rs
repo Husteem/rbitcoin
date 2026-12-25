@@ -63,6 +63,7 @@ fn accept_with_custom_utxo(
         min_relay: None,
         waive: matches!(origin, TxOrigin::Relay(Some(_))),
         sibling_eviction: rbitcoin_mempool::SiblingEviction::On,
+        allow_replacement: true,
     };
     let prep = hub.prepare_admit_only(tx, utxo, spec, None, &mut stages, &mut lock_us)?;
     let t_script = Instant::now();
@@ -76,7 +77,7 @@ fn accept_with_custom_utxo(
         utxo,
         origin,
         rbitcoin_net::tx_relay::AdmitUnbroadcast::Skip,
-        None,
+        rbitcoin_net::tx_relay::CommitTrim::Immediate,
         stages,
         lock_us,
         t0,
@@ -572,7 +573,7 @@ fn tip_script_pres_matching_wtxid_and_legacy_skip() {
 }
 
 /// Spend `prev` to one OP_TRUE output of `value`.
-fn spend_vout(prev: OutPoint, value: u64) -> Transaction {
+pub(super) fn spend_vout(prev: OutPoint, value: u64) -> Transaction {
     let mut tx = spend_true(prev.txid, 0, op_true_script());
     tx.input[0].previous_output = prev;
     tx.output[0].value = Amount::from_sat(value);
@@ -1732,14 +1733,6 @@ fn live_pool_recent_accepts_and_1p1c_rollback() {
     hub.admit(&sib).expect("paying sibling of live parent");
     assert!(hub.relay_seq_of(&sib_w).is_some());
     assert!(hub.accept_time_txid(&sib_id).is_some());
-    // A 1p1c rollback keeps a parent that another admit's child spends.
-    let parent_res = hub
-        .live_accept_result(&lpid)
-        .expect("the parent is still live");
-    block_on_test(hub.rollback_1p1c_parent_async(parent_res));
-    assert!(hub.contains(&lpid));
-    assert!(hub.contains(&sib_id));
-    assert!(hub.relay_seq_of(&sib_w).is_some());
     // Local submit does not pair a child with an extra-compact parent (Core parity).
     let lp2 = Transaction {
         output: vec![
@@ -2790,48 +2783,6 @@ fn child_failure_publishes_the_floor_with_the_conflict_back() {
         hub.fee_floor_sat_kvb(),
         full,
         "the published floor includes the restored conflict"
-    );
-}
-
-/// A parent that another transaction spends stays, and so does the
-/// replacement. A later return of the conflict does not erase that row.
-#[test]
-fn a_parent_that_stays_keeps_its_replacement() {
-    use rbitcoin_mempool::RemovalReason;
-    let (_store, q, cbs) = pad_cbs(2);
-    let dir = tmp();
-    let spk = op_true_script();
-    let hub = MempoolHub::open(&dir, q).unwrap();
-    hub.set_relay_enabled(true);
-    let victim = spend_true(cbs[0], 1_000, spk.clone());
-    let victim_id = victim.compute_txid();
-    hub.admit(&victim).expect("victim");
-    hub.lock_write().trust_kept.insert(victim_id);
-    let parent = spend_true(cbs[0], 50_000, spk);
-    let parent_res = hub.admit(&parent).expect("parent replaces the victim");
-    let parent_id = parent_res.txid;
-    assert!(parent_res.replaced_trust.contains(&victim_id));
-    assert!(!hub.contains(&victim_id));
-    let child = spend_vout(
-        OutPoint::new(parent_id, 0),
-        parent.output[0].value.to_sat() - 10_000,
-    );
-    hub.admit(&child).expect("a child keeps the parent");
-    block_on_test(hub.rollback_1p1c_parent_async(parent_res));
-    assert!(hub.contains(&parent_id), "the spent parent stays");
-    assert!(!hub.contains(&victim_id));
-    assert!(
-        !hub.lock_read().trust_kept.contains(&victim_id),
-        "a replacement that stayed keeps the mark it took"
-    );
-    assert!(hub.remove_for_block(&[parent_id]) >= 1);
-    hub.admit(&victim)
-        .expect("the conflict can return once the parent is gone");
-    assert!(
-        hub.removed_rows().rows.iter().any(|row| {
-            row.txid == victim_id && row.reason == RemovalReason::Replaced { by: parent_id }
-        }),
-        "the stayed replacement still replaced the conflict"
     );
 }
 
@@ -4547,67 +4498,53 @@ fn orphan_park_local_and_relay_erasure_rules() {
     );
 }
 
-/// A local replacement that conflicts with a committed package member is a
-/// transient `RbfInsufficient`. It must wait for the package, then replace the
-/// victim the rollback restores.
+/// Because a package commits atomically, a local replacement that conflicts
+/// with a staged member replaces the live conflict immediately while the
+/// package child runs scripts.
 #[test]
 fn broadcast_replaces_the_conflict_a_failed_package_restores() {
     let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
     let spk = op_true_script();
-    // A is live at 1,000 sat fee. B replaces it at 5,000. C replaces A at
-    // 3,000: too little for B, enough for A once the rollback restores it.
+    // A is live at 1,000 sat fee. B replaces it at 5,000 inside a failing
+    // package. Because the package commits atomically, B is never exposed and
+    // C (3,000) replaces A immediately while the child runs scripts.
     let a = spend_true(cbs[0], 1_000, spk.clone());
-    let b = spend_true(cbs[0], 5_000, spk.clone());
-    let c = spend_true(cbs[0], 3_000, spk.clone());
+    let b = spend_true(cbs[0], 5_000, ScriptBuf::from_bytes(vec![0x00]));
+    let c = spend_true(cbs[0], 3_000, spk);
     let a_id = a.compute_txid();
     let b_id = b.compute_txid();
     let c_id = c.compute_txid();
     hub.admit(&a).expect("A is live");
+    let bad_child = spend_vout(OutPoint::new(b_id, 0), 1);
+    let bad_child_id = bad_child.compute_txid();
 
-    let mut bad_child = tx_v2(
-        vec![tx_in_out_rbf(OutPoint::new(b_id, 0))],
-        vec![tx_out(1_000, spk)],
-    );
-    bad_child.input[0].witness = Witness::from_slice(&[vec![0x01], vec![0x50, 0x01]]);
-
-    // As on a runner with one API script lane permit (macOS CI): the parked
-    // package takes that one. One more lets the broadcast reach the
-    // tentative wait instead of waiting on the lane, which this test pins.
+    // As on a runner with one API script lane permit (macOS CI): the package
+    // call holds that one. Adding a permit lets `broadcast_local_async` run
+    // inside the staging window instead of deadlocking on the lane.
     let lane = hub.api_script_lane();
     let spare = lane.available_permits().saturating_sub(1) as u32;
     let _held = (spare > 0).then(|| lane.clone().try_acquire_many_owned(spare).unwrap());
     lane.add_permits(1);
-    hub.pause_after_tentative_commit
-        .store(true, Ordering::Release);
-    let hub_pkg = Arc::clone(&hub);
-    let pkg =
-        std::thread::spawn(move || block_on(hub_pkg.accept_package_async(vec![b, bad_child])));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !hub.contains(&b_id) || !hub.tentative_commit_parked.load(Ordering::Acquire) {
-        assert!(Instant::now() < deadline, "the package did not commit B");
-        std::thread::yield_now();
-    }
 
-    let hub_send = Arc::clone(&hub);
-    let send = std::thread::spawn(move || block_on(hub_send.broadcast_local_async(c, None)));
-    while !send.is_finished() && hub.tentative_waiters() == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "the broadcast neither answered nor waited"
+    let (hub_h, c_h) = (Arc::clone(&hub), c);
+    let c_res = Arc::new(std::sync::Mutex::new(None));
+    let c_out = Arc::clone(&c_res);
+    hub.set_before_scripts(bad_child_id, move || {
+        let hub_t = Arc::clone(&hub_h);
+        let c_t = c_h.clone();
+        *c_out.lock().unwrap() = Some(
+            std::thread::spawn(move || {
+                assert!(hub_t.contains(&a_id) && !hub_t.contains(&b_id));
+                block_on(hub_t.broadcast_local_async(c_t, None))
+            })
+            .join()
+            .unwrap(),
         );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(
-        !send.is_finished(),
-        "the broadcast answered before the package settled"
-    );
-
-    hub.pause_after_tentative_commit
-        .store(false, Ordering::Release);
-    assert!(pkg.join().expect("join the package").is_err());
-    let sent = send.join().expect("join the broadcast");
+    });
+    assert!(block_on(hub.accept_package_async(vec![b, bad_child])).is_err());
+    let sent = c_res.lock().unwrap().take().expect("broadcast ran");
     assert_eq!(
-        sent.expect("C replaces A after the rollback"),
+        sent.expect("C replaces A immediately"),
         LocalBroadcast::Admitted
     );
     assert!(hub.contains(&c_id));
@@ -4615,109 +4552,28 @@ fn broadcast_replaces_the_conflict_a_failed_package_restores() {
     assert!(!hub.contains(&b_id));
 }
 
-/// Every member of one tentative admit takes the admit's accept time, as
-/// Core's `ProcessNewPackage` reads `GetTime()` once: a clock that ticks
-/// between two member commits does not split the package's relay age.
+/// Every member of one atomic package commit takes the commit's accept time,
+/// as Core's `ProcessNewPackage` reads `GetTime()` once: a clock that ticks
+/// while the child runs scripts does not split the package's relay age.
 #[test]
 fn package_members_share_one_accept_time() {
     let (_store, _dir, _q, cbs, hub) = pad_relay_hub(4);
     let start = 1_900_000_000u64;
 
-    // Members committed one by one, as `submitpackage` tries each alone.
     hub.note_mock_now(start);
-    let admit = hub.begin_tentative();
-    let a = spend_true(cbs[0], 10_000, op_true_script());
-    block_on_test(hub.accept_tx_defer_trim_async(a.clone(), admit)).expect("a pays for itself");
-    hub.note_mock_now(start + 1);
-    let b = spend_true(cbs[1], 10_000, op_true_script());
-    block_on_test(hub.accept_tx_defer_trim_async(b.clone(), admit)).expect("b pays for itself");
-    hub.settle(admit);
-    assert_eq!(hub.accept_time(&a.compute_wtxid()), Some(start));
-    assert_eq!(hub.accept_time(&b.compute_wtxid()), Some(start));
-
-    // A package admit whose clock ticks between its two commits.
-    hub.note_mock_now(start + 10);
     let parent = spend_true(cbs[2], 1, op_true_script());
     let child = spend_vout(
         OutPoint::new(parent.compute_txid(), 0),
         50_0000_0000 - 1 - 50_000,
     );
-    hub.pause_after_tentative_commit
-        .store(true, Ordering::Release);
-    let hub_pkg = Arc::clone(&hub);
-    let (p, c) = (parent.clone(), child.clone());
-    let pkg = std::thread::spawn(move || block_on(hub_pkg.accept_package_async(vec![p, c])));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !hub.tentative_commit_parked.load(Ordering::Acquire) {
-        assert!(Instant::now() < deadline, "the package did not commit");
-        std::thread::yield_now();
-    }
-    hub.note_mock_now(start + 11);
-    hub.pause_after_tentative_commit
-        .store(false, Ordering::Release);
-    pkg.join().unwrap().expect("the package enters");
-    assert_eq!(hub.accept_time(&parent.compute_wtxid()), Some(start + 10));
-    assert_eq!(hub.accept_time(&child.compute_wtxid()), Some(start + 10));
-}
-
-/// A broadcast whose tx a package already removed waits for that admit to
-/// settle. The conflicts are not back yet, so re-admitting in that window
-/// would take their inputs and drop the restore.
-#[test]
-fn broadcast_waits_for_settle_after_its_tx_left() {
-    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
-    let parent = spend_true(cbs[7], 10_000, op_true_script());
-    let child = spend_vout(OutPoint::new(parent.compute_txid(), 0), 9_000);
-    let child_id = child.compute_txid();
-
-    // The parent is a package member whose admit has not settled. The child
-    // inherits that mark when relay admits it.
-    let admit = hub.begin_tentative();
-    block_on_test(hub.accept_tx_defer_trim_async(parent.clone(), admit))
-        .expect("the parent pays for itself");
-    hub.pause_after_broadcast_admit
-        .store(true, Ordering::Release);
-    let hub_send = Arc::clone(&hub);
-    let send = std::thread::spawn(move || block_on(hub_send.broadcast_local_async(child, None)));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !hub.broadcast_admit_parked.load(Ordering::Acquire) {
-        assert!(
-            Instant::now() < deadline,
-            "the broadcast did not admit the child"
-        );
-        std::thread::yield_now();
-    }
-
-    // The package takes the child back while its mark remains, then the
-    // broadcast resumes. It must wait for the settle, not re-admit immediately.
-    {
-        let mut g = hub.lock_write();
-        g.remove_txid(&child_id, rbitcoin_net::Removal::Undo)
-            .expect("the child is live");
-    }
-    hub.pause_after_broadcast_admit
-        .store(false, Ordering::Release);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !send.is_finished() && hub.tentative_waiters() == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "the broadcast neither answered nor waited"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(
-        !send.is_finished(),
-        "the broadcast answered before the admit settled"
-    );
-    assert!(hub.tentative_waiters() > 0);
-
-    hub.settle(admit);
-    let sent = send.join().expect("join the broadcast");
-    assert_eq!(
-        sent.expect("the parent is pooled"),
-        LocalBroadcast::Admitted
-    );
-    assert!(hub.contains(&child_id));
+    let hub_h = Arc::clone(&hub);
+    hub.set_before_scripts(child.compute_txid(), move || {
+        hub_h.note_mock_now(start + 1);
+    });
+    block_on(hub.accept_package_async(vec![parent.clone(), child.clone()]))
+        .expect("the package enters");
+    assert_eq!(hub.accept_time(&parent.compute_wtxid()), Some(start + 1));
+    assert_eq!(hub.accept_time(&child.compute_wtxid()), Some(start + 1));
 }
 
 /// Core's `ProcessValidTx` erases a relayed 1p1c parent's parked copy by
@@ -5545,17 +5401,8 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
         let mut g = hub3.lock_write();
         g.max_weight = g.graph.total_weight();
     }
-    let package = hub3.begin_tentative();
-    block_on_test(hub3.accept_tx_defer_trim_async(paying_parent.clone(), package))
-        .expect("package parent");
-    assert!(
-        hub3.try_contains(&filler.compute_txid()),
-        "a package member must not trim until the child is in"
-    );
-    block_on_test(hub3.accept_tx_defer_trim_async(paying_child.clone(), package))
-        .expect("package child");
-    hub3.trim_over_budget(package);
-    hub3.settle(package);
+    block_on_test(hub3.accept_package_async(vec![paying_parent.clone(), paying_child.clone()]))
+        .expect("package commits");
     assert!(hub3.try_contains(&paying_parent.compute_txid()));
     assert!(hub3.try_contains(&paying_child.compute_txid()));
     assert!(
@@ -7010,6 +6857,7 @@ fn contains_wtxid_during_slow_utxo_prepare() {
             min_relay: None,
             waive: false,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::On,
+            allow_replacement: true,
         };
         h.prepare_admit_only(&tx, &stall, spec, None, &mut stages, &mut lock_us)
     });
@@ -11772,14 +11620,11 @@ fn pair_publish_keeps_make_room_victim_re_admitted_before_publish() {
     hub.admit(&victim).expect("victim");
     hub.admit(&other).expect("other");
     hub.admit(&third).expect("third");
-    // Now live_count (3) >= slot_max (3) and > live_limit (2), so parent's
-    // make_room() evicts victim.
     {
         let mut g = hub.lock_write();
         g.store.slot_max = 3;
         g.store.live_limit = 2;
     }
-
     let parent = spend_true(cbs[2], 1, spk);
     let child = spend_vout(
         OutPoint::new(parent.compute_txid(), 0),
@@ -11790,23 +11635,10 @@ fn pair_publish_keeps_make_room_victim_re_admitted_before_publish() {
         block_on(hub.accept_tx_from_work(child, TxOrigin::Relay(Some(7)), None)),
         Err(AcceptError::Orphaned { .. })
     ));
-
-    hub.pause_after_tentative_commit
-        .store(true, Ordering::Release);
-    let hub_p = Arc::clone(&hub);
-    let pair = std::thread::spawn(move || {
-        block_on(hub_p.accept_tx_from_work(parent, TxOrigin::Relay(Some(7)), None))
-    });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !hub.tentative_commit_parked.load(Ordering::Acquire) {
-        assert!(std::time::Instant::now() < deadline, "pair never parked");
-        std::thread::yield_now();
-    }
-    assert!(
-        !hub.contains(&victim_id),
-        "make_room must have evicted victim"
-    );
-    // Open a slot and bring victim back before the pair publishes.
+    block_on(hub.accept_tx_from_work(parent, TxOrigin::Relay(Some(7)), None))
+        .expect("pair commits");
+    assert!(hub.contains(&parent_id) && hub.contains(&child_id));
+    assert!(!hub.contains(&victim_id));
     {
         let mut g = hub.lock_write();
         g.store.slot_max = 10;
@@ -11814,18 +11646,383 @@ fn pair_publish_keeps_make_room_victim_re_admitted_before_publish() {
     }
     hub.prioritise_tx(victim_id, 50_000);
     hub.admit(&victim).expect("re-admit victim");
-    assert!(hub.contains(&victim_id));
-    hub.pause_after_tentative_commit
-        .store(false, Ordering::Release);
-    pair.join().unwrap().expect("pair commits");
+    assert!(hub.relay_seq_of(&victim_w).is_some());
+    assert!(hub.scripthash_indexes_tx(&sh, &victim_id));
+}
+
+#[test]
+fn submitpackage_trimmed_pass1_replacement_unindexes_all_side_tables() {
+    use rbitcoin_store::script_hash;
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let spk = op_true_script();
+    let sh = script_hash(spk.as_bytes());
+    let old = spend_true(cbs[0], 1_000, spk.clone());
+    let old_id = old.compute_txid();
+    let high = spend_true(cbs[1], 50_000, spk.clone());
+    let high_id = high.compute_txid();
+    hub.admit_from(&old, TxOrigin::Local).expect("old");
+    hub.note_unbroadcast(old_id);
+    hub.admit(&high).expect("high");
+    assert!(hub.scripthash_indexes_tx(&sh, &old_id));
+    assert!(hub.relay_indexed(&old_id));
+    assert!(hub.is_local_origin(&old_id));
+    assert!(hub.is_unbroadcast(&old_id));
+
+    {
+        let mut g = hub.lock_write();
+        rbitcoin_mempool::testutil::pin_live_limit(&mut g.store);
+        g.store.live_limit = 1;
+    }
+    let rep = spend_true(cbs[0], 2_000, spk);
+    let rep_id = rep.compute_txid();
+    let _ = block_on(hub.submit_package_rpc_eval_async(vec![rep], true));
+    assert!(hub.contains(&high_id));
+    assert!(!hub.contains(&rep_id));
+    assert!(!hub.contains(&old_id));
+    assert!(
+        !hub.scripthash_indexes_tx(&sh, &old_id),
+        "sh_index leaked replaced {old_id}"
+    );
+    assert!(
+        !hub.relay_indexed(&old_id),
+        "relay_index leaked replaced {old_id}"
+    );
+    assert!(
+        !hub.is_local_origin(&old_id),
+        "local_origin leaked replaced {old_id}"
+    );
+    assert!(
+        !hub.is_unbroadcast(&old_id),
+        "unbroadcast leaked replaced {old_id}"
+    );
+}
+
+#[test]
+fn pair_child_is_not_charged_for_parents_replaced_conflict() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let spk = op_true_script();
+    let op_a = OutPoint::new(cbs[0], 0);
+    let op_b = OutPoint::new(cbs[1], 0);
+    let x = tx_v2(
+        vec![tx_in_out_rbf(op_a), tx_in_out_rbf(op_b)],
+        vec![tx_out(2 * COINBASE_SAT - 10_000, spk.clone())],
+    );
+    let x_id = x.compute_txid();
+    hub.admit(&x).expect("resident X");
+
+    let p = tx_v2(
+        vec![tx_in_out_rbf(op_a)],
+        vec![tx_out(COINBASE_SAT - 50_000, spk.clone())],
+    );
+    let p_id = p.compute_txid();
+    let c = tx_v2(
+        vec![tx_in_out_rbf(OutPoint::new(p_id, 0)), tx_in_out_rbf(op_b)],
+        vec![tx_out(p.output[0].value.to_sat() + COINBASE_SAT - 500, spk)],
+    );
+    let c_id = c.compute_txid();
+    let admitted = block_on_test(hub.accept_package_async(vec![p, c]))
+        .expect("child should not be charged for X replaced by parent");
+    assert_eq!(admitted.len(), 2);
+    assert!(!hub.contains(&x_id));
+    assert!(hub.contains(&p_id));
+    assert!(hub.contains(&c_id));
+}
+
+#[test]
+fn submitpackage_pass2_trim_rollback_re_trims_to_budget() {
+    let (_store, q, cbs) = pad_cbs(6);
+    let dir = tmp();
+    // One ~36kWU output fits; the second forces eviction and raises the floor
+    // to ~23 sat/vB while keeping v2 (30 sat/vB) and bumper (44 sat/vB) live.
+    let hub = MempoolHub::open_with_weight(&dir, Arc::clone(&q), 50_000).unwrap();
+    hub.set_relay_enabled(true);
+    let spk = op_true_script();
+    let heavy = ScriptBuf::from_bytes(vec![0x51; 9_000]);
+    let filler = spend_true(cbs[0], 200_000, heavy.clone());
+    let bumper = spend_true(cbs[1], 400_000, heavy);
+    let bumper_id = bumper.compute_txid();
+    let v2 = spend_true(cbs[2], 3_000, spk.clone());
+    let v2_id = v2.compute_txid();
+    hub.admit(&filler).expect("filler");
+    hub.admit(&v2).expect("v2");
+    hub.admit(&bumper).expect("bumper");
+    assert!(!hub.contains(&filler.compute_txid()));
+    assert!(hub.contains(&v2_id) && hub.contains(&bumper_id));
+    hub.prioritise_tx(v2_id, -3_000);
+
+    {
+        let mut g = hub.lock_write();
+        rbitcoin_mempool::testutil::pin_live_limit(&mut g.store);
+        g.store.live_limit = 2;
+    }
+    let p1 = spend_true(cbs[3], 50_000, spk.clone());
+    let p1_id = p1.compute_txid();
+    // p2 (~10 sat/vB) fails pass 1 under the raised floor (~23 sat/vB), beats
+    // v2's modified fee (0 sat) by more than incremental relay fee, and with c2
+    // (~25 sat/vB combined) clears the floor in pass 2 before trim drops both.
+    let p2 = spend_true(cbs[2], 1_000, spk);
+    let p2_id = p2.compute_txid();
+    let c2 = spend_vout(OutPoint::new(p2_id, 0), p2.output[0].value.to_sat() - 4_000);
+    let c2_id = c2.compute_txid();
+
+    let rows = block_on(hub.submit_package_rpc_eval_async(vec![p1, p2, c2], true)).rows;
+    assert!(
+        matches!(&rows[1].result, Err(AcceptError::Policy("mempool full"))),
+        "expected trim rollback mempool full, got {:?}",
+        rows[1].result
+    );
+    assert!(hub.contains(&bumper_id));
+    assert!(hub.contains(&p1_id));
+    assert!(!hub.contains(&p2_id));
+    assert!(!hub.contains(&c2_id));
+    assert_eq!(
+        hub.live_count(),
+        2,
+        "pool left over live_limit after pass-2 trim rollback (v2_live={})",
+        hub.contains(&v2_id)
+    );
+    assert!(!hub.contains(&v2_id));
+}
+
+#[test]
+fn package_success_unindexes_make_room_protecting_evictions() {
+    use rbitcoin_store::script_hash;
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let spk = op_true_script();
+    let sh = script_hash(spk.as_bytes());
+    let victim = spend_true(cbs[0], 1_000, spk.clone());
+    let victim_id = victim.compute_txid();
+    let other = spend_true(cbs[1], 10_000, spk.clone());
+    let third = spend_true(cbs[3], 20_000, spk.clone());
+    hub.admit_from(&victim, TxOrigin::Local).expect("victim");
+    hub.note_unbroadcast(victim_id);
+    hub.admit(&other).expect("other");
+    hub.admit(&third).expect("third");
+    {
+        let mut g = hub.lock_write();
+        rbitcoin_mempool::testutil::pin_live_limit(&mut g.store);
+        g.store.slot_max = 3;
+        g.store.live_limit = 2;
+    }
+    let parent = spend_true(cbs[2], 1, spk);
+    let child = spend_vout(
+        OutPoint::new(parent.compute_txid(), 0),
+        parent.output[0].value.to_sat() - 50_000,
+    );
+    let (parent_id, child_id) = (parent.compute_txid(), child.compute_txid());
+    block_on_test(hub.accept_package_async(vec![parent, child])).expect("package commits");
     assert!(hub.contains(&parent_id) && hub.contains(&child_id));
+    assert!(!hub.contains(&victim_id));
+    assert!(
+        !hub.scripthash_indexes_tx(&sh, &victim_id),
+        "sh_index leaked make_room eviction {victim_id}"
+    );
+    assert!(
+        !hub.relay_indexed(&victim_id),
+        "relay_index leaked make_room eviction {victim_id}"
+    );
+    assert!(
+        !hub.is_local_origin(&victim_id),
+        "local_origin leaked make_room eviction {victim_id}"
+    );
+    assert!(
+        !hub.is_unbroadcast(&victim_id),
+        "unbroadcast leaked make_room eviction {victim_id}"
+    );
+}
+
+#[test]
+fn onep_child_is_not_charged_for_parents_replaced_conflict() {
+    let (_store, q, cbs) = pad_cbs(6);
+    let dir = tmp();
+    // Raise the floor to ~27.6 sat/vB while keeping X (50 sat/vB) live.
+    let hub = MempoolHub::open_with_weight(&dir, Arc::clone(&q), 50_000).unwrap();
+    hub.set_relay_enabled(true);
+    let spk = op_true_script();
+    let heavy = ScriptBuf::from_bytes(vec![0x51; 9_000]);
+    let filler = spend_true(cbs[0], 250_000, heavy.clone());
+    let bumper = spend_true(cbs[1], 600_000, heavy);
+    let op_a = OutPoint::new(cbs[2], 0);
+    let op_b = OutPoint::new(cbs[3], 0);
+    // ~311 vB at 18,000 sat survives bumper; prioritise down by -10,500 to
+    // 7,500 sat modified fee (~24.1 sat/vB).
+    let x = tx_v2(
+        vec![tx_in_out_rbf(op_a), tx_in_out_rbf(op_b)],
+        vec![
+            tx_out(2 * COINBASE_SAT - 28_000, spk.clone()),
+            tx_out(10_000, ScriptBuf::from_bytes(vec![0x51; 200])),
+        ],
+    );
+    let x_id = x.compute_txid();
+    let x_vb = x.vsize() as u64;
+    hub.admit(&filler).expect("filler");
+    hub.admit(&x).expect("resident X");
+    hub.admit(&bumper).expect("bumper");
+    assert!(!hub.contains(&filler.compute_txid()));
+    assert!(hub.contains(&x_id));
+    hub.prioritise_tx(x_id, -10_500);
+    let x_mod_fee = 7_500u64;
+    let x_mod_rate = x_mod_fee * 1_000 / x_vb;
+
+    // P (~280 vB, 7,600 sat ≈ 27.1 sat/vB) stays below the raised floor so
+    // solo admission fails and admit_pair_work runs, while beating X under RBF.
+    let p = tx_v2(
+        vec![tx_in_out_rbf(op_a)],
+        vec![
+            tx_out(COINBASE_SAT - 17_600, spk.clone()),
+            tx_out(10_000, ScriptBuf::from_bytes(vec![0x51; 210])),
+        ],
+    );
+    let p_id = p.compute_txid();
+    let p_fee = 7_600u64;
+    let p_vb = p.vsize() as u64;
+    let p_rate = p_fee * 1_000 / p_vb;
+
+    // C (~250 vB, 7,375 sat ≈ 29.5 sat/vB) has lower absolute fee than X
+    // (7,500) and feerate strictly under 1.25x X's modified rate (~30.1 sat/vB),
+    // so C would fail RbfInsufficient if still charged for X, while P+C clears
+    // the raised floor.
+    let c = tx_v2(
+        vec![tx_in_out_rbf(OutPoint::new(p_id, 0)), tx_in_out_rbf(op_b)],
+        vec![
+            tx_out(p.output[0].value.to_sat() + COINBASE_SAT - 17_375, spk),
+            tx_out(10_000, ScriptBuf::from_bytes(vec![0x51; 139])),
+        ],
+    );
+    let c_id = c.compute_txid();
+    let c_fee = 7_375u64;
+    let c_vb = c.vsize() as u64;
+    let c_rate = c_fee * 1_000 / c_vb;
+    let floor = hub.mempool_min_fee_sat_kvb();
+    assert!(
+        p_rate < floor,
+        "P must fall below floor for 1p1c: p_rate={p_rate} floor={floor}"
+    );
+    assert!(
+        p_fee > x_mod_fee && p_rate > x_mod_rate,
+        "P must beat X under RBF: p_fee={p_fee} p_rate={p_rate} x_mod_fee={x_mod_fee} x_mod_rate={x_mod_rate}"
+    );
+    assert!(
+        c_fee < x_mod_fee && c_rate * 4 < x_mod_rate * 5,
+        "C must fail both RBF and 1.25x RBFR against X: c_fee={c_fee} x_mod_fee={x_mod_fee} c_rate={c_rate} x_mod_rate={x_mod_rate}"
+    );
+    let pkg_rate = (p_fee + c_fee) * 1_000 / (p_vb + c_vb);
+    assert!(
+        pkg_rate >= floor,
+        "P+C must clear floor: pkg_rate={pkg_rate} floor={floor}"
+    );
+
+    // Park C as an orphan from peer 7, then send P so admit_pair_work runs.
+    assert!(matches!(
+        block_on(hub.accept_tx_from_work(c, TxOrigin::Relay(Some(7)), None)),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    let res = block_on(hub.accept_tx_from_work(p, TxOrigin::Relay(Some(7)), None));
+    assert!(res.is_ok(), "1p1c pair failed: {res:?}");
+    assert!(!hub.contains(&x_id));
+    assert!(hub.contains(&p_id));
+    assert!(hub.contains(&c_id));
+}
+
+#[test]
+fn package_rejects_member_spending_earlier_replaced_parent() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let spk = op_true_script();
+    let op_a = OutPoint::new(cbs[0], 0);
+    let x = tx_v2(
+        vec![tx_in_out_rbf(op_a)],
+        vec![tx_out(COINBASE_SAT - 1_000, spk.clone())],
+    );
+    let x_id = x.compute_txid();
+    hub.admit(&x).expect("resident X");
+    let p = tx_v2(
+        vec![tx_in_out_rbf(op_a)],
+        vec![tx_out(COINBASE_SAT - 50_000, spk.clone())],
+    );
+    let spend_x = tx_v2(
+        vec![tx_in_out_rbf(OutPoint::new(x_id, 0))],
+        vec![tx_out(x.output[0].value.to_sat() - 10_000, spk)],
+    );
+    let err = block_on_test(hub.accept_package_async(vec![p, spend_x]))
+        .expect_err("member spending replaced pool parent")
+        .error;
+    assert_eq!(err.to_string(), "conflict-in-package");
+    assert!(hub.contains(&x_id));
+}
+
+#[test]
+fn failed_package_never_exposes_parent_before_child_scripts() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let spk = op_true_script();
+    let victim = spend_true(cbs[0], 1_000, spk.clone());
+    let victim_id = victim.compute_txid();
+    hub.admit(&victim).expect("victim");
+    let parent = spend_true(cbs[0], 5_000, ScriptBuf::from_bytes(vec![0x00]));
+    let parent_id = parent.compute_txid();
+    let bad_child = spend_vout(OutPoint::new(parent_id, 0), 1);
+    let child_id = bad_child.compute_txid();
+
+    let seen_parent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_victim_gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (hub_h, sp, svg) = (
+        Arc::clone(&hub),
+        Arc::clone(&seen_parent),
+        Arc::clone(&seen_victim_gone),
+    );
+    hub.set_before_scripts(child_id, move || {
+        sp.store(hub_h.contains(&parent_id), Ordering::Release);
+        svg.store(!hub_h.contains(&victim_id), Ordering::Release);
+    });
+    assert!(block_on_test(hub.accept_package_async(vec![parent, bad_child])).is_err());
+    assert!(
+        !seen_parent.load(Ordering::Acquire),
+        "package exposed uncommitted parent while child scripts ran"
+    );
+    assert!(
+        !seen_victim_gone.load(Ordering::Acquire),
+        "package unlinked victim before child scripts ran"
+    );
     assert!(hub.contains(&victim_id));
+    assert!(!hub.contains(&parent_id));
+}
+
+#[test]
+fn failed_1p1c_pair_never_exposes_parent_before_child_scripts() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let spk = op_true_script();
+    let victim = spend_true(cbs[0], 1_000, spk.clone());
+    let victim_id = victim.compute_txid();
+    hub.admit(&victim).expect("victim");
+    let parent = spend_true(cbs[0], 50_000, ScriptBuf::from_bytes(vec![0x00]));
+    let parent_id = parent.compute_txid();
+    keep_on_pair_path(&hub, &parent, 50_000);
+    let child = spend_vout(OutPoint::new(parent_id, 0), 1);
+    let child_id = child.compute_txid();
+    assert!(matches!(
+        peer_tx(&hub, &child, 7),
+        Err(AcceptError::Orphaned { .. })
+    ));
+
+    let seen_parent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_victim_gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (hub_h, sp, svg) = (
+        Arc::clone(&hub),
+        Arc::clone(&seen_parent),
+        Arc::clone(&seen_victim_gone),
+    );
+    hub.set_before_scripts(child_id, move || {
+        sp.store(hub_h.contains(&parent_id), Ordering::Release);
+        svg.store(!hub_h.contains(&victim_id), Ordering::Release);
+    });
+    assert!(peer_tx(&hub, &parent, 7).is_err());
     assert!(
-        hub.relay_seq_of(&victim_w).is_some(),
-        "pair publish wiped live re-admitted victim relay rows"
+        !seen_parent.load(Ordering::Acquire),
+        "1p1c pair exposed uncommitted parent while child scripts ran"
     );
     assert!(
-        hub.scripthash_indexes_tx(&sh, &victim_id),
-        "pair publish wiped live re-admitted victim scripthash rows"
+        !seen_victim_gone.load(Ordering::Acquire),
+        "1p1c pair unlinked victim before child scripts ran"
     );
+    assert!(hub.contains(&victim_id));
+    assert!(!hub.contains(&parent_id));
 }
