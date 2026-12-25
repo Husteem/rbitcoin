@@ -22,30 +22,11 @@ fn job(height: u32) -> connect::ShPendingJob {
 }
 
 #[test]
-fn watermark_behind_includes_the_tip_and_caught_starts_past_it() {
-    assert!(!watermark_behind(None, Some(5)));
-    assert!(!watermark_behind(Some(5), None));
-    assert!(watermark_behind(Some(4), Some(5)), "strictly below");
-    assert!(
-        watermark_behind(Some(5), Some(5)),
-        "the tip height is still owed"
-    );
-    assert!(!watermark_behind(Some(6), Some(5)));
-
+fn a_watermark_is_caught_up_only_past_the_tip() {
     assert!(!watermark_caught(None, Some(5)));
     assert!(!watermark_caught(Some(5), None));
     assert!(!watermark_caught(Some(5), Some(5)));
     assert!(watermark_caught(Some(6), Some(5)));
-}
-
-#[test]
-fn spawn_needs_a_dark_index_and_one_watermark_behind() {
-    assert!(!should_spawn_index(true, true, true));
-    assert!(!should_spawn_index(true, true, false));
-    assert!(!should_spawn_index(true, false, true));
-    assert!(should_spawn_index(false, true, false));
-    assert!(should_spawn_index(false, false, true));
-    assert!(!should_spawn_index(false, false, false));
 }
 
 #[test]

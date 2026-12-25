@@ -131,27 +131,12 @@ pub fn track_index(
 /// the confirm run cap (144).
 pub const INDEX_STARTUP_GAP_HEIGHTS: u32 = 14 * 144;
 
-/// Tip entry: spawn the materialize only while an enabled watermark is still
-/// behind the tip and live append is off. Advertise filters immediately when
-/// that watermark already covers the tip.
+/// Tip entry: spawn the builder when an index is on. It has nothing to do
+/// while live append keeps up, and it writes what live append leaves behind.
+/// Advertise filters immediately when that watermark already covers the tip.
 pub struct IndexTipEntry {
     pub spawn: bool,
     pub advertise_filters: bool,
-}
-
-/// Watermark still owes the tip, including the tip height itself.
-#[doc(hidden)]
-pub fn watermark_behind(next: Option<u32>, tip: Option<u32>) -> bool {
-    let Some(n) = next else {
-        return false;
-    };
-    let Some(t) = tip else {
-        return false;
-    };
-    if n < t {
-        return true;
-    }
-    n == t
 }
 
 /// Watermark already past the tip. Equality is still behind.
@@ -164,16 +149,6 @@ pub fn watermark_caught(next: Option<u32>, tip: Option<u32>) -> bool {
         return false;
     };
     n > t
-}
-
-/// Spawn while live append is off and either enabled watermark is behind.
-/// A live filter watermark returns before the tweak watermark is read.
-#[doc(hidden)]
-pub fn should_spawn_index(live: bool, filter_behind: bool, tweak_behind: bool) -> bool {
-    if filter_behind {
-        return !live;
-    }
-    tweak_behind && !live
 }
 
 /// Both enabled indexes are contiguous with the tip. An index that is off
@@ -191,10 +166,8 @@ pub fn indexes_ready(any_on: bool, filters_caught: bool, tweaks_caught: bool) ->
 
 pub fn index_tip_entry(query: &Query) -> IndexTipEntry {
     let tip = query.tip_height().map(|h| h.0);
-    let filter_behind = watermark_behind(query.filter_index_next(), tip);
-    let tweak_behind = watermark_behind(query.tweak_index_next(), tip);
     IndexTipEntry {
-        spawn: should_spawn_index(query.index_live(), filter_behind, tweak_behind),
+        spawn: query.filter_index_next().is_some() || query.tweak_index_next().is_some(),
         advertise_filters: watermark_caught(query.filter_index_next(), tip),
     }
 }
@@ -848,10 +821,7 @@ pub fn io_loop(
         if let (Some(t), Some(f)) = (target, query.filter_index_next()) {
             if f > t {
                 if let Some(cb) = on_filters_caught_up.take() {
-                    rbitcoin_log::info!(
-                        "blockfilter: caught up through={}; advertising NODE_COMPACT_FILTERS",
-                        f - 1
-                    );
+                    rbitcoin_log::info!("blockfilter: caught up through={}", f - 1);
                     cb();
                 }
             }

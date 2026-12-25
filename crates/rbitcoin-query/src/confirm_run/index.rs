@@ -5,7 +5,7 @@
 //! [`TWEAK_TXS_PER_JOB`] eligible transactions. Claim size is one job.
 //! No store read. [`Query::index_live`] is set at startup, after a short
 //! restart gap is sealed, so load does not sample `next_height`. A write that
-//! finds the watermark is not this batch is corrupt.
+//! cannot append its rows clears it, and the index builder writes them.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -374,19 +374,40 @@ pub fn resolve_prevout(work: &BlockWork, spend: &SpendRef) -> Result<TxOut, Conf
     })
 }
 
-/// After `confirmed[h]` is set: commit this batch. A watermark that is not
-/// the first row is corrupt. An empty seal (live append off) is a no-op.
-pub fn seal_live_indexes(query: &Query, seal: IndexSeal) -> Result<u64, ConfirmError> {
-    if seal.filters.is_empty() && seal.tweaks.is_empty() {
+/// After `confirmed[h]` is set: commit this batch. An empty seal (live append
+/// off) is a no-op. Returns the append time.
+///
+/// The block is already the tip, so rows that cannot be appended are not its
+/// error. Live append turns off, and the index builder writes every height
+/// from the watermark, these included. What counts is the watermark: the
+/// builder may have written these rows first.
+pub fn seal_live_indexes(query: &Query, seal: IndexSeal) -> u64 {
+    let filters_through = seal.filters.last().map(|(h, _, _)| h.0);
+    let tweaks_through = seal.tweaks.last().map(|(h, _, _)| h.0);
+    if filters_through.is_none() && tweaks_through.is_none() {
         refresh_tweak_follow(query);
-        return Ok(0);
+        return 0;
     }
-    let commit = index_rows::commit_index_rows(query, seal)?;
+    let (put_ns, cause) = match index_rows::commit_index_rows(query, seal) {
+        Ok(commit) => (commit.put_ns, None),
+        Err(e) => (0, Some(e)),
+    };
+    let owed = |next: Option<u32>, through: Option<u32>| {
+        next.zip(through).is_some_and(|(next, h)| next <= h)
+    };
+    if owed(query.filter_index_next(), filters_through)
+        || owed(query.tweak_index_next(), tweaks_through)
+    {
+        query.set_index_live(false);
+        rbitcoin_log::warn!(
+            "index: live append stopped, the builder continues from filters={:?} tweaks={:?}{}",
+            query.filter_index_next(),
+            query.tweak_index_next(),
+            cause.map(|e| format!(": {e}")).unwrap_or_default()
+        );
+    }
     refresh_tweak_follow(query);
-    if commit.moved {
-        return Err(corrupt("invariant: live index commit"));
-    }
-    Ok(commit.put_ns)
+    put_ns
 }
 
 /// Prune follow stays on only while the tweak watermark is still contiguous

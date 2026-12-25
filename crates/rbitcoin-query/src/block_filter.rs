@@ -843,7 +843,8 @@ impl Query {
         self.index_live.load(Ordering::Acquire)
     }
 
-    /// The write side of [`Self::index_live`]. Startup sets it; confirm does not.
+    /// The write side of [`Self::index_live`]. Startup sets it. Confirm only
+    /// clears it, when an append leaves rows for the builder.
     pub fn set_index_live(&self, on: bool) {
         self.index_live.store(on, Ordering::Release);
     }

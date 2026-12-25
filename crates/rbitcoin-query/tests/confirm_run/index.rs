@@ -766,12 +766,12 @@ fn index_block(
 }
 
 #[test]
-fn tip_entry_spawns_only_while_a_watermark_is_behind() {
+fn tip_entry_builds_beside_live_append_and_advertises_when_caught_up() {
     let (_dir, q) = tiny_query_labeled("idx-tip");
     enable(&q);
     go_live(&q);
     let idle = rbitcoin_query::index_tip_entry(&q);
-    assert!(!idle.spawn);
+    assert!(idle.spawn);
     assert!(!idle.advertise_filters);
 
     let params = ChainParams::regtest();
@@ -779,8 +779,10 @@ fn tip_entry_spawns_only_while_a_watermark_is_behind() {
     let genesis = genesis_block(&params);
     accept_and_connect_block(&q, &params, Height(0), &genesis, ms).unwrap();
     let caught = rbitcoin_query::index_tip_entry(&q);
-    assert!(!caught.spawn);
+    assert!(caught.spawn);
     assert!(caught.advertise_filters);
+    let (_dir, off) = tiny_query_labeled("idx-tip-off");
+    assert!(!rbitcoin_query::index_tip_entry(&off).spawn);
 
     let (_dir, behind) = tiny_query_labeled("idx-tip-behind");
     accept_and_connect_block(&behind, &params, Height(0), &genesis, ms).unwrap();
@@ -788,4 +790,36 @@ fn tip_entry_spawns_only_while_a_watermark_is_behind() {
     let gap = rbitcoin_query::index_tip_entry(&behind);
     assert!(gap.spawn);
     assert!(!gap.advertise_filters);
+}
+
+/// A live append that fails leaves its rows owed. The blocks connect anyway,
+/// and the builder that tip entry started writes every owed row. Filters
+/// turned on after live append started leave a hole under the first batch.
+#[test]
+fn a_failed_live_append_is_finished_by_the_builder() {
+    let (_dir, q) = tiny_query_labeled("idx-lapse");
+    let params = ChainParams::regtest();
+    let ms = Milestone::height(u32::MAX);
+    let genesis = genesis_block(&params);
+    q.set_sptweaks_enabled(true, Height(0)).unwrap();
+    accept_and_connect_block(&q, &params, Height(0), &genesis, ms).unwrap();
+    go_live(&q);
+    assert!(q.index_live());
+    assert!(
+        rbitcoin_query::index_tip_entry(&q).spawn,
+        "the builder runs beside live append"
+    );
+    q.set_block_filter_index(true).unwrap();
+    let (mut prev, mut time) = (genesis.block_hash(), genesis.header.time);
+    for h in 1..=3 {
+        time += 600;
+        let block = mine_empty_regtest(prev, time, h);
+        prev = block.block_hash();
+        accept_and_connect_block(&q, &params, Height(h), &block, ms)
+            .unwrap_or_else(|e| panic!("height {h}: {e}"));
+        assert!(!q.index_live(), "height {h}: rows are owed");
+        q.release_index_writebehind(Height(h));
+    }
+    rbitcoin_query::build_indexes_released(&q).unwrap();
+    assert_sealed_matches_window(&q, 3);
 }
