@@ -1509,6 +1509,59 @@ async fn waitforblock_positional_hash_returns_current_tip() {
     handle.shutdown().await;
 }
 
+/// Malformed named params fail before the HTTP wait arms. An unknown
+/// parameter on `waitfornewblock` used to sleep the default 30-second timeout
+/// before dispatch rejected it.
+#[tokio::test]
+async fn waitfor_bad_named_params_fail_before_waiting() {
+    let (ctx, _dir) = http_wait_ctx();
+    let state = gbt_app(ctx);
+    let missing = "00".repeat(32);
+    for (method, params) in [
+        (
+            "waitforblock",
+            serde_json::json!({
+                "blockhash": missing,
+                "timeout": 5_000,
+                "not_a_real_rpc_param": 1
+            }),
+        ),
+        (
+            "waitforblockheight",
+            serde_json::json!({"height": 99, "timeout": 5_000, "not_a_real_rpc_param": 1}),
+        ),
+        (
+            "waitfornewblock",
+            serde_json::json!({"timeout": 5_000, "not_a_real_rpc_param": 1}),
+        ),
+    ] {
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params
+        });
+        let t0 = Instant::now();
+        let (st, body) = timeout(Duration::from_secs(2), post_rpc_json_body(&state, &req))
+            .await
+            .unwrap_or_else(|_| panic!("{method} waited on its timeout"));
+        assert_eq!(st, StatusCode::OK, "{method}: {body}");
+        assert_eq!(body["error"]["code"], -8, "{method}: {body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Unknown named parameter not_a_real_rpc_param"),
+            "{method}: {body}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "{method} slept after rejecting its params: {:?}",
+            t0.elapsed()
+        );
+    }
+}
+
 /// A short deadline still returns the JSON-RPC tip, not an empty 408.
 /// The two-minute numeric cap is `wait_timeout_ms_caps_at_two_minutes`.
 #[tokio::test]

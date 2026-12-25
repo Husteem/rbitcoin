@@ -2201,10 +2201,63 @@ fn bip9_row(
     Ok(Some(row))
 }
 
+pub(crate) enum WaitFor {
+    Block {
+        hash: String,
+        timeout_ms: u64,
+    },
+    Height {
+        height: i32,
+        timeout_ms: u64,
+    },
+    New {
+        timeout_ms: u64,
+        baseline: Option<String>,
+    },
+}
+
+impl WaitFor {
+    pub(crate) fn timeout_ms(&self) -> u64 {
+        match self {
+            Self::Block { timeout_ms, .. }
+            | Self::Height { timeout_ms, .. }
+            | Self::New { timeout_ms, .. } => *timeout_ms,
+        }
+    }
+}
+
+/// Parse a `waitfor*` request once. The HTTP server waits on these fields and
+/// dispatch answers with the same parsed shape, so malformed params never arm
+/// a wait.
+pub(crate) fn parse_waitfor(method: &str, params: &RpcParams) -> Result<WaitFor, Value> {
+    match method {
+        "waitforblock" => {
+            params.reject_unknown(&["blockhash", "timeout"])?;
+            let hash = wanted_block(params)?;
+            let timeout_ms = wait_timeout_ms(params, 1, "timeout")?;
+            Ok(WaitFor::Block { hash, timeout_ms })
+        }
+        "waitforblockheight" => {
+            params.reject_unknown(&["height", "timeout"])?;
+            let height = params.req_core_int::<i32>(0, "height")?;
+            let timeout_ms = wait_timeout_ms(params, 1, "timeout")?;
+            Ok(WaitFor::Height { height, timeout_ms })
+        }
+        "waitfornewblock" => {
+            params.reject_unknown(&["timeout", "current_tip"])?;
+            let timeout_ms = wait_timeout_ms(params, 0, "timeout")?;
+            let baseline = current_tip_baseline(params, 1)?;
+            Ok(WaitFor::New {
+                timeout_ms,
+                baseline,
+            })
+        }
+        _ => Err(rpc_error(ERR_METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
 pub fn waitforblock(params: &RpcParams) -> Result<Value, Value> {
-    params.reject_unknown(&["blockhash", "timeout"])?;
-    wanted_block(params)?;
-    wait_timeout_ms(params, 1, "timeout")?;
+    parse_waitfor("waitforblock", params)?;
     http_waited_tip()
 }
 
@@ -2215,9 +2268,7 @@ pub(crate) fn wanted_block(params: &RpcParams) -> Result<String, Value> {
 }
 
 pub fn waitforblockheight(params: &RpcParams) -> Result<Value, Value> {
-    params.reject_unknown(&["height", "timeout"])?;
-    params.req_core_int::<i32>(0, "height")?;
-    wait_timeout_ms(params, 1, "timeout")?;
+    parse_waitfor("waitforblockheight", params)?;
     http_waited_tip()
 }
 
@@ -2228,9 +2279,7 @@ pub(crate) fn height_reached(tip: u32, want: i32) -> bool {
 }
 
 pub fn waitfornewblock(params: &RpcParams) -> Result<Value, Value> {
-    params.reject_unknown(&["timeout", "current_tip"])?;
-    wait_timeout_ms(params, 0, "timeout")?;
-    current_tip_baseline(params, 1)?;
+    parse_waitfor("waitfornewblock", params)?;
     http_waited_tip()
 }
 
