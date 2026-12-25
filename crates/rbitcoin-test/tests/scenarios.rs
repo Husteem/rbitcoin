@@ -542,10 +542,20 @@ fn node_cli_and_surface_smoke() {
             "regtest",
             "--log-level",
             "off",
+            "--api-log",
+            flags_off.join("api.jsonl").to_str().unwrap(),
             "--smoke",
         ],
         NodeEnv::default()
     )));
+    rbitcoin_log::close_api_log();
+    assert!(flags_off.join("api.jsonl").is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&flags_off).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "--api-log inside a new datadir left {mode:o}");
+    }
     let conf_dir = td.path().join("from-conf");
     std::fs::create_dir_all(&conf_dir).unwrap();
     let conf = conf_dir.join("rbitcoin.conf");
