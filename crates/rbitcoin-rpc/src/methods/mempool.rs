@@ -22,6 +22,7 @@ pub fn relay_fee_json() -> Value {
 }
 
 pub fn getmempoolinfo(ctx: &RpcContext) -> Result<Value, Value> {
+    refuse_catch_up_pool(ctx)?;
     let (limit_count, limit_vsize) = mempool_info_limits(ctx);
     let mp = &ctx.mempool;
     let (size, bytes, total_fee) = mp.live_adjusted_totals();
@@ -188,15 +189,7 @@ pub fn mempool_graph_json(mp: &MempoolHub, txid: &Txid, fee: u64, weight: u64) -
 }
 
 pub(crate) fn getrawmempool(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
-    let listing = ctx.pool_listing();
-    // Core lists this during catch-up. A nonempty catch-up pool may still
-    // hold confirmed transactions, so that case stays refused. `-blocksonly`
-    // lists what RPC admitted.
-    let stale_catch_up =
-        matches!(listing, PoolListing::Downloading) && ctx.mempool.live_count() != 0;
-    if stale_catch_up {
-        return Err(pool_listing_unavailable(listing));
-    }
+    refuse_catch_up_pool(ctx)?;
     params.reject_unknown(&["verbose", "mempool_sequence"])?;
     let verbose = params.opt_bool(0, "verbose")?.unwrap_or(false);
     let want_seq = params.opt_bool(1, "mempool_sequence")?.unwrap_or(false);
@@ -236,6 +229,7 @@ pub fn getmempoolentry(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Va
     params.reject_unknown(&["txid"])?;
     let hex = params.req_str(0, "txid")?;
     let want = parse_hash32_display(hex)?;
+    refuse_catch_up_pool(ctx)?;
     let mp = &ctx.mempool;
     let tid = Txid::from_byte_array(want);
     if let Some((fee, weight)) = mp.get_live_meta(&tid) {
@@ -580,24 +574,35 @@ impl RawTxHit {
     }
 }
 
-/// Mempool hit, otherwise the chain row. No `blockhash`. The caller already
-/// refused the genesis coinbase.
+/// Mempool hit, otherwise the chain row. A pool that is not maintained may
+/// hold mined transactions, so there the chain answers first, with the pool's
+/// copy when the block is pruned. No `blockhash`.
+/// The caller already refused the genesis coinbase.
 pub(crate) fn locate_raw_tx(ctx: &RpcContext, want: [u8; 32]) -> Result<Option<RawTxHit>, Value> {
     let tid = Txid::from_byte_array(want);
-    if let Some(tx) = ctx.mempool.get_tx(&tid) {
-        return Ok(Some(RawTxHit::Mempool(tx)));
+    // Sampled before the pool: the purge that starts maintenance can drop a
+    // mined transaction right after it was read here.
+    let maintained = ctx.mempool.pool_maintained();
+    let pooled = ctx.mempool.get_tx(&tid).map(RawTxHit::Mempool);
+    if pooled.is_some() && maintained {
+        return Ok(pooled);
     }
     let Some(fk) = ctx
         .query
         .tx_fk_by_txid(&want)
         .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
     else {
-        return Ok(None);
+        return Ok(pooled);
     };
-    let tx = ctx
-        .query
-        .reconstruct_tx(fk)
-        .map_err(|e| map_query(e, ERR_INVALID_ADDRESS_OR_KEY, RAW_TX_PRUNED))?;
+    if pooled.is_some() && confirmed_tx_header(ctx, fk)?.is_none() {
+        return Ok(pooled);
+    }
+    let tx = match (ctx.query.reconstruct_tx(fk), pooled) {
+        (Err(rbitcoin_store::StoreError::Pruned { .. }), Some(RawTxHit::Mempool(tx))) => tx,
+        (stored, _) => {
+            stored.map_err(|e| map_query(e, ERR_INVALID_ADDRESS_OR_KEY, RAW_TX_PRUNED))?
+        }
+    };
     Ok(Some(RawTxHit::Chain { tx, fk }))
 }
 
@@ -1422,6 +1427,7 @@ pub fn getmempoolcluster(ctx: &RpcContext, params: &RpcParams) -> Result<Value, 
     params.reject_unknown(&["txid"])?;
     let hex = params.req_str(0, "txid")?;
     let tid = Txid::from_byte_array(parse_hash32_display(hex)?);
+    refuse_catch_up_pool(ctx)?;
     let Some((weight, count, chunks)) = ctx.mempool.cluster_rpc(&tid) else {
         return Err(rpc_error(
             ERR_INVALID_ADDRESS_OR_KEY,
@@ -1479,6 +1485,7 @@ pub fn mempool_relatives(
     ancestors: bool,
 ) -> Result<Value, Value> {
     let tid = Txid::from_byte_array(parse_hash32_display(hex)?);
+    refuse_catch_up_pool(ctx)?;
     let mp = &ctx.mempool;
     let ids = if ancestors {
         mp.ancestor_txids(&tid)
@@ -1514,6 +1521,7 @@ pub fn mempool_relatives(
 
 pub fn getmempoolfeeratediagram(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&[])?;
+    refuse_catch_up_pool(ctx)?;
     let pts: Vec<Value> = ctx
         .mempool
         .feerate_diagram()
@@ -1868,6 +1876,7 @@ pub fn gettxspendingprevout(ctx: &RpcContext, params: &RpcParams) -> Result<Valu
     let arr = params
         .get_array(0, "outputs")
         .ok_or_else(|| rpc_error(ERR_INVALID_PARAMS, "outputs array required"))?;
+    refuse_catch_up_pool(ctx)?;
     let mut out = Vec::new();
     for v in arr {
         let obj = v

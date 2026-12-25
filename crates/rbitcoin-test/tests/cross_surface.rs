@@ -3988,6 +3988,10 @@ async fn startup_mock_time_sets_peer_and_mempool_clocks() {
     );
     let sent = jsonrpc(rpc, "sendrawtransaction", json!([encode_tx(&spend)])).await;
     assert_eq!(sent["result"], spend.compute_txid().to_string(), "{sent}");
+    // The snapshot's tip is old, so the node is in catch-up and refuses to
+    // describe the pool. An empty block at the mocked second ends that.
+    let mined = jsonrpc(rpc, "generateblock", json!(["raw(51)", []])).await;
+    assert!(mined["result"]["hash"].is_string(), "{mined}");
     let entry = jsonrpc(rpc, "getmempoolentry", json!([sent["result"]])).await;
     stop_run_p2p(rpc, node).await;
 

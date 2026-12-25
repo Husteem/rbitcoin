@@ -5013,6 +5013,49 @@ fn submit_package_rpc_admits_zero_fee_anchor() {
     assert!(hub.try_contains(&child.compute_txid()));
 }
 
+/// Other threads that use the pool lock while a package is answered do
+/// not turn an admitted member into "mempool full", whether it was admitted
+/// alone or with its package.
+#[test]
+fn submit_package_waits_for_a_busy_pool() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(30);
+    struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let started = std::sync::Barrier::new(5);
+    std::thread::scope(|s| {
+        // A failed submit still ends the threads, so the scope can close.
+        let _stop = StopOnDrop(&stop);
+        for _ in 0..4 {
+            s.spawn(|| {
+                started.wait();
+                // The lock may prefer writers for as long as they come, and
+                // the submit reads. The deadline lets it in.
+                let until = std::time::Instant::now() + Duration::from_secs(2);
+                while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < until {
+                    drop(hub.lock_write());
+                }
+            });
+        }
+        started.wait();
+        let rows: Vec<_> = cbs[..24]
+            .chunks(3)
+            .flat_map(|cbs| {
+                let alone = spend_true(cbs[0], 10_000, op_true_script());
+                let parent = zero_fee_anchor(cbs[1]);
+                let child = spend_anchor(&parent, cbs[2], 50_000);
+                [vec![alone], vec![parent, child]]
+            })
+            .flat_map(|txs| block_on_test(hub.submit_package_rpc_eval_async(txs, true)).rows)
+            .collect();
+        assert!(rows.iter().all(|r| r.result.is_ok()), "{rows:?}");
+    });
+}
+
 /// A package that replaces an anchor pair and then fails puts the pair back.
 /// Restoring the 0-fee parent must not bounce it as dust.
 #[test]

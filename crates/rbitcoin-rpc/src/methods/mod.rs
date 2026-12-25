@@ -356,8 +356,8 @@ impl RpcRegtest for HubRegtest {
     }
 }
 
-/// Whether `getblocktemplate`, `getrawmempool`, and pool-reading `generate`
-/// may use the live pool.
+/// Whether `getblocktemplate`, the pool reads, and pool-reading `generate` may
+/// use the live pool.
 pub(crate) enum PoolListing {
     /// The pool is maintained: stripped as blocks connect. Peer relay may
     /// still be off.
@@ -387,6 +387,18 @@ pub(crate) fn pool_listing_of(blocksonly: bool, mempool: &MempoolHub) -> PoolLis
         PoolListing::Ready
     } else {
         PoolListing::Downloading
+    }
+}
+
+/// Refuse a pool read before maintenance when the pool holds transactions:
+/// catch-up does not strip it, so some may be mined. Core lists its pool then,
+/// but strips every block. `-blocksonly` answers with what RPC admitted.
+pub(crate) fn refuse_catch_up_pool(ctx: &RpcContext) -> Result<(), Value> {
+    match ctx.pool_listing() {
+        listing @ PoolListing::Downloading if ctx.mempool.live_count() != 0 => {
+            Err(pool_listing_unavailable(listing))
+        }
+        _ => Ok(()),
     }
 }
 

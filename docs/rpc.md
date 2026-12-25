@@ -306,7 +306,9 @@ All networks. `getblockfrompeer "blockhash" peer_id` asks one live session (`get
 
 MempoolHub. `getrawmempool` lists a maintained pool, including while peer relay is off, and lists under `-blocksonly`. An empty pool is listed before maintenance.
 
-A nonempty pool before maintenance returns `-10` because confirmed transactions may still be in it. `getrawmempool false true` returns Core's `mempool_sequence`: the number the pool gives its next change. It starts at 1 when the node starts and advances on every add and every removal, a mined block included.
+A nonempty pool before maintenance makes all three return `-10`, because confirmed transactions may still be in it. So do `getmempoolancestors`, `getmempooldescendants`, `getmempoolcluster`, `getmempoolfeeratediagram` and `gettxspendingprevout`. `getrawtransaction` and REST `/tx` then ask the chain before the pool.
+
+`getrawmempool false true` returns Core's `mempool_sequence`: the number the pool gives its next change. It starts at 1 when the node starts and advances on every add and every removal, a mined block included.
 
 The txids and the sequence come from one read of the pool. Transactions loaded from disk at start take no number. The reasons for recent removals are on Esplora `GET /mempool/removed`.
 
@@ -346,9 +348,9 @@ Integer verbosity `2` on a confirmed non-coinbase adds a BTC `fee` and `vin[].pr
 
 A mempool tx at verbosity `2` omits both. With `blockhash` naming a disconnected block, a parent from that block's stale branch keeps its height. Stored prevouts that do not read are Core's `-32603` undo error.
 
-An unknown txid is `-5` `No such mempool or blockchain transaction. Use gettransaction for wallet transactions.` Without a `blockhash`, a txid below `pruneheight` is `-5` `No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries. Use gettransaction for wallet transactions.` (Core's no-txindex answer, not `-8`). The genesis coinbase txid is `-5` `The genesis block coinbase is not considered an ordinary transaction and cannot be retrieved` (Core).
+An unknown txid is `-5` `No such mempool or blockchain transaction. Use gettransaction for wallet transactions.` Without a `blockhash`, a txid below `pruneheight` is `-5` `No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries. Use gettransaction for wallet transactions.` (Core's no-txindex answer, not `-8`), unless the catch-up pool still has it: then the reply is that transaction with its block fields. The genesis coinbase txid is `-5` `The genesis block coinbase is not considered an ordinary transaction and cannot be retrieved` (Core).
 
-REST `/rest/tx/` answers `404` `<txid> not found` for it, as Core (its txindex skips height 0). REST `/rest/tx/<txid>.json` answers `404` `<txid> not found` for a pruned tx, and `.hex`/`.bin` answer `404` with Core's no-txindex text.
+REST `/rest/tx/` answers `404` `<txid> not found` for it, as Core (its txindex skips height 0). REST `/rest/tx/<txid>.json` answers `404` `<txid> not found` for a pruned tx, and `.hex`/`.bin` answer `404` with Core's no-txindex text, with the same exception.
 
 ### `decoderawtransaction`
 

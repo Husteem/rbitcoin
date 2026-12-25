@@ -204,6 +204,20 @@ fn getblockheader_mid_reorg_answers_for_requested_hash_and_uses_active_finish() 
     assert_eq!(hdr_c["confirmations"], json!(2), "{hdr_c}");
     assert_eq!(hdr_c["nextblockhash"], next_hash, "{hdr_c}");
 
+    // A block that connects during getblockchaininfo leaves one tip in it.
+    let before = dispatch(&ctx, "getbestblockhash", vec![]).unwrap();
+    on_next_chain_view(ChainViewHookPoint::BeforeRead, |ctx: &RpcContext| {
+        let _ = mine_one(ctx, "raw(56)");
+    });
+    let info = dispatch(&ctx, "getblockchaininfo", vec![]).unwrap();
+    assert_ne!(dispatch(&ctx, "getbestblockhash", vec![]).unwrap(), before);
+    assert_eq!(info["bestblockhash"], before, "{info}");
+    let tip = dispatch(&ctx, "getblockheader", vec![before, json!(true)]).unwrap();
+    assert_eq!(info["blocks"], tip["height"], "{info}");
+    for field in ["time", "mediantime", "chainwork", "bits", "difficulty"] {
+        assert_eq!(info[field], tip[field], "{field}: {info}");
+    }
+
     // Late reorg before ActiveAt::finish falls back cleanly to the off-chain header.
     let hash_d = mine_one(&ctx, "raw(57)");
     let target = hash_d.clone();
