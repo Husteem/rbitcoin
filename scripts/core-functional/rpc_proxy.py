@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import re
 import threading
@@ -629,7 +630,12 @@ class RpcProxy:
         except urllib.error.HTTPError as e:
             try:
                 parsed = json.loads((e.read() if e.fp else b"").decode())
-            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            except (
+                http.client.HTTPException,
+                OSError,
+                json.JSONDecodeError,
+                UnicodeDecodeError,
+            ):
                 return "down", None
         except (
             urllib.error.URLError,
