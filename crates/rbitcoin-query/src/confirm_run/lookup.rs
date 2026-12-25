@@ -190,6 +190,9 @@ fn lookup_stamp_work(
 ) -> Result<PlanStampOutcome, ConfirmError> {
     let t0 = Instant::now();
     query.on_load_pack().map_err(ConfirmError::from)?;
+    if pipeline.is_none() {
+        query.settle_tx_head().map_err(ConfirmError::from)?;
+    }
     let (mut plan, metas, wire_blocks, plan_ns) =
         wire_lookup_phase_impl(query, params, milestone, blocks, pipeline, put_plan)?;
     let ifo = pipeline.map(|p| p.in_flight);

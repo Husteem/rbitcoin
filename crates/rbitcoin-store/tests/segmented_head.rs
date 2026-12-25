@@ -888,6 +888,126 @@ fn a_failed_first_meta_write_is_retried_by_the_next_insert() {
     drop(h);
 }
 
+/// The rows `from..=to`, as a drain presents them.
+fn rows(from: u64, to: u64) -> Vec<([u8; 32], Fk)> {
+    (from..=to).map(|i| (mixed(i), Fk(i))).collect()
+}
+
+/// A seal's keys for its fk span, as production reads them from `txid.body`.
+fn collect_by_fk() -> SealCollect {
+    Arc::new(|first_fk, count| {
+        Ok((0..count)
+            .map(|i| (fuse_key_from_mixed(&mixed(first_fk + i)), (i as u32) + 1))
+            .collect())
+    })
+}
+
+fn assert_rows_found(h: &SegmentedTxHead, to: u64) {
+    for i in 1..=to {
+        let cands = h.probe_candidates(&mixed(i)).unwrap();
+        assert!(cands.contains(&Fk(i)), "row {i}: {cands:?}");
+    }
+}
+
+/// A drain whose insert failed presents the same batch again. That works
+/// from each point the first try can stop at: before the roll in the middle
+/// of the batch, and after it, when some of its rows have left the tail.
+#[test]
+fn a_batch_that_failed_at_a_roll_is_taken_when_presented_again() {
+    let dir = tmp("seghead");
+    let h = SegmentedTxHead::create(&dir, HeadLayout::new(8).unwrap()).unwrap();
+    let max = h.max_keys;
+    let insert = |from, to| h.insert_many_with(&mut rows(from, to), collect_by_fk());
+    insert(1, max - 5).unwrap();
+    let block = dir.join("tx.head").join("meta.tmp");
+    std::fs::create_dir(&block).unwrap();
+    insert(max - 4, max + 10).expect_err("the roll cannot write meta");
+    insert(max - 4, max + 10).expect_err("nor can the next try");
+    std::fs::remove_dir(&block).unwrap();
+    insert(max - 4, max + 10).unwrap();
+    assert_rows_found(&h, max + 10);
+    insert(max - 4, max + 20).unwrap();
+    h.flush().unwrap();
+    assert_eq!(h.sealed_segment_count(), 1);
+    insert(max - 4, max + 30).unwrap();
+    assert_rows_found(&h, max + 30);
+    drop(h);
+    let h = SegmentedTxHead::open(&dir).expect("no rebuild");
+    assert_eq!(h.open_tail_rebuild_from().unwrap(), None);
+    assert_rows_found(&h, max + 30);
+}
+
+/// The roll after the last row of a full tail fails, and the process ends.
+/// The reopened tail is still full, so a row past its span rolls it first.
+#[test]
+fn a_full_tail_left_by_a_failed_roll_rolls_after_reopen() {
+    let dir = tmp("seghead");
+    let h = SegmentedTxHead::create(&dir, HeadLayout::new(8).unwrap()).unwrap();
+    let max = h.max_keys;
+    h.insert_many_with(&mut rows(1, max - 1), collect_by_fk())
+        .unwrap();
+    let block = dir.join("tx.head").join("meta.tmp");
+    std::fs::create_dir(&block).unwrap();
+    h.insert_many_with(&mut rows(max, max), collect_by_fk())
+        .expect_err("the roll cannot write meta");
+    std::fs::remove_dir(&block).unwrap();
+    h.flush().unwrap();
+    drop(h);
+    let h = SegmentedTxHead::open(&dir).expect("no rebuild");
+    assert_eq!(h.open_tail_rebuild_from().unwrap(), None);
+    h.insert_many_with(&mut rows(max + 1, max + 5), collect_by_fk())
+        .unwrap();
+    h.flush().unwrap();
+    assert_eq!(h.sealed_segment_count(), 1);
+    assert_rows_found(&h, max + 5);
+}
+
+/// A seal that failed is tried again before the next roll opens a segment,
+/// so `meta` never names two unsealed segments behind the tail: open wipes
+/// a head like that. Inserts go on meanwhile.
+#[test]
+fn a_failed_seal_is_retried_by_the_next_roll() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let dir = tmp("seghead");
+    let h = SegmentedTxHead::create(&dir, HeadLayout::new(8).unwrap()).unwrap();
+    let max = h.max_keys;
+    let failures = Arc::new(AtomicU32::new(2));
+    let left = Arc::clone(&failures);
+    let collect: SealCollect = Arc::new(move |first_fk, count| {
+        let fail = left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        if fail.is_ok() {
+            return Err(StoreError::Corrupt("injected seal read"));
+        }
+        collect_by_fk()(first_fk, count)
+    });
+    let unsealed_behind_tail = || {
+        let (_, descs) = read_meta(&dir).unwrap();
+        let behind = &descs[..descs.len() - 1];
+        behind.iter().filter(|d| d.flags & 1 == 0).count()
+    };
+    let insert = |from, to| h.insert_many_with(&mut rows(from, to), collect.clone());
+    insert(1, 6).unwrap();
+    insert(8, max).unwrap();
+    while failures.load(Ordering::SeqCst) == 2 {
+        std::thread::yield_now();
+    }
+    // A late row of the rolled segment, which only its open table can serve.
+    insert(7, 7).unwrap();
+    assert_rows_found(&h, max);
+    // Every insert until the next roll sees the failed seal or runs before it.
+    for i in max + 1..2 * max {
+        insert(i, i).unwrap();
+    }
+    insert(2 * max, 2 * max).expect_err("the retry fails too");
+    assert_eq!(unsealed_behind_tail(), 1);
+    insert(2 * max, 2 * max).unwrap();
+    assert_eq!(failures.load(Ordering::SeqCst), 0);
+    assert_eq!(unsealed_behind_tail(), 1, "only the segment just rolled");
+    h.flush().unwrap();
+    assert_eq!(h.sealed_segment_count(), 2);
+    assert_rows_found(&h, 2 * max);
+}
+
 /// A snapshot whose writer died before the footer commit is generation 0.
 /// `meta` can hold count 0 beside it when the segment's first `meta` write
 /// failed. Open must not load those slots as an empty segment's.

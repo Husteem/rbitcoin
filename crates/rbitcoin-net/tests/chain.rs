@@ -4562,6 +4562,47 @@ fn expect_outputs(block: &Block, got: &[(u64, Vec<u8>)]) {
     assert_eq!(got, want, "gettxout value/script");
 }
 
+/// The `tx.head` insert of block N fails after N is the tip, so the outputs
+/// N created are owed to the head. A block that spends one connects once the
+/// head takes them. Until then it is a store fault, not an invalid block:
+/// alone, and as one of two equal-work candidates.
+#[test]
+fn a_head_insert_that_failed_at_the_tip_does_not_condemn_the_next_block() {
+    let (_dir, hub) = tmp_genesis_hub();
+    hub.confirm_empty_regtest(103).unwrap();
+    let block = |txs| hub.assemble_block_to_script(op_true_script(), txs).unwrap();
+    for (coinbase_at, pair) in [(1, false), (2, true)] {
+        let parent = mature_spend_tx(&hub, coinbase_at);
+        let spend = |fee: u64| {
+            let prev = tx_in_rbf(parent.compute_txid(), 0);
+            tx_v2(vec![prev], vec![op_true_out(49_9999_0000 - fee)])
+        };
+        let pending = &hub.query.store().txs.pending_head;
+        let creates = block(vec![parent.clone()]);
+        // N's own insert, then the one each candidate for N+1 tries first.
+        pending.fail_next_inserts(2 + u32::from(pair));
+        let _ = hub.accept_received_block(creates.clone());
+        assert_eq!(hub.tip_hash(), Some(creates.block_hash()));
+        let next = block(vec![spend(1_000)]);
+        let sibling = block(vec![spend(2_000)]);
+        if pair {
+            hub.hold_unconnected_body(sibling.clone());
+        }
+        let err = hub.accept_received_block(next.clone()).unwrap_err();
+        assert!(err.is_local_fault(), "pair {pair}: {err:?}");
+        for b in [&next, &sibling] {
+            assert!(!hub.is_block_invalid(&b.block_hash()), "pair {pair}");
+        }
+        hub.accept_received_block(next.clone()).unwrap();
+        let tip = hub.tip_hash().unwrap();
+        assert!([next.block_hash(), sibling.block_hash()].contains(&tip));
+        assert_eq!(
+            hub.tip_header().unwrap().prev_blockhash,
+            creates.block_hash()
+        );
+    }
+}
+
 /// A short body write during tip connect is a store fault. It must not mark
 /// the block or the next valid block invalid, and a later connect must not
 /// make `gettxout` return another output. A real consensus failure still

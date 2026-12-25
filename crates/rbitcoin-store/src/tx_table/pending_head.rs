@@ -12,13 +12,34 @@ pub const PENDING_HEAD_CAP: usize = 262_144;
 
 pub struct PendingHeadInserts {
     pub queued: Mutex<Vec<([u8; 32], Fk)>>,
+    /// Test hook: inserts of a taken list left to fail.
+    #[cfg(debug_assertions)]
+    pub fail_inserts: std::sync::atomic::AtomicU32,
 }
 
 impl PendingHeadInserts {
     pub fn new() -> Self {
         Self {
             queued: Mutex::new(Vec::new()),
+            #[cfg(debug_assertions)]
+            fail_inserts: std::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    /// The next `n` inserts of a taken list fail before any row is placed.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn fail_next_inserts(&self, n: u32) {
+        self.fail_inserts
+            .store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn take_insert_fault(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.fail_inserts
+            .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+            .is_ok()
     }
 
     pub fn len(&self) -> usize {
