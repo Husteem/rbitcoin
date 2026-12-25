@@ -1969,6 +1969,101 @@ async fn a_full_book_saves_the_rows_learned_while_following() {
     assert!(!held(row(0)), "the evicted row does not come back");
 }
 
+/// `--alert-notify` runs when the block that activates an unknown rule is
+/// connected, with no RPC call to list the warning, and runs once. The node
+/// goes on while the command does.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn alert_notify_runs_once_when_the_warning_appears() {
+    const PERIOD: u32 = 144;
+    let dir = scratch("alert-notify");
+    let signalling = |prev: &bitcoin::block::Header, height: u32| {
+        let mut block = rbitcoin_consensus::mine_regtest_paying(
+            prev.block_hash(),
+            prev.time + 1,
+            height,
+            bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+            vec![],
+        );
+        block.header.version = bitcoin::block::Version::from_consensus(0x2000_0008);
+        while block.header.validate_pow(block.header.target()).is_err() {
+            block.header.nonce += 1;
+        }
+        block
+    };
+    // The first period signals, so the bit is active from the third. The
+    // node starts with the first two, one block short of that.
+    plant_regtest_genesis(dir.path());
+    let mut tip = rbitcoin_consensus::testutil::regtest_genesis().header;
+    {
+        let q = Query::open_or_create_layout(tiny_regtest(dir.path()).store_layout()).unwrap();
+        let params = rbitcoin_consensus::ChainParams::regtest();
+        for height in 1..2 * PERIOD {
+            let block = signalling(&tip, height);
+            rbitcoin_query::accept_and_connect_block(
+                &q,
+                &params,
+                Height(height),
+                &block,
+                rbitcoin_consensus::Milestone::NONE,
+            )
+            .unwrap();
+            tip = block.header;
+        }
+    }
+
+    let alerts = dir.path().join("alerts");
+    let ran = || std::fs::read_to_string(&alerts).unwrap_or_default();
+    let mut cfg = tiny_regtest(dir.path());
+    cfg.listen.p2p = rbitcoin_node::config::P2pListen::Off;
+    cfg.listen.use_seeds = false;
+    cfg.max_run_secs = Some(60);
+    cfg.listen.health = Some("127.0.0.1:0".parse().unwrap());
+    cfg.rpc.listen = Some("127.0.0.1:0".parse().unwrap());
+    cfg.alert_notify = Some(format!("echo %s >> {}; sleep 2", alerts.display()));
+    let task = tokio::spawn(run_p2p(cfg));
+    let health = wait_published_listener(dir.path(), "health", Duration::from_secs(15)).await;
+    let rpc = wait_published_listener(dir.path(), "rpc", Duration::from_secs(15)).await;
+    wait_node_following(health, "alert").await;
+    let token = std::fs::read_to_string(dir.path().join("rpc.token")).unwrap();
+    assert_eq!(ran(), "");
+
+    for height in 2 * PERIOD..2 * PERIOD + 3 {
+        let block = signalling(&tip, height);
+        tip = block.header;
+        let hex = bitcoin::consensus::encode::serialize_hex(&block);
+        let body = format!(r#"{{"id":1,"method":"submitblock","params":["{hex}"]}}"#);
+        let reply = rpc_post(rpc, token.trim(), &body).await;
+        assert!(reply["result"].is_null(), "{reply}");
+        assert!(reply["error"].is_null(), "{reply}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ran().is_empty() {
+            assert!(Instant::now() < deadline, "no alert at height {height}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let t0 = Instant::now();
+    let info = rpc_post(
+        rpc,
+        token.trim(),
+        r#"{"id":2,"method":"getblockchaininfo","params":[]}"#,
+    )
+    .await;
+    let warning = "Unknown new rules activated (versionbit 3)";
+    assert_eq!(info["result"]["warnings"][0], warning, "{info}");
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "the RPC waited for the command"
+    );
+    let _ = rpc_post(rpc, token.trim(), r#"{"id":3,"method":"stop","params":[]}"#).await;
+    tokio::time::timeout(Duration::from_secs(15), task)
+        .await
+        .expect("run_p2p stop timeout")
+        .expect("run_p2p join")
+        .expect("run_p2p exit ok");
+    assert_eq!(ran(), format!("{warning}\n"), "once");
+}
+
 #[test]
 fn startup_index_mode_query_flags_and_prune_guard() {
     let run_fresh = |label: &str, cfg: &NodeConfig, check: fn(&Query, &NodeConfig)| {

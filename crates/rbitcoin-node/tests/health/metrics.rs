@@ -27,8 +27,6 @@ fn rpc_ctx(
         peers: rbitcoin_net::PeerHub::new(),
         addrman: std::sync::Arc::new(std::sync::Mutex::new(rbitcoin_net::AddrMan::default())),
         logpath: String::new(),
-        alert_notify: None,
-        alert_fired: Default::default(),
         blocksonly: false,
         package_dialect: false,
         client_version: 190_000,

@@ -111,8 +111,6 @@ fn open_ctx(dir: &TempDir) -> RpcContext {
         logpath: String::new(),
         active: Arc::new(std::sync::Mutex::new(RpcActive::default())),
 
-        alert_notify: None,
-        alert_fired: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         blocksonly: false,
         package_dialect: false,
         client_version: 190_000,
@@ -1104,10 +1102,8 @@ fn dir_file_bytes(root: &std::path::Path) -> u64 {
 }
 
 #[test]
-fn trust_peer_warning_line_and_alertnotify() {
-    let (mut ctx, dir, _hub) = mature_ctx();
-    let alert = dir.path().join("alert.txt");
-    ctx.alert_notify = Some(format!("echo %s >> {}", alert.display()));
+fn trust_peer_warning_line() {
+    let (mut ctx, _dir, _hub) = mature_ctx();
     let no_disagreement = |method: &str, params: Vec<Value>| {
         let info = dispatch(&ctx, method, params).unwrap();
         let text = info["warnings"].to_string();
@@ -1157,16 +1153,6 @@ fn trust_peer_warning_line_and_alertnotify() {
             "{method} {warnings:?}"
         );
     }
-    // The standing trust line is not the one-shot `-alertnotify`.
-    assert!(
-        !ctx.alert_fired.load(Ordering::SeqCst),
-        "the trust line latched alertnotify"
-    );
-    assert!(
-        !alert.exists(),
-        "alertnotify ran for the trust line: {}",
-        std::fs::read_to_string(&alert).unwrap_or_default()
-    );
 }
 
 #[test]
@@ -1994,8 +1980,6 @@ fn regtest_ctx(
         logpath: String::new(),
         active: Arc::new(std::sync::Mutex::new(RpcActive::default())),
 
-        alert_notify: None,
-        alert_fired: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         blocksonly: false,
         package_dialect: false,
         client_version: 190_000,
@@ -9045,8 +9029,6 @@ fn ctx_shared(src: &RpcContext) -> RpcContext {
         addrman: Arc::clone(&src.addrman),
         logpath: src.logpath.clone(),
         active: Arc::clone(&src.active),
-        alert_notify: src.alert_notify.clone(),
-        alert_fired: Arc::clone(&src.alert_fired),
         blocksonly: src.blocksonly,
         package_dialect: src.package_dialect,
         client_version: src.client_version,

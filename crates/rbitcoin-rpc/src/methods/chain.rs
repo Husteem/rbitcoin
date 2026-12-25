@@ -5,7 +5,6 @@ use bitcoin::{Block, BlockHash, ScriptBuf, Txid};
 use rbitcoin_primitives::{median_time_past_times, Fk, Height, MedianWindow};
 
 use serde_json::{json, Value};
-use std::sync::atomic::Ordering;
 
 #[doc(hidden)]
 pub fn wait_chain_tip(ctx: &RpcContext) {
@@ -298,30 +297,6 @@ pub fn rpc_warnings(ctx: &RpcContext) -> Vec<String> {
         ctx.network,
         &super::ctx_params(ctx),
     );
-    if !w.is_empty()
-        && ctx
-            .alert_fired
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-    {
-        if let Some(cmd) = ctx.alert_notify.as_deref() {
-            let msg = w.join(", ");
-            // Core ShellEscape: single-quote so `(versionbit N)` is not a subshell.
-            let escaped = format!("'{}'", msg.replace('\'', "'\\''"));
-            let shell = cmd.replace("%s", &escaped);
-            match std::process::Command::new("sh")
-                .arg("-c")
-                .arg(&shell)
-                .status()
-            {
-                Ok(st) if !st.success() => {
-                    rbitcoin_log::warn!("alertnotify exited {st}: {shell}");
-                }
-                Err(e) => rbitcoin_log::warn!("alertnotify failed: {e}: {shell}"),
-                _ => {}
-            }
-        }
-    }
     if let Some(line) = rbitcoin_net::trust_warning_line(ctx.query.as_ref(), who.as_deref()) {
         w.push(line);
     }

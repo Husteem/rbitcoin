@@ -1,6 +1,8 @@
 //! Node lifecycle, configuration, and process orchestration.
 
 #[doc(hidden)]
+pub mod alert;
+#[doc(hidden)]
 pub mod alloc_purge;
 #[doc(hidden)]
 pub mod cli;
