@@ -92,7 +92,11 @@ fn off_pool_tx() -> mpsc::Sender<Box<dyn FnOnce() + Send>> {
 /// Cleanup that must leave a Tokio worker (a `Drop`) uses this. The job must
 /// not call [`off_pool`], same as any other job on that thread.
 pub(crate) fn queue_off_pool(f: impl FnOnce() + Send + 'static) {
-    let job: Box<dyn FnOnce() + Send> = Box::new(f);
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+        if catch_unwind(AssertUnwindSafe(f)).is_err() {
+            rbitcoin_log::warn!("reactor: queued off-pool cleanup panicked");
+        }
+    });
     let _ = off_pool_tx().send(job);
 }
 

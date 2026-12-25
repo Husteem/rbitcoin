@@ -11410,3 +11410,222 @@ fn announcer_update_waiting_on_write_lock_leaves_parent_tracker_free() {
         "take_due_parent_getdata must not wait for the mempool write lock"
     );
 }
+
+#[test]
+fn panicking_promotion_leaves_no_claimed_orphan() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let parent = spend_true(cbs[0], 10_000, op_true_script());
+    let child = spend_vout(
+        OutPoint::new(parent.compute_txid(), 0),
+        COINBASE_SAT - 20_000,
+    );
+    assert!(peer_tx(&hub, &child, 7).is_err());
+    hub.set_before_scripts(child.compute_txid(), || panic!("promotion panics"));
+    let admit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        block_on(hub.accept_tx_async(parent.clone())).map(|r| r.txid)
+    }));
+    assert!(admit.is_err(), "the hook did not run");
+    assert!(hub.contains(&parent.compute_txid()));
+    block_on(rbitcoin_net::reactor::off_pool(|| ()));
+    assert_eq!(hub.orphan_count(), 0, "the orphan stays claimed");
+    peer_tx(&hub, &child, 8).expect("sent again, it enters");
+}
+
+#[test]
+fn panicking_promotion_after_a_block_leaves_no_claimed_orphan() {
+    let (pad_dir, q, cbs) = copy_maturity_pad(3);
+    let q_inner = Arc::try_unwrap(q).ok().expect("unique copy");
+    let chain = rbitcoin_net::testutil::regtest_hub(q_inner).into_arc();
+    let mp = MempoolHub::open(pad_dir.path.join("mp"), Arc::clone(&chain.query)).unwrap();
+    assert!(chain.attach_mempool(Arc::clone(&mp)).is_ok());
+    mp.set_relay_enabled(true);
+
+    let parent = spend_true(cbs[0], 1_000, op_true_script());
+    let child = spend_vout(
+        OutPoint::new(parent.compute_txid(), 0),
+        parent.output[0].value.to_sat() - 1_000,
+    );
+    assert!(peer_tx(&mp, &child, 7).is_err());
+    assert_eq!(mp.orphan_count(), 1);
+    let (ran, hook_ran) = std::sync::mpsc::channel();
+    mp.set_before_scripts(child.compute_txid(), move || {
+        ran.send(()).unwrap();
+        panic!("promotion panics");
+    });
+
+    let prev = chain.tip_hash().unwrap();
+    let time = chain.tip_header().unwrap().time.saturating_add(1);
+    let height = chain.tip_height().unwrap().saturating_add(1);
+    let block =
+        rbitcoin_consensus::mine_regtest_paying(prev, time, height, op_true_script(), vec![parent]);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| chain.accept_block(block)));
+    hook_ran.try_recv().expect("the hook did not run");
+    block_on(rbitcoin_net::reactor::off_pool(|| ()));
+    assert_eq!(mp.orphan_count(), 0, "the orphan stays claimed");
+}
+
+#[test]
+fn another_witness_leaves_no_relay_rows_of_the_first() {
+    use bitcoin::blockdata::opcodes::{all::OP_DROP, OP_TRUE};
+    let (store, q, cbs) = copy_maturity_pad(3);
+    let ws = bitcoin::ScriptBuf::builder()
+        .push_opcode(OP_DROP)
+        .push_opcode(OP_TRUE)
+        .into_script();
+    let coin = rbitcoin_consensus::testutil::tx_out(
+        COINBASE_SAT - 50_000,
+        ScriptBuf::new_p2wsh(&ws.wscript_hash()),
+    );
+    let funding = rbitcoin_consensus::testutil::tx_v2(
+        vec![bitcoin::TxIn {
+            previous_output: OutPoint::new(cbs[1], 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        vec![coin],
+    );
+    {
+        use rbitcoin_consensus::{ChainParams, Milestone};
+        let tip_h = q.tip_height().expect("tip").0;
+        let fk = q.tip_header_fk().unwrap().expect("tip header");
+        let rec = q.get_header(fk).unwrap();
+        let tip = bitcoin::BlockHash::from_byte_array(rec.hash);
+        let block = rbitcoin_consensus::mine_regtest_paying(
+            tip,
+            rec.timestamp + 600,
+            tip_h + 1,
+            op_true_script(),
+            vec![funding.clone()],
+        );
+        rbitcoin_query::accept_and_connect_block(
+            &q,
+            &ChainParams::regtest(),
+            Height(tip_h + 1),
+            &block,
+            Milestone::NONE,
+        )
+        .unwrap();
+    }
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+    let _keep = store;
+    let mut first_tx = spend_vout(
+        OutPoint::new(funding.compute_txid(), 0),
+        COINBASE_SAT - 60_000,
+    );
+    first_tx.input[0].witness = Witness::from_slice(&[vec![1], ws.to_bytes()]);
+    let mut second_tx = first_tx.clone();
+    second_tx.input[0].witness = Witness::from_slice(&[vec![2], ws.to_bytes()]);
+    let txid = first_tx.compute_txid();
+    let (first, second) = (first_tx.compute_wtxid(), second_tx.compute_wtxid());
+    assert_ne!(first, second);
+
+    hub.admit(&first_tx).expect("first witness");
+    assert!(hub.relay_seq_of(&first).is_some());
+    assert!(hub.accept_gen(&first).is_some());
+
+    // Simulate the removal-to-republish window: remove from graph while relay
+    // rows still name `first`, then admit `second` through the real path.
+    hub.lock_write()
+        .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
+    hub.admit(&second_tx).expect("second witness");
+    assert_eq!(hub.relay_seq_of(&first), None);
+    assert_eq!(hub.accept_gen(&first), None);
+    assert!(hub.relay_seq_of(&second).is_some());
+    assert!(hub.accept_gen(&second).is_some());
+}
+
+#[test]
+fn a_returning_tx_does_not_inherit_the_broadcast_of_the_first_admit() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    hub.set_isolated_broadcast(true);
+    let tx = spend_true(cbs[0], 10_000, op_true_script());
+    let txid = tx.compute_txid();
+    let leave = || {
+        let gone = hub
+            .lock_write()
+            .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
+        assert_eq!(gone, vec![txid]);
+    };
+
+    hub.admit_from(&tx, TxOrigin::Local).expect("local");
+    assert_eq!(block_on(hub.next_isolated()).0, txid);
+    assert!(hub.isolated_turn_is_open(&txid));
+
+    // A second local submit gets a turn of its own.
+    leave();
+    hub.admit_from(&tx, TxOrigin::Local).expect("local again");
+    assert!(!hub.isolated_turn_is_open(&txid), "the first turn goes on");
+    assert_eq!(hub.isolated_queued(), 2, "the second submit is not sent");
+    assert_eq!(block_on(hub.next_isolated()).0, txid);
+    assert!(hub.isolated_turn_is_open(&txid));
+
+    // A peer's tx is not local.
+    leave();
+    peer_tx(&hub, &tx, 7).expect("a peer brings it back");
+    assert!(!hub.isolated_turn_is_open(&txid), "the turn goes on");
+    assert!(!hub.is_local_origin(&txid), "a peer's tx counts as local");
+
+    // An announcer-less relay commit (`import_tx`) is not local either.
+    hub.admit_from(&tx, TxOrigin::Local).expect_err("live dup");
+    leave();
+    hub.admit_from(&tx, TxOrigin::Local).expect("local third");
+    assert_eq!(block_on(hub.next_isolated()).0, txid);
+    assert!(hub.isolated_turn_is_open(&txid));
+    leave();
+    let now = hub.relay_now_secs();
+    hub.import_tx(&tx, now).expect("imported tx");
+    assert!(
+        !hub.isolated_turn_is_open(&txid),
+        "import left old turn open"
+    );
+    assert!(!hub.is_local_origin(&txid), "import left tx local");
+}
+
+#[test]
+fn remove_expired_roots_persists_unbroadcast_removal() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let tx = spend_true(cbs[0], 10_000, op_true_script());
+    let txid = tx.compute_txid();
+    hub.admit(&tx).expect("admit");
+    hub.note_unbroadcast(txid);
+    assert!(rbitcoin_net::tx_relay::load_txid_file(
+        &hub.dir,
+        rbitcoin_net::tx_relay::UNBROADCAST_FILE,
+    )
+    .contains(&txid));
+    assert_eq!(hub.remove_expired_roots(&[txid]), 1);
+    assert!(
+        !rbitcoin_net::tx_relay::load_txid_file(
+            &hub.dir,
+            rbitcoin_net::tx_relay::UNBROADCAST_FILE,
+        )
+        .contains(&txid),
+        "expired unbroadcast tx stayed on disk"
+    );
+}
+
+#[test]
+fn echo_after_requeue_ends_isolated_turn() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    hub.set_isolated_broadcast(true);
+    hub.note_mock_now(1_000);
+    let tx = spend_true(cbs[0], 10_000, op_true_script());
+    let txid = tx.compute_txid();
+    hub.admit_from(&tx, TxOrigin::Local).expect("local");
+    assert_eq!(block_on(hub.next_isolated()).0, txid);
+    hub.isolated_sent(&txid);
+    hub.note_mock_now(1_181);
+    assert_eq!(hub.requeue_unreturned(), 1);
+    hub.note_returned(&txid);
+    assert!(
+        !hub.is_local_origin(&txid),
+        "echo of requeued send left tx local"
+    );
+    assert_eq!(
+        hub.accept_time_txid(&txid),
+        Some(1_181),
+        "echo of requeued send did not restamp relay age"
+    );
+}
