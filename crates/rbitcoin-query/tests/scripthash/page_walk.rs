@@ -489,3 +489,68 @@ fn a_join_read_before_the_spend_slots_is_not_kept() {
         "one join per tip"
     );
 }
+
+/// A join read while its block is off the chain lacks the block's outputs.
+/// The block can come back, with the same hash, so that join is not kept.
+#[test]
+fn a_join_read_while_its_block_is_disconnected_is_not_kept() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-join-moved-view");
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    let prev = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    let (h1, cb1) = coinbase(1, prev, Some(h0.hash));
+    let block = [cb1];
+    q.connect_block(Height(1), &h1, &block).unwrap();
+    let view = q.pin_chain_view().unwrap().expect("tip");
+    let want = q.scripthash_balance(&sh()).unwrap().confirmed;
+
+    q.disconnect_tip().unwrap();
+    let mut slot = None;
+    q.ensure_sh_join_slot_in(&sh(), &mut slot, &view).unwrap();
+    q.connect_block(Height(1), &h1, &block).unwrap();
+    let got = q.scripthash_balance_slot(&sh(), &mut slot).unwrap();
+    assert_eq!(got.confirmed, want, "the block is back");
+
+    // The block leaves in the middle of a read, comes back in the middle of
+    // one, or does both.
+    let view = q.pin_chain_view().unwrap().expect("tip");
+    let key = |during: &dyn Fn()| {
+        let read = || {
+            during();
+            Ok(())
+        };
+        q.read_for_join_slot(&view, read).unwrap().0
+    };
+    let leave = || q.disconnect_tip().unwrap();
+    let come_back = || {
+        q.connect_block(Height(1), &h1, &block).unwrap();
+    };
+    assert_eq!(key(&|| ()), view.hash, "nothing moved");
+    let both = || {
+        leave();
+        come_back();
+    };
+    assert_eq!(key(&both), [0; 32]);
+    leave();
+    assert_eq!(key(&come_back), [0; 32]);
+    // The block comes back right before the read, and its spend slots are
+    // not written yet.
+    leave();
+    let (header, txs) = (h1.clone(), block.to_vec());
+    rbitcoin_query::chain_view::before_next_still_live(move |q| {
+        q.connect_block(Height(1), &header, &txs).unwrap();
+        q.store().note_spend_annotate_pending(1);
+    });
+    assert_eq!(key(&|| ()), [0; 32]);
+    let token = q.store().spend_annotate_token();
+    q.store().clear_spend_annotate_pending(token);
+    assert_eq!(key(&|| ()), view.hash, "the spend slots are written");
+    // A disconnect moves the tip first and the generation after it.
+    let tip_only = || {
+        let write = rbitcoin_store::ClassCWrite::new();
+        q.store()
+            .confirmed
+            .disconnect_tip(&write, Height(1))
+            .unwrap();
+    };
+    assert_eq!(key(&tip_only), [0; 32]);
+}

@@ -14,6 +14,15 @@ thread_local! {
     static FORGET_HEIGHT_ON: Cell<u32> = const { Cell::new(0) };
     static HEIGHT_CALLS: Cell<u32> = const { Cell::new(0) };
     static AFTER_HEIGHT_OF_HASH_HIT: RefCell<Option<HeightHitHook>> = const { RefCell::new(None) };
+    static BEFORE_STILL_LIVE: RefCell<Option<HeightHitHook>> = const { RefCell::new(None) };
+}
+
+/// Run `f` once right before the next [`ChainView::still_live`] on this
+/// thread reads the chain.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn before_next_still_live(f: impl FnOnce(&Query) + 'static) {
+    BEFORE_STILL_LIVE.with(|slot| *slot.borrow_mut() = Some(Box::new(f)));
 }
 
 /// Run `f` once right before the next `height_of_hash` hit on this thread
@@ -138,6 +147,10 @@ pub struct ChainView {
 
 impl ChainView {
     pub fn still_live(&self, query: &Query) -> Result<bool, QueryError> {
+        #[cfg(debug_assertions)]
+        if let Some(f) = BEFORE_STILL_LIVE.with(|slot| slot.borrow_mut().take()) {
+            f(query);
+        }
         match query.store.confirmed.get(self.height)? {
             Some(fk) if fk == self.header_fk => Ok(true),
             _ => Ok(false),

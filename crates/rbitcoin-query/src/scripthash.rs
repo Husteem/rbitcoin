@@ -1343,6 +1343,29 @@ impl Query {
         self.ensure_sh_join_slot_in(scripthash, slot, &view)
     }
 
+    /// Run `read`, and name the block its result is kept under: no block's
+    /// hash when the result answers this call only, so the next read joins
+    /// again. That is a read before the spend slots of the block are written,
+    /// since a confirm write publishes the block first, and a read during which
+    /// the block was off the chain, since it can come back with the same hash.
+    #[doc(hidden)]
+    pub fn read_for_join_slot<T>(
+        &self,
+        view: &ChainView,
+        read: impl FnOnce() -> Result<T, QueryError>,
+    ) -> Result<([u8; 32], T), QueryError> {
+        let reorgs = self.store.spend_reorg_generation();
+        // A confirm write notes the height before it publishes the block, so
+        // a block seen here that came back just now still shows as pending.
+        let live = view.still_live(self)?;
+        let pending = self.store.spend_annotate_pending();
+        let whole = live && pending.is_none_or(|from| from > view.height.0);
+        let out = read()?;
+        // A disconnect moves the tip before the generation.
+        let kept = whole && view.still_live(self)? && self.store.spend_reorg_generation() == reorgs;
+        Ok((if kept { view.hash } else { [0u8; 32] }, out))
+    }
+
     #[doc(hidden)]
     pub fn ensure_sh_join_slot_in(
         &self,
@@ -1356,14 +1379,9 @@ impl Query {
         {
             return Ok(());
         }
-        // A confirm write publishes a block before it writes the spend slots
-        // of the outputs the block spends. A join read in between answers
-        // this call only: under no block's hash, the next read joins again.
-        let tip_hash = match self.store.spend_annotate_pending() {
-            Some(from) if from <= view.height.0 => [0u8; 32],
-            _ => view.hash,
-        };
-        let joined = self.sh_join(scripthash, ShJoinNeed::BALANCE, None, view)?;
+        let (tip_hash, joined) = self.read_for_join_slot(view, || {
+            self.sh_join(scripthash, ShJoinNeed::BALANCE, None, view)
+        })?;
         *slot = Some(Arc::new(ShJoinSlot {
             scripthash: *scripthash,
             tip_hash,
