@@ -57,9 +57,12 @@ impl ElectrumClient {
     async fn read_replies(&mut self, first: u64, n: usize) -> Result<Vec<Value>, String> {
         let mut vals: Vec<Option<Value>> = vec![None; n];
         let mut left = n;
+        // Only a reply moves the deadline. Notifications do not keep a
+        // server that never answers alive.
+        let mut deadline = Instant::now() + self.timeout;
         while left > 0 {
             let mut line = String::new();
-            let read = tokio::time::timeout(self.timeout, self.reader.read_line(&mut line))
+            let read = tokio::time::timeout_at(deadline.into(), self.reader.read_line(&mut line))
                 .await
                 .map_err(|_| "read timeout".to_string())?
                 .map_err(|e| e.to_string())?;
@@ -77,6 +80,7 @@ impl ElectrumClient {
                 return Err(format!("second reply to request {id}"));
             }
             left -= 1;
+            deadline = Instant::now() + self.timeout;
         }
         Ok(vals.into_iter().flatten().collect())
     }
