@@ -2114,6 +2114,8 @@ pub fn punish_mutated_sender(st: &mut IbdWorkState, peer: usize, hash: BlockHash
         warn!("ibd: peer[{peer}] sent mutated block {hash}; not punishing manually connected peer");
         return false;
     }
+    // Catch-up dials every slot, so one that is not manual is an automatic
+    // outbound peer, which holds no grant of its own.
     if st.perms.as_ref().is_some_and(|peers| peers.is_noban()) {
         warn!("ibd: peer[{peer}] sent mutated block {hash}; not punishing noban peer");
         return false;

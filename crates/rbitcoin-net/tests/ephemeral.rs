@@ -1061,15 +1061,21 @@ async fn ephemeral_broadcast_known_tx_one_shot() {
 async fn a_stalled_proxy_and_refused_rows_do_not_hold_the_broadcast() {
     use rbitcoin_net::peers::DiscourageKey;
 
-    let row = |last: u8| NetAddr::Ip(SocketAddr::from((Ipv4Addr::new(10, 0, 0, last), 18444)));
-    let mut am = AddrMan::new();
-    for last in 1..=4 {
-        am.add_addr(row(last));
-    }
+    // Many refused rows, so a draw that includes them cannot miss them.
+    const REFUSED: u8 = 100;
+    let row =
+        |net: u8, last: u8| NetAddr::Ip(SocketAddr::from((Ipv4Addr::new(10, 0, net, last), 18444)));
     let peers = rbitcoin_net::PeerHub::new();
-    let banned = rbitcoin_net::ban::parse_ban_target("10.0.0.1").unwrap();
+    let banned = rbitcoin_net::ban::parse_ban_target("10.0.1.0/24").unwrap();
     peers.ban_add_relative(banned, 3_600, true).unwrap();
-    peers.note_misbehavior_key(DiscourageKey::from_net(row(2)).unwrap());
+    let mut am = AddrMan::new();
+    for last in 1..=REFUSED {
+        am.add_addr(row(1, last));
+        am.add_addr(row(2, last));
+        peers.note_misbehavior_key(DiscourageKey::from_net(row(2, last)).unwrap());
+    }
+    am.add_addr(row(0, 3));
+    am.add_addr(row(0, 4));
 
     let (socks, proxy) = rbitcoin_net::testutil::bind_loopback().await;
     let stalled = tokio::spawn(async move {
