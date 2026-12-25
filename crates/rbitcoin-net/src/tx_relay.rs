@@ -961,10 +961,8 @@ pub fn package_rpc_retry(e: &AcceptError) -> bool {
 
 #[doc(hidden)]
 pub fn is_hard_recent_reject(e: &AcceptError) -> bool {
-    if let AcceptError::Script(s) = e {
-        if s.contains("WITNESS_UNEXPECTED") || s.contains("empty witness") {
-            return false;
-        }
+    if e.is_witness_stripped() {
+        return false;
     }
     !matches!(
         e,
@@ -3331,9 +3329,12 @@ impl MempoolHub {
         if roots.is_empty() {
             return 0;
         }
-        let mut kill = BTreeSet::new();
-        {
-            let g = self.lock_read();
+        let n = {
+            let mut n = 0usize;
+            // One write guard over collect and remove, as Core `Expire` holds
+            // `cs`: a child admitted between the two would outlive its parent.
+            let mut g = self.lock_write();
+            let mut kill = BTreeSet::new();
             for t in roots {
                 if let Some(set) = g.graph.descendant_set(t) {
                     kill.extend(set);
@@ -3341,10 +3342,6 @@ impl MempoolHub {
                     kill.insert(*t);
                 }
             }
-        }
-        let n = {
-            let mut n = 0usize;
-            let mut g = self.lock_write();
             let mut present = Vec::new();
             for t in kill.iter().rev() {
                 if g.graph.get(t).is_some() {
@@ -4618,6 +4615,7 @@ impl MempoolHub {
     /// check and once after.
     #[doc(hidden)]
     pub fn apply_script_admit(
+        tx: &Transaction,
         mut prep: rbitcoin_mempool::PreparedAdmit,
         verified: Result<(), rbitcoin_consensus::ConsensusError>,
         script_us: u64,
@@ -4629,7 +4627,7 @@ impl MempoolHub {
             if let Some(policy) = unconfirmed_script_policy(&e) {
                 return Err(AcceptError::Policy(policy));
             }
-            let err = AcceptError::Script(e.to_string());
+            let err = AcceptError::script(tx, &prep.prevouts, &e);
             let reason = err.mempool_reject_reason();
             if spec.waive && rbitcoin_consensus::reason_is_warn_and_apply(&reason) {
                 prep.trust_warn.get_or_insert_with(Vec::new).push(reason);
@@ -4664,7 +4662,7 @@ impl MempoolHub {
             prep.rules,
         );
         let script_us = t_script.elapsed().as_micros() as u64;
-        Self::apply_script_admit(prep, verified, script_us, &spec, stages)
+        Self::apply_script_admit(tx, prep, verified, script_us, &spec, stages)
     }
 
     /// Sample confirmed coins and the matching tip off the write lock.
@@ -5133,7 +5131,15 @@ impl MempoolHub {
         if !should_record_failed_child(err) {
             return false;
         }
-        if !is_hard_recent_reject(err) {
+        if err.is_witness_stripped() {
+            // Core keeps a stripped tx out of both reject filters: its id is
+            // also the signed child's txid.
+            self.note_reconsiderable_reject(key);
+            self.lock_write()
+                .orphanage
+                .remove_wtxid(&child.compute_wtxid());
+            true
+        } else if !is_hard_recent_reject(err) {
             self.record_failed_pair_fee(key);
             false
         } else {
@@ -6072,7 +6078,7 @@ impl MempoolHub {
         )
         .await;
         let script_us = t_script.elapsed().as_micros() as u64;
-        Self::apply_script_admit(prep, verified, script_us, &spec, stages)
+        Self::apply_script_admit(tx, prep, verified, script_us, &spec, stages)
     }
 
     #[allow(clippy::too_many_arguments)] // one call site; stage inputs stay unbundled

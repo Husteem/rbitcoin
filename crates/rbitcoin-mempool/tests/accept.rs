@@ -1661,29 +1661,64 @@ fn accept_error_display_and_reject_paths() {
     ));
 }
 
+/// Core `SpendsNonAnchorWitnessProg`: a failed tx with no witness may be a
+/// stripped copy when any input spends a witness program other than
+/// pay-to-anchor, whatever the script error says. Only a failure that no
+/// witness can mend records the txid as invalid.
 #[test]
-fn witness_unexpected_script_is_not_txid_invalid() {
-    let tx = rbitcoin_consensus::testutil::tx_v2(
-        vec![rbitcoin_consensus::testutil::tx_in_rbf(
-            Txid::from_byte_array([9; 32]),
-            0,
-        )],
-        vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    );
-    let stripped =
-        AcceptError::Script("script verification failed: p2tr empty witness txid=00 vin=0".into());
-    assert!(
-        ActiveMempool::accept_failure_record(&tx, &stripped).is_none(),
-        "stripped-witness fail must not poison txid"
-    );
-    let bad_sig = AcceptError::Script("script verification failed: SIG_DER".into());
-    assert!(
-        matches!(
-            ActiveMempool::accept_failure_record(&tx, &bad_sig),
-            Some(AcceptFailureRecord::Invalid(_))
-        ),
-        "non-witness script fail still poisons txid"
-    );
+fn stripped_witness_is_told_from_the_spent_outputs() {
+    use rbitcoin_consensus::testutil::{op_true_out, tx_in_rbf, tx_out, tx_v2};
+    let program = |version: u8, len: u8| {
+        let mut spk = vec![version, len];
+        spk.resize(2 + usize::from(len), 0x11);
+        ScriptBuf::from_bytes(spk)
+    };
+    let push = |script: &ScriptBuf| {
+        let mut sig = vec![u8::try_from(script.len()).unwrap()];
+        sig.extend_from_slice(script.as_bytes());
+        ScriptBuf::from_bytes(sig)
+    };
+    let v0 = program(0x00, 20);
+    let legacy = ScriptBuf::from_bytes(vec![0x00]);
+    let p2sh = |redeem: &ScriptBuf| ScriptBuf::new_p2sh(&redeem.script_hash());
+    let none = ScriptBuf::new();
+    let p2a = ScriptBuf::from_bytes(rbitcoin_primitives::P2A_SCRIPT.to_vec());
+    let cut_push = ScriptBuf::from_bytes(vec![0x4c]);
+    for (name, spk, script_sig, stripped) in [
+        ("p2wpkh", v0.clone(), none.clone(), true),
+        ("p2wsh", program(0x00, 32), none.clone(), true),
+        ("p2tr", program(0x51, 32), none.clone(), true),
+        ("undefined version", program(0x60, 2), none.clone(), true),
+        ("nested", p2sh(&v0), push(&v0), true),
+        ("pay to anchor", p2a, none.clone(), false),
+        ("legacy", legacy.clone(), none.clone(), false),
+        ("p2sh", p2sh(&legacy), push(&legacy), false),
+        ("p2sh, no push", p2sh(&v0), none.clone(), false),
+        ("p2sh, cut push", p2sh(&v0), cut_push, false),
+    ] {
+        let vin = |n| tx_in_rbf(Txid::from_byte_array([n; 32]), 0);
+        let mut tx = tx_v2(vec![vin(8), vin(9)], vec![op_true_out(1)]);
+        tx.input[1].script_sig = script_sig;
+        let prevouts = [op_true_out(1), tx_out(1, spk)];
+        let fault = rbitcoin_consensus::ConsensusError::Script("any reason".into());
+        let err = AcceptError::script(&tx, &prevouts, &fault);
+        assert_eq!(err.is_witness_stripped(), stripped, "{name}");
+        assert_eq!(
+            matches!(
+                ActiveMempool::accept_failure_record(&tx, &err),
+                Some(AcceptFailureRecord::Invalid(_))
+            ),
+            !stripped,
+            "{name}: txid invalid"
+        );
+        tx.input[0].witness.push([1u8]);
+        let err = AcceptError::script(&tx, &prevouts, &fault);
+        assert!(!err.is_witness_stripped(), "{name}: has a witness");
+        assert!(
+            ActiveMempool::accept_failure_record(&tx, &err).is_none(),
+            "{name}: a witness failure is not the txid's"
+        );
+    }
 }
 
 /// A durable removal whose death mark fails reports the failure. The graph
@@ -2946,7 +2981,7 @@ fn prepare_waived(
     tip: ChainTipCtx,
 ) -> Result<PreparedAdmit, AcceptError> {
     let mut prep = mp.prepare_admit(tx, utxos, tip, waive_opts())?;
-    if let Err(e) = verify_tx_scripts(tx, prep.prevouts.clone(), prep.rules) {
+    if let Err(e) = verify_tx_scripts(tx, &prep.prevouts, prep.rules) {
         let reason = e.mempool_reject_reason();
         if !rbitcoin_consensus::reason_is_warn_and_apply(&reason) {
             return Err(e);

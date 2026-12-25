@@ -35,6 +35,26 @@ pub fn witness_program(script: &Script) -> Option<(u8, &[u8])> {
     Some((version.to_num(), &script.as_bytes()[2..]))
 }
 
+/// Core `SpendsNonAnchorWitnessProg`: an input of `tx` spends a witness
+/// program other than pay-to-anchor, directly or through P2SH. `prevouts` are
+/// the spent outputs in input order. An undefined witness version counts.
+pub fn spends_non_anchor_witness_program(
+    tx: &bitcoin::Transaction,
+    prevouts: &[bitcoin::TxOut],
+) -> bool {
+    tx.input.iter().zip(prevouts).any(|(input, prevout)| {
+        let spk = &prevout.script_pubkey;
+        if spk.is_witness_program() {
+            return spk.as_bytes() != rbitcoin_primitives::P2A_SCRIPT;
+        }
+        spk.is_p2sh()
+            && input
+                .script_sig
+                .redeem_script()
+                .is_some_and(Script::is_witness_program)
+    })
+}
+
 /// Program length as a type. A 20-byte or 32-byte program cannot be another length.
 pub enum ProgramLen<'a> {
     N20(&'a [u8; 20]),
