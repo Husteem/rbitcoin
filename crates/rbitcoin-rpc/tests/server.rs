@@ -4735,7 +4735,7 @@ async fn accept_loop_shutdown_signal_and_cap_reject_logging() {
     {
         let (ctx, _dir) = http_wait_ctx_on(Network::Mainnet);
         let body = serde_json::json!([
-            { "method": "waitfornewblock", "params": [0], "id": 1 },
+            { "method": "waitfornewblock", "params": [50], "id": 1 },
             {
                 "method": "getblocktemplate",
                 "params": [{ "rules": ["segwit"] }],
