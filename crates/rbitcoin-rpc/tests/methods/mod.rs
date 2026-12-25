@@ -6040,7 +6040,7 @@ fn getpeerinfo_lists_registered_session() {
         start_height: 0,
         relay: true,
     };
-    let live = hub.register(addr, bind, &ver, false, PeerConnType::OutboundFullRelay);
+    let live = hub.register(addr, bind, &ver, false, PeerConnType::Manual);
     live.note_recv("pong", 8);
     ctx.peers = hub.clone();
     let r = rpc_ok0(&ctx, "getpeerinfo");
@@ -6367,7 +6367,7 @@ fn getpeerinfo_sent_pingwait_and_limited_services() {
         start_height: 0,
         relay: true,
     };
-    let live = hub.register(addr, bind, &ver, false, PeerConnType::OutboundFullRelay);
+    let live = hub.register(addr, bind, &ver, false, PeerConnType::Manual);
     live.note_sent("version", 100);
     let nonce = live
         .take_ping_send(hub.now_secs())
