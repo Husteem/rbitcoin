@@ -550,6 +550,9 @@ pub async fn run_electrum(
     })
 }
 
+/// Lines a tweaks stream holds before it stops reading.
+const MAX_HELD_LINES: usize = 1024;
+
 /// A connection's request lines, each capped at `max_bytes` (prevents OOM
 /// without a newline). The bytes of a line read so far live here, not in
 /// the [`LineReader::read_line`] future, so a `select!` that drops that
@@ -558,8 +561,9 @@ pub async fn run_electrum(
 pub struct LineReader<R> {
     inner: BufReader<R>,
     partial: Vec<u8>,
-    /// A line read too early, given out again by the next read.
-    held: Option<String>,
+    /// Lines read while a tweaks stream ran, for [`Self::read_line`].
+    held: VecDeque<String>,
+    held_bytes: usize,
     max_bytes: usize,
 }
 
@@ -568,23 +572,36 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
         Self {
             inner: BufReader::new(inner),
             partial: Vec::new(),
-            held: None,
+            held: VecDeque::new(),
+            held_bytes: 0,
             max_bytes: max_bytes.max(1),
         }
     }
 
-    /// Give `line` to the next [`Self::read_line`].
+    /// Keep `line` for [`Self::read_line`], after those already held.
     fn hold(&mut self, line: String) {
-        debug_assert!(self.held.is_none(), "one line is held at a time");
-        self.held = Some(line);
+        self.held_bytes += line.len();
+        self.held.push_back(line);
+    }
+
+    /// Whether another line may be held: at most [`MAX_HELD_LINES`], and no
+    /// more bytes than two full lines.
+    fn has_hold_room(&self) -> bool {
+        self.held.len() < MAX_HELD_LINES && self.held_bytes < self.max_bytes
+    }
+
+    /// The oldest held line, else the next one from the socket. Cancel safe.
+    pub async fn read_line(&mut self) -> Result<Option<String>, std::io::Error> {
+        if let Some(line) = self.held.pop_front() {
+            self.held_bytes -= line.len();
+            return Ok(Some(line));
+        }
+        self.read_socket_line().await
     }
 
     /// The next `\n`-terminated line without its line ending, or the
     /// unterminated tail at EOF. Cancel safe.
-    pub async fn read_line(&mut self) -> Result<Option<String>, std::io::Error> {
-        if let Some(line) = self.held.take() {
-            return Ok(Some(line));
-        }
+    async fn read_socket_line(&mut self) -> Result<Option<String>, std::io::Error> {
         loop {
             let available = self.inner.fill_buf().await?;
             if available.is_empty() {
@@ -3050,9 +3067,9 @@ pub enum TweaksWait {
     Eof,
 }
 
-/// Wait for the next wave and answer pings meanwhile. The first line that is
-/// not a ping is held, and nothing more is read until the stream ends: the
-/// session answers it then, in order.
+/// Wait for the next wave and answer pings meanwhile. Every other line is
+/// held, and the session answers it when the stream ends. With no room to
+/// hold more, nothing is read, and the idle limit still ends the wait.
 pub async fn tweaks_wait_wave_or_ping<R, W>(
     reader: &mut LineReader<R>,
     writer: &mut ConnWrite<W>,
@@ -3063,9 +3080,16 @@ where
     W: AsyncWrite + Unpin,
 {
     let idle = writer.read_idle();
+    let next = async {
+        if reader.has_hold_room() {
+            reader.read_socket_line().await
+        } else {
+            std::future::pending().await
+        }
+    };
     tokio::select! {
         biased;
-        line = tokio::time::timeout(idle, reader.read_line()), if reader.held.is_none() => {
+        line = tokio::time::timeout(idle, next) => {
             match line {
                 Ok(Ok(Some(l))) => {
                     if l.trim().is_empty() {

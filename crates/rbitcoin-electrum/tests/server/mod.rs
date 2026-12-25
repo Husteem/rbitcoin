@@ -3674,8 +3674,9 @@ async fn tweaks_wave_wait_uses_the_read_idle_window() {
 }
 
 /// Requests that arrive while a tweaks wave is computed are not lost. A ping
-/// is answered at once. From the first other request on, the lines wait for
-/// the end of the stream, in the order they came.
+/// is answered at once. The other lines wait for the end of the stream, in
+/// the order they came. A client that leaves or goes quiet ends the wait, and
+/// one that keeps sending is made to wait.
 #[tokio::test]
 async fn requests_during_a_tweaks_wave_wait_for_the_stream_to_end() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -3687,13 +3688,13 @@ async fn requests_during_a_tweaks_wave_wait_for_the_stream_to_end() {
         r#"{"id":2,"method":"blockchain.headers.subscribe","params":[]}"#,
         r#"[{"id":3,"method":"server.ping"}]"#,
         "not json",
-        r#"{"id":4,"method":"server.ping"}"#,
     ];
     let mut sent = r#"{"id":1,"method":"server.ping"}"#.to_string();
     for line in later {
         sent = sent + "\n" + line;
     }
-    client.write_all((sent + "\n").as_bytes()).await.unwrap();
+    sent += "\n{\"id\":4,\"method\":\"server.ping\"}\n";
+    client.write_all(sent.as_bytes()).await.unwrap();
 
     let (done, wait) = tokio::sync::oneshot::channel::<()>();
     let mut done = Some(done);
@@ -3718,16 +3719,54 @@ async fn requests_during_a_tweaks_wave_wait_for_the_stream_to_end() {
             Err(_) => drop(done.take()),
         }
     }
-    let mut pong = String::new();
-    client.read_line(&mut pong).await.unwrap();
-    let pong: Value = serde_json::from_str(&pong).unwrap();
-    assert_eq!((&pong["id"], &pong["result"]), (&json!(1), &Value::Null));
+    for id in [1, 4] {
+        let mut pong = String::new();
+        client.read_line(&mut pong).await.unwrap();
+        let pong: Value = serde_json::from_str(&pong).unwrap();
+        assert_eq!((&pong["id"], &pong["result"]), (&json!(id), &Value::Null));
+    }
     for line in later {
         let next = tokio::time::timeout(Duration::from_secs(5), reader.read_line())
             .await
             .expect("the request was dropped");
         assert_eq!(next.unwrap().as_deref(), Some(line));
     }
+
+    // More than may be held: the client's writes stop, and the idle limit
+    // still ends the wait.
+    let mut writer = writer.with_read_idle(Duration::from_millis(200));
+    let mut wave = tokio::spawn(std::future::pending());
+    let flood = tokio::spawn(async move {
+        let lines = ("x".repeat(99) + "\n").repeat(4096);
+        let sent = client.write_all(lines.as_bytes());
+        let all = tokio::time::timeout(Duration::from_secs(1), sent).await;
+        (client, all.is_ok())
+    });
+    let ended = loop {
+        match tweaks_wait_wave_or_ping(&mut reader, &mut writer, &mut wave).await {
+            Ok(TweaksWait::Continue) => {}
+            Ok(_) => panic!("neither a wave nor the end of the stream"),
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(ended.kind(), std::io::ErrorKind::TimedOut);
+    let (client, sent_all) = flood.await.unwrap();
+    assert!(!sent_all, "every line was taken in");
+    drop(client);
+
+    // A client that leaves with a request held.
+    let (mut client, server) = tokio::io::duplex(4096);
+    let (server_r, _server_w) = tokio::io::split(server);
+    let mut reader = LineReader::new(server_r, DEFAULT_MAX_LINE_BYTES);
+    client
+        .write_all((later[0].to_string() + "\n").as_bytes())
+        .await
+        .unwrap();
+    drop(client);
+    let got = tweaks_wait_wave_or_ping(&mut reader, &mut writer, &mut wave).await;
+    assert!(matches!(got, Ok(TweaksWait::Continue)));
+    let got = tweaks_wait_wave_or_ping(&mut reader, &mut writer, &mut wave).await;
+    assert!(matches!(got, Ok(TweaksWait::Eof)));
 }
 
 fn tweaks_five_block_chain() -> (rbitcoin_query::testutil::TempDir, Arc<Query>) {
