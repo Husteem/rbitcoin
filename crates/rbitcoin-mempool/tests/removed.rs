@@ -179,8 +179,16 @@ fn open_applies_a_slots_tmp_mark_before_linking_it() {
     fs::create_dir(&slots).unwrap();
     assert!(mp.compact().is_err());
     // The removal's death mark is armed and then its pages are never written.
-    rbitcoin_mempool::store::fail_next_mempool_guard_before_write(dir.path());
-    assert!(mp.remove_txid(&txs[3].compute_txid(), BLOCK).is_err());
+    {
+        use rbitcoin_store::io_handle::{arm_fail_pwrite, FaultGuard, IoHandle};
+        let slots = IoHandle::from_file(&mp.store.slots_file);
+        let meta = IoHandle::from_file(&mp.store.meta_file);
+        let _gs = FaultGuard::handle(slots);
+        let _gm = FaultGuard::handle(meta);
+        arm_fail_pwrite(slots, 1);
+        arm_fail_pwrite(meta, 1);
+        assert!(mp.remove_txid(&txs[3].compute_txid(), BLOCK).is_err());
+    }
     assert!(dir.path().join("guard/flush").is_file());
     fs::remove_dir(&slots).unwrap();
     // The process dies here: nothing flushes on the way out.

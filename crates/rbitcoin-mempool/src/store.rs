@@ -37,6 +37,7 @@ use bitcoin::hashes::Hash;
 use bitcoin::{Transaction, Txid, Wtxid};
 use rbitcoin_primitives::{bytes, le_u16, le_u32, le_u64};
 use rbitcoin_store::durability::Durable as _;
+use rbitcoin_store::io_handle::IoHandle;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -761,15 +762,13 @@ impl Mempool {
         };
         write(file, 0).map_err(|e| MempoolError::io(&path, e))?;
         if split < 8 {
-            #[cfg(all(debug_assertions, feature = "testutil"))]
-            if sigop_sync_fails(&self.dir) {
+            let rc = IoHandle::from_file(file).durable_sync_data();
+            if rc < 0 {
                 return Err(MempoolError::io(
                     &path,
-                    std::io::Error::other("injected sigop sync failure"),
+                    std::io::Error::from_raw_os_error(-rc),
                 ));
             }
-            file.durable_sync_data()
-                .map_err(|e| MempoolError::io(&path, e))?;
             write(file, split).map_err(|e| MempoolError::io(&path, e))?;
         }
         Ok(())
@@ -1315,16 +1314,13 @@ impl Mempool {
             }
             // Every mark publishes `slot_cap` in meta and does not image the
             // zero tail. The longer file has to be durable first.
-            #[cfg(all(debug_assertions, feature = "testutil"))]
-            if grow_sync_fails(&self.dir) {
+            let rc = IoHandle::from_file(&self.slots_file).durable_sync_all();
+            if rc < 0 {
                 return Err(MempoolError::io(
                     slots_path,
-                    std::io::Error::other("injected slot growth sync failure"),
+                    std::io::Error::from_raw_os_error(-rc),
                 ));
             }
-            self.slots_file
-                .durable_sync_all()
-                .map_err(|e| MempoolError::io(slots_path, e))?;
             self.slots_len_synced = need;
         }
         if let Some(ram) = full_slots {
@@ -1406,14 +1402,6 @@ impl Mempool {
         let mark = self.dir.join("guard/flush");
         let armed =
             rbitcoin_store::page_guard::arm_page_guard_group(&mark, &refs).map_err(map_store);
-        #[cfg(all(debug_assertions, feature = "testutil"))]
-        let armed = armed.and_then(|()| match take_fail_mempool_arm(&self.dir) {
-            true => Err(MempoolError::io(
-                &mark,
-                std::io::Error::other("injected mempool arm failure after rename"),
-            )),
-            false => Ok(()),
-        });
         if let Err(e) = armed {
             // The rename can land before the directory sync fails. A mark
             // that may be visible stays armed until a commit clears it.
@@ -1423,13 +1411,6 @@ impl Mempool {
             return Err(e);
         }
         self.flush_mark_armed = true;
-        #[cfg(all(debug_assertions, feature = "testutil"))]
-        if take_fail_mempool_guard(&self.dir) {
-            return Err(MempoolError::io(
-                &mark,
-                std::io::Error::other("injected mempool guard failure"),
-            ));
-        }
         for (name, off, image) in &images {
             match name.as_str() {
                 "meta" => pwrite_at(&mut self.meta_file, meta_path, *off, image)?,
@@ -1617,102 +1598,6 @@ fn stamp_slot_dead(slots_name: &str, offsets: &[usize], images: &mut [(String, u
 }
 
 #[cfg(all(debug_assertions, feature = "testutil"))]
-static FAIL_MEMPOOL_GUARD: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
-
-/// The next mempool flush in `dir` arms `guard/flush`, then returns before
-/// the shared pages are written. The mark stays.
-#[cfg(all(debug_assertions, feature = "testutil"))]
-#[doc(hidden)]
-pub fn fail_next_mempool_guard_before_write(dir: &Path) {
-    FAIL_MEMPOOL_GUARD
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(dir.to_path_buf());
-}
-
-#[cfg(all(debug_assertions, feature = "testutil"))]
-fn take_fail_mempool_guard(dir: &Path) -> bool {
-    let mut armed = FAIL_MEMPOOL_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(i) = armed.iter().position(|p| p == dir) else {
-        return false;
-    };
-    armed.remove(i);
-    true
-}
-
-#[cfg(all(debug_assertions, feature = "testutil"))]
-static FAIL_MEMPOOL_ARM: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
-
-/// The next mempool flush in `dir` publishes `guard/flush`, then its arm
-/// returns an error, as a failed directory sync after the rename would.
-#[cfg(all(debug_assertions, feature = "testutil"))]
-#[doc(hidden)]
-pub fn fail_next_mempool_arm_after_rename(dir: &Path) {
-    FAIL_MEMPOOL_ARM
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(dir.to_path_buf());
-}
-
-#[cfg(all(debug_assertions, feature = "testutil"))]
-fn take_fail_mempool_arm(dir: &Path) -> bool {
-    let mut armed = FAIL_MEMPOOL_ARM.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(i) = armed.iter().position(|p| p == dir) else {
-        return false;
-    };
-    armed.remove(i);
-    true
-}
-
-#[cfg(all(debug_assertions, feature = "testutil"))]
-static FAIL_GROW_SYNC: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
-
-/// While set for `dir`, the sync that makes a longer `slots` file durable
-/// fails. It stays set until cleared, so a retry fails the same way.
-#[cfg(all(debug_assertions, feature = "testutil"))]
-#[doc(hidden)]
-pub fn set_mempool_grow_sync_fails(dir: &Path, fails: bool) {
-    let mut armed = FAIL_GROW_SYNC.lock().unwrap_or_else(|e| e.into_inner());
-    armed.retain(|p| p != dir);
-    if fails {
-        armed.push(dir.to_path_buf());
-    }
-}
-
-#[cfg(all(debug_assertions, feature = "testutil"))]
-fn grow_sync_fails(dir: &Path) -> bool {
-    FAIL_GROW_SYNC
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|p| p == dir)
-}
-
-#[cfg(all(debug_assertions, feature = "testutil"))]
-static FAIL_SIGOP_SYNC: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
-
-/// While set for `dir`, the sync between the two sector writes of a sigop
-/// cost that crosses a sector fails.
-#[cfg(all(debug_assertions, feature = "testutil"))]
-#[doc(hidden)]
-pub fn set_mempool_sigop_sync_fails(dir: &Path, fails: bool) {
-    let mut armed = FAIL_SIGOP_SYNC.lock().unwrap_or_else(|e| e.into_inner());
-    armed.retain(|p| p != dir);
-    if fails {
-        armed.push(dir.to_path_buf());
-    }
-}
-
-#[cfg(all(debug_assertions, feature = "testutil"))]
-fn sigop_sync_fails(dir: &Path) -> bool {
-    FAIL_SIGOP_SYNC
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|p| p == dir)
-}
-
-#[cfg(all(debug_assertions, feature = "testutil"))]
 thread_local! {
     static COMPACT_STRETCH: std::cell::RefCell<Option<(PathBuf, std::time::Duration)>> =
         const { std::cell::RefCell::new(None) };
@@ -1829,10 +1714,29 @@ fn pwrite_from(
 ) -> Result<(), MempoolError> {
     rbitcoin_store::page_guard::check_armed_write(path, committed, off, bytes.len() as u64)
         .map_err(map_store)?;
-    file.seek(SeekFrom::Start(off))
-        .map_err(|e| MempoolError::io(path, e))?;
-    file.write_all(bytes)
-        .map_err(|e| MempoolError::io(path, e))?;
+    let handle = IoHandle::from_file(file);
+    let mut done = 0usize;
+    while done < bytes.len() {
+        let end = bytes.len().min(done.saturating_add(i32::MAX as usize));
+        let rc = handle.pwrite(off + done as u64, &bytes[done..end]);
+        if rc < 0 {
+            let err = std::io::Error::from_raw_os_error(-rc);
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(MempoolError::io(path, err));
+        }
+        if rc == 0 {
+            return Err(MempoolError::io(
+                path,
+                std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ),
+            ));
+        }
+        done += rc as usize;
+    }
     Ok(())
 }
 

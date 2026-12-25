@@ -97,6 +97,17 @@ impl IoHandle {
     /// Linux, `F_FULLFSYNC` on macOS, `FlushFileBuffers` on Windows. Returns 0
     /// or negated errno.
     pub fn durable_sync_data(self) -> i32 {
+        self.durable_sync(Durable::durable_sync_data)
+    }
+
+    /// [`Durable::durable_sync_all`] on the borrowed handle: `fsync` on Linux,
+    /// `F_FULLFSYNC` on macOS, `FlushFileBuffers` on Windows. Returns 0 or
+    /// negated errno.
+    pub fn durable_sync_all(self) -> i32 {
+        self.durable_sync(Durable::durable_sync_all)
+    }
+
+    fn durable_sync(self, sync: impl FnOnce(&std::fs::File) -> std::io::Result<()>) -> i32 {
         #[cfg(debug_assertions)]
         if let Some(r) = injected_sync(self) {
             return r;
@@ -113,7 +124,7 @@ impl IoHandle {
                 self.handle as _,
             )
         });
-        match file.durable_sync_data() {
+        match sync(&file) {
             Ok(()) => 0,
             Err(e) => -e.raw_os_error().unwrap_or(5),
         }
