@@ -880,7 +880,7 @@ pub struct RequestedBlocks {
     operator: HashSet<BlockHash>,
     /// Asked only by a compact block's full-block fallback
     /// ([`Self::ask_fallback`]): a `notfound` settles it, as it does an
-    /// operator ask. Another ask for the hash takes it over.
+    /// operator ask. A retry keeps it; an operator ask takes it over.
     fallback: HashSet<BlockHash>,
     /// Full-block `getdata`s per hash this session's peer has not answered
     /// yet, header-path and operator alike. Not cleared by
@@ -935,9 +935,9 @@ impl RequestedBlocks {
 
     /// Ask for `hash` even when another session already has. The new ask
     /// is held before an earlier one for the hash drops, so the hash stays
-    /// asked even if the set cleared since that earlier ask.
+    /// asked even if the set cleared since that earlier ask. A fallback's own
+    /// mark stays until a reply settles it or an operator ask takes it over.
     pub fn ask(&mut self, hub: &ChainHub, hash: BlockHash) {
-        self.fallback.remove(&hash);
         self.hashes.insert(hash);
         self.asks.insert(hash, hub.ask_block(hash));
     }
@@ -958,12 +958,6 @@ impl RequestedBlocks {
         self.fallback.contains(hash)
     }
 
-    /// Put back an ask taken out by [`Self::remove`].
-    pub fn restore(&mut self, ask: BlockAsk) {
-        self.hashes.insert(ask.hash());
-        self.asks.insert(ask.hash(), ask);
-    }
-
     /// The body is settled here. The caller owns the returned ask; dropping
     /// it releases the body to other sessions.
     pub fn remove(&mut self, hash: &BlockHash) -> Option<BlockAsk> {
@@ -979,6 +973,7 @@ impl RequestedBlocks {
     /// session's end settle it.
     pub fn mark_operator(&mut self, hash: BlockHash) {
         if self.hashes.contains(&hash) {
+            self.fallback.remove(&hash);
             self.operator.insert(hash);
         }
     }
@@ -3653,13 +3648,16 @@ pub fn maybe_expire_pending_cmpct(
 /// [`crate::peers::MAX_BLOCK_FETCHES`].
 ///
 /// An ask another session holds is moved here, as Core's `FetchBlock` calls
-/// `RemoveBlockRequest(hash, std::nullopt)`: once this session's `getdata` is
-/// sent, the previous session's download window drops the hash and the
-/// session is marked. It drops the hash from its own blocks in flight through
-/// [`release_moved_block_asks`]; that releases only its own
-/// [`crate::chain::BlockAsk`], and this session's ask keeps the body asked.
-/// Sending and moving happen under [`crate::peers::PeerHub::operator_fetch_guard`],
-/// so two sessions taking the same hash at once see each other's ask.
+/// `RemoveBlockRequest(hash, std::nullopt)`: queueing the RPC drops older
+/// unsent asks on other sessions; once this session asks for the hash (or
+/// already has it in flight and becomes the operator's pick), other sessions'
+/// download windows drop it and are marked. Each losing session drops the
+/// hash from its own blocks in flight through [`release_moved_block_asks`];
+/// that releases only its own [`crate::chain::BlockAsk`], and this session's
+/// ask keeps the body asked. Sends take
+/// [`crate::peers::PeerHub::operator_fetch_guard`], and takeovers and
+/// catch-up requeues share the fetch-call lock, so two sessions taking the
+/// same hash see each other's ask.
 #[doc(hidden)]
 pub fn queue_operator_block_fetches(
     hub: &ChainHub,
@@ -3670,12 +3668,18 @@ pub fn queue_operator_block_fetches(
     if hub.catch_up_owns_chain() {
         return Ok(());
     }
-    mark_operator_asks_in_flight(follow, session);
     let peers = session.peer_hub();
+    mark_operator_asks_in_flight(follow, session);
     while let Some(hash) = session.next_block_fetch() {
+        if !session.block_fetch_queued(&hash) {
+            continue;
+        }
         // A stale entry for an ask moved off this session is not "already
         // asked here": drop it so this ask goes out.
         release_moved_block_ask(follow, Some(session), hash);
+        if !session.block_fetch_queued(&hash) {
+            continue;
+        }
         // A seqsigwit restore reserved here asks for a body we have. The
         // check and the drop run under the reservation lock, so a restore
         // moved here meanwhile keeps its queued ask.
@@ -3692,8 +3696,13 @@ pub fn queue_operator_block_fetches(
             // getdata, but the ask is now the operator's pick. A body only
             // half-received as a compact block is asked for in full below,
             // so a `blocktxn` fallback cannot drop the operator's pick.
+            let _calls = peers.as_ref().map(|ph| ph.fetch_block_calls_guard());
+            if !session.block_fetch_queued(&hash) {
+                continue;
+            }
             follow.requested_blocks.mark_operator(hash);
             session.finish_block_fetch(&hash);
+            move_block_ask_off_other_sessions(session, hash);
             continue;
         }
         // Counted each pass: a release above can free room, and each send
@@ -3712,6 +3721,12 @@ pub fn queue_operator_block_fetches(
         {
             continue;
         }
+        let _calls = peers.as_ref().map(|ph| ph.fetch_block_calls_guard());
+        // A newer request on another session took this queued ask off while
+        // this pass waited for the guards.
+        if !session.block_fetch_queued(&hash) {
+            continue;
+        }
         let sent = send_block_getdata(
             hub,
             out,
@@ -3728,14 +3743,22 @@ pub fn queue_operator_block_fetches(
         rbitcoin_log::info!("p2p: getblockfrompeer {hash} from peer={}", session.id);
         follow.requested_blocks.mark_operator(hash);
         session.finish_block_fetch(&hash);
-        for p in peers.iter().flat_map(|ph| ph.live_peers()) {
-            if p.id != session.id && p.block_download_owns(&hash) {
-                p.drop_block_request(&hash);
-                p.note_block_ask_moved(hash);
-            }
-        }
+        move_block_ask_off_other_sessions(session, hash);
     }
     Ok(())
+}
+
+/// An ask on another session's download window loses to this operator pick.
+fn move_block_ask_off_other_sessions(session: &crate::peers::LivePeer, hash: BlockHash) {
+    let Some(peers) = session.peer_hub() else {
+        return;
+    };
+    for p in peers.live_peers() {
+        if p.id != session.id && p.block_download_owns(&hash) {
+            p.drop_block_request(&hash);
+            p.note_block_ask_moved(hash);
+        }
+    }
 }
 
 /// The in-flight budget has room for asking `hash` in full. A compact
@@ -3750,10 +3773,19 @@ fn room_for_operator_ask(follow: &PeerFollowState, hash: &BlockHash) -> bool {
 /// skipped while the in-flight budget is full.
 fn mark_operator_asks_in_flight(follow: &mut PeerFollowState, session: &crate::peers::LivePeer) {
     for hash in session.queued_block_fetches() {
+        let peers = session.peer_hub();
+        let _calls = peers.as_ref().map(|ph| ph.fetch_block_calls_guard());
+        if !session.block_fetch_queued(&hash) {
+            continue;
+        }
         release_moved_block_ask(follow, Some(session), hash);
+        if !session.block_fetch_queued(&hash) {
+            continue;
+        }
         if follow.requested_blocks.contains(&hash) {
             follow.requested_blocks.mark_operator(hash);
             session.finish_block_fetch(&hash);
+            move_block_ask_off_other_sessions(session, hash);
         }
     }
 }
@@ -3776,15 +3808,19 @@ pub fn queue_block_getdata(
 
 /// Catch-up owns the chain, so the IBD engine fetches bodies: drop this
 /// session's ask for `hash`, leaving none in flight to time the peer out.
-/// An operator ask waits on the session for the first heartbeat after
-/// catch-up, as a queued one does.
+/// An operator ask this session still owns waits on it for the first
+/// heartbeat after catch-up, as a queued one does; a moved ask is not
+/// reclaimed.
 fn drop_ask_for_catch_up(
     requested_blocks: &mut RequestedBlocks,
     session: Option<&crate::peers::LivePeer>,
     hash: &BlockHash,
 ) {
-    if let Some(s) = session.filter(|_| requested_blocks.is_operator(hash)) {
-        s.queue_block_fetch(*hash);
+    if let Some(s) = session {
+        if requested_blocks.is_operator(hash) {
+            s.requeue_block_fetch(*hash);
+        }
+        s.drop_block_request(hash);
     }
     requested_blocks.remove(hash);
 }
@@ -6806,7 +6842,15 @@ pub fn settle_operator_block_notfound(
         else {
             continue;
         };
-        let unanswered = follow.requested_blocks.answer_getdata(h);
+        consume_moved_block_ask(follow, session, *h);
+        let full = matches!(item, Inventory::Block(_) | Inventory::WitnessBlock(_));
+        let unanswered = if full {
+            follow.requested_blocks.answer_getdata(h)
+        } else if follow.requested_blocks.full_getdata_outstanding(h) {
+            u32::MAX
+        } else {
+            0
+        };
         let settles =
             follow.requested_blocks.is_operator(h) || follow.requested_blocks.is_fallback(h);
         if unanswered > 0 || !settles {
@@ -8187,6 +8231,7 @@ pub async fn on_block(
         return Ok(());
     }
     drop_pending_cmpct(follow, session, hash);
+    let operator_ask = follow.requested_blocks.is_operator(&hash);
     let ask = follow.requested_blocks.remove(&hash);
     remember_admitted(hub, follow, hash, block.header);
     if !any_header_path_meets_minwork_in(
@@ -8206,7 +8251,7 @@ pub async fn on_block(
         return Ok(());
     }
     relay_new_pow_valid_block(hub, block, session).await;
-    on_block_accept(hub, out_tx, follow, session, block, hash, ask).await
+    on_block_accept(hub, out_tx, follow, session, block, hash, ask, operator_ask).await
 }
 
 #[allow(clippy::unnecessary_get_then_check)]
@@ -8259,6 +8304,7 @@ fn note_store_fault_keep_session(hash: BlockHash, e: &NetError) {
     rbitcoin_log::warn!("p2p: accept dropped {hash} (local fault — keep session): {e}");
 }
 
+#[allow(clippy::too_many_arguments)] // one body accept; call sites stay unbundled
 pub async fn on_block_accept(
     hub: &ChainHub,
     out_tx: &PeerOutTx,
@@ -8267,9 +8313,21 @@ pub async fn on_block_accept(
     block: &Block,
     hash: BlockHash,
     ask: Option<BlockAsk>,
+    operator_ask: bool,
 ) -> Result<(), NetError> {
     let outcome = accept_received_from_peer(hub, block.clone(), session).await;
-    finish_block_accept(hub, out_tx, follow, session, block, hash, ask, outcome).await
+    finish_block_accept(
+        hub,
+        out_tx,
+        follow,
+        session,
+        block,
+        hash,
+        ask,
+        operator_ask,
+        outcome,
+    )
+    .await
 }
 
 fn accept_mutated_log_reason(e: &NetError) -> &'static str {
@@ -8298,6 +8356,7 @@ async fn finish_block_accept(
     block: &Block,
     hash: BlockHash,
     ask: Option<BlockAsk>,
+    operator_ask: bool,
     outcome: Result<AcceptOutcome, NetError>,
 ) -> Result<(), NetError> {
     match outcome {
@@ -8319,6 +8378,11 @@ async fn finish_block_accept(
             drain_pending(hub, out_tx, follow, compact, session).await
         }
         Err(e) if e.is_local_fault() => {
+            if matches!(e, NetError::CatchUpOwnsChain) && operator_ask {
+                if let Some(s) = session {
+                    s.requeue_block_fetch(hash);
+                }
+            }
             note_store_fault_keep_session(hash, &e);
             Ok(())
         }
@@ -8647,14 +8711,14 @@ pub async fn on_cmpctblock_reconstruct(
             on_cmpct_got_block(hub, out_tx, follow, session, hsi, hash, block, fill).await
         }
         Some(CmpctReconstruct::GetData) => {
-            on_cmpct_need_getdata(hub, out_tx, &mut follow.requested_blocks, session, hash)
+            on_cmpct_need_getdata(hub, out_tx, follow, session, hash)
         }
         Some(CmpctReconstruct::NeedTxn(partial, fill)) => {
             on_cmpct_need_txn(hub, out_tx, follow, session, hsi, hash, partial, fill)
         }
         None => {
             log_cmpct_getdata(hash, 0);
-            send_cmpct_full_block_fallback(hub, out_tx, &mut follow.requested_blocks, session, hash)
+            send_cmpct_full_block_fallback(hub, out_tx, follow, session, hash)
         }
     }
 }
@@ -8671,11 +8735,10 @@ pub async fn on_cmpct_got_block(
     fill: Option<Box<crate::compact::CmpctFillSets>>,
 ) -> Result<(), NetError> {
     log_cmpct_filled(hub, hsi, &block, &[], fill.as_deref());
-    let ask = follow.requested_blocks.remove(&hash);
     drop_pending_cmpct(follow, session, hash);
     relay_new_pow_valid_block(hub, &block, session).await;
     let outcome = accept_received_from_peer(hub, block.clone(), session).await;
-    apply_cmpct_accept(hub, out_tx, follow, session, hsi, hash, ask, block, outcome);
+    apply_cmpct_accept(hub, out_tx, follow, session, hsi, hash, block, outcome);
     let compact = getdata_use_compact(hub, follow.cmpct_version);
     drain_pending(hub, out_tx, follow, compact, session).await
 }
@@ -8683,8 +8746,8 @@ pub async fn on_cmpct_got_block(
 /// Compact accept outcomes for the body and its ask. A reject
 /// keeps the ask only on the hub's verdict
 /// ([`ChainHub::settle_rejected_ask`]); a mutated fill asks the same peer
-/// again; every other outcome releases it. An unknown previous header asks
-/// for headers.
+/// again, keeping the ask's operator or fallback mark; every other outcome
+/// releases it. An unknown previous header asks for headers.
 #[allow(clippy::too_many_arguments)] // one compact fill; the match stays one function
 fn apply_cmpct_accept(
     hub: &ChainHub,
@@ -8693,17 +8756,24 @@ fn apply_cmpct_accept(
     session: Option<&crate::peers::LivePeer>,
     hsi: &HeaderAndShortIds,
     hash: BlockHash,
-    ask: Option<BlockAsk>,
     block: Block,
     outcome: Result<AcceptOutcome, NetError>,
 ) {
     match outcome {
         Err(e) if net_error_needs_parent(&e) => {
+            follow.requested_blocks.remove(&hash);
             follow.pending_blocks.insert(hash, block, None);
             maybe_select_hb_if_relay(hub, session);
         }
-        Ok(_) => {}
+        Ok(_) => {
+            follow.requested_blocks.remove(&hash);
+        }
         Err(e) if e.is_local_fault() && !net_error_is_store_not_found(&e) => {
+            if matches!(e, NetError::CatchUpOwnsChain) {
+                drop_ask_for_catch_up(&mut follow.requested_blocks, session, &hash);
+            } else {
+                follow.requested_blocks.remove(&hash);
+            }
             note_store_fault_keep_session(hash, &e);
         }
         // Core `FillBlock` returns `READ_STATUS_FAILED` and asks the same
@@ -8716,20 +8786,11 @@ fn apply_cmpct_accept(
                 s.note_failed_cmpct(hash);
                 s.release_cmpct_taken(hash);
             }
-            if let Some(ask) = ask {
-                follow.requested_blocks.restore(ask);
-            }
-            let _ = queue_block_getdata(
-                hub,
-                out_tx,
-                session,
-                &mut follow.requested_blocks,
-                &[hash],
-                false,
-            );
+            let _ = send_cmpct_full_block_fallback(hub, out_tx, follow, session, hash);
             ask_other_hb_for_block(hub, session, hash);
         }
         Err(e) => {
+            let ask = follow.requested_blocks.remove(&hash);
             hub.settle_rejected_ask(ask, hash, &e);
             if !hub.knows_header(&hsi.header.prev_blockhash) {
                 let _ = queue_getheaders(out_tx, hub, session, true, None);
@@ -8742,7 +8803,7 @@ fn apply_cmpct_accept(
 pub fn on_cmpct_need_getdata(
     hub: &ChainHub,
     out_tx: &PeerOutTx,
-    requested_blocks: &mut RequestedBlocks,
+    follow: &mut PeerFollowState,
     session: Option<&crate::peers::LivePeer>,
     hash: BlockHash,
 ) -> Result<(), NetError> {
@@ -8750,7 +8811,7 @@ pub fn on_cmpct_need_getdata(
     if let Some(s) = session {
         s.note_failed_cmpct(hash);
     }
-    send_cmpct_full_block_fallback(hub, out_tx, requested_blocks, session, hash)
+    send_cmpct_full_block_fallback(hub, out_tx, follow, session, hash)
 }
 
 /// A compact block's full-block fallback `getdata`, recorded as
@@ -8761,19 +8822,24 @@ pub fn on_cmpct_need_getdata(
 /// ask the operator moved to another session stays moved: the heartbeat
 /// releases it here as before. Catch-up can take the chain while the
 /// reconstruct waits; then nothing is sent, as in [`send_block_getdata`].
+/// A fallback may briefly exceed the 16-body budget; it is still counted in
+/// it and carries the download timeout.
 fn send_cmpct_full_block_fallback(
     hub: &ChainHub,
     out_tx: &PeerOutTx,
-    requested_blocks: &mut RequestedBlocks,
+    follow: &mut PeerFollowState,
     session: Option<&crate::peers::LivePeer>,
     hash: BlockHash,
 ) -> Result<(), NetError> {
-    if hub.catch_up_owns_chain() {
-        drop_ask_for_catch_up(requested_blocks, session, &hash);
+    if release_moved_block_ask(follow, session, hash) {
         return Ok(());
     }
-    requested_blocks.ask_fallback(hub, hash);
-    requested_blocks.note_getdata(hash);
+    if hub.catch_up_owns_chain() {
+        drop_ask_for_catch_up(&mut follow.requested_blocks, session, &hash);
+        return Ok(());
+    }
+    follow.requested_blocks.ask_fallback(hub, hash);
+    follow.requested_blocks.note_getdata(hash);
     if let Some(s) = session {
         s.note_blocks_requested(&[hash]);
     }
@@ -8799,13 +8865,7 @@ pub fn on_cmpct_need_txn(
     drop_connected_pending_cmpct(hub, follow, session);
     if follow.pending_cmpct.len() >= MAX_PENDING_CMPCT {
         log_cmpct_getdata(hash, missing_n);
-        return send_cmpct_full_block_fallback(
-            hub,
-            out_tx,
-            &mut follow.requested_blocks,
-            session,
-            hash,
-        );
+        return send_cmpct_full_block_fallback(hub, out_tx, follow, session, hash);
     }
     let may_fill = session.is_none_or(|s| s.try_cmpct_fill(hash));
     if !may_fill {
@@ -8939,8 +8999,20 @@ pub fn on_blocktxn_rejected(
     hash: BlockHash,
     e: &NetError,
 ) -> Result<(), NetError> {
+    // The ask moved while acceptance awaited: this reply is not ours to use
+    // or retry from this session.
+    if consume_moved_block_ask(follow, session, hash) {
+        if let Some(s) = session {
+            s.release_cmpct_taken(hash);
+        }
+        return Ok(());
+    }
     if e.is_local_fault() && !net_error_is_store_not_found(e) {
-        follow.requested_blocks.remove(&hash);
+        if matches!(e, NetError::CatchUpOwnsChain) {
+            drop_ask_for_catch_up(&mut follow.requested_blocks, session, &hash);
+        } else {
+            follow.requested_blocks.remove(&hash);
+        }
         if let Some(s) = session {
             s.release_cmpct_taken(hash);
         }
@@ -8948,7 +9020,8 @@ pub fn on_blocktxn_rejected(
         return Ok(());
     }
     // Core asks no peer again for a body it holds invalid.
-    if hub.settle_rejected_ask(follow.requested_blocks.remove(&hash), hash, e) {
+    if hub.rejection_keeps_ask(hash, e) {
+        hub.settle_rejected_ask(follow.requested_blocks.remove(&hash), hash, e);
         if let Some(s) = session {
             s.release_cmpct_taken(hash);
         }
@@ -8974,14 +9047,7 @@ pub fn on_blocktxn_apply_fail(
     }
     follow.ban_score = follow.ban_score.saturating_add(10);
     ask_other_hb_for_block(hub, session, hash);
-    queue_block_getdata(
-        hub,
-        out_tx,
-        session,
-        &mut follow.requested_blocks,
-        &[hash],
-        false,
-    )
+    send_cmpct_full_block_fallback(hub, out_tx, follow, session, hash)
 }
 
 #[doc(hidden)]
@@ -8999,14 +9065,7 @@ pub fn on_blocktxn_unconnectable(
     }
     follow.ban_score = follow.ban_score.saturating_add(10);
     ask_other_hb_for_block(hub, session, hash);
-    queue_block_getdata(
-        hub,
-        out_tx,
-        session,
-        &mut follow.requested_blocks,
-        &[hash],
-        false,
-    )
+    send_cmpct_full_block_fallback(hub, out_tx, follow, session, hash)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

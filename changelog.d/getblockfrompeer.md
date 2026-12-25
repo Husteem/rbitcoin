@@ -7,7 +7,7 @@ Added
   usual checks and is not marked valid because it was requested. The errors
   are Core's: `Block header missing`, `Block already downloaded`, `Peer does
   not exist`, `Pre-SegWit peer`, and `Peer not fully connected`. At most 16
-  asks wait on one session.
+  asks wait on one session. `rbitcoin-cli` parses `peer_id` as an integer.
 - **Under `--prune-seqsigwit`, `getblockfrompeer` pins a height's witness
   until `unpinseqsigwit`.** In the keep window the first call pins the
   height's keep file and sends no `getdata`. Below it, the body is fetched,

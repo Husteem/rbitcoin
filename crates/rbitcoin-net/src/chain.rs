@@ -2721,17 +2721,24 @@ impl ChainHub {
         offered: BlockHash,
         e: &NetError,
     ) -> bool {
-        let failed = e
-            .failing_block_hash()
-            .map(BlockHash::from_byte_array)
-            .unwrap_or(offered);
-        let verdict = matches!(e, NetError::Consensus(m) if m == BLOCK_IS_INVALIDATED)
-            || self.invalidated.set.read().unwrap().contains(&failed)
-            || crate::peer::net_error_is_store_not_found(e);
+        let verdict = self.rejection_keeps_ask(offered, e);
         if let Some(ask) = ask.filter(|_| verdict) {
             ask.keep_until_wipe();
         }
         verdict
+    }
+
+    /// Whether a refused block keeps its ask until the wipe, rather than
+    /// releasing it for a retry. Callers that retry use this before taking
+    /// the ask out of their requested set.
+    pub fn rejection_keeps_ask(&self, offered: BlockHash, e: &NetError) -> bool {
+        let failed = e
+            .failing_block_hash()
+            .map(BlockHash::from_byte_array)
+            .unwrap_or(offered);
+        matches!(e, NetError::Consensus(m) if m == BLOCK_IS_INVALIDATED)
+            || self.invalidated.set.read().unwrap().contains(&failed)
+            || crate::peer::net_error_is_store_not_found(e)
     }
 
     /// True if we have a header row (best chain or header-only tip).

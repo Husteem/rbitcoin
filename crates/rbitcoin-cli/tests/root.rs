@@ -245,6 +245,7 @@ fn param_value_type_conversions_and_rejections() {
         ("getblockhash", 0, "0", serde_json::json!(0)),
         ("getblock", 0, "0", serde_json::json!("0")),
         ("getblock", 1, "true", serde_json::json!(true)),
+        ("getblockfrompeer", 1, "7", serde_json::json!(7)),
         ("getblockstats", 0, "abc", serde_json::json!("abc")),
         ("gettxoutsetinfo", 2, "false", serde_json::json!(false)),
         ("gettxoutsetinfo", 2, "true", serde_json::json!(true)),
@@ -600,10 +601,25 @@ fn unix_socket_auth_free_named_and_positional_wire_params() {
     let _ = h.join();
 
     // 2. Positional and `--named` wire parameter table.
-    let cases: [(&[&str], serde_json::Value); 10] = [
+    let peer_hash = "ab".repeat(32);
+    let named_hash = format!("blockhash={peer_hash}");
+    let cases: [(&[&str], serde_json::Value); 12] = [
         (
             &["getblock", "123456789", "2"],
             serde_json::json!(["123456789", 2]),
+        ),
+        (
+            &["getblockfrompeer", peer_hash.as_str(), "4"],
+            serde_json::json!([peer_hash.clone(), 4]),
+        ),
+        (
+            &[
+                "--named",
+                "getblockfrompeer",
+                named_hash.as_str(),
+                "peer_id=4",
+            ],
+            serde_json::json!({"blockhash": peer_hash, "peer_id": 4}),
         ),
         (&["getnetworkhashps", "-1"], serde_json::json!([-1])),
         (

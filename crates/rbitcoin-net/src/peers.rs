@@ -121,6 +121,15 @@ pub const MAX_BLOCK_FETCHES: usize = 16;
 /// timeout settles it, and a late reply is then unrequested.
 const MAX_MOVED_BLOCK_ASKS: usize = 1024;
 
+/// Operator asks queued for a session's heartbeat, and the asks another
+/// session moved off it. One lock orders a takeover against a catch-up
+/// requeue.
+#[derive(Default)]
+struct BlockFetchState {
+    queue: Vec<BlockHash>,
+    moved: HashSet<BlockHash>,
+}
+
 /// Why [`PeerHub::fetch_block_from`] did not queue a block ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FetchBlockError {
@@ -689,13 +698,11 @@ pub struct LivePeer {
     pub v2_transport_ready: AtomicBool,
     /// Block hashes this session already asked other high-bandwidth peers to send.
     hb_body_fanned: Mutex<HashSet<BlockHash>>,
-    /// Asks this session made that `getblockfrompeer` moved to another
-    /// session. The heartbeat drops them from its blocks in flight; the mark
-    /// stays so a late reply from this peer is ignored, not penalized.
-    moved_block_asks: Mutex<HashSet<BlockHash>>,
-    /// `getblockfrompeer` hashes the session has not asked for yet. The
-    /// session heartbeat drains them through its own getdata path.
-    block_fetches: Mutex<Vec<BlockHash>>,
+    /// Operator block asks queued for this session's heartbeat, and the
+    /// marks of asks another session moved off it. One lock keeps a takeover
+    /// from leaving a stale requeue behind, and a requeue from reclaiming an
+    /// ask the other session already owns.
+    block_fetches: Mutex<BlockFetchState>,
     /// A tip-follow session task runs for this peer, so its heartbeat drains
     /// `block_fetches`. Catch-up engine sessions never set it.
     tip_follow: AtomicBool,
@@ -1689,62 +1696,97 @@ impl LivePeer {
         true
     }
 
+    fn block_fetch_state(&self) -> std::sync::MutexGuard<'_, BlockFetchState> {
+        self.block_fetches.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Add `hash` to a queued operator ask if the cap allows it. The caller
+    /// holds the state lock.
+    fn push_block_fetch(&self, state: &mut BlockFetchState, hash: BlockHash) -> bool {
+        if state.queue.contains(&hash) {
+            return true;
+        }
+        // Already in flight here: queued anyway, past the cap, so the
+        // heartbeat marks that ask as the operator's without asking again.
+        let in_flight = self.block_download_owns(&hash);
+        if !in_flight && state.queue.len() >= MAX_BLOCK_FETCHES {
+            return false;
+        }
+        state.queue.push(hash);
+        true
+    }
+
     /// Queue an operator `getblockfrompeer` ask. A hash already queued, or
     /// already in flight from this session, is not queued twice. `false` when
     /// [`MAX_BLOCK_FETCHES`] are already waiting.
     pub fn queue_block_fetch(&self, hash: BlockHash) -> bool {
-        // Already in flight here: queued anyway, past the cap, so the
-        // heartbeat marks that ask as the operator's without asking again.
-        let in_flight = self.block_download_owns(&hash);
-        let mut g = self.block_fetches.lock().unwrap_or_else(|e| e.into_inner());
-        if g.contains(&hash) {
-            return true;
-        }
-        if !in_flight && g.len() >= MAX_BLOCK_FETCHES {
+        let mut state = self.block_fetch_state();
+        self.push_block_fetch(&mut state, hash)
+    }
+
+    /// Requeue an ask this session still owns before catch-up took the
+    /// chain. A hash another session moved off this session is dropped, not
+    /// reclaimed, and so is a hash another live session already has queued:
+    /// that ask is newer, and this old ask must not pull it back after
+    /// catch-up. A non-operator download on another session (a compact
+    /// partial or fallback) does not block the operator's requeue. The check
+    /// and push are ordered with a takeover by the shared call lock and this
+    /// session's state lock.
+    pub fn requeue_block_fetch(&self, hash: BlockHash) -> bool {
+        let Some(hub) = self.peer_hub() else {
+            let mut state = self.block_fetch_state();
+            if state.moved.contains(&hash) {
+                return false;
+            }
+            return self.push_block_fetch(&mut state, hash);
+        };
+        let _serial = hub.fetch_block_calls_guard();
+        if hub
+            .live_peers()
+            .iter()
+            .any(|p| p.id != self.id && p.block_fetch_queued(&hash))
+        {
             return false;
         }
-        g.push(hash);
-        true
+        let mut state = self.block_fetch_state();
+        if state.moved.contains(&hash) {
+            return false;
+        }
+        self.push_block_fetch(&mut state, hash)
     }
 
     /// The operator asks waiting here, oldest first. They stay queued.
     pub fn queued_block_fetches(&self) -> Vec<BlockHash> {
-        self.block_fetches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.block_fetch_state().queue.clone()
     }
 
-    /// Operator asks queued since the last heartbeat, oldest first.
+    /// Test helper: the queued operator asks, oldest first.
+    #[doc(hidden)]
     pub fn take_block_fetches(&self) -> Vec<BlockHash> {
-        std::mem::take(&mut *self.block_fetches.lock().unwrap_or_else(|e| e.into_inner()))
+        std::mem::take(&mut self.block_fetch_state().queue)
     }
 
     /// `hash` is queued here, or this session has it in flight.
     pub fn block_fetch_pending(&self, hash: &BlockHash) -> bool {
-        self.block_download_owns(hash)
-            || self
-                .block_fetches
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(hash)
+        self.block_download_owns(hash) || self.block_fetch_state().queue.contains(hash)
+    }
+
+    /// `hash` has an unsent ask queued on this session.
+    pub fn block_fetch_queued(&self, hash: &BlockHash) -> bool {
+        self.block_fetch_state().queue.contains(hash)
     }
 
     /// The oldest operator ask still waiting. It stays queued, and counts
     /// toward [`MAX_BLOCK_FETCHES`], until [`Self::finish_block_fetch`].
     pub fn next_block_fetch(&self) -> Option<BlockHash> {
-        self.block_fetches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .first()
-            .copied()
+        self.block_fetch_state().queue.first().copied()
     }
 
     /// The heartbeat sent or skipped `hash`: it leaves the queue.
     pub fn finish_block_fetch(&self, hash: &BlockHash) {
-        let mut g = self.block_fetches.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = g.iter().position(|h| h == hash) {
-            g.remove(i);
+        let mut state = self.block_fetch_state();
+        if let Some(i) = state.queue.iter().position(|h| h == hash) {
+            state.queue.remove(i);
         }
     }
 
@@ -1868,32 +1910,26 @@ impl LivePeer {
         }
     }
 
-    /// Another session took over this session's ask for `hash`.
+    /// Another session took over this session's ask for `hash`. A queued
+    /// ask the old session had not sent yet is cancelled with it; an explicit
+    /// request queued after this call stays and will ask again.
     pub fn note_block_ask_moved(&self, hash: BlockHash) {
-        let mut g = self
-            .moved_block_asks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if g.len() >= MAX_MOVED_BLOCK_ASKS {
-            g.clear();
+        let mut state = self.block_fetch_state();
+        if state.moved.len() >= MAX_MOVED_BLOCK_ASKS {
+            state.moved.clear();
         }
-        g.insert(hash);
+        state.moved.insert(hash);
+        state.queue.retain(|h| *h != hash);
     }
 
     /// `hash` was moved off this session and not asked here again since.
     pub fn block_ask_moved(&self, hash: &BlockHash) -> bool {
-        self.moved_block_asks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(hash)
+        self.block_fetch_state().moved.contains(hash)
     }
 
     /// This session dropped `hash`, or asks for it again.
     pub fn clear_block_ask_moved(&self, hash: &BlockHash) {
-        self.moved_block_asks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(hash);
+        self.block_fetch_state().moved.remove(hash);
     }
 
     pub fn end_block_download(&self) {
@@ -2531,6 +2567,13 @@ pub struct PeerHub {
     /// that had it, so two sessions taking the same hash at once see each
     /// other's ask.
     operator_fetch: Mutex<()>,
+    /// Serializes queuing a `getblockfrompeer` ask with removing older queued
+    /// asks on other sessions and catch-up requeues, so two concurrent calls
+    /// for one hash cannot cancel each other or resurrect an old ask over a
+    /// newer one. Separate from `operator_fetch` because the restore RPC holds
+    /// `seqsigwit_restores` across this call and the heartbeat takes
+    /// `operator_fetch` before `seqsigwit_restores`.
+    block_fetch_calls: Mutex<()>,
     /// Addresses we advertise (`getnetworkinfo.localaddresses`).
     external_endpoints: Mutex<Vec<ExternalEndpoint>>,
     pub p2p_onion: Mutex<Option<(String, u16)>>,
@@ -2889,6 +2932,7 @@ impl PeerHub {
             peers_downloading_from: AtomicUsize::new(0),
             catch_up_full_outbound: AtomicUsize::new(0),
             operator_fetch: Mutex::new(()),
+            block_fetch_calls: Mutex::new(()),
             external_endpoints: Mutex::new(Vec::new()),
             p2p_onion: Mutex::new(None),
             tor_wallet_onions: Mutex::new(Vec::new()),
@@ -4668,8 +4712,7 @@ impl PeerHub {
             wanted_services: AtomicBool::new(false),
             v2_transport_ready: AtomicBool::new(false),
             hb_body_fanned: Mutex::new(HashSet::new()),
-            moved_block_asks: Mutex::new(HashSet::new()),
-            block_fetches: Mutex::new(Vec::new()),
+            block_fetches: Mutex::new(BlockFetchState::default()),
             tip_follow: AtomicBool::new(false),
             v1_transport: AtomicBool::new(false),
             wants_addrv2: AtomicBool::new(false),
@@ -4773,6 +4816,13 @@ impl PeerHub {
     /// Serializes `getblockfrompeer` takeovers. See `operator_fetch`.
     pub fn operator_fetch_guard(&self) -> std::sync::MutexGuard<'_, ()> {
         self.operator_fetch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Serializes queuing and catch-up requeueing of `getblockfrompeer` asks.
+    pub(crate) fn fetch_block_calls_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.block_fetch_calls
             .lock()
             .unwrap_or_else(|e| e.into_inner())
     }
@@ -5746,9 +5796,28 @@ impl PeerHub {
     /// the ask joins that session's blocks in flight and the body takes the
     /// normal receive path. The caller checks the header and the body.
     pub fn fetch_block_from(&self, id: u64, hash: BlockHash) -> Result<(), FetchBlockError> {
+        let _serial = self.fetch_block_calls_guard();
         let p = self.fetch_peer(id)?;
         if !p.queue_block_fetch(hash) {
             return Err(FetchBlockError::QueueFull);
+        }
+        // A newer operator request supersedes older unsent asks on other
+        // sessions. If this session already has the hash in flight, the
+        // takeover is complete now; otherwise an in-flight download elsewhere
+        // keeps running until this session's `getdata` actually goes out, so
+        // a full budget or catch-up cannot leave the hash unfetched.
+        let target_in_flight = p.block_download_owns(&hash);
+        for other in self.live_peers() {
+            if other.id == p.id {
+                continue;
+            }
+            if other.block_fetch_queued(&hash) {
+                other.finish_block_fetch(&hash);
+            }
+            if target_in_flight && other.block_fetch_pending(&hash) {
+                other.drop_block_request(&hash);
+                other.note_block_ask_moved(hash);
+            }
         }
         Ok(())
     }
