@@ -681,9 +681,31 @@ pub struct PrepareOpts {
     /// Carried into [`PreparedAdmit::sibling_eviction`]; the replacement
     /// and cluster checks in prepare use it.
     pub sibling_eviction: SiblingEviction,
-    /// Earlier members of a package dry run, which also may not replace.
-    /// `None` for every real admit.
+    /// Earlier members of a multi-tx staging walk (dry-run or real batch).
     pub tested: Option<Arc<TestedMembers>>,
+    /// Whether this admit may replace conflicting live transactions.
+    /// `false` for `testmempoolaccept` dry runs; `true` for real admits.
+    pub allow_replacement: bool,
+}
+
+/// Snapshot of a conflict unlinked during a batch commit so the caller can
+/// restore it synchronously under the same write lock if a later member fails
+/// or the batch trim drops a member.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct UnlinkedVictim {
+    pub txid: Txid,
+    wtxid: Wtxid,
+    body: Arc<Transaction>,
+    fee_sat: u64,
+    weight: u64,
+    sigop_cost: u64,
+    accept_secs: u64,
+    aux: Vec<VinAux>,
+    height: u32,
+    checked: Option<rbitcoin_consensus::TxRules>,
+    trust_kept: bool,
+    parents: BTreeSet<Txid>,
 }
 
 /// Result of accept prepare (resolve + policy + structural), before script verify.
@@ -731,6 +753,13 @@ pub struct PreparedAdmit {
     pub sibling_eviction: SiblingEviction,
     /// From [`PrepareOpts::tested`]. The plan after script sees them too.
     pub tested: Option<Arc<TestedMembers>>,
+    /// From [`PrepareOpts::allow_replacement`].
+    allow_replacement: bool,
+    /// Pool txids that this staged member would replace during staging, so
+    /// later staged members in the same batch do not pay RBF for them again.
+    /// Commit-time `plan_after_script` recomputes against the live graph.
+    #[doc(hidden)]
+    pub staged_replaced: BTreeSet<Txid>,
     /// The package this admit belongs to, when it is one member of a package.
     /// [`ActiveMempool::plan_after_script`] refuses any conflict set that
     /// would replace or evict a member in it.
@@ -766,17 +795,18 @@ impl PreparedAdmit {
     }
 }
 
-/// The members of a multi-tx `testmempoolaccept` so far that passed every
-/// check before scripts.
-/// A later member spends their outputs as unconfirmed parents, and none of
-/// them enters the pool, so the dry run publishes nothing and has nothing to
-/// remove.
+/// The members of a multi-tx `testmempoolaccept` dry run or an atomic
+/// pair/package staging walk so far that passed every check before scripts.
+/// A later member spends their outputs as unconfirmed parents and ignores
+/// pool conflicts they already replace during staging; commit-time planning
+/// always re-runs against the live graph with `tested = None`.
 ///
 /// The admit leaves the cluster limit to the check after the walk, which
 /// bounds each cluster these members make with the pool.
 #[derive(Debug, Clone, Default)]
 pub struct TestedMembers {
     members: BTreeMap<Txid, TestedMember>,
+    replaced: BTreeSet<Txid>,
 }
 
 #[derive(Debug, Clone)]
@@ -787,6 +817,7 @@ struct TestedMember {
 
 static NO_TESTED: TestedMembers = TestedMembers {
     members: BTreeMap::new(),
+    replaced: BTreeSet::new(),
 };
 
 impl TestedMembers {
@@ -804,6 +835,31 @@ impl TestedMembers {
             .filter(|p| self.members.contains_key(p))
             .collect();
         self.members.insert(txid, TestedMember { tx, parents });
+    }
+
+    /// Record pool txids that an earlier staged member replaces, so later
+    /// staged members do not pay RBF for conflicts already removed.
+    pub fn note_replaced(&mut self, ids: impl IntoIterator<Item = Txid>) {
+        self.replaced.extend(ids);
+    }
+
+    /// Filter `scan` against pool txids replaced by earlier staged members:
+    /// fail if `scan` spends an already-replaced pool parent, otherwise drop
+    /// those replaced txids from `scan.direct_conflicts`.
+    fn filter_scan(&self, scan: &mut ConflictScan, in_package: bool) -> Result<(), AcceptError> {
+        if self.replaced.is_empty() {
+            return Ok(());
+        }
+        if scan.parent_txids.iter().any(|p| self.replaced.contains(p)) {
+            return Err(if in_package {
+                AcceptError::PackageConflict
+            } else {
+                AcceptError::Policy("bad-txns-spends-conflicting-tx")
+            });
+        }
+        scan.direct_conflicts
+            .retain(|id| !self.replaced.contains(id));
+        Ok(())
     }
 
     fn contains(&self, txid: &Txid) -> bool {
@@ -994,9 +1050,6 @@ pub struct ActiveMempool {
     pub trust_kept: HashSet<Txid>,
     /// Rules admission and recheck apply, set from the chain's parameters.
     rules: rbitcoin_consensus::TxRules,
-    /// Live members an admit committed and may still take back, with the
-    /// admits that hold each one. See [`Self::is_tentative`].
-    tentative: std::collections::HashMap<Txid, Vec<u64>>,
     sequence: PoolSequence,
     compact_stats: CompactStats,
 }
@@ -1050,50 +1103,9 @@ impl ActiveMempool {
         std::mem::take(&mut self.undone_replacements)
     }
 
-    /// `admit` committed `txid` and may still take it back: a package or a
-    /// 1p1c pair.
-    pub fn hold_tentative(&mut self, txid: Txid, admit: u64) {
-        let held_by = self.tentative.entry(txid).or_default();
-        if !held_by.contains(&admit) {
-            held_by.push(admit);
-        }
-    }
-
-    /// `admit` is done. Its members still in the pool stay.
-    pub fn settle_tentative(&mut self, admit: u64) {
-        self.tentative.retain(|_, held_by| {
-            held_by.retain(|a| *a != admit);
-            !held_by.is_empty()
-        });
-    }
-
-    /// Taking a tentative parent back takes its spenders with it, so a
-    /// spender just committed is held by the parent's admits too.
-    fn inherit_tentative(&mut self, txid: Txid, tx: &Transaction) {
-        if self.tentative.is_empty() {
-            return;
-        }
-        let admits: Vec<u64> = tx
-            .input
-            .iter()
-            .filter_map(|i| self.tentative.get(&i.previous_output.txid))
-            .flatten()
-            .copied()
-            .collect();
-        for admit in admits {
-            self.hold_tentative(txid, admit);
-        }
-    }
-
-    /// `txid` was committed by an admit that has not settled, so it may
-    /// still leave. A mark outlives its removal until that admit settles.
-    pub fn is_tentative(&self, txid: &Txid) -> bool {
-        self.tentative.contains_key(txid)
-    }
-
-    /// Unsettled admits that still hold at least one txid.
-    pub fn tentative_len(&self) -> usize {
-        self.tentative.len()
+    /// Sync queued slot deaths once after a batch commit or rollback.
+    pub fn sync_deaths(&mut self) {
+        let _ = self.store.sync_deaths();
     }
 }
 
@@ -1249,7 +1261,6 @@ impl ActiveMempool {
             loaded_accept: ingested.accept_secs,
             trust_kept: ingested.trust_kept,
             rules: rbitcoin_consensus::TxRules::unconfirmed(true, false),
-            tentative: std::collections::HashMap::new(),
             sequence: PoolSequence::default(),
             compact_stats: CompactStats::default(),
         })
@@ -1690,6 +1701,7 @@ impl ActiveMempool {
             waive,
             sibling_eviction,
             tested: None,
+            allow_replacement: true,
         };
         let in_package = package.is_some();
         let mut prep = match package {
@@ -1865,6 +1877,7 @@ impl ActiveMempool {
             waive,
             sibling_eviction,
             tested,
+            allow_replacement,
         } = opts;
         let rules = self.rules;
         check_transaction(tx, waive)?;
@@ -1903,7 +1916,7 @@ impl ActiveMempool {
         }
         // A package dry run may not replace (Core `m_allow_replacement`). Every
         // input is asked before any resolves, as Core asks before the coins.
-        if tested.is_some()
+        if !allow_replacement
             && tx
                 .input
                 .iter()
@@ -1961,7 +1974,7 @@ impl ActiveMempool {
             .as_ref()
             .map(AcceptError::mempool_reject_reason);
 
-        let prep = PreparedAdmit {
+        let mut prep = PreparedAdmit {
             txid,
             wtxid,
             fee_sat,
@@ -1981,6 +1994,8 @@ impl ActiveMempool {
             min_relay,
             sibling_eviction,
             tested,
+            allow_replacement,
+            staged_replaced: BTreeSet::new(),
             package,
             entry_height: tip.height,
             rules,
@@ -1990,7 +2005,7 @@ impl ActiveMempool {
         // replacement that underpays, or a tx that would overfill its
         // cluster, costs no script verification. The commit runs the same
         // plan again under the write lock.
-        self.plan_after_script(tx, &prep, deltas)?;
+        prep.staged_replaced = self.plan_after_script(tx, &prep, deltas)?.0;
         Ok(prep)
     }
 
@@ -2183,8 +2198,8 @@ impl ActiveMempool {
         self.finish_commit(tx, prep, true, deltas)
     }
 
-    /// Insert without trimming. `submitpackage` trims once after every member
-    /// is in, so a parent is not dropped before its child can pay for it.
+    /// Insert without trimming. `reorg_reaccept` trims once after every
+    /// disconnected tx is back, so a parent is not dropped before its child.
     pub fn commit_after_script_defer_trim(
         &mut self,
         tx: Arc<Transaction>,
@@ -2192,6 +2207,18 @@ impl ActiveMempool {
         deltas: &std::collections::HashMap<Txid, i64>,
     ) -> Result<AcceptResult, AcceptError> {
         self.finish_commit(tx, prep, false, deltas)
+    }
+
+    /// Insert without trimming or syncing deaths, returning snapshots of every
+    /// unlinked conflict so an atomic batch caller can either sync once after
+    /// `evict_to_budget` or restore them synchronously via [`Self::rollback_batch`].
+    pub fn commit_after_script_batch(
+        &mut self,
+        body: Arc<Transaction>,
+        prep: PreparedAdmit,
+        deltas: &std::collections::HashMap<Txid, i64>,
+    ) -> Result<(AcceptResult, Vec<UnlinkedVictim>), AcceptError> {
+        self.finish_commit_inner(body, prep, false, false, deltas)
     }
 
     #[doc(hidden)]
@@ -2202,7 +2229,18 @@ impl ActiveMempool {
         trim: bool,
         deltas: &std::collections::HashMap<Txid, i64>,
     ) -> Result<AcceptResult, AcceptError> {
-        let tx: &Transaction = &body;
+        self.finish_commit_inner(body, prep, trim, true, deltas)
+            .map(|(r, _)| r)
+    }
+
+    fn finish_commit_inner(
+        &mut self,
+        body: Arc<Transaction>,
+        prep: PreparedAdmit,
+        trim: bool,
+        sync_deaths: bool,
+        deltas: &std::collections::HashMap<Txid, i64>,
+    ) -> Result<(AcceptResult, Vec<UnlinkedVictim>), AcceptError> {
         // A full pool reuses the slot its eviction freed but still appends the
         // new payload. Reclaim the dead bytes before this admit appends, while
         // no slot from this commit is live yet.
@@ -2223,12 +2261,15 @@ impl ActiveMempool {
         }
         self.last_evicted.clear();
         // The insert itself then checks that no parent of `tx` left.
-        let made_room = self.make_room();
-        let mut committed = self.insert_after_script(&body, prep, trim, deltas);
+        let made_room = if sync_deaths {
+            self.make_room()
+        } else {
+            self.make_room_protecting(&body, prep.package.as_deref())
+        };
+        let mut committed = self.insert_after_script(&body, prep, trim, sync_deaths, deltas);
         match &mut committed {
-            Ok(r) => {
+            Ok((r, _)) => {
                 r.evicted.extend(made_room);
-                self.inherit_tentative(r.txid, tx);
             }
             Err(_) => self.last_evicted.extend(made_room),
         }
@@ -2240,8 +2281,9 @@ impl ActiveMempool {
         body: &Arc<Transaction>,
         prep: PreparedAdmit,
         trim: bool,
+        sync_deaths: bool,
         deltas: &std::collections::HashMap<Txid, i64>,
-    ) -> Result<AcceptResult, AcceptError> {
+    ) -> Result<(AcceptResult, Vec<UnlinkedVictim>), AcceptError> {
         let tx: &Transaction = body;
         let began = self.sequence.next();
         // The sequence the candidate's insert took, once it is in the graph.
@@ -2255,6 +2297,7 @@ impl ActiveMempool {
 
         let mut replaced_txs: Vec<Transaction> = Vec::new();
         let mut replaced_heights = std::collections::HashMap::new();
+        let mut unlinked_victims: Vec<UnlinkedVictim> = Vec::new();
         for c in &conflict_set {
             if let Some(e) = self.graph.get(c) {
                 replaced_heights.insert(*c, e.height);
@@ -2271,6 +2314,30 @@ impl ActiveMempool {
                 self.note_extra(&old_tx);
                 replaced_txs.push(old_tx);
             }
+            if !sync_deaths {
+                if let (Some(e), Some(old_body), Some(aux)) =
+                    (self.graph.get(c), self.bodies.get(c), self.vin_aux.get(c))
+                {
+                    let accept_secs = self
+                        .store
+                        .live_accept_secs(e.slot)
+                        .unwrap_or_else(|| self.node_now_secs());
+                    unlinked_victims.push(UnlinkedVictim {
+                        txid: *c,
+                        wtxid: e.wtxid,
+                        body: Arc::clone(old_body),
+                        fee_sat: e.fee_sat,
+                        weight: e.weight,
+                        sigop_cost: e.sigop_cost,
+                        accept_secs,
+                        aux: aux.clone(),
+                        height: e.height,
+                        checked: e.checked,
+                        trust_kept: self.trust_kept.contains(c),
+                        parents: e.parents.clone(),
+                    });
+                }
+            }
         }
 
         // Kept until success so a later error can put these bodies back.
@@ -2286,8 +2353,10 @@ impl ActiveMempool {
         for c in conflict_set.iter().rev() {
             let _ = self.unlink_txid(c, replaced);
         }
-        // A failed sync leaves `deaths_unsynced` set for `persist_due`.
-        let _ = self.store.sync_deaths();
+        if sync_deaths {
+            // A failed sync leaves `deaths_unsynced` set for `persist_due`.
+            let _ = self.store.sync_deaths();
+        }
 
         self.last_evicted.clear();
         let aux = Self::vin_aux_from_prep(tx, &prep);
@@ -2308,6 +2377,16 @@ impl ActiveMempool {
             Ok(slot) => slot,
             Err(e) => {
                 self.abandon_commit(txid, began, admitted, kept_conflicts, replaced_heights);
+                if !sync_deaths {
+                    let extra = self.restore_unlinked_in_lock(&unlinked_victims);
+                    self.last_evicted.extend(extra);
+                    self.undone_replacements.clear();
+                    for v in &unlinked_victims {
+                        if self.graph.contains(&v.txid) {
+                            self.kept_heights.remove(&v.txid);
+                        }
+                    }
+                }
                 return Err(e.into());
             }
         };
@@ -2379,22 +2458,117 @@ impl ActiveMempool {
         // out, that replaced nothing.
         self.sequence.note_returned(txid);
 
-        Ok(AcceptResult {
-            txid,
-            fee_sat,
-            modified_fee_sat,
-            weight: adj_weight,
-            slot,
-            began,
-            seq,
-            accept_secs,
-            replaced: conflict_set.into_iter().collect(),
-            replaced_txs,
-            replaced_accept_secs,
-            replaced_heights,
-            replaced_trust: kept_conflicts,
-            evicted,
-        })
+        Ok((
+            AcceptResult {
+                txid,
+                fee_sat,
+                modified_fee_sat,
+                weight: adj_weight,
+                slot,
+                began,
+                seq,
+                accept_secs,
+                replaced: conflict_set.into_iter().collect(),
+                replaced_txs,
+                replaced_accept_secs,
+                replaced_heights,
+                replaced_trust: kept_conflicts,
+                evicted,
+            },
+            unlinked_victims,
+        ))
+    }
+
+    /// Synchronously roll back a batch of deferred-trim commits under the
+    /// held write lock: unlink surviving batch members in reverse order,
+    /// forget their admits in [`PoolSequence`], restore `victims`
+    /// ancestor-first, and sync deaths once. Returns any extra txids evicted
+    /// or lost while restoring.
+    pub fn rollback_batch(
+        &mut self,
+        accepted: &[AcceptResult],
+        victims: Vec<UnlinkedVictim>,
+    ) -> Vec<Txid> {
+        for r in accepted.iter().rev() {
+            if self.graph.contains(&r.txid) {
+                let _ = self.unlink_txid(&r.txid, Removal::Undo);
+            }
+        }
+        self.forget_admits(accepted);
+        let extra = self.restore_unlinked_in_lock(&victims);
+        let _ = self.store.sync_deaths();
+        extra
+    }
+
+    fn restore_unlinked_in_lock(&mut self, victims: &[UnlinkedVictim]) -> Vec<Txid> {
+        if victims.is_empty() {
+            return Vec::new();
+        }
+        let bodies: Vec<Transaction> = victims.iter().map(|v| (*v.body).clone()).collect();
+        let order = Self::ancestor_first_order(&bodies);
+        let mut extra_evicted = Vec::new();
+        for i in order {
+            let v = &victims[i];
+            if self.graph.contains(&v.txid) {
+                continue;
+            }
+            // Do not restore a victim whose unconfirmed in-pool parent is gone
+            // (e.g. evicted by the batch trim or removed by another member):
+            // `TxGraph::link` would drop the missing edge and expose a broken tx.
+            // Because `order` is ancestor-first, skipping here also skips any
+            // descendant victims and reports them in `extra_evicted`.
+            if v.parents.iter().any(|p| !self.graph.contains(p)) {
+                extra_evicted.push(v.txid);
+                continue;
+            }
+            if self.store.is_full() {
+                extra_evicted.extend(self.make_room_protecting(&v.body, None));
+                if v.parents.iter().any(|p| !self.graph.contains(p)) {
+                    extra_evicted.push(v.txid);
+                    continue;
+                }
+            }
+            match self.store.append_live_tx(
+                &v.body,
+                &v.txid,
+                &v.wtxid,
+                v.fee_sat,
+                v.weight,
+                v.sigop_cost,
+                v.accept_secs,
+                &v.aux,
+            ) {
+                Ok(slot) => {
+                    let entry = TxEntry {
+                        txid: v.txid,
+                        wtxid: v.wtxid,
+                        fee_sat: v.fee_sat,
+                        weight: v.weight,
+                        sigop_cost: v.sigop_cost,
+                        slot,
+                        seq: self.sequence.next(),
+                        height: v.height,
+                        checked: v.checked,
+                        parents: BTreeSet::new(),
+                        children: BTreeSet::new(),
+                    };
+                    self.graph.insert(entry, &v.body);
+                    self.sequence.advance();
+                    self.bodies.insert(v.txid, Arc::clone(&v.body));
+                    self.vin_aux.insert(v.txid, v.aux.clone());
+                    if v.trust_kept {
+                        self.trust_kept.insert(v.txid);
+                        self.store.set_slot_trust_kept(slot, true);
+                    }
+                    self.sequence.note_returned(v.txid);
+                }
+                Err(e) => {
+                    rbitcoin_log::warn!("mempool: failed to restore victim {}: {e}", v.txid);
+                    extra_evicted.push(v.txid);
+                }
+            }
+        }
+        extra_evicted
     }
 
     /// `by` unlinked its conflicts from `began` on and then did not commit.
@@ -2661,10 +2835,11 @@ impl ActiveMempool {
         }
 
         let tested = TestedMembers::of(&prep.tested);
-        let scan = self.scan_conflicts_and_parents(txid, tx, &prep.chain_coins, tested)?;
+        let mut scan = self.scan_conflicts_and_parents(txid, tx, &prep.chain_coins, tested)?;
+        tested.filter_scan(&mut scan, prep.package.is_some())?;
         // A package dry run may not replace. Prepare asks before the coins;
         // this asks again after scripts, when a conflict may have arrived.
-        if prep.tested.is_some() && !scan.direct_conflicts.is_empty() {
+        if !prep.allow_replacement && !scan.direct_conflicts.is_empty() {
             return Err(AcceptError::Policy("bip125-replacement-disallowed"));
         }
 
@@ -2697,61 +2872,14 @@ impl ActiveMempool {
         // conflict (Core adds it to `m_conflicts`).
         let mut direct_conflicts = scan.direct_conflicts;
         direct_conflicts.extend(sibling);
-        let conflict_set = if !direct_conflicts.is_empty() {
-            let direct: Vec<Txid> = direct_conflicts.iter().copied().collect();
-            // Core rule 5 (`GetEntriesForConflicts`): at most 100 distinct
-            // conflicting clusters, before the conflict set is walked.
-            if self
-                .graph
-                .clusters_exceed(&direct, MAX_REPLACEMENT_CANDIDATES)
-            {
-                return Err(AcceptError::Policy(if sibling.is_some() {
-                    "too many potential replacements (including sibling eviction)"
-                } else {
-                    "too many potential replacements"
-                }));
-            }
-            let set = self.graph.conflict_set(&direct);
-            // The conflict set is everything this admit would remove. A
-            // package member may not remove another member.
-            if prep
-                .package
-                .as_ref()
-                .is_some_and(|package| package.intersects(&set))
-            {
-                return Err(AcceptError::PackageConflict);
-            }
-            let (_, old_weight) = self.graph.set_fee_weight(&set);
-            let direct_set: BTreeSet<_> = direct.iter().copied().collect();
-            let (_, direct_weight) = self.graph.set_fee_weight(&direct_set);
-            let delta = |id: Txid| deltas.get(&id).copied().unwrap_or(0);
-            let old_fee = self.graph.set_modified_fee_sat(&set, &delta);
-            let direct_fee = self.graph.set_modified_fee_sat(&direct_set, &delta);
-            // Sibling eviction is Core's rule, so it pays Core's absolute fee
-            // (`PaysForRBF`); Libre's replace-by-feerate could lower it.
-            let pays = if sibling.is_some() {
-                rbf_pays_for_replacement(admit_fee, weight, old_fee, old_weight)
-            } else {
-                rbf_allows_replacement(
-                    admit_fee,
-                    weight,
-                    old_fee,
-                    old_weight,
-                    direct_fee,
-                    direct_weight,
-                )
-            };
-            if !pays {
-                return Err(if sibling.is_some() {
-                    AcceptError::RbfInsufficientSibling
-                } else {
-                    AcceptError::RbfInsufficient
-                });
-            }
-            set
-        } else {
-            BTreeSet::new()
-        };
+        let conflict_set = self.resolve_conflict_set(
+            prep,
+            tested,
+            &direct_conflicts,
+            sibling.is_some(),
+            (admit_fee, weight),
+            deltas,
+        )?;
         let parent_txids = scan.parent_txids;
         // Cluster limits count raw weight (Libre): at 20 B/sigop an adjusted
         // cap would reject any tx above ~20,200 sigop cost. A package dry run
@@ -2782,6 +2910,74 @@ impl ActiveMempool {
         }
 
         Ok((conflict_set, fee_sat, admit_fee, weight))
+    }
+
+    fn resolve_conflict_set(
+        &self,
+        prep: &PreparedAdmit,
+        tested: &TestedMembers,
+        direct_conflicts: &BTreeSet<Txid>,
+        is_sibling: bool,
+        fee_weight: (u64, u64),
+        deltas: &std::collections::HashMap<Txid, i64>,
+    ) -> Result<BTreeSet<Txid>, AcceptError> {
+        if direct_conflicts.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let (admit_fee, weight) = fee_weight;
+        let direct: Vec<Txid> = direct_conflicts.iter().copied().collect();
+        // Core rule 5 (`GetEntriesForConflicts`): at most 100 distinct
+        // conflicting clusters, before the conflict set is walked.
+        if self
+            .graph
+            .clusters_exceed(&direct, MAX_REPLACEMENT_CANDIDATES)
+        {
+            return Err(AcceptError::Policy(if is_sibling {
+                "too many potential replacements (including sibling eviction)"
+            } else {
+                "too many potential replacements"
+            }));
+        }
+        let mut set = self.graph.conflict_set(&direct);
+        if !tested.replaced.is_empty() {
+            set.retain(|id| !tested.replaced.contains(id));
+        }
+        // The conflict set is everything this admit would remove. A
+        // package member may not remove another member, nor a pool tx
+        // spent by an earlier staged member of the same package.
+        if prep.package.as_ref().is_some_and(|package| {
+            package.intersects(&set) || set.iter().any(|id| tested.has_child(id))
+        }) {
+            return Err(AcceptError::PackageConflict);
+        }
+        let (_, old_weight) = self.graph.set_fee_weight(&set);
+        let direct_set: BTreeSet<_> = direct.iter().copied().collect();
+        let (_, direct_weight) = self.graph.set_fee_weight(&direct_set);
+        let delta = |id: Txid| deltas.get(&id).copied().unwrap_or(0);
+        let old_fee = self.graph.set_modified_fee_sat(&set, &delta);
+        let direct_fee = self.graph.set_modified_fee_sat(&direct_set, &delta);
+        // Sibling eviction is Core's rule, so it pays Core's absolute fee
+        // (`PaysForRBF`); Libre's replace-by-feerate could lower it.
+        let pays = if is_sibling {
+            rbf_pays_for_replacement(admit_fee, weight, old_fee, old_weight)
+        } else {
+            rbf_allows_replacement(
+                admit_fee,
+                weight,
+                old_fee,
+                old_weight,
+                direct_fee,
+                direct_weight,
+            )
+        };
+        if !pays {
+            return Err(if is_sibling {
+                AcceptError::RbfInsufficientSibling
+            } else {
+                AcceptError::RbfInsufficient
+            });
+        }
+        Ok(set)
     }
 
     /// Re-try orphans that listed `parent` as missing.
@@ -2841,11 +3037,11 @@ impl ActiveMempool {
             || (slots && self.store.live_count() > self.store.live_limit)
     }
 
-    /// A reorg, or a package or pair other than `own`, has txs in the pool and
-    /// more to come. A trim for a slot waits for it: the worst chunk could be
-    /// a parent whose child is on its way.
-    fn batch_open(&self, own: Option<u64>) -> bool {
-        self.reorg_open || self.tentative.values().flatten().any(|id| Some(*id) != own)
+    /// A reorg has disconnected txs in the pool and more to come. A trim for
+    /// a slot waits for it: the worst chunk could be a parent whose child is
+    /// on its way.
+    fn batch_open(&self) -> bool {
+        self.reorg_open
     }
 
     /// Disconnected txs are about to return. The trim waits for them, unless
@@ -2859,15 +3055,14 @@ impl ActiveMempool {
     /// The one trim after the disconnected txs returned.
     pub fn end_reorg(&mut self) -> Vec<Txid> {
         self.reorg_open = false;
-        self.evict_to_budget(None)
+        self.evict_to_budget()
     }
 
     /// Remove lowest-feerate chunks until the pool is within its limits. Core
     /// `LimitMempoolSize` does so for the size; the limit on the number of txs
-    /// is ours, and waits for every open batch but `own`. Returns every txid
-    /// dropped.
-    pub fn evict_to_budget(&mut self, own: Option<u64>) -> Vec<Txid> {
-        let slots = !self.batch_open(own);
+    /// is ours, and waits for an open reorg. Returns every txid dropped.
+    pub fn evict_to_budget(&mut self) -> Vec<Txid> {
+        let slots = !self.batch_open();
         self.evict_over(slots)
     }
 
@@ -2879,6 +3074,57 @@ impl ActiveMempool {
             return Vec::new();
         }
         self.evict_over(true)
+    }
+
+    /// [`Self::make_room`] for a deferred-trim batch member: skips chunks
+    /// containing live direct parents of `tx`, live members of `package`, or
+    /// any of their live ancestors so a child cannot evict its own uncommitted
+    /// parent (directly or via `unlink_tree`) before the batch finishes. Does
+    /// not sync deaths; the batch caller syncs once after trim or rollback.
+    fn make_room_protecting(
+        &mut self,
+        tx: &Transaction,
+        package: Option<&PackageMembers>,
+    ) -> Vec<Txid> {
+        if self.reorg_open || !self.store.is_full() {
+            return Vec::new();
+        }
+        let mut protected: BTreeSet<Txid> = BTreeSet::new();
+        let mut stack: Vec<Txid> = tx
+            .input
+            .iter()
+            .map(|i| i.previous_output.txid)
+            .filter(|id| self.graph.contains(id))
+            .collect();
+        if let Some(pkg) = package {
+            stack.extend(pkg.ids.iter().copied().filter(|id| self.graph.contains(id)));
+        }
+        while let Some(id) = stack.pop() {
+            if protected.insert(id) {
+                if let Some(e) = self.graph.get(&id) {
+                    stack.extend(e.parents.iter().copied());
+                }
+            }
+        }
+        let slots = !self.batch_open();
+        let mut gone = Vec::new();
+        while self.over_limits(slots) {
+            let Some(chunk) = self
+                .graph
+                .worst_chunks
+                .iter()
+                .find(|(_, ch)| !ch.txids.iter().any(|id| protected.contains(id)))
+                .map(|(_, ch)| ch.clone())
+            else {
+                break;
+            };
+            let n = self.evict_chunk(&chunk);
+            if n.is_empty() {
+                break;
+            }
+            gone.extend(n);
+        }
+        gone
     }
 
     fn evict_over(&mut self, slots: bool) -> Vec<Txid> {
@@ -2903,9 +3149,9 @@ impl ActiveMempool {
     /// other chunk is left does `spare` go too.
     fn evict_to_budget_sparing(&mut self, spare: Option<Txid>) -> Vec<Txid> {
         let Some(spare) = spare else {
-            return self.evict_to_budget(None);
+            return self.evict_to_budget();
         };
-        let slots = !self.batch_open(None);
+        let slots = !self.batch_open();
         let spared = |ch: &Chunk| ch.txids.contains(&spare);
         let mut gone = Vec::new();
         while self.over_limits(slots) {
@@ -3099,6 +3345,19 @@ impl ActiveMempool {
         sat_kvb: u64,
         bytes_per_sigop: u64,
     ) -> bool {
+        self.package_meets_min_relay_with_tested(txs, utxos, sat_kvb, bytes_per_sigop, None)
+    }
+
+    /// [`Self::package_meets_min_relay`] that also sees earlier staged
+    /// members in `tested` (used by atomic `submitpackage` pass-2 staging).
+    pub fn package_meets_min_relay_with_tested(
+        &self,
+        txs: &[Transaction],
+        utxos: &impl UtxoProvider,
+        sat_kvb: u64,
+        bytes_per_sigop: u64,
+        tested: Option<&TestedMembers>,
+    ) -> bool {
         if !Self::package_is_child_with_parents(txs) {
             return false;
         }
@@ -3111,8 +3370,13 @@ impl ActiveMempool {
                 let op = inp.previous_output;
                 let prev = if let Some(outs) = created.get(&op.txid) {
                     outs.get(op.vout as usize).cloned()
-                } else if let Some(parent) = self.bodies.get(&op.txid) {
-                    // In-mempool parent outside this remainder (already admitted).
+                } else if let Some(parent) = self
+                    .bodies
+                    .get(&op.txid)
+                    .map(|b| b.as_ref())
+                    .or_else(|| tested.and_then(|t| t.body(&op.txid)))
+                {
+                    // In-mempool parent outside this remainder (already admitted or staged).
                     parent.output.get(op.vout as usize).cloned()
                 } else {
                     utxos.get_coin(&op).map(|c| c.txout)
@@ -3184,7 +3448,7 @@ impl ActiveMempool {
                 }
             }
         }
-        let gone = self.evict_to_budget(None);
+        let gone = self.evict_to_budget();
         if accepted.iter().any(|r| !self.graph.contains(&r.txid)) {
             self.rollback_accepted_package(&accepted, utxos, tip);
             self.last_evicted = package.evictions(&accepted, gone);
@@ -3348,6 +3612,7 @@ impl ActiveMempool {
                 waive,
                 sibling_eviction: SiblingEviction::Off,
                 tested: None,
+                allow_replacement: true,
             },
         )?;
         prep.keep_mark = waive;

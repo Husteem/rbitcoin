@@ -82,6 +82,7 @@ fn prepare_opts(report_orphans: bool) -> PrepareOpts {
         waive: false,
         sibling_eviction: SiblingEviction::Off,
         tested: None,
+        allow_replacement: true,
     }
 }
 
@@ -465,6 +466,7 @@ fn prepare_admit_rejects_bad_outputs_fees_vouts_and_dry_run_conflicts() {
             TIP_OK,
             PrepareOpts {
                 tested: Some(Arc::new(tested)),
+                allow_replacement: false,
                 ..prepare_opts(true)
             },
         )
@@ -480,6 +482,7 @@ fn prepare_admit_rejects_bad_outputs_fees_vouts_and_dry_run_conflicts() {
             TIP_OK,
             PrepareOpts {
                 tested: Some(Arc::new(TestedMembers::default())),
+                allow_replacement: false,
                 ..prepare_opts(true)
             },
         )
@@ -3035,6 +3038,7 @@ fn waive_opts() -> PrepareOpts {
         waive: true,
         sibling_eviction: SiblingEviction::Off,
         tested: None,
+        allow_replacement: true,
     }
 }
 
@@ -4353,6 +4357,7 @@ fn rbf_uses_prioritised_conflict_modified_fees() {
         waive: false,
         sibling_eviction: SiblingEviction::On,
         tested: None,
+        allow_replacement: true,
     };
     let admit_with = |mp: &mut ActiveMempool,
                       tx: &Transaction,
@@ -4454,6 +4459,7 @@ fn assert_rbf_snapshot_consistency(
         waive: false,
         sibling_eviction: SiblingEviction::On,
         tested: None,
+        allow_replacement: true,
     };
 
     // 8. Mixed-snapshot race: incoming boost withdrawn and conflict lowered between
