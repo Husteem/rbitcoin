@@ -313,10 +313,10 @@ impl Dials {
 
     /// Dial up to `count` candidates and return them. `already` is exclude
     /// (slots + cooldown); [`Self::withheld`] is excluded here.
-    /// `connect` targets come first and are dialled as [`PeerConnType::Manual`]:
-    /// Core holds manual connections to no netgroup rule. The rest are ranked
-    /// book picks, at most one per netgroup, never in the group of an
-    /// `occupied` (live) addr or of a `connect` target in this wave.
+    /// With `connect` targets only they are dialled, as
+    /// [`PeerConnType::Manual`]: Core holds manual connections to no netgroup
+    /// rule. Otherwise the wave is ranked book picks, at most one per
+    /// netgroup, never in the group of an `occupied` (live) addr.
     /// `represented` carries the live full-relay/manual destination identities.
     pub fn start_wave(
         &mut self,
@@ -335,33 +335,15 @@ impl Dials {
         }
         already.extend(self.withheld(book));
 
-        let mut candidates: Vec<NetAddr> = self
-            .env
-            .connect
-            .iter()
-            .copied()
-            .filter(|a| {
-                book.is_dialable(*a)
-                && !already.contains(a)
-                // A banned `--connect` target would be refused by
-                // `spawn_peer` on every pass and crowd out the book
-                // candidates; skip it here. The dial-time check stays
-                // for bans added after selection.
-                && !self.env.perms.as_ref().is_some_and(|p| p.net_banned(*a))
-            })
-            .take(count)
-            .collect();
-        let mut book_ex = already.clone();
-        book_ex.extend(candidates.iter().copied());
-        // Banned book rows are excluded before selection, not refused at
-        // dial time: a refused pick still spends its netgroup — and the
-        // batch's overlay slot — on every pass while its rank is
-        // unchanged, crowding out rows the dial would accept.
+        // A banned address would be refused by `spawn_peer` on every pass. A
+        // refused pick still spends its netgroup and its slot while its rank
+        // is unchanged, crowding out rows the dial would accept: exclude it
+        // before selection. The dial-time check stays for later bans.
         if let Some(p) = &self.env.perms {
             let mut bans = p.bans.lock().unwrap_or_else(|e| e.into_inner());
             if !bans.is_empty() {
                 let now = p.now_secs();
-                book_ex.extend(
+                already.extend(
                     book.dial_order()
                         .iter()
                         .copied()
@@ -369,14 +351,15 @@ impl Dials {
                 );
             }
         }
-        let mut taken = occupied.to_vec();
-        taken.extend(candidates.iter().filter_map(|a| a.socket_addr()));
-        candidates.extend(book.take_dial_candidates_net(
-            count - candidates.len(),
-            &book_ex,
-            &taken,
-            represented,
-        ));
+        let candidates: Vec<NetAddr> = if self.env.connect.is_empty() {
+            book.take_dial_candidates_net(count, &already, occupied, represented)
+        } else {
+            let connect = self.env.connect.iter().copied();
+            connect
+                .filter(|a| book.is_dialable(*a) && !already.contains(a))
+                .take(count)
+                .collect()
+        };
         for &addr in &candidates {
             if already.insert(addr) {
                 self.spawn(addr, tip_h);
@@ -845,8 +828,10 @@ pub fn drop_banned_slots(st: &mut super::state::IbdWorkState) {
         let freed = release_peer_block_work(&mut st.slots, &mut st.inflight, &mut st.body, *peer);
         st.reopen_for_densify(&freed);
         // The header lane must not keep naming a removed peer: while
-        // it does, no replacement getheaders is armed until it expires.
+        // it does, no replacement getheaders is armed until it expires. Nor
+        // may the walk wait for a probe answer the peer owed.
         super::header_walk::clear_peer_ask(st, *peer);
+        super::header_walk::forget_walk_peer(st, *peer);
     }
     st.slots.retain(|s| !banned.contains(&s.id));
 }

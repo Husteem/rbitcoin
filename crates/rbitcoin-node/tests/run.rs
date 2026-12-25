@@ -517,36 +517,66 @@ fn trust_peer_dials_only_that_peer() {
     let mut book = AddrMan::new();
     book.add("198.51.100.9:8333".parse().unwrap());
     book.add(addr.parse().unwrap());
-    let got = outbound_dial_targets(true, &cfg.listen.connect, &book, 8, &[]);
-    assert_eq!(got.len(), 1);
+    assert!(!follow_dial_targets(None, &book, 8, &[]).is_empty());
+    // Names that did not resolve leave no target, not the peers file.
+    assert!(follow_dial_targets(Some(&[]), &book, 8, &[]).is_empty());
+    let got = follow_dial_targets(Some(&cfg.listen.connect), &book, 8, &[]);
+    assert_eq!(got, cfg.listen.connect);
     assert_eq!(got[0].to_string(), addr);
-    let unresolved = outbound_dial_targets(true, &[], &book, 8, &[]);
-    assert!(
-        unresolved.is_empty(),
-        "unresolved trust-peer must not dial the peers file"
-    );
-    let open = follow_dial_targets(&[], &book, 8, &[], &[]);
-    assert!(
-        !open.is_empty(),
-        "the peers file is still a dial target when trust-peer is off"
-    );
-    let shared = Arc::new(Mutex::new(book));
-    let pinned = NetAddr::Ip(addr.parse().unwrap());
-    let trust_book = rbitcoin_ibd::PeerBookSession::new(ibd_shared_peers(true, &shared), &[pinned]);
-    let trust_cands = trust_book
-        .book()
-        .take_dial_candidates_net(8, &Default::default(), &[], &[]);
-    assert_eq!(trust_cands, vec![pinned], "{trust_cands:?}");
-    let open_book = rbitcoin_ibd::PeerBookSession::new(ibd_shared_peers(false, &shared), &[]);
-    let open_cands = open_book
-        .book()
-        .take_dial_candidates_net(8, &Default::default(), &[], &[]);
-    assert!(
-        open_cands
-            .iter()
-            .any(|a| a.to_string() == "198.51.100.9:8333"),
-        "flag off still dials the peers file: {open_cands:?}"
-    );
+}
+
+/// A `--connect` name is looked up again until it resolves. A start that
+/// gives up without a peer, and a shutdown, end the wait with no address.
+#[tokio::test]
+async fn unresolved_connect_names_are_looked_up_again() {
+    let n = outbound_regtest_node("connect-dns", false, false).await;
+    let redial = rbitcoin_ibd::Peerless::Redial {
+        cap: Duration::from_millis(5),
+    };
+    let found = NetAddr::Ip("198.51.100.7:18444".parse().unwrap());
+    let lookups = std::cell::Cell::new(0);
+    let sd = Shutdown::new();
+    let resolve = || {
+        lookups.set(lookups.get() + 1);
+        std::future::ready(if lookups.get() == 3 {
+            vec![found]
+        } else {
+            vec![]
+        })
+    };
+    let got = await_connect_dns(&n.node.hub, &sd, redial, resolve).await;
+    assert_eq!((got, lookups.get()), (vec![found], 3));
+    let give_up = rbitcoin_ibd::Peerless::GiveUp;
+    let got = await_connect_dns(&n.node.hub, &sd, give_up, resolve).await;
+    assert_eq!((got, lookups.get()), (vec![], 3));
+    // A lookup that never answers does not hold a shutdown up.
+    let slow = || {
+        sd.request();
+        std::future::pending()
+    };
+    let wait = await_connect_dns(&n.node.hub, &sd, redial, slow);
+    let got = tokio::time::timeout(Duration::from_secs(20), wait).await;
+    assert_eq!(got.expect("shutdown ends the lookup"), vec![]);
+    let got = await_connect_dns(&n.node.hub, &sd, redial, resolve).await;
+    assert_eq!((got, lookups.get()), (vec![], 3));
+}
+
+/// Catch-up dials the socket a `--trust-peer` name resolved to, so each
+/// lookup tells the hub which one that is.
+#[tokio::test]
+async fn a_resolved_trust_peer_name_may_be_dialed() {
+    let mut cfg = NodeConfig::default();
+    cfg.trust_peer_host = Some("localhost:18444".into());
+    cfg.listen.connect_dns = vec!["localhost:18444".into()];
+    let (peers, _rx) = peer_hub_with_dialer();
+    peers.set_connect_hosts(cfg.listen.connect_dns.clone(), 18444);
+    peers.set_trust_peer(None, cfg.trust_peer_host.clone());
+    let found = resolve_connect_dns(&cfg, &peers).await;
+    let dial = |addr| peers.dial_net(addr, PeerConnType::Manual);
+    assert_eq!(found.len(), 1);
+    dial(found[0]).expect("the resolved address");
+    let other = NetAddr::Ip("198.51.100.7:18444".parse().unwrap());
+    assert!(dial(other).is_err());
 }
 
 #[test]
@@ -803,15 +833,15 @@ fn follow_dial_targets_diversity_i2p_and_onion() {
         8333,
     ))];
     assert_eq!(
-        follow_dial_targets(&connect, &am, 8, &occupied, &[]),
+        follow_dial_targets(Some(&connect), &am, 8, &occupied),
         connect
     );
     assert_eq!(
-        (follow_dial_type(&connect), follow_dial_type(&[])),
+        (follow_dial_type(Some(&connect)), follow_dial_type(None)),
         (PeerConnType::Manual, PeerConnType::OutboundFullRelay)
     );
     assert_eq!(
-        follow_dial_targets(&[], &am, 1, &occupied, &[]),
+        follow_dial_targets(None, &am, 1, &occupied),
         vec![NetAddr::Ip(other)]
     );
 
@@ -819,7 +849,7 @@ fn follow_dial_targets_diversity_i2p_and_onion() {
         dest: [7u8; 32],
         port: 8333,
     };
-    assert_eq!(follow_dial_targets(&[i2p], &am, 8, &[], &[]), vec![i2p]);
+    assert_eq!(follow_dial_targets(Some(&[i2p]), &am, 8, &[]), vec![i2p]);
 
     let onion: NetAddr = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
         .parse()
@@ -828,12 +858,9 @@ fn follow_dial_targets_diversity_i2p_and_onion() {
     onion_am.set_onion_reachable(true);
     onion_am.set_only_net(vec![rbitcoin_net::OnlyNet::Onion]);
     onion_am.add_addr(onion);
-    assert_eq!(
-        follow_dial_targets(&[], &onion_am, 1, &[], &[]),
-        vec![onion]
-    );
+    assert_eq!(follow_dial_targets(None, &onion_am, 1, &[]), vec![onion]);
     assert!(
-        follow_dial_targets(&[], &onion_am, 1, &[onion], &[onion]).is_empty(),
+        follow_dial_targets(None, &onion_am, 1, &[onion]).is_empty(),
         "live onion net must not be re-dialed via 0.0.0.0 hint"
     );
 }
@@ -1225,16 +1252,16 @@ fn follow_timeout_peerless_policy_and_target_refresh() {
 
     let shared = Arc::new(Mutex::new(AddrMan::new()));
     let mut addrman = AddrMan::new();
-    assert!(refresh_follow_targets(false, &[], &shared, &mut addrman, 2, &[]).is_empty());
+    assert!(refresh_follow_targets(None, &shared, &mut addrman, 2, &[]).is_empty());
     shared
         .lock()
         .unwrap()
         .add_addr(NetAddr::Ip("127.0.0.1:1".parse().unwrap()));
     assert_eq!(
-        refresh_follow_targets(false, &[], &shared, &mut addrman, 2, &[]).len(),
+        refresh_follow_targets(None, &shared, &mut addrman, 2, &[]).len(),
         1
     );
-    assert!(refresh_follow_targets(true, &[], &shared, &mut addrman, 2, &[]).is_empty());
+    assert!(refresh_follow_targets(Some(&[]), &shared, &mut addrman, 2, &[]).is_empty());
 }
 
 #[tokio::test]
@@ -1253,7 +1280,6 @@ async fn empty_book_waits_for_a_discovered_target() {
             &peers_task,
             &shared_task,
             &mut book,
-            &[],
             2,
             &[],
             &shutdown_task,
@@ -1295,7 +1321,6 @@ async fn empty_book_waits_for_a_discovered_target() {
             &peers,
             &shared,
             &mut book,
-            &[],
             2,
             &[],
             &shutdown,
@@ -1389,7 +1414,7 @@ fn check_proxied_connect_pin_and_retry() {
         ],
         Network::Regtest,
     );
-    let dialed: Vec<_> = outbound_dial_targets(true, &pinned, &AddrMan::default(), 8, &[])
+    let dialed: Vec<_> = follow_dial_targets(Some(&pinned), &AddrMan::default(), 8, &[])
         .into_iter()
         .map(rbitcoin_net::DialTarget::from_net)
         .collect();
@@ -2762,6 +2787,27 @@ fn refill_outbound_groups_noban_and_overlay_opportunities() {
     refill_outbound_full_relay(&NodeConfig::default(), &peers, &shared, 16);
     assert!(dial_sockets(&mut rx).is_empty());
     drop(held);
+
+    // An IPv4-only host: every IPv6 dial ends at once. The last slot goes to
+    // an IPv4 row after three of them (#2787).
+    let (peers, mut rx) = peer_hub_with_dialer();
+    let live = NetAddr::Ip("45.1.0.1:18444".parse().unwrap());
+    let _live = register_peer(&peers, live, PeerConnType::OutboundFullRelay);
+    let v4: SocketAddr = "45.2.0.1:18444".parse().unwrap();
+    let mut rows: Vec<SocketAddr> = (1..=6)
+        .map(|i| format!("[2606:470{i}::1]:18444").parse().unwrap())
+        .collect();
+    rows.push(v4);
+    let shared = book_with(&rows, &[], &[]);
+    let dialed: Vec<SocketAddr> = (0..4)
+        .flat_map(|_| {
+            refill_outbound_full_relay(&NodeConfig::default(), &peers, &shared, 2);
+            dial_sockets(&mut rx)
+        })
+        .collect();
+    assert_eq!(dialed.len(), 4, "{dialed:?}");
+    assert!(dialed[..3].iter().all(SocketAddr::is_ipv6), "{dialed:?}");
+    assert_eq!(dialed[3], v4);
 
     // Manual peers hold their /16; inbound peers do not.
     let (peers, mut rx) = peer_hub_with_dialer();

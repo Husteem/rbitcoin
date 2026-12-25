@@ -439,6 +439,8 @@ pub struct IbdWorkState {
     pub header_walk: super::header_walk::HeaderWalk,
     /// `-whitelist` / operator noban grants. `None`: no peer is noban.
     pub perms: Option<std::sync::Arc<rbitcoin_net::peers::PeerHub>>,
+    /// `--connect` or `--trust-peer`: gossip is not a dial candidate.
+    pub pinned_only: bool,
     /// Confirm engine feed: assign does not demote a body load still holds,
     /// and does not getdata a lone consensus-invalid body until its verdict
     /// is applied.
@@ -565,6 +567,7 @@ impl IbdWorkState {
             block_lens: VecDeque::new(),
             header_walk: super::header_walk::HeaderWalk::default(),
             perms: None,
+            pinned_only: false,
             confirm_feed: None,
             header_cmd: None,
             densify_ready_through: 0,

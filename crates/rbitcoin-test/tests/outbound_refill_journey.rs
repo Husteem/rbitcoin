@@ -503,6 +503,46 @@ async fn pinned_connect(root: &Path, pinned: SocketAddr, book: &[SocketAddr]) {
     let rpc = published_listener(&dir, "rpc", Duration::from_secs(40), &mut join).await;
     assert_no_book_peers(rpc, book, "--connect").await;
     stop_node(rpc, join).await;
+    // Catch-up dials are not in `getpeerinfo`. They mark their rows.
+    assert_eq!(connected_rows(&dir, book), 0, "catch-up dialed the book");
+}
+
+/// A `--connect` name that does not resolve: the node waits for it in
+/// catch-up. It neither dials the book nor ends catch-up without a peer.
+async fn unresolved_connect(root: &Path, book: &[SocketAddr]) {
+    let dir = root.join("connect-unresolved");
+    write_book(&dir, book);
+    let mut cfg = base_cfg(&dir);
+    cfg.listen.connect_dns = vec!["peer.invalid:18444".into()];
+    // Genesis is an old tip: this start is not caught up without a peer.
+    cfg.max_tip_age_secs = None;
+    // Tip-follow binds Esplora.
+    cfg.listen.esplora = Some(rbitcoin_esplora::EsploraListen::Tcp(
+        rbitcoin_test::listeners::any_port(),
+    ));
+    let mut join = spawn_run(cfg);
+    let rpc = published_listener(&dir, "rpc", Duration::from_secs(40), &mut join).await;
+    let until = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < until {
+        let info = rbitcoin_test::jsonrpc::try_jsonrpc(rpc, "getblockchaininfo", json!([]))
+            .await
+            .expect("getblockchaininfo");
+        assert_eq!(info["result"]["blocks"], 0, "{info}");
+        assert_eq!(info["result"]["initialblockdownload"], true, "{info}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!dir.join("run/esplora.addr").exists(), "catch-up is open");
+    stop_node(rpc, join).await;
+    assert_eq!(connected_rows(&dir, book), 0);
+}
+
+/// Rows of `book` that the saved peers file marks as connected to.
+fn connected_rows(dir: &Path, book: &[SocketAddr]) -> usize {
+    let saved = AddrMan::load(&dir.join("peers")).expect("peers file");
+    book.iter()
+        .filter_map(|a| saved.entry_of(&NetAddr::Ip(*a)))
+        .filter(|row| row.flags.has_connected())
+        .count()
 }
 
 async fn pinned_trust(root: &Path, pinned: SocketAddr, book: &[SocketAddr]) {
@@ -573,6 +613,7 @@ async fn journey() {
     let pinned = addrs[0];
     let book = &addrs[1..5];
     pinned_connect(&root, pinned, book).await;
+    unresolved_connect(&root, book).await;
     pinned_trust(&root, pinned, book).await;
     stale_rotation(&root, &addrs[..6], true).await;
     stale_rotation(&root, &addrs[..6], false).await;

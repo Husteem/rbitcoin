@@ -1053,15 +1053,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     } else if config.listen.proxy.is_some() {
         proxied_connect_names(&config.listen.connect_dns, config.network)
     } else {
-        resolve_connect_dns(&config.listen.connect_dns, config.network).await
+        resolve_connect_dns(&config, &node.peers).await
     };
-    if config.trust_peer_host.is_some() {
-        for addr in &dns_resolved {
-            if let rbitcoin_net::NetAddr::Ip(sock) = addr {
-                node.peers.note_trust_resolved(*sock);
-            }
-        }
-    }
     for c in &config.listen.connect {
         addrman.add_addr(*c);
     }
@@ -1230,11 +1223,19 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     let max_out = config.listen.max_outbound.max(1) as usize;
     let candidate_n = max_out.saturating_mul(2).clamp(16, 48);
     let occupied = node.peers.live_outbound_full_relay_nets();
-    let mut pinned = config.listen.connect.clone();
-    pinned.extend(dns_resolved);
-    let trust_peer = config.trust_peer_set();
-    let follow_type = follow_dial_type(&pinned);
-    let ibd_targets = outbound_dial_targets(trust_peer, &pinned, &addrman, candidate_n, &occupied);
+    let pinned_only = config.trust_peer_set() || config.listen.has_pinned_connect();
+    let mut pins = config.listen.connect.clone();
+    pins.extend(dns_resolved);
+    // The hub redials the pins itself outside catch-up, and would sync a
+    // half-done chain on the tip path before the engine takes over.
+    let starting = node.hub.begin_catch_up_dial();
+    if pinned_only && pins.is_empty() {
+        let resolve = || resolve_connect_dns(&config, &node.peers);
+        pins = await_connect_dns(&node.hub, &shutdown, peerless, resolve).await;
+    }
+    let pinned = pinned_only.then_some(pins.as_slice());
+    let follow_type = follow_dial_type(pinned);
+    let ibd_targets = follow_dial_targets(pinned, &addrman, candidate_n, &occupied);
     let awaiting_dialable = addrman.is_empty() && (reachability_removed_rows || proxy_seeds_queued);
     let catch_up = run_ibd_or_skip(
         &node,
@@ -1246,25 +1247,20 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         &shutdown,
         awaiting_dialable,
         peerless,
-        &pinned,
+        pinned,
         proxy_seeds_queued,
         config.network,
         config.bq_assign_stop_bytes,
     )
     .await;
+    drop(starting);
 
     // Catch-up may have waited for a peer discovered after the startup book
     // was read. Refresh the follow dial list before tip mode; IBD disconnects
     // its own peers on the way out.
     let occupied_now = node.peers.live_outbound_full_relay_nets();
-    let targets = refresh_follow_targets(
-        trust_peer,
-        &pinned,
-        &shared_peers,
-        &mut addrman,
-        max_out,
-        &occupied_now,
-    );
+    let targets =
+        refresh_follow_targets(pinned, &shared_peers, &mut addrman, max_out, &occupied_now);
 
     let catch_up = catch_up_with_connect(
         catch_up,
@@ -1375,12 +1371,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         node.hub.resume_rpc_tip_reads_for_follow();
         // Pinned `--connect` / `--trust-peer` dial every target. The address
         // book fills up to `--max-outbound` on its own path below.
-        let pinned_follow = config.trust_peer_set() || config.listen.has_pinned_connect();
-        let follow_n = if pinned_follow {
-            targets.len()
-        } else {
-            max_out
-        };
+        let follow_n = if pinned_only { targets.len() } else { max_out };
         // Arm before those connects. A dead proxy holds the connect, and
         // `setmocktime` during that hold must not restart the 10s. Catch-up
         // already stored a dial; drop it here. No queued dial means the
@@ -1424,7 +1415,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 dial_seednodes(&peers, &seeds, network, proxied, false).await;
             });
         }
-        if pinned_follow {
+        if pinned_only {
             if catch_up.dial_failed_all() {
                 for peer in targets.iter().take(follow_n) {
                     if let Err(e) = node.peers.dial_net(*peer, follow_type) {
@@ -2223,20 +2214,74 @@ fn lookup_peer_host(host: &str, port: u16) -> Result<NetAddr, String> {
         .map_err(|e| e.to_string())
 }
 
-pub async fn resolve_connect_dns(hosts: &[String], network: Network) -> Vec<rbitcoin_net::NetAddr> {
+/// Look the `--connect` names up. The `--trust-peer` name's address is noted
+/// on `peers`, which refuses a dial to any other.
+pub async fn resolve_connect_dns(
+    config: &NodeConfig,
+    peers: &rbitcoin_net::PeerHub,
+) -> Vec<NetAddr> {
+    let hosts = config.listen.connect_dns.clone();
     if hosts.is_empty() {
         return Vec::new();
     }
-    let hosts = hosts.to_vec();
-    let port = network.default_p2p_port();
-    tokio::task::spawn_blocking(move || {
+    let port = config.network.default_p2p_port();
+    let found: Vec<NetAddr> = tokio::task::spawn_blocking(move || {
         hosts
             .iter()
-            .filter_map(|h| lookup_peer_host(h, port).ok())
+            .filter_map(|h| match lookup_peer_host(h, port) {
+                Ok(addr) => Some(addr),
+                Err(e) => {
+                    warn!("connect {h}: {e}");
+                    None
+                }
+            })
             .collect()
     })
     .await
-    .unwrap_or_default()
+    .unwrap_or_default();
+    if config.trust_peer_host.is_some() {
+        for sock in found.iter().filter_map(|a| a.socket_addr()) {
+            peers.note_trust_resolved(sock);
+        }
+    }
+    found
+}
+
+/// `--connect` names of which none resolved at start-up: look them up again,
+/// paced like catch-up with no peer, until one resolves. Answers no address
+/// when this start gives up without a peer, the stored tip is or becomes
+/// current, or on shutdown.
+pub async fn await_connect_dns<F>(
+    hub: &Arc<ChainHub>,
+    shutdown: &Shutdown,
+    peerless: Peerless,
+    resolve: impl Fn() -> F,
+) -> Vec<NetAddr>
+where
+    F: std::future::Future<Output = Vec<NetAddr>>,
+{
+    if peerless == Peerless::GiveUp {
+        return Vec::new();
+    }
+    for dark in 1u32.. {
+        if startup_follows_without_catch_up(hub).await {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            _ = tokio::time::sleep(peerless.dark_delay(dark)) => {}
+        }
+        let found = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            found = resolve() => found,
+        };
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    Vec::new()
 }
 
 /// Dial `--seed-node` rows as addr-fetch and return the resolved addresses.
@@ -2513,7 +2558,6 @@ pub async fn wait_for_dialable_targets(
     peers: &std::sync::Arc<rbitcoin_net::PeerHub>,
     shared_peers: &std::sync::Arc<std::sync::Mutex<AddrMan>>,
     addrman: &mut AddrMan,
-    pinned: &[rbitcoin_net::NetAddr],
     max_out: usize,
     occupied: &[rbitcoin_net::NetAddr],
     shutdown: &Shutdown,
@@ -2551,7 +2595,7 @@ pub async fn wait_for_dialable_targets(
                     *addrman = g.clone();
                 }
             }
-            follow_dial_targets(pinned, addrman, candidate_n, occupied, occupied)
+            follow_dial_targets(None, addrman, candidate_n, occupied)
         };
         let targets = sample();
         if !targets.is_empty() {
@@ -2582,20 +2626,19 @@ pub async fn wait_for_dialable_targets(
 /// can be stale (or empty) even when the shared book now has rows.
 #[doc(hidden)]
 pub fn refresh_follow_targets(
-    trust_peer: bool,
-    pinned: &[rbitcoin_net::NetAddr],
+    pinned: Option<&[rbitcoin_net::NetAddr]>,
     shared_peers: &std::sync::Arc<std::sync::Mutex<AddrMan>>,
     addrman: &mut AddrMan,
     max_out: usize,
     occupied: &[rbitcoin_net::NetAddr],
 ) -> Vec<rbitcoin_net::NetAddr> {
-    if !trust_peer {
+    if pinned.is_none() {
         let g = shared_peers.lock().unwrap_or_else(|e| e.into_inner());
         if !g.is_empty() {
             *addrman = g.clone();
         }
     }
-    outbound_dial_targets(trust_peer, pinned, addrman, max_out, occupied)
+    follow_dial_targets(pinned, addrman, max_out, occupied)
 }
 
 /// IBD returned. A run that accepted nothing and left the tip at genesis is
@@ -2839,17 +2882,19 @@ pub async fn run_ibd_or_skip(
     shutdown: &Shutdown,
     awaiting_dialable: bool,
     peerless: Peerless,
-    pinned: &[rbitcoin_net::NetAddr],
+    pinned: Option<&[rbitcoin_net::NetAddr]>,
     proxy_seeds: bool,
     network: Network,
     assign_stop_bytes: u64,
 ) -> CatchUp {
+    if shutdown.requested() {
+        return CatchUp::Incomplete;
+    }
     let mut targets = ibd_targets.to_vec();
-    // `--trust-peer` has one pinned dial. An empty list is a failed resolve,
-    // not a reason to wait for the peers file.
-    let wait_for_discovery = !node.hub.query.trust_peer()
-        && awaiting_dialable
-        && matches!(peerless, Peerless::Redial { .. });
+    // An empty pinned list is a failed resolve, not a reason to wait for the
+    // peers file.
+    let awaiting_dialable = awaiting_dialable && pinned.is_none();
+    let wait_for_discovery = awaiting_dialable && matches!(peerless, Peerless::Redial { .. });
     if targets.is_empty() {
         if wait_for_discovery {
             info!("ibd: no dialable address yet — keeping catch-up open while discovery continues");
@@ -2858,7 +2903,6 @@ pub async fn run_ibd_or_skip(
                 &node.peers,
                 shared_peers,
                 addrman,
-                pinned,
                 max_out,
                 &occupied,
                 shutdown,
@@ -2901,10 +2945,10 @@ pub async fn run_ibd_or_skip(
     let ibd_cfg = IbdConfig {
         target_peers,
         peerless,
-        peers: ibd_shared_peers(node.hub.query.trust_peer(), shared_peers),
+        peers: Some(Arc::clone(shared_peers)),
         dialer: node.dialer(),
         assign_stop_bytes,
-        connect: pinned.to_vec(),
+        connect: pinned.unwrap_or_default().to_vec(),
         ..IbdConfig::default()
     };
     info!(
@@ -3764,20 +3808,6 @@ pub fn main_catch_up_peerless(tip_indexes: bool, max_run_secs: Option<u64>) -> P
     }
 }
 
-/// Peers-file book for catch-up. `--trust-peer` starts empty so only the
-/// pinned targets seeded by the caller are dial candidates.
-#[doc(hidden)]
-pub fn ibd_shared_peers(
-    trust_peer: bool,
-    shared: &std::sync::Arc<std::sync::Mutex<AddrMan>>,
-) -> Option<std::sync::Arc<std::sync::Mutex<AddrMan>>> {
-    if trust_peer {
-        None
-    } else {
-        Some(std::sync::Arc::clone(shared))
-    }
-}
-
 /// Tip-follow supervisor wake. A 5s perf tick or 50ms RPC-stop tick must not
 /// skip the stale-tip extra-outbound check (mainnet 962723 sat 3h after the
 /// last follow peer died because a one-shot 60s sleep was reset every wake).
@@ -3862,52 +3892,34 @@ pub fn load_asmap(datadir: &Path, configured: Option<&Path>) -> Option<Arc<AsMap
     }
 }
 
-/// Dial targets for catch-up and tip-follow.
-///
-/// `--trust-peer` never falls through to the peers file when DNS resolution
-/// produced no address. `--connect` still bypasses the netgroup filter.
-pub fn outbound_dial_targets(
-    trust_peer: bool,
-    pinned: &[rbitcoin_net::NetAddr],
-    book: &AddrMan,
-    max: usize,
-    occupied: &[rbitcoin_net::NetAddr],
-) -> Vec<rbitcoin_net::NetAddr> {
-    if trust_peer {
-        pinned.to_vec()
-    } else {
-        follow_dial_targets(pinned, book, max, occupied, occupied)
-    }
-}
-
-/// `--connect` is operator-pinned: no netgroup filter. Otherwise rank + diversity.
+/// Dial targets for catch-up and tip-follow. `pinned` is the resolved
+/// `--connect` or `--trust-peer` targets: they are dialled as given, with no
+/// netgroup filter, and an empty list (no name resolved) dials nothing.
+/// `None` ranks the peers file, one row per netgroup.
 pub fn follow_dial_targets(
-    connect: &[rbitcoin_net::NetAddr],
+    pinned: Option<&[NetAddr]>,
     book: &AddrMan,
     max: usize,
-    occupied: &[rbitcoin_net::NetAddr],
-    represented: &[NetAddr],
-) -> Vec<rbitcoin_net::NetAddr> {
-    if !connect.is_empty() {
-        connect.to_vec()
-    } else {
-        let exclude: std::collections::HashSet<_> = occupied.iter().copied().collect();
-        let socks: Vec<SocketAddr> = occupied
-            .iter()
-            .copied()
-            .filter_map(rbitcoin_net::NetAddr::socket_addr)
-            .collect();
-        book.take_dial_candidates_net(max, &exclude, &socks, represented)
+    occupied: &[NetAddr],
+) -> Vec<NetAddr> {
+    if let Some(pinned) = pinned {
+        return pinned.to_vec();
     }
+    let exclude: std::collections::HashSet<_> = occupied.iter().copied().collect();
+    let socks: Vec<SocketAddr> = occupied
+        .iter()
+        .copied()
+        .filter_map(NetAddr::socket_addr)
+        .collect();
+    book.take_dial_candidates_net(max, &exclude, &socks, occupied)
 }
 
-/// Session type for the tip-follow dials of `targets`. `--connect` targets
-/// are `manual`, as Core dials `-connect` (`getpeerinfo.connection_type`).
-pub fn follow_dial_type(connect: &[rbitcoin_net::NetAddr]) -> PeerConnType {
-    if connect.is_empty() {
-        PeerConnType::OutboundFullRelay
-    } else {
-        PeerConnType::Manual
+/// Session type for the tip-follow dials. Pinned targets are `manual`, as
+/// Core dials `-connect` (`getpeerinfo.connection_type`).
+pub fn follow_dial_type(pinned: Option<&[NetAddr]>) -> PeerConnType {
+    match pinned {
+        Some(_) => PeerConnType::Manual,
+        None => PeerConnType::OutboundFullRelay,
     }
 }
 

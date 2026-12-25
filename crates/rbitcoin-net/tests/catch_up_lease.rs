@@ -35,6 +35,21 @@ fn catch_up_lease_refuses_tip_connects_until_dropped() {
     ));
 }
 
+/// Start-up holds a lease from its name lookup until catch-up returns, so the
+/// hub's own redial has no gap to run in before the engine takes its own.
+#[test]
+fn a_lease_inside_another_leaves_catch_up_running() {
+    let (_dir, hub) = tiny_regtest_hub_labeled("lease-nested");
+    let startup = hub.begin_catch_up_dial();
+    let engine = hub.begin_catch_up_dial();
+    hub.catch_up_takes_chain(&engine);
+    assert!(hub.catch_up_owns_chain());
+    drop(engine);
+    assert!(hub.catch_up_running() && !hub.catch_up_owns_chain());
+    drop(startup);
+    assert!(!hub.catch_up_running());
+}
+
 #[test]
 fn catch_up_lease_keeps_the_engine_rewind() {
     let (_dir, hub) = tiny_regtest_hub_labeled("lease-rewind");

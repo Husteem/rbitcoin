@@ -1266,6 +1266,35 @@ fn fixed_seed_reachability_and_overlay_dial_batching() {
     assert_eq!(paced.take_dial_candidates_net(8, &empty, &[], &[]).len(), 5);
 }
 
+/// A network this host cannot reach never brings a peer. It loses the one free
+/// slot after three dials, not after the whole book, and gets it back once one
+/// of them is old.
+#[test]
+fn a_network_without_a_route_frees_the_last_slot() {
+    let empty = HashSet::new();
+    let mut unrouted = AddrMan::new();
+    for i in 1..=4 {
+        unrouted.add(slash16(45, i, 1));
+        unrouted.add_addr(net_addr(&format!("[2606:470{i}::1]:8333")));
+    }
+    let v4 = [NetAddr::Ip(slash16(44, 1, 1))];
+    let mut lost = Vec::new();
+    for _ in 0..4 {
+        let got = unrouted.take_dial_candidates_net(1, &empty, &[], &v4)[0];
+        if OnlyNet::of(got) == OnlyNet::Ipv4 {
+            break;
+        }
+        // All that tip-follow records of a dial it queues.
+        unrouted.note_attempt_addr(got);
+        lost.push(got);
+    }
+    assert_eq!(lost.len(), 3, "{lost:?}");
+    let old = Instant::now() - Duration::from_secs(3600);
+    unrouted.note_attempt_at(lost[0].socket_addr().unwrap(), old);
+    let got = unrouted.take_dial_candidates_net(1, &empty, &[], &v4);
+    assert_eq!(OnlyNet::of(got[0]), OnlyNet::Ipv6);
+}
+
 #[test]
 fn multi_network_dial_diversity_and_last_resort_replacement() {
     let empty = HashSet::new();
