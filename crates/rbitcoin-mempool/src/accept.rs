@@ -365,21 +365,11 @@ impl PackageMembers {
         ids.into_iter().any(|id| self.contains(id))
     }
 
-    pub(crate) fn add_to(&self, out: &mut BTreeSet<Txid>) {
-        out.extend(self.ids.iter().copied());
-    }
-
-    pub(crate) fn evictions(&self, accepted: &[AcceptResult], extra: &[Txid]) -> Vec<Txid> {
-        let mut out = Vec::new();
-        for id in accepted
-            .iter()
-            .flat_map(|r| r.evicted.iter().copied())
-            .chain(extra.iter().copied())
-        {
-            if !self.contains(&id) && !out.contains(&id) {
-                out.push(id);
-            }
-        }
+    /// What `accepted` and then `extra` evicted, without the members.
+    pub(crate) fn evictions(&self, accepted: &[AcceptResult], extra: Vec<Txid>) -> Vec<Txid> {
+        let mut out: Vec<Txid> = accepted.iter().flat_map(|r| r.evicted.clone()).collect();
+        out.extend(extra);
+        out.retain(|id| !self.contains(id));
         out
     }
 }
@@ -897,12 +887,6 @@ pub struct ConflictScan {
     pub tested_parents: BTreeSet<Txid>,
 }
 
-#[doc(hidden)]
-pub enum EvictUntil {
-    FreeSlot,
-    WeightBudget,
-}
-
 /// What to do with orphans of a conflict that was just put back.
 #[derive(Clone, Copy)]
 #[doc(hidden)]
@@ -989,6 +973,8 @@ pub struct ActiveMempool {
     /// Ids removed by the latest `finish_commit` when that commit returns
     /// `Err` (the success path carries them on [`AcceptResult::evicted`]).
     pub last_evicted: Vec<Txid>,
+    /// See [`Self::begin_reorg`].
+    reorg_open: bool,
     /// Bodies removed for replacement when `finish_commit` later returns
     /// `Err`. Success moves them onto [`AcceptResult::replaced_txs`].
     pub undone_replacements: Vec<Transaction>,
@@ -1255,6 +1241,7 @@ impl ActiveMempool {
             extra_compact: VecDeque::new(),
             extra_compact_bytes: 0,
             last_evicted: Vec::new(),
+            reorg_open: false,
             undone_replacements: Vec::new(),
             undone_accept_secs: std::collections::HashMap::new(),
             kept_heights: std::collections::HashMap::new(),
@@ -1704,6 +1691,7 @@ impl ActiveMempool {
             sibling_eviction,
             tested: None,
         };
+        let in_package = package.is_some();
         let mut prep = match package {
             Some(package) => self.prepare_admit_in_package(tx, utxos, tip, opts, package)?,
             None => self.prepare_admit(tx, utxos, tip, opts)?,
@@ -1724,7 +1712,13 @@ impl ActiveMempool {
                 }
             }
         }
-        self.commit_after_script(Arc::new(tx.clone()), prep)
+        let body = Arc::new(tx.clone());
+        if in_package {
+            // The package trims once, after its last member.
+            self.commit_after_script_defer_trim(body, prep, &std::collections::HashMap::new())
+        } else {
+            self.commit_after_script(body, prep)
+        }
     }
 
     #[doc(hidden)]
@@ -2227,9 +2221,16 @@ impl ActiveMempool {
             }
             compacted?;
         }
-        let committed = self.insert_after_script(&body, prep, trim, deltas);
-        if let Ok(r) = &committed {
-            self.inherit_tentative(r.txid, tx);
+        self.last_evicted.clear();
+        // The insert itself then checks that no parent of `tx` left.
+        let made_room = self.make_room();
+        let mut committed = self.insert_after_script(&body, prep, trim, deltas);
+        match &mut committed {
+            Ok(r) => {
+                r.evicted.extend(made_room);
+                self.inherit_tentative(r.txid, tx);
+            }
+            Err(_) => self.last_evicted.extend(made_room),
         }
         committed
     }
@@ -2288,34 +2289,7 @@ impl ActiveMempool {
         // A failed sync leaves `deaths_unsynced` set for `persist_due`.
         let _ = self.store.sync_deaths();
 
-        let trim_now = trim;
-        let mut protected = BTreeSet::new();
-        if let Some(package) = &prep.package {
-            package.add_to(&mut protected);
-        }
-        protected.extend(
-            tx.input
-                .iter()
-                .map(|i| i.previous_output.txid)
-                .filter(|id| self.graph.contains(id)),
-        );
         self.last_evicted.clear();
-        // A spared insert (see the weight trim below) is not refused for a
-        // trim that would not drop it.
-        let spare = prep.restoring || !conflict_set.is_empty();
-        // The trim ranks on the delta set now, which can be newer than `deltas`.
-        let ranked_fee = policy::modified_fee_sat(fee_sat, self.graph.fee_delta(txid));
-        let mut evicted = match self.ensure_free_slot(
-            (trim_now && !spare).then_some((ranked_fee, adj_weight, weight)),
-            &protected,
-        ) {
-            Ok(evicted) => evicted,
-            Err(e) => {
-                self.abandon_commit(txid, began, admitted, kept_conflicts, replaced_heights);
-                return Err(e);
-            }
-        };
-
         let aux = Self::vin_aux_from_prep(tx, &prep);
         let accept_secs = prep
             .keep_accept_secs
@@ -2333,7 +2307,6 @@ impl ActiveMempool {
         ) {
             Ok(slot) => slot,
             Err(e) => {
-                self.last_evicted = evicted;
                 self.abandon_commit(txid, began, admitted, kept_conflicts, replaced_heights);
                 return Err(e.into());
             }
@@ -2371,17 +2344,12 @@ impl ActiveMempool {
         // it here would leave them to a restore after the lock is released,
         // which may not get them back. The trim drops other chunks instead,
         // and drops the spared tx only if it alone is still over the cap.
-        if trim_now {
-            match self.evict_to_budget_sparing(spare.then_some(txid)) {
-                Ok(more) => evicted.extend(more),
-                Err(e) => {
-                    self.last_evicted = evicted;
-                    self.abandon_commit(txid, began, admitted, kept_conflicts, replaced_heights);
-                    return Err(e);
-                }
-            }
+        let mut evicted = Vec::new();
+        if trim {
+            let spare = prep.restoring || !conflict_set.is_empty();
+            evicted = self.evict_to_budget_sparing(spare.then_some(txid));
         }
-        if trim_now && !self.graph.contains(&txid) {
+        if trim && !self.graph.contains(&txid) {
             // Only residents are reported: nobody indexed this tx.
             evicted.retain(|id| *id != txid);
             self.last_evicted = evicted;
@@ -2866,65 +2834,65 @@ impl ActiveMempool {
         }
     }
 
-    /// Ensure the durable slot table has a FREE/DEAD entry for the next append.
-    ///
-    /// Order: if full of LIVE, **grow** the slot table first (weight may still have
-    /// headroom — mainnet 4k-slot stall); if at max cap, **evict** worst chunks.
-    /// Never surface as store corruption.
-    ///
-    /// `trimmed` is the modified fee, adjusted weight and weight of the tx the slot is
-    /// for, when its admit trims at once. A tx that trim would drop takes no
-    /// resident's slot.
-    #[doc(hidden)]
-    pub fn ensure_free_slot(
-        &mut self,
-        trimmed: Option<(u64, u64, u64)>,
-        protected: &BTreeSet<Txid>,
-    ) -> Result<Vec<Txid>, AcceptError> {
-        if self.store.has_free_slot() {
-            return Ok(Vec::new());
+    /// True when a trim has to drop something: the pool is over its weight, or
+    /// at `slots` holds more txs than its slot table is meant for.
+    fn over_limits(&self, slots: bool) -> bool {
+        self.graph.total_weight() > self.max_weight
+            || (slots && self.store.live_count() > self.store.live_limit)
+    }
+
+    /// A reorg, or a package or pair other than `own`, has txs in the pool and
+    /// more to come. A trim for a slot waits for it: the worst chunk could be
+    /// a parent whose child is on its way.
+    fn batch_open(&self, own: Option<u64>) -> bool {
+        self.reorg_open || self.tentative.values().flatten().any(|id| Some(*id) != own)
+    }
+
+    /// Disconnected txs are about to return. The trim waits for them, unless
+    /// no slot is left for even one. Returns every txid dropped for that.
+    pub fn begin_reorg(&mut self) -> Vec<Txid> {
+        let gone = self.make_room();
+        self.reorg_open = true;
+        gone
+    }
+
+    /// The one trim after the disconnected txs returned.
+    pub fn end_reorg(&mut self) -> Vec<Txid> {
+        self.reorg_open = false;
+        self.evict_to_budget(None)
+    }
+
+    /// Remove lowest-feerate chunks until the pool is within its limits. Core
+    /// `LimitMempoolSize` does so for the size; the limit on the number of txs
+    /// is ours, and waits for every open batch but `own`. Returns every txid
+    /// dropped.
+    pub fn evict_to_budget(&mut self, own: Option<u64>) -> Vec<Txid> {
+        let slots = !self.batch_open(own);
+        self.evict_over(slots)
+    }
+
+    /// Trim to the limits when no slot is left at all: in a pool loaded over
+    /// its limit, or with the reserve used up. An open package or pair does
+    /// not hold this back, or a run of them would keep the pool shut.
+    fn make_room(&mut self) -> Vec<Txid> {
+        if self.reorg_open || !self.store.is_full() {
+            return Vec::new();
         }
-        match self.store.grow_slots() {
-            Ok(()) => {
-                if self.store.has_free_slot() {
-                    return Ok(Vec::new());
-                }
+        self.evict_over(true)
+    }
+
+    fn evict_over(&mut self, slots: bool) -> Vec<Txid> {
+        let mut gone = Vec::new();
+        while self.over_limits(slots) {
+            let n = self.evict_worst_chunk_once();
+            if n.is_empty() {
+                break;
             }
-            Err(MempoolError::Full) => {}
-            Err(e) => return Err(e.into()),
+            gone.extend(n);
         }
-        if trimmed.is_some_and(|new| self.trim_would_drop(new)) {
-            return Err(AcceptError::Policy("mempool full"));
-        }
-        let gone = self.evict_worst_chunks_avoiding(EvictUntil::FreeSlot, protected)?;
-        if self.store.has_free_slot() {
-            return Ok(gone);
-        }
-        self.last_evicted = gone;
-        Err(AcceptError::Policy("mempool full"))
-    }
-
-    /// True when a tx seated in the worst chunk's slot pays a lower feerate
-    /// than that chunk and still leaves the pool over its weight limit. The
-    /// weight trim would drop it as the worst chunk.
-    fn trim_would_drop(&self, (fee_sat, adj_weight, weight): (u64, u64, u64)) -> bool {
-        let Some((_, worst)) = self.graph.worst_chunk() else {
-            return false;
-        };
-        let freed: u64 = worst
-            .txids
-            .iter()
-            .filter_map(|t| self.graph.get(t))
-            .map(|e| e.weight)
-            .sum();
-        policy::fee_rate_sat_per_kvb(fee_sat, adj_weight) < worst.fee_rate_sat_per_kvb()
-            && self.graph.total_weight() + weight > self.max_weight + freed
-    }
-
-    /// Remove lowest-feerate chunks until `total_weight <= max_weight`, as
-    /// Core `LimitMempoolSize` does. Returns every txid dropped.
-    pub fn evict_to_budget(&mut self) -> Result<Vec<Txid>, AcceptError> {
-        self.evict_worst_chunks(EvictUntil::WeightBudget)
+        // One death sync for every chunk this pass dropped.
+        let _ = self.store.sync_deaths();
+        gone
     }
 
     /// [`Self::evict_to_budget`], sparing `spare` (see
@@ -2933,13 +2901,14 @@ impl ActiveMempool {
     /// trim with the pool over its cap. That includes an earlier chunk of
     /// its own cluster (see [`Self::spared_cluster_victim`]). Only when no
     /// other chunk is left does `spare` go too.
-    fn evict_to_budget_sparing(&mut self, spare: Option<Txid>) -> Result<Vec<Txid>, AcceptError> {
+    fn evict_to_budget_sparing(&mut self, spare: Option<Txid>) -> Vec<Txid> {
         let Some(spare) = spare else {
-            return self.evict_to_budget();
+            return self.evict_to_budget(None);
         };
+        let slots = !self.batch_open(None);
         let spared = |ch: &Chunk| ch.txids.contains(&spare);
         let mut gone = Vec::new();
-        while self.graph.total_weight() > self.max_weight {
+        while self.over_limits(slots) {
             let other = self
                 .graph
                 .worst_chunks
@@ -2970,57 +2939,7 @@ impl ActiveMempool {
         }
         // One death sync for every chunk this pass dropped.
         let _ = self.store.sync_deaths();
-        Ok(gone)
-    }
-
-    #[doc(hidden)]
-    pub fn evict_worst_chunks(&mut self, until: EvictUntil) -> Result<Vec<Txid>, AcceptError> {
-        self.evict_worst_chunks_avoiding(until, &BTreeSet::new())
-    }
-
-    fn evict_worst_chunks_avoiding(
-        &mut self,
-        until: EvictUntil,
-        protected: &BTreeSet<Txid>,
-    ) -> Result<Vec<Txid>, AcceptError> {
-        let mut gone = Vec::new();
-        loop {
-            match until {
-                EvictUntil::FreeSlot => {
-                    if self.store.has_free_slot() {
-                        break;
-                    }
-                }
-                EvictUntil::WeightBudget => {
-                    if self.graph.total_weight() <= self.max_weight {
-                        break;
-                    }
-                }
-            }
-            // The worst chunk is removed in full by `unlink_tree`. If that
-            // set holds a protected tx, fail rather than evict a higher-
-            // feerate resident to keep the worst chunk.
-            if !protected.is_empty()
-                && self.graph.worst_chunk().is_some_and(|(_, chunk)| {
-                    chunk.txids.iter().any(|t| {
-                        self.graph
-                            .descendant_set(t)
-                            .is_some_and(|removed| removed.iter().any(|id| protected.contains(id)))
-                    })
-                })
-            {
-                self.last_evicted = gone;
-                return Err(AcceptError::Policy("mempool full"));
-            }
-            let n = self.evict_worst_chunk_once();
-            if n.is_empty() {
-                break;
-            }
-            gone.extend(n);
-        }
-        // One death sync for every chunk this pass dropped.
-        let _ = self.store.sync_deaths();
-        Ok(gone)
+        gone
     }
 
     /// Drop the worst chunk. Empty means stop. `pwrite`s DEAD without a sync.
@@ -3260,15 +3179,19 @@ impl ActiveMempool {
                     let failed = std::mem::take(&mut self.last_evicted);
                     self.restore_undone(utxos, tip);
                     self.rollback_accepted_package(&accepted, utxos, tip);
-                    self.last_evicted = package.evictions(&accepted, &failed);
+                    self.last_evicted = package.evictions(&accepted, failed);
                     return Err(e);
                 }
             }
         }
+        let gone = self.evict_to_budget(None);
         if accepted.iter().any(|r| !self.graph.contains(&r.txid)) {
             self.rollback_accepted_package(&accepted, utxos, tip);
-            self.last_evicted = package.evictions(&accepted, &[]);
+            self.last_evicted = package.evictions(&accepted, gone);
             return Err(AcceptError::Policy("mempool full"));
+        }
+        if let Some(last) = accepted.last_mut() {
+            last.evicted.extend(gone);
         }
         let ids: Vec<Txid> = accepted.iter().map(|r| r.txid).collect();
         for id in ids {

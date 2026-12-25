@@ -902,8 +902,8 @@ fn full_pool_evicts_by_the_prioritised_fee() {
     hub.admit(&fifty).unwrap();
     pool([&thirty, &fifty]);
 
-    // The slot check asks the same question before it frees a slot.
-    hub.lock_write().store.testing_pin_full_slot_table();
+    // The limit on the number of txs ranks by the same fee.
+    rbitcoin_mempool::testutil::pin_live_limit(&mut hub.lock_write().store);
     let late = paying(6, 1);
     lift(&late, 200);
     hub.admit(&late).expect("the delta pays for a slot");
@@ -946,6 +946,112 @@ fn reorg_reaccept_keeps_a_cpfp_parent_for_its_child() {
         assert!(g.graph.total_weight() <= g.max_weight, "within the cap");
     }
     let _ = std::fs::remove_dir_all(&mp);
+}
+
+/// Every slot is taken when a block is undone. Its cheap parent waits for the
+/// child that pays for it, also while a peer's tx enters between the two, and
+/// the one trim after the block drops the residents that pay least. A
+/// returned tx that pays less than every resident costs none its slot
+/// (#2626).
+#[test]
+fn a_reorg_with_every_slot_taken_keeps_what_pays_most() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let paying = |i: usize, fee: u64| spend_true(cbs[i], fee * 1_000, op_true_script());
+    let residents = [paying(0, 10), paying(1, 20), paying(2, 30)];
+    for tx in &residents {
+        hub.admit(tx).unwrap();
+    }
+    rbitcoin_mempool::testutil::pin_live_limit(&mut hub.lock_write().store);
+    let in_pool = |txs: &[&Transaction]| {
+        let want: BTreeSet<Txid> = txs.iter().map(|tx| tx.compute_txid()).collect();
+        let live: BTreeSet<Txid> = hub.list_live().iter().map(|t| t.0).collect();
+        assert_eq!(live, want);
+    };
+
+    assert_eq!(hub.reorg_reaccept(&[paying(3, 1)]), 0);
+    in_pool(&[&residents[0], &residents[1], &residents[2]]);
+
+    let parent = paying(4, 1);
+    let left = parent.output[0].value.to_sat();
+    let child = spend_vout(OutPoint::new(parent.compute_txid(), 0), left - 100_000);
+    let between = paying(5, 25);
+    let (peer, tx) = (Arc::clone(&hub), between.clone());
+    hub.set_before_scripts(child.compute_txid(), move || {
+        peer.admit(&tx).expect("a peer's tx during the reorg");
+    });
+    assert_eq!(hub.reorg_reaccept(&[parent.clone(), child.clone()]), 2);
+    in_pool(&[&parent, &child, &residents[2]]);
+
+    let late = paying(6, 28);
+    hub.admit(&late)
+        .expect_err("every slot is taken by a better tx");
+    in_pool(&[&parent, &child, &residents[2]]);
+}
+
+/// The pool is over its limit of txs when a block is undone, as two packages
+/// that overlap can leave it. The cheapest tx is the parent of one in the
+/// block, and nothing leaves before that child is back (#2626).
+#[test]
+fn a_reorg_over_the_limit_waits_for_the_child_in_the_block() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let paying = |i: usize, fee: u64| spend_true(cbs[i], fee * 1_000, op_true_script());
+    let pool = [paying(0, 1), paying(1, 10), paying(2, 20), paying(3, 30)];
+    for tx in &pool {
+        hub.admit(tx).unwrap();
+    }
+    hub.lock_write().store.live_limit = 3;
+    let left = pool[0].output[0].value.to_sat();
+    let child = spend_vout(OutPoint::new(pool[0].compute_txid(), 0), left - 100_000);
+    assert_eq!(hub.reorg_reaccept(std::slice::from_ref(&child)), 1);
+    let want = [&pool[0], &child, &pool[3]].map(Transaction::compute_txid);
+    let live: BTreeSet<Txid> = hub.list_live().iter().map(|t| t.0).collect();
+    assert_eq!(live, BTreeSet::from(want));
+}
+
+/// The pool is at its limit of txs. A peer's tx enters between the cheap
+/// parent and the child that pays for it, once of a package and once of a
+/// 1p1c pair. It takes neither parent's slot, and the trim that ends each of
+/// them drops what pays least (#2626).
+#[test]
+fn a_package_and_a_pair_keep_their_parent_for_a_slot() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let paying = |i: usize, fee: u64| spend_true(cbs[i], fee * 1_000, op_true_script());
+    let family = |i: usize| {
+        let parent = paying(i, 1);
+        let left = parent.output[0].value.to_sat();
+        let child = spend_vout(OutPoint::new(parent.compute_txid(), 0), left - 100_000);
+        (parent, child)
+    };
+    let between = |child: &Transaction, tx: Transaction| {
+        let peer = Arc::clone(&hub);
+        hub.set_before_scripts(child.compute_txid(), move || {
+            peer.admit(&tx).expect("a peer's tx between the two");
+        });
+    };
+    let in_pool = |txs: &[&Transaction]| {
+        let want: BTreeSet<Txid> = txs.iter().map(|tx| tx.compute_txid()).collect();
+        let live: BTreeSet<Txid> = hub.list_live().iter().map(|t| t.0).collect();
+        assert_eq!(live, want);
+    };
+    let residents = [paying(0, 10), paying(1, 20), paying(2, 30)];
+    for tx in &residents {
+        hub.admit(tx).unwrap();
+    }
+    rbitcoin_mempool::testutil::pin_live_limit(&mut hub.lock_write().store);
+
+    let (parent, child) = family(3);
+    between(&child, paying(4, 25));
+    block_on_test(hub.accept_package_async(vec![parent.clone(), child.clone()]))
+        .expect("the child pays for both");
+    in_pool(&[&parent, &child, &residents[2]]);
+
+    hub.lock_write().store.live_limit = 4;
+    let (pair_parent, pair_child) = family(5);
+    keep_on_pair_path(&hub, &pair_parent, 1_000);
+    peer_tx(&hub, &pair_child, 7).expect_err("its parent is not here yet");
+    between(&pair_child, paying(6, 40));
+    peer_tx(&hub, &pair_parent, 7).expect("the parked child pays for it");
+    in_pool(&[&parent, &child, &pair_parent, &pair_child]);
 }
 
 #[tokio::test]
@@ -2426,21 +2532,22 @@ fn commit_refuses_a_coin_spent_during_script_check() {
     assert!(!hub.sh_index.lock().unwrap().by_tx.contains_key(&id));
 }
 
-/// Package rollback and 1p1c rollback unindex slot evictions while keeping
-/// prioritisation deltas; failed package child also restores replaced RBF victims.
+/// With every slot taken, a package or a 1p1c pair that fails costs no
+/// resident its place: it stays pooled and indexed and keeps its delta. A
+/// failed package child also restores replaced RBF victims.
 #[test]
-fn package_and_onep_rollback_unindex_slot_eviction_and_restore_rbf() {
+fn package_and_onep_rollback_keep_the_resident_and_restore_rbf() {
     let (_store, q, cbs) = pad_cbs(3);
     let spk = op_true_script();
 
-    // 1. Package rollback unindexes slot eviction and preserves fee delta.
+    // 1. Package rollback.
     let (_dir, hub) = open_relay_hub(Arc::clone(&q));
     hub.note_mock_now(10);
     let victim = spend_true(cbs[0], 1_000, spk.clone());
     let victim_id = victim.compute_txid();
     hub.prioritise_tx(victim_id, 11);
     hub.admit(&victim).expect("victim");
-    rbitcoin_mempool::testutil::pin_full_slot_table(&mut hub.lock_write().store);
+    rbitcoin_mempool::testutil::pin_live_limit(&mut hub.lock_write().store);
     let parent = spend_true(cbs[1], 50_000, spk.clone());
     let parent_id = parent.compute_txid();
     let err = block_on_test(
@@ -2450,20 +2557,20 @@ fn package_and_onep_rollback_unindex_slot_eviction_and_restore_rbf() {
     .error;
     assert!(matches!(err, AcceptError::Policy("libre annex")), "{err}");
     assert!(!hub.contains(&parent_id));
-    assert!(!hub.contains(&victim_id));
-    assert!(!hub.sh_index.lock().unwrap().by_tx.contains_key(&victim_id));
+    assert!(hub.contains(&victim_id));
+    assert!(hub.sh_index.lock().unwrap().by_tx.contains_key(&victim_id));
     let ix = hub.relay_index.lock().unwrap();
-    assert!(!ix.wtxid_by_txid.contains_key(&victim_id));
-    assert!(ix.expiry_order.values().all(|id| *id != victim_id));
+    assert!(ix.wtxid_by_txid.contains_key(&victim_id));
+    assert!(ix.expiry_order.values().any(|id| *id == victim_id));
     drop(ix);
     assert_eq!(hub.fee_delta(&victim_id), 11);
     drop(hub);
 
-    // 2. 1p1c rollback unindexes parent's slot eviction.
+    // 2. 1p1c rollback.
     let (_dir2, hub2) = open_relay_hub(Arc::clone(&q));
     hub2.note_mock_now(10);
     hub2.admit(&victim).expect("victim");
-    rbitcoin_mempool::testutil::pin_full_slot_table(&mut hub2.lock_write().store);
+    rbitcoin_mempool::testutil::pin_live_limit(&mut hub2.lock_write().store);
     let p2 = spend_true(cbs[1], 50_000, ScriptBuf::from_bytes(vec![0x00]));
     let p2_id = p2.compute_txid();
     keep_on_pair_path(&hub2, &p2, 50_000);
@@ -2474,8 +2581,8 @@ fn package_and_onep_rollback_unindex_slot_eviction_and_restore_rbf() {
     ));
     let _ = peer_tx(&hub2, &p2, 7);
     assert!(!hub2.contains(&p2_id));
-    assert!(!hub2.contains(&victim_id));
-    assert!(!hub2.sh_index.lock().unwrap().by_tx.contains_key(&victim_id));
+    assert!(hub2.contains(&victim_id));
+    assert!(hub2.sh_index.lock().unwrap().by_tx.contains_key(&victim_id));
     drop(hub2);
 
     // 3. Package child failure restores replaced RBF victim.
@@ -2881,15 +2988,15 @@ fn eviction_priority_and_relay_map_unindexing() {
     assert_eq!(hub.remove_for_block(&[low_id]), 0);
     assert_eq!(hub.fee_delta(&low_id), 0);
 
-    // 3. Full slot-table eviction unindexes the evicted tx from sh_index & relay_index.
+    // 3. An eviction at the live limit unindexes the evicted tx from sh_index & relay_index.
     let (_dir3, hub) = open_relay_hub(q);
     hub.note_mock_now(10);
     let first = spend_true(cbs[0], 2_000, spk.clone());
-    let second = spend_true(cbs[1], 2_000, spk);
+    let second = spend_true(cbs[1], 3_000, spk);
     let first_id = first.compute_txid();
     hub.admit(&first).expect("first");
-    rbitcoin_mempool::testutil::pin_full_slot_table(&mut hub.lock_write().store);
-    hub.admit(&second).expect("second evicts for a slot");
+    rbitcoin_mempool::testutil::pin_live_limit(&mut hub.lock_write().store);
+    hub.admit(&second).expect("the trim drops the first");
     assert!(!hub.contains(&first_id) && hub.contains(&second.compute_txid()));
     assert!(!hub.sh_index.lock().unwrap().by_tx.contains_key(&first_id));
     {
@@ -5433,7 +5540,7 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
     );
     block_on_test(hub3.accept_tx_defer_trim_async(paying_child.clone(), package))
         .expect("package child");
-    hub3.trim_over_budget();
+    hub3.trim_over_budget(package);
     hub3.settle(package);
     assert!(hub3.try_contains(&paying_parent.compute_txid()));
     assert!(hub3.try_contains(&paying_child.compute_txid()));

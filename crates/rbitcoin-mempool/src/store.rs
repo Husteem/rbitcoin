@@ -61,6 +61,9 @@ pub const DEFAULT_SLOT_CAP: u32 = 131_072;
 /// Hard ceiling when doubling the slot table (DoS / RAM bound).
 #[doc(hidden)]
 pub const MAX_SLOT_CAP: u32 = 1_048_576;
+/// Live txs a trim leaves in the pool. The slots above it are for a reorg or
+/// a package, which trims once all its txs are in.
+const LIVE_LIMIT: u32 = MAX_SLOT_CAP - 65_536;
 /// Slot record: status(1) + trust(1) + pad(2) + body_off(8) + body_len(4) + txid(32) = 48.
 ///
 /// `trust` is 1 when this live tx was warn-and-applied from the trusted
@@ -156,8 +159,10 @@ pub struct Mempool {
     pub opened: Instant,
     pub mock_now_ms: Option<u64>,
     pub last_persist_ms: u64,
-    /// Tests pin the table at the live count so the next admit evicts.
-    pub grow_pinned: bool,
+    /// Most live txs a trim leaves.
+    pub live_limit: u32,
+    /// The slot table does not grow past this.
+    pub slot_max: u32,
     /// Next [`Self::append_live_tx`] returns [`MempoolError::Full`] once.
     #[cfg(debug_assertions)]
     pub fail_next_append: bool,
@@ -225,7 +230,8 @@ impl Mempool {
             opened: Instant::now(),
             mock_now_ms: None,
             last_persist_ms: 0,
-            grow_pinned: false,
+            live_limit: LIVE_LIMIT,
+            slot_max: MAX_SLOT_CAP,
             #[cfg(debug_assertions)]
             fail_next_append: false,
             deaths_unsynced: false,
@@ -925,6 +931,11 @@ impl Mempool {
         }
     }
 
+    /// True when every slot is live and the table cannot grow.
+    pub fn is_full(&self) -> bool {
+        self.live_count >= self.slot_max
+    }
+
     /// True if at least one FREE or DEAD slot can be reused.
     pub fn has_free_slot(&self) -> bool {
         self.find_free_slot().is_some()
@@ -966,16 +977,6 @@ impl Mempool {
         Ok(s)
     }
 
-    /// Pretend the slot table is at its cap and already full of LIVE rows.
-    /// The next admit takes the slot-eviction path instead of growing.
-    #[cfg(all(debug_assertions, feature = "testutil"))]
-    #[doc(hidden)]
-    pub fn testing_pin_full_slot_table(&mut self) {
-        self.slot_cap = self.live_count.max(1);
-        self.grow_pinned = true;
-        self.free_scan_from = 0;
-    }
-
     /// Tests set the logical slot cap. The slots image must already cover it.
     #[cfg(all(debug_assertions, feature = "testutil"))]
     pub fn testing_set_slot_cap(&mut self, cap: u32) {
@@ -989,16 +990,16 @@ impl Mempool {
         self.free_scan_from = 0;
     }
 
-    /// Double slot capacity (up to [`MAX_SLOT_CAP`]) and extend the slots image with FREE records.
+    /// Double slot capacity (up to `slot_max`) and extend the slots image with FREE records.
     pub fn grow_slots(&mut self) -> Result<(), MempoolError> {
-        if self.grow_pinned || self.slot_cap >= MAX_SLOT_CAP {
+        if self.slot_cap >= self.slot_max {
             return Err(MempoolError::Full);
         }
         let new_cap = self
             .slot_cap
             .saturating_mul(2)
             .max(self.slot_cap.saturating_add(DEFAULT_SLOT_CAP.min(16_384)))
-            .min(MAX_SLOT_CAP);
+            .min(self.slot_max);
         if new_cap <= self.slot_cap {
             return Err(MempoolError::Full);
         }
