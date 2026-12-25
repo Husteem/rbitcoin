@@ -3194,7 +3194,7 @@ async fn node_listen_and_exit() {
     cfg.milestone_height = 100;
     cfg.shindex = true;
     cfg.listen.electrum = Some(electrum_addr);
-    cfg.electrum_idle_timeout = Duration::from_secs(2);
+    cfg.electrum_idle_timeout = Duration::from_secs(1);
     cfg.listen.esplora = Some(rbitcoin_esplora::EsploraListen::Tcp(esplora_addr));
     cfg.rpc.listen = Some(rpc_addr);
     cfg.listen.health = Some(health_addr);
@@ -3675,6 +3675,8 @@ fn starts_with_any(lines: &[String], prefix: &str) -> Vec<String> {
         .collect()
 }
 
+/// One in-process node at a time: the P2P SAM session is process-wide. A test
+/// whose node is a child process does not take this.
 static P2P_SAM_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct IncomingSam {
@@ -4340,7 +4342,6 @@ async fn native_i2p_rpc_stop_cancels_pending_ibd_setup_and_handshake() {
     use rbitcoin_test::journey_node::JourneyNode;
     use std::process::Command;
 
-    let _installed = P2P_SAM_GATE.lock().await;
     for stage in ["hello", "session", "bip324", "disconnect"] {
         let td = TestDatadir::new().unwrap();
         rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
@@ -4477,7 +4478,6 @@ async fn native_i2p_rpc_precedes_capped_dials_and_durable_tip_restart() {
     use rbitcoin_test::journey_node::JourneyNode;
     use std::process::Command;
 
-    let _installed = P2P_SAM_GATE.lock().await;
     for durable in [false, true] {
         let td = TestDatadir::new().unwrap();
         rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
@@ -4757,7 +4757,6 @@ async fn saved_p2p_key_error_policy(case: &str) {
     use rbitcoin_test::journey_node::JourneyNode;
     use std::process::Command;
 
-    let _installed = P2P_SAM_GATE.lock().await;
     for incoming in [true, false] {
         let td = TestDatadir::new().unwrap();
         rbitcoin_test::jsonrpc::write_rpc_token(&td.path());

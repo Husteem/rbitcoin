@@ -522,7 +522,7 @@ async fn unresolved_connect(root: &Path, book: &[SocketAddr]) {
     ));
     let mut join = spawn_run(cfg);
     let rpc = published_listener(&dir, "rpc", Duration::from_secs(40), &mut join).await;
-    let until = Instant::now() + Duration::from_secs(4);
+    let until = Instant::now() + Duration::from_secs(2);
     while Instant::now() < until {
         let info = rbitcoin_test::jsonrpc::try_jsonrpc(rpc, "getblockchaininfo", json!([]))
             .await

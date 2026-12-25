@@ -1247,3 +1247,36 @@ fn sh_wait_holds_until_the_deadline_when_not_stopped() {
         "the wait returned in {elapsed:?}"
     );
 }
+
+/// The writers and the rebuild supervisor park when they have nothing to do.
+/// Shutdown wakes them, so a stop does not wait out their poll.
+#[test]
+fn stop_wakes_parked_workers() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let (_dir, q) = tiny_query_labeled("stop-wakes-parked");
+    let q = Arc::new(q);
+    let mut waited = std::time::Duration::ZERO;
+    for _ in 0..8 {
+        let stop = Arc::new(AtomicBool::new(false));
+        let sh = rbitcoin_query::spawn_sh_writebehind(q.clone(), stop.clone(), || {});
+        let index = rbitcoin_query::spawn_index_writebehind(q.clone(), stop.clone(), || {}, || {});
+        let rebuild = rbitcoin_query::spawn_sh_rebuild_supervisor(q.clone(), stop.clone());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let t0 = std::time::Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        q.wake_for_stop();
+        sh.join().unwrap();
+        index.join().unwrap();
+        rebuild.join().unwrap();
+        waited += t0.elapsed();
+    }
+    assert!(
+        waited < std::time::Duration::from_millis(700),
+        "8 stops took {waited:?}"
+    );
+    // A degraded index does not start a rebuild pass once the node stops.
+    q.mark_sh_degraded("test fault");
+    let stop = AtomicBool::new(true);
+    assert!(!q.wait_sh_degraded(std::time::Duration::ZERO, &stop));
+}

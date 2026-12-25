@@ -818,7 +818,7 @@ pub const REDIAL_INTERVAL: Duration = Duration::from_secs(2);
 /// tick stays at the old debug cadence. The node binary passes
 /// [`REDIAL_INTERVAL`].
 #[doc(hidden)]
-pub const REDIAL_INTERVAL_TEST: Duration = Duration::from_millis(250);
+pub const REDIAL_INTERVAL_TEST: Duration = Duration::from_millis(100);
 
 /// Bound on the TCP / SOCKS / SAM connect of an outbound dial, the same 8 s
 /// as the IBD and tip-follow dials ([`crate::socks::Dialer::connect_timeout`]

@@ -542,15 +542,31 @@ impl HashHead {
         self.get_all_prefix(&key)
     }
 
+    fn read_chunk(&self, chunk_idx: u64, slots: u64) -> Result<CachedChunk, StoreError> {
+        let base_slot = chunk_idx * SLOTS_PER_CHUNK;
+        let n = (slots - base_slot).min(SLOTS_PER_CHUNK) as usize;
+        let mut data = vec![0u8; n * SLOT_SIZE];
+        self.file
+            .read_at(Self::slot_file_off(base_slot), &mut data)?;
+        Ok(CachedChunk {
+            base_slot,
+            data,
+            dirty: false,
+        })
+    }
+
     #[doc(hidden)]
     pub fn get_all_prefix(&self, key: &HeadKey) -> Result<Vec<Fk>, StoreError> {
         let slots = self.state.lock().unwrap().slots;
         // Chunk-coalesced probe (same 128-slot windows as insert) — one pread per
         // chunk under FdOnly, not one pread per open-address hop.
-        let mut cache = SlotPageCache::new(self, slots);
         let mut slot = Self::hash_slot(key, slots);
+        let mut chunk = self.read_chunk(slot / SLOTS_PER_CHUNK, slots)?;
         for _ in 0..slots {
-            let (k, packed) = cache.read_slot(slot)?;
+            if slot / SLOTS_PER_CHUNK != chunk.base_slot / SLOTS_PER_CHUNK {
+                chunk = self.read_chunk(slot / SLOTS_PER_CHUNK, slots)?;
+            }
+            let (k, packed) = chunk.slot(slot);
             if is_empty_slot(&k, packed) {
                 return Ok(Vec::new());
             }
@@ -959,6 +975,14 @@ pub struct CachedChunk {
     pub dirty: bool,
 }
 
+impl CachedChunk {
+    fn slot(&self, slot: u64) -> (HeadKey, u64) {
+        let rel = ((slot - self.base_slot) as usize) * SLOT_SIZE;
+        let rec = slot_at(&self.data, rel);
+        (bytes!(rec, 0, 16), le_u64!(rec, 16))
+    }
+}
+
 impl<'a> SlotPageCache<'a> {
     #[doc(hidden)]
     pub fn new(head: &'a HashHead, slots: u64) -> Self {
@@ -1035,12 +1059,7 @@ impl<'a> SlotPageCache<'a> {
 
     #[doc(hidden)]
     pub fn read_slot(&mut self, slot: u64) -> Result<(HeadKey, u64), StoreError> {
-        let chunk = self.ensure_chunk(slot)?;
-        let rel = ((slot - chunk.base_slot) as usize) * SLOT_SIZE;
-        let rec = slot_at(&chunk.data, rel);
-        let k = bytes!(rec, 0, 16);
-        let packed = le_u64!(rec, 16);
-        Ok((k, packed))
+        Ok(self.ensure_chunk(slot)?.slot(slot))
     }
 
     #[doc(hidden)]
@@ -1060,20 +1079,8 @@ impl<'a> SlotPageCache<'a> {
             if self.chunks.len() >= CHUNK_CACHE_MAX {
                 self.flush()?;
             }
-            let base_slot = chunk_idx * SLOTS_PER_CHUNK;
-            let n = ((self.slots - base_slot) as usize).min(SLOTS_PER_CHUNK as usize);
-            let off = HashHead::slot_file_off(base_slot);
-            let len = n * SLOT_SIZE;
-            let mut data = vec![0u8; len];
-            self.head.file.read_at(off, &mut data)?;
-            self.chunks.insert(
-                chunk_idx,
-                CachedChunk {
-                    base_slot,
-                    data,
-                    dirty: false,
-                },
-            );
+            let chunk = self.head.read_chunk(chunk_idx, self.slots)?;
+            self.chunks.insert(chunk_idx, chunk);
         }
         Ok(self.chunks.get_mut(&chunk_idx).unwrap())
     }

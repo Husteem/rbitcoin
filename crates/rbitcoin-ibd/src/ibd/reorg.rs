@@ -188,26 +188,26 @@ pub fn header_hashes_to_best_ancestor_n(
     use bitcoin::hashes::Hash as _;
     let mut rev = Vec::new();
     let mut cur = tip;
+    let mut rec = None;
     for _ in 0..walk_max {
         if hub.is_connected(&cur) {
             break;
         }
         rev.push(cur);
-        let Some((_fk, rec)) = hub
-            .query
-            .get_header_by_hash(&cur.to_byte_array())
-            .map_err(NetError::store)?
-        else {
+        if rec.is_none() {
+            rec = hub
+                .query
+                .get_header_by_hash(&cur.to_byte_array())
+                .map_err(NetError::store)?
+                .map(|(_, rec)| rec);
+        }
+        let Some(prev_fk) = rec.map(|r| r.prev_fk).filter(|fk| !fk.is_null()) else {
             break;
         };
-        let Some(pfk) = rec.prev_fk.get() else {
-            break;
-        };
-        let parent = hub
-            .query
-            .get_header(rbitcoin_primitives::Fk(pfk))
-            .map_err(NetError::store)?;
+        // The parent's row, so the walk does not search the hash index again.
+        let parent = hub.query.get_header(prev_fk).map_err(NetError::store)?;
         cur = BlockHash::from_byte_array(parent.hash);
+        rec = Some(parent);
     }
     rev.reverse();
     Ok(rev)
@@ -237,9 +237,11 @@ pub fn header_work_of(hub: &ChainHub, hash: BlockHash) -> Result<Option<bitcoin:
     else {
         return Ok(None);
     };
-    Ok(Some(
-        Target::from_compact(CompactTarget::from_consensus(rec.bits)).to_work(),
-    ))
+    Ok(Some(work_of_bits(rec.bits)))
+}
+
+fn work_of_bits(bits: u32) -> bitcoin::Work {
+    Target::from_compact(CompactTarget::from_consensus(bits)).to_work()
 }
 
 #[doc(hidden)]
@@ -671,11 +673,21 @@ fn chain_work_through(
     path: &[BlockHash],
 ) -> Result<Option<bitcoin::Work>, NetError> {
     let mut work = hub.work_through_height(lca_h)?;
-    for hash in path {
-        let Some(w) = header_work_of(hub, *hash)? else {
-            return Ok(None);
-        };
-        work = saturating_add_work(work, w);
+    let Some(tip) = path.last() else {
+        return Ok(Some(work));
+    };
+    let Some((_, mut rec)) = hub
+        .query
+        .get_header_by_hash(&tip.to_byte_array())
+        .map_err(NetError::store)?
+    else {
+        return Ok(None);
+    };
+    for below in (0..path.len()).rev() {
+        work = saturating_add_work(work, work_of_bits(rec.bits));
+        if below > 0 {
+            rec = hub.query.get_header(rec.prev_fk).map_err(NetError::store)?;
+        }
     }
     Ok(Some(work))
 }
@@ -854,7 +866,7 @@ pub fn commit_header_rewind(
 ///
 /// Callers hold `shared` (either before entering `apply_header_rewind` or
 /// after taking it in `apply_off_lock_rewind`). `apply_header_rewind` must not
-/// take `rewind_exclusion()` while holding `shared`.
+/// take `hub.header_rewind` while holding `shared`.
 fn finish_prepared_header_rewind(
     st: &mut super::state::IbdWorkState,
     hub: &ChainHub,
@@ -899,16 +911,6 @@ pub fn apply_header_rewind(
     #[cfg(all(debug_assertions, feature = "testutil"))]
     fire(&AFTER_PREPARE);
     finish_prepared_header_rewind(st, hub, path, &prep, false)
-}
-
-/// Off-lock rewinds take this, then `shared`. Reject and explore still
-/// disconnect through `maybe_rewind_to_best_work` → `apply_header_rewind`
-/// while the caller holds `shared`, so that path does not take this gate.
-/// One gate for the off-lock rewind. A fresh mutex each call would not exclude.
-#[doc(hidden)]
-pub fn rewind_exclusion() -> &'static Mutex<()> {
-    static GATE: Mutex<()> = Mutex::new(());
-    &GATE
 }
 
 fn tip_pair(hub: &ChainHub) -> (Option<u32>, Option<BlockHash>) {
@@ -991,7 +993,8 @@ pub fn apply_off_lock_rewind(
     if cands.is_empty() {
         return Ok(false);
     }
-    let _gate = rewind_exclusion()
+    let _gate = hub
+        .header_rewind
         .lock()
         .unwrap_or_else(|err| err.into_inner());
     let (origin, proven) = {

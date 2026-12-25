@@ -6069,6 +6069,80 @@ fn bip94_and_bip54_lookahead_reject_period_edge_time_faults() {
     ));
 }
 
+/// A stored chain left the limit at a retarget the batch's own chain did not
+/// have. The walk back from the batch's headers reads its own difficulty, and
+/// reads each stored header once per batch.
+#[test]
+fn a_competing_easy_batch_is_judged_by_its_own_difficulty() {
+    let (_dir, query) = rbitcoin_query::testutil::tiny_query_labeled("header-walk-own-diff");
+    let mut params = rbitcoin_consensus::ChainParams::regtest();
+    params.apply_regtest_retarget(4, 10).unwrap();
+    params.btc.allow_min_difficulty_blocks = true;
+    let ceiling = params.regtest_retarget.unwrap().ceiling;
+    let limit = ceiling.to_compact_lossy();
+    let mut hub = ChainHub::new(query, params, rbitcoin_consensus::Milestone::NONE);
+    hub.ensure_genesis().unwrap();
+    // The walk back stops at the limit, so a retarget must be able to reach
+    // it. Genesis is easier than that.
+    hub.params.pow_limit = ceiling;
+    let gen = hub.tip_header().unwrap();
+    hub.clock.set_mock(i64::from(gen.time) + 1_000_000);
+    let chain = |step: u32, retargeted: CompactTarget, salt: u8| -> Vec<Header> {
+        let mut out: Vec<Header> = Vec::new();
+        for height in 1..=22u32 {
+            let parent = *out.last().unwrap_or(&gen);
+            let mut hdr = parent;
+            hdr.version = bitcoin::block::Version::from_consensus(4);
+            hdr.prev_blockhash = parent.block_hash();
+            hdr.time += step;
+            hdr.merkle_root = TxMerkleNode::from_byte_array([salt; 32]);
+            hdr.bits = if height < 20 { limit } else { retargeted };
+            rbitcoin_consensus::grind_regtest_pow(&mut hdr);
+            out.push(hdr);
+        }
+        out
+    };
+    // Height 20 retargets on the 9 steps from height 10: 18 s of a 40 s period
+    // for the stored chain, 54 s for the competing one.
+    let harder = CompactTarget::from_next_work_required(limit, 9 * 2, &hub.params.btc);
+    assert_ne!(harder, limit);
+    let stored = chain(2, harder, 1);
+    let easy = chain(6, limit, 2);
+    hub.ensure_headers_batch(&stored).unwrap();
+    let (s0, _rx0) = slot(0);
+    let mut st = IbdWorkState::new(vec![s0], hub.tip_hash(), Some(0));
+    for (hdr, height) in stored.iter().zip(1u32..) {
+        st.record_height(hdr.block_hash(), height);
+    }
+    assert!(batch_context_ok(&st, &hub, &stored, &DiffSnap::default()));
+    assert!(
+        batch_context_ok(&st, &hub, &easy, &DiffSnap::default()),
+        "height 22 walks back to its own chain's height 20"
+    );
+    // Height 21 is at the limit after a gap. Height 22 has no gap, so it walks
+    // back past 21 to the retarget at 20.
+    let mut too_easy = stored;
+    too_easy[20].time += 100;
+    too_easy[20].bits = limit;
+    rbitcoin_consensus::grind_regtest_pow(&mut too_easy[20]);
+    too_easy[21].prev_blockhash = too_easy[20].block_hash();
+    too_easy[21].time = too_easy[20].time + 2;
+    too_easy[21].bits = limit;
+    rbitcoin_consensus::grind_regtest_pow(&mut too_easy[21]);
+    assert!(batch_context_ok(
+        &st,
+        &hub,
+        &too_easy[..21],
+        &DiffSnap::default()
+    ));
+    assert!(!batch_context_ok(
+        &st,
+        &hub,
+        &too_easy,
+        &DiffSnap::default()
+    ));
+}
+
 fn floor_milestone(height: u32) -> rbitcoin_consensus::Milestone {
     rbitcoin_consensus::Milestone {
         height,

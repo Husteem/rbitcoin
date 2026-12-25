@@ -364,6 +364,8 @@ budgets below.
 
 **Agent VM (2026-10-03, warm test profile, tmpfs runner):** `cargo test --workspace` was **199.3 s** on `1d2f8896` and **117.2 s** / **118.5 s** after this cut, rebased onto current master. `end_of_ibd` went from **83.8 s** to **~23 s** (the work-fork journey was two 30 s stall waits, then **~5 s**). `cross_surface` went from **19.3 s** to **~9.5 s**. `integration_multinode` stayed **~32 s**.
 
+**CI `test` job, same CPU model (2026-12-25, coverage on):** the suites ran in **158 s** on master `68a5abf74` and **117 s** with the header walk, stop wakes and shorter fixed waits (Xeon 6975P-C, one run each). Two things that looked faster and were not: `opt-level = 1` on the store-path crates and `rbitcoin-net` saved 25 s of tests and added 112 s of build, and several single-threaded processes per test binary ran `rbitcoin-ibd` faster and `rbitcoin-net` slower.
+
 | Package / binary (warm, order-of-magnitude) | Budget | Notes |
 |---------------------------------------------|-------:|-------|
 | `rbitcoin-store --test suite` | **&lt;45 s** | Catalog-run fixtures stay tens of tiny files, not thousands. The suite links the normal rlib. |

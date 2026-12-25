@@ -831,7 +831,7 @@ pub fn io_loop(
             None => next_needed(query),
         };
         let (Some(start), Some(target)) = (start, target) else {
-            query.wait_index_release(Duration::from_millis(200));
+            query.wait_index_release(Duration::from_millis(200), stop);
             continue;
         };
         if start > target {
@@ -842,7 +842,7 @@ pub fn io_loop(
                     p.started.elapsed().as_secs_f64()
                 );
             }
-            query.wait_index_release(Duration::from_millis(200));
+            query.wait_index_release(Duration::from_millis(200), stop);
             continue;
         }
         let now = Instant::now();

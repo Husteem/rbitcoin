@@ -3650,7 +3650,7 @@ fn template_hold_drop_and_api_settle_wait_bounds() {
     #[cfg(debug_assertions)]
     {
         let (_dir3, mp) = tiny_hub();
-        let bound = Duration::from_millis(300);
+        let bound = Duration::from_millis(100);
         // The first read cannot reach its bound before the hold moves: the
         // bound stays long until the next hold is out, then drops to `bound`
         // for the read already waiting.
@@ -3747,7 +3747,7 @@ fn template_hold_drop_and_api_settle_wait_bounds() {
 #[test]
 fn a_give_up_wakes_reads_already_parked_on_the_hold() {
     let (_dir, mp) = tiny_hub();
-    mp.set_settle_wait_max(Duration::from_secs(2));
+    mp.set_settle_wait_max(Duration::from_millis(1200));
     let hold = mp.template_hold();
     let first = {
         let mp = Arc::clone(&mp);
@@ -3758,11 +3758,11 @@ fn a_give_up_wakes_reads_already_parked_on_the_hold() {
         assert!(!first.is_finished() && start.elapsed() < Duration::from_secs(2));
         std::thread::sleep(Duration::from_millis(5));
     }
-    std::thread::sleep(Duration::from_secs(1));
+    std::thread::sleep(Duration::from_millis(500));
     let t0 = Instant::now();
     assert_eq!(pool_settle(Some(&mp)) % 2, 1);
     assert!(
-        t0.elapsed() < Duration::from_millis(1600),
+        t0.elapsed() < Duration::from_millis(1000),
         "a parked read waited out its own bound after another read gave up: {:?}",
         t0.elapsed()
     );
@@ -11226,7 +11226,8 @@ fn announcer_update_waiting_on_write_lock_leaves_parent_tracker_free() {
     let finisher = std::thread::spawn(move || {
         block_on(fin.finish_parked_orphan_announcers(wtxid, vec![5], None))
     });
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // Nothing marks the finisher's wait for the write lock, so give it time.
+    let deadline = Instant::now() + Duration::from_millis(200);
     while Instant::now() < deadline && mp.parent_req.try_lock().is_ok() {
         std::thread::yield_now();
     }

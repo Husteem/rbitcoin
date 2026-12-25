@@ -1222,6 +1222,18 @@ impl Query {
         self.bf_wb.notify();
     }
 
+    /// Wake the write-behind threads and the rebuild supervisor to see a stop
+    /// flag the caller has set.
+    pub fn wake_for_stop(&self) {
+        // Each lock pairs with the waiter's check of its flag: a stop set
+        // before this cannot fall between that check and the park.
+        drop(self.sh.pending.lock().unwrap_or_else(|e| e.into_inner()));
+        self.sh.pending_cv.notify_all();
+        drop(self.bf_wb.wake.lock().unwrap_or_else(|e| e.into_inner()));
+        self.bf_wb.wake_cv.notify_all();
+        self.wake_sh_supervisor();
+    }
+
     /// Last height durable apply is allowed to run (`None` until first release).
     pub fn index_released_through_height(&self) -> Option<u32> {
         let v = self.index_released_through.load(Ordering::Acquire);
@@ -2176,6 +2188,9 @@ pub fn spawn_sh_writebehind(
                         break job;
                     }
                     let g = query.sh.pending.lock().unwrap();
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
                     let (g2, wait) = query
                         .sh
                         .pending_cv

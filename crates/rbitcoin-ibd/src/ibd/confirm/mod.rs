@@ -2302,6 +2302,7 @@ pub fn drain_script_ok_write_queue(
                 let _ = reply.send(query.restore_seqsigwit_height(&params, height, epoch, &block));
                 continue;
             }
+            Ok(rbitcoin_query::ConfirmWriteMsg::Wake) => {}
             Ok(rbitcoin_query::ConfirmWriteMsg::ClearArchived { hash, reply }) => {
                 return (batch, parts, None, Some(ArchivedBodyClear { hash, reply }));
             }
@@ -2640,7 +2641,8 @@ pub fn spawn_confirm_engine(
                         }
                         // Query keeps a sender so clear can arrive. That sender
                         // also keeps `recv` from seeing disconnect at shutdown.
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        Ok(rbitcoin_query::ConfirmWriteMsg::Wake)
+                        | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             if feed_wb.stopped() || hub_wb.query.confirm_cancelled() {
                                 break;
                             }

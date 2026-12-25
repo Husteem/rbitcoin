@@ -3098,7 +3098,7 @@ fn confirm_engine_spends_the_byte_lead_once() {
     let tip = tip_within(
         &hub,
         |t| t.is_some_and(|h| h >= 2),
-        std::time::Duration::from_secs(2),
+        std::time::Duration::from_millis(500),
     );
     stop_confirm_engine(&feed, engine);
     assert_eq!(

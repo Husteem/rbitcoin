@@ -54,36 +54,24 @@ pub fn output_in_txout_set(
 /// MuHash3072 of a set of byte strings. Order does not matter.
 ///
 /// Modulus `2**3072 - 1103717`. Each element is SHA256, then six ChaCha20
-/// blocks keyed by that digest (nonce 0, counters 0..5). Finalize is
-/// `(numerator * inv(denominator))` as 384 little-endian bytes, then SHA256.
+/// blocks keyed by that digest (nonce 0, counters 0..5). The digest is the
+/// SHA256 of the product as 384 little-endian bytes. Core also divides by the
+/// product of removed elements. The scan only inserts, so there is none here.
 #[derive(Clone)]
-pub struct MuHash3072 {
-    num: Num,
-    den: Num,
-}
+pub struct MuHash3072(Num);
 
 impl MuHash3072 {
     pub fn new() -> Self {
-        Self {
-            num: Num::one(),
-            den: Num::one(),
-        }
+        Self(Num::one())
     }
 
     pub fn insert(&mut self, data: &[u8]) {
         let sha = sha256::Hash::hash(data).to_byte_array();
-        self.num = mul_mod(&self.num, &to_num3072(&sha));
-    }
-
-    pub fn remove(&mut self, data: &[u8]) {
-        let sha = sha256::Hash::hash(data).to_byte_array();
-        self.den = mul_mod(&self.den, &to_num3072(&sha));
+        self.0 = mul_mod(&self.0, &to_num3072(&sha));
     }
 
     pub fn digest(&self) -> [u8; 32] {
-        let inv = pow_mod(&self.den, &p_minus_2());
-        let val = mul_mod(&self.num, &inv);
-        sha256::Hash::hash(&val.to_le_bytes()).to_byte_array()
+        sha256::Hash::hash(&self.0.to_le_bytes()).to_byte_array()
     }
 }
 
@@ -211,35 +199,6 @@ fn mul_mod(a: &Num, b: &Num) -> Num {
     }
     canonicalize(&mut lo);
     Num(lo)
-}
-
-fn p_minus_2() -> Num {
-    let mut n = [u64::MAX; LIMBS];
-    n[0] = u64::MAX - (MOD_SUB + 1);
-    Num(n)
-}
-
-fn pow_mod(base: &Num, exp: &Num) -> Num {
-    let mut result = Num::one();
-    let mut started = false;
-    for limb_i in (0..LIMBS).rev() {
-        for bit in (0..64).rev() {
-            let on = ((exp.0[limb_i] >> bit) & 1) == 1;
-            if !started {
-                if !on {
-                    continue;
-                }
-                started = true;
-                result = base.clone();
-                continue;
-            }
-            result = mul_mod(&result, &result);
-            if on {
-                result = mul_mod(&result, base);
-            }
-        }
-    }
-    result
 }
 
 fn chacha20_block(key: &[u8; 32], nonce: &[u8; 12], counter: u32) -> [u8; 64] {
@@ -706,10 +665,7 @@ impl HashFold {
             .map_err(|_| StoreError::Corrupt("muhash worker"))?
             .map_err(|_| StoreError::Corrupt("muhash worker"))?;
         self.pending -= 1;
-        // Workers only insert, so a part's denominator is one. Fold the
-        // numerator alone; multiplying the denominator would be a
-        // 3072-bit multiply by one per batch.
-        self.folded.num = mul_mod(&self.folded.num, &part.hash.num);
+        self.folded.0 = mul_mod(&self.folded.0, &part.hash.0);
         Ok(())
     }
 

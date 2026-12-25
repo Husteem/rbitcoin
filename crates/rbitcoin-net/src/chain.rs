@@ -1269,6 +1269,10 @@ pub struct ChainHub {
     /// Txids and wtxids of one tip body. Announced `getdata` builds this
     /// once per tip.
     tip_wtx: std::sync::Mutex<Option<std::sync::Arc<TipWtxIndex>>>,
+    /// Held by an off-lock header rewind of this chain from its select
+    /// through its commit. Take it before the IBD work state. A reject or
+    /// explore rewind already holds that state and does not take this.
+    pub header_rewind: std::sync::Mutex<()>,
     #[cfg(debug_assertions)]
     pub block_at_height_calls: AtomicU64,
     /// Side branches assembled from the hold or the archive.
@@ -1497,6 +1501,7 @@ impl ChainHub {
             })),
             header_inv_challenge: AtomicBool::new(false),
             tip_wtx: std::sync::Mutex::new(None),
+            header_rewind: std::sync::Mutex::new(()),
             #[cfg(debug_assertions)]
             block_at_height_calls: AtomicU64::new(0),
             #[cfg(debug_assertions)]
