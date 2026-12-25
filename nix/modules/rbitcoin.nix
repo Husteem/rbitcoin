@@ -1008,7 +1008,11 @@ in
     inhibitSuspend = mkOption {
       type = types.bool;
       default = false;
-      description = "Pass `--inhibit-suspend` so logind does not suspend while the node runs.";
+      description = ''
+        Pass `--inhibit-suspend` so logind does not suspend while the node runs.
+        A service has no login session, so this also enables polkit with a rule
+        that lets the service user hold block-mode sleep and idle inhibitors.
+      '';
     };
 
     environment = mkOption {
@@ -1930,6 +1934,19 @@ in
       };
     };
 
+    security.polkit = mkIf cfg.inhibitSuspend {
+      enable = true;
+      extraConfig = ''
+        polkit.addRule(function(action, subject) {
+          if (subject.user == "${cfg.user}" &&
+              (action.id == "org.freedesktop.login1.inhibit-block-sleep" ||
+               action.id == "org.freedesktop.login1.inhibit-block-idle")) {
+            return polkit.Result.YES;
+          }
+        });
+      '';
+    };
+
     systemd.services.rbitcoin = {
       description = "rbitcoin full node";
       documentation = [ "https://github.com/rbitcoin-org/rbitcoin/blob/master/OPERATOR.md" ];
@@ -1949,11 +1966,16 @@ in
       environment = cfg.environment;
 
       serviceConfig = {
-        # systemd expands % specifiers and $VAR in ExecStart before it splits
-        # words, quotes included. %% and $$ are literal, so the node still sees
-        # %s in alert-notify and a $ in a shell command.
+        # systemd expands % specifiers and $VAR in ExecStart, and reads
+        # backslash escapes, single quotes included. %%, $$ and \\ are literal,
+        # and a unit line cannot hold a newline, so \n stands for one.
         ExecStart = concatStringsSep " " (
-          map (arg: escapeShellArg (lib.replaceStrings [ "%" "$" ] [ "%%" "$$" ] arg)) command
+          map (
+            arg:
+            escapeShellArg (
+              lib.replaceStrings [ "\\" "\n" "%" "$" ] [ "\\\\" "\\n" "%%" "$$" ] arg
+            )
+          ) command
         );
         User = cfg.user;
         Group = cfg.group;

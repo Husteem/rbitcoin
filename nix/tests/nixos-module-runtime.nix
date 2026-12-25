@@ -9,6 +9,8 @@ let
     trap 'touch /var/lib/rbitcoin-test/stopped; exit 0' TERM
     # stands in for binding --rpc-socket under ProtectSystem=strict
     touch /run/rbitcoin/rpc.sock
+    # what --inhibit-suspend runs
+    ${pkgs.systemd}/bin/systemd-inhibit --what=sleep:idle --who=rbitcoin-node --why=test --mode=block ${pkgs.coreutils}/bin/sleep infinity &
     touch /var/lib/rbitcoin-test/started
     while true; do
       sleep 1
@@ -43,6 +45,8 @@ pkgs.testers.runNixOSTest {
         health.enable = true;
         metrics = true;
         datadirHdd = true;
+        inhibitSuspend = true;
+        alertNotify = "printf 'a\\nb' %s $HOME";
         extraArgs = [
           "--max-outbound"
           "4"
@@ -94,6 +98,8 @@ pkgs.testers.runNixOSTest {
     machine.succeed("grep -Fx -- '--rpc-socket' /var/lib/rbitcoin-test/args")
     machine.succeed("grep -Fx -- '/run/rbitcoin/rpc.sock' /var/lib/rbitcoin-test/args")
     machine.succeed("test -e /run/rbitcoin/rpc.sock")
+    machine.succeed("grep -Fx -- \"printf 'a\\\\nb' %s \\$HOME\" /var/lib/rbitcoin-test/args")
+    machine.wait_until_succeeds("systemd-inhibit --list | grep -F rbitcoin-node | grep -F block")
     machine.succeed("test \"$(stat -c '%a %U %G' /run/rbitcoin)\" = '750 rbitcoin rbitcoin'")
     machine.succeed("systemctl show -p After rbitcoin.service | grep -F tor.service")
     machine.succeed("systemctl show -p After rbitcoin.service | grep -F i2pd.service")

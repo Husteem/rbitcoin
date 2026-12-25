@@ -550,6 +550,13 @@ let
           type = lib.types.listOf lib.types.attrs;
           default = [ ];
         };
+        security.polkit = {
+          enable = lib.mkEnableOption "polkit";
+          extraConfig = lib.mkOption {
+            type = lib.types.lines;
+            default = "";
+          };
+        };
         environment.systemPackages = lib.mkOption {
           type = lib.types.listOf lib.types.package;
           default = [ ];
@@ -855,7 +862,22 @@ assert builtins.match ".*--startup-notify /run/rbitcoin/ready.*" execStart != nu
 assert builtins.match ".*--alert-notify 'logger %%s'.*" (execOf { alertNotify = "logger %s"; }) != null;
 assert builtins.match ".*--startup-notify 'touch %%s'.*" (execOf { startupNotify = "touch %s"; }) != null;
 assert builtins.match ".*'echo %%s'.*" (execOf { extraArgs = [ "echo %s" ]; }) != null;
+# systemd reads backslash escapes inside single quotes too.
+assert nixpkgs.lib.hasInfix "--alert-notify 'printf \"a\\\\nb\"\\nx'" (execOf {
+  alertNotify = "printf \"a\\nb\"\nx";
+});
 assert builtins.match ".*--inhibit-suspend.*" execStart != null;
+# logind asks polkit, and a service user has no session to authenticate in.
+assert system.config.security.polkit.enable;
+assert nixpkgs.lib.all (id: nixpkgs.lib.hasInfix id system.config.security.polkit.extraConfig) [
+  "subject.user == \"rbitcoin\""
+  "org.freedesktop.login1.inhibit-block-sleep"
+  "org.freedesktop.login1.inhibit-block-idle"
+];
+assert
+  !(nixpkgs.lib.hasInfix "inhibit-block-sleep"
+    (moduleOnly { inhibitSuspend = false; }).config.security.polkit.extraConfig
+  );
 assert builtins.match ".*--proxy 127.0.0.1:9050.*" execStart != null;
 assert builtins.match ".*--onion 127.0.0.1:9050.*" execStart != null;
 assert builtins.match ".*--only-net onion.*" execStart != null;

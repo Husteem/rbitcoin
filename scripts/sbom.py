@@ -87,6 +87,14 @@ def to_cyclonedx(pkgs: list[dict], root_name: str, root_ver: str) -> dict:
     }
 
 
+def node_version(pkgs: list[dict]) -> str:
+    """The lock's version of the shipped binary, which a release cut sets."""
+    for p in pkgs:
+        if p.get("name") == "rbitcoin-node" and p.get("version"):
+            return p["version"]
+    raise SystemExit("sbom: rbitcoin-node is not in the lock file")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
@@ -99,7 +107,7 @@ def main() -> int:
     args = ap.parse_args()
     text = args.lock.read_text(encoding="utf-8")
     pkgs = parse_lock(text)
-    bom = to_cyclonedx(pkgs, "rbitcoin", "0.1.0")
+    bom = to_cyclonedx(pkgs, "rbitcoin", node_version(pkgs))
     blob = json.dumps(bom, indent=2, sort_keys=False) + "\n"
     if args.out:
         args.out.write_text(blob, encoding="utf-8")
