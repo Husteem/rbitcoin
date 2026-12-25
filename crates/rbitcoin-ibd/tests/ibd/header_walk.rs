@@ -6119,9 +6119,22 @@ fn a_competing_easy_batch_is_judged_by_its_own_difficulty() {
         batch_context_ok(&st, &hub, &easy, &DiffSnap::default()),
         "height 22 walks back to its own chain's height 20"
     );
+    // Height 21 is at the limit after a gap. Height 22 has no gap, so it walks
+    // back past 21 to the retarget at 20.
     let mut too_easy = stored;
+    too_easy[20].time += 100;
+    too_easy[20].bits = limit;
+    rbitcoin_consensus::grind_regtest_pow(&mut too_easy[20]);
+    too_easy[21].prev_blockhash = too_easy[20].block_hash();
+    too_easy[21].time = too_easy[20].time + 2;
     too_easy[21].bits = limit;
     rbitcoin_consensus::grind_regtest_pow(&mut too_easy[21]);
+    assert!(batch_context_ok(
+        &st,
+        &hub,
+        &too_easy[..21],
+        &DiffSnap::default()
+    ));
     assert!(!batch_context_ok(
         &st,
         &hub,

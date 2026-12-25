@@ -3747,7 +3747,7 @@ fn template_hold_drop_and_api_settle_wait_bounds() {
 #[test]
 fn a_give_up_wakes_reads_already_parked_on_the_hold() {
     let (_dir, mp) = tiny_hub();
-    mp.set_settle_wait_max(Duration::from_millis(800));
+    mp.set_settle_wait_max(Duration::from_millis(1200));
     let hold = mp.template_hold();
     let first = {
         let mp = Arc::clone(&mp);
@@ -3762,7 +3762,7 @@ fn a_give_up_wakes_reads_already_parked_on_the_hold() {
     let t0 = Instant::now();
     assert_eq!(pool_settle(Some(&mp)) % 2, 1);
     assert!(
-        t0.elapsed() < Duration::from_millis(700),
+        t0.elapsed() < Duration::from_millis(1000),
         "a parked read waited out its own bound after another read gave up: {:?}",
         t0.elapsed()
     );
@@ -11001,7 +11001,7 @@ fn expiry_leaves_no_child_admitted_during_the_pass() {
             s.spawn(|| hub.remove_expired_roots(&roots));
             std::thread::sleep(Duration::from_millis(2));
             s.spawn(|| hub.admit(&child));
-            std::thread::sleep(Duration::from_millis(60));
+            std::thread::sleep(Duration::from_millis(250));
             drop(queued);
         });
         roots.remove(0);

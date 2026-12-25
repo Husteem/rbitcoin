@@ -3194,7 +3194,7 @@ async fn node_listen_and_exit() {
     cfg.milestone_height = 100;
     cfg.shindex = true;
     cfg.listen.electrum = Some(electrum_addr);
-    cfg.electrum_idle_timeout = Duration::from_millis(750);
+    cfg.electrum_idle_timeout = Duration::from_secs(1);
     cfg.listen.esplora = Some(rbitcoin_esplora::EsploraListen::Tcp(esplora_addr));
     cfg.rpc.listen = Some(rpc_addr);
     cfg.listen.health = Some(health_addr);

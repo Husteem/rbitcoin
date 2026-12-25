@@ -1275,4 +1275,8 @@ fn stop_wakes_parked_workers() {
         waited < std::time::Duration::from_millis(700),
         "8 stops took {waited:?}"
     );
+    // A degraded index does not start a rebuild pass once the node stops.
+    q.mark_sh_degraded("test fault");
+    let stop = AtomicBool::new(true);
+    assert!(!q.wait_sh_degraded(std::time::Duration::ZERO, &stop));
 }

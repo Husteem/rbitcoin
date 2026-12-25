@@ -490,14 +490,14 @@ impl Query {
             .wake
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if self.sh_degraded() {
-            return true;
-        }
         if stop.load(Ordering::Relaxed) {
             return false;
         }
+        if self.sh_degraded() {
+            return true;
+        }
         let _ = self.sh_degraded.cv.wait_timeout(g, timeout);
-        self.sh_degraded()
+        !stop.load(Ordering::Relaxed) && self.sh_degraded()
     }
 
     /// Wait `d` on the degrade condvar, looking at `stop` every
@@ -505,16 +505,22 @@ impl Query {
     /// degrade do not cut the wait short.
     pub fn sh_wait_unless_stopped(&self, d: Duration, stop: &AtomicBool) {
         let end = std::time::Instant::now() + d;
+        // `stop` is read under the lock `wake_sh_supervisor` takes.
+        let mut g = self
+            .sh_degraded
+            .wake
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         while !stop.load(Ordering::Relaxed) {
             let Some(left) = end.checked_duration_since(std::time::Instant::now()) else {
                 return;
             };
-            let g = self
+            g = self
                 .sh_degraded
-                .wake
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let _ = self.sh_degraded.cv.wait_timeout(g, left.min(STOP_POLL));
+                .cv
+                .wait_timeout(g, left.min(STOP_POLL))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
 
