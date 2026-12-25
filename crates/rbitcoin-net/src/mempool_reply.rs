@@ -19,7 +19,7 @@ use crate::codec::TX_INV_BATCH;
 use crate::error::NetError;
 use crate::net_permissions::NetPermissionFlags;
 use crate::peer::PeerFollowState;
-use crate::peers::{LivePeer, PeerConnType};
+use crate::peers::LivePeer;
 use crate::send_queue::PeerOutTx;
 use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::message_blockdata::Inventory;
@@ -42,7 +42,7 @@ pub(crate) fn note_request(follow: &mut PeerFollowState, session: Option<&LivePe
 
 /// Queue the noted reply, up to the send budget. A pool still waiting for
 /// its purge after initial block download can hold confirmed transactions,
-/// so the request waits for that. A block-relay-only session gets no reply.
+/// so the request waits for that.
 pub(crate) async fn queue_reply(
     hub: &ChainHub,
     out_tx: &PeerOutTx,
@@ -58,9 +58,6 @@ pub(crate) async fn queue_reply(
             return Ok(());
         }
         reply.requested = false;
-        if s.conn_type == PeerConnType::BlockRelay {
-            return Ok(());
-        }
         reply.tail = crate::mempool_sync::off_reactor(hub, s, list_pool)
             .await?
             .into_iter();

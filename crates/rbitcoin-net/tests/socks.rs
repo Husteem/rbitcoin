@@ -130,7 +130,7 @@ async fn socks_creds_offer_only_userpass() {
         s.read_exact(&mut port).await.unwrap();
         s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
     });
-    let d = Dialer::socks(proxy, false);
+    let d = Dialer::socks(proxy, true);
     d.connect(target).await.unwrap();
     server.await.unwrap();
 }
@@ -316,26 +316,38 @@ async fn dial_isolated_uses_new_creds_each_call() {
     assert!(!u1.is_empty() && !u2.is_empty());
 }
 
+/// Without `--proxy-randomize` no dial offers a login, as in Core. A proxy
+/// that has none, such as `ssh -D`, refuses a client that offers only one.
 #[tokio::test]
-async fn randomize_off_reuses_stable_userpass_per_dialer() {
+async fn randomize_off_dials_a_proxy_without_login() {
+    use rbitcoin_net::NetAddr;
+
     let (listener, proxy) = rbitcoin_net::testutil::bind_loopback().await;
-    let target = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 3), 8333));
-    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let ip = NetAddr::Ip(SocketAddr::from((Ipv4Addr::new(198, 51, 100, 3), 8333)));
+    let onion = NetAddr::Onion {
+        pk: [0x44; 32],
+        port: 8333,
+    };
     let server = tokio::spawn(async move {
-        for _ in 0..2 {
+        for _ in 0..3 {
             let (mut s, _) = listener.accept().await.unwrap();
-            let creds = serve_userpass_ipv4(&mut s, [198, 51, 100, 3], 8333).await;
-            tx.send(creds).await.unwrap();
+            let mut hello = [0u8; 3];
+            s.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello, [5, 1, 0x00], "NOAUTH is the one method offered");
+            s.write_all(&[5, 0x00]).await.unwrap();
+            let mut hdr = [0u8; 5];
+            s.read_exact(&mut hdr).await.unwrap();
+            // ATYP 1 is 4 address bytes, 3 is a length byte and a name.
+            let rest = if hdr[3] == 1 { 3 } else { hdr[4] as usize } + 2;
+            s.read_exact(&mut vec![0u8; rest]).await.unwrap();
+            s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
         }
     });
     let d = Dialer::socks(proxy, false);
-    d.connect(target).await.unwrap();
-    d.connect(target).await.unwrap();
-    let (u1, p1) = rx.recv().await.unwrap();
-    let (u2, p2) = rx.recv().await.unwrap();
+    d.connect_net(ip).await.unwrap();
+    d.connect_net(onion).await.unwrap();
+    d.connect_domain("seed.example", 8333).await.unwrap();
     server.await.unwrap();
-    assert_eq!(u1, u2, "randomize=0 must keep one SOCKS username");
-    assert_eq!(p1, p2, "randomize=0 must keep one SOCKS password");
 }
 
 async fn splice_one_socks(listener: TcpListener, saw: tokio::sync::oneshot::Sender<SocketAddr>) {
@@ -549,7 +561,6 @@ async fn connect_isolated_net_never_dials_direct() {
         proxy: None,
         onion: None,
         randomize: true,
-        shared_creds: None,
         connect_floor: std::time::Duration::from_secs(30),
     };
     let err = bare

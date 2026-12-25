@@ -8,6 +8,7 @@ use crate::peer::{
     connect_and_handshake_timed, rand_nonce, HandshakePolicy, HANDSHAKE_TIMEOUT,
     PRIVATE_BROADCAST_USER_AGENT,
 };
+use crate::peers::PeerHub;
 use crate::seeds::AddrMan;
 use crate::socks::NetProxies;
 use crate::tx_relay::{IsolatedLap, IsolatedTake, MempoolHub};
@@ -25,26 +26,25 @@ use tokio::task::JoinHandle;
 
 pub const ISOLATED_BROADCAST_PEERS: usize = 2;
 
+/// The book's rows that `proxies` reaches privately: onion, IPv4 and IPv6 only
+/// through `--proxy`, I2P through `--i2p-sam`.
+pub fn isolated_broadcast_rows(am: &AddrMan, proxies: &NetProxies) -> Vec<NetAddr> {
+    let private = |a: &NetAddr| proxies.proxy_for(OnlyNet::of(*a)).is_some();
+    am.order.iter().copied().filter(private).collect()
+}
+
 /// Core `PrivateBroadcast::PickNetwork` then `AddrMan::Select`, once per target:
-/// draw a network uniformly among those with a row left that `proxies` reaches
-/// privately (onion; IPv4/IPv6 only through `--proxy`; I2P through
-/// `--i2p-sam`), then a row uniformly
-/// within it. So one tx's targets say nothing about another's. `draw(n)` is
-/// an index below `n`.
+/// draw a network uniformly among those with a row left in `rows`, then a row
+/// uniformly within it. So one tx's targets say nothing about another's.
+/// `draw(n)` is an index below `n`.
 pub fn isolated_broadcast_targets(
-    am: &AddrMan,
-    proxies: &NetProxies,
+    rows: &[NetAddr],
     max: usize,
     mut draw: impl FnMut(usize) -> usize,
 ) -> Vec<NetAddr> {
     let mut out: Vec<NetAddr> = Vec::with_capacity(max);
     for _ in 0..max {
-        let left = || {
-            am.order
-                .iter()
-                .copied()
-                .filter(|a| proxies.proxy_for(OnlyNet::of(*a)).is_some() && !out.contains(a))
-        };
+        let left = || rows.iter().copied().filter(|a| !out.contains(a));
         let mut nets: Vec<(OnlyNet, usize)> = Vec::new();
         for a in left() {
             let net = OnlyNet::of(a);
@@ -103,7 +103,7 @@ pub async fn send_tx_isolated_bounded(
     limit: Duration,
     sam_reply: Duration,
 ) -> Result<(), NetError> {
-    let (stream, _session) = dial_isolated(proxies, target, sam_reply).await?;
+    let (stream, _session) = dial_isolated(proxies, target, limit, sam_reply).await?;
     let our = stream
         .local_addr()
         .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)));
@@ -130,9 +130,12 @@ pub async fn send_tx_isolated_bounded(
     handed_over.map_err(|_| NetError::Timeout)?
 }
 
+/// A proxy or SAM bridge can accept and never answer. `limit` bounds the SOCKS
+/// dial, unless the dialer's own floor is longer.
 async fn dial_isolated(
     proxies: &NetProxies,
     target: NetAddr,
+    limit: Duration,
     sam_reply: Duration,
 ) -> Result<(TcpStream, Option<I2pSam>), NetError> {
     match (target, proxies.i2p_sam) {
@@ -146,7 +149,13 @@ async fn dial_isolated(
                     .map_err(|_| NetError::Timeout)??;
             Ok((stream, Some(session)))
         }
-        _ => Ok((proxies.dialer.connect_isolated_net(target).await?, None)),
+        _ => {
+            let dial = proxies.dialer.connect_isolated_net(target);
+            let stream = tokio::time::timeout(proxies.dialer.connect_timeout(target, limit), dial)
+                .await
+                .map_err(|_| NetError::Timeout)??;
+            Ok((stream, None))
+        }
     }
 }
 
@@ -194,24 +203,27 @@ async fn next_message(reader: &mut V2Reader, magic: Magic) -> Result<NetworkMess
     Ok(decode_framed_offload(frame).await?.into_payload())
 }
 
-/// Send `tx` one-shot to each target while `in_pool()` holds. It is asked
-/// before every dial: one send can take [`HANDSHAKE_TIMEOUT`], and a tx that
+/// Send `tx` one-shot to each target while `in_pool()` holds. A row that
+/// `peers` bans or discourages is no target. `in_pool` is asked
+/// before every dial: one send can take [`HANDSHAKE_TIMEOUT`] twice, and a tx that
 /// left the mempool meanwhile must not reach the next peer.
 pub async fn isolated_broadcast_known_tx(
     proxies: &NetProxies,
-    net_totals: &NetTotals,
+    peers: &PeerHub,
     addrman: &Mutex<AddrMan>,
     magic: Magic,
     txid: bitcoin::Txid,
     tx: Transaction,
     in_pool: impl Fn() -> bool,
 ) -> IsolatedBroadcast {
-    let targets = {
+    let mut rows = {
         let am = addrman.lock().unwrap_or_else(|e| e.into_inner());
-        isolated_broadcast_targets(&am, proxies, ISOLATED_BROADCAST_PEERS, |n| {
-            (crate::peer::rand_nonce() % n as u64) as usize
-        })
+        isolated_broadcast_rows(&am, proxies)
     };
+    peers.retain_unrefused(&mut rows);
+    let targets = isolated_broadcast_targets(&rows, ISOLATED_BROADCAST_PEERS, |n| {
+        (crate::peer::rand_nonce() % n as u64) as usize
+    });
     if targets.is_empty() {
         rbitcoin_log::warn!(
             "isolated broadcast {txid}: no AddrMan peer reachable through the proxy"
@@ -223,7 +235,7 @@ pub async fn isolated_broadcast_known_tx(
             rbitcoin_log::info!("isolated broadcast {txid}: left the mempool, not sent to {t}");
             return IsolatedBroadcast::Finished;
         }
-        match send_tx_isolated(proxies, net_totals, t, magic, tx.clone()).await {
+        match send_tx_isolated(proxies, peers.net_totals(), t, magic, tx.clone()).await {
             Ok(()) => rbitcoin_log::info!("isolated broadcast {txid} to {t}: sent"),
             // A failed dial is this target's attempt. The next target, or the
             // next queued tx, runs immediately. There is no poll interval.
@@ -237,7 +249,7 @@ pub const ISOLATED_RESEND_SWEEP: Duration = Duration::from_secs(30);
 
 // Backlog warn and its lap counter. Sends wait on the dial, not this counter.
 fn note_isolated_backlog(mp: &MempoolHub, behind: usize, txid: Txid, warned: &mut bool) {
-    // Each send can spend `HANDSHAKE_TIMEOUT` per peer, so a queue this deep
+    // Each send can spend minutes per peer, so a queue this deep
     // waits minutes.
     const BACKLOG_WARN: usize = 32;
     if behind < BACKLOG_WARN {
@@ -254,7 +266,7 @@ fn note_isolated_backlog(mp: &MempoolHub, behind: usize, txid: Txid, warned: &mu
 pub fn spawn_isolated_broadcast_loop(
     mp: Arc<MempoolHub>,
     proxies: NetProxies,
-    net_totals: Arc<NetTotals>,
+    peers: Arc<PeerHub>,
     addrman: Arc<Mutex<AddrMan>>,
     magic: Magic,
     resend_sweep: Duration,
@@ -306,16 +318,9 @@ pub fn spawn_isolated_broadcast_loop(
             // `unindex_txid` drops the local-origin entry on every removal,
             // and this check never waits on the mempool lock.
             let in_pool = || mp.is_local_origin(&txid);
-            let outcome = isolated_broadcast_known_tx(
-                &proxies,
-                &net_totals,
-                &addrman,
-                magic,
-                txid,
-                tx,
-                in_pool,
-            )
-            .await;
+            let outcome =
+                isolated_broadcast_known_tx(&proxies, &peers, &addrman, magic, txid, tx, in_pool)
+                    .await;
             mp.isolated_sent(&txid);
             if outcome == IsolatedBroadcast::NoTargets {
                 mp.note_isolated_lap(IsolatedLap::NoTargets);

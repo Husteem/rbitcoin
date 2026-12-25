@@ -26,12 +26,13 @@ fn ibd_peer_addr_flood_takes_one_token() {
     );
 }
 
-/// An outbound `addr` whitelist exempts an IBD peer as it does a
-/// tip-follow session.
+/// An outbound `addr` whitelist exempts a manual IBD peer as it does a
+/// tip-follow session. A peer the address book chose is limited, as in Core.
 #[test]
 fn ibd_addr_permission_peer_is_not_rate_limited() {
     let mut slot = dummy_slot(1);
     slot.connected_ms = ibd_mono_ms();
+    slot.conn_type = rbitcoin_net::peers::PeerConnType::Manual;
     let ip = slot.addr.ip();
     let mut st = IbdWorkState::new(vec![slot], None, Some(0));
     let peers = rbitcoin_net::peers::PeerHub::new();
@@ -47,12 +48,21 @@ fn ibd_addr_permission_peer_is_not_rate_limited() {
         1_000,
         "an addr-permission peer is never limited"
     );
+
+    let mut automatic = dummy_slot(2);
+    automatic.connected_ms = ibd_mono_ms();
+    automatic.addr = std::net::SocketAddr::new(ip, 18446);
+    automatic.net = rbitcoin_net::NetAddr::from_socket(automatic.addr);
+    st.slots.push(automatic);
+    let granted = take_addr_tokens(&mut st, 2, None, 1_000);
+    assert_eq!(granted, 1, "an `out` grant is for manual peers only");
 }
 
 #[test]
 fn i2p_ibd_addr_bucket_does_not_inherit_the_placeholder_ip_grant() {
     let mut slot = dummy_slot(1);
     slot.connected_ms = ibd_mono_ms();
+    slot.conn_type = rbitcoin_net::peers::PeerConnType::Manual;
     slot.net = rbitcoin_net::NetAddr::I2p {
         dest: [0x11; 32],
         port: 0,

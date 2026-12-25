@@ -2646,12 +2646,14 @@ fn ibd_mutated_body_is_refetched_not_blacklisted() {
     witness[1].input[0].witness = Witness::from_slice(&[[0x01]]);
     rig.plant(&[&honest]);
     rig.start_engine();
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    let mut noban = rbitcoin_net::net_permissions::NetPermTable::default();
-    noban
-        .whitelist
+    let trusting = rbitcoin_net::peers::PeerHub::new();
+    trusting.set_noban(true);
+    // Core gives an `out` grant to manual peers only, so it spares none here.
+    let granting = rbitcoin_net::peers::PeerHub::new();
+    let mut out = rbitcoin_net::net_permissions::NetPermTable::default();
+    out.whitelist
         .push(rbitcoin_net::net_permissions::parse_whitelist("noban,out@127.0.0.1").unwrap());
-    peers.set_net_perms(noban);
+    granting.set_net_perms(out);
 
     // One peer is up per round, so assign asks that peer.
     let up = |st: &mut IbdWorkState, peer: usize| {
@@ -2666,7 +2668,7 @@ fn ibd_mutated_body_is_refetched_not_blacklisted() {
         ("noban repeated tail", 4, true, repeated),
     ] {
         up(&mut rig.st, peer);
-        rig.st.perms = noban.then(|| Arc::clone(&peers));
+        rig.st.perms = Some(Arc::clone(if noban { &trusting } else { &granting }));
         let body = under_header(txdata);
         // Load drops a rejected body before IBD applies the reject, so assign
         // can ask the sender again. A second copy's reject would land in the

@@ -478,6 +478,46 @@ fn connecting_peer_v2_and_version_handshake_timeout_logs() {
             .any(|(_, m)| m.contains("version handshake timeout, disconnecting peer=0")),
         "{logs3:?}"
     );
+
+    // 4. The accept-side deadline names the same phase: a client that sends
+    // no key never got past the v2 handshake.
+    rbitcoin_log::capture_logs(true);
+    let hub4 = PeerHub::new();
+    hub4.set_peer_timeout_secs(1);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let err = rt.block_on(async {
+        let (listener, bind) = rbitcoin_net::testutil::bind_loopback().await;
+        let _silent = tokio::net::TcpStream::connect(bind).await.unwrap();
+        let (stream, from) = listener.accept().await.unwrap();
+        let endpoint = PeerEndpoint {
+            addr: from,
+            net: rbitcoin_net::NetAddr::from_socket(from),
+            addrbind: rbitcoin_net::NetAddr::from_socket(bind),
+        };
+        let magic = bitcoin::p2p::Magic::REGTEST;
+        rbitcoin_net::peer::inbound_connect_and_handshake(
+            stream,
+            magic,
+            endpoint,
+            0,
+            "/rbitcoin:test/",
+            &hub4,
+        )
+        .await
+        .map(|_| ())
+    });
+    let logs4 = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert!(matches!(err, Err(rbitcoin_net::error::NetError::Timeout)));
+    assert!(
+        logs4
+            .iter()
+            .any(|(_, m)| m.contains("v2 handshake timed out, disconnecting peer=0")),
+        "{logs4:?}"
+    );
 }
 
 /// One PeerHub while peers come and go: compact high-bandwidth
@@ -960,7 +1000,27 @@ fn cidr_noban_is_per_peer_and_separate_from_hub_trusted() {
     t1.whitelist
         .push(rbitcoin_net::parse_whitelist("noban,out@127.0.0.1").unwrap());
     hub1.set_net_perms(t1);
-    assert_eq!(hub1.snapshot()[0].permissions, ["noban", "download"]);
+    // Core gives an `out` grant to manual connections only.
+    hub1.register(
+        a,
+        bind,
+        &ver("/rbitcoin:0.1.0/"),
+        false,
+        PeerConnType::Manual,
+    );
+    let granted: Vec<_> = hub1
+        .snapshot()
+        .into_iter()
+        .map(|p| (p.conn_type, p.permissions))
+        .collect();
+    assert_eq!(granted[0], (PeerConnType::OutboundFullRelay, vec![]));
+    assert_eq!(
+        granted[1],
+        (
+            PeerConnType::Manual,
+            vec!["noban".to_string(), "download".to_string()]
+        )
+    );
 
     let hub2 = PeerHub::new();
     let local = hub2.register(

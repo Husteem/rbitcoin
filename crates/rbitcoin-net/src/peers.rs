@@ -305,6 +305,12 @@ pub enum PeerConnType {
 }
 
 impl PeerConnType {
+    /// Core applies `out` grants to manual connections only: the operator
+    /// chose that peer, and the address book chose every other outbound.
+    pub fn takes_net_permissions(self) -> bool {
+        matches!(self, Self::Inbound | Self::Manual)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Inbound => "inbound",
@@ -1662,7 +1668,19 @@ impl LivePeer {
         self.owner.upgrade()
     }
 
+    /// The timeout line for the phase this handshake is still in.
+    pub(crate) fn handshake_timeout_log(&self) -> String {
+        if self.v2_transport_ready() {
+            crate::peer::version_handshake_timeout_log(self.id)
+        } else {
+            crate::v2::v2_handshake_timeout_log(self.id)
+        }
+    }
+
     pub fn net_perm_flags(&self) -> crate::net_permissions::NetPermissionFlags {
+        if !self.conn_type.takes_net_permissions() {
+            return crate::net_permissions::NetPermissionFlags::NONE;
+        }
         let Some(h) = self.owner.upgrade() else {
             return crate::net_permissions::NetPermissionFlags::NONE;
         };
@@ -4118,6 +4136,22 @@ impl PeerHub {
         DiscourageKey::from_net(net).is_some_and(|key| self.key_refused(key))
     }
 
+    /// Drop every net a manual ban or a misbehavior key names. Each list is
+    /// locked once, not once per row.
+    pub fn retain_unrefused(&self, nets: &mut Vec<crate::NetAddr>) {
+        {
+            let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+            let now = self.now_secs();
+            nets.retain(|net| !bans.is_banned_net(*net, now));
+        }
+        self.sweep_discouraged(self.now_secs());
+        let g = self
+            .discouraged_addrs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        nets.retain(|net| !DiscourageKey::from_net(*net).is_some_and(|key| g.contains_key(&key)));
+    }
+
     #[doc(hidden)]
     pub fn key_refused(&self, key: DiscourageKey) -> bool {
         let now = self.now_secs();
@@ -4389,12 +4423,7 @@ impl PeerHub {
             .collect();
         timed_out.sort_unstable_by_key(|p| p.id);
         for p in &timed_out {
-            let line = if p.v2_transport_ready() {
-                crate::peer::version_handshake_timeout_log(p.id)
-            } else {
-                crate::v2::v2_handshake_timeout_log(p.id)
-            };
-            rbitcoin_log::debug!(P2p, "{}", line);
+            rbitcoin_log::debug!(P2p, "{}", p.handshake_timeout_log());
         }
         for p in timed_out {
             let _ = self.disconnect_id(p.id);

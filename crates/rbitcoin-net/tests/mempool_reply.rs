@@ -197,7 +197,7 @@ async fn refuses_a_peer_without_the_permission(hub: &ChainHub) {
     }
     let mut p = Asker::new(hub, Some("mempool,out"), PeerConnType::BlockRelay);
     p.send(hub, NetworkMessage::MemPool).await;
-    assert!(!p.told_to_stop(), "the permission covers this peer");
+    assert!(p.told_to_stop(), "no grant reaches an automatic peer");
     let msgs = p.heartbeat(hub).await;
     assert_eq!(announced(&msgs), Vec::<Wtxid>::new(), "block-relay-only");
 }
