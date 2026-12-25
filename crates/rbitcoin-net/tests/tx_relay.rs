@@ -1284,6 +1284,69 @@ fn unbroadcast_survives_reopen_and_logs_confirm_before_broadcast() {
     assert_eq!(hub2.unbroadcast_count(), 0);
 }
 
+/// A private broadcast outlives a restart. The local tx that no peer has sent
+/// back yet stays hidden from standing peers and is queued again, with or
+/// without a clean shutdown. One that came back, one that left the pool and a
+/// peer's tx are ordinary after the restart.
+#[tokio::test]
+async fn private_broadcast_resumes_after_a_restart() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let (mp, hub) = open_relay_hub(Arc::clone(&q));
+    hub.set_isolated_broadcast(true);
+    let tx = |n: usize| spend_true(cbs[n], 1_000, op_true_script());
+    let (waiting, back, mined, peers) = (tx(1), tx(2), tx(3), tx(4));
+    for local in [&back, &mined, &waiting] {
+        hub.accept_tx_from_async(local.clone(), TxOrigin::Local)
+            .await
+            .expect("local tx");
+        let id = local.compute_txid();
+        assert_eq!(hub.next_isolated().await.0, id);
+        hub.isolated_sent(&id);
+    }
+    hub.accept_tx_from_async(peers.clone(), TxOrigin::Relay(Some(1)))
+        .await
+        .expect("peer tx");
+    let waiting = waiting.compute_txid();
+    let shown = [back.compute_txid(), peers.compute_txid()];
+    hub.note_returned(&shown[0]);
+    let mined = mined.compute_txid();
+    assert_eq!(hub.remove_for_block(&[mined]), 1);
+    hub.flush().expect("flush");
+
+    // The second pass stops without a flush.
+    let mut hub = hub;
+    for pass in ["clean stop", "crash"] {
+        drop(hub);
+        hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+        assert!(!hub.is_local_origin(&mined), "{pass}: gone from the pool");
+        hub.set_isolated_broadcast(true);
+        assert!(hub.skip_standing_inv(&waiting), "{pass}: still private");
+        for id in &shown {
+            assert!(hub.contains(id), "{pass}: reloaded");
+            assert!(!hub.skip_standing_inv(id), "{pass}: public");
+        }
+        let (next, behind) = tokio::time::timeout(Duration::from_secs(10), hub.next_isolated())
+            .await
+            .expect("queued again");
+        assert_eq!((next, behind), (waiting, 0), "{pass}");
+        hub.isolated_sent(&waiting);
+    }
+
+    // The admit itself saves the list: a crash right after the pool reached
+    // the disk keeps the tx private.
+    let late = tx(5);
+    hub.accept_tx_from_async(late.clone(), TxOrigin::Local)
+        .await
+        .expect("late");
+    hub.lock_write().flush().expect("pool only");
+    drop(hub);
+    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+    hub.set_isolated_broadcast(true);
+    assert!(hub.contains(&late.compute_txid()));
+    assert!(hub.skip_standing_inv(&late.compute_txid()));
+}
+
 /// The unbroadcast set is replaced by a synced rename, never truncated in place.
 #[test]
 fn unbroadcast_set_is_published_through_a_synced_rename() {
@@ -1291,13 +1354,13 @@ fn unbroadcast_set_is_published_through_a_synced_rename() {
     let mut set = std::collections::HashSet::new();
     set.insert(Txid::from_byte_array([1u8; 32]));
     rbitcoin_store::file::arm_fsync_dir_trace();
-    persist_unbroadcast_file(&dir, &set);
+    persist_txid_file(&dir, UNBROADCAST_FILE, &set).unwrap();
     let synced = rbitcoin_store::file::take_fsynced_dirs();
     assert!(
         synced.iter().any(|d| d == dir.path()),
         "unbroadcast name not synced: {synced:?}"
     );
-    assert_eq!(load_unbroadcast_file(&dir), set);
+    assert_eq!(load_txid_file(&dir, UNBROADCAST_FILE), set);
 }
 
 /// `importmempool` logs each Core `LoadMempool` outcome: a fresh admit, a
