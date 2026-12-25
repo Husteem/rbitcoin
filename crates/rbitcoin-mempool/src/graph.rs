@@ -267,6 +267,13 @@ pub struct TxGraph {
     pub block_reserved_sigops: u64,
     /// Clusters linearized into the index ([`Self::cluster_index_runs`]).
     index_runs: u64,
+    /// `(parent, child)` where the parent came back from a disconnected block
+    /// to a child already here. Core adds these edges after the whole block,
+    /// so until [`Self::trim_joined`] the cluster cap does not follow them.
+    pub(crate) joins: BTreeSet<(Txid, Txid)>,
+    /// A member of each cluster over the limits. Such a cluster is not
+    /// linearized, so it has no index entry until a trim.
+    pub(crate) over_limit: BTreeSet<Txid>,
 }
 
 impl Default for TxGraph {
@@ -288,6 +295,8 @@ impl Default for TxGraph {
             bytes_per_sigop: DEFAULT_BYTES_PER_SIGOP,
             block_reserved_sigops: COINBASE_SIGOPS_RESERVE,
             index_runs: 0,
+            joins: BTreeSet::new(),
+            over_limit: BTreeSet::new(),
         }
     }
 }
@@ -322,6 +331,7 @@ impl TxGraph {
         self.invalidate_chunk_cache();
         self.worst_chunks.clear();
         self.worst_rep_rate.clear();
+        self.over_limit.clear();
         let mut seen = HashSet::new();
         let ids: Vec<Txid> = self.entries.keys().copied().collect();
         for t in ids {
@@ -341,6 +351,10 @@ impl TxGraph {
             return;
         };
         seen.extend(members.iter().copied());
+        if self.over_cluster_limits(members.len(), total_weight) {
+            self.over_limit.insert(*txid);
+            return;
+        }
         if let Some(c) = self.cluster_from_members(members, total_weight, |t| self.fee_delta(t)) {
             self.index_cluster(c);
         }
@@ -377,6 +391,7 @@ impl TxGraph {
             bytes_per_sigop: self.bytes_per_sigop,
             block_reserved_sigops: self.block_reserved_sigops,
             fee_deltas: self.fee_deltas.clone(),
+            joins: self.joins.clone(),
             ..TxGraph::default()
         }
     }
@@ -461,9 +476,7 @@ impl TxGraph {
 
     #[doc(hidden)]
     pub fn index_cluster_of(&mut self, txid: &Txid) {
-        if let Some(c) = self.ranked_cluster_of(txid) {
-            self.index_cluster(c);
-        }
+        self.index_component(txid, &mut HashSet::new());
     }
 
     /// Put `c`'s worst chunk into the index under its representative.
@@ -827,6 +840,7 @@ impl TxGraph {
             if let Some(pe) = self.entries.get_mut(&txid) {
                 pe.children.insert(child_id);
             }
+            self.joins.insert((txid, child_id));
             self.spends.insert(op, child_id);
         }
     }
@@ -928,6 +942,7 @@ impl TxGraph {
             };
             let worst = self
                 .ranked_cluster_of(&rep)
+                .filter(|c| !self.over_cluster_limits(c.members.len(), c.total_weight))
                 .and_then(|c| c.chunks.into_iter().last());
             let indexed = self
                 .worst_rep_rate
@@ -988,7 +1003,7 @@ impl TxGraph {
                 continue;
             };
             for n in e.parents.iter().chain(e.children.iter()) {
-                if except.contains(n) {
+                if except.contains(n) || self.joined(cur, *n) {
                     continue;
                 }
                 if seen.insert(*n) {
@@ -1032,7 +1047,7 @@ impl TxGraph {
     }
 
     /// Connected component containing `txid` (undirected parent/child).
-    fn component_members(&self, txid: &Txid) -> Option<(BTreeSet<Txid>, u64)> {
+    pub(crate) fn component_members(&self, txid: &Txid) -> Option<(BTreeSet<Txid>, u64)> {
         if !self.entries.contains_key(txid) {
             return None;
         }
@@ -1095,8 +1110,33 @@ impl TxGraph {
     ) -> bool {
         let (members, base_weight) = self.connected_weight(parent_txids);
         let count = members + extra_count;
-        let vsize = base_weight.saturating_add(extra_weight).saturating_add(3) / 4;
-        count > self.cluster_count_limit || vsize > self.cluster_vsize_limit
+        self.over_cluster_limits(count, base_weight.saturating_add(extra_weight))
+    }
+
+    /// Whether a cluster of `count` txs and raw `weight` is over the limits.
+    pub fn over_cluster_limits(&self, count: usize, weight: u64) -> bool {
+        count > self.cluster_count_limit || weight.saturating_add(3) / 4 > self.cluster_vsize_limit
+    }
+
+    fn joined(&self, a: Txid, b: Txid) -> bool {
+        !self.joins.is_empty() && (self.joins.contains(&(a, b)) || self.joins.contains(&(b, a)))
+    }
+
+    /// The cluster `txid` was in before a returning tx joined it to others.
+    pub(crate) fn unjoined_members(&self, txid: &Txid) -> BTreeSet<Txid> {
+        let mut members = BTreeSet::from([*txid]);
+        let mut q = VecDeque::from([*txid]);
+        while let Some(cur) = q.pop_front() {
+            let Some(e) = self.entries.get(&cur) else {
+                continue;
+            };
+            for n in e.parents.iter().chain(e.children.iter()) {
+                if !self.joined(cur, *n) && members.insert(*n) {
+                    q.push_back(*n);
+                }
+            }
+        }
+        members
     }
 
     #[doc(hidden)]
@@ -1442,6 +1482,8 @@ impl TxGraph {
         self.by_wtxid.clear();
         self.worst_chunks.clear();
         self.worst_rep_rate.clear();
+        self.over_limit.clear();
+        self.joins.clear();
         self.spends.clear();
         self.conflicts.clear();
         self.created.clear();

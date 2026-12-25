@@ -5116,6 +5116,74 @@ fn child_of(parent: &Transaction, fee_sat: u64) -> Transaction {
     }
 }
 
+/// A block leaves the chain and its txs meet what the pool built on them.
+/// Core trims each joined cluster once: the best chunks stay, by the
+/// prioritised fee. Here `x` joins three chains of 63, and the first half of
+/// a chain of 80 joins the other half.
+#[test]
+fn a_reorg_trims_the_clusters_returning_txs_join() {
+    let (ctx, _dir, _hub) = mature_ctx();
+    let send = |tx: &Transaction| {
+        let hex = rbitcoin_primitives::hex_encode(serialize(tx));
+        rpc_ok(&ctx, "sendrawtransaction", vec![json!(hex)]);
+    };
+    let chain = |first: Transaction, n: usize, fee: u64| {
+        let mut txs = vec![first];
+        while txs.len() < n {
+            txs.push(child_of(txs.last().unwrap(), fee));
+        }
+        txs
+    };
+    let ids = |txs: &[Transaction]| -> std::collections::BTreeSet<String> {
+        txs.iter().map(|t| t.compute_txid().to_string()).collect()
+    };
+    let third = 16_6666_0000u64;
+    let (_, mut x) = spend_generated_coinbase(&ctx, 1, third, op_true_script());
+    x.output = vec![tx_out(third, op_true_script()); 3];
+    let (_, first) = spend_generated_coinbase(&ctx, 2, 50_0000_0000 - 1_000, op_true_script());
+    let long = chain(first, 80, 1_000);
+    send(&x);
+    long[..40].iter().for_each(&send);
+    let block = gen_one(&ctx)[0].clone();
+    let chains: Vec<_> = (0..3u32)
+        .map(|vout| {
+            let fee = 3_000 - 500 * u64::from(vout);
+            let first = tx_v2(
+                vec![tx_in_max(x.compute_txid(), vout)],
+                vec![tx_out(third - fee, op_true_script())],
+            );
+            chain(first, 63, fee)
+        })
+        .collect();
+    chains.iter().flatten().for_each(&send);
+    long[40..].iter().for_each(&send);
+    // The middle chain pays less than the first until its last tx is lifted.
+    let lifted = chains[1].last().unwrap().compute_txid().to_string();
+    let lift = vec![json!(lifted), json!(0), json!(1_000_000)];
+    rpc_ok(&ctx, "prioritisetransaction", lift);
+
+    let writes = || ctx.mempool.meter_unbroadcast_drops.load(Ordering::Relaxed);
+    let before = writes();
+    rpc_ok(&ctx, "invalidateblock", vec![block]);
+    // Each write syncs the whole set, so 142 dropped txs share one.
+    assert_eq!(writes() - before, 1);
+    let pool: std::collections::BTreeSet<String> =
+        serde_json::from_value(rpc_ok0(&ctx, "getrawmempool")).unwrap();
+    let mut want = ids(&chains[1]);
+    want.insert(x.compute_txid().to_string());
+    want.extend(ids(&long[..64]));
+    assert_eq!(pool.len(), 128, "two clusters at the limit of 64");
+    assert_eq!(pool, want);
+    let cluster = rpc_ok(&ctx, "getmempoolcluster", vec![json!(lifted)]);
+    assert_eq!(cluster["txcount"], 64, "{cluster}");
+    // The trimmed pool still mines, best chunks first, and a new tx fits.
+    let template = rpc_ok(&ctx, "getblocktemplate", vec![json!({"rules": ["segwit"]})]);
+    assert_eq!(template["transactions"].as_array().unwrap().len(), 128);
+    gen_one(&ctx);
+    assert_eq!(rpc_ok0(&ctx, "getrawmempool"), json!([]));
+    send(&long[64]);
+}
+
 #[test]
 fn mempool_under_pressure() {
     let (ctx, _dir, _hub) = mature_ctx();

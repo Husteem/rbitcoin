@@ -144,8 +144,8 @@ Clean smoke:
 | `--net-permission-bind SPEC` | `net_permission_bind=` | empty — repeatable bind grant (`noban@127.0.0.1:8333`). A grant without permission names (`127.0.0.1:8333`) includes `mempool`, as with `--net-permission`. `v1` (not Core) takes plain v1 P2P on that listener for a local wallet indexer: `v1,noban@127.0.0.1:8335`. It needs its own port, not the `--listen`, `--electrum-listen`, or `--esplora-listen` port, because those ports serve other protocols or can receive forwarded Tor traffic. The address must be loopback, RFC 1918, 100.64/10, or `fd00::/8`. Prefer loopback, since v1 is plaintext and another address is reachable from its whole network. With `--listen=0` the v1 bind is the only listener and keeps `--max-inbound`. A v1 grant left without its listener, or with `--max-inbound 0`, fails at start. `--net-permission` refuses `v1` |
 | `--net-permission-relay[=0\|1]` | `net_permission_relay=` | **on** — implicit relay on a bare CIDR grant |
 | `--net-permission-force-relay[=0\|1]` | `net_permission_force_relay=` | **off** — implicit forcerelay on a bare CIDR grant |
-| `--limit-cluster-count N` | `limit_cluster_count=` | unset — hub default |
-| `--limit-cluster-size KVB` | `limit_cluster_size=` | unset — hub default |
+| `--limit-cluster-count N` | `limit_cluster_count=` | unset — hub default. A saved mempool is trimmed to it at start |
+| `--limit-cluster-size KVB` | `limit_cluster_size=` | unset — hub default. A saved mempool is trimmed to it at start |
 | `--peer-timeout SECS` | `peer_timeout=` | unset — net default; `0` is InitError |
 | `--external-ip ENDPOINT` | `external_ip=` | empty — an IP or Tor v3 onion with an optional port. Use `[IPv6]:PORT` to specify an IPv6 port. CLI entries replace config-file entries for the same host in place and append entries for other hosts |
 | `--seed-node HOST` | `seed_node=` | extra seeds (repeatable) |

@@ -8063,6 +8063,59 @@ fn package_cluster_check_counts_a_member_pooled_since_its_test_once() {
     );
 }
 
+/// The operator restarts a saved pool with lower cluster limits. As in Core's
+/// `mempool.dat` load, each tx is taken in mining order if it still fits: a
+/// chain keeps its first txs, and a heavy child that does not fit leaves a
+/// lighter one beside it. A second restart loads what was kept.
+#[test]
+fn a_restart_trims_clusters_over_the_lowered_limits() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let dir = tmp();
+    let spk = op_true_script;
+    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let mut chain = vec![spend_true(cbs[0], 1_000, spk())];
+    while chain.len() < 6 {
+        let prev = chain.last().unwrap();
+        let value = prev.output[0].value.to_sat() - 1_000;
+        chain.push(spend_vout(OutPoint::new(prev.compute_txid(), 0), value));
+    }
+    let half = 25_0000_0000;
+    let mut a = spend_true(cbs[1], 0, spk());
+    a.output = vec![pay_true(half - 100_000), pay_true(half - 100_000)];
+    let a_out = |vout| OutPoint::new(a.compute_txid(), vout);
+    let mut heavy = spend_vout(a_out(0), 1_000);
+    heavy.output = vec![pay_true(1_000); 200];
+    let light = spend_vout(a_out(1), half - 101_000);
+    for tx in chain.iter().chain([&a, &heavy, &light]) {
+        hub.admit(tx).expect("fits the default limits");
+    }
+    hub.flush().unwrap();
+    drop(hub);
+
+    let kept: std::collections::BTreeSet<Txid> = chain[..4]
+        .iter()
+        .chain([&a, &light])
+        .map(Transaction::compute_txid)
+        .collect();
+    let live = |hub: &MempoolHub| {
+        let g = hub.lock_read();
+        g.graph
+            .iter()
+            .map(|(t, _)| *t)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
+    hub.set_cluster_limits(Some(4), Some(1));
+    assert_eq!(live(&hub), kept);
+    let gone = heavy.compute_txid();
+    assert!(!hub.sh_index.lock().unwrap().by_tx.contains_key(&gone));
+    hub.flush().unwrap();
+    drop(hub);
+    let hub = MempoolHub::open(&dir, q).unwrap();
+    assert_eq!(live(&hub), kept);
+}
+
 /// Neighborhood of `tx_has_bip68_time_lock` and `api_script_lane_permits`.
 #[test]
 fn bip68_time_lock_and_api_script_lane_neighborhood() {

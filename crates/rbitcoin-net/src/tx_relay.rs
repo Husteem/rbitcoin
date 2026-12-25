@@ -1768,6 +1768,9 @@ pub struct MempoolHub {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub meter_live_txids_collect: AtomicU64,
+    /// Rewrites of the unbroadcast file for txs that left the pool.
+    #[cfg(debug_assertions)]
+    pub meter_unbroadcast_drops: AtomicU64,
     pub meter_list_live_wtxids: AtomicU64,
     pub meter_expire_full_scans: AtomicU64,
     pub meter_tip_mtp: AtomicU64,
@@ -2613,6 +2616,8 @@ impl MempoolHub {
             meter_list_live_meta: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             meter_live_txids_collect: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            meter_unbroadcast_drops: AtomicU64::new(0),
             meter_list_live_wtxids: AtomicU64::new(0),
             meter_expire_full_scans: AtomicU64::new(0),
             meter_tip_mtp: AtomicU64::new(0),
@@ -2912,15 +2917,31 @@ impl MempoolHub {
 
     #[doc(hidden)]
     pub fn unindex_txid(&self, txid: &Txid) {
-        self.sh_index.lock().unwrap().remove(txid);
-        self.remove_relay_maps(txid);
-        self.local_origin.lock().unwrap().txs.remove(txid);
-        let mut u = self.unbroadcast.lock().unwrap();
-        if u.live.remove(txid) {
-            persist_unbroadcast_file(&self.dir, &u.live);
-            rbitcoin_log::info!("{}", Self::unbroadcast_removed_log(txid));
+        self.unindex_txids(std::slice::from_ref(txid));
+    }
+
+    /// [`Self::unindex_txid`] for txs that left together. The unbroadcast file
+    /// is replaced whole and synced, so they share one write.
+    fn unindex_txids(&self, gone: &[Txid]) {
+        for txid in gone {
+            self.sh_index.lock().unwrap().remove(txid);
+            self.remove_relay_maps(txid);
+            self.local_origin.lock().unwrap().txs.remove(txid);
         }
-        u.early.remove(txid);
+        let mut u = self.unbroadcast.lock().unwrap();
+        let mut dropped = false;
+        for txid in gone {
+            if u.live.remove(txid) {
+                dropped = true;
+                rbitcoin_log::info!("{}", Self::unbroadcast_removed_log(txid));
+            }
+            u.early.remove(txid);
+        }
+        if dropped {
+            persist_unbroadcast_file(&self.dir, &u.live);
+            #[cfg(debug_assertions)]
+            self.meter_unbroadcast_drops.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn relay_now_secs(&self) -> u64 {
@@ -5431,9 +5452,7 @@ impl MempoolHub {
             return;
         }
         self.note_template_update();
-        for tid in gone {
-            self.unindex_txid(tid);
-        }
+        self.unindex_txids(gone);
         self.publish_fee_floor();
     }
 
@@ -7811,6 +7830,8 @@ impl MempoolHub {
                 admitted.push((tx, prevouts));
             }
         }
+        let gone = self.lock_write().trim_joined_clusters();
+        self.unindex_evicted(&gone);
         self.evict_after_reorg();
         self.trim_over_budget();
         admitted.retain(|(tx, _)| self.contains(&tx.compute_txid()));
@@ -8748,7 +8769,12 @@ impl MempoolHub {
 
     /// Cluster count/size overlay (`None` = keep default).
     pub fn set_cluster_limits(&self, count: Option<u32>, size_kvb: Option<u32>) {
-        self.lock_write().set_cluster_limits(count, size_kvb);
+        let gone = self.lock_write().set_cluster_limits(count, size_kvb);
+        if !gone.is_empty() {
+            let n = gone.len();
+            rbitcoin_log::info!("mempool: dropped {n} tx(s) over the cluster limits");
+        }
+        self.unindex_evicted(&gone);
     }
 
     /// True once no live non-trust entry lacks evidence for the current rules.
