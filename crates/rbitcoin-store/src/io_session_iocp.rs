@@ -2,21 +2,27 @@
 //!
 //! Associates file handles with one completion port. `push_*` issues
 //! overlapped ReadFile/WriteFile; `harvest_ready` drains
-//! `GetQueuedCompletionStatus`.
+//! `GetQueuedCompletionStatus`. A file joins one port for its life, and only
+//! when it was opened overlapped. A transfer on any other file runs by
+//! position at the push, and its result is queued.
 
 use crate::error::StoreError;
 use crate::io_handle::IoHandle;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+/// The [`IocpEngine::id`] that last bound a file with each HANDLE value, in
+/// the whole process: every thread has its own engine.
+static BOUND: Mutex<BTreeMap<isize, u64>> = Mutex::new(BTreeMap::new());
 
 pub struct IocpEngine {
     pub port: *mut core::ffi::c_void,
     pub ready: VecDeque<(u64, i32)>,
-    /// HANDLE values for which `CreateIoCompletionPort` has succeeded on this
-    /// port. The value stays after the file is closed. Windows then reuses it
-    /// for a new file, so a hit is not proof the live object is bound.
-    pub associated: HashSet<isize>,
+    /// Unique in the process. Port values are reused after a close.
+    id: u64,
 }
 
 // SAFETY: the port is used only from the machine thread, same as the uring TLS session.
@@ -54,6 +60,44 @@ extern "system" {
     fn GetLastError() -> u32;
 }
 
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQueryInformationFile(
+        file: *mut core::ffi::c_void,
+        status: *mut [usize; 2],
+        info: *mut u32,
+        len: u32,
+        class: u32,
+    ) -> i32;
+}
+
+/// One transfer by position, done on return. The byte count or `-errno`.
+fn transfer_at(handle: IoHandle, offset: u64, ptr: *mut u8, len: usize, write: bool) -> i32 {
+    if write {
+        // SAFETY: `ptr`/`len` is the caller's buffer, live over this call.
+        handle.pwrite(offset, unsafe { std::slice::from_raw_parts(ptr, len) })
+    } else {
+        // SAFETY: as the write arm, and no one else touches the buffer.
+        handle.pread(offset, unsafe { std::slice::from_raw_parts_mut(ptr, len) })
+    }
+}
+
+/// `CreateIoCompletionPort` on a file that has a port, or cannot have one.
+const ERROR_INVALID_PARAMETER: u32 = 87;
+
+/// `h` was opened without `FILE_FLAG_OVERLAPPED`, or its mode is unknown.
+fn is_synchronous(h: *mut core::ffi::c_void) -> bool {
+    const FILE_MODE_INFORMATION: u32 = 16;
+    const FILE_SYNCHRONOUS_IO: u32 = 0x10 | 0x20;
+    let mut status = [0usize; 2];
+    let mut mode = 0u32;
+    // SAFETY: `status` is an `IO_STATUS_BLOCK` (two pointer-sized words) and
+    // `mode` the 4-byte `FILE_MODE_INFORMATION`. Both outlive the call, which
+    // does not pend for this class.
+    let nt = unsafe { NtQueryInformationFile(h, &mut status, &mut mode, 4, FILE_MODE_INFORMATION) };
+    nt < 0 || mode & FILE_SYNCHRONOUS_IO != 0
+}
+
 #[repr(C)]
 #[doc(hidden)]
 pub struct Overlapped {
@@ -67,15 +111,12 @@ pub struct Overlapped {
 
 #[doc(hidden)]
 pub const ERROR_IO_PENDING: u32 = 997;
-/// `CreateIoCompletionPort` on a handle already bound to a port, or on a
-/// handle that was not opened with `FILE_FLAG_OVERLAPPED`.
-#[doc(hidden)]
-pub const ERROR_INVALID_PARAMETER: u32 = 87;
 #[doc(hidden)]
 pub const INVALID: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
 
 impl IocpEngine {
     pub fn open(_entries: u32) -> Result<Self, StoreError> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         // SAFETY: creates a new port (`INVALID` file, null existing). One thread.
         let port = unsafe { CreateIoCompletionPort(INVALID, null_mut(), 0, 1) };
         if port.is_null() {
@@ -90,44 +131,34 @@ impl IocpEngine {
         Ok(Self {
             port,
             ready: VecDeque::new(),
-            associated: HashSet::new(),
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         })
     }
 
+    /// Bind `handle` to this port. `false` when its completions cannot come
+    /// here: the file is not overlapped, or another port has it.
     #[doc(hidden)]
-    pub fn associate(&mut self, handle: IoHandle) -> Result<(), StoreError> {
+    pub fn associate(&mut self, handle: IoHandle) -> bool {
         let raw = handle.as_raw_handle();
-        let known = self.associated.contains(&raw);
         let h = raw as *mut core::ffi::c_void;
+        // Held over the call, so the owner read below is the live file's.
+        let mut bound = BOUND.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: `h` is the caller's handle. `self.port` is open.
-        // Always call. A cached value is not the live file: after close,
+        // Always call. A recorded value is not the live file: after close,
         // Windows reuses the HANDLE. Skipping the call leaves the new file
         // off this port, `ReadFile` returns `ERROR_IO_PENDING`, and the
         // packet is never queued, so `drain_all` waits until the hard cap.
-        // Success binds that new object. `ERROR_INVALID_PARAMETER` on a
-        // value we already bound is the same live file still on this port.
-        // The same error on an unknown value is not overlapped, or it is
-        // bound to some other port.
         let p = unsafe { CreateIoCompletionPort(h, self.port, 0, 0) };
         if !p.is_null() {
-            self.associated.insert(raw);
-            return Ok(());
+            bound.insert(raw, self.id);
+            return true;
         }
         // SAFETY: reads the Win32 last-error for this thread.
-        let err = unsafe { GetLastError() };
-        if err == ERROR_INVALID_PARAMETER && known {
-            return Ok(());
-        }
-        Err(StoreError::io(
-            Path::new("iocp"),
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "CreateIoCompletionPort associate failed (os error {err}); \
-                     file handle must be opened with FILE_FLAG_OVERLAPPED"
-                ),
-            ),
-        ))
+        let already_or_cannot = unsafe { GetLastError() } == ERROR_INVALID_PARAMETER;
+        // A file binds once, so if the live file is bound at all, the last
+        // bind of its HANDLE value was its own. A file that cannot bind may
+        // still have the value of a closed one that did.
+        already_or_cannot && bound.get(&raw) == Some(&self.id) && !is_synchronous(h)
     }
 
     pub fn push_pread(
@@ -182,7 +213,11 @@ impl IocpEngine {
         user_data: u64,
         write: bool,
     ) -> Result<(), StoreError> {
-        self.associate(handle)?;
+        if !self.associate(handle) {
+            let res = transfer_at(handle, offset, ptr, len, write);
+            self.ready.push_back((user_data, res));
+            return Ok(());
+        }
         let ov = Box::into_raw(Box::new(Overlapped {
             internal: 0,
             internal_high: 0,

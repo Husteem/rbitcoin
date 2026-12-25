@@ -1,4 +1,5 @@
 use rbitcoin_store::bdz::BdzMphf;
+use rbitcoin_store::bulk_io::resolved_session_kind;
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::tx_head_mphf::*;
 
@@ -17,11 +18,19 @@ fn index_batch_held_session_submits_g_pages() {
     ram.write_packed_to(&p).unwrap();
     let fd = BdzMphf::read_packed_from(&p).unwrap();
     let serial = fd.index_batch(&keys[..8], &mut IoCtx::none()).unwrap();
-    let mut session = UringSession::try_open_kind(SessionKind::Pool, 32).expect("pool");
-    let mut ctx = IoCtx::held(&mut session);
-    let batch = fd.index_batch(&keys[..8], &mut ctx).unwrap();
-    session.drain_all().unwrap();
-    assert_eq!(batch, serial);
+    // The pool, then this platform's own engine (IOCP on Windows).
+    for kind in [SessionKind::Pool, resolved_session_kind()] {
+        let mut session = match UringSession::try_open_kind(kind, 32) {
+            Ok(session) => session,
+            // A host may refuse the ring. The other engines always open.
+            Err(_) if kind == SessionKind::Uring => continue,
+            Err(e) => panic!("{kind:?}: {e}"),
+        };
+        let mut ctx = IoCtx::held(&mut session);
+        let batch = fd.index_batch(&keys[..8], &mut ctx).unwrap();
+        session.drain_all().unwrap();
+        assert_eq!(batch, serial, "{kind:?}");
+    }
 }
 
 /// Held-session leftover `KIND_BULK_PREAD` must not be harvested as a BDZ

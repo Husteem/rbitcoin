@@ -40,7 +40,7 @@ Unknown tokens (including deleted `mmap`) fall through to the platform default.
 |-------|---------|
 | `uring` / `io_uring` | Linux `io_uring`. On Windows the token opens **IOCP** |
 | `pool` | Worker-pool completion ring (opt-in on Darwin; Linux CI pin) |
-| `iocp` | Windows IOCP (Windows **default**) |
+| `iocp` | Windows IOCP (Windows **default**). A file the port cannot take is read and written by position inside the session: one not opened overlapped (a sealed `.mphf`), or one another thread's port has |
 | `pread` / `fd` / `libc` / `pwrite` | Disable session; libc positional IO (+ workers for reads) |
 
 **Defaults:** Linux `io_uring` if the ring opens, else libc **pread** (session off). Darwin libc **pread** (session off).
