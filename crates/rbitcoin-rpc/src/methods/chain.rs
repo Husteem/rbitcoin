@@ -2311,7 +2311,7 @@ pub async fn reconsiderblock_async(ctx: &RpcContext, params: &RpcParams) -> Resu
     ctx.chain
         .reconsider_block_async(hash)
         .await
-        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
+        .map_err(block_missing_or_misc)?;
     Ok(Value::Null)
 }
 

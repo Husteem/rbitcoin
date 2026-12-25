@@ -3942,6 +3942,11 @@ impl ChainHub {
             .height_of_hash(&hash.to_byte_array())
             .map_err(NetError::store)?
             .filter(|h| h.0 <= tip);
+        // Core `InvalidateBlock` returns before it marks genesis, and
+        // `invalidateblock` then answers null.
+        if on_tip == Some(Height(0)) {
+            return Ok(());
+        }
         let mut disconnected_to: Option<(u32, BlockHash)> = None;
         // One mark for the disconnect and the replacement fork. Nested holds
         // commit into it and do not publish, so the drop below is the only
@@ -4037,7 +4042,7 @@ impl ChainHub {
     }
 
     /// HTTP `reconsiderblock`: clear the invalid mark on `hash`, its
-    /// invalidated paths, and ancestors, then activate the most-work chain.
+    /// descendants and its ancestors, then activate the most-work chain.
     /// Header-only descendants stay header tips. The connect waits on the
     /// request task.
     pub async fn reconsider_block_async(
@@ -4067,11 +4072,10 @@ impl ChainHub {
         let mut related: HashSet<BlockHash> = HashSet::new();
         related.insert(hash);
         let mut walk = hash;
-        for _ in 0..10_000 {
-            let Some(prev) = self.prev_of(&walk) else {
-                break;
-            };
-            // The zero parent has no header row. The next `prev_of` ends the walk.
+        // To the active chain however far it is: an ancestor left marked would
+        // keep `hash` off the chain. The zero parent has no header row, which
+        // ends the walk.
+        while let Some(prev) = self.prev_of(&walk) {
             related.insert(prev);
             if self.is_connected(&prev) {
                 break;
@@ -4079,8 +4083,9 @@ impl ChainHub {
             walk = prev;
         }
 
+        self.mark_branches_beside(hash, &related);
         self.invalidated.set.write().unwrap().remove(&hash);
-        let paths = self.take_related_invalidated_paths(hash, &related);
+        let paths = self.take_reconsidered_paths(hash, &related);
         {
             let mut inv = self.invalidated.set.write().unwrap();
             for path in &paths {
@@ -4092,6 +4097,23 @@ impl ChainHub {
                 inv.remove(h);
             }
         }
+        // A block that failed validation is marked but on no path. A block
+        // still on a path is not under `hash`, or the path was taken whole.
+        let mut marked = self.invalidated.set.read().unwrap().clone();
+        for path in self.invalidated.paths.read().unwrap().iter() {
+            for h in &path.hashes {
+                marked.remove(h);
+            }
+        }
+        let under: HashSet<BlockHash> = marked
+            .into_iter()
+            .filter(|h| self.descends_from(*h, hash))
+            .collect();
+        self.invalidated
+            .set
+            .write()
+            .unwrap()
+            .retain(|h| !under.contains(h));
         self.invalidated.prune_failed();
 
         let restored: HashSet<BlockHash> = paths
@@ -4264,38 +4286,118 @@ impl ChainHub {
         best.map(|(_, _, _, branch)| branch)
     }
 
-    #[doc(hidden)]
-    pub fn take_related_invalidated_paths(
-        &self,
-        hash: BlockHash,
-        related: &HashSet<BlockHash>,
-    ) -> Vec<InvalidPath> {
-        let mut g = self.invalidated.paths.write().unwrap();
-        let mut taken = Vec::new();
-        let mut seeds = related.clone();
-        seeds.insert(hash);
-        loop {
-            let before = taken.len();
-            g.retain(|p| {
-                let hit = p.hashes.iter().any(|h| seeds.contains(h))
-                    || p.hashes
-                        .first()
-                        .is_some_and(|h| self.prev_of(h).is_some_and(|prev| seeds.contains(&prev)));
-                if hit {
-                    for h in &p.hashes {
-                        seeds.insert(*h);
+    /// Core marks each block under a rejected one. Here a side block is only
+    /// invalid through the marked ancestor, so before `reconsiderblock hash`
+    /// clears `ancestors`, mark the side branches that leave them elsewhere.
+    /// A mark that stands in for a failure kept across restart is kept too.
+    /// Only tracked branches: one that is in none of the fork tips, header
+    /// tips and held bodies, and is not the `preciousblock` one, is not
+    /// found. Only a new block on it could bring it back.
+    fn mark_branches_beside(&self, hash: BlockHash, ancestors: &HashSet<BlockHash>) {
+        // The ancestors from `hash` down to the deepest marked one. A branch
+        // that leaves the others is not invalid.
+        let mut invalid = Vec::new();
+        let mut marked = 0;
+        let mut walk = hash;
+        while let Some(prev) = self.prev_of(&walk).filter(|prev| ancestors.contains(prev)) {
+            invalid.push(prev);
+            if self.invalidated.set.read().unwrap().contains(&prev) {
+                marked = invalid.len();
+            }
+            walk = prev;
+        }
+        invalid.truncate(marked);
+        if invalid.is_empty() {
+            return;
+        }
+        // From here on up the block is under a failure kept across restart.
+        let kept = {
+            let failed = self.invalidated.failed.read().unwrap();
+            invalid.iter().rposition(|h| failed.contains(h))
+        };
+        let invalid: HashMap<BlockHash, bool> = invalid
+            .into_iter()
+            .enumerate()
+            .map(|(i, h)| (h, kept.is_some_and(|k| i <= k)))
+            .collect();
+        let mut tips: Vec<BlockHash> = self.fork_tips.read().unwrap().iter().collect();
+        tips.extend(self.header_tips.read().unwrap().hashes());
+        tips.extend(self.held_bodies.read().unwrap().keys());
+        tips.extend(*self.precious.read().unwrap());
+        let mut seen = HashSet::new();
+        let mut beside = Vec::new();
+        for tip in tips {
+            let mut child = tip;
+            while !ancestors.contains(&child) && seen.insert(child) {
+                let Some(parent) = self.prev_of(&child) else {
+                    break;
+                };
+                if let Some(&kept) = invalid.get(&parent) {
+                    beside.push(child);
+                    self.cache.drop_servable(&child);
+                    if kept {
+                        self.invalidated.keep_failed(child);
                     }
-                    taken.push(p.clone());
-                    false
-                } else {
-                    true
+                    break;
                 }
-            });
-            if taken.len() == before {
-                break;
+                if self.is_connected(&parent) {
+                    break;
+                }
+                child = parent;
             }
         }
+        self.invalidated.set.write().unwrap().extend(beside);
+    }
+
+    /// Take what `reconsiderblock hash` clears out of the invalidated paths:
+    /// the descendants of `hash` and its `ancestors`, as Core
+    /// `ResetBlockFailureFlags` does. A path that forks off below `hash` keeps
+    /// its blocks past the fork.
+    fn take_reconsidered_paths(
+        &self,
+        hash: BlockHash,
+        ancestors: &HashSet<BlockHash>,
+    ) -> Vec<InvalidPath> {
+        let mut taken = Vec::new();
+        self.invalidated.paths.write().unwrap().retain_mut(|p| {
+            let whole = p.hashes.contains(&hash)
+                || p.hashes
+                    .first()
+                    .is_some_and(|h| self.descends_from(*h, hash));
+            let n = if whole {
+                p.hashes.len()
+            } else {
+                p.hashes
+                    .iter()
+                    .take_while(|h| ancestors.contains(*h))
+                    .count()
+            };
+            if n > 0 {
+                taken.push(InvalidPath {
+                    hashes: p.hashes.drain(..n).collect(),
+                    connected: p.connected,
+                });
+            }
+            !p.hashes.is_empty()
+        });
         taken
+    }
+
+    /// Whether `ancestor` is an ancestor of `hash`. Off the active chain this walks
+    /// the parents; from the first connected one on, heights decide.
+    fn descends_from(&self, hash: BlockHash, ancestor: BlockHash) -> bool {
+        let connected_at = |h: &BlockHash| self.query.published_height_of_hash(&h.to_byte_array());
+        let mut walk = hash;
+        while let Some(prev) = self.prev_of(&walk) {
+            if prev == ancestor {
+                return true;
+            }
+            if let Some(fork) = connected_at(&prev) {
+                return connected_at(&ancestor).is_some_and(|a| a < fork);
+            }
+            walk = prev;
+        }
+        false
     }
 
     /// HTTP `preciousblock`: prefer this hash among equal-work competing
