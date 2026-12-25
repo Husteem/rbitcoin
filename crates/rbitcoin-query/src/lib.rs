@@ -3364,6 +3364,10 @@ impl Query {
     pub fn request_confirm_cancel(&self) {
         self.confirm_cancel
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        // An idle writer is parked on its queue. A full queue means it is not.
+        if let Some(tx) = &*self.confirm_write.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _ = tx.try_send(crate::ConfirmWriteMsg::Wake);
+        }
     }
 
     /// Clear cancel before a new confirm/IBD session.

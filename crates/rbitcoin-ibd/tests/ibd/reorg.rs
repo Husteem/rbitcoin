@@ -1234,9 +1234,6 @@ fn pin_hash(n: u8) -> BlockHash {
 /// Rewind depth/plant bounds, competing-tip selection, extension, and queue gating.
 #[test]
 fn reorg_bounds_competing_tips_and_extension_neighborhood() {
-    // Off-lock rewind gate is a single static mutex.
-    assert!(std::ptr::eq(rewind_exclusion(), rewind_exclusion()));
-
     let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();

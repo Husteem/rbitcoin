@@ -461,7 +461,7 @@ async fn ibd_ends_on_a_current_tip_only_without_a_peer() {
     let sync = |targets: Vec<rbitcoin_net::NetAddr>| {
         let mut cfg = IbdConfig::for_test();
         cfg.target_peers = 2;
-        cfg.connect_timeout = Duration::from_secs(2);
+        cfg.connect_timeout = Duration::from_secs(1);
         cfg.initial_dial_waves = 1;
         cfg.peerless = rbitcoin_ibd::Peerless::Redial {
             cap: Duration::from_millis(100),

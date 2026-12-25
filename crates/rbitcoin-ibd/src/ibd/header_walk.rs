@@ -3984,8 +3984,12 @@ pub fn batch_context_ok(
     let mut times = times_ending_at(st, hub, parent.block_hash());
     let mut parent_hash = parent.block_hash();
     // The min-difficulty walk-back can land on a header earlier in this
-    // reply, so the snapshot advances with the batch.
+    // reply, so the snapshot advances with the batch. Every header from
+    // `easy_from` through the parent is at the limit, so the walk reads each
+    // stored header once per batch and not once per header.
     let mut diff = *diff;
+    let limit = hub.params.pow_limit.to_compact_lossy();
+    let mut easy_from = height.saturating_add(u32::from(parent.bits != limit));
     let own_guard = rbitcoin_query::confirm_run::confirm_waive(hub.query.as_ref())
         && !rbitcoin_consensus::collecting();
     let guard = own_guard.then(rbitcoin_consensus::TrustCollect::enter);
@@ -4018,8 +4022,24 @@ pub fn batch_context_ok(
         };
         parent_hash = hash;
         let first = period_first(hub, height, st, &diff);
-        let Some(bits) = expected_lookahead_bits(hub, height, &parent, hdr.time, first, st, &diff)
-        else {
+        let Some(bits) = rbitcoin_consensus::next_work_bits(
+            &hub.params,
+            height,
+            parent.bits,
+            parent.time,
+            hdr.time,
+            first,
+            |h| {
+                if h >= easy_from {
+                    return Some(limit);
+                }
+                let bits = lookahead_bits_at(&diff, st, hub, h)?;
+                if bits == limit {
+                    easy_from = h;
+                }
+                Some(bits)
+            },
+        ) else {
             stopped = Some((
                 height,
                 hash.to_byte_array(),
@@ -4048,6 +4068,9 @@ pub fn batch_context_ok(
         times.push(hdr.time);
         note_period_snap(&mut diff, hub, *hdr, height);
         note_full_diff_snap(&mut diff, hub, hdr, height);
+        if hdr.bits != limit {
+            easy_from = height.saturating_add(1);
+        }
         parent = *hdr;
     }
     let warns = if own_guard {
@@ -4071,27 +4094,6 @@ pub fn batch_context_ok(
         }
     }
     accepted
-}
-
-#[doc(hidden)]
-pub fn expected_lookahead_bits(
-    hub: &ChainHub,
-    height: u32,
-    parent: &Header,
-    header_time: u32,
-    first: Option<rbitcoin_consensus::PeriodFirst>,
-    st: &IbdWorkState,
-    diff: &DiffSnap,
-) -> Option<CompactTarget> {
-    rbitcoin_consensus::next_work_bits(
-        &hub.params,
-        height,
-        parent.bits,
-        parent.time,
-        header_time,
-        first,
-        |h| lookahead_bits_at(diff, st, hub, h),
-    )
 }
 
 #[doc(hidden)]

@@ -262,6 +262,8 @@ pub enum ConfirmWriteMsg {
         block: std::sync::Arc<bitcoin::Block>,
         reply: std::sync::mpsc::Sender<Result<(), rbitcoin_store::StoreError>>,
     },
+    /// Nothing to apply: look at the stop and cancel flags now.
+    Wake,
 }
 
 /// Outcome of load: batch ready for scripts + pure work wall.

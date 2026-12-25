@@ -4064,7 +4064,7 @@ fn a_block_too_far_ahead_waits_and_then_connects() {
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let now = rbitcoin_consensus::clock::wall_now();
-    let ahead = now + 2 * 3600 + 3;
+    let ahead = now + 2 * 3600 + 2;
     let block = mine(gen, (ahead - 1_300_000_000) as u32, 1, vec![]);
     let hash = block.block_hash();
     // Stored while the node clock was ahead. Header checks read that clock,

@@ -16,7 +16,7 @@ use rbitcoin_store::{
 };
 
 use crate::{Query, QueryError};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 
 #[cfg(debug_assertions)]
@@ -126,9 +126,13 @@ impl BlockFilterWriteBehind {
         self.appender.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Park for up to `d`, or not at all once `stop` is set.
     #[doc(hidden)]
-    pub fn wait(&self, d: std::time::Duration) {
+    pub fn wait(&self, d: std::time::Duration, stop: &AtomicBool) {
         let g = self.wake.lock().unwrap_or_else(|e| e.into_inner());
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         let _ = self.wake_cv.wait_timeout(g, d);
     }
 }
@@ -878,8 +882,8 @@ impl Query {
     }
 
     /// Wait for an index release (or `d`).
-    pub fn wait_index_release(&self, d: std::time::Duration) {
-        self.bf_wb.wait(d);
+    pub fn wait_index_release(&self, d: std::time::Duration, stop: &AtomicBool) {
+        self.bf_wb.wait(d, stop);
     }
 
     pub fn truncate_basic_filters_to_tip(&self) -> Result<(), QueryError> {

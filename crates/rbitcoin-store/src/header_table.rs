@@ -4,6 +4,7 @@ use crate::hashhead::{initial_slots_for, HashHead, HeadScale};
 use crate::page_guard;
 use bitcoin_hashes::{sha256, Hash, HashEngine};
 use rbitcoin_primitives::{bytes, le_i32, le_u32, le_u64, Fk, TableKind};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
@@ -484,15 +485,15 @@ impl HeaderTable {
         self.body.refuse_if_poisoned()?;
         let mut out = Vec::with_capacity(recs.len());
         let mut fresh: Vec<(Fk, HeaderRecord)> = Vec::new();
-        let mut seen: Vec<([u8; 32], Fk)> = Vec::new();
+        let mut seen: HashMap<[u8; 32], Fk> = HashMap::with_capacity(recs.len());
         let mut next = self.count.load(Ordering::Acquire);
         for rec in recs {
-            if let Some((_, fk)) = seen.iter().rev().find(|(h, _)| *h == rec.hash) {
+            if let Some(fk) = seen.get(&rec.hash) {
                 out.push(*fk);
                 continue;
             }
             if let Some((fk, _)) = self.get_by_hash_unlocked(&rec.hash)? {
-                seen.push((rec.hash, fk));
+                seen.insert(rec.hash, fk);
                 out.push(fk);
                 continue;
             }
@@ -505,7 +506,7 @@ impl HeaderTable {
             let mut stored = rec.clone();
             stored.prev_fk = rec.prev_fk;
             fresh.push((fk, stored));
-            seen.push((rec.hash, fk));
+            seen.insert(rec.hash, fk);
             out.push(fk);
         }
         for chunk in fresh.chunks(TAIL_CHUNK as usize) {

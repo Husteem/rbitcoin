@@ -473,8 +473,18 @@ impl Query {
         }
     }
 
-    /// Block until degraded or `timeout`. For the rebuild supervisor.
-    pub fn wait_sh_degraded(&self, timeout: Duration) -> bool {
+    pub(crate) fn wake_sh_supervisor(&self) {
+        drop(
+            self.sh_degraded
+                .wake
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        self.sh_degraded.cv.notify_all();
+    }
+
+    /// Block until degraded, `stop`, or `timeout`. For the rebuild supervisor.
+    pub fn wait_sh_degraded(&self, timeout: Duration, stop: &AtomicBool) -> bool {
         let g = self
             .sh_degraded
             .wake
@@ -482,6 +492,9 @@ impl Query {
             .unwrap_or_else(|e| e.into_inner());
         if self.sh_degraded() {
             return true;
+        }
+        if stop.load(Ordering::Relaxed) {
+            return false;
         }
         let _ = self.sh_degraded.cv.wait_timeout(g, timeout);
         self.sh_degraded()
@@ -784,7 +797,7 @@ pub fn spawn_sh_rebuild_supervisor(
         .spawn(move || {
             let mut backoff = REBUILD_BACKOFF_INITIAL;
             while !stop.load(Ordering::Relaxed) {
-                if query.wait_sh_degraded(STOP_POLL) {
+                if query.wait_sh_degraded(STOP_POLL, &stop) {
                     sh_rebuild_pass(&query, &stop, &mut backoff);
                 }
             }

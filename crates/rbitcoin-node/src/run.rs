@@ -2021,6 +2021,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         h.shutdown().await;
     }
     shutdown.request();
+    node.hub.query.wake_for_stop();
     let listeners = tail_start.elapsed();
     let mut step = Instant::now();
     let mut lap = || {
