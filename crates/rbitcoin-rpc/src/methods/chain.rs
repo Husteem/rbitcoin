@@ -2022,9 +2022,12 @@ pub fn getchaintips(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value
     Ok(json!(tips))
 }
 
+/// The wait in milliseconds. Core waits without end at 0; here that is the cap.
 pub fn wait_timeout_ms(params: &RpcParams, idx: usize, name: &str) -> Result<u64, Value> {
-    let ms = params.opt_u64(idx, name)?.unwrap_or(30_000);
-    Ok(ms.min(super::RPC_WAIT_TIMEOUT_MS))
+    Ok(match params.opt_u64(idx, name)?.unwrap_or(30_000) {
+        0 => super::RPC_WAIT_TIMEOUT_MS,
+        ms => ms.min(super::RPC_WAIT_TIMEOUT_MS),
+    })
 }
 
 pub fn tip_hash_height(ctx: &RpcContext) -> Result<(String, u32), Value> {
@@ -2200,9 +2203,15 @@ fn bip9_row(
 
 pub fn waitforblock(params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["blockhash", "timeout"])?;
-    params.req_str(0, "blockhash")?;
+    wanted_block(params)?;
     wait_timeout_ms(params, 1, "timeout")?;
     http_waited_tip()
+}
+
+/// The `blockhash` that `waitforblock` waits for, in the form of a tip hash.
+pub(crate) fn wanted_block(params: &RpcParams) -> Result<String, Value> {
+    let hex = params.req_str(0, "blockhash")?;
+    Ok(hash_hex_display(&parse_hash32_display(hex)?))
 }
 
 pub fn waitforblockheight(params: &RpcParams) -> Result<Value, Value> {

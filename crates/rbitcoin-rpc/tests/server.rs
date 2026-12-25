@@ -1352,7 +1352,7 @@ async fn waitforblock_positional_hash_returns_current_tip() {
         "jsonrpc": "1.0",
         "id": 2,
         "method": "waitforblock",
-        "params": [hash]
+        "params": [hash.to_uppercase()]
     });
     let t0 = Instant::now();
     let (st, body) = post_raw(tcp_addr(&handle), &handle.auth, req.to_string().as_bytes()).await;
@@ -1368,11 +1368,24 @@ async fn waitforblock_positional_hash_returns_current_tip() {
         "positional waitforblock slept {:?}",
         t0.elapsed()
     );
+    // What is not a hash can never be the tip.
+    for bad in ["nope", &hash[1..], &"zz".repeat(32)] {
+        let req = serde_json::json!({
+            "jsonrpc": "1.0", "id": 30, "method": "waitforblock", "params": [bad, 60_000]
+        });
+        let reply = timeout(
+            Duration::from_secs(5),
+            post_raw(tcp_addr(&handle), &handle.auth, req.to_string().as_bytes()),
+        )
+        .await
+        .expect("a bad hash must not wait");
+        assert_eq!(reply.1.expect("json")["error"]["code"], -32602, "{bad}");
+    }
     let named = serde_json::json!({
         "jsonrpc": "1.0",
         "id": 3,
         "method": "waitfornewblock",
-        "params": [0]
+        "params": [50]
     });
     let t1 = Instant::now();
     let (st, body) = timeout(
@@ -1384,13 +1397,13 @@ async fn waitforblock_positional_hash_returns_current_tip() {
         ),
     )
     .await
-    .expect("waitfornewblock timeout 0 must return");
+    .expect("waitfornewblock must hit its deadline");
     assert_eq!(st, 200, "{body:?}");
     let body = body.expect("json");
     assert_eq!(body["result"]["hash"], hash, "{body}");
     assert!(
         t1.elapsed() < Duration::from_secs(1),
-        "waitfornewblock with timeout 0 slept {:?}",
+        "waitfornewblock with a 50 ms timeout slept {:?}",
         t1.elapsed()
     );
     let missing = "00".repeat(32);

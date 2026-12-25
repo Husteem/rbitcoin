@@ -158,7 +158,7 @@ fn accept_reject_details(e: &impl std::fmt::Display, tx: &Transaction) -> Option
     if !reason.starts_with("mempool-script-verify-flag-failed") {
         return None;
     }
-    let vin = 0usize;
+    let vin = rbitcoin_consensus::script::script_err_input(&e.to_string())?;
     let inp = tx.input.get(vin)?;
     let prev = inp.previous_output;
     Some(format!(

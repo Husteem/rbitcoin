@@ -565,37 +565,43 @@ pub fn getnodeaddresses(ctx: &RpcContext, params: &RpcParams) -> Result<Value, V
     }
     let now = node_now_secs(ctx);
     let mut g = ctx.addrman.lock().unwrap_or_else(|e| e.into_inner());
-    let mut rows = Vec::new();
-    for e in g.entries() {
-        let net = e.addr.network_label();
-        if let Some(want) = network {
-            if want != net {
-                continue;
-            }
-        }
-        rows.push(e);
-        if count > 0 && (rows.len() as u64) >= count {
-            break;
-        }
+    let mut rows = g.entries();
+    rows.retain(|e| network.is_none_or(|want| want == e.addr.network_label()));
+    if count > 0 {
+        let count = usize::try_from(count).unwrap_or(usize::MAX);
+        sample_front(&mut rows, count, |left| {
+            let mut random = [0; 8];
+            getrandom::fill(&mut random).expect("CSPRNG for an address sample");
+            (u64::from_ne_bytes(random) % left as u64) as usize
+        });
     }
     let returned: Vec<rbitcoin_net::NetAddr> = rows.iter().map(|e| e.addr).collect();
     g.stamp_missing_seen_for(&returned, now);
-    let services =
-        rbitcoin_net::local_service_flags(ctx.query.prune_seqsigwit(), Some(ctx.peers.as_ref()))
-            .to_u64();
     let mut out = Vec::with_capacity(rows.len());
     for e in rows {
         let net = e.addr.network_label();
         let last_seen = g.last_seen_of(&e.addr);
         out.push(json!({
             "time": rbitcoin_net::seeds::row_reply_time(last_seen, now),
-            "services": services,
+            // The peer book does not store what a peer offered.
+            "services": 0,
             "address": e.addr.host_str(),
             "port": e.addr.port(),
             "network": net,
         }));
     }
     Ok(Value::Array(out))
+}
+
+/// Keep `count` of `rows`, each equally likely. `draw(n)` is an index below `n`.
+#[doc(hidden)]
+pub fn sample_front<T>(rows: &mut Vec<T>, count: usize, mut draw: impl FnMut(usize) -> usize) {
+    let count = count.min(rows.len());
+    for i in 0..count {
+        let pick = i + draw(rows.len() - i);
+        rows.swap(i, pick);
+    }
+    rows.truncate(count);
 }
 
 /// Live P2P sessions (Core `getconnectioncount`). Inbound + outbound.

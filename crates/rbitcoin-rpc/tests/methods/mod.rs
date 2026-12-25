@@ -6847,6 +6847,40 @@ fn getpeerinfo_uses_the_network_class_of_the_socket_address() {
     }
 }
 
+/// A short `getnodeaddresses` reply is a sample of the whole book.
+#[test]
+fn getnodeaddresses_samples_the_whole_book() {
+    let (ctx, _dir) = ctx_empty();
+    for last in 1..=100 {
+        rpc_ok(
+            &ctx,
+            "addpeeraddress",
+            vec![json!(format!("128.{last}.2.3")), json!(8333)],
+        );
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..20 {
+        let rows = rpc_ok(&ctx, "getnodeaddresses", vec![json!(10)]);
+        let reply: std::collections::BTreeSet<String> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["address"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(reply.len(), 10, "no row twice: {rows}");
+        seen.extend(reply);
+    }
+    assert!(seen.len() > 40, "20 samples of 10 rows gave {}", seen.len());
+
+    // Every row can be drawn, and a count past the end takes them all.
+    let mut rows = vec![1, 2, 3, 4];
+    rbitcoin_rpc::methods::net::sample_front(&mut rows, 2, |left| left - 1);
+    assert_eq!(rows, [4, 1]);
+    let mut rows = vec![1, 2];
+    rbitcoin_rpc::methods::net::sample_front(&mut rows, 9, |_| 0);
+    assert_eq!(rows, [1, 2]);
+}
+
 #[test]
 fn addpeeraddress_and_getnodeaddresses_filters_and_row_time() {
     use rbitcoin_net::{AddrMan, NetAddr};
@@ -6926,12 +6960,10 @@ fn addpeeraddress_and_getnodeaddresses_filters_and_row_time() {
     ));
     let v6: SocketAddr = "[2606:4700:4700::1111]:8333".parse().unwrap();
     am.lock().unwrap().add(v6);
-    assert_eq!(
-        rpc_ok(&ctx, "getnodeaddresses", vec![json!(1)])[0]["time"],
-        json!(1_699_000_000)
-    );
     let v4_only = rpc_ok(&ctx, "getnodeaddresses", vec![json!(1), json!("ipv4")]);
     assert_eq!(v4_only.as_array().unwrap().len(), 1);
+    assert_eq!(v4_only[0]["time"], json!(1_699_000_000));
+    assert_eq!(v4_only[0]["services"], 0, "not known, and not our own");
     assert_eq!(
         am.lock().unwrap().last_seen_of(&NetAddr::from_socket(v6)),
         0,

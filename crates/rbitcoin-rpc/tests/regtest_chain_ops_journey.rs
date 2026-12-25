@@ -2616,6 +2616,27 @@ fn chain_ops_template_sigops_and_script_reject(ctx: &RpcContext, cbs: &mut TrueC
     );
     let e = assert_err_code(ctx, "sendrawtransaction", vec![json!(tx_hex(&bad_sig))], ERR_VERIFY_REJECTED);
     assert_eq!(e["message"], reason);
+
+    // Behind a good input, the reply names the second one.
+    let good = TxIn {
+        previous_output: OutPoint { txid: ms_spend.compute_txid(), vout: 0 },
+        script_sig: ScriptBuf::new(),
+        sequence: Sequence::MAX,
+        witness: Witness::new(),
+    };
+    let mut second_bad = bad_sig.clone();
+    second_bad.input.insert(0, good);
+    let tma = rpc_ok(ctx, "testmempoolaccept", vec![json!([tx_hex(&second_bad)])]);
+    assert_eq!(tma[0]["reject-reason"], reason, "{tma}");
+    assert_eq!(
+        tma[0]["reject-details"],
+        format!(
+            "{reason}, input 1 of {} (wtxid {}), spending {prev}:0",
+            second_bad.compute_txid(),
+            second_bad.compute_wtxid(),
+        ),
+        "{tma}"
+    );
 }
 
 /// Ten bare 20-sigop outputs: cost 800, policy size 4_000 vB at 20 B/sigop.

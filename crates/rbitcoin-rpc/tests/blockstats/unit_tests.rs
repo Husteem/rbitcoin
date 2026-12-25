@@ -28,6 +28,10 @@ fn percentiles_match_core_rpc_tests() {
     let scores = vec![(1, 9), (2, 11), (2, 5), (4, 50), (5, 10), (9, 15)];
     assert_eq!(percentiles_by_weight(scores, 100), [2, 2, 4, 4, 9]);
 
+    // Half of 1,123 is 561.5, which the first tx's 561 does not reach.
+    let scores = vec![(1, 561), (9, 562)];
+    assert_eq!(percentiles_by_weight(scores, 1_123), [1, 1, 9, 9, 9]);
+
     let scores = vec![(1, 100), (2, 1), (3, 1), (3, 1), (999999, 1)];
     assert_eq!(percentiles_by_weight(scores, 104), [1, 1, 1, 1, 1]);
 }

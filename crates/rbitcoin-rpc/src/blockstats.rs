@@ -127,7 +127,7 @@ pub fn percentiles_by_weight(mut scores: Vec<(i64, i64)>, total_weight: i64) -> 
     let mut cumulative = 0i64;
     for (feerate, weight) in scores {
         cumulative += weight;
-        while next < 5 && cumulative >= total_weight * PERCENTILES[next] / 100 {
+        while next < 5 && cumulative * 100 >= total_weight * PERCENTILES[next] {
             result[next] = feerate;
             next += 1;
         }
