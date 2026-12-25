@@ -865,6 +865,58 @@ fn full_pool_refuses_the_cheapest_tx_without_a_template_update() {
     assert_eq!(hub.template_updates(), updates);
 }
 
+/// A full pool ranks what it drops by the `prioritisetransaction` fee, as
+/// Core's `TrimToSize` does: a lifted low-fee tx enters and stays, and it
+/// goes once the operator takes the delta back.
+#[test]
+fn full_pool_evicts_by_the_prioritised_fee() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let wu = spend_true(cbs[0], 0, spk.clone()).weight().to_wu();
+    let mp = tmp();
+    let hub = MempoolHub::open_with_weight(&mp, Arc::clone(&q), 2 * wu).unwrap();
+    hub.set_relay_enabled(true);
+    let unit = fee_at_least(wu, hub.lock_read().mempool_min_fee_sat_kvb());
+    let paying = |i: usize, units: u64| spend_true(cbs[i], units * unit, spk.clone());
+    let lift = |tx: &Transaction, units: i64| {
+        hub.prioritise_tx(tx.compute_txid(), units * unit as i64);
+    };
+    let pool = |want: [&Transaction; 2]| {
+        assert_eq!(hub.live_count(), 2);
+        for tx in want {
+            assert!(hub.contains(&tx.compute_txid()), "{}", tx.compute_txid());
+        }
+    };
+    let (ten, twenty) = (paying(0, 10), paying(1, 20));
+    hub.admit(&ten).unwrap();
+    hub.admit(&twenty).unwrap();
+
+    let lifted = paying(2, 1);
+    lift(&lifted, 50);
+    hub.admit(&lifted).expect("the delta pays for its place");
+    pool([&twenty, &lifted]);
+    let thirty = paying(3, 30);
+    hub.admit(&thirty).unwrap();
+    pool([&lifted, &thirty]);
+
+    lift(&lifted, -50);
+    let forty = paying(4, 40);
+    hub.admit(&forty).unwrap();
+    pool([&thirty, &forty]);
+
+    lift(&thirty, 100);
+    let fifty = paying(5, 50);
+    hub.admit(&fifty).unwrap();
+    pool([&thirty, &fifty]);
+
+    // The slot check asks the same question before it frees a slot.
+    hub.lock_write().store.testing_pin_full_slot_table();
+    let late = paying(6, 1);
+    lift(&late, 200);
+    hub.admit(&late).expect("the delta pays for a slot");
+    pool([&thirty, &late]);
+}
+
 /// A reorged low-feerate parent is the worst chunk on its own in a full
 /// pool. Its own trim spares it, so its child is staged with the parent in,
 /// and the one trim after the reorg drops the tx the CPFP pair outbids.

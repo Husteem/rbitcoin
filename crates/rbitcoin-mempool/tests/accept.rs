@@ -350,6 +350,22 @@ fn mempool_under_pressure() {
         100,
         "one more standard tx exactly filling must let the floor decay"
     );
+    // The pool refills with cheap txs. The old spike stays decayed.
+    let refill = OutPoint {
+        txid: Txid::from_byte_array([0xed; 32]),
+        vout: 0,
+    };
+    let coin = coin(rbitcoin_consensus::testutil::op_true_out(100_000));
+    let refill_utxos = MapUtxoProvider {
+        map: HashMap::from([(refill, coin)]),
+    };
+    mp.accept_tx(&spend_tx(refill, 99_900), &refill_utxos, TIP_OK)
+        .expect("pays the decayed floor");
+    assert_eq!(
+        mp.mempool_min_fee_sat_kvb(),
+        100 + INCREMENTAL_RELAY_FEE_RATE_SAT_PER_KVB,
+        "a near-full pool must not bring the decayed spike back"
+    );
 
     mp.max_weight = policy::MAX_STANDARD_TX_WEIGHT.saturating_mul(64);
     // 4001 legacy CHECKSIG × witness scale 4 = 16004, over Core's 16000
@@ -1079,6 +1095,42 @@ fn package_trim_refuses_before_evicting_a_resident() {
     }
     assert!(!mp.graph.contains(&cheap.compute_txid()));
     assert!(mp.take_failed_evictions().is_empty());
+}
+
+/// The operator takes a delta back between the fee snapshot and the commit.
+/// The trim ranks the tx without it, so the tx takes no resident's slot. With
+/// a delta that still stands, a tx of the same base fee takes both.
+#[test]
+fn a_stale_fee_delta_does_not_cost_a_resident_its_slot() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000; 4]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let residents = [spend_tx(ops[0], 80_000), spend_tx(ops[1], 70_000)];
+    for tx in &residents {
+        mp.accept_tx(tx, &utxos, TIP_OK).unwrap();
+    }
+    mp.store.testing_pin_full_slot_table();
+    // The slot frees one resident's weight, which leaves the pool 1 WU over.
+    mp.max_weight = mp.graph.total_weight() - 1;
+    let admit = |mp: &mut ActiveMempool, tx: &Transaction| {
+        let lifted = HashMap::from([(tx.compute_txid(), 1_000_000)]);
+        let incoming = IncomingDelta::FromSnapshot;
+        let opts = prepare_opts(false);
+        let prep = mp.prepare_admit_with_deltas(tx, &utxos, TIP_OK, opts, incoming, &lifted)?;
+        mp.commit_after_script_with_deltas(Arc::new(tx.clone()), prep, &lifted)
+    };
+    let stale = spend_tx(ops[2], 99_000);
+    let err = admit(&mut mp, &stale).unwrap_err();
+    assert_eq!(err.to_string(), "policy: mempool full");
+    for tx in &residents {
+        assert!(mp.graph.contains(&tx.compute_txid()), "resident stays");
+    }
+
+    let standing = spend_tx(ops[3], 99_000);
+    mp.graph.set_fee_delta(standing.compute_txid(), 1_000_000);
+    admit(&mut mp, &standing).unwrap();
+    let only = BTreeSet::from([standing.compute_txid()]);
+    assert_eq!(package_live_set(&mp), only);
 }
 
 /// A failed package reports slot evictions from its accepted members and

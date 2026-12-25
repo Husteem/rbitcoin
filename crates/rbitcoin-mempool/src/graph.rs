@@ -247,6 +247,10 @@ pub struct TxGraph {
     /// under `&mut self` and `take()`s it, so a filled cache is never stale.
     /// Concurrent first readers wait in `get_or_init` instead of both building.
     pub chunk_cache: OnceLock<Vec<Chunk>>,
+    /// Nonzero `prioritisetransaction` deltas by txid, live or not. The worst
+    /// chunks rank on `base_fee + delta`, as Core's txgraph does, so a tx the
+    /// operator lifted is not the first to leave a full pool.
+    fee_deltas: HashMap<Txid, i64>,
     /// Lowest-rate chunk per cluster, ordered by (rate, representative txid).
     pub worst_chunks: BTreeMap<(u64, Txid), Chunk>,
     /// Representative → rate key into [`Self::worst_chunks`].
@@ -275,6 +279,7 @@ impl Default for TxGraph {
             created: HashSet::new(),
             total_weight: 0,
             chunk_cache: OnceLock::new(),
+            fee_deltas: HashMap::new(),
             worst_chunks: BTreeMap::new(),
             worst_rep_rate: HashMap::new(),
             cluster_count_limit: MAX_CLUSTER_COUNT,
@@ -336,12 +341,34 @@ impl TxGraph {
             return;
         };
         seen.extend(members.iter().copied());
-        if let Some(c) = self.cluster_from_members(members, total_weight, |_| 0) {
+        if let Some(c) = self.cluster_from_members(members, total_weight, |t| self.fee_delta(t)) {
             self.index_cluster(c);
         }
     }
 
-    /// A fresh empty graph with this graph's cluster limits and sigop knobs.
+    pub(crate) fn fee_delta(&self, txid: Txid) -> i64 {
+        self.fee_deltas.get(&txid).copied().unwrap_or(0)
+    }
+
+    /// Set the total `prioritisetransaction` delta of `txid` and re-rank its
+    /// cluster when it is live. Zero forgets the txid.
+    pub fn set_fee_delta(&mut self, txid: Txid, delta: i64) {
+        if delta == 0 {
+            self.fee_deltas.remove(&txid);
+        } else {
+            self.fee_deltas.insert(txid, delta);
+        }
+        self.index_cluster_of(&txid);
+    }
+
+    /// The cluster of `txid` as the eviction index ranks it: chunked on
+    /// `base_fee + delta`.
+    pub(crate) fn ranked_cluster_of(&self, txid: &Txid) -> Option<Cluster> {
+        self.cluster_of_delta(txid, &|t| self.fee_delta(t))
+    }
+
+    /// A fresh empty graph with this graph's cluster limits, sigop knobs, and
+    /// fee deltas.
     pub(crate) fn empty_like(&self) -> TxGraph {
         TxGraph {
             cluster_count_limit: self.cluster_count_limit,
@@ -349,6 +376,7 @@ impl TxGraph {
             cluster_weight_limit: self.cluster_weight_limit,
             bytes_per_sigop: self.bytes_per_sigop,
             block_reserved_sigops: self.block_reserved_sigops,
+            fee_deltas: self.fee_deltas.clone(),
             ..TxGraph::default()
         }
     }
@@ -433,7 +461,7 @@ impl TxGraph {
 
     #[doc(hidden)]
     pub fn index_cluster_of(&mut self, txid: &Txid) {
-        if let Some(c) = self.cluster_of(txid) {
+        if let Some(c) = self.ranked_cluster_of(txid) {
             self.index_cluster(c);
         }
     }
@@ -899,7 +927,7 @@ impl TxGraph {
                 continue;
             };
             let worst = self
-                .cluster_of(&rep)
+                .ranked_cluster_of(&rep)
                 .and_then(|c| c.chunks.into_iter().last());
             let indexed = self
                 .worst_rep_rate
@@ -1398,7 +1426,7 @@ impl TxGraph {
         weight_above_from_chunks(self.mining_chunks_best_first(), rate_sat_per_kvb)
     }
 
-    /// Lowest fee-rate chunk across all clusters. `None` if empty.
+    /// Lowest modified-fee chunk across all clusters. `None` if empty.
     pub fn worst_chunk(&self) -> Option<(Txid, Chunk)> {
         self.worst_chunks
             .iter()
