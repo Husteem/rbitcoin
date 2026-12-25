@@ -39,9 +39,17 @@ fn recycled_handle_pread_completes() {
         drop(open_overlapped(path));
         std::fs::File::open(path).expect("plain")
     });
+    // Another engine binds the new file first, so its packets go to that one.
+    let mut other = IocpEngine::open(8).unwrap();
+    recycled_handle_pread(|path| {
+        let f = open_overlapped(path);
+        assert!(other.associate(IoHandle::from_file(&f)));
+        f
+    });
+    assert!(other.harvest_ready().is_empty(), "not its own packet");
 }
 
-fn recycled_handle_pread(open: impl Fn(&Path) -> std::fs::File) {
+fn recycled_handle_pread(mut open: impl FnMut(&Path) -> std::fs::File) {
     // Fill the low free slots, bind each file, then close them. The next
     // CreateFile gets one of those values (a lower hole would already have
     // been consumed). That value is in the bind set and names a new file.
@@ -83,7 +91,7 @@ fn recycled_handle_pread(open: impl Fn(&Path) -> std::fs::File) {
     eng.push_pread(h, 0, &mut buf, 7).unwrap();
     assert!(
         eng.wait_one_cqe_timeout(2000),
-        "recycled HANDLE was not rebound; the completion never arrived"
+        "the read under a recycled HANDLE never completed here"
     );
     assert_eq!(eng.harvest_ready(), vec![(7, 5)]);
     assert_eq!(&buf, b"hello");
