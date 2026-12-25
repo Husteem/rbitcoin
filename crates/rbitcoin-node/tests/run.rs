@@ -1918,6 +1918,57 @@ async fn run_p2p_refused_connect_flushes_book_and_dials_proxy() {
     );
 }
 
+/// An address learned after catch-up takes an old row's place in a full book.
+/// The save at shutdown keeps that trade.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_book_saves_the_rows_learned_while_following() {
+    let dir = scratch("full-book-save");
+    plant_regtest_genesis(dir.path());
+    let peers_path = dir.path().join("peers");
+    let row = |i: usize| SocketAddr::from(([11, 0, (i >> 8) as u8, i as u8], 18444));
+    let mut book = AddrMan::new();
+    for i in 0..rbitcoin_net::MAX_ADDR_MAN {
+        book.add(row(i));
+    }
+    book.save(&peers_path).unwrap();
+
+    let mut cfg = tiny_regtest(dir.path());
+    cfg.listen.p2p = rbitcoin_node::config::P2pListen::Off;
+    cfg.listen.use_seeds = false;
+    // A pinned peer that refuses and a capped run: catch-up gives up, and the
+    // node follows without dialing the book.
+    cfg.max_run_secs = Some(60);
+    let (refused, pin) = rbitcoin_net::testutil::bind_std_loopback();
+    drop(refused);
+    cfg.listen.connect = vec![NetAddr::from_socket(pin)];
+    cfg.listen.health = Some("127.0.0.1:0".parse().unwrap());
+    cfg.rpc.listen = Some("127.0.0.1:0".parse().unwrap());
+    let task = tokio::spawn(run_p2p(cfg));
+    let health = wait_published_listener(dir.path(), "health", Duration::from_secs(15)).await;
+    let rpc = wait_published_listener(dir.path(), "rpc", Duration::from_secs(15)).await;
+    wait_node_following(health, "full book").await;
+    let token = std::fs::read_to_string(dir.path().join("rpc.token")).unwrap();
+    let learned = rpc_post(
+        rpc,
+        token.trim(),
+        r#"{"id":1,"method":"addpeeraddress","params":["12.0.0.1",18444]}"#,
+    )
+    .await;
+    assert_eq!(learned["result"]["success"], true, "{learned}");
+    let _ = rpc_post(rpc, token.trim(), r#"{"id":2,"method":"stop","params":[]}"#).await;
+    tokio::time::timeout(Duration::from_secs(15), task)
+        .await
+        .expect("run_p2p stop timeout")
+        .expect("run_p2p join")
+        .expect("run_p2p exit ok");
+
+    let saved = AddrMan::load(&peers_path).unwrap();
+    let held = |addr: SocketAddr| saved.entry_of(&NetAddr::from_socket(addr)).is_some();
+    assert_eq!(saved.len(), rbitcoin_net::MAX_ADDR_MAN);
+    assert!(held(SocketAddr::from(([12, 0, 0, 1], 18444))));
+    assert!(!held(row(0)), "the evicted row does not come back");
+}
+
 #[test]
 fn startup_index_mode_query_flags_and_prune_guard() {
     let run_fresh = |label: &str, cfg: &NodeConfig, check: fn(&Query, &NodeConfig)| {

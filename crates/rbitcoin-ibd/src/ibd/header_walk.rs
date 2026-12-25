@@ -3276,10 +3276,7 @@ pub(crate) fn take_lane_ask(st: &mut IbdWorkState, peer: usize) -> HeaderAsk {
     if previous {
         lane.prev_peer = None;
     }
-    st.header_walk.header_timeout_peers.remove(&peer);
-    st.header_walk
-        .header_misses
-        .retain(|&asked, _| asked != peer);
+    clear_header_misses(st, peer);
     if fresh {
         HeaderAsk::InWindow
     } else {
@@ -3325,7 +3322,6 @@ pub fn expire_header_ask(st: &mut IbdWorkState) -> Option<usize> {
     if st.header_walk.witness_lead.open == Some(peer) {
         st.header_walk.witness_lead.open = None;
         st.header_walk.witness_lead.tried.insert(peer);
-        let _ = take_asked_tip(st, peer);
         if n >= HEADER_MISS_DISCONNECT {
             finish_header_timeout(st, peer);
         }
@@ -3638,10 +3634,19 @@ fn note_ask(st: &mut IbdWorkState, peer: usize, kind: AskedKind) {
     asks.push_back(kind);
 }
 
-/// The ask role and walk tip this headers message from `peer` answers.
+/// The ask role and walk tip this headers message from `peer` answers. An
+/// answer clears the peer's misses, also when it is late and the walk lane
+/// has moved on to other peers.
 #[doc(hidden)]
 pub fn take_asked_tip(st: &mut IbdWorkState, peer: usize) -> Option<AskedKind> {
-    st.header_walk.asked_tips.get_mut(&peer)?.pop_front()
+    let asked = st.header_walk.asked_tips.get_mut(&peer)?.pop_front()?;
+    clear_header_misses(st, peer);
+    Some(asked)
+}
+
+fn clear_header_misses(st: &mut IbdWorkState, peer: usize) {
+    st.header_walk.header_timeout_peers.remove(&peer);
+    st.header_walk.header_misses.remove(&peer);
 }
 
 pub(crate) fn has_queued_ask(st: &IbdWorkState, peer: usize) -> bool {

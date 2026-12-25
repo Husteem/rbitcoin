@@ -800,9 +800,8 @@ impl AddrMan {
 
     /// Insert or keep existing; never clears known flags when already present.
     ///
-    /// Uncapped so `merge_from` can union then trim. A row this process cannot
-    /// dial is dropped. [`Self::load`] restores the file, then the caller sets
-    /// reachability.
+    /// Uncapped: [`Self::load`] restores the file, then trims and lets the caller
+    /// set reachability. A row this process cannot dial is dropped.
     pub fn add_with_flags(&mut self, addr: SocketAddr, flags: PeerFlags) {
         self.add_with_flags_addr(NetAddr::from_socket(addr), flags);
     }
@@ -1096,19 +1095,6 @@ impl AddrMan {
         for group in self.learned_from.values() {
             *self.taught_by_group.entry(*group).or_insert(0) += 1;
         }
-    }
-
-    /// Merge another book into this one (flag bits OR'd for shared addrs).
-    ///
-    /// Rows this process cannot dial are left out, and a full book leaves out
-    /// an untried row from a source group at its share. Trim after.
-    /// Sources follow [`Self::copy_row_from`].
-    pub fn merge_from(&mut self, other: &AddrMan) {
-        for e in other.entries() {
-            self.copy_row_from(other, e.addr);
-        }
-        self.trim_to_cap(MAX_ADDR_MAN);
-        self.sort_order_ipv4_first();
     }
 
     #[doc(hidden)]

@@ -2049,18 +2049,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         }
     }
     let mempool_flush = lap();
-    if let Ok(g) = shared_peers.lock() {
-        addrman.merge_from(&g);
-    }
-    if let Err(e) = addrman.save(&peers_path) {
-        warn!("peers: final save {}: {e}", peers_path.display());
-    } else {
-        info!(
-            "peers: saved {} address(es) to {}",
-            addrman.len(),
-            peers_path.display()
-        );
-    }
+    save_peer_book(&shared_peers, &peers_path);
     let peers = p2p_stop + lap();
     info!(
         "node: shutdown steps since_request={:?} tail={:?} listeners={listeners:?} \
@@ -3004,19 +2993,25 @@ pub async fn run_ibd_or_skip(
             shutdown,
         ),
     };
-    if let Ok(g) = shared_peers.lock() {
-        *addrman = g.clone();
-    }
-    if let Err(e) = addrman.save(peers_path) {
-        warn!("peers: save {}: {e}", peers_path.display());
-    } else {
-        info!(
-            "peers: saved {} address(es) to {}",
-            addrman.len(),
-            peers_path.display()
-        );
-    }
+    *addrman = save_peer_book(shared_peers, peers_path);
     catch_up
+}
+
+/// Write the live peer book to `path`. Returns the copy that was written.
+fn save_peer_book(shared_peers: &std::sync::Mutex<AddrMan>, path: &Path) -> AddrMan {
+    let book = shared_peers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    match book.save(path) {
+        Ok(()) => info!(
+            "peers: saved {} address(es) to {}",
+            book.len(),
+            path.display()
+        ),
+        Err(e) => warn!("peers: save {}: {e}", path.display()),
+    }
+    book
 }
 
 #[doc(hidden)]

@@ -8782,6 +8782,44 @@ fn an_empty_probe_reply_is_asked_again_from_the_tip() {
     assert!(st.slots[1].chain.left_path_by(&st.height_to_hash, 2));
 }
 
+/// A probe or a checkpoint replay that is answered after its window counts one
+/// miss, and the late reply takes it back. A slow peer is not disconnected for
+/// its second late reply.
+#[test]
+fn a_late_probe_or_replay_answer_clears_its_miss() {
+    for empty in [true, false] {
+        let (_dir, hub, mut st, path, _rx) = probed_path("probe-late-reply", 2);
+        let reply = if empty { vec![] } else { vec![path[1]] };
+        for _ in 0..2 {
+            assert_eq!(expire_header_ask(&mut st), None);
+            assert_eq!(st.header_walk.header_misses.get(&14), Some(&1));
+            // The lane has moved on to another peer by the time 14 answers.
+            note_lane(&mut st, 13);
+            note_lane(&mut st, 15);
+            apply(&mut st, &hub, 14, reply.clone());
+            assert!(
+                !st.header_walk.header_misses.contains_key(&14),
+                "empty={empty}"
+            );
+            st.header_walk.walk = Default::default();
+            st.header_walk.challenge = None;
+            st.header_walk.probe = Some(14);
+            assert!(send_getheaders(&mut st, &hub).unwrap());
+            assert_eq!(st.header_walk.probe_open, Some(14));
+        }
+        assert!(st.slots[1].alive);
+    }
+
+    let (_dir, hub, mut st, _rx2, second, _locator) = two_batches("replay-late-reply");
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    assert_eq!(st.header_walk.witness_lead.open, Some(2));
+    assert_eq!(expire_header_ask(&mut st), None);
+    assert_eq!(st.header_walk.header_misses.get(&2), Some(&1));
+    apply(&mut st, &hub, 2, second);
+    assert!(!st.header_walk.header_misses.contains_key(&2));
+}
+
 /// A peer whose chain ended at the path top announces the next path block
 /// after another peer's header put it on the path. Its chain no longer ends
 /// below that block, so the record is open to a probe again. A peer on a
