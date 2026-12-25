@@ -1992,7 +1992,7 @@ async fn alert_notify_runs_once_when_the_warning_appears() {
         block
     };
     // The first period signals, so the bit is active from the third. The
-    // node has every block up to that one.
+    // node starts with the first two, one block short of that.
     plant_regtest_genesis(dir.path());
     let mut tip = rbitcoin_consensus::testutil::regtest_genesis().header;
     {
