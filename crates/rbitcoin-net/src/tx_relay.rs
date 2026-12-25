@@ -1378,6 +1378,58 @@ impl AcceptPath {
     }
 }
 
+/// The promotion claims of one batch of orphans. Dropped with claims left, as
+/// when an orphan's admit panics, it removes those orphans: a claimed orphan
+/// is skipped by every later promotion and pair, so it would stay parked.
+/// A peer can send them again.
+struct ClaimGuard {
+    hub: Arc<MempoolHub>,
+    open: Vec<(Wtxid, u64)>,
+}
+
+/// Orphans claimed for promotion, with the guard that ends their claims.
+struct ClaimedOrphans {
+    kids: Vec<OrphanSnapshot>,
+    claims: ClaimGuard,
+}
+
+impl ClaimGuard {
+    fn new(hub: &Arc<MempoolHub>, kids: &[OrphanSnapshot]) -> Self {
+        Self {
+            hub: Arc::clone(hub),
+            open: kids
+                .iter()
+                .map(|k| (k.tx.compute_wtxid(), k.claim))
+                .collect(),
+        }
+    }
+
+    fn settled(&mut self, wtxid: &Wtxid) {
+        self.open.retain(|(w, _)| w != wtxid);
+    }
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        if self.open.is_empty() {
+            return;
+        }
+        let hub = Arc::clone(&self.hub);
+        let open = std::mem::take(&mut self.open);
+        // A drop can run on a Tokio worker, which may not take the write lock.
+        crate::reactor::queue_off_pool(move || {
+            let mut g = hub.lock_write();
+            for (wtxid, claim) in open {
+                let _ = g.finish_promote_orphan(
+                    &wtxid,
+                    claim,
+                    rbitcoin_mempool::PromoteOutcome::Rejected,
+                );
+            }
+        });
+    }
+}
+
 fn promote_outcome_of(
     result: &Result<AcceptResult, AcceptError>,
 ) -> rbitcoin_mempool::PromoteOutcome {
@@ -1487,11 +1539,19 @@ enum IsolatedTurn {
         due: u64,
         sends: u32,
     },
+    /// Echo arrived or sends finished; row stays until relay age is restamped.
+    Ending,
 }
 
 impl LocalOrigin {
+    /// A committed local tx. A row left by an earlier admit of the txid
+    /// starts over, so its turn does not go on for this one.
     fn mark(&mut self, txid: Txid) {
-        self.txs.entry(txid).or_insert(IsolatedTurn::Held);
+        self.txs.insert(txid, IsolatedTurn::Held);
+    }
+
+    fn forget(&mut self, txid: &Txid) {
+        self.txs.remove(txid);
     }
 
     /// Queue a held txid for the loop. False when it is not held: never
@@ -1543,11 +1603,6 @@ pub enum IsolatedTake {
     Gone,
     InBlock,
 }
-
-const ENDING: IsolatedTurn = IsolatedTurn::Sent {
-    due: u64::MAX,
-    sends: 0,
-};
 
 fn isolated_resend_delay_secs() -> u64 {
     120 + crate::peer::rand_nonce() % 61
@@ -1794,7 +1849,10 @@ pub struct MempoolHub {
     /// `{datadir}/mempool` — sidecar `unbroadcast` lives here.
     pub dir: PathBuf,
     /// Local txs not yet requested by a peer, plus getdatas that beat the note.
+    /// Taken under the pool lock, so never held across the file write.
     pub unbroadcast: Mutex<Unbroadcast>,
+    /// Serializes the writes of the `unbroadcast` file.
+    unbroadcast_file: Mutex<()>,
     /// Core `ReattemptInitialBroadcast`: node second of the next pass. `0`
     /// schedules the first one.
     unbroadcast_reattempt_at: AtomicU64,
@@ -1868,7 +1926,7 @@ pub struct MempoolHub {
     /// Orphans claimed during a template hold, grouped by confirmed parent;
     /// the outer hold drops and then promotes them once it no longer owns
     /// `template_prev`.
-    deferred_orphans: Mutex<Vec<Vec<OrphanSnapshot>>>,
+    deferred_orphans: Mutex<Vec<ClaimedOrphans>>,
     /// Readers waiting in [`Self::template_prev`] or its async sampler. The
     /// uncontended path does not touch it.
     #[cfg(all(debug_assertions, feature = "testutil"))]
@@ -2648,6 +2706,7 @@ impl MempoolHub {
                 live: unbroadcast,
                 early: HashSet::new(),
             }),
+            unbroadcast_file: Mutex::new(()),
             unbroadcast_reattempt_at: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             pause_before_unbroadcast_note: AtomicBool::new(false),
@@ -2936,36 +2995,54 @@ impl MempoolHub {
         p
     }
 
-    #[doc(hidden)]
-    pub fn unindex_txid(&self, txid: &Txid) -> Vec<[u8; 32]> {
+    /// Drop every row of `txid`. Returns the scripthashes it was indexed under
+    /// and `true` when the `unbroadcast` file is out of date (the caller writes
+    /// it with [`Self::persist_unbroadcast_drop`] once it has released the pool).
+    #[must_use]
+    fn unindex_txid(&self, txid: &Txid) -> (Vec<[u8; 32]>, bool) {
         self.unindex_txids(std::slice::from_ref(txid))
     }
 
-    /// [`Self::unindex_txid`] for txs that left together. The unbroadcast file
-    /// is replaced whole and synced, so they share one write. Returns the
-    /// scripthashes they were indexed under.
-    fn unindex_txids(&self, gone: &[Txid]) -> Vec<[u8; 32]> {
+    /// [`Self::unindex_txid`] for txs that left together, in memory only.
+    /// Returns the scripthashes they were indexed under and `true` when the
+    /// `unbroadcast` file needs rewriting via [`Self::persist_unbroadcast_drop`]
+    /// after releasing the pool.
+    #[must_use]
+    fn unindex_txids(&self, gone: &[Txid]) -> (Vec<[u8; 32]>, bool) {
+        if gone.is_empty() {
+            return (Vec::new(), false);
+        }
         let mut scripthashes = Vec::new();
         for txid in gone {
             scripthashes.extend(self.sh_index.lock().unwrap().remove(txid));
             self.remove_relay_maps(txid);
-            self.local_origin.lock().unwrap().txs.remove(txid);
+            self.local_origin.lock().unwrap().forget(txid);
         }
         let mut u = self.unbroadcast.lock().unwrap();
         let mut dropped = false;
         for txid in gone {
+            u.early.remove(txid);
             if u.live.remove(txid) {
                 dropped = true;
                 rbitcoin_log::info!("{}", Self::unbroadcast_removed_log(txid));
             }
-            u.early.remove(txid);
         }
-        if dropped {
-            let _ = persist_txid_file(&self.dir, UNBROADCAST_FILE, &u.live);
-            #[cfg(debug_assertions)]
-            self.meter_unbroadcast_drops.fetch_add(1, Ordering::Relaxed);
-        }
-        scripthashes
+        (scripthashes, dropped)
+    }
+
+    /// Write the unbroadcast set as it is now. The write is synced to disk, so
+    /// no caller holds the pool or the set.
+    fn persist_unbroadcast(&self) {
+        let _file = self.unbroadcast_file.lock().unwrap();
+        let live = self.unbroadcast.lock().unwrap().live.clone();
+        let _ = persist_txid_file(&self.dir, UNBROADCAST_FILE, &live);
+    }
+
+    /// [`Self::persist_unbroadcast`] for removals that dropped a live entry.
+    fn persist_unbroadcast_drop(&self) {
+        self.persist_unbroadcast();
+        #[cfg(debug_assertions)]
+        self.meter_unbroadcast_drops.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn relay_now_secs(&self) -> u64 {
@@ -2980,22 +3057,32 @@ impl MempoolHub {
     }
 
     /// Index a live tx accepted at `at` (node seconds). The global INV
-    /// backlog decides when it is announced, not this index.
+    /// backlog decides when it is announced, not this index. The rows of
+    /// another witness of `txid` go.
     #[doc(hidden)]
     pub fn insert_relay_maps(&self, txid: Txid, wtxid: Wtxid, seq: u64, at: u64) {
         let gen = self.next_accept_gen.fetch_add(1, Ordering::Relaxed);
-        let mut ix = self.relay_index.lock().unwrap();
-        let ix = &mut *ix;
-        if let Some(prev_w) = ix.wtxid_by_txid.insert(txid, wtxid) {
-            if let Some(prev_at) = ix.accept_at.get(&prev_w).copied() {
-                ix.expiry_order.remove(&(prev_at, prev_w));
-            }
+        let replaced_w = {
+            let mut ix = self.relay_index.lock().unwrap();
+            let ix = &mut *ix;
+            let replaced_w = ix.wtxid_by_txid.insert(txid, wtxid).filter(|&prev| {
+                if let Some(prev_at) = ix.accept_at.remove(&prev) {
+                    ix.expiry_order.remove(&(prev_at, prev));
+                }
+                ix.relay_seq.remove(&prev);
+                ix.accept_gen.remove(&prev);
+                prev != wtxid
+            });
+            ix.relay_seq.insert(wtxid, seq);
+            ix.accept_at.insert(wtxid, at);
+            ix.accept_gen.insert(wtxid, gen);
+            ix.expiry_order.insert((at, wtxid), txid);
+            self.min_live_accept_at.fetch_min(at, Ordering::Relaxed);
+            replaced_w
+        };
+        if let Some(prev_w) = replaced_w {
+            self.inv_sizes.lock().unwrap().remove(&prev_w);
         }
-        ix.relay_seq.insert(wtxid, seq);
-        ix.accept_at.insert(wtxid, at);
-        ix.accept_gen.insert(wtxid, gen);
-        ix.expiry_order.insert((at, wtxid), txid);
-        self.min_live_accept_at.fetch_min(at, Ordering::Relaxed);
     }
 
     #[doc(hidden)]
@@ -3351,6 +3438,7 @@ impl MempoolHub {
         if roots.is_empty() {
             return 0;
         }
+        let mut unsaved = false;
         let n = {
             let mut n = 0usize;
             // One write guard over collect and remove, as Core `Expire` holds
@@ -3372,14 +3460,14 @@ impl MempoolHub {
                     // Already gone from the graph (fee or slot eviction that
                     // did not unindex). Drop the relay maps so the scan can
                     // move past it.
-                    self.unindex_txid(t);
+                    unsaved |= self.unindex_txid(t).1;
                     n += 1;
                 }
             }
             let _ = g.remove_live_txids(&present, Removal::Committed(RemovalReason::Expiry));
             for t in &present {
                 if !g.graph.contains(t) {
-                    self.unindex_txid(t);
+                    unsaved |= self.unindex_txid(t).1;
                     n += 1;
                 }
             }
@@ -3388,6 +3476,9 @@ impl MempoolHub {
             }
             n
         };
+        if unsaved {
+            self.persist_unbroadcast_drop();
+        }
         if n > 0 {
             self.publish_fee_floor();
         }
@@ -4517,13 +4608,16 @@ impl MempoolHub {
                 self.local_origin.lock().unwrap().mark(r.txid);
                 self.persist_private_broadcast();
             }
-            TxOrigin::Relay(Some(_)) if remove_orphan => {
-                let wtxid = tx.compute_wtxid();
-                if !g.orphanage.is_in_flight(&wtxid) {
-                    g.orphanage.remove_wtxid(&wtxid);
+            TxOrigin::Relay(peer) => {
+                // A row here is from a local admit that left the pool.
+                self.local_origin.lock().unwrap().forget(&r.txid);
+                if peer.is_some() && remove_orphan {
+                    let wtxid = tx.compute_wtxid();
+                    if !g.orphanage.is_in_flight(&wtxid) {
+                        g.orphanage.remove_wtxid(&wtxid);
+                    }
                 }
             }
-            TxOrigin::Relay(_) => {}
         }
     }
 
@@ -5006,7 +5100,8 @@ impl MempoolHub {
             for &id in parents {
                 let kids = g.claim_orphan_children(id);
                 if !kids.is_empty() {
-                    batches.push(kids);
+                    let claims = ClaimGuard::new(self, &kids);
+                    batches.push(ClaimedOrphans { kids, claims });
                 }
             }
         }
@@ -5025,7 +5120,7 @@ impl MempoolHub {
         self.promote_orphan_batches_blocking(batches);
     }
 
-    fn take_deferred_orphans(&self) -> Vec<Vec<OrphanSnapshot>> {
+    fn take_deferred_orphans(&self) -> Vec<ClaimedOrphans> {
         std::mem::take(
             &mut *self
                 .deferred_orphans
@@ -5034,7 +5129,7 @@ impl MempoolHub {
         )
     }
 
-    fn promote_orphan_batches_blocking(self: &Arc<Self>, batches: Vec<Vec<OrphanSnapshot>>) {
+    fn promote_orphan_batches_blocking(self: &Arc<Self>, batches: Vec<ClaimedOrphans>) {
         if batches.is_empty() {
             return;
         }
@@ -5366,7 +5461,9 @@ impl MempoolHub {
                         let publish = crate::reactor::off_pool(move || {
                             if hub.relay_indexed(&result.txid) {
                                 hub.unindex_evicted(&result.evicted);
-                                hub.unindex_replaced(&result);
+                                if hub.unindex_txids(&result.replaced).1 {
+                                    hub.persist_unbroadcast_drop();
+                                }
                                 None
                             } else {
                                 Some((result, prevouts, tx_pub))
@@ -5473,8 +5570,8 @@ impl MempoolHub {
     #[doc(hidden)]
     pub fn unindex_if_absent(&self, tx: &Transaction) {
         let txid = tx.compute_txid();
-        if !self.contains(&txid) {
-            self.unindex_txid(&txid);
+        if !self.contains(&txid) && self.unindex_txid(&txid).1 {
+            self.persist_unbroadcast_drop();
         }
     }
 
@@ -5487,7 +5584,10 @@ impl MempoolHub {
             return Vec::new();
         }
         self.note_template_update();
-        let scripthashes = self.unindex_txids(gone);
+        let (scripthashes, unsaved) = self.unindex_txids(gone);
+        if unsaved {
+            self.persist_unbroadcast_drop();
+        }
         self.publish_fee_floor();
         scripthashes
     }
@@ -5567,16 +5667,19 @@ impl MempoolHub {
         self.note_published_chunk_fees(std::slice::from_ref(&r.txid));
     }
 
-    /// Drop what `r` replaced from the index, and return its scripthashes.
-    fn unindex_replaced(&self, r: &AcceptResult) -> Vec<[u8; 32]> {
-        let replaced = r.replaced.iter();
-        replaced.flat_map(|old| self.unindex_txid(old)).collect()
+    /// Drop what `r` replaced from the index, returning its scripthashes and
+    /// whether unbroadcast needs persisting.
+    fn unindex_replaced(&self, r: &AcceptResult) -> (Vec<[u8; 32]>, bool) {
+        self.unindex_txids(&r.replaced)
     }
 
     /// Relay index for one committed tx. Fee-flow metering is separate so a
     /// pair can be one chunk sample.
     fn index_for_relay(&self, tx: &Transaction, r: &AcceptResult, prevouts: &[TxOut]) {
-        let mut removed = self.unindex_replaced(r);
+        let (mut removed, unsaved) = self.unindex_replaced(r);
+        if unsaved {
+            self.persist_unbroadcast_drop();
+        }
         debug_assert!(
             !r.evicted.contains(&r.txid),
             "a successful admit is not in its own eviction set"
@@ -5603,8 +5706,8 @@ impl MempoolHub {
     /// One frame for every already-claimed orphan batch. Nested admits only
     /// record their txid; script verify stays on `rbtc-scripts-*` and takes a
     /// store permit only around its coin reads.
-    async fn promote_batch_with_notes(self: &Arc<Self>, roots: Vec<OrphanSnapshot>) {
-        if roots.is_empty() {
+    async fn promote_batch_with_notes(self: &Arc<Self>, roots: ClaimedOrphans) {
+        if roots.kids.is_empty() {
             return;
         }
         ASYNC_PROMOTE_NOTES
@@ -5648,17 +5751,20 @@ impl MempoolHub {
             }
             for id in batch {
                 let hub = Arc::clone(self);
-                let kids = crate::reactor::off_pool(move || {
-                    let mut g = hub.lock_write();
-                    g.claim_orphan_children(id)
-                })
-                .await;
+                let kids = crate::reactor::off_pool(move || hub.claim_orphans_of(id)).await;
                 self.promote_children_async(kids, turn).await;
             }
         }
     }
 
-    async fn promote_children_async(self: &Arc<Self>, kids: Vec<OrphanSnapshot>, turn: OrphanTurn) {
+    fn claim_orphans_of(self: &Arc<Self>, parent: Txid) -> ClaimedOrphans {
+        let kids = self.lock_write().claim_orphan_children(parent);
+        let claims = ClaimGuard::new(self, &kids);
+        ClaimedOrphans { kids, claims }
+    }
+
+    async fn promote_children_async(self: &Arc<Self>, orphans: ClaimedOrphans, turn: OrphanTurn) {
+        let ClaimedOrphans { kids, mut claims } = orphans;
         let mut work: VecDeque<_> = kids.into_iter().map(|c| (c, false)).collect();
         while let Some((child, retried)) = work.pop_front() {
             let wtxid = child.tx.compute_wtxid();
@@ -5687,6 +5793,8 @@ impl MempoolHub {
                     .await
             {
                 work.push_front((again, false));
+            } else {
+                claims.settled(&wtxid);
             }
         }
     }
@@ -5717,11 +5825,7 @@ impl MempoolHub {
                 return;
             }
             let hub = Arc::clone(self);
-            let kids = crate::reactor::off_pool(move || {
-                let mut g = hub.lock_write();
-                g.claim_orphan_children(parent)
-            })
-            .await;
+            let kids = crate::reactor::off_pool(move || hub.claim_orphans_of(parent)).await;
             self.promote_batch_with_notes(kids).await;
         })
     }
@@ -7218,10 +7322,24 @@ impl MempoolHub {
         self.note_published_chunk_fees(&ids_for_fee);
         let per = us / (accepted.len().max(1) as u64);
         let mut ids = Vec::with_capacity(accepted.len());
-        for (i, (tx, r)) in txs.iter().zip(accepted.iter()).enumerate() {
+        let mut unsaved = false;
+        let mut replaced_shs: Vec<Vec<[u8; 32]>> = Vec::with_capacity(accepted.len());
+        for r in accepted {
+            let (shs, dropped) = self.unindex_replaced(r);
+            unsaved |= dropped;
+            replaced_shs.push(shs);
+        }
+        if unsaved {
+            self.persist_unbroadcast_drop();
+        }
+        for ((i, (tx, r)), mut removed) in txs
+            .iter()
+            .zip(accepted.iter())
+            .enumerate()
+            .zip(replaced_shs)
+        {
             self.meter_accept_wall(per, true);
             self.push_recent(tx, r);
-            let mut removed = self.unindex_replaced(r);
             removed.extend(self.unindex_evicted(&r.evicted));
             // Same relay-age clock as an individual admit (`mempool_limit.py` INV).
             let seq = self.next_relay_seq.fetch_add(1, Ordering::Relaxed);
@@ -7922,7 +8040,9 @@ impl MempoolHub {
         };
         let prevouts = match committed.result {
             Ok(r) => {
-                self.unindex_replaced(&r);
+                if self.unindex_replaced(&r).1 {
+                    self.persist_unbroadcast_drop();
+                }
                 self.unindex_evicted(&r.evicted);
                 committed.prevouts
             }
@@ -9657,8 +9777,8 @@ impl MempoolHub {
             return;
         }
         u.live.insert(txid);
-        let _ = persist_txid_file(&self.dir, UNBROADCAST_FILE, &u.live);
         drop(u);
+        self.persist_unbroadcast();
         // A peer whose own relay flag is off may have read the accept-time
         // release before this note and skipped it. The note itself queues the
         // tx again; the backlog dedupe drops a duplicate still pending.
@@ -9710,14 +9830,16 @@ impl MempoolHub {
                     *returned = true;
                     false
                 }
-                // `Sent` keeps the row visible to `skip_standing_inv` and
+                // `Ending` keeps the row visible to `skip_standing_inv` and
                 // stops the one-shot loop from taking it. The drop is after
-                // the age stamp.
+                // the age stamp. `peer.rs` only calls `note_returned` once
+                // `try_contains_wtxid` proves a standing peer holds this live
+                // witness, so a `Waiting` or `Held` turn also ends here.
+                Some(IsolatedTurn::Ending) | None => false,
                 Some(_) => {
-                    origin.txs.insert(*txid, ENDING);
+                    origin.txs.insert(*txid, IsolatedTurn::Ending);
                     true
                 }
-                None => false,
             }
         };
         if ended {
@@ -9759,10 +9881,10 @@ impl MempoolHub {
             match origin.txs.get(txid) {
                 Some(IsolatedTurn::Taken { returned, sends }) => {
                     let ended = *returned;
-                    // `Sent` keeps the row through the age stamp when `ended`.
+                    // `Ending` keeps the row through the age stamp when `ended`.
                     // The echo has not arrived yet when it is not.
                     let next = if ended {
-                        ENDING
+                        IsolatedTurn::Ending
                     } else {
                         IsolatedTurn::Sent {
                             due: self.relay_now_secs() + isolated_resend_delay_secs(),
@@ -9786,7 +9908,7 @@ impl MempoolHub {
         self.restamp_relay_age(txid);
         let removed = {
             let mut origin = self.local_origin.lock().unwrap();
-            if matches!(origin.txs.get(txid), Some(IsolatedTurn::Sent { .. })) {
+            if matches!(origin.txs.get(txid), Some(IsolatedTurn::Ending)) {
                 origin.txs.remove(txid);
                 true
             } else {
@@ -9827,6 +9949,16 @@ impl MempoolHub {
                 Ordering::Relaxed,
             );
         }
+    }
+
+    /// Whether the turn the isolated loop took for `txid` is still that of the
+    /// live tx. A later admit of the txid starts over ([`Self::note_committed`]).
+    #[doc(hidden)]
+    pub fn isolated_turn_is_open(&self, txid: &Txid) -> bool {
+        matches!(
+            self.local_origin.lock().unwrap().txs.get(txid),
+            Some(IsolatedTurn::Taken { .. })
+        )
     }
 
     pub fn is_local_origin(&self, txid: &Txid) -> bool {
@@ -9905,7 +10037,8 @@ impl MempoolHub {
     pub fn mark_broadcast(&self, txid: &Txid) {
         let mut u = self.unbroadcast.lock().unwrap();
         if u.live.remove(txid) {
-            let _ = persist_txid_file(&self.dir, UNBROADCAST_FILE, &u.live);
+            drop(u);
+            self.persist_unbroadcast();
             return;
         }
         u.early.insert(*txid);
