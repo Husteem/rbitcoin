@@ -151,8 +151,6 @@ pub struct RpcConfig {
     pub work_queue: Option<usize>,
     /// `GET`/`POST /rest/` on this listener. Off unless `--rest` / `rest=`.
     pub rest: bool,
-    /// `--alert-notify` (`%s` = warning text).
-    pub alert_notify: Option<String>,
     /// `-blocksonly`. Mining and raw-mempool listing stay off.
     pub blocksonly: bool,
     /// See [`crate::methods::RpcContext::package_dialect`].
@@ -260,8 +258,6 @@ pub async fn run_rpc(
         addrman,
         logpath: config.datadir.join("debug.log").display().to_string(),
         active: Arc::clone(&active),
-        alert_notify: config.alert_notify.clone(),
-        alert_fired: Arc::new(AtomicBool::new(false)),
         blocksonly: config.blocksonly,
         package_dialect: config.package_dialect,
         client_version: config.client_version,

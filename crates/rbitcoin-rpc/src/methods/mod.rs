@@ -267,10 +267,6 @@ pub struct RpcContext {
     pub addrman: Arc<std::sync::Mutex<rbitcoin_net::AddrMan>>,
     /// Core `getrpcinfo.logpath` (`{datadir}/debug.log`).
     pub logpath: String,
-    /// Core `-alertnotify` (`%s` = warning). Fired once when warnings appear.
-    pub alert_notify: Option<String>,
-    /// Latches after the first alertnotify invocation.
-    pub alert_fired: Arc<AtomicBool>,
     /// `-blocksonly`: the pool accepts local transactions and does not relay
     /// them. Mining and raw-mempool listing stay off for the life of the node.
     pub blocksonly: bool,

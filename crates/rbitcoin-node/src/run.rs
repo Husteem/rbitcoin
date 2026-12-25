@@ -1,3 +1,4 @@
+use crate::alert::spawn_alert_notify;
 use crate::config::{
     parse_btc_to_sat, parse_connect_target, ListenOpts, NodeConfig, ParsedConnect,
 };
@@ -263,7 +264,6 @@ pub async fn start_rpc_listener(
             rbitcoin_primitives::rbitcoin_subversion(env!("CARGO_PKG_VERSION"), &config.uacomments)
                 .unwrap_or_else(|_| format!("/rbitcoin:{}/", env!("CARGO_PKG_VERSION"))),
         ),
-        alert_notify: config.alert_notify.clone(),
         blocksonly: config.mempool.blocksonly,
         package_dialect: config.rpc.package_dialect,
         client_version: config.rpc.client_version,
@@ -1600,6 +1600,10 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         let mut last_tip_change = Instant::now();
         let stale_tip = config.stale_tip;
         let mut tip_rx = node.hub.subscribe_tips();
+        let alert = config
+            .alert_notify
+            .clone()
+            .map(|cmd| spawn_alert_notify(cmd, Arc::clone(&node.hub), config.network));
         let mut perf_tick = tokio::time::interval(config.tip_perf_every);
         let mut rss_cadence = RssCadence::default();
         perf_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1952,6 +1956,9 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             info!("node: stale tip — replacing outbound {evict_id}");
             queue_outbound_full_relay(&node.peers, &shared_peers, &replacement);
             node.peers.note_outbound_pass(OutboundPass::Rotated);
+        }
+        if let Some(task) = alert {
+            task.abort();
         }
     }
 

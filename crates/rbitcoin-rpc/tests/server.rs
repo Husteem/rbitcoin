@@ -87,7 +87,6 @@ fn regtest_rpc(dir: &std::path::Path) -> RpcConfig {
         subversion: None,
         work_queue: None,
         rest: false,
-        alert_notify: None,
         blocksonly: false,
         package_dialect: false,
         client_version: 190_000,
@@ -3366,8 +3365,6 @@ fn gbt_prev_ctx() -> (
         active: Arc::new(std::sync::Mutex::new(
             rbitcoin_rpc::methods::RpcActive::default(),
         )),
-        alert_notify: None,
-        alert_fired: Arc::new(AtomicBool::new(false)),
         blocksonly: false,
         package_dialect: false,
         client_version: 190_000,
@@ -4248,8 +4245,6 @@ fn http_wait_ctx_on(
         active: Arc::new(std::sync::Mutex::new(
             rbitcoin_rpc::methods::RpcActive::default(),
         )),
-        alert_notify: None,
-        alert_fired: Arc::new(AtomicBool::new(false)),
 
         blocksonly: false,
         package_dialect: false,
