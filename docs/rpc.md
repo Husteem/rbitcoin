@@ -604,7 +604,7 @@ All networks. Same `ChainHub::ensure_header` as P2P `headers`. Hex may be an 80-
 
 ### `waitforblock` / `waitforblockheight` / `waitfornewblock`
 
-All networks. The timeout is in milliseconds, 30 seconds when omitted and at most 120 seconds. Core waits without end at 0; here 0 waits the full 120 seconds. The reply is the tip, also when the wait runs out, so check its `hash` or `height`. A `blockhash` that is not 64 hex digits is an error at once.
+All networks. The timeout is in milliseconds, 30 seconds when omitted and at most 120 seconds. Core waits without end at 0; here 0 waits the full 120 seconds. The reply is the tip, also when the wait runs out, so check its `hash` or `height`. A `blockhash` that is not 64 hex digits, with or without `0x`, is an error at once.
 
 `waitfornewblock` takes Core's `current_tip` (position 1, or by name): the hash the caller last saw, parsed as a hash so hex case does not matter.
 
