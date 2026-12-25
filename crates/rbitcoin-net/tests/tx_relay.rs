@@ -44,7 +44,7 @@ fn block_on<T>(fut: impl std::future::Future<Output = T>) -> T {
         .block_on(fut)
 }
 
-/// Runs `prepare_admit_only` + script check + `commit_sampled` + publish with
+/// Runs `prepare_admit_only` + script check + `commit_sampled_inner` with
 /// a caller-supplied `UtxoProvider`. Used only by white-box coin-recheck tests
 /// (`ProbeUtxo`, `ReorgBeforeCommit`) after the sync admission mirror was deleted.
 fn accept_with_custom_utxo(
@@ -70,16 +70,21 @@ fn accept_with_custom_utxo(
         rbitcoin_consensus::verify_tx_scripts_rules(prep.prevouts.clone(), tx.clone(), prep.rules);
     let script_us = t_script.elapsed().as_micros() as u64;
     let prep = MempoolHub::apply_script_admit(tx, prep, verified, script_us, &spec, &mut stages)?;
-    let (committed, us) = hub.commit_sampled(tx, prep, utxo, origin, None, stages, lock_us, t0);
+    let (committed, us, dirty, _) = hub.commit_sampled_inner(
+        tx,
+        prep,
+        utxo,
+        origin,
+        rbitcoin_net::tx_relay::AdmitUnbroadcast::Skip,
+        None,
+        stages,
+        lock_us,
+        t0,
+    );
+    dirty.persist_in(hub);
     match committed.result {
-        Ok(r) => {
-            hub.publish_indexed(tx, &r, &committed.prevouts);
-            Ok(r)
-        }
-        Err(e) => {
-            hub.unindex_evicted(&committed.failed_evict);
-            hub.finish_accept_err(us, e)
-        }
+        Ok(r) => Ok(r),
+        Err(e) => hub.finish_accept_err(us, e),
     }
 }
 
@@ -2644,10 +2649,14 @@ fn child_failure_restores_the_replaced_conflict() {
     hub.set_relay_enabled(true);
     let victim = spend_true(cbs[0], 1_000, spk.clone());
     let victim_id = victim.compute_txid();
+    let mut ann_rx = hub.subscribe_announces();
     hub.admit_from(&victim, TxOrigin::Local).expect("victim");
+    hub.note_unbroadcast(victim_id);
+    assert_eq!(ann_rx.try_recv().expect("victim announce").txid, victim_id);
     assert!(hub.scripthash_indexes_tx(&sh, &victim_id));
     assert!(hub.relay_indexed(&victim_id));
     assert!(hub.is_local_origin(&victim_id));
+    assert!(hub.is_unbroadcast(&victim_id));
     let entered = q.tip_height().unwrap().0;
     assert_eq!(hub.accept_height_txid(&victim_id), Some(entered));
 
@@ -2692,6 +2701,14 @@ fn child_failure_restores_the_replaced_conflict() {
     assert!(
         hub.is_local_origin(&victim_id),
         "restoring the conflict keeps its local-origin mark"
+    );
+    assert!(
+        hub.is_unbroadcast(&victim_id),
+        "restoring the conflict keeps its unbroadcast mark"
+    );
+    assert!(
+        ann_rx.try_recv().is_err(),
+        "restoring the conflict must not re-announce it"
     );
     assert_eq!(
         hub.accept_height_txid(&victim_id),
@@ -3052,35 +3069,8 @@ fn unindex_drops_relay_seq_and_accept_at() {
     assert!(hub.contains(&stay.compute_txid()));
     assert!(hub.relay_seq_of(&gone_w).is_none());
     assert!(hub.relay_seq_of(&stay_w).is_some());
-    // A live tx stays indexed. A gone tx drops its maps, parked or not:
-    // parked is not a tx the node has.
-    hub.unindex_if_absent(&stay);
+    // A live tx stays indexed after a sibling is removed for a block.
     assert!(hub.relay_seq_of(&stay_w).is_some());
-    let orphan = tx_v2(
-        vec![tx_in_rbf(Txid::from_byte_array([0x7eu8; 32]), 0)],
-        vec![op_true_out(1)],
-    );
-    assert!(matches!(
-        hub.admit(&orphan),
-        Err(AcceptError::Orphaned { .. })
-    ));
-    let orphan_w = orphan.compute_wtxid();
-    hub.insert_relay_maps(orphan.compute_txid(), orphan_w, 1, hub.relay_now_secs());
-    assert!(hub.relay_seq_of(&orphan_w).is_some());
-    hub.unindex_if_absent(&orphan);
-    assert!(
-        hub.relay_seq_of(&orphan_w).is_none(),
-        "a parked orphan is not indexed"
-    );
-    let absent = spend_true(cbs[2], 3_000, op_true_script());
-    let absent_w = absent.compute_wtxid();
-    hub.insert_relay_maps(absent.compute_txid(), absent_w, 1, hub.relay_now_secs());
-    assert!(hub.relay_seq_of(&absent_w).is_some());
-    hub.unindex_if_absent(&absent);
-    assert!(
-        hub.relay_seq_of(&absent_w).is_none(),
-        "a tx in neither the graph nor the orphanage drops its relay maps"
-    );
     hub.note_mock_now(40);
     assert!(!hub.tx_inv_due(&gone_w));
     assert!(hub.tx_inv_due(&stay_w));
@@ -11627,5 +11617,215 @@ fn echo_after_requeue_ends_isolated_turn() {
         hub.accept_time_txid(&txid),
         Some(1_181),
         "echo of requeued send did not restamp relay age"
+    );
+}
+
+#[test]
+fn peer_admit_clears_stale_unbroadcast() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let tx = spend_true(cbs[0], 10_000, op_true_script());
+    let txid = tx.compute_txid();
+    hub.admit_from(&tx, TxOrigin::Local).expect("local");
+    hub.note_unbroadcast(txid);
+    assert!(hub.is_unbroadcast(&txid));
+    hub.lock_write()
+        .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
+    peer_tx(&hub, &tx, 7).expect("peer brings it back");
+    assert!(
+        !hub.is_unbroadcast(&txid),
+        "peer admit left stale unbroadcast mark"
+    );
+}
+
+#[test]
+fn re_admit_with_unbroadcast_keeps_mark_and_rows() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let tx = spend_true(cbs[0], 10_000, op_true_script());
+    let txid = tx.compute_txid();
+    let mut rx = hub.subscribe_announces();
+    hub.admit_from(&tx, TxOrigin::Local).expect("local");
+    hub.note_unbroadcast(txid);
+    hub.lock_write()
+        .remove_txid_tree(&txid, rbitcoin_mempool::Removal::Undo);
+    block_on(hub.broadcast_local_unbroadcast_async(tx.clone(), None)).expect("re-admit");
+    assert!(hub.relay_seq_of(&tx.compute_wtxid()).is_some());
+    assert!(
+        hub.is_unbroadcast(&txid),
+        "re-admit with AdmitUnbroadcast::Record did not record unbroadcast"
+    );
+    while let Ok(ann) = rx.try_recv() {
+        if ann.txid == txid {
+            assert!(hub.contains(&txid), "announced absent tx");
+        }
+    }
+}
+
+#[test]
+fn blocksonly_peer_1p1c_parent_records_unbroadcast() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let spk = op_true_script();
+    let parent = spend_true(cbs[0], 1, spk.clone());
+    let child = spend_vout(
+        OutPoint::new(parent.compute_txid(), 0),
+        parent.output[0].value.to_sat() - 50_000,
+    );
+    let (parent_id, child_id) = (parent.compute_txid(), child.compute_txid());
+    assert!(matches!(
+        block_on(hub.accept_tx_from_work(child, TxOrigin::Relay(Some(7)), None)),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    block_on(hub.accept_tx_from_work_marked(
+        parent,
+        TxOrigin::Relay(Some(7)),
+        rbitcoin_net::tx_relay::AdmitUnbroadcast::Record,
+        None,
+    ))
+    .expect("1p1c pair admits");
+    assert!(hub.contains(&parent_id) && hub.contains(&child_id));
+    assert!(
+        hub.is_unbroadcast(&parent_id),
+        "1p1c pair parent dropped AdmitUnbroadcast::Record"
+    );
+    assert!(
+        !hub.is_unbroadcast(&child_id),
+        "1p1c pair child should not be marked unbroadcast"
+    );
+}
+
+#[test]
+fn load_core_mempool_dat_marks_unbroadcast_before_announce() {
+    use rbitcoin_mempool::{CoreDatTx, CoreMempoolDat};
+    use rbitcoin_net::tx_relay::CoreDatImport;
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let now = 1_700_000_000i64;
+    hub.note_mock_now(now as u64);
+    let tx1 = spend_true(cbs[0], 10_000, op_true_script());
+    let tx2 = spend_true(cbs[1], 10_000, op_true_script());
+    let tx1_id = tx1.compute_txid();
+    let tx2_id = tx2.compute_txid();
+    let mut ann_rx = hub.subscribe_announces();
+    let (ran_tx, ran_rx) = std::sync::mpsc::channel::<()>();
+    let (rel_tx, rel_rx) = std::sync::mpsc::channel::<()>();
+    hub.set_before_scripts(tx2_id, move || {
+        let _ = ran_tx.send(());
+        let _ = rel_rx.recv();
+    });
+    let dat = CoreMempoolDat {
+        txs: vec![
+            CoreDatTx {
+                tx: tx1,
+                time: now,
+                fee_delta: 0,
+            },
+            CoreDatTx {
+                tx: tx2,
+                time: now,
+                fee_delta: 0,
+            },
+        ],
+        deltas: Default::default(),
+        unbroadcast: std::iter::once(tx1_id).collect(),
+    };
+    let hub_t = Arc::clone(&hub);
+    std::thread::scope(|s| {
+        let job = s.spawn(move || {
+            hub_t.load_core_mempool_dat(
+                dat,
+                CoreDatImport {
+                    use_current_time: false,
+                    apply_fee_delta_priority: false,
+                    apply_unbroadcast_set: true,
+                },
+            );
+        });
+        ran_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("tx2 never reached scripts");
+        let ann = ann_rx.try_recv();
+        let marked = hub.is_unbroadcast(&tx1_id);
+        let _ = rel_tx.send(());
+        job.join().unwrap();
+        assert_eq!(ann.expect("announce").txid, tx1_id);
+        assert!(
+            marked,
+            "load_core_mempool_dat announced tx1 before marking it unbroadcast"
+        );
+    });
+}
+
+#[test]
+fn pair_publish_keeps_make_room_victim_re_admitted_before_publish() {
+    use rbitcoin_store::script_hash;
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let spk = op_true_script();
+    let sh = script_hash(spk.as_bytes());
+    {
+        let mut g = hub.lock_write();
+        rbitcoin_mempool::testutil::pin_live_limit(&mut g.store);
+        g.store.live_limit = 4;
+    }
+    let victim = spend_true(cbs[0], 1_000, spk.clone());
+    let other = spend_true(cbs[1], 10_000, spk.clone());
+    let third = spend_true(cbs[3], 20_000, spk.clone());
+    let victim_id = victim.compute_txid();
+    let victim_w = victim.compute_wtxid();
+    hub.admit(&victim).expect("victim");
+    hub.admit(&other).expect("other");
+    hub.admit(&third).expect("third");
+    // Now live_count (3) >= slot_max (3) and > live_limit (2), so parent's
+    // make_room() evicts victim.
+    {
+        let mut g = hub.lock_write();
+        g.store.slot_max = 3;
+        g.store.live_limit = 2;
+    }
+
+    let parent = spend_true(cbs[2], 1, spk);
+    let child = spend_vout(
+        OutPoint::new(parent.compute_txid(), 0),
+        parent.output[0].value.to_sat() - 50_000,
+    );
+    let (parent_id, child_id) = (parent.compute_txid(), child.compute_txid());
+    assert!(matches!(
+        block_on(hub.accept_tx_from_work(child, TxOrigin::Relay(Some(7)), None)),
+        Err(AcceptError::Orphaned { .. })
+    ));
+
+    hub.pause_after_tentative_commit
+        .store(true, Ordering::Release);
+    let hub_p = Arc::clone(&hub);
+    let pair = std::thread::spawn(move || {
+        block_on(hub_p.accept_tx_from_work(parent, TxOrigin::Relay(Some(7)), None))
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !hub.tentative_commit_parked.load(Ordering::Acquire) {
+        assert!(std::time::Instant::now() < deadline, "pair never parked");
+        std::thread::yield_now();
+    }
+    assert!(
+        !hub.contains(&victim_id),
+        "make_room must have evicted victim"
+    );
+    // Open a slot and bring victim back before the pair publishes.
+    {
+        let mut g = hub.lock_write();
+        g.store.slot_max = 10;
+        g.store.live_limit = 10;
+    }
+    hub.prioritise_tx(victim_id, 50_000);
+    hub.admit(&victim).expect("re-admit victim");
+    assert!(hub.contains(&victim_id));
+    hub.pause_after_tentative_commit
+        .store(false, Ordering::Release);
+    pair.join().unwrap().expect("pair commits");
+    assert!(hub.contains(&parent_id) && hub.contains(&child_id));
+    assert!(hub.contains(&victim_id));
+    assert!(
+        hub.relay_seq_of(&victim_w).is_some(),
+        "pair publish wiped live re-admitted victim relay rows"
+    );
+    assert!(
+        hub.scripthash_indexes_tx(&sh, &victim_id),
+        "pair publish wiped live re-admitted victim scripthash rows"
     );
 }

@@ -1683,7 +1683,7 @@ fn opt_out_local_beat(ctx: &RpcContext, mp: &MempoolHub, coinbase: Txid, p2p_par
     assert_eq!(local_entry["ancestorcount"], 1);
     assert_eq!(local_entry["bip125-replaceable"], false);
 
-    mp.mark_broadcast(&local.compute_txid());
+    let _ = mp.take_servable_tx_or_busy(&local.compute_wtxid());
     let info = rpc_ok0(ctx, "getmempoolinfo");
     assert_eq!(
         info["unbroadcastcount"], 0,
@@ -7818,21 +7818,26 @@ fn overlapping_generate_mines_the_pool_tx_once() {
     assert!(!ctx.mempool.contains(&txid));
 }
 
-/// Unbroadcast note under publish-to-note race: aborting `sendrawtransaction`
-/// or `submitpackage` still records unbroadcast on the admit task, while a
-/// peer `getdata` in that window keeps the tx broadcast.
+/// `sendrawtransaction` and `submitpackage` mark `unbroadcast` inside the
+/// commit write lock, so announce subscribers see it immediately, an aborted
+/// request before scripts still commits with the mark, and `GETDATA`
+/// (`take_servable_tx_or_busy`) clears it.
 #[cfg(debug_assertions)]
 #[test]
 fn unbroadcast_note_survives_request_drop_and_respects_getdata() {
-    // 1. Aborted sendrawtransaction and submitpackage still record unbroadcast.
     for is_package in [false, true] {
         let (ctx, _dir, _hub) = mature_ctx();
         let (hex, tx) = spend_generated_coinbase(&ctx, 1, 50_0000_0000 - 1_000, op_true_script());
         let txid = tx.compute_txid();
         let ctx = Arc::new(ctx);
         let mp = Arc::clone(&ctx.mempool);
-        mp.pause_before_unbroadcast_note
-            .store(true, Ordering::Release);
+        let mut ann = mp.subscribe_announces();
+        let (ran_tx, ran_rx) = std::sync::mpsc::channel();
+        let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+        mp.set_before_scripts(txid, move || {
+            let _ = ran_tx.send(());
+            let _ = rel_rx.recv();
+        });
         let params = if is_package {
             RpcParams::positional(vec![json!([hex])])
         } else {
@@ -7853,69 +7858,32 @@ fn unbroadcast_note_survives_request_drop_and_respects_getdata() {
                 }
             });
             let deadline = Instant::now() + Duration::from_secs(5);
-            while !mp.contains(&txid) || !mp.unbroadcast_note_parked.load(Ordering::Acquire) {
-                assert!(
-                    Instant::now() < deadline,
-                    "{label} did not park between publish and the note"
-                );
+            while ran_rx.try_recv().is_err() {
+                assert!(Instant::now() < deadline, "{label} never reached scripts");
                 tokio::task::yield_now().await;
             }
-            assert_eq!(mp.unbroadcast_count(), 0, "{label}: note ran before drop");
             job.abort();
             let _ = job.await;
-            assert_eq!(
-                mp.unbroadcast_count(),
-                0,
-                "{label}: abort ran the note on the request"
-            );
-            assert!(
-                mp.unbroadcast_note_parked.load(Ordering::Acquire),
-                "{label}: abort cancelled the admit task"
-            );
-            mp.pause_before_unbroadcast_note
-                .store(false, Ordering::Release);
+            let _ = rel_tx.send(());
             let deadline = Instant::now() + Duration::from_secs(5);
             while mp.unbroadcast_count() == 0 {
                 assert!(
                     Instant::now() < deadline,
-                    "dropped {label} skipped the unbroadcast note"
+                    "dropped {label} skipped the unbroadcast mark"
                 );
                 tokio::task::yield_now().await;
             }
-        });
-    }
-
-    // 2. Peer getdata in the publish-to-note window keeps the tx broadcast.
-    {
-        let (ctx, _dir, _hub) = mature_ctx();
-        let (hex, tx) = spend_generated_coinbase(&ctx, 1, 50_0000_0000 - 1_000, op_true_script());
-        let txid = tx.compute_txid();
-        let ctx = Arc::new(ctx);
-        let mp = Arc::clone(&ctx.mempool);
-        mp.pause_before_unbroadcast_note
-            .store(true, Ordering::Release);
-        let params = RpcParams::positional(vec![json!(hex)]);
-        request_task_runtime().block_on(async move {
-            let ctx_job = Arc::clone(&ctx);
-            let job =
-                tokio::spawn(async move { sendrawtransaction_async(&ctx_job, &params).await });
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !mp.contains(&txid) || !mp.unbroadcast_note_parked.load(Ordering::Acquire) {
-                assert!(
-                    Instant::now() < deadline,
-                    "sendraw did not park between publish and the note"
-                );
-                tokio::task::yield_now().await;
-            }
-            assert_eq!(mp.unbroadcast_count(), 0, "the note ran before getdata");
-            mp.mark_broadcast(&txid);
-            mp.pause_before_unbroadcast_note
-                .store(false, Ordering::Release);
-            job.await.expect("join").expect("sendraw");
+            let got = tokio::time::timeout(Duration::from_secs(5), ann.recv())
+                .await
+                .expect("announce timeout")
+                .expect("announce");
+            assert_eq!(got.txid, txid);
             assert!(
-                !mp.is_unbroadcast(&txid),
-                "getdata before the note left the tx unbroadcast"
+                mp.is_unbroadcast(&txid),
+                "{label}: unbroadcast not visible at announce"
             );
+            let _ = mp.take_servable_tx_or_busy(&tx.compute_wtxid());
+            assert!(!mp.is_unbroadcast(&txid));
         });
     }
 }

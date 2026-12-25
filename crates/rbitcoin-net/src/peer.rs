@@ -4496,10 +4496,14 @@ pub async fn serve_mempool_getdata(
     if !announced && !mp.serves_unannounced(&txid, &wtxid, last_inv) {
         return Ok(false);
     }
-    let Some(tx) = pool_read(mp, move |mp| mp.pool_tx_or_busy(&wtxid)).await? else {
+    let Some((tx, cleared)) = pool_read(mp, move |mp| mp.take_servable_tx_or_busy(&wtxid)).await?
+    else {
         return Ok(false);
     };
-    mp.mark_broadcast(&txid);
+    if cleared {
+        let mp_p = Arc::clone(mp);
+        crate::reactor::queue_off_pool(move || mp_p.persist_unbroadcast());
+    }
     out_tx.send(NetworkMessage::Tx(getdata_tx(item, tx)))?;
     Ok(true)
 }
@@ -9270,16 +9274,23 @@ pub async fn on_tx(
             let task = crate::reactor::spawn_with_store_budget(async move {
                 let mp = Arc::clone(&mp_task);
                 mp.admit_then_promote(async move {
+                    let mark = if !mp_task.relay_enabled() {
+                        crate::tx_relay::AdmitUnbroadcast::Record
+                    } else {
+                        crate::tx_relay::AdmitUnbroadcast::Skip
+                    };
                     let result = mp_task
-                        .accept_tx_from_work(tx_task, crate::tx_relay::TxOrigin::Relay(from), None)
+                        .accept_tx_from_work_marked(
+                            tx_task,
+                            crate::tx_relay::TxOrigin::Relay(from),
+                            mark,
+                            None,
+                        )
                         .await;
-                    if let Ok(r) = &result {
-                        if !mp_task.relay_enabled() {
-                            mp_task.note_unbroadcast(r.txid);
-                            mp_task.notify_inv_flush();
-                            if let (Some(h), Some(ph)) = (hub_arc.as_ref(), peers.as_ref()) {
-                                flush_tx_invs(h, ph.as_ref());
-                            }
+                    if result.is_ok() && !mp_task.relay_enabled() {
+                        mp_task.notify_inv_flush();
+                        if let (Some(h), Some(ph)) = (hub_arc.as_ref(), peers.as_ref()) {
+                            flush_tx_invs(h, ph.as_ref());
                         }
                     }
                     let _ = settled.send(result);
