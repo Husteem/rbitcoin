@@ -769,6 +769,45 @@ fn index_past_the_archive_is_recollected() {
     assert!(q.sh_is_tip_ready());
 }
 
+/// The same cut, but the next start has `--sh-index` off and appends a block
+/// that takes the cut number. Turning the index back on must not read the cut
+/// create's posting as that block's (#2039).
+#[test]
+fn index_past_the_archive_is_dropped_with_the_index_off() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-past-archive-off");
+    seed_direct_chain(&q, 3);
+    let _ = q.finalize_sh_runs().unwrap();
+    q.join_tip_flush().unwrap();
+    in_flight_create(&q, 0xb1);
+    let last = q.store.txs.count();
+    q.backfill_sh_creates_from_class_a().unwrap();
+    let path = q.store.path().to_path_buf();
+    drop(q);
+    let _ = std::fs::remove_file(path.join(rbitcoin_store::tx_table::CLASS_A_SYNCED_NAME));
+
+    let q = Query::open_or_create_tiny(&path).unwrap();
+    q.set_sh_index_enabled(false);
+    q.discard_unproven_scripthash_head().unwrap();
+    q.enter_direct_index_mode_sh(false).unwrap();
+    extend_direct_chain(&q, 1);
+    assert_eq!(q.store.txs.count(), last, "the block took the cut number");
+    q.join_tip_flush().unwrap();
+    drop(q);
+
+    let q = Query::open_or_create_tiny(&path).unwrap();
+    q.set_sh_index_enabled(true);
+    q.discard_unproven_scripthash_head().unwrap();
+    q.enter_direct_index_mode().unwrap();
+    let _ = q.finalize_sh_runs().unwrap();
+    assert!(q.sh_is_tip_ready());
+    let history = |spk: &[u8]| {
+        q.scripthash_history(&rbitcoin_store::script_hash(spk))
+            .unwrap_or_default()
+    };
+    assert!(history(&[0x51, 0xb1]).is_empty(), "the cut create's script");
+    assert_eq!(history(&[0x51, 3]).len(), 1, "the block's own script");
+}
+
 /// Collect the unsorted keys, and with `posts` the postings, through the
 /// whole archive, then reopen as after an older binary: no synced mark, so
 /// open cuts every create no block range committed.
