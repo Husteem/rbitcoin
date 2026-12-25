@@ -198,7 +198,6 @@ fn full_rbf_and_staged_commit(life: &mut Life) -> (OutPoint, Txid) {
     life.accept(&low).unwrap();
     let r = life.accept(&high).expect("full RBF");
     assert_eq!(r.replaced, vec![low.compute_txid()]);
-    assert!(!r.replaced_scripthashes.is_empty());
     assert!(!life.live(&low));
     let err = life.accept(&low).unwrap_err();
     assert!(matches!(err, AcceptError::RbfInsufficient), "{err}");

@@ -7702,7 +7702,7 @@ fn on_tx_announce_none_lagged_closed_are_ok() {
     let ann = rbitcoin_net::tx_relay::MempoolAnnounce {
         txid,
         replaced: Vec::new(),
-        replaced_scripthashes: Vec::new(),
+        removed_scripthashes: Vec::new(),
         scripthashes: Vec::new(),
         outpoints: Default::default(),
     };

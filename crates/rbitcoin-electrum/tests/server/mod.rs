@@ -274,9 +274,8 @@ async fn config_helpers_and_param_parsers() {
     assert_eq!(tick_scan(Some(2), Some(1)), Some(None));
     assert_eq!(tick_scan(None, Some(0)), Some(None));
     let mut last = HashMap::new();
-    let mut subs = HashSet::new();
     let sh = [9u8; 32];
-    subs.insert(sh);
+    let subs = HashMap::from([(sh, String::new())]);
     let first = take_new_status(&mut last, &subs, sh, "aa".into()).unwrap();
     assert_eq!(first, "aa");
     assert!(take_new_status(&mut last, &subs, sh, "aa".into()).is_none());
@@ -358,7 +357,7 @@ fn restatus_notes_scans_intermediate_tick_heights() {
         let _ = q.sample_reset_sh_posting_loads();
         let _ = q.sample_reset_block_touch_builds();
     }
-    let only_tip = restatus_notes(&q, None, &[sh], Some(&[1]));
+    let only_tip = restatus_notes(&q, None, &[(sh, String::new())], Some(&[1]));
     assert!(
         only_tip.is_empty(),
         "height 1 does not touch the OP_TRUE script"
@@ -369,7 +368,7 @@ fn restatus_notes_scans_intermediate_tick_heights() {
         0,
         "an untouched subscription loads no posting list"
     );
-    let again = restatus_notes(&q, None, &[sh], Some(&[1]));
+    let again = restatus_notes(&q, None, &[(sh, String::new())], Some(&[1]));
     assert!(again.is_empty());
     #[cfg(debug_assertions)]
     assert_eq!(
@@ -377,11 +376,11 @@ fn restatus_notes_scans_intermediate_tick_heights() {
         1,
         "every connection shares one touch set per block"
     );
-    let range = restatus_notes(&q, None, &[sh], Some(&[1, 0]));
+    let range = restatus_notes(&q, None, &[(sh, String::new())], Some(&[1, 0]));
     assert_eq!(range.len(), 1, "range must include the height-0 create");
     // A height whose touch set cannot be read (no block at 7) could have
     // touched any script, so every subscription is read again.
-    let unreadable = restatus_notes(&q, None, &[sh], Some(&[1, 7]));
+    let unreadable = restatus_notes(&q, None, &[(sh, String::new())], Some(&[1, 7]));
     assert_eq!(
         unreadable.len(),
         1,
@@ -425,10 +424,10 @@ async fn torn_key_read_answers_rebuilding_and_latches_for_every_script() {
         "scripthash index rebuilding"
     );
     let sh = rbitcoin_store::script_hash(heavy);
-    assert!(settled_restatus_notes(&q, None, &[sh], None).is_none());
+    assert!(settled_restatus_notes(&q, None, &[(sh, String::new())], None).is_none());
     assert!(q.rebuild_sh_if_degraded(None).unwrap());
     assert_eq!(history(handle.local_addr, heavy).await.unwrap(), healthy);
-    assert!(settled_restatus_notes(&q, None, &[sh], None).is_some());
+    assert!(settled_restatus_notes(&q, None, &[(sh, String::new())], None).is_some());
     handle.shutdown().await;
 }
 
@@ -547,7 +546,7 @@ async fn tcp_unsub_fees_package_and_shutdown() {
 
 fn assert_sh_degraded_and_stale_join() {
     let mut last = HashMap::from([([1u8; 32], "x".into()), ([2u8; 32], "y".into())]);
-    let subs = HashSet::from([[2u8; 32]]);
+    let subs = HashMap::from([([2u8; 32], String::new())]);
     drop_unsubscribed_status(&mut last, &subs);
     assert_eq!(last.get(&[2u8; 32]), Some(&"y".to_string()));
     assert!(!last.contains_key(&[1u8; 32]));
@@ -555,7 +554,7 @@ fn assert_sh_degraded_and_stale_join() {
     let (_dir, q) = tmp_store();
     let sh = rbitcoin_store::script_hash(&[0x51]);
     let mut rescan = false;
-    assert!(settled_restatus_notes(&q, None, &[sh], None).is_some());
+    assert!(settled_restatus_notes(&q, None, &[(sh, String::new())], None).is_some());
     assert!(!sh_tick_blocked(&q, &mut rescan), "healthy: read");
     assert!(!rescan);
 
@@ -565,7 +564,7 @@ fn assert_sh_degraded_and_stale_join() {
     assert!(guard.is_some());
     q.mark_sh_degraded("test fault");
     assert!(
-        settled_restatus_notes(&q, None, &[sh], None).is_none(),
+        settled_restatus_notes(&q, None, &[(sh, String::new())], None).is_none(),
         "degraded index must not produce statuses"
     );
     assert!(sh_tick_blocked(&q, &mut rescan), "degraded: skip");
@@ -1047,11 +1046,11 @@ fn subscription_restatus_waits_without_a_pool_thread() {
             .await;
         let (_read, write) = tokio::io::duplex(256);
         let mut writer = ConnWrite::new(write, Duration::from_secs(2));
-        let subs = HashSet::new();
+        let mut subs = HashMap::new();
         let mut last = HashMap::new();
         let q2 = Arc::clone(&q);
         let notes = tokio::spawn(async move {
-            emit_sh_notes(&mut writer, &q2, None, &subs, &mut last, None).await
+            emit_sh_notes(&mut writer, &q2, None, &mut subs, &mut last, None).await
         });
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(
@@ -2467,7 +2466,7 @@ fn empty_mempool_announce(i: u32) -> rbitcoin_net::tx_relay::MempoolAnnounce {
     rbitcoin_net::tx_relay::MempoolAnnounce {
         txid: bitcoin::Txid::from_byte_array(txid),
         replaced: vec![],
-        replaced_scripthashes: vec![],
+        removed_scripthashes: vec![],
         scripthashes: vec![],
         outpoints: Default::default(),
     }
@@ -2517,7 +2516,7 @@ async fn restatus_waits_for_held_pool_across_reorg_tip_and_announces() {
             .send(rbitcoin_net::tx_relay::MempoolAnnounce {
                 txid: bitcoin::Txid::from_byte_array([0x45; 32]),
                 replaced: vec![],
-                replaced_scripthashes: vec![],
+                removed_scripthashes: vec![],
                 scripthashes: vec![sh.try_into().unwrap()],
                 outpoints: Default::default(),
             })
@@ -2700,6 +2699,7 @@ async fn outpoint_status_is_the_1_7_shape() {
 /// block does not touch it.
 #[tokio::test]
 async fn tip_pushes_a_pool_funder_whose_parent_left_the_pool() {
+    use bitcoin::hashes::Hash;
     use bitcoin::OutPoint;
 
     let mut pad = pool_pad().await;
@@ -2714,18 +2714,70 @@ async fn tip_pushes_a_pool_funder_whose_parent_left_the_pool() {
         .call(1, "blockchain.outpoint.subscribe", json!([hex.clone(), 0]))
         .await;
     assert_eq!(sub["result"], json!({"funder_height": -1}), "{sub}");
+    let sh = electrum_scripthash_hex(&[0x52]);
+    let sub = pad
+        .call(2, "blockchain.scripthash.subscribe", json!([sh.clone()]))
+        .await;
+    assert!(sub["result"].is_string(), "{sub}");
+    let sh_push = |status: Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "blockchain.scripthash.subscribe",
+            "params": [sh.clone(), status],
+        })
+    };
     assert_eq!(pad.mp.remove_for_block(&[parent.compute_txid()]), 1);
     pad_block(&pad.q, 3, 0, &[pad_coinbase(3, 0)]);
     pad_tip(&pad, 3, None);
-    let push = pad.read().await;
-    assert_eq!(
-        push,
+    // The script both paid is told the same way, and so it is when the child
+    // leaves too. Neither block touches it. The index tick can come before
+    // the tip, so the two pushes have no fixed order.
+    let one_row = scripthash_status(&[rbitcoin_query::ScriptHashHistoryItem {
+        height: 0,
+        txid: child.compute_txid().to_byte_array(),
+        tx_fk: Fk::NULL,
+        fee: None,
+    }]);
+    let op_push = |status: Value| {
         json!({
             "jsonrpc": "2.0",
             "method": "blockchain.outpoint.subscribe",
-            "params": [hex, 0, {"funder_height": 0}],
+            "params": [hex, 0, status],
         })
-    );
+    };
+    let pushes = [pad.read().await, pad.read().await];
+    let want = [
+        op_push(json!({"funder_height": 0})),
+        sh_push(json!(one_row)),
+    ];
+    assert!(want.iter().all(|w| pushes.contains(w)), "{pushes:?}");
+    // A subscribe while the child is pooled is told of its end as well.
+    pad.call(3, "blockchain.scripthash.unsubscribe", json!([sh]))
+        .await;
+    let sub = pad
+        .call(4, "blockchain.scripthash.subscribe", json!([sh]))
+        .await;
+    assert_eq!(sub["result"], json!(one_row), "{sub}");
+    assert_eq!(pad.mp.remove_expired_roots(&[child.compute_txid()]), 1);
+    pad_block(&pad.q, 4, 0, &[pad_coinbase(4, 0)]);
+    pad_tip(&pad, 4, None);
+    let pushes = [pad.read().await, pad.read().await];
+    let want = [op_push(json!({})), sh_push(Value::Null)];
+    assert!(want.iter().all(|w| pushes.contains(w)), "{pushes:?}");
+    // And so is one that was empty at the subscribe and told by a push.
+    pad.call(5, "blockchain.scripthash.unsubscribe", json!([sh]))
+        .await;
+    let sub = pad
+        .call(6, "blockchain.scripthash.subscribe", json!([sh]))
+        .await;
+    assert_eq!(sub["result"], Value::Null, "{sub}");
+    let late = pad_spend(funded, 70_000);
+    pad.mp.admit(&late).expect("accept late spend");
+    assert!(pad.read().await["params"][1].is_string());
+    assert_eq!(pad.mp.remove_expired_roots(&[late.compute_txid()]), 1);
+    pad_block(&pad.q, 5, 0, &[pad_coinbase(5, 0)]);
+    pad_tip(&pad, 5, None);
+    assert_eq!(pad.read().await, sh_push(Value::Null));
 }
 
 /// An accept that creates a subscribed outpoint pushes it at once, and so
@@ -2816,7 +2868,7 @@ async fn lagged_outpoint_rescan_retries_after_settle_refusal() {
                 .send(rbitcoin_net::tx_relay::MempoolAnnounce {
                     txid: bitcoin::Txid::from_byte_array(txid),
                     replaced: vec![],
-                    replaced_scripthashes: vec![],
+                    removed_scripthashes: vec![],
                     scripthashes: vec![],
                     outpoints: Default::default(),
                 })
@@ -2916,7 +2968,7 @@ async fn outpoint_announce_and_tip_touch_filter() {
     let announce = |outpoints: Vec<OutPoint>| rbitcoin_net::tx_relay::MempoolAnnounce {
         txid: Txid::from_byte_array([0x45; 32]),
         replaced: vec![Txid::from_byte_array([0x46; 32])],
-        replaced_scripthashes: vec![],
+        removed_scripthashes: vec![],
         scripthashes: vec![],
         outpoints: outpoints.into(),
     };

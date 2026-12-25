@@ -185,10 +185,6 @@ pub struct AcceptResult {
     pub accept_secs: u64,
     /// Mempool txids removed by full-RBF / RBFR when admitting this tx (empty if no conflict).
     pub replaced: Vec<Txid>,
-    /// Electrum scripthashes (SHA256 of output scriptPubKeys) of **replaced** bodies,
-    /// collected **before** RBF removal so wallet address tracks can drop zombie unconfs
-    /// even when the old body is gone from the hub.
-    pub replaced_scripthashes: Vec<[u8; 32]>,
     /// Replaced bodies, for package rollback to restore victims.
     pub replaced_txs: Vec<Transaction>,
     /// Accept times of [`Self::replaced_txs`], so a rollback restores each
@@ -2256,7 +2252,6 @@ impl ActiveMempool {
         let txid = prep.txid;
         let weight = prep.weight;
 
-        let mut replaced_scripthashes: Vec<[u8; 32]> = Vec::new();
         let mut replaced_txs: Vec<Transaction> = Vec::new();
         let mut replaced_heights = std::collections::HashMap::new();
         for c in &conflict_set {
@@ -2273,15 +2268,9 @@ impl ActiveMempool {
             if let Some(old) = self.bodies.get(c) {
                 let old_tx = (**old).clone();
                 self.note_extra(&old_tx);
-                for o in &old_tx.output {
-                    replaced_scripthashes
-                        .push(rbitcoin_store::script_hash(o.script_pubkey.as_bytes()));
-                }
                 replaced_txs.push(old_tx);
             }
         }
-        replaced_scripthashes.sort_unstable();
-        replaced_scripthashes.dedup();
 
         // Kept until success so a later error can put these bodies back.
         // `unlink_txid` drops the trust mark. Put it back if this commit
@@ -2432,7 +2421,6 @@ impl ActiveMempool {
             seq,
             accept_secs,
             replaced: conflict_set.into_iter().collect(),
-            replaced_scripthashes,
             replaced_txs,
             replaced_accept_secs,
             replaced_heights,
@@ -2504,7 +2492,6 @@ impl ActiveMempool {
             seq: self.sequence.next(),
             accept_secs: self.node_now_secs(),
             replaced: conflict_set.into_iter().collect(),
-            replaced_scripthashes: Vec::new(),
             replaced_txs: Vec::new(),
             replaced_accept_secs: std::collections::HashMap::new(),
             replaced_heights: std::collections::HashMap::new(),
