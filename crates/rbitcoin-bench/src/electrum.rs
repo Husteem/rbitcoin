@@ -47,16 +47,41 @@ impl ElectrumClient {
             .await
             .map_err(|e| e.to_string())?;
         self.writer.flush().await.map_err(|e| e.to_string())?;
-        let mut resp = String::new();
-        tokio::time::timeout(self.timeout, self.reader.read_line(&mut resp))
-            .await
-            .map_err(|_| "read timeout".to_string())?
-            .map_err(|e| e.to_string())?;
+        let mut vals = self.read_replies(id, 1).await?;
         let nanos = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        Ok((jsonrpc::result_ok(&resp)?, nanos))
+        Ok((vals.swap_remove(0), nanos))
     }
 
-    /// Write one request per entry in `methods`, then read that many responses.
+    /// The results of the `n` requests with ids from `first`, in id order.
+    /// Notifications between the replies are skipped.
+    async fn read_replies(&mut self, first: u64, n: usize) -> Result<Vec<Value>, String> {
+        let mut vals: Vec<Option<Value>> = vec![None; n];
+        let mut left = n;
+        while left > 0 {
+            let mut line = String::new();
+            let read = tokio::time::timeout(self.timeout, self.reader.read_line(&mut line))
+                .await
+                .map_err(|_| "read timeout".to_string())?
+                .map_err(|e| e.to_string())?;
+            if read == 0 {
+                return Err("connection closed".into());
+            }
+            let Some((id, val)) = jsonrpc::reply(&line)? else {
+                continue;
+            };
+            let slot = id
+                .checked_sub(first)
+                .and_then(|i| vals.get_mut(usize::try_from(i).ok()?))
+                .ok_or_else(|| format!("reply to unknown request {id}"))?;
+            if slot.replace(val).is_some() {
+                return Err(format!("second reply to request {id}"));
+            }
+            left -= 1;
+        }
+        Ok(vals.into_iter().flatten().collect())
+    }
+
+    /// Write one request per entry in `methods`, then read their replies.
     /// Wall starts before request construction/serialization and ends after
     /// the last response is parsed.
     pub async fn call_batch(
@@ -67,12 +92,11 @@ impl ElectrumClient {
             return Ok((Vec::new(), 0));
         }
         let t0 = Instant::now();
-        let mut ids = Vec::with_capacity(methods.len());
+        let first = self.next_id;
         let mut buf = String::new();
         for (method, params) in methods {
             let id = self.next_id;
             self.next_id = self.next_id.saturating_add(1);
-            ids.push(id);
             buf.push_str(&jsonrpc::request(id, method, params.clone()));
             buf.push('\n');
         }
@@ -81,15 +105,7 @@ impl ElectrumClient {
             .await
             .map_err(|e| e.to_string())?;
         self.writer.flush().await.map_err(|e| e.to_string())?;
-        let mut out = Vec::with_capacity(methods.len());
-        for _ in ids {
-            let mut resp = String::new();
-            tokio::time::timeout(self.timeout, self.reader.read_line(&mut resp))
-                .await
-                .map_err(|_| "read timeout".to_string())?
-                .map_err(|e| e.to_string())?;
-            out.push(jsonrpc::result_ok(&resp)?);
-        }
+        let out = self.read_replies(first, methods.len()).await?;
         let nanos = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         Ok((out, nanos))
     }
@@ -100,6 +116,41 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
+
+    /// Notifications around the replies, and replies out of order.
+    #[tokio::test]
+    async fn replies_are_matched_to_requests() {
+        const NOTE: &str = r#"{"method":"blockchain.scripthash.subscribe","params":["aa","bb"]}"#;
+        let addr = serve_one_line(concat!(
+            r#"{"method":"blockchain.headers.subscribe","params":[{"height":9}]}"#,
+            "\n",
+            r#"{"id":2,"result":"two"}"#
+        ))
+        .await;
+        let mut c = ElectrumClient::connect(&addr, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let (v, _) = c.call("server.banner", json!([])).await.unwrap();
+        assert_eq!(v, "two");
+
+        let lines = [
+            NOTE,
+            r#"{"id":3,"result":"three"}"#,
+            NOTE,
+            r#"{"id":2,"result":"two"}"#,
+        ];
+        let addr = serve_one_line(Box::leak(lines.join("\n").into_boxed_str())).await;
+        let mut c = ElectrumClient::connect(&addr, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let (vals, _) = c
+            .call_batch(&[("a", json!([])), ("b", json!([]))])
+            .await
+            .unwrap();
+        assert_eq!(vals, ["two", "three"]);
+        // The server is gone: an error, not an empty reply.
+        assert!(c.call("server.ping", json!([])).await.is_err());
+    }
 
     async fn serve_one_line(reply: &'static str) -> String {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();

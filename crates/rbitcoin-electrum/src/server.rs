@@ -558,6 +558,8 @@ pub async fn run_electrum(
 pub struct LineReader<R> {
     inner: BufReader<R>,
     partial: Vec<u8>,
+    /// A line read too early, given out again by the next read.
+    held: Option<String>,
     max_bytes: usize,
 }
 
@@ -566,13 +568,23 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
         Self {
             inner: BufReader::new(inner),
             partial: Vec::new(),
+            held: None,
             max_bytes: max_bytes.max(1),
         }
+    }
+
+    /// Give `line` to the next [`Self::read_line`].
+    fn hold(&mut self, line: String) {
+        debug_assert!(self.held.is_none(), "one line is held at a time");
+        self.held = Some(line);
     }
 
     /// The next `\n`-terminated line without its line ending, or the
     /// unterminated tail at EOF. Cancel safe.
     pub async fn read_line(&mut self) -> Result<Option<String>, std::io::Error> {
+        if let Some(line) = self.held.take() {
+            return Ok(Some(line));
+        }
         loop {
             let available = self.inner.fill_buf().await?;
             if available.is_empty() {
@@ -3038,6 +3050,9 @@ pub enum TweaksWait {
     Eof,
 }
 
+/// Wait for the next wave and answer pings meanwhile. The first line that is
+/// not a ping is held, and nothing more is read until the stream ends: the
+/// session answers it then, in order.
 pub async fn tweaks_wait_wave_or_ping<R, W>(
     reader: &mut LineReader<R>,
     writer: &mut ConnWrite<W>,
@@ -3050,20 +3065,23 @@ where
     let idle = writer.read_idle();
     tokio::select! {
         biased;
-        line = tokio::time::timeout(idle, reader.read_line()) => {
+        line = tokio::time::timeout(idle, reader.read_line()), if reader.held.is_none() => {
             match line {
                 Ok(Ok(Some(l))) => {
-                    if !l.trim().is_empty() {
-                        // The same parse as a request line, so a batch past
-                        // the cap is refused before it is built here too.
-                        if let RequestLine::Value(req) = parse_electrum_request_line(&l) {
+                    if l.trim().is_empty() {
+                        return Ok(TweaksWait::Continue);
+                    }
+                    match parse_electrum_request_line(&l) {
+                        RequestLine::Value(req)
+                            if req.get("method").and_then(|m| m.as_str())
+                                == Some("server.ping") =>
+                        {
                             let ping_id = req.get("id").cloned().unwrap_or(Value::Null);
-                            if req.get("method").and_then(|m| m.as_str()) == Some("server.ping") {
-                                writer
-                                    .line(json!({"jsonrpc":"2.0","id": ping_id, "result": null}))
-                                    .await?;
-                            }
+                            writer
+                                .line(json!({"jsonrpc":"2.0","id": ping_id, "result": null}))
+                                .await?;
                         }
+                        _ => reader.hold(l),
                     }
                     Ok(TweaksWait::Continue)
                 }

@@ -3673,6 +3673,63 @@ async fn tweaks_wave_wait_uses_the_read_idle_window() {
     assert!(matches!(got, TweaksWait::Wave(Err(_))));
 }
 
+/// Requests that arrive while a tweaks wave is computed are not lost. A ping
+/// is answered at once. From the first other request on, the lines wait for
+/// the end of the stream, in the order they came.
+#[tokio::test]
+async fn requests_during_a_tweaks_wave_wait_for_the_stream_to_end() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let (mut client, server) = tokio::io::duplex(4096);
+    let (server_r, server_w) = tokio::io::split(server);
+    let mut reader = LineReader::new(server_r, DEFAULT_MAX_LINE_BYTES);
+    let mut writer = rbitcoin_electrum::server::ConnWrite::new(server_w, Duration::from_secs(10));
+    let later = [
+        r#"{"id":2,"method":"blockchain.headers.subscribe","params":[]}"#,
+        r#"[{"id":3,"method":"server.ping"}]"#,
+        "not json",
+        r#"{"id":4,"method":"server.ping"}"#,
+    ];
+    let mut sent = r#"{"id":1,"method":"server.ping"}"#.to_string();
+    for line in later {
+        sent = sent + "\n" + line;
+    }
+    client.write_all((sent + "\n").as_bytes()).await.unwrap();
+
+    let (done, wait) = tokio::sync::oneshot::channel::<()>();
+    let mut done = Some(done);
+    let mut wave = tokio::spawn(async move {
+        let _ = wait.await;
+        Err("wave".to_string())
+    });
+    let mut client = BufReader::new(client);
+    loop {
+        let step = tokio::time::timeout(
+            Duration::from_millis(200),
+            tweaks_wait_wave_or_ping(&mut reader, &mut writer, &mut wave),
+        )
+        .await;
+        match step {
+            Ok(got) => match got.unwrap() {
+                TweaksWait::Continue => {}
+                TweaksWait::Wave(_) => break,
+                TweaksWait::Eof => panic!("the client is still there"),
+            },
+            // Every line that may be read now has been.
+            Err(_) => drop(done.take()),
+        }
+    }
+    let mut pong = String::new();
+    client.read_line(&mut pong).await.unwrap();
+    let pong: Value = serde_json::from_str(&pong).unwrap();
+    assert_eq!((&pong["id"], &pong["result"]), (&json!(1), &Value::Null));
+    for line in later {
+        let next = tokio::time::timeout(Duration::from_secs(5), reader.read_line())
+            .await
+            .expect("the request was dropped");
+        assert_eq!(next.unwrap().as_deref(), Some(line));
+    }
+}
+
 fn tweaks_five_block_chain() -> (rbitcoin_query::testutil::TempDir, Arc<Query>) {
     use rbitcoin_primitives::{Fk, Height};
     use rbitcoin_query::TxApply;
