@@ -598,18 +598,11 @@ fn ctrl_headers_are_applied_while_the_header_thread_has_room() {
 }
 
 #[test]
-fn a_mutated_block_drops_the_sender_not_a_noban_neighbor() {
+fn a_mutated_block_drops_the_sender_not_its_neighbor() {
     let (_dir, hub) = hub_pair("punish-or");
-    let (noban_slot, _noban_rx) = slot_at(1, Ipv4Addr::new(127, 0, 0, 1), 10);
+    let (neighbor, _neighbor_rx) = slot_at(1, Ipv4Addr::new(10, 1, 1, 1), 10);
     let (sender, mut sender_rx) = slot_at(2, Ipv4Addr::new(10, 1, 1, 2), 10);
-    let mut st = IbdWorkState::new(vec![noban_slot, sender], hub.tip_hash(), hub.tip_height());
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    let mut table = rbitcoin_net::net_permissions::NetPermTable::default();
-    table
-        .whitelist
-        .push(rbitcoin_net::net_permissions::parse_whitelist("noban,out@127.0.0.1").unwrap());
-    peers.set_net_perms(table);
-    st.perms = Some(peers);
+    let mut st = IbdWorkState::new(vec![neighbor, sender], hub.tip_hash(), hub.tip_height());
     let hash = BlockHash::from_byte_array([0x44; 32]);
     apply_confirm_reject(
         &mut st,
@@ -627,7 +620,7 @@ fn a_mutated_block_drops_the_sender_not_a_noban_neighbor() {
         matches!(sender_rx.try_recv(), Ok(PeerCmd::Shutdown)),
         "the sender of a mutated block is dropped"
     );
-    assert!(st.slots[0].alive, "the noban neighbor stays connected");
+    assert!(st.slots[0].alive, "the neighbor stays connected");
 }
 
 #[test]

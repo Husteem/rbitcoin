@@ -1332,9 +1332,10 @@ pub fn apply_notfound(st: &mut IbdWorkState, peer: usize, hashes: Vec<BlockHash>
 
 fn unreported_peer_permissions(
     peers: &rbitcoin_net::PeerHub,
-    net: rbitcoin_net::NetAddr,
+    slot: &super::peer_io::PeerSlot,
 ) -> rbitcoin_net::net_permissions::NetPermissionFlags {
-    net.socket_addr().map_or(
+    let granted = slot.conn_type.takes_net_permissions();
+    slot.net.socket_addr().filter(|_| granted).map_or(
         rbitcoin_net::net_permissions::NetPermissionFlags::NONE,
         |addr| peers.permission_flags(addr, false, addr),
     )
@@ -1362,7 +1363,7 @@ pub fn take_addr_tokens(
     let now = super::peer_io::ibd_mono_ms();
     let start = slot.map_or(now, |s| s.connected_ms);
     let exempt = slot.zip(st.perms.as_ref()).is_some_and(|(s, p)| {
-        unreported_peer_permissions(p, s.net)
+        unreported_peer_permissions(p, s)
             .has(rbitcoin_net::net_permissions::NetPermissionFlags::ADDR)
     });
     let took = st
@@ -2099,11 +2100,11 @@ fn abandon_mutated(st: &mut IbdWorkState, hash: BlockHash) {
 /// re-get bound in [`note_mutated_copy`] exists for.
 #[doc(hidden)]
 pub fn punish_mutated_sender(st: &mut IbdWorkState, peer: usize, hash: BlockHash) -> bool {
-    let Some((net, rpc_id, conn_type)) = st
+    let Some(conn_type) = st
         .slots
         .iter()
         .find(|s| s.id == peer && s.alive)
-        .map(|s| (s.net, s.rpc_id, s.conn_type))
+        .map(|s| s.conn_type)
     else {
         // The slot is gone: this copy is a stale answer from a peer that is
         // no longer kept, so it does not count toward the abandon bound.
@@ -2113,14 +2114,7 @@ pub fn punish_mutated_sender(st: &mut IbdWorkState, peer: usize, hash: BlockHash
         warn!("ibd: peer[{peer}] sent mutated block {hash}; not punishing manually connected peer");
         return false;
     }
-    let noban = st.perms.as_ref().is_some_and(|peers| {
-        let flags = rpc_id.and_then(|id| peers.get(id)).map_or_else(
-            || unreported_peer_permissions(peers, net),
-            |reported| reported.net_perm_flags(),
-        );
-        peers.is_noban() || flags.has(rbitcoin_net::net_permissions::NetPermissionFlags::NOBAN)
-    });
-    if noban {
+    if st.perms.as_ref().is_some_and(|peers| peers.is_noban()) {
         warn!("ibd: peer[{peer}] sent mutated block {hash}; not punishing noban peer");
         return false;
     }

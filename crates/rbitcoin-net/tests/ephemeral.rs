@@ -55,7 +55,9 @@ fn dummy_tx() -> Transaction {
     )
 }
 
-async fn socks_userpass(s: &mut TcpStream) -> Vec<u8> {
+/// Answers the SOCKS login and reads the CONNECT, without a reply to it.
+/// Returns the username and the destination bytes.
+async fn socks_request(s: &mut TcpStream) -> (Vec<u8>, Vec<u8>) {
     let mut ver_n = [0u8; 2];
     s.read_exact(&mut ver_n).await.unwrap();
     let nmethods = ver_n[1] as usize;
@@ -76,12 +78,13 @@ async fn socks_userpass(s: &mut TcpStream) -> Vec<u8> {
     s.write_all(&[1, 0]).await.unwrap();
     let mut hdr = [0u8; 4];
     s.read_exact(&mut hdr).await.unwrap();
-    match hdr[3] {
+    let dest = match hdr[3] {
         1 => {
             let mut a = [0u8; 4];
             s.read_exact(&mut a).await.unwrap();
             let mut p = [0u8; 2];
             s.read_exact(&mut p).await.unwrap();
+            a.to_vec()
         }
         3 => {
             let mut n = [0u8; 1];
@@ -90,9 +93,15 @@ async fn socks_userpass(s: &mut TcpStream) -> Vec<u8> {
             s.read_exact(&mut host).await.unwrap();
             let mut p = [0u8; 2];
             s.read_exact(&mut p).await.unwrap();
+            host
         }
         _ => panic!("unexpected ATYP {}", hdr[3]),
-    }
+    };
+    (user, dest)
+}
+
+async fn socks_userpass(s: &mut TcpStream) -> Vec<u8> {
+    let (user, _dest) = socks_request(s).await;
     s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
     user
 }
@@ -102,6 +111,16 @@ async fn splice_after_userpass(mut c: TcpStream, dest: SocketAddr) -> Vec<u8> {
     let mut peer = TcpStream::connect(dest).await.unwrap();
     let _ = tokio::io::copy_bidirectional(&mut c, &mut peer).await;
     user
+}
+
+/// The targets of one tx, with no peer refused.
+fn private_targets(
+    am: &AddrMan,
+    proxies: &NetProxies,
+    draw: impl FnMut(usize) -> usize,
+) -> Vec<NetAddr> {
+    let rows = isolated_broadcast_rows(am, proxies);
+    isolated_broadcast_targets(&rows, ISOLATED_BROADCAST_PEERS, draw)
 }
 
 /// splitmix64, so a target pick is the same on every run.
@@ -160,7 +179,7 @@ fn isolated_broadcast_targets_are_fresh_per_tx_and_private() {
     let mut pairs = HashSet::new();
     let mut nets = Vec::new();
     for _ in 0..20 {
-        let got = isolated_broadcast_targets(&am, &proxy, ISOLATED_BROADCAST_PEERS, &mut draw);
+        let got = private_targets(&am, &proxy, &mut draw);
         assert_eq!(got.len(), 2, "{got:?}");
         assert_ne!(got[0], got[1], "one tx never goes to the same peer twice");
         for a in &got {
@@ -181,7 +200,7 @@ fn isolated_broadcast_targets_are_fresh_per_tx_and_private() {
 
     let mut onions = HashSet::new();
     for _ in 0..20 {
-        for a in isolated_broadcast_targets(&am, &onion_only, ISOLATED_BROADCAST_PEERS, &mut draw) {
+        for a in private_targets(&am, &onion_only, &mut draw) {
             assert!(
                 matches!(a, NetAddr::Onion { .. }),
                 "--onion alone picked {a}"
@@ -192,13 +211,7 @@ fn isolated_broadcast_targets_are_fresh_per_tx_and_private() {
     assert!(onions.len() >= 8, "onion picks repeat: {onions:?}");
 
     assert!(
-        isolated_broadcast_targets(
-            &am,
-            &Dialer::Direct.into(),
-            ISOLATED_BROADCAST_PEERS,
-            &mut draw
-        )
-        .is_empty(),
+        private_targets(&am, &Dialer::Direct.into(), &mut draw).is_empty(),
         "a direct dialer reaches nothing privately"
     );
 
@@ -210,7 +223,7 @@ fn isolated_broadcast_targets_are_fresh_per_tx_and_private() {
     one_onion.add_addr(lone);
     one_onion.add(SocketAddr::from((Ipv4Addr::new(1, 2, 3, 4), 8333)));
     assert_eq!(
-        isolated_broadcast_targets(&one_onion, &onion_only, ISOLATED_BROADCAST_PEERS, &mut draw),
+        private_targets(&one_onion, &onion_only, &mut draw),
         vec![lone],
         "one eligible row is the whole pick"
     );
@@ -231,7 +244,7 @@ fn isolated_broadcast_targets_draw_i2p_with_sam() {
     let mut draw = seeded_draw(2351);
     let mut nets = Vec::new();
     for _ in 0..20 {
-        for a in isolated_broadcast_targets(&am, &both, ISOLATED_BROADCAST_PEERS, &mut draw) {
+        for a in private_targets(&am, &both, &mut draw) {
             assert!(!matches!(a, NetAddr::Cjdns { .. }), "{a} is never private");
             if !nets.contains(&OnlyNet::of(a)) {
                 nets.push(OnlyNet::of(a));
@@ -246,7 +259,7 @@ fn isolated_broadcast_targets_draw_i2p_with_sam() {
         dialer: Dialer::Direct,
         i2p_sam: sam,
     };
-    let got = isolated_broadcast_targets(&am, &sam_only, ISOLATED_BROADCAST_PEERS, &mut draw);
+    let got = private_targets(&am, &sam_only, &mut draw);
     assert_eq!(got.len(), 2, "{got:?}");
     assert!(
         got.iter().all(|a| matches!(a, NetAddr::I2p { .. })),
@@ -635,7 +648,7 @@ async fn ephemeral_broadcast() {
         spawn_isolated_broadcast_loop(
             mp.clone(),
             Dialer::Direct.into(),
-            Arc::new(rbitcoin_net::net_totals::NetTotals::new(Arc::default())),
+            rbitcoin_net::PeerHub::new(),
             Arc::new(Mutex::new(am)),
             Magic::REGTEST,
             ISOLATED_RESEND_SWEEP,
@@ -689,7 +702,7 @@ async fn ephemeral_broadcast() {
     let sender = spawn_isolated_broadcast_loop(
         mp.clone(),
         Dialer::socks(proxy, true).into(),
-        Arc::new(rbitcoin_net::net_totals::NetTotals::new(Arc::default())),
+        rbitcoin_net::PeerHub::new(),
         Arc::new(Mutex::new(am)),
         Magic::REGTEST,
         ISOLATED_RESEND_SWEEP,
@@ -750,7 +763,7 @@ async fn ephemeral_broadcast() {
     let sender = spawn_isolated_broadcast_loop(
         mp.clone(),
         Dialer::socks(proxy, true).into(),
-        Arc::new(rbitcoin_net::net_totals::NetTotals::new(Arc::default())),
+        rbitcoin_net::PeerHub::new(),
         Arc::new(Mutex::new(am)),
         Magic::REGTEST,
         ISOLATED_RESEND_SWEEP,
@@ -796,7 +809,7 @@ async fn ephemeral_broadcast() {
     let sender = spawn_isolated_broadcast_loop(
         mp.clone(),
         Dialer::socks(proxy, true).into(),
-        Arc::new(rbitcoin_net::net_totals::NetTotals::new(Arc::default())),
+        rbitcoin_net::PeerHub::new(),
         Arc::new(Mutex::new(am)),
         Magic::REGTEST,
         ISOLATED_RESEND_SWEEP,
@@ -951,7 +964,7 @@ async fn ephemeral_broadcast() {
     let sender = spawn_isolated_broadcast_loop(
         mp.clone(),
         Dialer::socks(proxy, true).into(),
-        Arc::new(rbitcoin_net::net_totals::NetTotals::new(Arc::default())),
+        rbitcoin_net::PeerHub::new(),
         Arc::new(Mutex::new(am)),
         Magic::REGTEST,
         Duration::from_millis(50),
@@ -1027,7 +1040,7 @@ async fn ephemeral_broadcast_known_tx_one_shot() {
     let tx = dummy_tx();
     isolated_broadcast_known_tx(
         &Dialer::socks(proxy, true).into(),
-        &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
+        &rbitcoin_net::PeerHub::new(),
         &Mutex::new(am),
         Magic::REGTEST,
         tx.compute_txid(),
@@ -1042,6 +1055,59 @@ async fn ephemeral_broadcast_known_tx_one_shot() {
     splice.abort();
 }
 
+/// A tx goes to neither a banned nor a discouraged row, and a proxy that takes
+/// each CONNECT and never answers holds the send task only for the dial bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_proxy_and_refused_rows_do_not_hold_the_broadcast() {
+    use rbitcoin_net::peers::DiscourageKey;
+
+    let row = |last: u8| NetAddr::Ip(SocketAddr::from((Ipv4Addr::new(10, 0, 0, last), 18444)));
+    let mut am = AddrMan::new();
+    for last in 1..=4 {
+        am.add_addr(row(last));
+    }
+    let peers = rbitcoin_net::PeerHub::new();
+    let banned = rbitcoin_net::ban::parse_ban_target("10.0.0.1").unwrap();
+    peers.ban_add_relative(banned, 3_600, true).unwrap();
+    peers.note_misbehavior_key(DiscourageKey::from_net(row(2)).unwrap());
+
+    let (socks, proxy) = rbitcoin_net::testutil::bind_loopback().await;
+    let stalled = tokio::spawn(async move {
+        let mut held = Vec::new();
+        let mut asked = Vec::new();
+        while asked.len() < ISOLATED_BROADCAST_PEERS {
+            let (mut s, _) = socks.accept().await.unwrap();
+            asked.push(socks_request(&mut s).await.1);
+            held.push(s);
+        }
+        asked.sort();
+        (asked, held)
+    });
+    let tx = dummy_tx();
+    let dialer = Dialer::socks(proxy, true).with_connect_floor(Duration::from_millis(300));
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        isolated_broadcast_known_tx(
+            &dialer.into(),
+            &peers,
+            &Mutex::new(am),
+            Magic::REGTEST,
+            tx.compute_txid(),
+            tx,
+            || true,
+        ),
+    )
+    .await
+    .expect("a proxy that never answers held the send task");
+    assert_eq!(outcome, IsolatedBroadcast::Finished);
+    let (asked, _held) = stalled.await.unwrap();
+    assert_eq!(
+        asked,
+        [[10, 0, 0, 3], [10, 0, 0, 4]],
+        "only the rows that are neither banned nor discouraged are dialed"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn onion_only_isolated_broadcast_never_reaches_clearnet() {
     let clearnet = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1051,7 +1117,7 @@ async fn onion_only_isolated_broadcast_never_reaches_clearnet() {
     let tx = dummy_tx();
     isolated_broadcast_known_tx(
         &Dialer::with_proxies(None, Some(onion_proxy.local_addr().unwrap()), true).into(),
-        &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
+        &rbitcoin_net::PeerHub::new(),
         &Mutex::new(am),
         Magic::REGTEST,
         tx.compute_txid(),

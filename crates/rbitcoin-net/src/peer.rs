@@ -1576,11 +1576,7 @@ pub async fn inbound_connect_and_handshake(
             return Err(e);
         }
         Err(_) => {
-            if sess.v2_transport_ready() {
-                rbitcoin_log::debug!(P2p, "{}", crate::v2::v2_handshake_timeout_log(sess.id));
-            } else {
-                rbitcoin_log::debug!(P2p, "{}", version_handshake_timeout_log(sess.id));
-            }
+            rbitcoin_log::debug!(P2p, "{}", sess.handshake_timeout_log());
             let _ = peers.disconnect_id(sess.id);
             return Err(NetError::Timeout);
         }
@@ -1751,12 +1747,7 @@ pub fn fail_if_handshake_timed_out(policy: &HandshakePolicy<'_>) -> Result<(), N
     if !peers.handshake_timed_out(s, peers.now_secs()) {
         return Ok(());
     }
-    let line = if s.v2_transport_ready() {
-        version_handshake_timeout_log(s.id)
-    } else {
-        crate::v2::v2_handshake_timeout_log(s.id)
-    };
-    rbitcoin_log::debug!(P2p, "{}", line);
+    rbitcoin_log::debug!(P2p, "{}", s.handshake_timeout_log());
     let _ = peers.disconnect_id(s.id);
     Err(NetError::Timeout)
 }

@@ -2,7 +2,6 @@
 
 use crate::error::NetError;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -74,7 +73,6 @@ pub enum Dialer {
         proxy: Option<SocketAddr>,
         onion: Option<SocketAddr>,
         randomize: bool,
-        shared_creds: Option<Arc<(Vec<u8>, Vec<u8>)>>,
         /// Least [`Dialer::connect_timeout`] for a dial through this proxy.
         connect_floor: Duration,
     },
@@ -210,45 +208,27 @@ impl Dialer {
         if proxy.is_none() && onion.is_none() {
             return Self::Direct;
         }
-        let shared_creds = (!randomize).then(|| {
-            let creds = ProxyCreds::fresh();
-            Arc::new((creds.username, creds.password))
-        });
         Self::Socks {
             proxy,
             onion,
             randomize,
-            shared_creds,
             connect_floor: SOCKS_CONNECT_TIMEOUT,
         }
     }
 
-    #[doc(hidden)]
-    pub fn dial_creds(
-        randomize: bool,
-        shared_creds: Option<&Arc<(Vec<u8>, Vec<u8>)>>,
-    ) -> Option<ProxyCreds> {
-        if randomize {
-            Some(ProxyCreds::fresh())
-        } else {
-            shared_creds.map(|c| ProxyCreds {
-                username: c.0.clone(),
-                password: c.1.clone(),
-            })
-        }
+    /// Fresh credentials put each dial on its own Tor circuit. Without
+    /// `--proxy-randomize` a dial offers no login, as Core does, so a proxy
+    /// that has none (`ssh -D`) works.
+    fn dial_creds(&self) -> Option<ProxyCreds> {
+        self.randomizes_credentials().then(ProxyCreds::fresh)
     }
 
     pub async fn connect(&self, target: SocketAddr) -> Result<TcpStream, NetError> {
         match self {
             Dialer::Direct => Ok(TcpStream::connect(target).await?),
-            Dialer::Socks {
-                proxy,
-                randomize,
-                shared_creds,
-                ..
-            } => match proxy {
+            Dialer::Socks { proxy, .. } => match proxy {
                 Some(proxy) => {
-                    let creds = Self::dial_creds(*randomize, shared_creds.as_ref());
+                    let creds = self.dial_creds();
                     socks5_connect(*proxy, target, creds.as_ref()).await
                 }
                 None => Ok(TcpStream::connect(target).await?),
@@ -267,18 +247,13 @@ impl Dialer {
                 let addr = addrs.next().ok_or(NetError::Protocol("dns lookup empty"))?;
                 self.connect(addr).await
             }
-            Dialer::Socks {
-                proxy,
-                randomize,
-                shared_creds,
-                ..
-            } => {
+            Dialer::Socks { proxy, .. } => {
                 let Some(proxy) = proxy else {
                     let mut addrs = tokio::net::lookup_host((host, port)).await?;
                     let addr = addrs.next().ok_or(NetError::Protocol("dns lookup empty"))?;
                     return self.connect_net(crate::NetAddr::from_socket(addr)).await;
                 };
-                let creds = Self::dial_creds(*randomize, shared_creds.as_ref());
+                let creds = self.dial_creds();
                 socks5_connect_domain(*proxy, host, port, creds.as_ref()).await
             }
         }?;
@@ -321,14 +296,7 @@ impl Dialer {
                         "onion dial requires SOCKS (--proxy or --onion)".into(),
                     ));
                 };
-                let creds = match self {
-                    Dialer::Socks {
-                        randomize,
-                        shared_creds,
-                        ..
-                    } => Self::dial_creds(*randomize, shared_creds.as_ref()),
-                    Dialer::Direct => None,
-                };
+                let creds = self.dial_creds();
                 socks5_connect_domain(socks, &addr.host_str(), port, creds.as_ref()).await
             }
             crate::NetAddr::I2p { .. } => {
