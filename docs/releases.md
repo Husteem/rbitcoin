@@ -44,7 +44,7 @@ platform blurb + Highlights + a pointer at CHANGELOG. Thanks are part of
 Highlights. `release.yml` calls that script. Do not dump Unreleased into
 the GitHub Release.
 
-Existing line: **`v0.10.x`** (latest tag `v0.10.0`). Next minor from a
+Existing line: **`v0.10.x`** (latest tag `v0.10.4`). Next minor from a
 **0.10.99** tree is **0.11.0**, then **`v0.11.x`**, then master **0.11.99**.
 
 ---

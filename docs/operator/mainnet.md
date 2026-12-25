@@ -9,7 +9,7 @@ runbook. Flags and config keys are the other pages in this directory.
 stays in [`SCHEMA.md`](../../SCHEMA.md).
 
 In-tree is **0.10.99**, toward 0.11.0. The published GitHub Release is
-**0.10.0**. The patch line is **`v0.10.x`**. The container image and the
+**0.10.4**. The patch line is **`v0.10.x`**. The container image and the
 Linux aarch64 binaries ship with 0.10 ([`setup.md`](setup.md)).
 
 ## What you are running
