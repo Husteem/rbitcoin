@@ -7,8 +7,7 @@ Fixed
   unknown named parameter on `waitfornewblock` previously slept the
   default 30-second timeout before dispatch rejected it, which made
   `rpc_regtest_from_genesis` take about 30 seconds in CI.
-- **The late header-winner tests split into parallel scenarios over one
-  shared fixture.** The `header_walk` journeys that exercise a chain
-  winning in a later window now run as separate tests, and the simulated
-  headers reply helper takes precomputed hashes so each reply no longer
-  rehashes the full chain.
+- **Late-winner header replies reuse precomputed chain hashes.** The
+  `header_walk` simulated reply helper caches each chain's block hashes for
+  one serve loop instead of rehashing the full chain on every reply, and
+  the main test's winning chain stops at the 4,000 headers it uses.

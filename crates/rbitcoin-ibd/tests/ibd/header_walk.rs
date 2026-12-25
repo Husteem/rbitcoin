@@ -6494,7 +6494,7 @@ fn serve_headers(
     st: IbdWorkState,
     hub: &ChainHub,
     rxs: &mut [mpsc::UnboundedReceiver<PeerCmd>],
-    chains: &[&[Header]],
+    chains: &[Vec<Header>],
     done: impl Fn(&IbdWorkState) -> bool,
 ) -> IbdWorkState {
     let hashes: Vec<Vec<BlockHash>> = chains.iter().map(|c| chain_hashes(c)).collect();
@@ -6506,7 +6506,7 @@ fn serve_headers(
                 let mut st = shared.lock().unwrap();
                 if let PeerCmd::GetHeaders { locator } = cmd {
                     let window = rbitcoin_net::codec::MAX_HEADERS_RESULTS;
-                    let reply = core_reply_hashed(chains[peer], &hashes[peer], &locator, window);
+                    let reply = core_reply_hashed(&chains[peer], &hashes[peer], &locator, window);
                     apply(&mut st, hub, peer, reply);
                 }
                 if done(&st) {
@@ -6523,80 +6523,6 @@ fn serve_headers(
     shared.into_inner().unwrap()
 }
 
-/// Chains shared by the late-winner scenarios. Building each chain once
-/// keeps their header work out of the per-test fixture path.
-struct ChallengerFixture {
-    dir: rbitcoin_query::testutil::TempDir,
-    gen: BlockHash,
-    confirmed: Vec<Header>,
-    main_losing: Vec<Header>,
-    losing: Vec<Header>,
-    main_winning: Vec<Header>,
-    off_walk_winning: Vec<Header>,
-    checkpoint_winning: Vec<Header>,
-}
-
-fn challenger_fixture() -> &'static ChallengerFixture {
-    use std::sync::OnceLock;
-    static FIXTURE: OnceLock<ChallengerFixture> = OnceLock::new();
-    FIXTURE.get_or_init(|| {
-        let (dir, hub, gen) = hw_hub("challenger-refetch-fixture");
-        let gen_hdr = hub.header_of(&gen).unwrap();
-        let shared = Arc::new(hub);
-        let mined = shared
-            .mine(3, bitcoin::ScriptBuf::from_bytes(vec![0x51]), vec![])
-            .unwrap();
-        let hub = Arc::into_inner(shared).expect("mine released the hub");
-        let confirmed: Vec<Header> = mined.iter().map(|h| hub.header_of(h).unwrap()).collect();
-        let tip = *confirmed.last().unwrap();
-        let main_losing: Vec<Header> = std::iter::once(gen_hdr)
-            .chain(confirmed.iter().copied())
-            .chain(headers_after(tip, 2_000, 10))
-            .collect();
-        let losing: Vec<Header> = std::iter::once(gen_hdr)
-            .chain(headers_after(gen_hdr, 5_000, 10))
-            .collect();
-        let main_winning: Vec<Header> = std::iter::once(gen_hdr)
-            .chain(headers_after(gen_hdr, 4_000, 90))
-            .collect();
-        let off_walk_winning: Vec<Header> = std::iter::once(gen_hdr)
-            .chain(confirmed[..2].iter().copied())
-            .chain(headers_after(confirmed[1], 6_000, 90))
-            .collect();
-        let checkpoint_winning: Vec<Header> = losing[..=2_000]
-            .iter()
-            .copied()
-            .chain(headers_after(losing[2_000], 4_000, 90))
-            .collect();
-        hub.query.flush().expect("flush challenger fixture");
-        ChallengerFixture {
-            dir,
-            gen,
-            confirmed,
-            main_losing,
-            losing,
-            main_winning,
-            off_walk_winning,
-            checkpoint_winning,
-        }
-    })
-}
-
-fn challenger_fixture_hub(
-    fixture: &ChallengerFixture,
-) -> (rbitcoin_query::testutil::TempDir, ChainHub) {
-    let dir = rbitcoin_query::testutil::TempDir::labeled("challenger-copy")
-        .expect("challenger fixture copy");
-    rbitcoin_store::testutil::copy_store_tree(fixture.dir.path(), dir.path());
-    let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).expect("open challenger copy");
-    let hub = rbitcoin_net::testutil::regtest_hub(q);
-    assert_eq!(
-        hub.tip_hash(),
-        fixture.confirmed.last().map(Header::block_hash)
-    );
-    (dir, hub)
-}
-
 /// The first header peer's chain has blocks confirmed and headers above them.
 /// A heavier chain forks at genesis, under the confirmed tip, and its first
 /// window has less work, so that window is weighed and not written. Once a
@@ -6605,16 +6531,26 @@ fn challenger_fixture_hub(
 /// queue in between does not stop that.
 #[test]
 fn a_chain_that_wins_in_a_later_window_has_its_first_headers_fetched() {
-    let fixture = challenger_fixture();
-    let (_dir, mut hub) = challenger_fixture_hub(fixture);
+    let (_dir, hub, gen) = hw_hub("challenger-refetch");
+    let gen_hdr = hub.header_of(&gen).unwrap();
+    let shared = Arc::new(hub);
+    let mined = shared
+        .mine(3, bitcoin::ScriptBuf::from_bytes(vec![0x51]), vec![])
+        .unwrap();
+    let mut hub = Arc::into_inner(shared).expect("mine released the hub");
     set_min_work(&mut hub, [0xff; 32]);
-    let tip = *fixture.confirmed.last().unwrap();
+    let confirmed: Vec<Header> = mined.iter().map(|h| hub.header_of(h).unwrap()).collect();
+    let tip = *confirmed.last().unwrap();
     hub.clock.set_mock(i64::from(tip.time) + 100_000);
-    let losing = fixture.main_losing.as_slice();
+    let losing: Vec<Header> = std::iter::once(gen_hdr)
+        .chain(confirmed)
+        .chain(headers_after(tip, 2_000, 10))
+        .collect();
     let refill = losing[4..].to_vec();
-    let winning = fixture.main_winning.as_slice();
-    let winning_hashes = chain_hashes(winning);
-    let chains = [losing, winning];
+    let winning: Vec<Header> = std::iter::once(gen_hdr)
+        .chain(headers_after(gen_hdr, 4_000, 90))
+        .collect();
+    let chains = [losing, winning.clone()];
     let won = |st: &IbdWorkState| st.header_walk.tip_hash() == Some(winning[4_000].block_hash());
 
     let (s0, rx0) = slot(0);
@@ -6630,13 +6566,13 @@ fn a_chain_that_wins_in_a_later_window_has_its_first_headers_fetched() {
         } = header_ask_locator(st, &hub);
         walk.sort_by_key(|(height, _)| std::cmp::Reverse(*height));
         refill.extend(walk.into_iter().map(|(_, hash)| hash));
-        let reply = core_reply_hashed(winning, &winning_hashes, &refill, 2_000);
+        let reply = core_reply(&chains[1], &refill, 2_000);
         assert_eq!(
             reply[0].prev_blockhash, fork,
             "{queue}: asked from the fork"
         );
     };
-    let after_fork = |st: &IbdWorkState, queue: &str| asked_from(st, fixture.gen, queue);
+    let after_fork = |st: &IbdWorkState, queue: &str| asked_from(st, gen, queue);
     assert!(st.ordered.is_empty());
     after_fork(&st, "empty queue");
     apply(&mut st, &hub, 0, refill);
@@ -6727,6 +6663,14 @@ fn a_chain_that_wins_in_a_later_window_has_its_first_headers_fetched() {
         st.slots.iter().any(|s| s.id == 1 && s.alive),
         "the peer that filled in the headers is kept"
     );
+    assert_a_fork_at_a_checkpoint_keeps_that_checkpoint();
+    // One window outweighs the walk at once, or only the second one does, or
+    // one that builds on a checkpoint of the rival and not on its tip. Such a
+    // window can also come while the walk still leads.
+    assert_a_fork_off_the_walk_drops_its_checkpoints(2_000, &[2_002]);
+    assert_a_fork_off_the_walk_drops_its_checkpoints(4_000, &[2_002, 4_002]);
+    assert_a_fork_off_the_walk_drops_its_checkpoints(5_000, &[2_002, 4_002, 4_500, 6_002]);
+    assert_a_fork_off_the_walk_drops_its_checkpoints(5_000, &[2_002, 4_002, 4_100, 4_500, 6_002]);
 }
 
 /// The walk is on a chain that left the confirmed one at genesis. The rival
@@ -6734,16 +6678,26 @@ fn a_chain_that_wins_in_a_later_window_has_its_first_headers_fetched() {
 /// at the fork's own height, are not under it. When the rival wins they go,
 /// and its headers are asked for from the fork.
 fn assert_a_fork_off_the_walk_drops_its_checkpoints(walk_len: u32, windows: &[usize]) {
-    let fixture = challenger_fixture();
-    let (_dir, mut hub) = challenger_fixture_hub(fixture);
-    let confirmed = &fixture.confirmed;
-    let fork = confirmed[1];
-    hub.clock.set_mock(i64::from(fork.time) + 100_000);
+    let (_dir, hub, gen) = hw_hub("challenger-off-walk");
+    let gen_hdr = hub.header_of(&gen).unwrap();
+    let shared = Arc::new(hub);
+    let mined = shared
+        .mine(3, bitcoin::ScriptBuf::from_bytes(vec![0x51]), vec![])
+        .unwrap();
+    let mut hub = Arc::into_inner(shared).expect("mine released the hub");
     // A short window is only looked at above the work floor.
     let full = walk_len.is_multiple_of(2_000);
     set_min_work(&mut hub, [if full { 0xff } else { 0 }; 32]);
-    let losing = &fixture.losing[..=walk_len as usize];
-    let winning = fixture.off_walk_winning.as_slice();
+    let confirmed: Vec<Header> = mined.iter().map(|h| hub.header_of(h).unwrap()).collect();
+    let fork = confirmed[1];
+    hub.clock.set_mock(i64::from(fork.time) + 100_000);
+    let losing: Vec<Header> = std::iter::once(gen_hdr)
+        .chain(headers_after(gen_hdr, walk_len, 10))
+        .collect();
+    let winning: Vec<Header> = std::iter::once(gen_hdr)
+        .chain(confirmed[..2].iter().copied())
+        .chain(headers_after(fork, 6_000, 90))
+        .collect();
     let (s0, rx0) = slot(0);
     let (s1, rx1) = slot(1);
     let mut rxs = [rx0, rx1];
@@ -6806,52 +6760,32 @@ fn assert_a_fork_off_the_walk_drops_its_checkpoints(walk_len: u32, windows: &[us
         }
         let AskTips { mut refill, walk } = header_ask_locator(&st, &hub);
         refill.extend(walk.into_iter().map(|(_, hash)| hash));
-        let reply = core_reply(winning, &refill, 2_000);
+        let reply = core_reply(&winning, &refill, 2_000);
         assert_eq!(reply[0].prev_blockhash, winning[2_002].block_hash());
         st.ordered.clear();
     }
-    let chains = [losing, winning];
+    let chains = [losing, winning.clone()];
     let stored = |_: &IbdWorkState| hub.header_of(&winning[2_002].block_hash()).is_some();
     let st = serve_headers(st, &hub, &mut rxs, &chains, stored);
     assert!(stored(&st), "the rival's first headers are written");
 }
 
-/// One window outweighs the walk at once.
-#[test]
-fn a_fork_off_the_walk_drops_its_checkpoints_in_one_window() {
-    assert_a_fork_off_the_walk_drops_its_checkpoints(2_000, &[2_002]);
-}
-
-/// Only the second window outweighs the walk.
-#[test]
-fn a_fork_off_the_walk_drops_its_checkpoints_in_two_windows() {
-    assert_a_fork_off_the_walk_drops_its_checkpoints(4_000, &[2_002, 4_002]);
-}
-
-/// A window builds on a checkpoint of the rival and not on its tip.
-#[test]
-fn a_fork_off_the_walk_drops_its_checkpoints_at_checkpoints() {
-    assert_a_fork_off_the_walk_drops_its_checkpoints(5_000, &[2_002, 4_002, 4_500, 6_002]);
-}
-
-/// A later window builds on a checkpoint while the walk still leads.
-#[test]
-fn a_fork_off_the_walk_drops_its_checkpoints_on_later_checkpoints() {
-    assert_a_fork_off_the_walk_drops_its_checkpoints(5_000, &[2_002, 4_002, 4_100, 4_500, 6_002]);
-}
-
 /// The rival leaves the walk at one of its checkpoints. When it wins, that
 /// checkpoint is there once and still names the peer that supplied it.
-#[test]
-fn a_fork_at_a_checkpoint_keeps_that_checkpoint() {
-    let fixture = challenger_fixture();
+fn assert_a_fork_at_a_checkpoint_keeps_that_checkpoint() {
     let (_dir, mut hub, gen) = hw_hub("challenger-at-checkpoint");
     let gen_hdr = hub.header_of(&gen).unwrap();
     set_min_work(&mut hub, [0xff; 32]);
     hub.clock.set_mock(i64::from(gen_hdr.time) + 100_000);
-    let losing = &fixture.losing[..=4_000];
-    let winning = fixture.checkpoint_winning.as_slice();
+    let losing: Vec<Header> = std::iter::once(gen_hdr)
+        .chain(headers_after(gen_hdr, 4_000, 10))
+        .collect();
     let fork = losing[2_000];
+    let winning: Vec<Header> = losing[..=2_000]
+        .iter()
+        .copied()
+        .chain(headers_after(fork, 4_000, 90))
+        .collect();
     let (s0, rx0) = slot(0);
     let (s1, rx1) = slot(1);
     let first = s0.net;
