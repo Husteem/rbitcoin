@@ -307,7 +307,7 @@ After an upgrade the old files still work, and each logs this at every start:
 store: <file> is an address index file from 0.10.x or earlier. It still works, but has no random key. An index rebuild (RBITCOIN_SH_FORCE_REBUILD=1) replaces every such file. See "Address index files from 0.10.x" in docs/operator/storage.md
 ```
 
-The node does not rebuild the index by itself. Until you do, an old main file stays as it is. An old overflow file goes away when normal running merges it into a new file, which has a key. An attack takes deliberate work and none is known, so waiting for a convenient time is reasonable.
+The node does not rebuild the index by itself. An old file stays as it is until you do, and only new files get a key. An attack takes deliberate work and none is known, so waiting for a convenient time is reasonable.
 
 To rebuild, start once with `--sh-index` and `RBITCOIN_SH_FORCE_REBUILD=1`, and unset the variable once the rebuild has finished. It takes hours on mainnet, and address lookups are unavailable until it is done. The chain is not touched. The same rebuild repairs an index that has already lost payments this way.
 
