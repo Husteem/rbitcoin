@@ -168,14 +168,12 @@ fn keys_spill_encode_fold_and_mphf_roundtrip() {
     insert_key_pack(&mut mphf_map, prefix_key(2), Fk(20));
     insert_key_word(&mut mphf_map, prefix_key(3), 0);
     let mut recs = Vec::with_capacity(mphf_map.len());
-    let mut mixed = Vec::with_capacity(mphf_map.len());
     for (k, w) in &mphf_map {
-        mixed.push(mix_key16(k));
         recs.push((*k, *w));
     }
     let dir = TempDir::labeled("sh-map-mphf").expect("temp");
     let base = dir.join("00");
-    MphfHead::write_pack8_mixed(&base, &recs, &mixed).unwrap();
+    MphfHead::write_pack8(&base, &recs).unwrap();
     let h = MphfHead::open(&base).unwrap();
     assert_eq!(
         h.get(&prefix_key(1)).unwrap().unwrap(),

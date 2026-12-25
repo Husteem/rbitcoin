@@ -1601,27 +1601,27 @@ pub fn seal_pack_map_to_head_and_fuse(
     let t_fold = Instant::now();
     let n = map.len();
     let mut recs = Vec::with_capacity(n);
-    let mut mixed = Vec::with_capacity(n);
     let mut dupes = Vec::new();
     let mut n_singles = 0u64;
     // Consuming the map drops its buckets before fuse8 and BDZ.
     for (k, w) in map {
-        let m = mix_key16(&k);
-        mixed.push(m);
         if w == 0 {
-            dupes.push(m);
+            dupes.push(mix_key16(&k));
         } else {
             n_singles += 1;
         }
         recs.push((k, w));
     }
+    dupes.sort_unstable();
+    dupes.dedup();
     let _n_fuse = write_multi_fuse_keys(dir, si, &dupes)?;
+    drop(dupes);
     let fold_ns = t_fold.elapsed().as_nanos() as u64;
     let t_bdz = Instant::now();
     let head = sorted_main_shard_path(table.store_dir(), si, n_shards);
     let _ = fs::remove_file(mphf_path(&head));
     let _ = fs::remove_file(val_path(&head));
-    MphfHead::write_pack8_mixed(&head, &recs, &mixed)?;
+    MphfHead::write_pack8(&head, &recs)?;
     if si < table.head_shard_count() {
         table.set_extract_inline_creates(si, n_singles)?;
     }

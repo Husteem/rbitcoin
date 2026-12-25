@@ -491,6 +491,13 @@ impl BdzMphf {
     }
 
     pub fn build_compact(keys: &[u64]) -> Result<Self, StoreError> {
+        Self::build_compact_with_max_seeds(keys, MAX_SEED)
+    }
+
+    pub(crate) fn build_compact_with_max_seeds(
+        keys: &[u64],
+        max_seeds: u32,
+    ) -> Result<Self, StoreError> {
         let n = keys.len() as u32;
         if n == 0 {
             return Ok(Self {
@@ -517,7 +524,7 @@ impl BdzMphf {
         let m = compact_vertex_count(n);
         let mut rng = 0x9e37_79b9_7f4a_7c15u64;
         let mut scratch = PeelScratch::default();
-        for _try in 0..MAX_SEED {
+        for _try in 0..max_seeds {
             let seed = splitmix64(&mut rng);
             scratch.prepare(m as usize, keys.len());
             if peel_order(keys, seed, m, &mut scratch, true) {

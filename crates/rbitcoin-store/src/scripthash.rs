@@ -16,7 +16,7 @@ use crate::scripthash_layout::{
     SH_ALLOC_HEADER_LEN, SH_ALLOC_MAGIC, SH_ALLOC_VERSION, SH_INLINE_CAP, SH_MAX_CLASS,
     SH_MAX_SLAB_CLASS, SH_PAGE_SLAB_CLASS, SH_PREFIX_PAGE,
 };
-use crate::scripthash_mphf::{mix_key16, MphfHead};
+use crate::scripthash_mphf::MphfHead;
 use crate::scripthash_overflow::wipe_legacy_fullsize_overflow;
 use crate::scripthash_pages::{
     sh_page_as_array, sh_page_chunk_ranges, sh_page_decode_slice_into, sh_page_entries_into,
@@ -2039,7 +2039,7 @@ impl ScriptHashTable {
             }
         }
         if let Some(l1) = self.ovf_l1.lock().unwrap().as_ref() {
-            if l1.fuse.contains(mix_key16(&hk)) {
+            if l1.fuse.contains(l1.head.mix_key(&hk)) {
                 if let Some(v) = l1.head.get(&hk)? {
                     return Ok(Some((v, LocatedHome::SealedOvf)));
                 }
@@ -3019,9 +3019,8 @@ impl ScriptHashTable {
         };
         let path = sealed_ovf_path(&self.store_dir, id);
         let head = MphfHead::write_pack8(&path, &recs)?;
-        let mut fuse_keys: Vec<u64> = recs.iter().map(|(k, _)| mix_key16(k)).collect();
-        fuse_keys.sort_unstable();
-        fuse_keys.dedup();
+        // BDZ peeled on these keyed u64s, so they are pairwise distinct.
+        let fuse_keys: Vec<u64> = recs.iter().map(|(k, _)| head.mix_key(k)).collect();
         let fuse = SealedFuse8::build(&fuse_keys)?;
         {
             let mut fp = path.as_os_str().to_os_string();

@@ -4843,3 +4843,106 @@ fn put_create_batch_append_inserts_missing_lower_fk_below_tail() {
     assert_eq!(t.entry_count(), expected_live);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn colliding_sh(tag: u8, mix: u64) -> [u8; 32] {
+    let lo = (u64::from(tag) << 8) | 0x40;
+    let hi = lo ^ mix;
+    let mut sh = [0u8; 32];
+    sh[0..8].copy_from_slice(&lo.to_le_bytes());
+    sh[8..16].copy_from_slice(&hi.to_le_bytes());
+    sh[16] = tag;
+    sh
+}
+
+#[test]
+fn sh_materialize_handles_colliding_mix_key16_scripts() {
+    let (dir, t) = sh_tiny();
+    let udir = dir.join(UNSORTED_SHARD_DIR);
+    let mix_multi = 0x0102_0304_0506_0708u64;
+    let mix_single = 0xa1a2_a3a4_a5a6_a7a8u64;
+    let sh_m1 = colliding_sh(1, mix_multi);
+    let sh_m2 = colliding_sh(2, mix_multi);
+    let sh_s1 = colliding_sh(3, mix_single);
+    let sh_s2 = colliding_sh(4, mix_single);
+    let sh_abs = colliding_sh(5, mix_multi);
+    let (k_m1, k_m2) = (head_key_from_full(&sh_m1), head_key_from_full(&sh_m2));
+    let (k_s1, k_s2) = (head_key_from_full(&sh_s1), head_key_from_full(&sh_s2));
+    assert_eq!(mix_key16(&k_m1), mix_key16(&k_m2));
+    assert_eq!(mix_key16(&k_s1), mix_key16(&k_s2));
+    assert_eq!(k_m1[0], k_m2[0]);
+    assert_eq!(k_s1[0], k_s2[0]);
+
+    let mut map = rbitcoin_store::scripthash_materialize::Key16PackMap::default();
+    map.insert(k_m1, 0);
+    map.insert(k_m2, 0);
+    rbitcoin_store::scripthash_materialize::insert_key_pack(&mut map, k_s1, Fk(30));
+    rbitcoin_store::scripthash_materialize::insert_key_pack(&mut map, k_s2, Fk(40));
+    rbitcoin_store::scripthash_materialize::seal_pack_map_to_head_and_fuse(&t, &udir, 0, 1, map)
+        .unwrap();
+    let fuse = SealedFuse8::read_from(&unsorted_multi_fuse_path(&udir, 0)).unwrap();
+    assert!(fuse.contains(mix_key16(&k_m1)));
+
+    write_post_spill_entries(&udir, 0, 0, &[(k_m1, &[10, 11]), (k_m2, &[20, 21])]).unwrap();
+    let pack = rbitcoin_store::scripthash_materialize::pack_post_shard(&t, &udir, 0, None).unwrap();
+    t.publish_packed_shard(0, pack).unwrap();
+    assert_eq!(create_fks(&t, &sh_m1), vec![10, 11]);
+    assert_eq!(create_fks(&t, &sh_m2), vec![20, 21]);
+    assert_eq!(create_fks(&t, &sh_s1), vec![30]);
+    assert_eq!(create_fks(&t, &sh_s2), vec![40]);
+    assert!(create_fks(&t, &sh_abs).is_empty());
+    t.flush().unwrap();
+    drop(t);
+
+    let t = ScriptHashTable::open_tiny(&dir).unwrap();
+    assert_eq!(put_create_batch(&t, [rec(sh_m1, 12, 0)]), 1);
+    assert!(t.unlink_create(&sh_m2, Fk(20), 0).unwrap());
+    t.flush().unwrap();
+    drop(t);
+
+    let t = ScriptHashTable::open_tiny(&dir).unwrap();
+    assert_eq!(create_fks(&t, &sh_m1), vec![10, 11, 12]);
+    assert_eq!(create_fks(&t, &sh_m2), vec![21]);
+    assert_eq!(create_fks(&t, &sh_s1), vec![30]);
+    assert_eq!(create_fks(&t, &sh_s2), vec![40]);
+    assert!(create_fks(&t, &sh_abs).is_empty());
+    drop(t);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sh_ovf_l1_handles_colliding_mix_key16_scripts() {
+    let (dir, t) = sh_tiny();
+    let ovf_mix = 0x55aa_1234_5678_9abcu64;
+    let o1 = colliding_sh(10, ovf_mix);
+    let o2 = colliding_sh(11, ovf_mix);
+    let o3 = colliding_sh(12, ovf_mix);
+    assert_eq!(
+        mix_key16(&head_key_from_full(&o1)),
+        mix_key16(&head_key_from_full(&o2))
+    );
+    assert_eq!(put_create_batch(&t, [rec(o1, 100, 0), rec(o1, 101, 0)]), 2);
+    t.seal_ingest().unwrap();
+    assert_eq!(put_create_batch(&t, [rec(o2, 200, 0), rec(o2, 201, 0)]), 2);
+    t.seal_ingest().unwrap();
+    t.compact_sealed_ovf().unwrap();
+    assert!(t.ovf_l1.lock().unwrap().is_some());
+    assert_eq!(create_fks(&t, &o1), vec![100, 101]);
+    assert_eq!(create_fks(&t, &o2), vec![200, 201]);
+    assert!(create_fks(&t, &o3).is_empty());
+    t.flush().unwrap();
+    drop(t);
+
+    let t = ScriptHashTable::open_tiny(&dir).unwrap();
+    assert_eq!(create_fks(&t, &o1), vec![100, 101]);
+    assert_eq!(create_fks(&t, &o2), vec![200, 201]);
+    assert!(create_fks(&t, &o3).is_empty());
+    assert_eq!(put_create_batch(&t, [rec(o1, 102, 0)]), 1);
+    t.flush().unwrap();
+    drop(t);
+
+    let t = ScriptHashTable::open_tiny(&dir).unwrap();
+    assert_eq!(create_fks(&t, &o1), vec![100, 101, 102]);
+    assert_eq!(create_fks(&t, &o2), vec![200, 201]);
+    assert!(create_fks(&t, &o3).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
