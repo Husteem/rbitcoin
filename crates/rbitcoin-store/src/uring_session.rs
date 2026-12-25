@@ -849,13 +849,13 @@ impl UringSession {
         loop {
             let before = self.pending.len();
             let t0 = Instant::now();
-            let wait_res = match &mut self.backend {
-                SessionBackend::Iocp(eng) => eng.wait_idle(),
-                _ => Ok(()),
-            };
-            wait_res?;
             let uds = match &mut self.backend {
                 SessionBackend::Iocp(eng) => {
+                    // Batches end here with nothing in flight. An empty port
+                    // would hold them for the whole window.
+                    if before != 0 {
+                        eng.wait_one_cqe_timeout(100);
+                    }
                     eng.harvest_ready().into_iter().map(|(ud, _)| ud).collect()
                 }
                 _ => Vec::new(),
