@@ -160,6 +160,11 @@ pub fn annotate_script_err(
     }
 }
 
+/// The failing input that [`annotate_script_err`] put at the end of `msg`.
+pub fn script_err_input(msg: &str) -> Option<usize> {
+    msg.rsplit_once(" vin=")?.1.parse().ok()
+}
+
 #[inline]
 #[doc(hidden)]
 pub fn sighash_cache<'a, 't>(

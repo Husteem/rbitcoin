@@ -586,10 +586,10 @@ async fn satisfy_one_http_wait(
     };
     let kind = match method {
         "waitforblock" => {
-            let Ok(want) = params.req_str(0, "blockhash") else {
+            let Ok(want) = crate::methods::chain::wanted_block(&params) else {
                 return HttpWaitPrep::Skip;
             };
-            WaitKind::Block(want.to_string())
+            WaitKind::Block(want)
         }
         "waitforblockheight" => {
             let Ok(h) = params.req_core_int(0, "height") else {

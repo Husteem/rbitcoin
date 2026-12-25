@@ -112,7 +112,7 @@ pub fn route(
         return block(ctx, fmt, hash, 1);
     }
     if let Some(hash) = param.strip_prefix("block/") {
-        return block(ctx, fmt, hash, 2);
+        return block(ctx, fmt, hash, 3);
     }
     if let Some(txid) = param.strip_prefix("tx/") {
         return tx(ctx, fmt, txid);

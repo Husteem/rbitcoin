@@ -884,17 +884,26 @@ pub fn rpc_http(
     if status == 401 {
         return Err("RPC unauthorized (check rpc.token or --rpc-token-file)".into());
     }
-    if !(200..300).contains(&status) {
-        return Err(format!("HTTP {status}: {resp_body}"));
-    }
-    let v: Value = serde_json::from_str(&resp_body).map_err(|e| format!("rpc json: {e}"))?;
-    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+    let ok = (200..300).contains(&status);
+    let v: Value = match serde_json::from_str(&resp_body) {
+        Ok(v) => v,
+        Err(e) if ok => return Err(format!("rpc json: {e}")),
+        Err(_) => Value::Null,
+    };
+    // An error reply can carry the JSON-RPC error too, as Core's does.
+    if let Some(err) = v
+        .get("error")
+        .filter(|e| e.is_object() || ok && !e.is_null())
+    {
         let msg = err
             .get("message")
             .and_then(|m| m.as_str())
             .unwrap_or("rpc error");
         let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
         return Err(format!("RPC error {code}: {msg}"));
+    }
+    if !ok {
+        return Err(format!("HTTP {status}: {resp_body}"));
     }
     Ok(v.get("result").cloned().unwrap_or(Value::Null))
 }

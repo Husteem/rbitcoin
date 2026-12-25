@@ -324,17 +324,17 @@ async fn wait_relay_enabled(rpc_addr: SocketAddr) {
     .await;
 }
 
-/// A9: `waitforblockheight` timeout=0 while behind returns the live tip.
-async fn pin_waitforblockheight_timeout_zero_behind(
+/// A9: `waitforblockheight` that runs out while behind returns the live tip.
+async fn pin_waitforblockheight_short_timeout_behind(
     rpc_addr: SocketAddr,
     tip_height: u64,
     tip_hash: &str,
 ) {
     let t0 = Instant::now();
-    let behind = jsonrpc(rpc_addr, "waitforblockheight", json!([tip_height + 50, 0])).await;
+    let behind = jsonrpc(rpc_addr, "waitforblockheight", json!([tip_height + 50, 50])).await;
     assert!(
         t0.elapsed() < Duration::from_millis(1_000),
-        "timeout=0 while behind must not hang: {:?}",
+        "a 50 ms timeout while behind must end: {:?}",
         t0.elapsed()
     );
     assert_eq!(behind["result"]["height"], tip_height, "{behind}");
@@ -1217,8 +1217,8 @@ async fn pin_rest_block_and_tx(rpc_addr: SocketAddr, tip: &str, txid: &str) {
     assert_eq!(st, 200, "{body}");
     let blk = rest_json(&body);
     assert_eq!(blk["hash"], tip, "{blk}");
-    let ntx = blk["tx"].as_array().map(|a| a.len()).unwrap_or(0);
-    assert!(ntx > 1, "{blk}");
+    let prevout = &blk["tx"][1]["vin"][0]["prevout"];
+    assert!(prevout["value"].is_number(), "the spent coin: {blk}");
     let (st, body) = http_get(rpc_addr, &format!("/rest/block/notxdetails/{tip}.json")).await;
     assert_eq!(st, 200, "{body}");
     let brief = rest_json(&body);
@@ -2521,7 +2521,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     );
     let tip_before = jsonrpc(rpc_addr, "getbestblockhash", json!([])).await;
     let tip_hash = tip_before["result"].as_str().expect("tip hash").to_string();
-    pin_waitforblockheight_timeout_zero_behind(rpc_addr, 107, &tip_hash).await;
+    pin_waitforblockheight_short_timeout_behind(rpc_addr, 107, &tip_hash).await;
     pin_getblock_hash_oob_unknown_and_raw(rpc_addr, 107, &tip_hash).await;
     let waiters = spawn_wait_and_gbt_longpoll(rpc_addr, 108).await;
 

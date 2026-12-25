@@ -173,6 +173,49 @@ fn run_unix_cli_capture(extra_args: &[&str]) -> (String, serde_json::Value) {
     res
 }
 
+/// A reply with an HTTP error status that carries a JSON-RPC error prints that
+/// error. Any other body is shown with the status.
+#[cfg(unix)]
+#[test]
+fn http_error_status_prints_the_rpc_error() {
+    let call = |status: &str, body: &str| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let h = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_http_json_request(&mut s);
+            s.write_all(resp.as_bytes()).unwrap();
+        });
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let out = rpc_http(
+            stream,
+            "127.0.0.1",
+            addr.port(),
+            None,
+            "getblock",
+            &serde_json::json!([]),
+        );
+        h.join().unwrap();
+        out.unwrap_err()
+    };
+    let rpc = r#"{"result":null,"error":{"code":-5,"message":"Block not found"},"id":1}"#;
+    assert_eq!(
+        call("500 Internal Server Error", rpc),
+        "RPC error -5: Block not found"
+    );
+    assert_eq!(call("200 OK", rpc), "RPC error -5: Block not found");
+    for body in ["Work queue depth exceeded", r#"{"error":"busy"}"#, "null"] {
+        assert_eq!(
+            call("503 Service Unavailable", body),
+            format!("HTTP 503: {body}")
+        );
+    }
+}
+
 /// RPC address parsing, `http_host_value`, default ports, and `usage()` catalog.
 #[test]
 fn rpc_addr_default_ports_and_usage_surface() {
