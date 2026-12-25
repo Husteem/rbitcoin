@@ -1355,8 +1355,11 @@ impl Query {
         read: impl FnOnce() -> Result<T, QueryError>,
     ) -> Result<([u8; 32], T), QueryError> {
         let reorgs = self.store.spend_reorg_generation();
+        // A confirm write notes the height before it publishes the block, so
+        // a block seen here that came back just now still shows as pending.
+        let live = view.still_live(self)?;
         let pending = self.store.spend_annotate_pending();
-        let whole = pending.is_none_or(|from| from > view.height.0) && view.still_live(self)?;
+        let whole = live && pending.is_none_or(|from| from > view.height.0);
         let out = read()?;
         // A disconnect moves the tip before the generation.
         let kept = whole && view.still_live(self)? && self.store.spend_reorg_generation() == reorgs;

@@ -532,6 +532,18 @@ fn a_join_read_while_its_block_is_disconnected_is_not_kept() {
     assert_eq!(key(&both), [0; 32]);
     leave();
     assert_eq!(key(&come_back), [0; 32]);
+    // The block comes back right before the read, and its spend slots are
+    // not written yet.
+    leave();
+    let (header, txs) = (h1.clone(), block.to_vec());
+    rbitcoin_query::chain_view::before_next_still_live(move |q| {
+        q.connect_block(Height(1), &header, &txs).unwrap();
+        q.store().note_spend_annotate_pending(1);
+    });
+    assert_eq!(key(&|| ()), [0; 32]);
+    let token = q.store().spend_annotate_token();
+    q.store().clear_spend_annotate_pending(token);
+    assert_eq!(key(&|| ()), view.hash, "the spend slots are written");
     // A disconnect moves the tip first and the generation after it.
     let tip_only = || {
         let write = rbitcoin_store::ClassCWrite::new();
