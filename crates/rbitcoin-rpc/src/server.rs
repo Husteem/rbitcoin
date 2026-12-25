@@ -556,47 +556,32 @@ async fn satisfy_one_http_wait(
     ctx: &Arc<crate::methods::RpcContext>,
     parsed: &serde_json::Value,
 ) -> HttpWaitPrep {
-    use crate::methods::{tip_hash_height, wait_timeout_ms, RpcParams};
+    use crate::methods::chain::{parse_waitfor, WaitFor, WaitForMethod};
+    use crate::methods::tip_hash_height;
     let Some(method) = parsed.get("method").and_then(|m| m.as_str()) else {
         return HttpWaitPrep::Skip;
     };
-    if !matches!(
-        method,
-        "waitforblock" | "waitforblockheight" | "waitfornewblock" | "getblocktemplate"
-    ) {
+    if parse_envelope(parsed).is_err() {
         return HttpWaitPrep::Skip;
     }
-    let params = match parsed.get("params") {
-        Some(v) => RpcParams::from_json(v).unwrap_or_else(RpcParams::empty),
-        _ => RpcParams::empty(),
+    let params = match parse_params(parsed) {
+        Ok(params) => params,
+        Err(_) => return HttpWaitPrep::Skip,
     };
-    if method == "getblocktemplate" {
-        return satisfy_gbt_longpoll(ctx, parsed, params).await;
-    }
-    let timeout_ms = match method {
-        "waitfornewblock" => wait_timeout_ms(&params, 0, "timeout"),
-        _ => wait_timeout_ms(&params, 1, "timeout"),
-    };
-    let Ok(timeout_ms) = timeout_ms else {
+    let Some(wait_method) = WaitForMethod::from_name(method) else {
+        if method == "getblocktemplate" {
+            return satisfy_gbt_longpoll(ctx, parsed, params).await;
+        }
         return HttpWaitPrep::Skip;
     };
-    let kind = match method {
-        "waitforblock" => {
-            let Ok(want) = crate::methods::chain::wanted_block(&params) else {
-                return HttpWaitPrep::Skip;
-            };
-            WaitKind::Block(want)
-        }
-        "waitforblockheight" => {
-            let Ok(h) = params.req_core_int(0, "height") else {
-                return HttpWaitPrep::Skip;
-            };
-            WaitKind::Height(h)
-        }
-        "waitfornewblock" => {
-            let Ok(baseline) = crate::methods::chain::current_tip_baseline(&params, 1) else {
-                return HttpWaitPrep::Skip;
-            };
+    let Ok(wait) = parse_waitfor(wait_method, &params) else {
+        return HttpWaitPrep::Skip;
+    };
+    let timeout_ms = wait.timeout_ms();
+    let kind = match wait {
+        WaitFor::Block { hash, .. } => WaitKind::Block(hash),
+        WaitFor::Height { height, .. } => WaitKind::Height(height),
+        WaitFor::New { baseline, .. } => {
             let start = match baseline {
                 Some(hash) => hash,
                 None => {
@@ -609,7 +594,6 @@ async fn satisfy_one_http_wait(
             };
             WaitKind::New(start)
         }
-        _ => return HttpWaitPrep::Skip,
     };
     let _active = crate::methods::ActiveCall::enter(&ctx.active, method);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);

@@ -2176,10 +2176,80 @@ fn bip9_row(
     Ok(Some(row))
 }
 
+pub(crate) enum WaitFor {
+    Block {
+        hash: String,
+        timeout_ms: u64,
+    },
+    Height {
+        height: i32,
+        timeout_ms: u64,
+    },
+    New {
+        timeout_ms: u64,
+        baseline: Option<String>,
+    },
+}
+
+impl WaitFor {
+    pub(crate) fn timeout_ms(&self) -> u64 {
+        match self {
+            Self::Block { timeout_ms, .. }
+            | Self::Height { timeout_ms, .. }
+            | Self::New { timeout_ms, .. } => *timeout_ms,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WaitForMethod {
+    Block,
+    Height,
+    New,
+}
+
+impl WaitForMethod {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "waitforblock" => Some(Self::Block),
+            "waitforblockheight" => Some(Self::Height),
+            "waitfornewblock" => Some(Self::New),
+            _ => None,
+        }
+    }
+}
+
+/// Parse a `waitfor*` request once. The HTTP server waits on these fields and
+/// dispatch validates with the same parser, so a request that fails parsing
+/// here never arms a wait.
+pub(crate) fn parse_waitfor(method: WaitForMethod, params: &RpcParams) -> Result<WaitFor, Value> {
+    match method {
+        WaitForMethod::Block => {
+            params.reject_unknown(&["blockhash", "timeout"])?;
+            let hash = wanted_block(params)?;
+            let timeout_ms = wait_timeout_ms(params, 1, "timeout")?;
+            Ok(WaitFor::Block { hash, timeout_ms })
+        }
+        WaitForMethod::Height => {
+            params.reject_unknown(&["height", "timeout"])?;
+            let height = params.req_core_int::<i32>(0, "height")?;
+            let timeout_ms = wait_timeout_ms(params, 1, "timeout")?;
+            Ok(WaitFor::Height { height, timeout_ms })
+        }
+        WaitForMethod::New => {
+            params.reject_unknown(&["timeout", "current_tip"])?;
+            let timeout_ms = wait_timeout_ms(params, 0, "timeout")?;
+            let baseline = current_tip_baseline(params, 1)?;
+            Ok(WaitFor::New {
+                timeout_ms,
+                baseline,
+            })
+        }
+    }
+}
+
 pub fn waitforblock(params: &RpcParams) -> Result<Value, Value> {
-    params.reject_unknown(&["blockhash", "timeout"])?;
-    wanted_block(params)?;
-    wait_timeout_ms(params, 1, "timeout")?;
+    parse_waitfor(WaitForMethod::Block, params)?;
     http_waited_tip()
 }
 
@@ -2190,9 +2260,7 @@ pub(crate) fn wanted_block(params: &RpcParams) -> Result<String, Value> {
 }
 
 pub fn waitforblockheight(params: &RpcParams) -> Result<Value, Value> {
-    params.reject_unknown(&["height", "timeout"])?;
-    params.req_core_int::<i32>(0, "height")?;
-    wait_timeout_ms(params, 1, "timeout")?;
+    parse_waitfor(WaitForMethod::Height, params)?;
     http_waited_tip()
 }
 
@@ -2203,19 +2271,14 @@ pub(crate) fn height_reached(tip: u32, want: i32) -> bool {
 }
 
 pub fn waitfornewblock(params: &RpcParams) -> Result<Value, Value> {
-    params.reject_unknown(&["timeout", "current_tip"])?;
-    wait_timeout_ms(params, 0, "timeout")?;
-    current_tip_baseline(params, 1)?;
+    parse_waitfor(WaitForMethod::New, params)?;
     http_waited_tip()
 }
 
 /// Core `current_tip`: the block the caller last saw, so a block that arrived
 /// between two calls ends the wait instead of landing inside the baseline the
 /// node takes when the call starts.
-pub(crate) fn current_tip_baseline(
-    params: &RpcParams,
-    idx: usize,
-) -> Result<Option<String>, Value> {
+fn current_tip_baseline(params: &RpcParams, idx: usize) -> Result<Option<String>, Value> {
     match params.opt_str(idx, "current_tip")? {
         Some(hex) => Ok(Some(hash_hex_display(&parse_hash32_display(hex)?))),
         None => Ok(None),

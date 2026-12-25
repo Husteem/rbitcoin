@@ -5664,16 +5664,30 @@ fn headers_on(parent: Header, salts: std::ops::RangeInclusive<u32>) -> Vec<Heade
     out
 }
 
-/// What Bitcoin Core sends: the headers after the first locator hash on its
-/// chain (`FindForkInGlobalIndex`), up to a reply window. With no match it
-/// sends the headers after genesis, which is `chain[0]` here.
-fn core_reply(chain: &[Header], locator: &[BlockHash], window: usize) -> Vec<Header> {
-    let hashes: Vec<BlockHash> = chain.iter().map(Header::block_hash).collect();
+fn chain_hashes(chain: &[Header]) -> Vec<BlockHash> {
+    chain.iter().map(Header::block_hash).collect()
+}
+
+/// [`core_reply`] with the chain's block hashes already computed.
+fn core_reply_hashed(
+    chain: &[Header],
+    hashes: &[BlockHash],
+    locator: &[BlockHash],
+    window: usize,
+) -> Vec<Header> {
     let from = locator
         .iter()
         .find_map(|hash| hashes.iter().position(|h| h == hash))
         .map_or(1, |at| at + 1);
     chain[from..].iter().take(window).copied().collect()
+}
+
+/// What Bitcoin Core sends: the headers after the first locator hash on its
+/// chain (`FindForkInGlobalIndex`), up to a reply window. With no match it
+/// sends the headers after genesis, which is `chain[0]` here.
+fn core_reply(chain: &[Header], locator: &[BlockHash], window: usize) -> Vec<Header> {
+    let hashes = chain_hashes(chain);
+    core_reply_hashed(chain, &hashes, locator, window)
 }
 
 /// A lighter fork still being weighed is named ahead of the confirmed tip
@@ -6483,6 +6497,7 @@ fn serve_headers(
     chains: &[Vec<Header>],
     done: impl Fn(&IbdWorkState) -> bool,
 ) -> IbdWorkState {
+    let hashes: Vec<Vec<BlockHash>> = chains.iter().map(|c| chain_hashes(c)).collect();
     let shared = Mutex::new(st);
     for _ in 0..48 {
         let _ = send_getheaders(&mut shared.lock().unwrap(), hub).unwrap();
@@ -6491,7 +6506,7 @@ fn serve_headers(
                 let mut st = shared.lock().unwrap();
                 if let PeerCmd::GetHeaders { locator } = cmd {
                     let window = rbitcoin_net::codec::MAX_HEADERS_RESULTS;
-                    let reply = core_reply(&chains[peer], &locator, window);
+                    let reply = core_reply_hashed(&chains[peer], &hashes[peer], &locator, window);
                     apply(&mut st, hub, peer, reply);
                 }
                 if done(&st) {
@@ -6533,7 +6548,7 @@ fn a_chain_that_wins_in_a_later_window_has_its_first_headers_fetched() {
         .collect();
     let refill = losing[4..].to_vec();
     let winning: Vec<Header> = std::iter::once(gen_hdr)
-        .chain(headers_after(gen_hdr, 6_000, 90))
+        .chain(headers_after(gen_hdr, 4_000, 90))
         .collect();
     let chains = [losing, winning.clone()];
     let won = |st: &IbdWorkState| st.header_walk.tip_hash() == Some(winning[4_000].block_hash());
