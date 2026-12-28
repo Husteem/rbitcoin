@@ -934,8 +934,8 @@ Relay-off leftover is confirmed, not a second mempool UTXO.
 With hub attached, `transaction.broadcast` of non-hex and consensus-invalid rejects (not hang / not admit).
 Same pad: confirmed `outpoint.get_status` (`funder_height`, `spender_txhash`, and the spending block as `spender_height`); a vout past the outputs is `{}`.
 
-`broadcast_package` invalid hex / verbose reject / verbose success / non-verbose `{"success": true}`.
-A non-verbose refusal is `{"success": false, "errors": [...]}` naming the member that failed, and a refused package leaves no member in the pool.
+`broadcast_package` invalid hex / verbose `submitpackage` success, already-in-mempool, CPFP, conflict, bad version, over `maxfeerate`, and partial failure / non-verbose `{"success": true}` and `{"success": false, "errors": [...]}` derived from `submitpackage`.
+A valid member stays in the pool when a later member fails, matching Core `submitpackage`.
 Mempool-spent outpoint is `spender_height` 0 with `spender_txhash`.
 Mempool verbose `transaction.get` is `confirmations=0` with no `time`/`blocktime`/`blockhash`.
 

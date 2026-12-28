@@ -2,7 +2,7 @@
 //!
 //! Heavy relay is **gated** on [`MempoolHub::set_relay_enabled`] (false during IBD).
 //! Package admit is RPC `submitpackage` / Esplora `POST /txs/package` /
-//! [`MempoolHub::accept_package_async`]. There is no P2P package command (BIP331
+//! Electrum `broadcast_package`. There is no P2P package command (BIP331
 //! is not in rust-bitcoin 0.32 `NetworkMessage`).
 
 use crate::broadcast_reject::BroadcastReject;
@@ -1068,6 +1068,7 @@ pub fn package_full_slot(in_rest: bool, slot_err: bool) -> bool {
 
 /// A refused package admit. `member` is the tx whose own admit failed; a
 /// refusal of the package as a whole names none.
+#[doc(hidden)]
 #[derive(Debug)]
 pub struct PackageReject {
     pub member: Option<Txid>,
@@ -7297,6 +7298,7 @@ impl MempoolHub {
     /// Package accept. Each member's scripts are staged off-lock, then the
     /// whole package commits, trims, and publishes atomically under one write
     /// lock with synchronous in-lock rollback.
+    #[doc(hidden)]
     pub async fn accept_package_async(
         self: &Arc<Self>,
         txs: Vec<Transaction>,

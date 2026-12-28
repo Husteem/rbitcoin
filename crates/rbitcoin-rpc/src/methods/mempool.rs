@@ -1652,7 +1652,6 @@ fn submitpackage_screen(mp: &MempoolHub, txs: &[Transaction]) -> Result<Option<V
     Ok(None)
 }
 
-#[doc(hidden)]
 pub fn submitpackage_conflict_result(txs: &[Transaction]) -> Value {
     let mut tx_results = serde_json::Map::new();
     for tx in txs {

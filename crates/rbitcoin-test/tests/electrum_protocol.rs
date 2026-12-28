@@ -1943,11 +1943,13 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         )],
     );
     let pkg_hex = bitcoin::consensus::encode::serialize_hex(&pkg);
+    let pkg_txid_s = pkg.compute_txid().to_string();
+    let pkg_wtxid_s = pkg.compute_wtxid().to_string();
     let packed = rpc(
         &mut stream,
         6,
         "blockchain.transaction.broadcast_package",
-        json!([[pkg_hex], true]),
+        json!([[pkg_hex.clone()], true]),
     )
     .await;
     assert_eq!(
@@ -1955,9 +1957,48 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         Some("success"),
         "{packed}"
     );
+    assert_eq!(
+        packed["result"]["replaced-transactions"],
+        json!([]),
+        "{packed}"
+    );
+    let pkg_row = &packed["result"]["tx-results"][&pkg_wtxid_s];
+    assert_eq!(pkg_row["txid"], pkg_txid_s, "keyed by wtxid: {packed}");
+    assert!(
+        pkg_row.get("allowed").is_none(),
+        "Core shape omits allowed: {packed}"
+    );
+    assert!(pkg_row["vsize"].as_u64().unwrap_or(0) > 0, "{packed}");
+    assert_eq!(pkg_row["vsize_adjusted"], pkg_row["vsize"], "{packed}");
+    assert_eq!(pkg_row["vsize_bip141"], pkg.vsize(), "{packed}");
+    assert!(pkg_row["fees"]["base"].is_number(), "{packed}");
+    assert!(pkg_row["fees"]["effective-feerate"].is_number(), "{packed}");
+    assert_eq!(
+        pkg_row["fees"]["effective-includes"],
+        json!([pkg_wtxid_s]),
+        "{packed}"
+    );
     assert!(
         mp.is_local_origin(&pkg.compute_txid()),
         "broadcast_package is a local submit"
+    );
+    let again_verbose = rpc(
+        &mut stream,
+        60,
+        "blockchain.transaction.broadcast_package",
+        json!([[pkg_hex], true]),
+    )
+    .await;
+    assert_eq!(
+        again_verbose["result"]["package_msg"], "success",
+        "already-in-mempool verbose: {again_verbose}"
+    );
+    let again_row = &again_verbose["result"]["tx-results"][&pkg_wtxid_s];
+    assert_eq!(again_row["txid"], pkg_txid_s, "{again_verbose}");
+    assert!(again_row["fees"]["base"].is_number(), "{again_verbose}");
+    assert!(
+        again_row["fees"].get("effective-feerate").is_none(),
+        "already-in-mempool omits effective-feerate: {again_verbose}"
     );
     let pkg_out = bitcoin::OutPoint::new(pkg.compute_txid(), 0);
     let child = |value| {
@@ -1969,6 +2010,10 @@ async fn electrum_leftover_mempool_does_not_double_count() {
     let pkg_value = pkg.output[0].value.to_sat();
     let first_child = child(pkg_value - 200);
     let second_child = child(pkg_value - 300);
+    let first_txid = first_child.compute_txid().to_string();
+    let second_txid = second_child.compute_txid().to_string();
+    let first_wtxid = first_child.compute_wtxid().to_string();
+    let second_wtxid = second_child.compute_wtxid().to_string();
     let conflict = rpc(
         &mut stream,
         64,
@@ -1979,15 +2024,26 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         ]]),
     )
     .await;
+    assert_eq!(conflict["result"]["success"], false, "{conflict}");
+    let mut conflict_errs: Vec<(String, String)> = conflict["result"]["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["txid"].as_str().unwrap().to_string(),
+                e["error"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    conflict_errs.sort();
+    let mut expect_conflict = vec![
+        (first_txid.clone(), "package-not-validated".to_string()),
+        (second_txid.clone(), "package-not-validated".to_string()),
+    ];
+    expect_conflict.sort();
     assert_eq!(
-        conflict["result"],
-        json!({
-            "success": false,
-            "errors": [
-                {"txid": first_child.compute_txid().to_string(), "error": "conflict-in-package"},
-                {"txid": second_child.compute_txid().to_string(), "error": "conflict-in-package"},
-            ],
-        }),
+        conflict_errs, expect_conflict,
         "conflicting package names every member and admits none: {conflict}"
     );
     assert!(mp.contains(&pkg.compute_txid()));
@@ -2006,24 +2062,52 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         ]),
     )
     .await;
-    assert_eq!(conflict_verbose["error"]["code"], 2, "{conflict_verbose}");
+    assert!(
+        conflict_verbose.get("error").is_none(),
+        "verbose conflict is a result, not a JSON-RPC error: {conflict_verbose}"
+    );
     assert_eq!(
-        conflict_verbose["error"]["message"], "conflict-in-package",
+        conflict_verbose["result"]["package_msg"], "conflict-in-package",
+        "{conflict_verbose}"
+    );
+    assert_eq!(
+        conflict_verbose["result"]["tx-results"][&first_wtxid],
+        json!({"txid": first_txid, "error": "package-not-validated"}),
+        "{conflict_verbose}"
+    );
+    assert_eq!(
+        conflict_verbose["result"]["tx-results"][&second_wtxid],
+        json!({"txid": second_txid, "error": "package-not-validated"}),
+        "{conflict_verbose}"
+    );
+    assert_eq!(
+        conflict_verbose["result"]["replaced-transactions"],
+        json!([]),
         "{conflict_verbose}"
     );
     let mut pkg_bad_version = pkg.clone();
     pkg_bad_version.version = TxVersion::non_standard(4);
     let bad_version_hex = bitcoin::consensus::encode::serialize_hex(&pkg_bad_version);
+    let bad_version_txid = pkg_bad_version.compute_txid().to_string();
+    let bad_version_wtxid = pkg_bad_version.compute_wtxid().to_string();
     let pkg_bad_version = rpc(
         &mut stream,
         61,
         "blockchain.transaction.broadcast_package",
-        json!([[bad_version_hex], true]),
+        json!([[bad_version_hex.clone()], true]),
     )
     .await;
-    assert_eq!(pkg_bad_version["error"]["code"], 2, "{pkg_bad_version}");
+    assert!(
+        pkg_bad_version.get("error").is_none(),
+        "verbose bad version is a result, not a JSON-RPC error: {pkg_bad_version}"
+    );
     assert_eq!(
-        pkg_bad_version["error"]["message"], "version",
+        pkg_bad_version["result"]["package_msg"], "transaction failed",
+        "{pkg_bad_version}"
+    );
+    assert_eq!(
+        pkg_bad_version["result"]["tx-results"][&bad_version_wtxid],
+        json!({"txid": bad_version_txid, "error": "version"}),
         "{pkg_bad_version}"
     );
     let quiet_bad_version = rpc(
@@ -2040,6 +2124,8 @@ async fn electrum_leftover_mempool_does_not_double_count() {
     let mut pkg_over_max = pkg.clone();
     pkg_over_max.output[0].value = Amount::from_sat(1);
     let over_max_hex = bitcoin::consensus::encode::serialize_hex(&pkg_over_max);
+    let over_max_txid = pkg_over_max.compute_txid().to_string();
+    let over_max_wtxid = pkg_over_max.compute_wtxid().to_string();
     let pkg_over_max = rpc(
         &mut stream,
         62,
@@ -2047,12 +2133,85 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         json!([[over_max_hex], true]),
     )
     .await;
-    assert_eq!(pkg_over_max["error"]["code"], 2, "{pkg_over_max}");
+    assert!(
+        pkg_over_max.get("error").is_none(),
+        "verbose over maxfeerate is a result, not a JSON-RPC error: {pkg_over_max}"
+    );
     assert_eq!(
-        pkg_over_max["error"]["message"],
-        "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)",
+        pkg_over_max["result"]["package_msg"], "transaction failed",
         "{pkg_over_max}"
     );
+    assert_eq!(
+        pkg_over_max["result"]["tx-results"][&over_max_wtxid],
+        json!({"txid": over_max_txid, "error": "max feerate exceeded"}),
+        "{pkg_over_max}"
+    );
+    let p2wsh_op_true = bitcoin::ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::hash(&[0x51]));
+    let cpfp_parent = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(pkg_out)],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            pkg_value,
+            p2wsh_op_true,
+        )],
+    );
+    let mut cpfp_in = rbitcoin_consensus::testutil::tx_in_rbf(cpfp_parent.compute_txid(), 0);
+    cpfp_in.witness.push([0x51]);
+    let split_out = (pkg_value - 1_000) / 3;
+    let cpfp_child = rbitcoin_consensus::testutil::tx_v2(
+        vec![cpfp_in],
+        vec![
+            rbitcoin_consensus::testutil::op_true_out(split_out),
+            rbitcoin_consensus::testutil::op_true_out(split_out),
+            rbitcoin_consensus::testutil::op_true_out(pkg_value - 1_000 - 2 * split_out),
+        ],
+    );
+    assert_ne!(
+        cpfp_child.compute_txid().to_byte_array(),
+        cpfp_child.compute_wtxid().to_byte_array(),
+        "segwit child must have distinct txid and wtxid"
+    );
+    let cpfp_parent_wtxid = cpfp_parent.compute_wtxid().to_string();
+    let cpfp_child_wtxid = cpfp_child.compute_wtxid().to_string();
+    let cpfp_res = rpc(
+        &mut stream,
+        71,
+        "blockchain.transaction.broadcast_package",
+        json!([
+            [
+                bitcoin::consensus::encode::serialize_hex(&cpfp_parent),
+                bitcoin::consensus::encode::serialize_hex(&cpfp_child),
+            ],
+            true,
+        ]),
+    )
+    .await;
+    assert_eq!(
+        cpfp_res["result"]["package_msg"], "success",
+        "verbose CPFP package: {cpfp_res}"
+    );
+    assert!(
+        cpfp_res["result"]["tx-results"]
+            .get(cpfp_child.compute_txid().to_string())
+            .is_none(),
+        "tx-results must be keyed by wtxid, not txid: {cpfp_res}"
+    );
+    assert_eq!(
+        cpfp_res["result"]["tx-results"][&cpfp_child_wtxid]["txid"],
+        cpfp_child.compute_txid().to_string(),
+        "{cpfp_res}"
+    );
+    assert_eq!(
+        cpfp_res["result"]["tx-results"][&cpfp_parent_wtxid]["fees"]["effective-includes"],
+        json!([cpfp_parent_wtxid, cpfp_child_wtxid]),
+        "{cpfp_res}"
+    );
+    assert_eq!(
+        cpfp_res["result"]["tx-results"][&cpfp_child_wtxid]["fees"]["effective-includes"],
+        json!([cpfp_parent_wtxid, cpfp_child_wtxid]),
+        "{cpfp_res}"
+    );
+    assert!(mp.contains(&cpfp_parent.compute_txid()));
+    assert!(mp.contains(&cpfp_child.compute_txid()));
     let past = rpc(
         &mut stream,
         91,
@@ -2088,11 +2247,128 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         )],
     );
     let pkg2_hex = bitcoin::consensus::encode::serialize_hex(&pkg2);
+    // The fee cap leaves a member without a known fee to admission, which
+    // names the reason: one that spends more than it has, and one that spends
+    // an OP_RETURN output of its own package. The next member is not priced
+    // from the refused one's outputs. An invalid member has no fee either.
+    let mut overspend = pkg2.clone();
+    overspend.output[0].value = Amount::from_sat(50_0000_0001);
+    let spend_of = |parent: &bitcoin::Transaction, value| {
+        rbitcoin_consensus::testutil::tx_v2(
+            vec![rbitcoin_consensus::testutil::tx_in_rbf(
+                parent.compute_txid(),
+                0,
+            )],
+            vec![rbitcoin_consensus::testutil::op_true_out(value)],
+        )
+    };
+    let from_overspend = spend_of(&overspend, 1);
+    let mut twice = pkg2.clone();
+    twice.input.push(twice.input[0].clone());
+    let burn_from = |vout: u32| {
+        rbitcoin_consensus::testutil::tx_v2(
+            vec![rbitcoin_consensus::testutil::tx_in_rbf(
+                cpfp_child.compute_txid(),
+                vout,
+            )],
+            vec![rbitcoin_consensus::testutil::tx_out(
+                split_out - 1_000,
+                bitcoin::ScriptBuf::from_bytes(vec![0x6a]),
+            )],
+        )
+    };
+    let burn1 = burn_from(0);
+    let burn2 = burn_from(1);
+    let from_burn = spend_of(&burn1, 1);
+    let from_burn_high = spend_of(&burn2, split_out - 2_000);
+    let grandchild = spend_of(&from_burn_high, 1);
+    let belowout = "bad-txns-in-belowout";
+    let script = "mempool-script-verify-flag-failed";
+    for (id, txs, refused_at, reason, parent_admitted) in [
+        (66, vec![&overspend], 0, belowout, false),
+        (67, vec![&burn1, &from_burn], 1, script, true),
+        (68, vec![&overspend, &from_overspend], 0, belowout, false),
+        (
+            69,
+            vec![&burn2, &from_burn_high, &grandchild],
+            1,
+            script,
+            true,
+        ),
+        (70, vec![&twice], 0, "bad-txns-inputs-duplicate", false),
+    ] {
+        let hexes: Vec<_> = txs
+            .iter()
+            .map(|tx| bitcoin::consensus::encode::serialize_hex(*tx))
+            .collect();
+        let method = "blockchain.transaction.broadcast_package";
+        let refused = rpc(&mut stream, id, method, json!([hexes])).await;
+        assert_eq!(refused["result"]["success"], false, "{refused}");
+        let errors = refused["result"]["errors"].as_array().unwrap();
+        let member: &bitcoin::Transaction = txs[refused_at];
+        let member = member.compute_txid().to_string();
+        let row = errors
+            .iter()
+            .find(|e| e["txid"] == member)
+            .unwrap_or_else(|| panic!("missing error for {member}: {refused}"));
+        let got = row["error"].as_str().unwrap();
+        assert!(got.starts_with(reason), "{refused}");
+        for err in errors {
+            assert_ne!(
+                err["error"].as_str(),
+                Some("max feerate exceeded"),
+                "refused member must not price a later one over maxfeerate: {refused}"
+            );
+        }
+        assert_eq!(
+            mp.contains(&txs[0].compute_txid()),
+            parent_admitted,
+            "{refused}"
+        );
+    }
+    let child_refused_verbose = rpc(
+        &mut stream,
+        72,
+        "blockchain.transaction.broadcast_package",
+        json!([[pkg2_hex.clone(), miss_hex.clone()], true]),
+    )
+    .await;
+    assert!(
+        child_refused_verbose.get("error").is_none(),
+        "verbose partial failure is a result: {child_refused_verbose}"
+    );
+    assert_eq!(
+        child_refused_verbose["result"]["package_msg"], "transaction failed",
+        "{child_refused_verbose}"
+    );
+    assert_eq!(
+        child_refused_verbose["result"]["replaced-transactions"],
+        json!([]),
+        "{child_refused_verbose}"
+    );
+    let pkg2_row = &child_refused_verbose["result"]["tx-results"][pkg2.compute_wtxid().to_string()];
+    assert!(pkg2_row.get("error").is_none(), "{child_refused_verbose}");
+    assert!(
+        pkg2_row["fees"]["effective-feerate"].is_number(),
+        "fresh partial admission reports effective-feerate on pkg2: {child_refused_verbose}"
+    );
+    assert_eq!(
+        child_refused_verbose["result"]["tx-results"][miss.compute_wtxid().to_string()],
+        json!({
+            "txid": miss.compute_txid().to_string(),
+            "error": "bad-txns-inputs-missingorspent",
+        }),
+        "{child_refused_verbose}"
+    );
+    assert!(
+        mp.contains(&pkg2.compute_txid()),
+        "submitpackage keeps a valid parent when another member fails: {child_refused_verbose}"
+    );
     let child_refused = rpc(
         &mut stream,
         13,
         "blockchain.transaction.broadcast_package",
-        json!([[pkg2_hex.clone(), miss_hex]]),
+        json!([[pkg2_hex, miss_hex]]),
     )
     .await;
     assert_eq!(
@@ -2106,59 +2382,25 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         }),
         "the refusal names the member that failed: {child_refused}"
     );
-    assert!(!mp.contains(&pkg2.compute_txid()), "{child_refused}");
-    // The fee cap leaves a member without a known fee to admission, which
-    // names the reason: one that spends more than it has, and one that spends
-    // an OP_RETURN output of its own package. The next member is not priced
-    // from the refused one's outputs. An invalid member has no fee either.
-    let mut overspend = pkg2.clone();
-    overspend.output[0].value = Amount::from_sat(50_0000_0001);
-    let mut burn = pkg2.clone();
-    burn.output[0].script_pubkey = bitcoin::ScriptBuf::from_bytes(vec![0x6a]);
-    let spend_of = |parent: &bitcoin::Transaction, value| {
-        rbitcoin_consensus::testutil::tx_v2(
-            vec![rbitcoin_consensus::testutil::tx_in_rbf(
-                parent.compute_txid(),
-                0,
-            )],
-            vec![rbitcoin_consensus::testutil::op_true_out(value)],
-        )
-    };
-    let from_overspend = spend_of(&overspend, 1);
-    let from_burn = spend_of(&burn, 1);
-    let from_burn_high = spend_of(&burn, 50_0000_0000 - 2_000);
-    let grandchild = spend_of(&from_burn_high, 1);
-    let mut twice = pkg2.clone();
-    twice.input.push(twice.input[0].clone());
-    let belowout = "bad-txns-in-belowout";
-    let script = "mempool-script-verify-flag-failed";
-    for (id, txs, refused_at, reason) in [
-        (66, vec![&overspend], 0, belowout),
-        (67, vec![&burn, &from_burn], 1, script),
-        (68, vec![&overspend, &from_overspend], 0, belowout),
-        (69, vec![&burn, &from_burn_high, &grandchild], 1, script),
-        (70, vec![&twice], 0, "bad-txns-inputs-duplicate"),
-    ] {
-        let hexes: Vec<_> = txs
-            .iter()
-            .map(|tx| bitcoin::consensus::encode::serialize_hex(*tx))
-            .collect();
-        let method = "blockchain.transaction.broadcast_package";
-        let refused = rpc(&mut stream, id, method, json!([hexes])).await;
-        let errors = refused["result"]["errors"].as_array().unwrap();
-        assert_eq!(errors.len(), 1, "{refused}");
-        let member: &bitcoin::Transaction = txs[refused_at];
-        let member = member.compute_txid().to_string();
-        assert_eq!(errors[0]["txid"], member, "{refused}");
-        let got = errors[0]["error"].as_str().unwrap();
-        assert!(got.starts_with(reason), "{refused}");
-        assert!(!mp.contains(&txs[0].compute_txid()), "{refused}");
-    }
+    assert!(
+        mp.contains(&pkg2.compute_txid()),
+        "submitpackage keeps a valid parent when another member fails: {child_refused}"
+    );
+    let pkg3 = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
+            cpfp_child.compute_txid(),
+            2,
+        )],
+        vec![rbitcoin_consensus::testutil::op_true_out(
+            cpfp_child.output[2].value.to_sat() - 1_000,
+        )],
+    );
+    let pkg3_hex = bitcoin::consensus::encode::serialize_hex(&pkg3);
     let packed2 = rpc(
         &mut stream,
         10,
         "blockchain.transaction.broadcast_package",
-        json!([[pkg2_hex]]),
+        json!([[pkg3_hex]]),
     )
     .await;
     assert_eq!(

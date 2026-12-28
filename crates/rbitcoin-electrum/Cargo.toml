@@ -29,6 +29,7 @@ rbitcoin-query = { workspace = true }
 rbitcoin-store = { workspace = true }
 rbitcoin-consensus = { workspace = true }
 rbitcoin-net = { workspace = true }
+rbitcoin-rpc = { workspace = true }
 bitcoin = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

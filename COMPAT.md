@@ -519,11 +519,11 @@ A tx whose txid is already in the mempool, under this witness or another, answer
 A refused tx's error message carries the reason `sendrawtransaction` gives (`min relay fee not met`, `bad-txns-inputs-missingorspent`, `Transaction outputs already in utxo set`), as electrs reports it, at electrs's daemon-error code 2.
 A malformed request is still 1.
 The `-27` test needs the tx index, as RPC's does.
-`broadcast_package` wraps `accept_package` (Electrum **1.6**; P2P BIP331 still Q-48).
-Without `verbose`, it answers the 1.6 dictionary: `{"success": true}`, or `{"success": false, "errors": [{"txid", "error"}]}` for a refused package.
-A refusal names the member whose own admit failed, and every member when the package fails as a whole.
-A malformed request, an over-size package, and a node with no mempool are still JSON-RPC errors.
-With `verbose`, a refusal is still the daemon error, and the accepted result is keyed by txid with `allowed`, not Core's `submitpackage` object.
+`broadcast_package` runs RPC `submitpackage` (Electrum **1.6**; P2P BIP331 still Q-48).
+With `verbose`, it answers Core's `submitpackage` object (`package_msg`, `tx-results` keyed by wtxid, and `replaced-transactions`), including on a refused package.
+Without `verbose`, it derives the 1.6 dictionary from that object: `{"success": true}`, or `{"success": false, "errors": [{"txid", "error"}]}` collecting every member row with an `error` (`"package-not-validated"` on `conflict-in-package`).
+Like Core `submitpackage`, a valid member stays in the pool when another member fails.
+A malformed request, an over-size or unsorted package, and a node with no mempool are still JSON-RPC errors.
 
 ### transaction.testmempoolaccept
 
@@ -594,7 +594,7 @@ Electrum 4.8 wallets speak 1.4–1.6; ElectrumX advertises 1.7.
 `scriptpubkey.*` still missing — do **not** advertise 1.7 yet.
 
 P2P BIP331 package messages remain **Q-48**. Local Electrum
-`broadcast_package` uses the same `accept_package` as Esplora.
+`broadcast_package` uses the same RPC `submitpackage` path as Esplora.
 
 ### Why `server.version` says electrs
 
