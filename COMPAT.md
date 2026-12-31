@@ -47,7 +47,8 @@ UTXO, broadcast, block/tx fetch by id). Optional **Core-class JSON-RPC subset**
 
 On/off costs and start/IBD/tip behavior: [`docs/operator/storage.md`](./docs/operator/storage.md)
 (Scripthash index). Disable later leaves SH files on disk; follow does not
-wait on SH materialize.
+wait on SH materialize. A block disconnected while it is off, with a finished
+index on disk, makes the next start with it on rebuild the whole index.
 
 **Scripthash index availability.** Address and scripthash reads can be refused with two more 503 bodies.
 Both mean "ask again".
@@ -70,6 +71,10 @@ Electrum returns the same text as a JSON-RPC error, and sends no `blockchain.scr
 When it ends every subscribed script is read again.
 Retry with backoff.
 `RBITCOIN_SH_AUTO_REBUILD=0` leaves it in place until a restart ([`docs/crash-recovery.md`](./docs/crash-recovery.md)).
+
+A node with `--sh-index` off also answers it after a reorg, if a finished index is on disk.
+For the rest of that run every address and scripthash route answers it, `blockchain.scripthash.unsubscribe` too, and no rebuild runs.
+A restart with the index still off answers `scripthash index disabled`. The rebuild starts at the next start with `--sh-index`.
 
 ### scripthash index updating
 

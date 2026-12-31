@@ -425,3 +425,62 @@ and
 [`systemd.resource-control`](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html)
 manuals for the enforcement boundaries. The shipped `nixosModules` unit does
 not apply these settings.
+
+## Upgrade from 0.10
+
+The schema stays 31, so a 0.10 directory opens in place and nothing is
+synced again. Stop 0.10 cleanly before you replace the binary, and keep a
+copy of the datadir if you may want to go back.
+
+### Going back to 0.10
+
+The schema is the same, so 0.10 does not refuse a directory because 0.11 has
+opened it. Two cases still fail:
+
+- **A pruned node (`--prune-seqsigwit`) cannot go back.** The first 0.11
+  start moves the kept signatures from `store/seqsigwit.window/` to
+  `store/seqsigwit.keep/`. 0.10 does not read the new files. It opens the
+  directory, then stops with `seqsigwit window miss` when it needs one, for
+  example in a reorg. Restore the copy you made before the upgrade, or sync
+  again.
+- **A node with an address index may have to rebuild it.** Once 0.11 has
+  written a new index file, 0.10 stops at start, also without `--sh-index`. See
+  [Address index files from 0.10.x](./storage.md#address-index-files-from-010x).
+
+### What can stop the first start
+
+Each of these is a start error that names the setting or the file:
+
+| You have | Do this |
+|----------|---------|
+| `--datadir-cold` that does not match the datadir: 0.10 did not stop cleanly, the volume is not mounted, or the path is another node's or the datadir itself | Correct the path or mount the volume. If the path is right, start 0.10 on it again, stop it cleanly, then upgrade ([`operations.md`](./operations.md)) |
+| `connect=` or `trustpeer=` with an I2P address and a port, such as `.b32.i2p:8333` | Write `:0`, or no port. 0.10 ignored the port |
+| `--connect` or `--trust-peer` to an `fc00::/8` address without a port | Add `--cjdns-reachable` |
+| `--i2p-accept-incoming` with `--max-inbound 0` | Remove one of them |
+| `--listen-onion` with no `=onion` listener, and something else on the default P2P port plus one | Free that port, set `--listen ADDR:PORT`, or name an `=onion` listener |
+| `--mock-time` or `--block-version` off regtest | Remove it |
+| `--api-log` that is a symlink (`/dev/stdout` is one) | Give the path of the file |
+| `--sv2-tp-authority-sec-file` with a mode wider than 0640 (group write or execute, or anything for others) | `chmod 0600`. Make a new key if others could read it |
+| `no_seeds=` or `no_discover=` with an empty or unknown value | Write `1` or `0` |
+| `rpc=0` with `rest=1` or `rpc_cookie_file=` in the same file | Remove one of them. `rpc=0` now also turns off `rpc_listen=` and `rpc_socket=` |
+| A fee setting in BTC that is not a plain number, has more than 8 decimals, or is above 21 million | Correct the amount |
+| `--net-permission-bind` for an address that a later `--listen=0` or `--no-listen` closes | Remove the grant, or keep the listener |
+| `--rpc` or `--rpc-socket` without `--rpc-listen`, or a unix `--esplora-listen`, when the socket path holds another kind of file or a socket in use | Move the file, or stop the other process. 0.10 deleted it. With `--rpc-listen` the node only warns and runs without the socket |
+| `test_activation_height=` at 2147483647 or more, or an `rpc_work_queue=` above the limit the error names | Lower the number |
+| `--i2p-accept-incoming` with an empty or damaged `{datadir}/i2p/p2p.priv` | Restore the key, or remove the file to get a new I2P address |
+| A `store/` directory that holds other files but no store (`lost+found` does not count) | Move those files away. 0.10 deleted them |
+
+### What works differently
+
+- **An open RPC port no longer means the node is synced.** RPC now listens
+  while the node catches up, on every start. Wait for `/readyz`
+  ([health probes](./operations.md#health-probes-and-metrics)).
+  `--startup-notify` runs when catch-up ends, which can be before Electrum or
+  the address index is ready.
+- **A catch-up that cannot finish exits non-zero.** A service with
+  `Restart=on-failure` now restarts it. A `--max-run-secs` run still exits 0.
+- **Saved mempool transactions are checked again after a start.** Until then
+  they are not in block templates, and `getmempoolinfo` reports
+  `"loaded": false`. Miners should wait for `true`.
+- **`rbitcoin-cli` no longer falls back to TCP.** Except on Windows, a node with
+  `--rpc-listen` and no socket needs `rbitcoin-cli --rpc-url`.
