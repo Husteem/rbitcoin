@@ -1328,6 +1328,31 @@ fn apply_kv_neighborhood_of_operator_knobs() {
         Ok(ParsedConnect::Addr(_)) => panic!("expected a dns connect target"),
         Err(err) => panic!("{err}"),
     }
+    // SAM 3.1 has no ports: an I2P peer is named bare or with port 0. Any
+    // other port could never be dialed, so the start says what to write.
+    let dest = [0x11u8; 32];
+    let i2p = rbitcoin_net::NetAddr::I2p { dest, port: 0 };
+    let bare = i2p.host_str();
+    for key in ["connect", "trustpeer"] {
+        for spec in [bare.clone(), format!("{bare}:0")] {
+            let mut cfg = NodeConfig::default();
+            cfg.apply_kv(key, &spec).unwrap();
+            assert!(cfg.listen.connect_dns.is_empty(), "{key}={spec}");
+            assert_eq!(
+                cfg.trust_peer.or(cfg.listen.connect.first().copied()),
+                Some(i2p),
+                "{key}={spec}"
+            );
+        }
+        let refused = NodeConfig::default()
+            .apply_kv(key, &format!("{bare}:8333"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains(&format!("use {bare}:0")),
+            "{key}: {refused}"
+        );
+    }
 
     let mut onion = NodeConfig::default();
     let unspec = onion
