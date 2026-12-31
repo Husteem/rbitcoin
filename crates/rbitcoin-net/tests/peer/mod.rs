@@ -3675,24 +3675,18 @@ fn handle_peer_frame_control_and_inv_paths() {
         assert!(follow.send_cmpct);
         assert_eq!(follow.cmpct_version, 2);
 
-        // Drain outbound: Pong(42) + empty Addr at least.
         let mut saw_pong = false;
-        let mut saw_addr = false;
         while let Ok(m) = out_rx.try_recv().map(Queued::expect_msg) {
             match m {
                 NetworkMessage::Pong(n) => {
                     assert_eq!(n, 42);
                     saw_pong = true;
                 }
-                NetworkMessage::Addr(a) => {
-                    assert!(a.is_empty());
-                    saw_addr = true;
-                }
+                NetworkMessage::Addr(a) => panic!("no address to give, got {a:?}"),
                 _ => {}
             }
         }
         assert!(saw_pong);
-        assert!(saw_addr);
 
         // GetHeaders from empty tip-beyond locator.
         use bitcoin::p2p::message_blockdata::GetHeadersMessage;
