@@ -1387,7 +1387,7 @@ impl C2Key {
     }
 
     /// Check a non-empty signature. Its first byte fixes the length of a
-    /// SHRINCS signature, and a P-521 one is 132 bytes, so one more byte is
+    /// SHRINCS signature, and a P-521 one is 131 bytes, so one more byte is
     /// an explicit hash type, which is not 0x00.
     fn check(self, sig: &[u8], pubkey: &[u8], ctx: &EvalContext<'_>) -> Result<(), ConsensusError> {
         let (len, key_version, size_err, hashtype_err, sig_err) = match self {

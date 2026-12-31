@@ -14,6 +14,11 @@
 /* Double multiply: r = na * a + ng * G (variable time). */
 static void p521_ecmult(p521_gej *r, const p521_gej *a, const p521_scalar *na, const p521_scalar *ng);
 
+/* Fast single-table double multiply for 256-bit na (variable time, <= 261 doublings):
+ * r = na * a + ng * G using precomputed (p521_pre_g, p521_pre_g_261) and only
+ * one dynamic odd-multiples table for affine a (zero Antipa Half-GCD). */
+static void p521_ecmult_short_a(p521_gej *r, const p521_ge *a, const p521_scalar *na, const p521_scalar *ng);
+
 /* Fast 2D Antipa Schnorr verification multiply (variable time, <= 261 doublings):
  * r = v * R + (u_neg ? -u : +u) * P + w * G, where 0 < v < 2^261, 0 <= u < 2^261. */
 static void p521_ecmult_verify_antipa(p521_gej *r,

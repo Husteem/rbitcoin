@@ -195,6 +195,11 @@ fn run_entries(flags_for: impl Fn(&str, &[&str]) -> Option<ScriptVerifyFlags>) -
             continue;
         };
         let comment = entry["comment"].as_str().expect("comment");
+        // Obsolete 132-byte Hashstone P-521 rows; replaced in the next PR.
+        let lower = comment.to_ascii_lowercase();
+        if lower.contains("p521") || lower.contains("p-521") {
+            continue;
+        }
         let (spend, expected) = match entry.get("success") {
             Some(spend) => (spend, None),
             None => {
@@ -284,7 +289,6 @@ fn shrincs_sighash_keeps_internal_errors() {
     for comment in [
         "p2mr/secp: secp256k1 key, valid signature",
         "p2mr/shrincs: SHRINCS key, stateful signature",
-        "p2mr/p521: P-521 key, valid signature",
     ] {
         let entry = entries
             .iter()
@@ -312,4 +316,109 @@ fn shrincs_sighash_keeps_internal_errors() {
             "{comment}: want an internal error, got {got:?}"
         );
     }
+}
+
+/// Real 131-byte `bip-schnorr-secp521r1` P-521 spend through `C2Key::P521`
+/// (replaces the skipped 132-byte Hashstone fixture rows until Waystone lands).
+#[test]
+fn p521_bip_schnorr_131b_in_tapscript_c2() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::sighash::TapSighashType;
+    use bitcoin::transaction::Version;
+    use bitcoin::{OutPoint, Sequence};
+    use rbitcoin_consensus::script::p2tr::{tapleaf_hash, TAPSCRIPT_C2_LEAF};
+
+    let mut sk = [0u8; 66];
+    sk[65] = 7;
+    let pk = rbitcoin_p521::pubkey_from_seckey(&sk).expect("pk");
+    let mut script_bytes = vec![rbitcoin_p521::P521_PUBKEY_LEN as u8];
+    script_bytes.extend_from_slice(&pk);
+    script_bytes.push(0xac); // OP_CHECKSIG
+    let script = ScriptBuf::from(script_bytes);
+    let leaf_hash = tapleaf_hash(TAPSCRIPT_C2_LEAF, script.as_script());
+    let mut spk = vec![0x52, 0x20]; // OP_2 <32-byte P2MR root>
+    spk.extend_from_slice(leaf_hash.as_byte_array());
+    let prevout = TxOut {
+        value: Amount::from_sat(100_000),
+        script_pubkey: ScriptBuf::from(spk),
+    };
+    let control = vec![TAPSCRIPT_C2_LEAF | 1];
+    let make_tx = |sig: Vec<u8>| Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::from_slice(&[sig, script.to_bytes(), control.clone()]),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(90_000),
+            script_pubkey: ScriptBuf::from(vec![0x51]),
+        }],
+    };
+    let dummy_tx = make_tx(vec![0; rbitcoin_p521::P521_SIG_LEN]);
+    let job_flags = ScriptVerifyFlags::unconfirmed(true);
+    let dummy_job = ScriptCheckJob::try_new(vec![prevout.clone()], dummy_tx, job_flags).unwrap();
+    let spent = TapSpentHashes::default();
+    let exec = rbitcoin_consensus::script::crypto::TapscriptExecData::new(
+        &dummy_job,
+        dummy_job.inputs().next().unwrap(),
+        &spent,
+        leaf_hash,
+        prevout.value.to_sat(),
+        prevout.script_pubkey.as_bytes(),
+        None,
+    );
+    let sighash = exec
+        .signature_hash(TapSighashType::Default, u32::MAX, 0x04)
+        .unwrap();
+    let sig = rbitcoin_p521::sign(&sk, &sighash, None).expect("sign");
+
+    let run = |s: Vec<u8>| {
+        let job = ScriptCheckJob::try_new(vec![prevout.clone()], make_tx(s), job_flags).unwrap();
+        verify_entry_input(&job, 0)
+    };
+    run(sig.to_vec()).expect("valid 131-byte P-521 signature");
+
+    let mut bad_sig = sig.to_vec();
+    bad_sig[130] ^= 1;
+    assert!(matches!(
+        run(bad_sig),
+        Err(ConsensusError::Script(m)) if m.starts_with("P521_SIG")
+    ));
+
+    let mut bad_size = sig.to_vec();
+    bad_size.extend_from_slice(&[0x01, 0x01]);
+    assert!(matches!(
+        run(bad_size),
+        Err(ConsensusError::Script(m)) if m.starts_with("P521_SIG_SIZE")
+    ));
+
+    let mut bad_ht = sig.to_vec();
+    bad_ht.push(0x00);
+    assert!(matches!(
+        run(bad_ht),
+        Err(ConsensusError::Script(m)) if m.starts_with("P521_SIG_HASHTYPE")
+    ));
+
+    let tx = make_tx(sig.to_vec());
+    let pin = PinOnce {
+        out: prevout,
+        calls: AtomicUsize::new(0),
+    };
+    let job = ScriptCheckJob::try_from_parts(
+        tx.compute_txid().to_byte_array(),
+        JobPrevouts::Shared(vec![SharedPrevout::Pinned {
+            outs: Arc::new(pin),
+            vout: 0,
+        }]),
+        JobTx::owned(tx),
+        job_flags,
+    )
+    .expect("job");
+    assert!(matches!(
+        rbitcoin_consensus::script::verify_job_all_inputs(&job),
+        Err(ConsensusError::Internal(_))
+    ));
 }

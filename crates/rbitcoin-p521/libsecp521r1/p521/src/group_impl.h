@@ -527,6 +527,120 @@ static void p521_gej_double_var(p521_gej *r, const p521_gej *a, p521_fe *rzr) {
     P521_GEJ_VERIFY(r); if (rzr != NULL) P521_FE_VERIFY(rzr);
 }
 
+/* Repeated doubling using Anthropic crypto-notes 000002 tangent coordinates
+ * (dbl-tangent-half-3m4s + dbl-tangent-last-3m3s; Z' = -N*Z yields +2P at
+ * every step, curve-coefficient free after the initial a = -3 entry).
+ * Fully constant-time and infinity-preserving; safe for in-place r. */
+static P521_NOINLINE void p521_gej_tangent_double_n(p521_gej *r, int count) {
+    p521_fe x, n, z, l, g, v, a_sq, d, e, t1, t2;
+    int i;
+
+    P521_GEJ_VERIFY(r);
+    if (count <= 0) {
+        return;
+    }
+    if (count <= 2) {
+        for (i = 0; i < count; i++) {
+            p521_gej_double(r, r);
+        }
+        return;
+    }
+
+    /* Entry: X = x, N = 2*y, Z = z, g = N^2, L = 3*(X - Z^2)*(X + Z^2). */
+    x = r->x;
+    p521_fe_normalize_weak(&x);
+    n = r->y;
+    p521_fe_mul_int(&n, 2);
+    p521_fe_normalize_weak(&n);
+    z = r->z;
+    p521_fe_normalize_weak(&z);
+
+    p521_fe_sqr(&g, &n);                        /* g = N^2 (1) */
+    p521_fe_sqr(&t1, &z);                       /* t1 = Z^2 (1) */
+    p521_fe_sub(&t2, &x, &t1, 1);               /* t2 = X - Z^2 (3) */
+    p521_fe_add(&t1, &x);                       /* t1 = X + Z^2 (2) */
+    p521_fe_mul(&l, &t2, &t1);                  /* l = X^2 - Z^4 (1) */
+    p521_fe_mul_int(&l, 3);                     /* l = 3*(X^2 - Z^4) (3) */
+    p521_fe_normalize_weak(&l);                 /* l (1) */
+
+    /* count - 1 steps of dbl-tangent-half-3m4s (3M + 4S, keeping g = N^2). */
+    for (i = 0; i < count - 1; i++) {
+        p521_fe z_next;
+        p521_fe_mul(&v, &x, &g);                /* v = X*g (1) */
+        p521_fe_sqr(&a_sq, &l);                 /* A = L^2 (1) */
+        t1 = v;
+        p521_fe_mul_int(&t1, 3);                /* 3*v (3) */
+        p521_fe_sub(&d, &a_sq, &t1, 3);         /* D = A - 3*v (5) */
+        p521_fe_normalize_weak(&d);             /* D (1) */
+        p521_fe_sqr(&e, &d);                    /* E = D^2 (1) */
+        p521_fe_sub2(&x, &a_sq, &v, 1);         /* X' = A - 2*v (4) */
+        p521_fe_normalize_weak(&x);             /* X' (1) */
+
+        /* N' = A + E - (L - D - g)*(L - D + g) = 2*L*D + g^2 */
+        p521_fe_sub(&t1, &l, &d, 1);            /* L - D (3) */
+        p521_fe_normalize_weak(&t1);            /* L - D (1) */
+        p521_fe_sub(&t2, &t1, &g, 1);           /* f1 = L - D - g (3) */
+        p521_fe_add(&t1, &g);                   /* f2 = L - D + g (2) */
+        p521_fe_mul(&t1, &t1, &t2);             /* p = f1*f2 (1) */
+        t2 = a_sq;
+        p521_fe_add(&t2, &e);                   /* A + E (2) */
+        p521_fe_sub(&t2, &t2, &t1, 1);          /* N' = A + E - p (4) */
+        p521_fe_normalize_weak(&t2);            /* N' (1) */
+
+        p521_fe_mul(&z_next, &n, &z);           /* N*Z (1) */
+        p521_fe_negate(&z, &z_next, 1);         /* Z' = -N*Z (2) */
+        p521_fe_normalize_weak(&z);             /* Z' (1) */
+
+        n = t2;                                 /* n = N' (1) */
+        p521_fe_sqr(&g, &n);                    /* g' = N'^2 (1) */
+
+        /* L' = E + ((L + N')^2 - A - g') / 2 = D^2 + L*N' */
+        t1 = l;
+        p521_fe_add(&t1, &n);                   /* L + N' (2) */
+        p521_fe_sqr(&t1, &t1);                  /* (L + N')^2 (1) */
+        t2 = a_sq;
+        p521_fe_add(&t2, &g);                   /* A + g' (2) */
+        p521_fe_sub(&t1, &t1, &t2, 2);          /* 2*L*N' (4) */
+        p521_fe_half(&t1);                      /* L*N' (<= 3) */
+        l = e;
+        p521_fe_add(&l, &t1);                   /* L' = E + L*N' (<= 4) */
+        p521_fe_normalize_weak(&l);             /* L' (1) */
+        p521_fe_clear(&z_next);
+    }
+
+    /* Final step: dbl-tangent-last-3m3s (3M + 2S reusing g = N^2). */
+    p521_fe_mul(&v, &x, &g);                    /* v = X*g (1) */
+    p521_fe_sqr(&a_sq, &l);                     /* A = L^2 (1) */
+    t1 = v;
+    p521_fe_mul_int(&t1, 3);                    /* 3*v (3) */
+    p521_fe_sub(&d, &a_sq, &t1, 3);             /* D = A - 3*v (5) */
+    p521_fe_normalize_weak(&d);                 /* D (1) */
+    p521_fe_sub2(&r->x, &a_sq, &v, 1);          /* X' = A - 2*v (4) */
+    p521_fe_sqr(&t1, &g);                       /* g^2 (1) */
+    p521_fe_mul(&t2, &l, &d);                   /* L*D (1) */
+    p521_fe_mul_int(&t2, 2);                    /* 2*L*D (2) */
+    p521_fe_add(&t2, &t1);                      /* N' = 2*L*D + g^2 (3) */
+    p521_fe_half(&t2);                          /* Y' = N'/2 (<= 2) */
+    p521_fe_normalize_weak(&t2);                /* Y' (1) */
+    r->y = t2;
+    p521_fe_mul(&t1, &n, &z);                   /* N*Z (1) */
+    p521_fe_negate(&r->z, &t1, 1);              /* Z' = -N*Z (2) */
+    p521_fe_normalize_weak(&r->z);              /* Z' (1) */
+
+    p521_fe_clear(&x);
+    p521_fe_clear(&n);
+    p521_fe_clear(&z);
+    p521_fe_clear(&l);
+    p521_fe_clear(&g);
+    p521_fe_clear(&v);
+    p521_fe_clear(&a_sq);
+    p521_fe_clear(&d);
+    p521_fe_clear(&e);
+    p521_fe_clear(&t1);
+    p521_fe_clear(&t2);
+    P521_GEJ_VERIFY(r);
+}
+
 SECP256K1_INLINE static void p521_gej_impl_add_var(p521_gej *r, const p521_gej *a, const p521_gej *b, p521_fe *rzr) {
     p521_fe z22, z12, u1, u2, s1, s2, h, i, h2, h3, t;
 
@@ -808,6 +922,290 @@ SECP256K1_INLINE static void p521_gej_impl_add_ge(p521_gej *r, const p521_gej *a
 static void p521_gej_add_ge(p521_gej *r, const p521_gej *a, const p521_ge *b) {
     P521_GEJ_VERIFY(a); P521_GE_VERIFY(b);
     p521_gej_impl_add_ge(r, a, b);
+    P521_GEJ_VERIFY(r);
+}
+
+/* Constant-time Brier-Joye unified Jacobian-Jacobian addition for a = -3
+ * (11M + 8S). Handles P+Q, P+P, P+(-P), O+Q, P+O, O+O, and distinct points
+ * with y1 == -y2 branchlessly. Aliasing-safe for r == a and/or r == b. */
+static void p521_gej_add_ct(p521_gej *r, const p521_gej *a, const p521_gej *b) {
+    p521_fe zz1, zz2, u1, u2, s1, s2, z12, z4, t, tt, m, n, q, rr;
+    p521_fe m_alt, rr_alt;
+    p521_gej out;
+    int degenerate, a_inf, b_inf;
+
+    P521_GEJ_VERIFY(a); P521_GEJ_VERIFY(b);
+    a_inf = a->infinity;
+    b_inf = b->infinity;
+
+    p521_fe_sqr(&zz1, &a->z);                       /* zz1 = Z1^2 (1) */
+    p521_fe_sqr(&zz2, &b->z);                       /* zz2 = Z2^2 (1) */
+    p521_fe_mul(&u1, &a->x, &zz2);                  /* u1 = X1*Z2^2 (1) */
+    p521_fe_mul(&u2, &b->x, &zz1);                  /* u2 = X2*Z1^2 (1) */
+    p521_fe_mul(&s1, &a->y, &zz2);                  /* s1 = Y1*Z2^2 (1) */
+    p521_fe_mul(&s1, &s1, &b->z);                   /* s1 = Y1*Z2^3 (1) */
+    p521_fe_mul(&s2, &b->y, &zz1);                  /* s2 = Y2*Z1^2 (1) */
+    p521_fe_mul(&s2, &s2, &a->z);                   /* s2 = Y2*Z1^3 (1) */
+    {
+        p521_fe bz = b->z;
+        p521_fe_mul(&z12, &a->z, &bz);              /* z12 = Z1*Z2 (aliasing-safe for a == b) */
+        p521_fe_clear(&bz);
+    }
+    p521_fe_sqr(&z4, &z12);                         /* z4 = Z12^2 (1) */
+    p521_fe_sqr(&z4, &z4);                          /* z4 = Z12^4 (1) */
+
+    t = u1; p521_fe_add(&t, &u2);                   /* t = U1 + U2 (2) */
+    m = s1; p521_fe_add(&m, &s2);                   /* m = S1 + S2 (2) */
+    p521_fe_sqr(&rr, &t);                           /* rr = T^2 (1) */
+    p521_fe_negate(&m_alt, &u2, 1);                 /* m_alt = -U2 (2) */
+    p521_fe_mul(&tt, &u1, &m_alt);                  /* tt = -U1*U2 (1) */
+    p521_fe_add(&rr, &tt);                          /* rr = T^2 - U1*U2 (2) */
+    p521_fe_mul_int(&z4, 3);                        /* z4 = 3*Z12^4 (3) */
+    p521_fe_sub(&rr, &rr, &z4, 3);                  /* rr = T^2 - U1*U2 - 3*Z12^4 (6) */
+
+    degenerate = p521_fe_normalizes_to_zero(&m);
+    rr_alt = s1;
+    p521_fe_mul_int(&rr_alt, 2);                    /* rr_alt = 2*S1 (2) */
+    p521_fe_add(&m_alt, &u1);                       /* m_alt = U1 - U2 (3) */
+
+    p521_fe_cmov(&rr_alt, &rr, !degenerate);        /* rr_alt (<= 6) */
+    p521_fe_cmov(&m_alt, &m, !degenerate);          /* m_alt (<= 3) */
+
+    p521_fe_sqr(&n, &m_alt);                        /* n = Malt^2 (1) */
+    p521_fe_negate(&q, &t, 2);                      /* q = -T (3) */
+    p521_fe_mul(&q, &q, &n);                        /* q = -T*Malt^2 (1) */
+    p521_fe_sqr(&n, &n);                            /* n = Malt^4 (1) */
+    p521_fe_cmov(&n, &m, degenerate);               /* n = M^3 * Malt (<= 2) */
+    p521_fe_sqr(&t, &rr_alt);                       /* t = Ralt^2 (1) */
+    p521_fe_mul(&out.z, &z12, &m_alt);              /* out.z = Malt*Z12 (1) */
+    p521_fe_add(&t, &q);                            /* t = Ralt^2 + Q (2) */
+    out.x = t;                                      /* out.x = X3 (2) */
+    p521_fe_mul_int(&t, 2);                         /* t = 2*X3 (4) */
+    p521_fe_add(&t, &q);                            /* t = 2*X3 + Q (5) */
+    p521_fe_mul(&t, &t, &rr_alt);                   /* t = Ralt*(2*X3 + Q) (1) */
+    p521_fe_add(&t, &n);                            /* t = Ralt*(2*X3 + Q) + M^3*Malt (<= 3) */
+    p521_fe_negate(&out.y, &t, 3);                  /* (4) */
+    p521_fe_half(&out.y);                           /* Y3 (<= 3) */
+
+    p521_fe_cmov(&out.x, &b->x, a_inf);
+    p521_fe_cmov(&out.y, &b->y, a_inf);
+    p521_fe_cmov(&out.z, &b->z, a_inf);
+    p521_fe_cmov(&out.x, &a->x, b_inf);
+    p521_fe_cmov(&out.y, &a->y, b_inf);
+    p521_fe_cmov(&out.z, &a->z, b_inf);
+    out.infinity = (a_inf & b_inf) | ((!a_inf & !b_inf) & p521_fe_normalizes_to_zero(&out.z));
+
+    *r = out;
+    p521_fe_clear(&zz1); p521_fe_clear(&zz2);
+    p521_fe_clear(&u1); p521_fe_clear(&u2);
+    p521_fe_clear(&s1); p521_fe_clear(&s2);
+    p521_fe_clear(&z12); p521_fe_clear(&z4);
+    p521_fe_clear(&t); p521_fe_clear(&tt);
+    p521_fe_clear(&m); p521_fe_clear(&n);
+    p521_fe_clear(&q); p521_fe_clear(&rr);
+    p521_fe_clear(&m_alt); p521_fe_clear(&rr_alt);
+    p521_gej_clear(&out);
+    P521_GEJ_VERIFY(r);
+}
+
+/* Common-denominator symmetric addition tree for 11 affine points
+ * (Anthropic crypto-notes 000002, Chapter 3: sum + hsum levels).
+ * Evaluates sum_{i=0}^{10} pts[i] in 65M + 14S with zero inversions and
+ * projective scale randomization via nonzero z_blind (applied to level-1
+ * cofactors so every level-1 output onward is Z-blinded).
+ *
+ * Precondition: all inputs are finite, z_blind != 0, and no x-collision can
+ * occur at any level (guaranteed in p521_ecmult_gen for 11x6x8 by the
+ * Odd-Digit Lemma: see ecmult_gen_impl.h). */
+static P521_NOINLINE void p521_ge_sum_tree11(p521_gej *r, const p521_ge pts[11], const p521_fe *z_blind) {
+    p521_fe lx[6], ly[6];
+    p521_fe h[5], l[5];
+    p521_fe q1, q2, w, c, t1, t2, t3, t4, m, e, s, ry;
+    int i;
+
+#ifdef VERIFY
+    P521_FE_VERIFY(z_blind);
+    P521_FE_VERIFY_MAGNITUDE(z_blind, 8);
+#if !SECP256K1_CHECKMEM_ENABLED
+    VERIFY_CHECK(!p521_fe_normalizes_to_zero_var(z_blind));
+#endif
+    for (i = 0; i < 11; i++) {
+        P521_GE_VERIFY(&pts[i]);
+        VERIFY_CHECK(!pts[i].infinity);
+    }
+#endif
+
+    /* Level 1: 5 symmetric chord sums (returning -(P_{2i}+P_{2i+1}) as (X, 2Y)
+     * at scale Q1 = prod(h[0..4])*z_blind) plus carry pts[10] as -(pts[10])
+     * with (X, 2Y) at scale Q1. */
+    for (i = 0; i < 5; i++) {
+        p521_fe_sub(&h[i], &pts[2 * i + 1].x, &pts[2 * i].x, P521_GE_X_MAGNITUDE_MAX);
+        p521_fe_normalize_weak(&h[i]);
+    }
+    /* Prefix products in l[0..3] seeded by z_blind, q1 = prod(h[0..4])*z_blind;
+     * suffix products in t1..t4. Satisfies l[i]*h[i] == q1 for all i = 0..4. */
+    p521_fe_mul(&l[0], &h[0], z_blind);
+    p521_fe_mul(&l[1], &l[0], &h[1]);
+    p521_fe_mul(&l[2], &l[1], &h[2]);
+    p521_fe_mul(&l[3], &l[2], &h[3]);
+    p521_fe_mul(&q1, &l[3], &h[4]);
+    t4 = h[4];
+    p521_fe_mul(&t3, &h[3], &t4);
+    p521_fe_mul(&t2, &h[2], &t3);
+    p521_fe_mul(&t1, &h[1], &t2);
+    /* Write cofactors back into l[] (reverse order to avoid clobbering prefixes). */
+    l[4] = l[3];
+    p521_fe_mul(&l[3], &l[2], &t4);
+    p521_fe_mul(&l[2], &l[1], &t3);
+    p521_fe_mul(&l[1], &l[0], &t2);
+    p521_fe_mul(&l[0], &t1, z_blind);
+
+    p521_fe_sqr(&w, &q1);                       /* W1 = Q1^2 (1) */
+    p521_fe_mul(&c, &w, &q1);                   /* C1 = Q1^3 (1) */
+    for (i = 0; i < 5; i++) {
+        const p521_ge *p1 = &pts[2 * i];
+        const p521_ge *p2 = &pts[2 * i + 1];
+        s = p1->x;
+        p521_fe_add(&s, &p2->x);                /* (<= 8) */
+        p521_fe_sub(&e, &p2->y, &p1->y, P521_GE_Y_MAGNITUDE_MAX); /* (<= 7) */
+        ry = p1->y;
+        p521_fe_add(&ry, &p2->y);               /* (<= 6) */
+        p521_fe_mul(&m, &e, &l[i]);             /* m = e*l (1) */
+        p521_fe_mul(&t1, &w, &s);               /* w_i = W1*s (1) */
+        p521_fe_sqr(&t2, &m);                   /* m^2 (1) */
+        p521_fe_sub(&lx[i], &t2, &t1, 1);       /* X = m^2 - w_i (3) */
+        p521_fe_normalize_weak(&lx[i]);         /* (1) */
+        t2 = lx[i];
+        p521_fe_mul_int(&t2, 2);                /* 2*X (2) */
+        p521_fe_sub(&t2, &t2, &t1, 1);          /* 2*X - w_i (4) */
+        p521_fe_mul(&t2, &t2, &m);              /* m*(2*X - w_i) (1) */
+        p521_fe_mul(&t3, &c, &ry);              /* C1*ry (1) */
+        ly[i] = t2;
+        p521_fe_add(&ly[i], &t3);               /* N = 2*Y (2) */
+        p521_fe_normalize_weak(&ly[i]);         /* (1) */
+    }
+    /* Carry pts[10] as -pts[10] with (X, 2Y) at scale Q1. */
+    p521_fe_mul(&lx[5], &pts[10].x, &w);
+    p521_fe_negate(&t1, &pts[10].y, P521_GE_Y_MAGNITUDE_MAX);
+    p521_fe_mul_int(&t1, 2);
+    p521_fe_mul(&ly[5], &t1, &c);
+    p521_fe_normalize_weak(&ly[5]);
+
+    /* Level 2: 3 hsum pairs on (lx[2i], ly[2i]) and (lx[2i+1], ly[2i+1])
+     * returning +(sum) as true (X, Y) at scale 2*Q1*Q2. */
+    for (i = 0; i < 3; i++) {
+        p521_fe_sub(&h[i], &lx[2 * i + 1], &lx[2 * i], 1);
+        p521_fe_normalize_weak(&h[i]);
+    }
+    p521_fe_mul(&l[0], &h[1], &h[2]);
+    p521_fe_mul(&l[1], &h[0], &h[2]);
+    p521_fe_mul(&l[2], &h[0], &h[1]);
+    p521_fe_mul(&q2, &h[0], &l[0]);
+    p521_fe_sqr(&w, &q2);                       /* Q2^2 (1) */
+    p521_fe_mul_int(&w, 2);                     /* W2 = 2*Q2^2 (2) */
+    p521_fe_mul(&c, &w, &q2);                   /* C2 = 2*Q2^3 (1) */
+    for (i = 0; i < 3; i++) {
+        p521_fe xout, yout;
+        s = lx[2 * i];
+        p521_fe_add(&s, &lx[2 * i + 1]);        /* (2) */
+        p521_fe_sub(&e, &ly[2 * i + 1], &ly[2 * i], 1); /* (3) */
+        ry = ly[2 * i];
+        p521_fe_add(&ry, &ly[2 * i + 1]);       /* (2) */
+        p521_fe_mul(&m, &e, &l[i]);             /* m = e*l (1) */
+        p521_fe_mul(&t1, &w, &s);               /* w_i = W2*s (1) */
+        p521_fe_sqr(&t2, &m);                   /* m^2 (1) */
+        p521_fe_sub2(&xout, &t2, &t1, 1);       /* x = m^2 - 2*w_i (4) */
+        p521_fe_normalize_weak(&xout);          /* (1) */
+        p521_fe_sub(&t2, &xout, &t1, 1);        /* x - w_i (3) */
+        p521_fe_mul(&t2, &t2, &m);              /* m*(x - w_i) (1) */
+        p521_fe_mul(&t3, &c, &ry);              /* C2*ry (1) */
+        yout = t2;
+        p521_fe_add(&yout, &t3);                /* y = m*(x - w_i) + C2*ry (2) */
+        p521_fe_normalize_weak(&yout);          /* (1) */
+        lx[i] = xout;
+        ly[i] = yout;
+        p521_fe_clear(&xout);
+        p521_fe_clear(&yout);
+    }
+
+    /* Level 3: 1 sum pair (lvl2[0], lvl2[1]) with l = 1 + carry -lvl2[2]
+     * -> (X, 2Y) at scale 2*Q1*Q2*h3. */
+    p521_fe_sub(&h[0], &lx[1], &lx[0], 1);
+    p521_fe_normalize_weak(&h[0]);              /* h3 (1) */
+    p521_fe_sqr(&w, &h[0]);                     /* W3 = h3^2 (1) */
+    p521_fe_mul(&c, &w, &h[0]);                 /* C3 = h3^3 (1) */
+    {
+        p521_fe x0, n0, x1, n1;
+        s = lx[0];
+        p521_fe_add(&s, &lx[1]);                /* (2) */
+        p521_fe_sub(&e, &ly[1], &ly[0], 1);     /* (3) */
+        ry = ly[0];
+        p521_fe_add(&ry, &ly[1]);               /* (2) */
+        p521_fe_mul(&t1, &w, &s);               /* w_0 = W3*s (1) */
+        p521_fe_sqr(&t2, &e);                   /* e^2 (1) */
+        p521_fe_sub(&x0, &t2, &t1, 1);          /* X0 = e^2 - w_0 (3) */
+        p521_fe_normalize_weak(&x0);            /* (1) */
+        t2 = x0;
+        p521_fe_mul_int(&t2, 2);                /* 2*X0 (2) */
+        p521_fe_sub(&t2, &t2, &t1, 1);          /* 2*X0 - w_0 (4) */
+        p521_fe_mul(&t2, &t2, &e);              /* e*(2*X0 - w_0) (1) */
+        p521_fe_mul(&t3, &c, &ry);              /* C3*ry (1) */
+        n0 = t2;
+        p521_fe_add(&n0, &t3);                  /* N0 (2) */
+        p521_fe_normalize_weak(&n0);            /* (1) */
+
+        /* Carry -lvl2[2] as (X, 2Y) at scale S2*h3. */
+        p521_fe_mul(&x1, &lx[2], &w);           /* X1 (1) */
+        p521_fe_negate(&t4, &ly[2], 1);         /* -y2 (2) */
+        p521_fe_mul_int(&t4, 2);                /* -2*y2 (4) */
+        p521_fe_mul(&n1, &t4, &c);              /* N1 = -2*y2*C3 (1) */
+
+        /* Level 4: final hsum on (x0, n0) and (x1, n1) with l = 1. */
+        p521_fe_sub(&h[1], &x1, &x0, 1);
+        p521_fe_normalize_weak(&h[1]);          /* h4 (1) */
+        p521_fe_sqr(&w, &h[1]);                 /* h4^2 (1) */
+        p521_fe_mul_int(&w, 2);                 /* W4 = 2*h4^2 (2) */
+        p521_fe_mul(&c, &w, &h[1]);             /* C4 = 2*h4^3 (1) */
+        s = x0;
+        p521_fe_add(&s, &x1);                   /* (2) */
+        p521_fe_sub(&e, &n1, &n0, 1);           /* (3) */
+        ry = n0;
+        p521_fe_add(&ry, &n1);                  /* (2) */
+        p521_fe_mul(&t1, &w, &s);               /* w_f = W4*s (1) */
+        p521_fe_sqr(&t2, &e);                   /* e^2 (1) */
+        p521_fe_sub2(&r->x, &t2, &t1, 1);       /* r->x = e^2 - 2*w_f (4) */
+        p521_fe_normalize_weak(&r->x);          /* (1) */
+        p521_fe_sub(&t2, &r->x, &t1, 1);        /* r->x - w_f (3) */
+        p521_fe_mul(&t2, &t2, &e);              /* e*(r->x - w_f) (1) */
+        p521_fe_mul(&t3, &c, &ry);              /* C4*ry (1) */
+        r->y = t2;
+        p521_fe_add(&r->y, &t3);                /* r->y (2) */
+
+        /* Z = 4 * Q1 * Q2 * h3 * h4 (Q1 already carries z_blind). */
+        p521_fe_mul(&r->z, &q1, &q2);
+        p521_fe_mul(&r->z, &r->z, &h[0]);
+        p521_fe_mul(&r->z, &r->z, &h[1]);
+        p521_fe_mul_int(&r->z, 4);
+        p521_fe_normalize_weak(&r->z);
+#if defined(VERIFY) && !SECP256K1_CHECKMEM_ENABLED
+        VERIFY_CHECK(!p521_fe_normalizes_to_zero_var(&r->z));
+#endif
+        r->infinity = 0;
+
+        p521_fe_clear(&x0); p521_fe_clear(&n0);
+        p521_fe_clear(&x1); p521_fe_clear(&n1);
+    }
+
+    secp256k1_memclear_explicit(lx, sizeof(lx));
+    secp256k1_memclear_explicit(ly, sizeof(ly));
+    secp256k1_memclear_explicit(h, sizeof(h));
+    secp256k1_memclear_explicit(l, sizeof(l));
+    p521_fe_clear(&q1); p521_fe_clear(&q2);
+    p521_fe_clear(&w); p521_fe_clear(&c);
+    p521_fe_clear(&t1); p521_fe_clear(&t2);
+    p521_fe_clear(&t3); p521_fe_clear(&t4);
+    p521_fe_clear(&m); p521_fe_clear(&e);
+    p521_fe_clear(&s); p521_fe_clear(&ry);
     P521_GEJ_VERIFY(r);
 }
 

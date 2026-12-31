@@ -15,12 +15,12 @@
 #include "ecmult_const.h"
 #include "ecmult_gen.h"
 
-/* Parse Roasbeef libp521/v4 66-byte packed (x, y-parity) pubkey.
- * Bit 7 of pub[0] is y parity; bits 6..1 MUST be 0; remaining 521 bits are x < p.
- * Accepts x = 0 (valid point (0, +-sqrt(b))). */
+/* Parse typed 66-byte packed (x, y-parity) pubkey.
+ * Byte 0 MUST be 0x08..0x0B (0000 10 [y_0:1] [x_520:0]); remaining 520 bits are x < p.
+ * Accepts x = 0 (0x08/0x0A || 0x00^65); rejects 0x00^66. */
 static int p521_eckey_pubkey_parse_packed(p521_ge *elem, const unsigned char *pub66);
 
-/* Serialize point to Roasbeef libp521/v4 66-byte packed encoding. */
+/* Serialize point to typed 66-byte packed encoding (0x08..0x0B). */
 static int p521_eckey_pubkey_serialize_packed(p521_ge *elem, unsigned char *pub66);
 
 /* Parse 66-byte packed, 67-byte SEC1 compressed, or 133-byte SEC1 uncompressed/hybrid pubkey. */

@@ -122,7 +122,8 @@ typedef int (*secp521r1_nonce_function)(
 #define SECP521R1_CONTEXT_DECLASSIFY (SECP521R1_FLAGS_TYPE_CONTEXT | SECP521R1_FLAGS_BIT_CONTEXT_DECLASSIFY)
 
 /* Public key serialization flags:
- * - SECP521R1_EC_PACKED:       66-byte Roasbeef libp521/v4 (bit 7 = y parity, bits 6..1 = 0, 521-bit x).
+ * - SECP521R1_EC_PACKED:       66-byte typed encoding (byte 0 in 0x08..0x0B:
+ *                              0000 10 [y_parity:1] [x_520:0], followed by x[1..65]).
  * - SECP521R1_EC_COMPRESSED:   67-byte SEC1 (0x02/0x03 || 66-byte x).
  * - SECP521R1_EC_UNCOMPRESSED: 133-byte SEC1 (0x04 || 66-byte x || 66-byte y). */
 #define SECP521R1_EC_PACKED       (SECP521R1_FLAGS_TYPE_COMPRESSION | SECP521R1_FLAGS_BIT_PACKED)
@@ -182,14 +183,13 @@ SECP521R1_API SECP521R1_WARN_UNUSED_RESULT int secp521r1_ec_pubkey_parse(
 
 /* General buffer-aliasing contract (matching upstream libsecp256k1):
  * Unless a function explicitly documents otherwise (e.g., sigin/sigout in
- * secp521r1_ecdsa_signature_normalize, or sig132/presig132 in
+ * secp521r1_ecdsa_signature_normalize, or sig131/presig131 in
  * secp521r1_adaptor_adapt), output buffers must not overlap input buffers.
  *
  * Serialize a public key.
- * For SECP521R1_EC_PACKED, failure after argument checks fills output with
- * unparseable 0xFF bytes (0x00^66 is a valid P-521 point (0, +sqrt(b)));
- * compressed/uncompressed modes zero-fill on failure. Always check the return
- * value. */
+ * Output buffer is zero-filled on failure (0x00^66 is unparseable under the
+ * typed header encoding, which requires byte 0 in 0x08..0x0B). Always
+ * check the return value. */
 SECP521R1_API SECP521R1_WARN_UNUSED_RESULT int secp521r1_ec_pubkey_serialize(
     const secp521r1_context *ctx,
     unsigned char *output,
@@ -301,6 +301,25 @@ SECP521R1_API SECP521R1_WARN_UNUSED_RESULT int secp521r1_ec_seckey_verify(
     const secp521r1_context *ctx,
     const unsigned char *seckey66
 ) SECP521R1_ARG_NONNULL(1) SECP521R1_ARG_NONNULL(2);
+
+/* Parse a 66-byte typed secret key (byte 0 in {0x10, 0x14}:
+ * 0001 0 [s_520:2] 00, followed by s[1..65], 1 <= s < n) into raw 66-byte
+ * big-endian form in constant time. seckey66 may alias input66.
+ * Zeroes seckey66 and returns 0 on invalid header or out-of-range scalar. */
+SECP521R1_API SECP521R1_WARN_UNUSED_RESULT int secp521r1_ec_seckey_parse_typed(
+    const secp521r1_context *ctx,
+    unsigned char *seckey66,
+    const unsigned char *input66
+) SECP521R1_ARG_NONNULL(1) SECP521R1_ARG_NONNULL(2) SECP521R1_ARG_NONNULL(3);
+
+/* Serialize a raw 66-byte big-endian secret key (1 <= s < n) into 66-byte
+ * typed format (byte 0 in {0x10, 0x14}) in constant time.
+ * output66 may alias seckey66. Zeroes output66 and returns 0 on invalid scalar. */
+SECP521R1_API SECP521R1_WARN_UNUSED_RESULT int secp521r1_ec_seckey_serialize_typed(
+    const secp521r1_context *ctx,
+    unsigned char *output66,
+    const unsigned char *seckey66
+) SECP521R1_ARG_NONNULL(1) SECP521R1_ARG_NONNULL(2) SECP521R1_ARG_NONNULL(3);
 
 SECP521R1_API SECP521R1_WARN_UNUSED_RESULT int secp521r1_ec_pubkey_create(
     const secp521r1_context *ctx,

@@ -149,4 +149,109 @@ static void p521_shake256_v4_finish(p521_shake256 *st, unsigned char *out, size_
     p521_shake256_clear(st);
 }
 
+#define P521_SHAKE128_RATE 168
+
+static void p521_shake128_write(p521_shake128 *st, const unsigned char *data, size_t len) {
+    size_t i;
+    VERIFY_CHECK(!st->finalized);
+    VERIFY_CHECK(st->pos < P521_SHAKE128_RATE);
+    for (i = 0; i < len; i++) {
+        st->s[st->pos >> 3] ^= ((uint64_t)data[i]) << ((st->pos & 7U) << 3);
+        st->pos++;
+        if (st->pos == P521_SHAKE128_RATE) {
+            p521_keccak_f1600(st->s);
+            st->pos = 0;
+        }
+    }
+}
+
+static void p521_shake128_pad_block(p521_shake128 *st) {
+    if (st->pos != 0) {
+        p521_keccak_f1600(st->s);
+        st->pos = 0;
+    }
+}
+
+static void p521_shake128_left_encode(p521_shake128 *st, size_t val) {
+    unsigned char buf[9];
+    size_t n = 0, i;
+    size_t tmp = val;
+    do {
+        n++;
+        tmp >>= 8;
+    } while (tmp != 0);
+    buf[0] = (unsigned char)n;
+    for (i = 0; i < n; i++) {
+        buf[n - i] = (unsigned char)(val & 0xffU);
+        val >>= 8;
+    }
+    p521_shake128_write(st, buf, n + 1);
+}
+
+/* SP 800-185 cSHAKE128 with empty function name N = "" and customization S = tag. */
+static void p521_cshake128_init(p521_shake128 *st, const unsigned char *tag, size_t tag_len) {
+    static const unsigned char empty_str[2] = { 0x01, 0x00 }; /* encode_string("") */
+    memset(st->s, 0, sizeof(st->s));
+    st->pos = 0;
+    st->finalized = 0;
+    if (tag_len == 0) {
+        st->domain_sep = 0x1fU;
+        return;
+    }
+    st->domain_sep = 0x04U;
+    p521_shake128_left_encode(st, P521_SHAKE128_RATE);
+    p521_shake128_write(st, empty_str, sizeof(empty_str));
+    p521_shake128_left_encode(st, tag_len * 8);
+    p521_shake128_write(st, tag, tag_len);
+    p521_shake128_pad_block(st);
+}
+
+/* bip-schnorr-secp521r1 SHAKE128 with block-padded tag prefix:
+ *   be8(len(tag)) || tag || 0^(167 - len(tag)), requires tag_len <= 167. */
+static int p521_shake128_padded_init(p521_shake128 *st, const unsigned char *tag, size_t tag_len) {
+    unsigned char hdr[P521_SHAKE128_RATE];
+    if (tag_len > P521_SHAKE128_RATE - 1) {
+        return 0;
+    }
+    memset(st->s, 0, sizeof(st->s));
+    st->pos = 0;
+    st->domain_sep = 0x1fU;
+    st->finalized = 0;
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = (unsigned char)tag_len;
+    if (tag_len > 0) {
+        memcpy(hdr + 1, tag, tag_len);
+    }
+    p521_shake128_write(st, hdr, sizeof(hdr));
+    return 1;
+}
+
+static void p521_shake128_finalize(p521_shake128 *st) {
+    VERIFY_CHECK(!st->finalized);
+    VERIFY_CHECK(st->pos < P521_SHAKE128_RATE);
+    st->s[st->pos >> 3] ^= ((uint64_t)st->domain_sep) << ((st->pos & 7U) << 3);
+    st->s[(P521_SHAKE128_RATE - 1) >> 3] ^= ((uint64_t)0x80U) << (((P521_SHAKE128_RATE - 1) & 7U) << 3);
+    p521_keccak_f1600(st->s);
+    st->pos = 0;
+    st->finalized = 1;
+}
+
+static void p521_shake128_squeeze(p521_shake128 *st, unsigned char *out, size_t len) {
+    size_t i;
+    VERIFY_CHECK(st->finalized);
+    VERIFY_CHECK(st->pos <= P521_SHAKE128_RATE);
+    for (i = 0; i < len; i++) {
+        if (st->pos == P521_SHAKE128_RATE) {
+            p521_keccak_f1600(st->s);
+            st->pos = 0;
+        }
+        out[i] = (unsigned char)((st->s[st->pos >> 3] >> ((st->pos & 7U) << 3)) & 0xffU);
+        st->pos++;
+    }
+}
+
+static void p521_shake128_clear(p521_shake128 *st) {
+    secp256k1_memclear_explicit(st, sizeof(*st));
+}
+
 #endif /* P521_SHAKE256_IMPL_H */
