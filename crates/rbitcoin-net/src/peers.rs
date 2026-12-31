@@ -3122,6 +3122,12 @@ impl PeerHub {
         self.network_off_spells.load(Ordering::SeqCst)
     }
 
+    /// The network is on and has not gone off since `offs` was counted. The
+    /// flag is read first: a whole spell between the two reads moves the count.
+    pub fn network_on_since(&self, offs: u64) -> bool {
+        self.network_active() && self.network_off_spells() == offs
+    }
+
     /// Core `CConnman::SetNetworkActive`. Off stops every session, and no
     /// session is dialed, accepted or published until it is on again: the
     /// flag is set before the sweep, and [`Self::register_handshaken_net`]
@@ -3631,7 +3637,7 @@ impl PeerHub {
         ) {
             return;
         }
-        if failed.is_some() && (self.network_off_spells() != offs || !self.network_active()) {
+        if failed.is_some() && !self.network_on_since(offs) {
             return;
         }
         let v1_only = failed.is_some_and(NetError::peer_lacks_v2);

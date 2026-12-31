@@ -190,8 +190,11 @@ async fn hand_over_tx(
 pub enum IsolatedBroadcast {
     /// AddrMan had no onion, IP or I2P peer to dial.
     NoTargets,
-    /// Each target was attempted, or the tx left the mempool between dials.
+    /// Each target was attempted, or the rest were dropped: the tx left the
+    /// mempool, or the network went off after one took it.
     Finished,
+    /// The network went off before any target took the tx.
+    NetworkOff,
 }
 
 fn asks_for(inv: &Inventory, txid: bitcoin::Txid) -> bool {
@@ -216,6 +219,7 @@ pub async fn isolated_broadcast_known_tx(
     tx: Transaction,
     in_pool: impl Fn() -> bool,
 ) -> IsolatedBroadcast {
+    let offs = peers.network_off_spells();
     let mut rows = {
         let am = addrman.lock().unwrap_or_else(|e| e.into_inner());
         isolated_broadcast_rows(&am, proxies)
@@ -225,29 +229,43 @@ pub async fn isolated_broadcast_known_tx(
         (crate::peer::rand_nonce() % n as u64) as usize
     });
     if targets.is_empty() {
+        if !peers.network_active() {
+            return IsolatedBroadcast::NetworkOff;
+        }
         rbitcoin_log::warn!(
             "isolated broadcast {txid}: no AddrMan peer reachable through the proxy"
         );
         return IsolatedBroadcast::NoTargets;
     }
+    let mut sent = false;
     for t in targets {
         if !in_pool() {
             rbitcoin_log::info!("isolated broadcast {txid}: left the mempool, not sent to {t}");
             return IsolatedBroadcast::Finished;
         }
-        // The resend sweep queues it again once the network is back.
         if !peers.network_active() {
             rbitcoin_log::info!("isolated broadcast {txid}: network off, not sent to {t}");
-            return IsolatedBroadcast::Finished;
+            return if sent {
+                IsolatedBroadcast::Finished
+            } else {
+                IsolatedBroadcast::NetworkOff
+            };
         }
         match send_tx_isolated(proxies, peers.net_totals(), t, magic, tx.clone()).await {
-            Ok(()) => rbitcoin_log::info!("isolated broadcast {txid} to {t}: sent"),
+            Ok(()) => {
+                sent = true;
+                rbitcoin_log::info!("isolated broadcast {txid} to {t}: sent");
+            }
             // A failed dial is this target's attempt. The next target, or the
             // next queued tx, runs immediately. There is no poll interval.
             Err(e) => rbitcoin_log::warn!("isolated broadcast {txid} to {t}: {e}"),
         }
     }
-    IsolatedBroadcast::Finished
+    if sent || peers.network_on_since(offs) {
+        IsolatedBroadcast::Finished
+    } else {
+        IsolatedBroadcast::NetworkOff
+    }
 }
 
 pub const ISOLATED_RESEND_SWEEP: Duration = Duration::from_secs(30);
@@ -278,17 +296,17 @@ fn note_isolated_backlog(mp: &MempoolHub, behind: usize, txid: Txid, warned: &mu
 
 /// The next send to end by `turn_ends`, or after it while too many run.
 async fn next_send_end(
-    sends: &mut tokio::task::JoinSet<u64>,
+    sends: &mut tokio::task::JoinSet<()>,
     turn_ends: tokio::time::Instant,
-) -> Option<u64> {
+) -> Option<tokio::task::Id> {
     let ended = if sends.len() >= ISOLATED_SLOW_SENDS {
-        sends.join_next().await
+        sends.join_next_with_id().await
     } else {
-        tokio::time::timeout_at(turn_ends, sends.join_next())
+        tokio::time::timeout_at(turn_ends, sends.join_next_with_id())
             .await
             .ok()?
     };
-    ended.map(|id| id.expect("isolated broadcast send"))
+    ended.map(|ended| ended.expect("isolated broadcast send").0)
 }
 
 pub fn spawn_isolated_broadcast_loop(
@@ -354,7 +372,7 @@ pub fn spawn_isolated_broadcast_loop(
             };
             let (mp, proxies) = (Arc::clone(&mp), proxies.clone());
             let (peers, addrman) = (Arc::clone(&peers), Arc::clone(&addrman));
-            sends.spawn(async move {
+            let send = sends.spawn(async move {
                 // `unindex_txid` drops the local-origin entry on every removal,
                 // a later admit of the txid replaces it, and this check never
                 // waits on the mempool lock.
@@ -363,15 +381,19 @@ pub fn spawn_isolated_broadcast_loop(
                     &proxies, &peers, &addrman, magic, txid, tx, in_pool,
                 )
                 .await;
-                mp.isolated_sent(&txid, id);
-                if outcome == IsolatedBroadcast::NoTargets {
-                    mp.note_isolated_lap(IsolatedLap::NoTargets);
+                match outcome {
+                    // Keeps its place: the loop waits for the network.
+                    IsolatedBroadcast::NetworkOff => mp.isolated_unsent(&txid, id),
+                    IsolatedBroadcast::Finished => mp.isolated_sent(&txid, id),
+                    IsolatedBroadcast::NoTargets => {
+                        mp.isolated_sent(&txid, id);
+                        mp.note_isolated_lap(IsolatedLap::NoTargets);
+                    }
                 }
-                id
             });
             let turn_ends = tokio::time::Instant::now() + turn;
             while let Some(ended) = next_send_end(&mut sends, turn_ends).await {
-                if ended == id {
+                if ended == send.id() {
                     break;
                 }
             }

@@ -299,7 +299,7 @@ A random sample of addrman (`count` rows, 1 when omitted, `count=0` → all). Op
 
 ### `setnetworkactive`
 
-Core's shape: one bool `state`, and the answer is the state after the call. `false` stops every peer, catch-up peers included, and refuses new sessions until `true`: listeners drop accepted connections, queued and retried dials (`--connect`, `addnode`, the outbound refill, catch-up waves) are not dialed, and isolated broadcasts wait. Catch-up waits too, rather than taking the off spell for a dark network and giving up, and dials again on `true`. A feeler or isolated send already dialing runs to its end. DNS seeding still resolves; the dials it would lead to are dropped. RPC, the store and the mempool stay up. `getnetworkinfo.networkactive` reports the state. It is not persisted: a restart is active again.
+Core's shape: one bool `state`, and the answer is the state after the call. `false` stops every peer, catch-up peers included, and refuses new sessions until `true`: listeners drop accepted connections, queued and retried dials (`--connect`, `addnode`, the outbound refill, catch-up waves) are not dialed, and isolated broadcasts wait. Catch-up waits too, rather than taking the off spell for a dark network and giving up, and dials again on `true`. A dial still connecting ends before its handshake, a feeler already in its handshake runs to its end, and so does an isolated send already dialing. DNS seeding still resolves; the dials it would lead to are dropped. RPC, the store and the mempool stay up. `getnetworkinfo.networkactive` reports the state. It is not persisted: a restart is active again.
 
 ### `addnode` / `disconnectnode` / `addconnection`
 

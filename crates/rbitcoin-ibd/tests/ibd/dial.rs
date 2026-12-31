@@ -1261,6 +1261,7 @@ async fn ibd_dial_refuses_discouraged_and_banned_onion_on_any_port() {
                 rbitcoin_net::socks::Dialer::Direct,
                 Some(Arc::clone(&peers)),
                 conn_type,
+                0,
             ),
         )
         .await
@@ -1322,6 +1323,7 @@ async fn ibd_dial_over_ip_counts_bytes_in_net_totals() {
         rbitcoin_net::socks::Dialer::Direct,
         Some(Arc::clone(&peers)),
         PeerConnType::OutboundFullRelay,
+        0,
     )
     .await
     .expect("IBD handshake");
@@ -1340,6 +1342,50 @@ async fn ibd_dial_over_ip_counts_bytes_in_net_totals() {
             sent: peer_counters.recv(),
         }
     );
+}
+
+/// The network goes off while an IBD dial connects. The dial then hangs up
+/// without sending the peer anything, also when the network is on again.
+#[tokio::test]
+async fn ibd_dial_ends_when_the_network_goes_off_during_connect() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for back_on in [false, true] {
+        let (socks, proxy) = rbitcoin_net::testutil::bind_loopback().await;
+        let peers = PeerHub::new();
+        let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+        let dial = tokio::spawn(rbitcoin_ibd::ibd::peer_io::spawn_peer(
+            1,
+            rbitcoin_net::NetAddr::Ip("10.0.0.1:18444".parse().unwrap()),
+            Magic::REGTEST,
+            addr(1),
+            Some(0),
+            PeerEventSinks {
+                rpc_id: None,
+                body: body_tx,
+                ctrl: ctrl_tx,
+            },
+            rbitcoin_net::socks::Dialer::socks(proxy, false),
+            Some(Arc::clone(&peers)),
+            PeerConnType::OutboundFullRelay,
+            peers.network_off_spells(),
+        ));
+        let (mut s, _) = socks.accept().await.unwrap();
+        let (mut greeting, mut connect) = ([0u8; 3], [0u8; 10]);
+        s.read_exact(&mut greeting).await.unwrap();
+        s.write_all(&[5, 0]).await.unwrap();
+        s.read_exact(&mut connect).await.unwrap();
+        peers.set_network_active(false);
+        peers.set_network_active(back_on);
+        s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let read = tokio::time::timeout(Duration::from_secs(5), s.read(&mut [0u8; 1])).await;
+        assert!(matches!(read, Ok(Ok(0))), "back_on={back_on}: {read:?}");
+        assert!(matches!(
+            dial.await.unwrap(),
+            Err(NetError::Protocol(rbitcoin_net::NETWORK_NOT_ACTIVE))
+        ));
+    }
 }
 
 /// `alive_dial_addrs` skips dead IBD slots and includes outbound/manual

@@ -1622,6 +1622,12 @@ pub async fn inbound_connect_and_handshake(
     );
     let counters_handle = sess.open_socket();
     sess.attach_tcp_shutdown(tcp_pre);
+    // Admitted before the network went off, then waited for a slot. Looked at
+    // with the row in the table: a later off spell stops the row.
+    if !peers.network_active() {
+        peers.disconnect_id(sess.id);
+        return Err(NetError::Protocol(crate::NETWORK_NOT_ACTIVE));
+    }
     // One deadline from accept through key exchange and VERSION/VERACK.
     // A per-read deadline would reset on each drip byte.
     let limit = inbound_handshake_limit(peers.peer_timeout_secs());

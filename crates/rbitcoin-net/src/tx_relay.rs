@@ -1820,8 +1820,9 @@ enum IsolatedTurn {
         order: u64,
         sends: u32,
     },
-    /// The loop has it. `turn` is the order it waited under, so no two turns
-    /// of a txid share one.
+    /// The loop has it. `turn` is the order it waited under. Two turns of a
+    /// txid share one only when the first ended unsent
+    /// ([`MempoolHub::isolated_unsent`]).
     Taken {
         turn: u64,
         returned: bool,
@@ -4613,7 +4614,8 @@ impl MempoolHub {
             .map_or(true, |fk| fk.is_some());
         if in_block {
             if let Some(turn) = self.isolated_turn(txid) {
-                self.finish_isolated(txid, turn, 0);
+                let due = self.isolated_resend_due();
+                self.finish_isolated(txid, turn, |sends| IsolatedTurn::Sent { due, sends });
             }
             return IsolatedTake::InBlock;
         }
@@ -11274,10 +11276,29 @@ impl MempoolHub {
 
     /// The send of `turn` ended. Nothing happens when the txid has a later turn.
     pub fn isolated_sent(&self, txid: &Txid, turn: u64) {
-        self.finish_isolated(txid, turn, 1);
+        let due = self.isolated_resend_due();
+        self.finish_isolated(txid, turn, |sends| IsolatedTurn::Sent {
+            due,
+            sends: sends.saturating_add(1),
+        });
     }
 
-    fn finish_isolated(&self, txid: &Txid, ending: u64, counted: u32) {
+    /// `turn` ended with the network off and nothing sent: the tx waits again
+    /// in its old place.
+    pub(crate) fn isolated_unsent(&self, txid: &Txid, turn: u64) {
+        self.finish_isolated(txid, turn, |sends| IsolatedTurn::Waiting {
+            order: turn,
+            sends,
+        });
+        self.isolated_wake.notify_one();
+    }
+
+    fn isolated_resend_due(&self) -> u64 {
+        self.relay_now_secs() + isolated_resend_delay_secs()
+    }
+
+    /// End the turn `ending`. `next` gets the send count when no echo came.
+    fn finish_isolated(&self, txid: &Txid, ending: u64, next: impl FnOnce(u32) -> IsolatedTurn) {
         let ended = {
             let mut origin = self.local_origin.lock().unwrap();
             match origin.txs.get(txid) {
@@ -11289,15 +11310,12 @@ impl MempoolHub {
                     let ended = *returned;
                     // `Ending` keeps the row through the age stamp when `ended`.
                     // The echo has not arrived yet when it is not.
-                    let next = if ended {
+                    let row = if ended {
                         IsolatedTurn::Ending
                     } else {
-                        IsolatedTurn::Sent {
-                            due: self.relay_now_secs() + isolated_resend_delay_secs(),
-                            sends: sends.saturating_add(counted),
-                        }
+                        next(*sends)
                     };
-                    origin.txs.insert(*txid, next);
+                    origin.txs.insert(*txid, row);
                     ended
                 }
                 _ => false,

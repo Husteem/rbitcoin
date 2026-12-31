@@ -445,10 +445,6 @@ impl P2PNode {
             return Err(NetError::Consensus(msg));
         }
         let offs = self.peers.network_off_spells();
-        // This dial skips the queue, so it checks the flag itself.
-        if !self.peers.network_active() {
-            return Err(NetError::Protocol(crate::NETWORK_NOT_ACTIVE));
-        }
         let target = DialTarget::from_net(peer);
         let prepared = prepare_outbound_session(
             target,
@@ -888,6 +884,16 @@ impl Drop for ProvisionalOutbound<'_> {
     }
 }
 
+/// The off count a dial starts under, for [`PeerHub::network_on_since`] once it
+/// has connected. The network may have gone off since the queue looked.
+fn off_spells_while_on(peers: &PeerHub) -> Result<u64, NetError> {
+    let offs = peers.network_off_spells();
+    if !peers.network_active() {
+        return Err(NetError::Protocol(crate::NETWORK_NOT_ACTIVE));
+    }
+    Ok(offs)
+}
+
 #[allow(clippy::too_many_arguments)] // call-site args stay unbundled
 pub async fn prepare_outbound_session(
     peer: DialTarget,
@@ -901,6 +907,7 @@ pub async fn prepare_outbound_session(
     typ: PeerConnType,
     dialer: crate::socks::Dialer,
 ) -> Result<PreparedOutbound, NetError> {
+    let offs = off_spells_while_on(&peers)?;
     if !peer.has_key() {
         return Err(NetError::Protocol("too many distinct proxied host names"));
     }
@@ -977,6 +984,10 @@ pub async fn prepare_outbound_session(
         peer: Some(&provisional),
     };
     provisional.attach_tcp_shutdown(tcp_shutdown);
+    // Looked at with the row in the table: a later off spell stops the row.
+    if !peers.network_on_since(offs) {
+        return Err(NetError::Protocol(crate::NETWORK_NOT_ACTIVE));
+    }
     let (ver, reader, writer, counters, tcp_shutdown) = connect_and_handshake_timed(
         HANDSHAKE_TIMEOUT,
         stream,
@@ -1052,6 +1063,7 @@ async fn feeler_dial(
     user_agent: &str,
     dialer: &crate::socks::Dialer,
 ) -> Result<(), NetError> {
+    let offs = off_spells_while_on(peers)?;
     let peer_net = crate::NetAddr::from_socket(peer_addr);
     if peers.net_discouraged(peer_net) {
         return Err(NetError::Protocol("discouraged"));
@@ -1067,11 +1079,13 @@ async fn feeler_dial(
     .map_err(|_| NetError::Timeout)??;
     let _sam_session = connection.session;
     let stream = connection.stream;
-    // A ban can land while the connect is pending: re-check before
-    // the handshake, the same publication rule the full session
-    // path applies after its handshake.
+    // A ban or an off spell can land while the connect is pending: look again
+    // before the handshake.
     if peers.net_banned(peer_net) {
         return Err(NetError::Protocol("banned"));
+    }
+    if !peers.network_on_since(offs) {
+        return Err(NetError::Protocol(crate::NETWORK_NOT_ACTIVE));
     }
     let height = hub.tip_height().map(|h| h as i32).unwrap_or(0);
     crate::peer::run_feeler(stream, magic, peer_addr, height, user_agent, peers).await
@@ -1090,8 +1104,6 @@ pub async fn run_outbound_session(
     typ: PeerConnType,
     dialer: crate::socks::Dialer,
 ) -> Result<(), NetError> {
-    // The queue checked the flag before this: a spell since then moves the
-    // count or is refused as network off.
     let offs = peers.network_off_spells();
     if typ == PeerConnType::Feeler {
         let DialTarget::Socket(addr) = peer else {
