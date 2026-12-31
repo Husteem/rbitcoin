@@ -1469,6 +1469,8 @@ pub async fn spawn_peer(
     dialer: rbitcoin_net::socks::Dialer,
     perms: Option<Arc<rbitcoin_net::peers::PeerHub>>,
     conn_type: rbitcoin_net::peers::PeerConnType,
+    // The off count the dial's wave started under.
+    offs: u64,
 ) -> Result<PeerSlot, NetError> {
     // Core checks discouragement only for a peer it picked itself.
     let manual = conn_type == rbitcoin_net::peers::PeerConnType::Manual;
@@ -1510,6 +1512,10 @@ pub async fn spawn_peer(
         socket.set_nonblocking(true)?;
         provisional.attach_tcp_shutdown(socket.try_clone()?);
         stream = tokio::net::TcpStream::from_std(socket)?;
+    }
+    // Looked at with an I2P row in the table: a later off spell stops the row.
+    if !super::dial::network_on_since(perms.as_deref(), offs) {
+        return Err(NetError::Protocol(rbitcoin_net::NETWORK_NOT_ACTIVE));
     }
     let version_socket = addr
         .socket_addr()

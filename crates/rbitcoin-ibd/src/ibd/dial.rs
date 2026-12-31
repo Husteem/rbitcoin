@@ -407,7 +407,7 @@ impl Dials {
         let hub = perms.clone();
         let task = self.tasks.spawn(async move {
             let fut = spawn_peer(
-                id, addr, magic, local_addr, tip_h, sinks, dialer, perms, conn_type,
+                id, addr, magic, local_addr, tip_h, sinks, dialer, perms, conn_type, offs,
             );
             let (kind, msg) = match tokio::time::timeout(to, fut).await {
                 Ok(Ok(mut slot)) => {
@@ -844,12 +844,11 @@ pub fn network_off_spells(perms: Option<&rbitcoin_net::peers::PeerHub>) -> u64 {
     perms.map_or(0, |p| p.network_off_spells())
 }
 
-/// The network stayed on since `offs` was counted and is on now. Count
-/// `offs` before looking at the network, so a spell that starts between
-/// the two is never in it. Catch-up treats an empty result as a dark
+/// [`rbitcoin_net::peers::PeerHub::network_on_since`]. No hub wired: on.
+/// Catch-up treats an empty result as a dark
 /// network only when this holds for the attempt that produced it.
 pub fn network_on_since(perms: Option<&rbitcoin_net::peers::PeerHub>, offs: u64) -> bool {
-    network_off_spells(perms) == offs && !network_off(perms)
+    perms.is_none_or(|p| p.network_on_since(offs))
 }
 
 /// Drop every slot an off spell has reached: the network is off, or a spell
