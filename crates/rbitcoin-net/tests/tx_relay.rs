@@ -4706,8 +4706,13 @@ fn orphan_park_local_and_relay_erasure_rules() {
     }
     assert!(parked(&child1) && parked(&child1_bad));
     assert!(!hub.try_contains(&child1.compute_txid()));
-    let rows =
-        block_on_test(hub.submit_package_rpc_eval_async(vec![parent1, child1.clone()], true)).rows;
+    let rows = block_on_test(hub.submit_package_rpc_eval_async(
+        vec![parent1, child1.clone()],
+        true,
+        0,
+        std::collections::HashSet::new(),
+    ))
+    .rows;
     assert!(rows.iter().all(|r| r.result.is_ok()), "{rows:?}");
     assert!(parked(&child1) && parked(&child1_bad));
     let _ = hub.admit_from(&parent1_bad, peer);
@@ -5350,7 +5355,13 @@ fn a_paying_parent_does_not_carry_a_free_child() {
 
     for txs in [vec![cheap.clone(), middle, last], diamond] {
         let child = txs[txs.len() - 1].compute_txid();
-        let rows = block_on_test(hub.submit_package_rpc_eval_async(txs.clone(), true)).rows;
+        let rows = block_on_test(hub.submit_package_rpc_eval_async(
+            txs.clone(),
+            true,
+            0,
+            std::collections::HashSet::new(),
+        ))
+        .rows;
         assert!(rows.iter().all(|r| r.result.is_err()), "{rows:?}");
         assert!(!hub.try_contains(&child));
         refused(txs);
@@ -5378,7 +5389,13 @@ fn submit_package_rpc_admits_zero_fee_anchor() {
         matches!(err, AcceptError::Policy("min relay fee")),
         "{err:?}"
     );
-    let alone = block_on_test(hub.submit_package_rpc_eval_async(vec![parent.clone()], true)).rows;
+    let alone = block_on_test(hub.submit_package_rpc_eval_async(
+        vec![parent.clone()],
+        true,
+        0,
+        std::collections::HashSet::new(),
+    ))
+    .rows;
     assert!(alone[0].result.is_err(), "{alone:?}");
 
     let skips = v3_spend(
@@ -5392,8 +5409,13 @@ fn submit_package_rpc_admits_zero_fee_anchor() {
         matches!(err, AcceptError::Policy("missing-ephemeral-spends")),
         "{err:?}"
     );
-    let rows =
-        block_on_test(hub.submit_package_rpc_eval_async(vec![parent.clone(), skips], true)).rows;
+    let rows = block_on_test(hub.submit_package_rpc_eval_async(
+        vec![parent.clone(), skips],
+        true,
+        0,
+        std::collections::HashSet::new(),
+    ))
+    .rows;
     assert!(rows.iter().all(|r| r.result.is_err()), "{rows:?}");
     assert!(!hub.try_contains(&parent.compute_txid()));
 
@@ -5407,9 +5429,12 @@ fn submit_package_rpc_admits_zero_fee_anchor() {
             vec![pay_true(COINBASE_SAT - 10_000), pay_true(0)],
         )
     };
-    let rows = block_on_test(
-        hub.submit_package_rpc_eval_async(vec![parent.clone(), child.clone(), stray], true),
-    )
+    let rows = block_on_test(hub.submit_package_rpc_eval_async(
+        vec![parent.clone(), child.clone(), stray],
+        true,
+        0,
+        std::collections::HashSet::new(),
+    ))
     .rows;
     assert!(rows[0].result.is_ok(), "{rows:?}");
     assert!(rows[1].result.is_ok(), "{rows:?}");
@@ -5464,7 +5489,15 @@ fn submit_package_waits_for_a_busy_pool() {
                 let child = spend_anchor(&parent, cbs[2], 50_000);
                 [vec![alone], vec![parent, child]]
             })
-            .flat_map(|txs| block_on_test(hub.submit_package_rpc_eval_async(txs, true)).rows)
+            .flat_map(|txs| {
+                block_on_test(hub.submit_package_rpc_eval_async(
+                    txs,
+                    true,
+                    0,
+                    std::collections::HashSet::new(),
+                ))
+                .rows
+            })
             .collect();
         assert!(rows.iter().all(|r| r.result.is_ok()), "{rows:?}");
     });
@@ -5478,9 +5511,13 @@ fn failed_package_restores_the_anchor_pair_it_replaced() {
 
     let parent = zero_fee_anchor(cbs[3]);
     let child = spend_anchor(&parent, cbs[4], 50_000);
-    let rows =
-        block_on_test(hub.submit_package_rpc_eval_async(vec![parent.clone(), child.clone()], true))
-            .rows;
+    let rows = block_on_test(hub.submit_package_rpc_eval_async(
+        vec![parent.clone(), child.clone()],
+        true,
+        0,
+        std::collections::HashSet::new(),
+    ))
+    .rows;
     assert!(rows.iter().all(|r| r.result.is_ok()), "{rows:?}");
 
     let replacer = v3_spend(
@@ -5670,16 +5707,24 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
         output: vec![tx_out(50_0000_0000 - 1, ScriptBuf::from_bytes(vec![0x63]))],
         ..child.clone()
     };
-    let missed =
-        block_on_test(hub.submit_package_rpc_eval_async(vec![parent.clone(), unpaid], true)).rows;
+    let missed = block_on_test(hub.submit_package_rpc_eval_async(
+        vec![parent.clone(), unpaid],
+        true,
+        0,
+        std::collections::HashSet::new(),
+    ))
+    .rows;
     assert!(
         missed.iter().all(|r| r.fee_with.is_none()),
         "a remainder that does not land has no package feerate set, got {missed:?}"
     );
     assert!(!hub.try_contains(&parent.compute_txid()));
-    let held = block_on_test(
-        hub.submit_package_rpc_eval_async(vec![parent.clone(), child.clone()], false),
-    )
+    let held = block_on_test(hub.submit_package_rpc_eval_async(
+        vec![parent.clone(), child.clone()],
+        false,
+        0,
+        std::collections::HashSet::new(),
+    ))
     .rows;
     assert!(
         held[0].result.is_err(),
@@ -5690,9 +5735,13 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
         "a disabled package eval has no effective-feerate set"
     );
     assert!(!hub.try_contains(&parent.compute_txid()));
-    let rows =
-        block_on_test(hub.submit_package_rpc_eval_async(vec![parent.clone(), child.clone()], true))
-            .rows;
+    let rows = block_on_test(hub.submit_package_rpc_eval_async(
+        vec![parent.clone(), child.clone()],
+        true,
+        0,
+        std::collections::HashSet::new(),
+    ))
+    .rows;
     assert!(
         rows.iter().all(|r| r.result.is_ok()),
         "below-min-relay parent + paying child must admit, got {rows:?}"
@@ -5722,9 +5771,12 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
         ],
         vec![tx_out(in_val - 50_000, ScriptBuf::from_bytes(vec![0x63]))],
     );
-    let rows = block_on_test(
-        hub.submit_package_rpc_eval_async(vec![poor.clone(), sponsored.clone()], true),
-    )
+    let rows = block_on_test(hub.submit_package_rpc_eval_async(
+        vec![poor.clone(), sponsored.clone()],
+        true,
+        0,
+        std::collections::HashSet::new(),
+    ))
     .rows;
     assert!(
         rows.iter().all(|r| r.result.is_ok()),
@@ -5786,12 +5838,13 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
     let mut locked = spend_true(cbs[4], 1_000, op_true_script());
     locked.lock_time = LockTime::from_height(1_000_000).unwrap();
     locked.input[0].sequence = Sequence::from_consensus(0xfffffffe);
-    let rows =
-        block_on(hub4.submit_package_rpc_eval_async(
-            vec![parent.clone(), child.clone(), locked.clone()],
-            true,
-        ))
-        .rows;
+    let rows = block_on(hub4.submit_package_rpc_eval_async(
+        vec![parent.clone(), child.clone(), locked.clone()],
+        true,
+        0,
+        std::collections::HashSet::new(),
+    ))
+    .rows;
     assert!(
         rows[0].result.is_ok() && rows[1].result.is_ok(),
         "retryable remainder must still package-eval, got {rows:?}"
@@ -5803,6 +5856,256 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
     assert!(hub4.try_contains(&parent.compute_txid()));
     assert!(hub4.try_contains(&child.compute_txid()));
     assert!(!hub4.try_contains(&locked.compute_txid()));
+}
+
+#[test]
+fn submit_package_rpc_post_settle_orphan_and_witness_refusal() {
+    let (_store, q, cbs) = pad_cbs(8);
+    let dir = tmp();
+    let hub = Arc::new(MempoolHub::open(&dir, Arc::clone(&q)).unwrap());
+    hub.set_relay_enabled(true);
+
+    // 1. Package admission promotes unrelated waiting orphan, keeps capped in-package child out.
+    let mut parent = spend_true(cbs[0], 1_000, op_true_script());
+    parent.output[0].value = Amount::from_sat(25_0000_0000);
+    parent.output.push(TxOut {
+        value: Amount::from_sat(25_0000_0000 - 1_000),
+        script_pubkey: op_true_script(),
+    });
+    let c_orph = spend_vout(
+        OutPoint::new(parent.compute_txid(), 0),
+        25_0000_0000 - 5_000,
+    );
+    let o_other = spend_vout(
+        OutPoint::new(parent.compute_txid(), 1),
+        25_0000_0000 - 1_000 - 500,
+    );
+    assert!(matches!(
+        hub.admit_from(&c_orph, TxOrigin::Relay(Some(1))),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    assert!(matches!(
+        hub.admit_from(&o_other, TxOrigin::Relay(Some(2))),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    let rows = block_on_test(hub.submit_package_rpc_eval_async(
+        vec![parent.clone(), c_orph.clone()],
+        true,
+        20_000,
+        std::collections::HashSet::new(),
+    ))
+    .rows;
+    assert!(rows[0].result.is_ok(), "{rows:?}");
+    assert!(
+        matches!(
+            rows[1].result,
+            Err(AcceptError::Policy("max feerate exceeded"))
+        ),
+        "{rows:?}"
+    );
+    assert!(hub.try_contains(&parent.compute_txid()));
+    assert!(!hub.try_contains(&c_orph.compute_txid()));
+    assert!(
+        hub.try_contains(&o_other.compute_txid()),
+        "submit_package_rpc_eval_async must promote unrelated waiting orphan"
+    );
+
+    // 2. A live txid under a different witness keeps its refusal and reports other_wtxid.
+    let redeem = ScriptBuf::from_bytes(vec![0x75, 0x51]); // OP_DROP OP_TRUE
+    let p2wsh_spk = ScriptBuf::new_p2wsh(&redeem.wscript_hash());
+    let mut segwit_parent = spend_true(cbs[1], 1_000, p2wsh_spk.clone());
+    segwit_parent.output[0].value = Amount::from_sat(25_0000_0000);
+    segwit_parent.output.push(TxOut {
+        value: Amount::from_sat(25_0000_0000 - 1_000),
+        script_pubkey: p2wsh_spk,
+    });
+    hub.admit(&segwit_parent).expect("segwit parent admits");
+    let mut tx_orig = spend_vout(
+        OutPoint::new(segwit_parent.compute_txid(), 0),
+        25_0000_0000 - 2_000,
+    );
+    tx_orig.input[0].witness = Witness::from_slice(&[&[0x01][..], redeem.as_bytes()]);
+    let mut tx_alt = tx_orig.clone();
+    tx_alt.input[0].witness = Witness::from_slice(&[&[0x02][..], redeem.as_bytes()]);
+    hub.admit(&tx_alt).expect("alt witness admits");
+    let conflict = block_on_test(hub.submit_package_rpc_eval_async(
+        vec![tx_orig],
+        true,
+        1_000,
+        std::collections::HashSet::new(),
+    ))
+    .rows;
+    assert!(
+        matches!(
+            conflict[0].result,
+            Err(AcceptError::Policy("txn-same-nonwitness-data-in-mempool"))
+        ),
+        "live txid under different witness must keep refusal, got {conflict:?}"
+    );
+    assert_eq!(
+        conflict[0].other_wtxid,
+        Some(tx_alt.compute_wtxid()),
+        "live different witness must populate other_wtxid, got {conflict:?}"
+    );
+
+    assert_submit_package_rpc_concurrent_witness_refusal(
+        &hub,
+        &segwit_parent,
+        &redeem,
+        cbs[2],
+        cbs[3],
+    );
+
+    // 4. Core PackageChildWithParents checks maxfeerate before PackageRBFChecks
+    // even when a 0-fee parent conflicts with a live mempool transaction.
+    let live_v = spend_true(cbs[4], 10_000, op_true_script());
+    hub.admit(&live_v).expect("live conflict admits");
+    let p_conflict = spend_true(cbs[4], 0, op_true_script());
+    let c_over_max = spend_vout(
+        OutPoint::new(p_conflict.compute_txid(), 0),
+        50_0000_0000 - 5_000,
+    );
+    let rbf_cap = block_on_test(hub.submit_package_rpc_eval_async(
+        vec![p_conflict.clone(), c_over_max.clone()],
+        true,
+        20_000,
+        std::collections::HashSet::new(),
+    ))
+    .rows;
+    assert!(
+        matches!(
+            rbf_cap[1].result,
+            Err(AcceptError::Policy("max feerate exceeded"))
+        ),
+        "child over maxfeerate behind 0-fee conflicting parent must report max feerate exceeded, got {rbf_cap:?}"
+    );
+    assert!(hub.try_contains(&live_v.compute_txid()));
+    assert!(!hub.try_contains(&p_conflict.compute_txid()));
+    assert!(!hub.try_contains(&c_over_max.compute_txid()));
+
+    assert_submit_package_rpc_defers_orphan_trim(&q, &cbs[5..8]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn assert_submit_package_rpc_concurrent_witness_refusal(
+    hub: &Arc<MempoolHub>,
+    segwit_parent: &Transaction,
+    redeem: &ScriptBuf,
+    cb_over_max: Txid,
+    cb_valid: Txid,
+) {
+    // 3. Concurrent P2P relay after a max-feerate refusal:
+    // - same witness must keep the max-feerate error and other_wtxid == None;
+    // - different witness must populate other_wtxid (docs/rpc.md DIFFERENT_WITNESS).
+    let tx_over_max = spend_true(cb_over_max, 5_000, op_true_script());
+    let mut tx_over_w1 = spend_vout(
+        OutPoint::new(segwit_parent.compute_txid(), 1),
+        25_0000_0000 - 1_000 - 5_000,
+    );
+    tx_over_w1.input[0].witness = Witness::from_slice(&[&[0x01][..], redeem.as_bytes()]);
+    let mut tx_over_w2 = tx_over_w1.clone();
+    tx_over_w2.input[0].witness = Witness::from_slice(&[&[0x02][..], redeem.as_bytes()]);
+    let tx_valid = spend_true(cb_valid, 1_000, op_true_script());
+    let hub_hook = Arc::clone(hub);
+    let tx_over_hook = tx_over_max.clone();
+    let tx_over_w2_hook = tx_over_w2.clone();
+    hub.set_before_scripts(tx_valid.compute_txid(), move || {
+        hub_hook
+            .admit_from(&tx_over_hook, TxOrigin::Relay(Some(3)))
+            .expect("concurrent relay admits tx_over_max with same witness");
+        hub_hook
+            .admit_from(&tx_over_w2_hook, TxOrigin::Relay(Some(3)))
+            .expect("concurrent relay admits tx_over_w2 with different witness");
+    });
+    let concurrent = block_on_test(hub.submit_package_rpc_eval_async(
+        vec![tx_over_max.clone(), tx_over_w1.clone(), tx_valid.clone()],
+        true,
+        20_000,
+        std::collections::HashSet::new(),
+    ))
+    .rows;
+    assert!(
+        matches!(
+            concurrent[0].result,
+            Err(AcceptError::Policy("max feerate exceeded"))
+        ),
+        "concurrent same-witness relay must not erase max feerate refusal, got {concurrent:?}"
+    );
+    assert_eq!(concurrent[0].other_wtxid, None, "{concurrent:?}");
+    assert_eq!(
+        concurrent[1].other_wtxid,
+        Some(tx_over_w2.compute_wtxid()),
+        "concurrent different-witness relay after maxfeerate refusal must set other_wtxid, got {concurrent:?}"
+    );
+    assert!(concurrent[2].result.is_ok(), "{concurrent:?}");
+    assert!(hub.try_contains(&tx_over_max.compute_txid()));
+    assert!(hub.try_contains(&tx_over_w2.compute_txid()));
+    assert!(hub.try_contains(&tx_valid.compute_txid()));
+}
+
+fn assert_submit_package_rpc_defers_orphan_trim(q: &Arc<Query>, cbs: &[Txid]) {
+    // Post-commit orphan promotion must not evict an earlier low-feerate member
+    // before its paying child commits, and the pool must stay within max_weight.
+    let dir = tmp();
+    let heavy = ScriptBuf::from_bytes(vec![0x51; 9_000]);
+    let filler = spend_true(cbs[0], 50_000, heavy);
+    let hub = Arc::new(
+        MempoolHub::open_with_weight(&dir, Arc::clone(q), filler.weight().to_wu()).unwrap(),
+    );
+    hub.set_relay_enabled(true);
+    hub.admit(&filler).expect("filler admits");
+    let cap = {
+        let mut g = hub.lock_write();
+        let cap = g.graph.total_weight();
+        g.max_weight = cap;
+        cap
+    };
+
+    let p_low = spend_true(cbs[1], 100, op_true_script());
+    let mut p_other = spend_true(cbs[2], 10_000, op_true_script());
+    p_other.output[0].value = Amount::from_sat(25_0000_0000);
+    p_other.output.push(TxOut {
+        value: Amount::from_sat(25_0000_0000 - 10_000),
+        script_pubkey: op_true_script(),
+    });
+    let o_sib = spend_vout(
+        OutPoint::new(p_other.compute_txid(), 0),
+        25_0000_0000 - 10_000,
+    );
+    assert!(matches!(
+        hub.admit_from(&o_sib, TxOrigin::Relay(Some(10))),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    let mut c_high = spend_vout(
+        OutPoint::new(p_low.compute_txid(), 0),
+        50_0000_0000 - 100 + 25_0000_0000 - 10_000 - 100_000,
+    );
+    c_high.input.push(TxIn {
+        previous_output: OutPoint::new(p_other.compute_txid(), 1),
+        script_sig: ScriptBuf::new(),
+        sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+        witness: Witness::new(),
+    });
+
+    let rows = block_on_test(hub.submit_package_rpc_eval_async(
+        vec![p_low.clone(), p_other.clone(), c_high.clone()],
+        false,
+        0,
+        std::collections::HashSet::new(),
+    ))
+    .rows;
+    assert!(
+        rows.iter().all(|r| r.result.is_ok()),
+        "post-commit orphan promotion must not evict p_low before c_high commits, got {rows:?}"
+    );
+    assert!(hub.try_contains(&p_low.compute_txid()));
+    assert!(hub.try_contains(&p_other.compute_txid()));
+    assert!(hub.try_contains(&c_high.compute_txid()));
+    assert!(hub.try_contains(&o_sib.compute_txid()));
+    assert!(!hub.try_contains(&filler.compute_txid()));
+    assert!(hub.lock_read().graph.total_weight() <= cap);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A commit that evicts and then returns `mempool full` has already raised
@@ -6185,9 +6488,13 @@ fn submit_package_rpc_cpf_ps_parent_under_mempool_min_fee() {
             ScriptBuf::from_bytes(vec![0x63]),
         )],
     );
-    let rows =
-        block_on_test(hub.submit_package_rpc_eval_async(vec![parent.clone(), child.clone()], true))
-            .rows;
+    let rows = block_on_test(hub.submit_package_rpc_eval_async(
+        vec![parent.clone(), child.clone()],
+        true,
+        0,
+        std::collections::HashSet::new(),
+    ))
+    .rows;
     assert!(
         rows.iter().all(|r| r.result.is_ok()),
         "dynamic-floor parent + paying child must admit, got {rows:?}"
@@ -9576,7 +9883,12 @@ fn announce_fires_after_inner_unlock_and_inv_enqueue() {
         assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
         rt.block_on(async {
             let res = mp
-                .submit_package_rpc_eval_async(vec![pkg_parent.clone(), pkg_child.clone()], true)
+                .submit_package_rpc_eval_async(
+                    vec![pkg_parent.clone(), pkg_child.clone()],
+                    true,
+                    0,
+                    std::collections::HashSet::new(),
+                )
                 .await;
             assert!(res.rows.iter().all(|r| r.result.is_ok()));
         });
@@ -12477,7 +12789,12 @@ fn submitpackage_trimmed_pass1_replacement_unindexes_all_side_tables() {
     }
     let rep = spend_true(cbs[0], 2_000, spk);
     let rep_id = rep.compute_txid();
-    let _ = block_on(hub.submit_package_rpc_eval_async(vec![rep], true));
+    let _ = block_on(hub.submit_package_rpc_eval_async(
+        vec![rep],
+        true,
+        0,
+        std::collections::HashSet::new(),
+    ));
     assert!(hub.contains(&high_id));
     assert!(!hub.contains(&rep_id));
     assert!(!hub.contains(&old_id));
@@ -12621,7 +12938,13 @@ fn submitpackage_pass2_trim_rollback_re_trims_to_budget() {
     let c2 = spend_vout(OutPoint::new(p2_id, 0), p2.output[0].value.to_sat() - 4_000);
     let c2_id = c2.compute_txid();
 
-    let rows = block_on(hub.submit_package_rpc_eval_async(vec![p1, p2, c2], true)).rows;
+    let rows = block_on(hub.submit_package_rpc_eval_async(
+        vec![p1, p2, c2],
+        true,
+        0,
+        std::collections::HashSet::new(),
+    ))
+    .rows;
     assert!(
         matches!(&rows[1].result, Err(AcceptError::Policy("mempool full"))),
         "expected trim rollback mempool full, got {:?}",
@@ -13192,8 +13515,12 @@ fn package_eval_enforces_dynamic_mempool_min_fee() {
         atomic.is_err(),
         "accept_package_async must reject package below dynamic floor, got {atomic:?}"
     );
-    let rpc =
-        block_on_test(hub.submit_package_rpc_eval_async(vec![parent.clone(), child.clone()], true));
+    let rpc = block_on_test(hub.submit_package_rpc_eval_async(
+        vec![parent.clone(), child.clone()],
+        true,
+        0,
+        std::collections::HashSet::new(),
+    ));
     assert!(
         rpc.rows.iter().all(|r| r.result.is_err()),
         "submit_package_rpc_eval_async must reject package below dynamic floor, got {:?}",

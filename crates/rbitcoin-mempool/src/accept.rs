@@ -836,6 +836,8 @@ pub struct PreparedAdmit {
     pub adj_weight: u64,
     /// Full BIP16 + BIP141 sigop cost (Core ATMP `GetTransactionSigOpCost`).
     pub sigop_cost: u64,
+    /// Optional per-member package max feerate (sat/kvB) checked in `plan_after_script`.
+    max_feerate: Option<u64>,
     pub prevouts: Vec<TxOut>,
     pub chain_coins: Vec<Option<Coin>>,
     pub utxo_us: u64,
@@ -2028,6 +2030,7 @@ impl ActiveMempool {
             incoming_delta,
             &std::collections::HashMap::new(),
             Some(package),
+            None,
         )
     }
 
@@ -2042,7 +2045,16 @@ impl ActiveMempool {
         incoming_delta: IncomingDelta,
         deltas: &std::collections::HashMap<Txid, i64>,
     ) -> Result<PreparedAdmit, AcceptError> {
-        self.prepare_admit_with_deltas_scoped(tx, utxos, tip, opts, incoming_delta, deltas, None)
+        self.prepare_admit_with_deltas_scoped(
+            tx,
+            utxos,
+            tip,
+            opts,
+            incoming_delta,
+            deltas,
+            None,
+            None,
+        )
     }
 
     #[doc(hidden)]
@@ -2056,6 +2068,86 @@ impl ActiveMempool {
         incoming_delta: IncomingDelta,
         deltas: &std::collections::HashMap<Txid, i64>,
         package: Option<Arc<PackageMembers>>,
+        max_feerate: Option<u64>,
+    ) -> Result<PreparedAdmit, AcceptError> {
+        let mut prep = self.prepare_admit_prechecks(
+            tx,
+            utxos,
+            tip,
+            opts,
+            incoming_delta,
+            deltas,
+            package,
+            max_feerate,
+        )?;
+        // Core checks the cluster limits in PreChecks and runs
+        // `ReplacementChecks` right after it, both before scripts. A
+        // replacement that underpays, or a tx that would overfill its
+        // cluster, costs no script verification. The commit runs the same
+        // plan again under the write lock.
+        prep.staged_replaced = self.plan_after_script(tx, &prep, deltas)?.0;
+        Ok(prep)
+    }
+
+    /// Package-evaluation pre-check pass over `txs`: runs [`Self::prepare_admit_prechecks`]
+    /// with `min_relay: Some(0)` and checks `max_feerate` for every member before
+    /// aggregate relay-floor evaluation, package TRUC/ephemeral checks, or scripts.
+    /// Stops at the first pre-check failure, matching Core `AcceptMultipleTransactionsInternal`.
+    #[doc(hidden)]
+    pub fn check_package_max_feerate(
+        &self,
+        txs: &[Transaction],
+        utxos: &impl UtxoProvider,
+        tip: ChainTipCtx,
+        deltas: &std::collections::HashMap<Txid, i64>,
+        tested_init: Option<&TestedMembers>,
+        max_feerate: u64,
+    ) -> Result<(), (Txid, AcceptError)> {
+        if max_feerate == 0 {
+            return Ok(());
+        }
+        let mut tested = Arc::new(tested_init.cloned().unwrap_or_default());
+        for tx in txs {
+            let Ok(prep) = self.prepare_admit_prechecks(
+                tx,
+                utxos,
+                tip,
+                PrepareOpts {
+                    fee_delta: 0,
+                    report_orphans: false,
+                    min_relay: Some(0),
+                    waive: false,
+                    sibling_eviction: SiblingEviction::Off,
+                    tested: Some(Arc::clone(&tested)),
+                    replacement: Replacement::ByPackage,
+                },
+                IncomingDelta::FromSnapshot,
+                deltas,
+                None,
+                None,
+            ) else {
+                break;
+            };
+            let admit_fee = policy::modified_fee_sat(prep.fee_sat, prep.fee_delta);
+            if let Err(e) = Self::check_max_feerate(Some(max_feerate), admit_fee, prep.adj_weight) {
+                return Err((prep.txid, e));
+            }
+            Arc::make_mut(&mut tested).push(Arc::new(tx.clone()));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)] // internal pre-check pass shared by prepare and package maxfeerate
+    fn prepare_admit_prechecks(
+        &self,
+        tx: &Transaction,
+        utxos: &impl UtxoProvider,
+        tip: ChainTipCtx,
+        opts: PrepareOpts,
+        incoming_delta: IncomingDelta,
+        deltas: &std::collections::HashMap<Txid, i64>,
+        package: Option<Arc<PackageMembers>>,
+        max_feerate: Option<u64>,
     ) -> Result<PreparedAdmit, AcceptError> {
         let PrepareOpts {
             fee_delta: _,
@@ -2161,7 +2253,7 @@ impl ActiveMempool {
             .as_ref()
             .map(AcceptError::mempool_reject_reason);
 
-        let mut prep = PreparedAdmit {
+        let prep = PreparedAdmit {
             txid,
             wtxid,
             fee_sat,
@@ -2170,6 +2262,7 @@ impl ActiveMempool {
             weight,
             adj_weight: adj,
             sigop_cost,
+            max_feerate,
             prevouts,
             chain_coins,
             utxo_us,
@@ -2188,12 +2281,6 @@ impl ActiveMempool {
             entry_height: tip.height,
             rules,
         };
-        // Core checks the cluster limits in PreChecks and runs
-        // `ReplacementChecks` right after it, both before scripts. A
-        // replacement that underpays, or a tx that would overfill its
-        // cluster, costs no script verification. The commit runs the same
-        // plan again under the write lock.
-        prep.staged_replaced = self.plan_after_script(tx, &prep, deltas)?.0;
         Ok(prep)
     }
 
@@ -2332,8 +2419,17 @@ impl ActiveMempool {
     /// Claim orphans waiting on `parent` for in-place promotion (hub promote
     /// outside the write lock).
     pub fn claim_orphan_children(&mut self, parent: Txid) -> Vec<OrphanSnapshot> {
+        self.claim_orphan_children_except(parent, &HashSet::new())
+    }
+
+    /// Like [`Self::claim_orphan_children`], leaving wtxids in `skip` parked.
+    pub fn claim_orphan_children_except(
+        &mut self,
+        parent: Txid,
+        skip: &HashSet<Wtxid>,
+    ) -> Vec<OrphanSnapshot> {
         self.orphanage
-            .claim_children_of(&parent, |t| self.graph.contains(t))
+            .claim_children_of_except(&parent, |t| self.graph.contains(t), skip)
     }
 
     /// Settle an in-place promotion claim against the live graph.
@@ -3068,8 +3164,24 @@ impl ActiveMempool {
                 deltas,
             )?;
         }
+        // Core checks `m_client_maxfeerate` after replacement checks and before scripts.
+        Self::check_max_feerate(prep.max_feerate, admit_fee, weight)?;
 
         Ok((conflict_set, fee_sat, admit_fee, weight))
+    }
+
+    fn check_max_feerate(
+        max_feerate: Option<u64>,
+        admit_fee: u64,
+        adj_weight: u64,
+    ) -> Result<(), AcceptError> {
+        let Some(max) = max_feerate.filter(|&m| m != 0) else {
+            return Ok(());
+        };
+        if policy::feerate_exceeds_max(admit_fee, adj_weight, max) {
+            return Err(AcceptError::Policy("max feerate exceeded"));
+        }
+        Ok(())
     }
 
     /// Whether the replacement `own` (modified fee, adjusted weight) pays for
