@@ -23,6 +23,8 @@ pub const OP_1NEGATE: u8 = 0x4f;
 pub const OP_RESERVED: u8 = 0x50;
 /// `OP_1` / `OP_TRUE`.
 pub const OP_TRUE: u8 = 0x51;
+/// `OP_2`.
+pub const OP_PUSHNUM_2: u8 = 0x52;
 /// `OP_16`.
 pub const OP_PUSHNUM_16: u8 = 0x60;
 pub const OP_RETURN: u8 = 0x6a;

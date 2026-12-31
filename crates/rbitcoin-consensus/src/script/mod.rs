@@ -666,12 +666,24 @@ pub mod crypto {
     }
 
     /// Core `PrecomputedTransactionData` spent-output half: BIP341
-    /// `sha_amounts` and `sha_scriptpubkeys`. One per tx, filled by the first
-    /// taproot signature check that commits to the spent outputs.
+    /// `sha_amounts` and `sha_scriptpubkeys`, plus `bip-wayscript`
+    /// `sha_annexes`. One per tx, filled lazily by the first signature check
+    /// that commits to them.
     ///
     /// Hashes borrowed script bytes from the job. Does not build `TxOut`.
     #[derive(Default)]
-    pub struct TapSpentHashes(std::cell::OnceCell<[[u8; 32]; 2]>);
+    pub struct TapSpentHashes {
+        spent: std::cell::OnceCell<[[u8; 32]; 2]>,
+        sha_annexes: std::cell::OnceCell<[u8; 32]>,
+    }
+
+    /// True when `spk` is a P2MR output (`OP_2 <32-byte program>`).
+    #[doc(hidden)]
+    pub fn is_p2mr_spk(spk: &[u8]) -> bool {
+        spk.len() == 34
+            && spk[0] == rbitcoin_primitives::OP_PUSHNUM_2
+            && spk[1] == rbitcoin_primitives::OP_PUSHBYTES_32
+    }
 
     impl TapSpentHashes {
         #[doc(hidden)]
@@ -679,7 +691,7 @@ pub mod crypto {
             &self,
             job: &crate::block::ScriptCheckJob,
         ) -> Result<[[u8; 32]; 2], ConsensusError> {
-            if let Some(hashes) = self.0.get() {
+            if let Some(hashes) = self.spent.get() {
                 return Ok(*hashes);
             }
             let mut failed: Option<ConsensusError> = None;
@@ -701,8 +713,56 @@ pub mod crypto {
                 spent.sha_amounts.expect("finish_spent set amounts"),
                 spent.sha_scriptpubkeys.expect("finish_spent set scripts"),
             ];
-            Ok(*self.0.get_or_init(|| hashes))
+            Ok(*self.spent.get_or_init(|| hashes))
         }
+
+        /// `bip-wayscript` `sha_annexes`: SHA256 over every input's annex
+        /// (`compact_size(len) || annex` for P2MR inputs with an annex, `0x00`
+        /// otherwise). Cached once per transaction.
+        #[doc(hidden)]
+        pub fn sha_annexes(
+            &self,
+            job: &crate::block::ScriptCheckJob,
+        ) -> Result<[u8; 32], ConsensusError> {
+            if let Some(hash) = self.sha_annexes.get() {
+                return Ok(*hash);
+            }
+            use bitcoin::consensus::encode::VarInt;
+            let mut eng = Sha256Engine::new();
+            for i in job.inputs() {
+                let (_, spk) = job.prevout_parts(i)?;
+                if is_p2mr_spk(spk) {
+                    if let Some(annex) = super::p2tr::bip341_annex(&job.tx.input[i.get()].witness) {
+                        enc(&mut eng, &VarInt(annex.len() as u64));
+                        eng.input(annex);
+                        continue;
+                    }
+                }
+                eng.input(&[0u8]);
+            }
+            let hash = eng.finish();
+            Ok(*self.sha_annexes.get_or_init(|| hash))
+        }
+    }
+
+    /// `bip-wayscript` `leaf_path_hash`: `hash_TapLeafPath(tapleaf_hash || merkle_path)`.
+    #[doc(hidden)]
+    pub fn leaf_path_hash(tapleaf_hash: bitcoin::TapLeafHash, merkle_path: &[u8]) -> [u8; 32] {
+        static TAP_LEAF_PATH: OnceLock<Sha256Engine> = OnceLock::new();
+        let mut eng = tagged_engine(&TAP_LEAF_PATH, b"TapLeafPath");
+        eng.input(tapleaf_hash.as_byte_array());
+        eng.input(merkle_path);
+        eng.finish()
+    }
+
+    /// `bip-wayscript` sequential hybrid combiner: `hash_TapCombine(msg || sig)`.
+    #[doc(hidden)]
+    pub fn tap_combine(msg: &[u8; 32], sig: &[u8]) -> [u8; 32] {
+        static TAP_COMBINE: OnceLock<Sha256Engine> = OnceLock::new();
+        let mut eng = tagged_engine(&TAP_COMBINE, b"TapCombine");
+        eng.input(msg);
+        eng.input(sig);
+        eng.finish()
     }
 
     /// SHA256 of `compact_size(annex) || annex` (BIP341, annex includes `0x50`).
@@ -793,21 +853,95 @@ pub mod crypto {
         Ok(eng.finish())
     }
 
-    /// Core `ScriptExecutionData` for one tapscript spend: the BIP341/342
+    /// `bip-wayscript` epoch-`0x01` signature message hash.
+    #[allow(clippy::too_many_arguments)] // matches tap_signature_hash shape without allocating a wrapper
+    pub fn wayscript_signature_hash(
+        job: &crate::block::ScriptCheckJob,
+        input_index: crate::block::InputIndex,
+        hash_type: bitcoin::sighash::TapSighashType,
+        spent: &TapSpentHashes,
+        annex_hash: Option<[u8; 32]>,
+        leaf_path_hash: [u8; 32],
+        pubkey: &[u8],
+        codeseparator_pos: u32,
+        single_output_hash: &std::cell::OnceCell<Option<[u8; 32]>>,
+        spent_value: u64,
+        spent_script: &[u8],
+    ) -> Result<[u8; 32], ConsensusError> {
+        const SIGHASH_ALL: u8 = 0x01;
+        const SIGHASH_SINGLE: u8 = 0x03;
+        const SIGHASH_ANYONECANPAY: u8 = 0x80;
+
+        let hash_type = hash_type as u8;
+        let output_type = hash_type & 0x03;
+        let anyone_can_pay = hash_type & SIGHASH_ANYONECANPAY != 0;
+        if hash_type == 0 || !matches!(output_type, 1..=3) {
+            return Err(ConsensusError::Script("WAYSCRIPT_SIG_HASHTYPE".into()));
+        }
+        let tx = &*job.tx;
+        let txin = &tx.input[input_index.get()];
+        let pre = job.pre()?;
+
+        static TAP_SIGHASH: OnceLock<Sha256Engine> = OnceLock::new();
+        let mut eng = tagged_engine(&TAP_SIGHASH, b"TapSighash");
+        eng.input(&[0x01, hash_type]);
+        enc(&mut eng, &tx.version);
+        enc(&mut eng, &tx.lock_time);
+        if !anyone_can_pay {
+            let [sha_amounts, sha_scriptpubkeys] = spent.get(job)?;
+            let sha_annexes = spent.sha_annexes(job)?;
+            eng.input(&pre.sha_prevouts);
+            eng.input(&sha_amounts);
+            eng.input(&sha_scriptpubkeys);
+            eng.input(&pre.sha_sequences);
+            eng.input(&sha_annexes);
+        }
+        if output_type == SIGHASH_ALL {
+            eng.input(&pre.sha_outputs);
+        }
+        eng.input(&[2 + u8::from(annex_hash.is_some())]);
+        if anyone_can_pay {
+            enc(&mut eng, &txin.previous_output);
+            enc(&mut eng, &spent_value);
+            enc(&mut eng, bitcoin::Script::from_bytes(spent_script));
+            enc(&mut eng, &txin.sequence);
+            if let Some(annex_hash) = &annex_hash {
+                eng.input(annex_hash);
+            }
+        } else {
+            eng.input(&(input_index.get() as u32).to_le_bytes());
+        }
+        if output_type == SIGHASH_SINGLE {
+            let output_hash = single_output_hash.get_or_init(|| {
+                tx.output.get(input_index.get()).map(|out| {
+                    let mut out_eng = Sha256Engine::new();
+                    enc(&mut out_eng, out);
+                    out_eng.finish()
+                })
+            });
+            let output_hash = output_hash
+                .ok_or_else(|| ConsensusError::Script("WAYSCRIPT_SIG_HASHTYPE".into()))?;
+            eng.input(&output_hash);
+        }
+        eng.input(&leaf_path_hash);
+        eng.input(pubkey);
+        eng.input(&codeseparator_pos.to_le_bytes());
+        Ok(eng.finish())
+    }
+
+    /// Core `ScriptExecutionData` for one tapscript or Wayscript spend: the
     /// sighash inputs that do not change between its signature opcodes.
     ///
-    /// CPU trade: the tapleaf and annex hashes come in once per script-path
-    /// input, the SIGHASH_SINGLE output hash is filled on first use, and the
-    /// spent-output hashes once per tx through [`TapSpentHashes`]. Each
-    /// signature opcode then hashes a fixed-size message. Rehashing per
-    /// opcode is quadratic, because the validation weight budget grows with
-    /// the same witness bytes; rehashing the spent outputs per input is
-    /// quadratic in the input count.
+    /// CPU trade: the tapleaf/path and annex hashes come in once per
+    /// script-path input, the SIGHASH_SINGLE output hash is filled on first
+    /// use, and the spent-output/annex hashes once per tx through
+    /// [`TapSpentHashes`].
     pub struct TapscriptExecData<'a> {
         job: &'a crate::block::ScriptCheckJob,
         input_index: crate::block::InputIndex,
         spent: &'a TapSpentHashes,
         tapleaf_hash: bitcoin::TapLeafHash,
+        leaf_path_hash: Option<[u8; 32]>,
         spent_value: u64,
         spent_script: &'a [u8],
         annex_hash: Option<[u8; 32]>,
@@ -832,6 +966,7 @@ pub mod crypto {
                 input_index,
                 spent,
                 tapleaf_hash,
+                leaf_path_hash: None,
                 spent_value,
                 spent_script,
                 annex_hash: annex.map(annex_hash),
@@ -839,10 +974,33 @@ pub mod crypto {
             }
         }
 
+        /// Construct execution data for a Wayscript (`0xc2`) P2MR spend.
+        #[allow(clippy::too_many_arguments)] // matches `new` plus `leaf_path_hash`
+        pub fn new_wayscript(
+            job: &'a crate::block::ScriptCheckJob,
+            input_index: crate::block::InputIndex,
+            spent: &'a TapSpentHashes,
+            tapleaf_hash: bitcoin::TapLeafHash,
+            leaf_path_hash: [u8; 32],
+            spent_value: u64,
+            spent_script: &'a [u8],
+            annex: Option<&[u8]>,
+        ) -> Self {
+            let mut exec = Self::new(
+                job,
+                input_index,
+                spent,
+                tapleaf_hash,
+                spent_value,
+                spent_script,
+                annex,
+            );
+            exec.leaf_path_hash = Some(leaf_path_hash);
+            exec
+        }
+
         /// BIP341 signature message hash with BIP342 extension (Core
-        /// `SignatureHashSchnorr`, `SigVersion::TAPSCRIPT`): key version 0 for
-        /// BIP340 keys, 3 for SHRINCS keys and 4 for P-521 keys
-        /// (bip-tapscript-c2).
+        /// `SignatureHashSchnorr`, `SigVersion::TAPSCRIPT`).
         pub fn signature_hash(
             &self,
             hash_type: bitcoin::sighash::TapSighashType,
@@ -856,6 +1014,31 @@ pub mod crypto {
                 self.spent,
                 self.annex_hash,
                 Some((self.tapleaf_hash, codeseparator_pos, key_version)),
+                &self.single_output_hash,
+                self.spent_value,
+                self.spent_script,
+            )
+        }
+
+        /// `bip-wayscript` epoch-`0x01` signature message hash.
+        pub fn wayscript_signature_hash(
+            &self,
+            hash_type: bitcoin::sighash::TapSighashType,
+            codeseparator_pos: u32,
+            pubkey: &[u8],
+        ) -> Result<[u8; 32], ConsensusError> {
+            let leaf_path_hash = self.leaf_path_hash.ok_or_else(|| {
+                ConsensusError::Script("invariant: wayscript spend without leaf path hash".into())
+            })?;
+            wayscript_signature_hash(
+                self.job,
+                self.input_index,
+                hash_type,
+                self.spent,
+                self.annex_hash,
+                leaf_path_hash,
+                pubkey,
+                codeseparator_pos,
                 &self.single_output_hash,
                 self.spent_value,
                 self.spent_script,

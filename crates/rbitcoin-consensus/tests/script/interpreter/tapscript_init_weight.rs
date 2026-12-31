@@ -37,13 +37,16 @@ fn witnesses() -> Vec<Witness> {
 }
 
 #[test]
-fn tapscript_init_weight_is_offset_plus_serialized_witness_len() {
+fn tapscript_init_weight_follows_sig_version() {
     for w in witnesses() {
-        let want = TAPSCRIPT_VALIDATION_WEIGHT_OFFSET + serialized_len(&w);
+        let len = serialized_len(&w);
         let tx = tx_with_witness(w);
-        for sv in [SigVersion::TapScript, SigVersion::TapScriptC2] {
-            assert_eq!(tapscript_init_weight(&tx, 0, sv), want, "{sv:?}");
-        }
+        assert_eq!(
+            tapscript_init_weight(&tx, 0, SigVersion::TapScript),
+            TAPSCRIPT_VALIDATION_WEIGHT_OFFSET + len
+        );
+        // Wayscript omits BIP342's +50 offset.
+        assert_eq!(tapscript_init_weight(&tx, 0, SigVersion::Wayscript), len);
     }
 }
 
@@ -62,4 +65,5 @@ fn tapscript_init_weight_missing_input_is_offset_only() {
         tapscript_init_weight(&tx, 1, SigVersion::TapScript),
         TAPSCRIPT_VALIDATION_WEIGHT_OFFSET
     );
+    assert_eq!(tapscript_init_weight(&tx, 1, SigVersion::Wayscript), 0);
 }

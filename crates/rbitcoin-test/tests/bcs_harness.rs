@@ -1,94 +1,92 @@
-//! `bcs-harness` takes the draft deployments' flag names (P2MR,
-//! TAPSCRIPT_C2) and gives Core's verdict on every shared vector of the
-//! reference branch of Core (`rbitcoin-consensus` fixture
-//! `pq_script_assets.json`), so a differential run can cover the drafts.
+//! `bcs-harness` takes the draft deployments' flag names (`P2MR`,
+//! `TAPSCRIPT_C2`, renamed to `WAYSTONE` in the next PR) and verifies
+//! Waystone spends through the harness binary.
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
-use bitcoin::consensus::{deserialize, serialize};
-use bitcoin::hex::{DisplayHex, FromHex};
-use bitcoin::{ScriptBuf, Transaction, TxOut, Witness};
+use bitcoin::absolute::LockTime;
+use bitcoin::consensus::serialize;
+use bitcoin::hashes::Hash;
+use bitcoin::hex::DisplayHex;
+use bitcoin::transaction::Version;
+use bitcoin::{Amount, OutPoint, Script, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+use rbitcoin_consensus::script::p2mr::WAYSCRIPT_LEAF;
+use rbitcoin_consensus::script::p2tr::{tapleaf_hash, TAPSCRIPT_LEAF};
 use serde_json::{json, Value};
 
-fn hex(s: &Value) -> Vec<u8> {
-    Vec::<u8>::from_hex(s.as_str().expect("hex string")).expect("fixture hex")
+fn p2mr_req(id: usize, leaf: u8, script: &[u8], init: &[Vec<u8>], flags: &[&str]) -> Value {
+    let lh = tapleaf_hash(leaf, Script::from_bytes(script));
+    let mut spk = vec![0x52, 0x20];
+    spk.extend_from_slice(lh.as_byte_array());
+    let mut items = init.to_vec();
+    items.push(script.to_vec());
+    items.push(vec![leaf]);
+    let tx = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::from_slice(&items),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(1000),
+            script_pubkey: ScriptBuf::from(vec![0x51]),
+        }],
+    };
+    json!({
+        "id": id,
+        "op": "script_verify",
+        "tx": serialize(&tx).to_lower_hex_string(),
+        "index": 0,
+        "spent_outputs": [{"amount": 2000, "script_pubkey": spk.to_lower_hex_string()}],
+        "flags": flags,
+    })
 }
 
 #[test]
-fn bcs_harness_verifies_the_draft_vectors_under_their_flag_names() {
-    let text = include_str!(
-        "../../rbitcoin-consensus/tests/fixtures/pq_script_assets/pq_script_assets.json"
-    );
-    let entries: Vec<Value> = serde_json::from_str(text).expect("fixture json");
-    let mut requests = Vec::new();
-    let mut want = Vec::new();
-    for entry in &entries {
-        let comment = entry["comment"].as_str().expect("comment");
-        // Skip only the obsolete 132-byte-sig Hashstone P-521 rows (131/132/133B
-        // witness items); non-signature P-521 rows still run.
-        let lower = comment.to_ascii_lowercase();
-        let is_obsolete_p521 = (lower.contains("p521") || lower.contains("p-521"))
-            && ["success", "failure"].iter().any(|k| {
-                entry.get(k).is_some_and(|s| {
-                    s["witness"].as_array().is_some_and(|ws| {
-                        ws.iter().any(|w| {
-                            let n = w.as_str().expect("witness hex").len() / 2;
-                            (131..=133).contains(&n)
-                        })
-                    })
-                })
-            });
-        if is_obsolete_p521 {
-            continue;
-        }
-        let flags: Vec<&str> = entry["flags"].as_str().expect("flags").split(',').collect();
-        let base: Transaction = deserialize(&hex(&entry["tx"])).expect("fixture tx");
-        let spent: Vec<Value> = entry["prevouts"]
-            .as_array()
-            .expect("prevouts")
-            .iter()
-            .map(|p| {
-                let out: TxOut = deserialize(&hex(p)).expect("fixture prevout");
-                json!({"amount": out.value.to_sat(), "script_pubkey": out.script_pubkey.as_bytes().to_lower_hex_string()})
-            })
-            .collect();
-        let index = entry["index"].as_u64().expect("index") as usize;
-        for (key, valid) in [("success", true), ("failure", false)] {
-            let Some(spend) = entry.get(key) else {
-                continue;
-            };
-            let mut tx = base.clone();
-            tx.input[index].script_sig = ScriptBuf::from(hex(&spend["scriptSig"]));
-            tx.input[index].witness = Witness::from_slice(
-                &spend["witness"]
-                    .as_array()
-                    .expect("witness")
-                    .iter()
-                    .map(hex)
-                    .collect::<Vec<_>>(),
-            );
-            requests.push(json!({
-                "id": requests.len(),
-                "op": "script_verify",
-                "tx": serialize(&tx).to_lower_hex_string(),
-                "index": index,
-                "spent_outputs": spent,
-                "flags": flags,
-            }));
-            want.push((
-                entry["comment"].as_str().expect("comment").to_owned(),
-                valid,
-            ));
-        }
-    }
-    for tier in ["p2mr/", "c2/", "p521/"] {
-        assert!(
-            want.iter().any(|(c, _)| c.starts_with(tier)),
-            "{tier} entries ran"
-        );
-    }
-    assert!(want.iter().any(|(_, valid)| !valid), "invalid spends ran");
+fn bcs_harness_verifies_waystone_spends_under_draft_flag_names() {
+    let base = ["P2SH", "WITNESS", "TAPROOT", "P2MR", "TAPSCRIPT_C2"];
+    let cases = [
+        // Undefined P2MR leaf 0xc0 succeeds even with OP_0.
+        (
+            "p2mr/0xc0-undefined",
+            p2mr_req(0, TAPSCRIPT_LEAF, &[0x00], &[], &base),
+            true,
+        ),
+        // Undefined odd P2MR leaf 0xc3 succeeds even with OP_0.
+        (
+            "p2mr/0xc3-undefined",
+            p2mr_req(1, 0xc3, &[0x00], &[], &base),
+            true,
+        ),
+        // Wayscript 0xc2 executes OP_0 and fails.
+        (
+            "wayscript/op-0-fails",
+            p2mr_req(2, WAYSCRIPT_LEAF, &[0x00], &[], &base),
+            false,
+        ),
+        // Unknown key type 0x04 passes with any non-empty sig.
+        (
+            "wayscript/unknown-key",
+            p2mr_req(
+                3,
+                WAYSCRIPT_LEAF,
+                &[0x02, 0x04, 0xaa, 0xac],
+                &[vec![0x01]],
+                &base,
+            ),
+            true,
+        ),
+        // Reading a 521-byte element with OP_DUP fails in Wayscript.
+        (
+            "wayscript/large-dup-fails",
+            p2mr_req(4, WAYSCRIPT_LEAF, &[0x76], &[vec![0x01; 521]], &base),
+            false,
+        ),
+    ];
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_bcs-harness"))
         .stdin(Stdio::piped())
@@ -96,6 +94,7 @@ fn bcs_harness_verifies_the_draft_vectors_under_their_flag_names() {
         .spawn()
         .expect("spawn bcs-harness");
     let mut stdin = child.stdin.take().expect("stdin");
+    let requests: Vec<Value> = cases.iter().map(|(_, req, _)| req.clone()).collect();
     let writer = std::thread::spawn(move || {
         for r in requests {
             writeln!(stdin, "{r}").expect("write request");
@@ -103,7 +102,7 @@ fn bcs_harness_verifies_the_draft_vectors_under_their_flag_names() {
     });
     let lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
     let mut answered = 0;
-    for (line, (comment, valid)) in lines.zip(&want) {
+    for (line, (comment, _, valid)) in lines.zip(&cases) {
         let resp: Value = serde_json::from_str(&line.expect("read")).expect("response json");
         assert_eq!(resp["ok"], true, "{comment}: {resp}");
         assert_eq!(resp["valid"], *valid, "{comment}: {resp}");
@@ -111,5 +110,5 @@ fn bcs_harness_verifies_the_draft_vectors_under_their_flag_names() {
     }
     writer.join().expect("writer");
     assert!(child.wait().expect("bcs-harness exit").success());
-    assert_eq!(answered, want.len());
+    assert_eq!(answered, cases.len());
 }

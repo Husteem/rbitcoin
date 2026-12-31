@@ -40,7 +40,7 @@ mod p2pkh;
 mod p2tr;
 mod p2wpkh;
 mod p2wsh;
-mod pq_script_assets;
 mod tests_flag_parity;
 mod tests_verify;
 mod verify_routing_tests;
+mod waystone;
