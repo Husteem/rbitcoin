@@ -6563,7 +6563,10 @@ fn prune_life_getblock(ctx: &RpcContext) {
     ctx.query.set_pruneheight(Some(Height(0))).unwrap();
     let info = rpc_ok0(ctx, "getblockchaininfo");
     assert_eq!(info["pruned"], true);
-    assert_eq!(info["pruneheight"], 0);
+    assert_eq!(info["pruneheight"], 1);
+    let first_kept = rpc_ok(ctx, "getblockhash", vec![info["pruneheight"].clone()]);
+    let raw = rpc_ok(ctx, "getblock", vec![first_kept, json!(0)]);
+    assert!(raw.as_str().is_some_and(|hex| !hex.is_empty()), "{raw}");
     assert_eq!(
         info["seqsigwit_keep_heights"],
         Query::SEQSIGWIT_KEEP_HEIGHTS
