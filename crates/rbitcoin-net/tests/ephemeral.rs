@@ -680,11 +680,11 @@ async fn ephemeral_broadcast() {
         .txdata[0]
         .compute_txid();
     let mut fan = spend(OutPoint { txid: cb2, vout: 0 }, 90_000_000);
-    fan.output = vec![fan.output[0].clone(); BURST as usize + 15];
+    fan.output = vec![fan.output[0].clone(); BURST as usize + 19];
     let fan_id = fan.compute_txid();
     hub.mine(1, rbitcoin_consensus::testutil::op_true_script(), vec![fan])
         .expect("fan-out block");
-    let locals: Vec<Transaction> = (0..BURST + 15)
+    let locals: Vec<Transaction> = (0..BURST + 19)
         .map(|vout| spend(OutPoint { txid: fan_id, vout }, 89_990_000))
         .collect();
     let submit = async |tx: &Transaction| {
@@ -1094,6 +1094,90 @@ async fn ephemeral_broadcast() {
     stop_task(sender).await;
     stop_task(recipient).await;
 
+    // The network goes off while the loop is idle. Both txs submitted then
+    // go out in submit order as soon as it is on again.
+    let (socks, proxy) = rbitcoin_net::testutil::bind_loopback().await;
+    let mut am = AddrMan::new();
+    am.add(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1), 18444)));
+    let (busy_tx, _busy_rx) = tokio::sync::oneshot::channel();
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+    gate_tx.send(()).unwrap();
+    let (got_tx, mut got_rx) = mpsc::unbounded_channel();
+    let recipient = tokio::spawn(gated_recipient(socks, busy_tx, gate_rx, got_tx));
+    let peers = rbitcoin_net::PeerHub::new();
+    let sender = spawn_isolated_broadcast_loop(
+        mp.clone(),
+        Dialer::socks(proxy, true).into(),
+        Arc::clone(&peers),
+        Arc::new(Mutex::new(am)),
+        Magic::REGTEST,
+        ISOLATED_RESEND_SWEEP,
+        ISOLATED_TURN,
+    );
+    // Long enough for the loop to park. The later one lets it take a tx.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    peers.set_network_active(false);
+    let [first, second] = [15, 16].map(|i| &locals[BURST as usize + i]);
+    submit(first).await;
+    submit(second).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(got_rx.try_recv().is_err(), "a tx was sent while off");
+    peers.set_network_active(true);
+    let sent = [next_sent(&mut got_rx).await, next_sent(&mut got_rx).await];
+    assert_eq!(sent, [first, second].map(|tx| tx.compute_txid()));
+    stop_task(sender).await;
+    stop_task(recipient).await;
+
+    // The network goes off under a send that is past its turn, and its peer
+    // hangs up. On again, that tx has a full turn before the next one starts.
+    let (socks, proxy) = rbitcoin_net::testutil::bind_loopback().await;
+    let mut am = AddrMan::new();
+    am.add(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1), 18444)));
+    am.add(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 2), 18444)));
+    let (busy_tx, busy_rx) = tokio::sync::oneshot::channel();
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+    let (slow_tx, slow_rx) = tokio::sync::oneshot::channel();
+    let (got_tx, mut got_rx) = mpsc::unbounded_channel();
+    let recipient = tokio::spawn(async move {
+        slow_tx.send(socks.accept().await.unwrap()).unwrap();
+        gated_recipient(socks, busy_tx, gate_rx, got_tx).await;
+    });
+    let peers = rbitcoin_net::PeerHub::new();
+    let turn = Duration::from_secs(1);
+    let sender = spawn_isolated_broadcast_loop(
+        mp.clone(),
+        Dialer::socks(proxy, true).into(),
+        Arc::clone(&peers),
+        Arc::new(Mutex::new(am)),
+        Magic::REGTEST,
+        ISOLATED_RESEND_SWEEP,
+        turn,
+    );
+    let [first, second] = [17, 18].map(|i| &locals[BURST as usize + i]);
+    submit(first).await;
+    let slow = slow_rx.await.unwrap();
+    tokio::time::sleep(turn + Duration::from_millis(100)).await;
+    peers.set_network_active(false);
+    drop(slow);
+    submit(second).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    peers.set_network_active(true);
+    tokio::time::timeout(Duration::from_secs(30), busy_rx)
+        .await
+        .expect("the first tx goes out again")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        mp.isolated_turn(&second.compute_txid()).is_none(),
+        "the next tx started in the turn of the first"
+    );
+    gate_tx.send(()).unwrap();
+    for tx in [first, first, second, second] {
+        assert_eq!(next_sent(&mut got_rx).await, tx.compute_txid());
+    }
+    stop_task(sender).await;
+    stop_task(recipient).await;
+
     let (socks, proxy) = rbitcoin_net::testutil::bind_loopback().await;
     let mut am = AddrMan::new();
     am.add(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1), 18444)));
@@ -1196,30 +1280,70 @@ async fn ephemeral_broadcast_known_tx_one_shot() {
     splice.abort();
 }
 
-/// While the network is off an isolated broadcast dials no one: the send
-/// ends, and the resend sweep queues it again once the network is back.
+/// While the network is off an isolated broadcast dials no one and says so,
+/// also with no peer to dial, or when its dial failed meanwhile. Off after one
+/// peer took the tx, it stops there and counts as sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn isolated_broadcast_waits_while_network_off() {
-    let (socks_l, proxy) = rbitcoin_net::testutil::bind_loopback().await;
-    let peer = std::net::SocketAddr::from(([1, 2, 3, 4], 8333));
-    let mut am = AddrMan::new();
-    am.add(peer);
+async fn isolated_broadcast_stops_when_network_goes_off() {
+    let (socks, proxy) = rbitcoin_net::testutil::bind_loopback().await;
     let peers = rbitcoin_net::PeerHub::new();
-    peers.set_network_active(false);
     let tx = dummy_tx();
-    let out = isolated_broadcast_known_tx(
-        &Dialer::socks(proxy, true).into(),
-        &peers,
-        &Mutex::new(am),
-        Magic::REGTEST,
-        tx.compute_txid(),
-        tx,
-        || true,
-    )
-    .await;
-    assert!(matches!(out, IsolatedBroadcast::Finished), "{out:?}");
-    let dialed = tokio::time::timeout(Duration::from_millis(200), socks_l.accept()).await;
+    let send = |am: AddrMan| {
+        let (peers, tx) = (Arc::clone(&peers), tx.clone());
+        tokio::spawn(async move {
+            isolated_broadcast_known_tx(
+                &Dialer::socks(proxy, true).into(),
+                &peers,
+                &Mutex::new(am),
+                Magic::REGTEST,
+                tx.compute_txid(),
+                tx,
+                || true,
+            )
+            .await
+        })
+    };
+    let two_peers = || {
+        let mut am = AddrMan::new();
+        am.add(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1), 18444)));
+        am.add(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 2), 18444)));
+        am
+    };
+
+    peers.set_network_active(false);
+    for am in [AddrMan::new(), two_peers()] {
+        assert_eq!(send(am).await.unwrap(), IsolatedBroadcast::NetworkOff);
+    }
+    let dialed = tokio::time::timeout(Duration::from_millis(200), socks.accept()).await;
     assert!(dialed.is_err(), "a send dialed the proxy while off");
+
+    // Off during the only dial, which then fails.
+    for back_on in [false, true] {
+        peers.set_network_active(true);
+        let mut am = AddrMan::new();
+        am.add(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1), 18444)));
+        let sending = send(am);
+        let dial = socks.accept().await.unwrap();
+        peers.set_network_active(false);
+        peers.set_network_active(back_on);
+        drop(dial);
+        let out = sending.await.unwrap();
+        assert_eq!(out, IsolatedBroadcast::NetworkOff, "back_on={back_on}");
+    }
+
+    peers.set_network_active(true);
+    let (busy_tx, busy_rx) = tokio::sync::oneshot::channel();
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+    let (got_tx, mut got_rx) = tokio::sync::mpsc::unbounded_channel();
+    let recipient = tokio::spawn(gated_recipient(socks, busy_tx, gate_rx, got_tx));
+    let sending = send(two_peers());
+    busy_rx.await.unwrap();
+    peers.set_network_active(false);
+    gate_tx.send(()).unwrap();
+    assert_eq!(sending.await.unwrap(), IsolatedBroadcast::Finished);
+    assert_eq!(next_sent(&mut got_rx).await, tx.compute_txid());
+    assert!(got_rx.try_recv().is_err(), "the second peer got the tx too");
+    stop_task(recipient).await;
 }
 
 /// A tx goes to neither a banned nor a discouraged row, and a proxy that takes
