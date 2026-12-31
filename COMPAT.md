@@ -461,7 +461,7 @@ Confirmed rows are ordered by height, then by position in the block. The subscri
 A `from_height` above 0 (at most 8,064 heights) reads every create and the spend slots of the script's outputs, not the window's blocks.
 That read takes the same `--max-sh-creates` refusal and heavy-join turn as open history.
 Unconfirmed `get_history` rows include `fee` (same as `get_mempool`).
-`listunspent` mempool height is `0` or `-1` (unconfirmed parent).
+`listunspent` mempool height is always `0`, as in Fulcrum. In `get_history`, `get_mempool` and the status it is `-1` when a parent is unconfirmed.
 **Subscribe status is always full**.
 `blockchain.scripthash.unsubscribe` returns whether the connection was watching (frees a slot under `--electrum-max-subs`, default 10000 per connection).
 `listunspent` loads `txid.body` only for unspent creates.

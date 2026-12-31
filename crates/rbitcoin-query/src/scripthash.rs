@@ -806,7 +806,7 @@ pub struct ScriptHashBalance {
 pub struct ScriptHashUtxo {
     pub tx_hash: [u8; 32],
     pub tx_pos: u32,
-    /// Confirmed: block height. Mempool: `0` (confirmed parents) or `-1` (unconfirmed parent).
+    /// Confirmed: block height. Mempool: `0`, also with an unconfirmed parent.
     pub height: i64,
     pub value: i64,
     pub create_tx_fk: rbitcoin_primitives::Fk,

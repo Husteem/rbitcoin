@@ -965,7 +965,7 @@ Pre-taproot empty heights collapse into one notify.
 
 One `run_p2p` datadir: HTTP `sendrawtransaction` / `testmempoolaccept` (allowed, missing-or-spent, exact 100 sat/kvB min-relay accept + one-sat-under reject, RBF one-sat-short incremental reject + exact incremental accept).
 Esplora `POST /tx` parent and mempool child appear in `getrawmempool` and Electrum mempool/history (`fee` on unconfirmed, including child `height = -1`).
-Electrum `listunspent` of that child is `height=-1` and the parent UTXO drops.
+Electrum `listunspent` of that child has height `0` and the parent UTXO drops.
 
 Process `gettxout` / `getchaintips`.
 Esplora `POST /txs/package` 1p1c (including parent-alone below min-relay + paying child), 25-tx accept, 26-tx and over-weight `package too large`.
