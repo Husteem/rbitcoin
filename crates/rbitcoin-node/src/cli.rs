@@ -772,10 +772,9 @@ pub fn parse_cli_flag(
     Ok(Some((key, val)))
 }
 
-#[doc(hidden)]
-pub fn print_run_err(e: &crate::error::NodeError) {
+fn print_run_err(e: &crate::error::NodeError) {
     match e {
-        crate::error::NodeError::Init(_) => eprintln!("{e}"),
+        crate::error::NodeError::FutureTip | crate::error::NodeError::Init(_) => eprintln!("{e}"),
         crate::error::NodeError::Locked(_) => eprintln!("Error: {e}"),
         _ => error!("{e}"),
     }
