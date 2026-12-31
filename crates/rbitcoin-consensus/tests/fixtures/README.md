@@ -38,6 +38,5 @@ add a rust unit instead.
 | `block_866342/` (vendored zstd) | `cargo test -p rbitcoin-consensus --test suite block_866342 -- --nocapture` |
 | `bip54/` | `cargo test -p rbitcoin-consensus --test suite bip54_vectors -- --nocapture` |
 | `shrincs/` | `cargo test -p rbitcoin-consensus --test suite shrincs` |
-| `pq_script_assets/` | `cargo test -p rbitcoin-consensus --test suite pq_script_assets` |
 
 Success requires **fail == 0** with no allowlist (see `docs/consensus-tests.md`). Soft majority pass rates are not used.

@@ -22,8 +22,7 @@ use rbitcoin_consensus::block::{
 use rbitcoin_consensus::error::ConsensusError;
 use rbitcoin_consensus::script::crypto::{leaf_path_hash, tap_combine, TapSpentHashes};
 use rbitcoin_consensus::script::interpreter::{
-    WAYSCRIPT_P521_VALIDATION_WEIGHT, WAYSCRIPT_SHRINCS_CONTEXT, WAY_KEY_SECP256K1,
-    WAY_KEY_SECP521R1, WAY_KEY_SHRINCS,
+    WAYSCRIPT_P521_VALIDATION_WEIGHT, WAY_KEY_SECP256K1, WAY_KEY_SECP521R1, WAY_KEY_SHRINCS,
 };
 use rbitcoin_consensus::script::p2mr::WAYSCRIPT_LEAF;
 use rbitcoin_consensus::script::p2tr::{merkle_root, tapleaf_hash, TAPSCRIPT_LEAF};
@@ -31,6 +30,175 @@ use rbitcoin_consensus::script::verify_input;
 use rbitcoin_primitives::sha256::Sha256Engine;
 
 const WAY_KEY_ALL_HYBRID: u8 = WAY_KEY_SECP256K1 | WAY_KEY_SECP521R1 | WAY_KEY_SHRINCS;
+const REF_SHRINCS_CTX: &[u8] = b"bitcoin0";
+
+/// Independent literal-byte tagged hash using plain SHA-256 (does not call
+/// production `leaf_path_hash`, `tap_combine`, or `wayscript_signature_hash`).
+fn ref_tagged_hash(tag: &str, msg: &[u8]) -> [u8; 32] {
+    let mut t = Sha256Engine::new();
+    t.input(tag.as_bytes());
+    let tag_hash = t.finish();
+    let mut h = Sha256Engine::new();
+    h.input(&tag_hash);
+    h.input(&tag_hash);
+    h.input(msg);
+    h.finish()
+}
+
+fn ref_compact_size(n: usize) -> Vec<u8> {
+    if n < 0xfd {
+        vec![n as u8]
+    } else if n <= 0xffff {
+        let mut v = vec![0xfd];
+        v.extend_from_slice(&(n as u16).to_le_bytes());
+        v
+    } else if n <= 0xffff_ffff {
+        let mut v = vec![0xfe];
+        v.extend_from_slice(&(n as u32).to_le_bytes());
+        v
+    } else {
+        let mut v = vec![0xff];
+        v.extend_from_slice(&(n as u64).to_le_bytes());
+        v
+    }
+}
+
+fn ref_sha256(bytes: &[u8]) -> [u8; 32] {
+    let mut h = Sha256Engine::new();
+    h.input(bytes);
+    h.finish()
+}
+
+fn ref_leaf_path_hash(lh: [u8; 32], merkle_path: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(32 + merkle_path.len());
+    buf.extend_from_slice(&lh);
+    buf.extend_from_slice(merkle_path);
+    ref_tagged_hash("TapLeafPath", &buf)
+}
+
+fn ref_tap_combine(msg: &[u8; 32], sig: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(32 + sig.len());
+    buf.extend_from_slice(msg);
+    buf.extend_from_slice(sig);
+    ref_tagged_hash("TapCombine", &buf)
+}
+
+fn ref_is_p2mr_spk(spk: &[u8]) -> bool {
+    spk.len() == 34 && spk[0] == 0x52 && spk[1] == 0x20
+}
+
+fn ref_annex(wit: &Witness) -> Option<&[u8]> {
+    if wit.len() >= 2 {
+        let last = wit.last()?;
+        if last.first() == Some(&0x50) {
+            return Some(last);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ref_wayscript_sighash(
+    tx: &Transaction,
+    prevouts: &[TxOut],
+    input_index: usize,
+    leaf_hash: [u8; 32],
+    merkle_path: &[u8],
+    pubkey: &[u8],
+    hash_type: u8,
+    codesep_pos: u32,
+    own_annex: Option<&[u8]>,
+) -> [u8; 32] {
+    let acp = hash_type & 0x80 != 0;
+    let base_type = hash_type & 0x03;
+    let mut msg = Vec::new();
+    // Epoch 0x01 + explicit hash_type.
+    msg.push(0x01);
+    msg.push(hash_type);
+    // nVersion, nLockTime.
+    msg.extend_from_slice(&tx.version.0.to_le_bytes());
+    msg.extend_from_slice(&tx.lock_time.to_consensus_u32().to_le_bytes());
+    if !acp {
+        let mut prevs = Vec::new();
+        let mut amts = Vec::new();
+        let mut spks = Vec::new();
+        let mut seqs = Vec::new();
+        let mut annexes = Vec::new();
+        for (i, inp) in tx.input.iter().enumerate() {
+            prevs.extend_from_slice(inp.previous_output.txid.as_byte_array());
+            prevs.extend_from_slice(&inp.previous_output.vout.to_le_bytes());
+            amts.extend_from_slice(&prevouts[i].value.to_sat().to_le_bytes());
+            let spk = prevouts[i].script_pubkey.as_bytes();
+            spks.extend_from_slice(&ref_compact_size(spk.len()));
+            spks.extend_from_slice(spk);
+            seqs.extend_from_slice(&inp.sequence.0.to_le_bytes());
+            if ref_is_p2mr_spk(spk) {
+                let a = if i == input_index {
+                    own_annex
+                } else {
+                    ref_annex(&inp.witness)
+                };
+                if let Some(bytes) = a {
+                    annexes.extend_from_slice(&ref_compact_size(bytes.len()));
+                    annexes.extend_from_slice(bytes);
+                } else {
+                    annexes.push(0x00);
+                }
+            } else {
+                annexes.push(0x00);
+            }
+        }
+        msg.extend_from_slice(&ref_sha256(&prevs));
+        msg.extend_from_slice(&ref_sha256(&amts));
+        msg.extend_from_slice(&ref_sha256(&spks));
+        msg.extend_from_slice(&ref_sha256(&seqs));
+        msg.extend_from_slice(&ref_sha256(&annexes));
+    }
+    if base_type != 0x02 && base_type != 0x03 {
+        let mut outs = Vec::new();
+        for o in &tx.output {
+            outs.extend_from_slice(&o.value.to_sat().to_le_bytes());
+            let spk = o.script_pubkey.as_bytes();
+            outs.extend_from_slice(&ref_compact_size(spk.len()));
+            outs.extend_from_slice(spk);
+        }
+        msg.extend_from_slice(&ref_sha256(&outs));
+    }
+    // spend_type = 2 + annex_present.
+    msg.push(2 + u8::from(own_annex.is_some()));
+    if acp {
+        let inp = &tx.input[input_index];
+        let prev = &prevouts[input_index];
+        msg.extend_from_slice(inp.previous_output.txid.as_byte_array());
+        msg.extend_from_slice(&inp.previous_output.vout.to_le_bytes());
+        msg.extend_from_slice(&prev.value.to_sat().to_le_bytes());
+        let spk = prev.script_pubkey.as_bytes();
+        msg.extend_from_slice(&ref_compact_size(spk.len()));
+        msg.extend_from_slice(spk);
+        msg.extend_from_slice(&inp.sequence.0.to_le_bytes());
+        if let Some(a) = own_annex {
+            let mut abuf = ref_compact_size(a.len());
+            abuf.extend_from_slice(a);
+            msg.extend_from_slice(&ref_sha256(&abuf));
+        }
+    } else {
+        msg.extend_from_slice(&(input_index as u32).to_le_bytes());
+    }
+    if base_type == 0x03 {
+        let o = &tx.output[input_index];
+        let mut obuf = Vec::new();
+        obuf.extend_from_slice(&o.value.to_sat().to_le_bytes());
+        let spk = o.script_pubkey.as_bytes();
+        obuf.extend_from_slice(&ref_compact_size(spk.len()));
+        obuf.extend_from_slice(spk);
+        msg.extend_from_slice(&ref_sha256(&obuf));
+    }
+    // Extension: leaf_path_hash, raw pubkey (no length prefix), codesep_pos.
+    msg.extend_from_slice(&ref_leaf_path_hash(leaf_hash, merkle_path));
+    msg.extend_from_slice(pubkey);
+    msg.extend_from_slice(&codesep_pos.to_le_bytes());
+    ref_tagged_hash("TapSighash", &msg)
+}
 
 fn waystone_flags() -> ScriptVerifyFlags {
     ScriptVerifyFlags::unconfirmed(true)
@@ -341,7 +509,7 @@ fn sign_key(
         sig.extend_from_slice(&s);
         rem -= 1;
         if rem > 0 {
-            msg = tap_combine(&msg, &s);
+            msg = ref_tap_combine(&msg, &s);
         }
     }
     if key_type & WAY_KEY_SECP521R1 != 0 {
@@ -349,11 +517,11 @@ fn sign_key(
         sig.extend_from_slice(&s);
         rem -= 1;
         if rem > 0 {
-            msg = tap_combine(&msg, &s);
+            msg = ref_tap_combine(&msg, &s);
         }
     }
     if key_type & WAY_KEY_SHRINCS != 0 {
-        let s = shrincs.sign(&msg, WAYSCRIPT_SHRINCS_CONTEXT);
+        let s = shrincs.sign(&msg, REF_SHRINCS_CTX);
         sig.extend_from_slice(&s);
     }
     sig.push(ht as u8);
@@ -381,14 +549,14 @@ fn all_seven_defined_key_types_and_hybrids_verify_and_reject_tampering() {
         script.push(0xac); // OP_CHECKSIG
         let (out, control, lh) = p2mr_single_leaf(WAYSCRIPT_LEAF, &script);
         let base_tx = make_tx(Witness::new(), 1);
-        let msg = wayscript_sighash(
+        let msg = ref_wayscript_sighash(
             &base_tx,
             std::slice::from_ref(&out),
             0,
-            lh,
+            lh.to_byte_array(),
             &[],
             &pk,
-            TapSighashType::All,
+            TapSighashType::All as u8,
             u32::MAX,
             None,
         );
@@ -459,14 +627,14 @@ fn wayscript_rejects_omitted_or_zero_hash_type_and_bad_sizes_and_allows_unknown_
     script.push(0xac);
     let (out, control, lh) = p2mr_single_leaf(WAYSCRIPT_LEAF, &script);
     let base_tx = make_tx(Witness::new(), 1);
-    let msg_all = wayscript_sighash(
+    let msg_all = ref_wayscript_sighash(
         &base_tx,
         std::slice::from_ref(&out),
         0,
-        lh,
+        lh.to_byte_array(),
         &[],
         &pk,
-        TapSighashType::All,
+        TapSighashType::All as u8,
         u32::MAX,
         None,
     );
@@ -567,25 +735,25 @@ fn wayscript_rejects_omitted_or_zero_hash_type_and_bad_sizes_and_allows_unknown_
     push_bytes(&mut s_ab, &pk_b);
     s_ab.push(0xac);
     let (ab_out, ab_ctrl, ab_lh) = p2mr_single_leaf(WAYSCRIPT_LEAF, &s_ab);
-    let msg_a = wayscript_sighash(
+    let msg_a = ref_wayscript_sighash(
         &base_tx,
         std::slice::from_ref(&ab_out),
         0,
-        ab_lh,
+        ab_lh.to_byte_array(),
         &[],
         &pk_a,
-        TapSighashType::All,
+        TapSighashType::All as u8,
         u32::MAX,
         None,
     );
-    let msg_b = wayscript_sighash(
+    let msg_b = ref_wayscript_sighash(
         &base_tx,
         std::slice::from_ref(&ab_out),
         0,
-        ab_lh,
+        ab_lh.to_byte_array(),
         &[],
         &pk_b,
-        TapSighashType::All,
+        TapSighashType::All as u8,
         u32::MAX,
         None,
     );
@@ -599,7 +767,7 @@ fn wayscript_rejects_omitted_or_zero_hash_type_and_bad_sizes_and_allows_unknown_
         &shrincs,
     );
     let mut forged = sig_a[..64].to_vec();
-    let msg_b2 = tap_combine(&msg_b, &forged);
+    let msg_b2 = ref_tap_combine(&msg_b, &forged);
     forged.extend_from_slice(&rbitcoin_p521::sign(&p521_seckey(8), &msg_b2, None).unwrap());
     forged.push(TapSighashType::All as u8);
     let tx = make_tx(Witness::from_slice(&[forged, s_ab, ab_ctrl]), 1);
@@ -631,14 +799,14 @@ fn leaf_path_hash_binds_depth_and_sha_annexes_binds_only_p2mr_inputs() {
     path_d2.extend_from_slice(lh.as_byte_array());
 
     let base_tx = make_tx(Witness::new(), 1);
-    let msg_d1 = wayscript_sighash(
+    let msg_d1 = ref_wayscript_sighash(
         &base_tx,
         std::slice::from_ref(&out),
         0,
-        lh,
+        lh.to_byte_array(),
         &path_d1[1..],
         &pk,
-        TapSighashType::All,
+        TapSighashType::All as u8,
         u32::MAX,
         None,
     );
@@ -725,36 +893,36 @@ fn leaf_path_hash_binds_depth_and_sha_annexes_binds_only_p2mr_inputs() {
     let tx_single_50 = mk_multi(Some(&[0x50]), &[0x50], &[0x50]);
     let tx_other_non_p2mr = mk_multi(None, &[0x50, 0x99], &[0x50, 0x88]);
 
-    let sh_all_none = wayscript_sighash(
+    let sh_all_none = ref_wayscript_sighash(
         &tx_no_annex,
         &prevouts,
         0,
-        in0_lh,
+        in0_lh.to_byte_array(),
         &[],
         &pk,
-        TapSighashType::All,
+        TapSighashType::All as u8,
         u32::MAX,
         None,
     );
-    let sh_all_50 = wayscript_sighash(
+    let sh_all_50 = ref_wayscript_sighash(
         &tx_single_50,
         &prevouts,
         0,
-        in0_lh,
+        in0_lh.to_byte_array(),
         &[],
         &pk,
-        TapSighashType::All,
+        TapSighashType::All as u8,
         u32::MAX,
         None,
     );
-    let sh_all_other = wayscript_sighash(
+    let sh_all_other = ref_wayscript_sighash(
         &tx_other_non_p2mr,
         &prevouts,
         0,
-        in0_lh,
+        in0_lh.to_byte_array(),
         &[],
         &pk,
-        TapSighashType::All,
+        TapSighashType::All as u8,
         u32::MAX,
         None,
     );
@@ -764,25 +932,25 @@ fn leaf_path_hash_binds_depth_and_sha_annexes_binds_only_p2mr_inputs() {
     assert_eq!(sh_all_none, sh_all_other);
 
     // With ANYONECANPAY, another P2MR input's annex does NOT change the sighash.
-    let sh_acp_none = wayscript_sighash(
+    let sh_acp_none = ref_wayscript_sighash(
         &tx_no_annex,
         &prevouts,
         0,
-        in0_lh,
+        in0_lh.to_byte_array(),
         &[],
         &pk,
-        TapSighashType::AllPlusAnyoneCanPay,
+        TapSighashType::AllPlusAnyoneCanPay as u8,
         u32::MAX,
         None,
     );
-    let sh_acp_50 = wayscript_sighash(
+    let sh_acp_50 = ref_wayscript_sighash(
         &tx_single_50,
         &prevouts,
         0,
-        in0_lh,
+        in0_lh.to_byte_array(),
         &[],
         &pk,
-        TapSighashType::AllPlusAnyoneCanPay,
+        TapSighashType::AllPlusAnyoneCanPay as u8,
         u32::MAX,
         None,
     );
@@ -863,14 +1031,33 @@ fn large_element_matrix_enforces_read_and_copy_ban_and_push_cap() {
     )
     .expect("OP_2OVER large top two");
 
-    // Disallowed ops on large elements.
+    // Disallowed ops on large elements: pin every individual operand position.
     type BannedCase<'a> = (&'a str, &'a [u8], Vec<Vec<u8>>);
-    let banned: [BannedCase<'_>; 17] = [
+    let banned: Vec<BannedCase<'_>> = vec![
         ("OP_VERIFY", &[0x69], vec![large.clone()]),
         ("OP_DUP", &[0x76], vec![large.clone()]),
-        ("OP_2DUP", &[0x6e], vec![small.clone(), large.clone()]),
         (
-            "OP_3DUP",
+            "OP_2DUP large top",
+            &[0x6e],
+            vec![small.clone(), large.clone()],
+        ),
+        (
+            "OP_2DUP large 2nd",
+            &[0x6e],
+            vec![large.clone(), small.clone()],
+        ),
+        (
+            "OP_3DUP large top",
+            &[0x6f],
+            vec![small.clone(), small.clone(), large.clone()],
+        ),
+        (
+            "OP_3DUP large 2nd",
+            &[0x6f],
+            vec![small.clone(), large.clone(), small.clone()],
+        ),
+        (
+            "OP_3DUP large 3rd",
             &[0x6f],
             vec![large.clone(), small.clone(), small.clone()],
         ),
@@ -896,20 +1083,80 @@ fn large_element_matrix_enforces_read_and_copy_ban_and_push_cap() {
             &[0x70],
             vec![large.clone(), small.clone(), small.clone(), small.clone()],
         ),
-        ("OP_PICK large", &[0x00, 0x79], vec![large.clone()]),
-        ("OP_EQUAL", &[0x87], vec![large.clone(), small.clone()]),
-        ("OP_EQUALVERIFY", &[0x88], vec![small, large.clone()]),
+        ("OP_PICK large item", &[0x00, 0x79], vec![large.clone()]),
+        (
+            "OP_EQUAL large top",
+            &[0x87],
+            vec![small.clone(), large.clone()],
+        ),
+        (
+            "OP_EQUAL large bottom",
+            &[0x87],
+            vec![large.clone(), small.clone()],
+        ),
+        (
+            "OP_EQUALVERIFY large top",
+            &[0x88],
+            vec![small.clone(), large.clone()],
+        ),
+        (
+            "OP_EQUALVERIFY large bottom",
+            &[0x88],
+            vec![large.clone(), small.clone()],
+        ),
         ("OP_RIPEMD160", &[0xa6], vec![large.clone()]),
         ("OP_SHA1", &[0xa7], vec![large.clone()]),
         ("OP_SHA256", &[0xa8], vec![large.clone()]),
         ("OP_HASH160", &[0xa9], vec![large.clone()]),
+        ("OP_HASH256", &[0xaa], vec![large.clone()]),
     ];
     for (name, script, init) in banned {
-        assert_script_err(run(script, init), "WAYSCRIPT_LARGE_ELEMENT");
-        let _ = name;
+        match run(script, init) {
+            Err(ConsensusError::Script(m)) => {
+                assert_eq!(
+                    m.split(" txid=").next().unwrap_or_default(),
+                    "WAYSCRIPT_LARGE_ELEMENT",
+                    "{name}: {m}"
+                );
+            }
+            other => panic!("{name}: expected WAYSCRIPT_LARGE_ELEMENT, got {other:?}"),
+        }
     }
-    assert_script_err(run(&[0xaa], vec![large.clone()]), "WAYSCRIPT_LARGE_ELEMENT");
-    assert_script_err(run(&[0x63, 0x51, 0x68], vec![large]), "MINIMALIF");
+    assert_script_err(run(&[0x63, 0x51, 0x68], vec![large.clone()]), "MINIMALIF");
+    assert_script_err(run(&[0x64, 0x51, 0x68], vec![large.clone()]), "MINIMALIF");
+    // Scriptnum-decoded operands reject >4B (or >5B for CLTV/CSV) even without reject_large.
+    for (name, script, init) in [
+        (
+            "OP_PICK large n",
+            &[0x79][..],
+            vec![small.clone(), large.clone()],
+        ),
+        (
+            "OP_ROLL large n",
+            &[0x7a][..],
+            vec![small.clone(), large.clone()],
+        ),
+        ("OP_1ADD", &[0x8b][..], vec![large.clone()]),
+        (
+            "OP_ADD top",
+            &[0x93][..],
+            vec![small.clone(), large.clone()],
+        ),
+        ("OP_ADD bottom", &[0x93][..], vec![large.clone(), small]),
+        ("OP_CLTV", &[0xb1][..], vec![large.clone()]),
+        ("OP_CSV", &[0xb2][..], vec![large]),
+    ] {
+        match run(script, init) {
+            Err(ConsensusError::Script(m)) => {
+                assert_eq!(
+                    m.split(" txid=").next().unwrap_or_default(),
+                    "scriptnum overflow",
+                    "{name}: {m}"
+                );
+            }
+            other => panic!("{name}: expected scriptnum overflow, got {other:?}"),
+        }
+    }
 }
 
 struct PinOnce {
@@ -935,14 +1182,14 @@ fn wayscript_preserves_internal_errors_from_prevout_lookup() {
     script.push(0xac);
     let (out, ctrl, lh) = p2mr_single_leaf(WAYSCRIPT_LEAF, &script);
     let base_tx = make_tx(Witness::new(), 1);
-    let msg = wayscript_sighash(
+    let msg = ref_wayscript_sighash(
         &base_tx,
         std::slice::from_ref(&out),
         0,
-        lh,
+        lh.to_byte_array(),
         &[],
         &pk,
-        TapSighashType::All,
+        TapSighashType::All as u8,
         u32::MAX,
         None,
     );
@@ -1006,14 +1253,14 @@ fn wayscript_p521_weight_is_131_with_no_offset() {
             Witness::from_slice(&[vec![0u8; 132], script.clone(), ctrl.clone(), annex.clone()]),
             1,
         );
-        let msg = wayscript_sighash(
+        let msg = ref_wayscript_sighash(
             &tx,
             std::slice::from_ref(&out),
             0,
-            lh,
+            lh.to_byte_array(),
             &[],
             &pk,
-            TapSighashType::All,
+            TapSighashType::All as u8,
             u32::MAX,
             Some(&annex),
         );
@@ -1063,5 +1310,516 @@ fn p2mr_and_p2tr_leaf_versions_are_isolated() {
             0,
         ),
         "script false",
+    );
+}
+
+#[test]
+fn independent_sighash_reference_covers_all_hash_types_annexes_and_codesep() {
+    let kp256 = secp_keypair();
+    let p521_sk = p521_seckey(23);
+    let shrincs = TestShrincs::new(61);
+    let pk = build_key(WAY_KEY_SECP256K1, &kp256, &p521_sk, &shrincs);
+    // Start with OP_CODESEPARATOR (0xab) so codesep_pos == 0 (non-default).
+    let mut script = vec![0xab];
+    push_bytes(&mut script, &pk);
+    script.push(0xac);
+    let lh = tapleaf_hash(WAYSCRIPT_LEAF, Script::from_bytes(&script));
+    let sib0 = [0x11u8; 32];
+    let sib1 = [0x22u8; 32];
+    let mut control = vec![WAYSCRIPT_LEAF];
+    control.extend_from_slice(&sib0);
+    control.extend_from_slice(&sib1);
+    let merkle_path = &control[1..];
+    let root = merkle_root(lh, merkle_path).to_byte_array();
+
+    let in0_out = TxOut {
+        value: Amount::from_sat(50_000),
+        script_pubkey: p2mr_spk_from_root(root),
+    };
+    let in1_out = TxOut {
+        value: Amount::from_sat(70_000),
+        script_pubkey: p2mr_spk_from_root(root),
+    };
+    let prevouts = vec![in0_out, in1_out];
+    let long_annex = {
+        let mut a = vec![0x50u8; 255]; // >=253B -> 3-byte CompactSize 0xfd ff 00
+        a[254] = 0x7e;
+        a
+    };
+    let other_annex = vec![0x50u8, 0xaa, 0xbb];
+
+    let hash_types = [
+        TapSighashType::All,
+        TapSighashType::None,
+        TapSighashType::Single,
+        TapSighashType::AllPlusAnyoneCanPay,
+        TapSighashType::NonePlusAnyoneCanPay,
+        TapSighashType::SinglePlusAnyoneCanPay,
+    ];
+    for ht in hash_types {
+        for own_annex in [None, Some(long_annex.as_slice())] {
+            let mut tx = Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::from_consensus(42),
+                input: vec![
+                    TxIn {
+                        previous_output: OutPoint::null(),
+                        script_sig: ScriptBuf::new(),
+                        sequence: Sequence::from_consensus(0xffff_fffe),
+                        witness: Witness::from_slice(&[
+                            vec![0x00],
+                            control.clone(),
+                            other_annex.clone(),
+                        ]),
+                    },
+                    TxIn {
+                        previous_output: OutPoint::null(),
+                        script_sig: ScriptBuf::new(),
+                        sequence: Sequence::from_consensus(0xffff_fffd),
+                        witness: Witness::new(),
+                    },
+                ],
+                output: vec![
+                    TxOut {
+                        value: Amount::from_sat(10_000),
+                        script_pubkey: ScriptBuf::from(vec![0x51]),
+                    },
+                    TxOut {
+                        value: Amount::from_sat(20_000),
+                        script_pubkey: ScriptBuf::from(vec![0x52]),
+                    },
+                ],
+            };
+            let mut wit = vec![vec![0u8; 65], script.clone(), control.clone()];
+            if let Some(a) = own_annex {
+                wit.push(a.to_vec());
+            }
+            tx.input[1].witness = Witness::from_slice(&wit);
+            // Sign input index 1 using ONLY the independent literal-byte reference.
+            let ref_msg = ref_wayscript_sighash(
+                &tx,
+                &prevouts,
+                1,
+                lh.to_byte_array(),
+                merkle_path,
+                &pk,
+                ht as u8,
+                0,
+                own_annex,
+            );
+            let prod_msg =
+                wayscript_sighash(&tx, &prevouts, 1, lh, merkle_path, &pk, ht, 0, own_annex);
+            assert_eq!(ref_msg, prod_msg, "ht={ht:?} annex={}", own_annex.is_some());
+            let sig = sign_key(WAY_KEY_SECP256K1, ref_msg, ht, &kp256, &p521_sk, &shrincs);
+            wit[0] = sig;
+            tx.input[1].witness = Witness::from_slice(&wit);
+            verify_one(tx, prevouts.clone(), 1)
+                .unwrap_or_else(|e| panic!("ht={ht:?} annex={}: {e}", own_annex.is_some()));
+        }
+    }
+    // Pin tag helpers directly against the independent implementation.
+    assert_eq!(
+        leaf_path_hash(lh, merkle_path),
+        ref_leaf_path_hash(lh.to_byte_array(), merkle_path)
+    );
+    assert_eq!(
+        tap_combine(&[0x33; 32], &[0x44; 64]),
+        ref_tap_combine(&[0x33; 32], &[0x44; 64])
+    );
+}
+
+#[test]
+fn hybrid_and_shrincs_validation_weight_boundaries_are_exact() {
+    let kp256 = secp_keypair();
+    let p521_sk = p521_seckey(29);
+    let shrincs = TestShrincs::new(71);
+
+    // Build a script checking `key_type` plus `pad_checks` extra BIP340 checks
+    // (reusing one witness 65B sig via OP_DUP) so total cost exceeds base witness size.
+    let run_budget = |key_type: u8, component_cost: usize, pad_checks: usize| {
+        let target_pk = build_key(key_type, &kp256, &p521_sk, &shrincs);
+        let pad_pk = build_key(WAY_KEY_SECP256K1, &kp256, &p521_sk, &shrincs);
+        let mut script = Vec::new();
+        for i in 0..pad_checks {
+            if i + 1 < pad_checks {
+                script.push(0x76); // OP_DUP
+            }
+            push_bytes(&mut script, &pad_pk);
+            script.push(0xad); // OP_CHECKSIGVERIFY
+        }
+        push_bytes(&mut script, &target_pk);
+        script.push(0xac); // OP_CHECKSIG
+        let (out, ctrl, lh) = p2mr_single_leaf(WAYSCRIPT_LEAF, &script);
+        let need_witness = component_cost + pad_checks * 50;
+        let dummy_target_len = match key_type {
+            0x03 => 64 + 131 + 1,
+            0x40 => 548 + 1,
+            0x43 => 64 + 131 + 548 + 1,
+            _ => unreachable!(),
+        };
+        let mut dummy_wit = vec![vec![0u8; dummy_target_len]];
+        if pad_checks > 0 {
+            dummy_wit.push(vec![0u8; 65]);
+        }
+        dummy_wit.push(script.clone());
+        dummy_wit.push(ctrl.clone());
+        let base_len =
+            bitcoin::consensus::encode::serialize(&Witness::from_slice(&dummy_wit)).len();
+        assert!(
+            base_len + 2 <= need_witness,
+            "key_type={key_type:#x} base_len={base_len} need={need_witness}"
+        );
+
+        let run_at = |target_len: usize| {
+            let annex_total = target_len - base_len;
+            let annex_len = if annex_total <= 253 {
+                annex_total - 1
+            } else {
+                annex_total - 3
+            };
+            let annex = vec![0x50u8; annex_len];
+            let mut items = vec![vec![0u8; dummy_target_len]];
+            if pad_checks > 0 {
+                items.push(vec![0u8; 65]);
+            }
+            items.push(script.clone());
+            items.push(ctrl.clone());
+            items.push(annex.clone());
+            let mut tx = make_tx(Witness::from_slice(&items), 1);
+            let target_msg = ref_wayscript_sighash(
+                &tx,
+                std::slice::from_ref(&out),
+                0,
+                lh.to_byte_array(),
+                &[],
+                &target_pk,
+                TapSighashType::All as u8,
+                u32::MAX,
+                Some(&annex),
+            );
+            let target_sig = sign_key(
+                key_type,
+                target_msg,
+                TapSighashType::All,
+                &kp256,
+                &p521_sk,
+                &shrincs,
+            );
+            assert_eq!(target_sig.len(), dummy_target_len);
+            let mut real_items = vec![target_sig];
+            if pad_checks > 0 {
+                let pad_msg = ref_wayscript_sighash(
+                    &tx,
+                    std::slice::from_ref(&out),
+                    0,
+                    lh.to_byte_array(),
+                    &[],
+                    &pad_pk,
+                    TapSighashType::All as u8,
+                    u32::MAX,
+                    Some(&annex),
+                );
+                let pad_sig = sign_key(
+                    WAY_KEY_SECP256K1,
+                    pad_msg,
+                    TapSighashType::All,
+                    &kp256,
+                    &p521_sk,
+                    &shrincs,
+                );
+                real_items.push(pad_sig);
+            }
+            real_items.push(script.clone());
+            real_items.push(ctrl.clone());
+            real_items.push(annex);
+            tx.input[0].witness = Witness::from_slice(&real_items);
+            assert_eq!(
+                bitcoin::consensus::encode::serialize(&tx.input[0].witness).len(),
+                target_len,
+                "key_type={key_type:#x}"
+            );
+            verify_one(tx, vec![out.clone()], 0)
+        };
+        run_at(need_witness)
+            .unwrap_or_else(|e| panic!("key_type={key_type:#x} exact={need_witness}: {e}"));
+        assert_script_err(run_at(need_witness - 1), "tapscript validation weight");
+    };
+
+    run_budget(WAY_KEY_SECP256K1 | WAY_KEY_SECP521R1, 181, 17);
+    run_budget(WAY_KEY_SHRINCS, 548, 13);
+    run_budget(WAY_KEY_ALL_HYBRID, 729, 21);
+}
+
+#[test]
+fn shrincs_stateless_cost_opcodes_and_empty_pubkey_order() {
+    let kp256 = secp_keypair();
+    let p521_sk = p521_seckey(31);
+    let shrincs = TestShrincs::new(73);
+    let sh_pk = build_key(WAY_KEY_SHRINCS, &kp256, &p521_sk, &shrincs);
+    let pad_pk = build_key(WAY_KEY_SECP256K1, &kp256, &p521_sk, &shrincs);
+
+    // Stateless SHRINCS (0xff, 5777B): exact budget 5777 reaches SHRINCS_SIG; 5776 fails weight.
+    let pad_checks = 13usize;
+    let mut script = Vec::new();
+    for i in 0..pad_checks {
+        if i + 1 < pad_checks {
+            script.push(0x76);
+        }
+        push_bytes(&mut script, &pad_pk);
+        script.push(0xad);
+    }
+    push_bytes(&mut script, &sh_pk);
+    script.push(0xac);
+    let (out, ctrl, lh) = p2mr_single_leaf(WAYSCRIPT_LEAF, &script);
+    let mut stateless_sig = vec![0xffu8; 5777];
+    stateless_sig.push(TapSighashType::All as u8);
+    let base_len = bitcoin::consensus::encode::serialize(&Witness::from_slice(&[
+        stateless_sig.clone(),
+        vec![0u8; 65],
+        script.clone(),
+        ctrl.clone(),
+    ]))
+    .len();
+    let need_stateless = 5777 + pad_checks * 50;
+    assert!(
+        base_len + 3 <= need_stateless,
+        "{base_len} vs {need_stateless}"
+    );
+    let run_stateless = |target_len: usize| {
+        let annex_total = target_len - base_len;
+        let annex_len = if annex_total <= 253 {
+            annex_total - 1
+        } else {
+            annex_total - 3
+        };
+        let annex = vec![0x50u8; annex_len];
+        let mut tx = make_tx(
+            Witness::from_slice(&[
+                stateless_sig.clone(),
+                vec![0u8; 65],
+                script.clone(),
+                ctrl.clone(),
+                annex.clone(),
+            ]),
+            1,
+        );
+        let pad_msg = ref_wayscript_sighash(
+            &tx,
+            std::slice::from_ref(&out),
+            0,
+            lh.to_byte_array(),
+            &[],
+            &pad_pk,
+            TapSighashType::All as u8,
+            u32::MAX,
+            Some(&annex),
+        );
+        let pad_sig = sign_key(
+            WAY_KEY_SECP256K1,
+            pad_msg,
+            TapSighashType::All,
+            &kp256,
+            &p521_sk,
+            &shrincs,
+        );
+        tx.input[0].witness = Witness::from_slice(&[
+            stateless_sig.clone(),
+            pad_sig,
+            script.clone(),
+            ctrl.clone(),
+            annex,
+        ]);
+        assert_eq!(
+            bitcoin::consensus::encode::serialize(&tx.input[0].witness).len(),
+            target_len
+        );
+        verify_one(tx, vec![out.clone()], 0)
+    };
+    assert_script_err(run_stateless(need_stateless), "SHRINCS_SIG");
+    assert_script_err(
+        run_stateless(need_stateless - 1),
+        "tapscript validation weight",
+    );
+
+    // SHRINCS through OP_CHECKSIGVERIFY and OP_CHECKSIGADD (empty and valid sigs).
+    let mut csv_script = Vec::new();
+    push_bytes(&mut csv_script, &sh_pk);
+    csv_script.extend_from_slice(&[0xad, 0x51]); // OP_CHECKSIGVERIFY OP_1
+    let (csv_out, csv_ctrl, csv_lh) = p2mr_single_leaf(WAYSCRIPT_LEAF, &csv_script);
+    let base_tx = make_tx(Witness::new(), 1);
+    let csv_msg = ref_wayscript_sighash(
+        &base_tx,
+        std::slice::from_ref(&csv_out),
+        0,
+        csv_lh.to_byte_array(),
+        &[],
+        &sh_pk,
+        TapSighashType::All as u8,
+        u32::MAX,
+        None,
+    );
+    let csv_sig = sign_key(
+        WAY_KEY_SHRINCS,
+        csv_msg,
+        TapSighashType::All,
+        &kp256,
+        &p521_sk,
+        &shrincs,
+    );
+    verify_one(
+        make_tx(
+            Witness::from_slice(&[csv_sig, csv_script.clone(), csv_ctrl.clone()]),
+            1,
+        ),
+        vec![csv_out.clone()],
+        0,
+    )
+    .expect("SHRINCS CHECKSIGVERIFY valid");
+    assert_script_err(
+        verify_one(
+            make_tx(Witness::from_slice(&[vec![], csv_script, csv_ctrl]), 1),
+            vec![csv_out],
+            0,
+        ),
+        "CHECKSIGVERIFY empty",
+    );
+
+    let mut csa_script = vec![0x51]; // count = 1
+    push_bytes(&mut csa_script, &sh_pk);
+    csa_script.push(0xba); // OP_CHECKSIGADD
+    let (csa_out, csa_ctrl, _) = p2mr_single_leaf(WAYSCRIPT_LEAF, &csa_script);
+    let mut csa_eq2 = csa_script.clone();
+    csa_eq2.extend_from_slice(&[0x52, 0x87]); // OP_2 OP_EQUAL
+    let (csa2_out, csa2_ctrl, csa2_lh) = p2mr_single_leaf(WAYSCRIPT_LEAF, &csa_eq2);
+    let csa2_msg = ref_wayscript_sighash(
+        &base_tx,
+        std::slice::from_ref(&csa2_out),
+        0,
+        csa2_lh.to_byte_array(),
+        &[],
+        &sh_pk,
+        TapSighashType::All as u8,
+        u32::MAX,
+        None,
+    );
+    let csa2_sig = sign_key(
+        WAY_KEY_SHRINCS,
+        csa2_msg,
+        TapSighashType::All,
+        &kp256,
+        &p521_sk,
+        &shrincs,
+    );
+    verify_one(
+        make_tx(Witness::from_slice(&[csa2_sig, csa_eq2, csa2_ctrl]), 1),
+        vec![csa2_out],
+        0,
+    )
+    .expect("SHRINCS CHECKSIGADD valid increments 1 -> 2");
+    verify_one(
+        make_tx(Witness::from_slice(&[vec![], csa_script, csa_ctrl]), 1),
+        vec![csa_out],
+        0,
+    )
+    .expect("SHRINCS CHECKSIGADD empty leaves count=1");
+
+    // bip-wayscript step 1: empty pubkey fails even when sig is empty.
+    for (name, s) in [
+        ("CHECKSIG([], [])", vec![0x00u8, 0x00, 0xac]),
+        ("CHECKSIGADD([], 0, [])", vec![0x00u8, 0x00, 0x00, 0xba]),
+    ] {
+        let (ep_out, ep_ctrl, _) = p2mr_single_leaf(WAYSCRIPT_LEAF, &s);
+        match verify_one(
+            make_tx(Witness::from_slice(&[s, ep_ctrl]), 1),
+            vec![ep_out],
+            0,
+        ) {
+            Err(ConsensusError::Script(m)) => {
+                assert_eq!(
+                    m.split(" txid=").next().unwrap_or_default(),
+                    "tapscript empty pubkey",
+                    "{name}: {m}"
+                );
+            }
+            other => panic!("{name}: expected tapscript empty pubkey, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn p2mr_witness_shape_and_control_length_limits() {
+    let script = [0x51u8]; // OP_1
+    let lh = tapleaf_hash(WAYSCRIPT_LEAF, Script::from_bytes(&script));
+
+    // 0 nodes succeeds.
+    let (out0, ctrl0, _) = p2mr_single_leaf(WAYSCRIPT_LEAF, &script);
+    verify_one(
+        make_tx(Witness::from_slice(&[script.to_vec(), ctrl0]), 1),
+        vec![out0.clone()],
+        0,
+    )
+    .expect("0 merkle nodes");
+
+    // 128 nodes succeeds.
+    let mut ctrl128 = vec![WAYSCRIPT_LEAF];
+    for i in 0..128u8 {
+        ctrl128.extend_from_slice(&[i.wrapping_add(1); 32]);
+    }
+    let root128 = merkle_root(lh, &ctrl128[1..]).to_byte_array();
+    let out128 = TxOut {
+        value: Amount::from_sat(100_000),
+        script_pubkey: p2mr_spk_from_root(root128),
+    };
+    verify_one(
+        make_tx(Witness::from_slice(&[script.to_vec(), ctrl128.clone()]), 1),
+        vec![out128],
+        0,
+    )
+    .expect("128 merkle nodes");
+
+    // 129 nodes fails TAPROOT_WRONG_CONTROL_SIZE.
+    let mut ctrl129 = ctrl128;
+    ctrl129.extend_from_slice(&[0x99; 32]);
+    assert_script_err(
+        verify_one(
+            make_tx(Witness::from_slice(&[script.to_vec(), ctrl129]), 1),
+            vec![out0.clone()],
+            0,
+        ),
+        "TAPROOT_WRONG_CONTROL_SIZE",
+    );
+
+    // Empty control block and 1 + 32*m + 1 control lengths fail TAPROOT_WRONG_CONTROL_SIZE.
+    for bad_ctrl in [vec![], vec![WAYSCRIPT_LEAF, 0x00], vec![WAYSCRIPT_LEAF; 34]] {
+        assert_script_err(
+            verify_one(
+                make_tx(Witness::from_slice(&[script.to_vec(), bad_ctrl]), 1),
+                vec![out0.clone()],
+                0,
+            ),
+            "TAPROOT_WRONG_CONTROL_SIZE",
+        );
+    }
+
+    // Empty witness, 1-element witness, and 2-element witness ending in 0x50 annex.
+    assert_script_err(
+        verify_one(make_tx(Witness::new(), 1), vec![out0.clone()], 0),
+        "WITNESS_PROGRAM_WITNESS_EMPTY",
+    );
+    assert_script_err(
+        verify_one(
+            make_tx(Witness::from_slice(&[script.to_vec()]), 1),
+            vec![out0.clone()],
+            0,
+        ),
+        "WITNESS_PROGRAM_MISMATCH",
+    );
+    assert_script_err(
+        verify_one(
+            make_tx(Witness::from_slice(&[script.to_vec(), vec![0x50, 0x01]]), 1),
+            vec![out0],
+            0,
+        ),
+        "WITNESS_PROGRAM_MISMATCH",
     );
 }

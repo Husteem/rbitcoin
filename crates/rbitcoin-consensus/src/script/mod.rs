@@ -1027,9 +1027,9 @@ pub mod crypto {
             codeseparator_pos: u32,
             pubkey: &[u8],
         ) -> Result<[u8; 32], ConsensusError> {
-            let leaf_path_hash = self.leaf_path_hash.ok_or_else(|| {
-                ConsensusError::Script("invariant: wayscript spend without leaf path hash".into())
-            })?;
+            let leaf_path_hash = self.leaf_path_hash.ok_or(ConsensusError::Internal(
+                "wayscript spend without leaf path hash",
+            ))?;
             wayscript_signature_hash(
                 self.job,
                 self.input_index,

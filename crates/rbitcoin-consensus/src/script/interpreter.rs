@@ -470,7 +470,8 @@ pub struct EvalContext<'a> {
     legacy_hash_memo: RefCell<Vec<LegacyHashMemo>>,
     /// Structure/lookup midstates (WitnessV0 BIP143).
     pub pre: Cow<'a, crate::TxScriptPrecompute>,
-    /// BIP342 remaining validation weight (`50 + witness serialized size`).
+    /// Remaining validation weight (`50 + witness serialized size` for BIP342,
+    /// `witness serialized size` with no offset for Wayscript).
     pub validation_weight_left: Cell<i64>,
     /// Tapscript only: per-input sighash facts from the script-path spend.
     pub tapscript: Option<crypto::TapscriptExecData<'a>>,
@@ -1945,7 +1946,7 @@ pub fn check_signature_encoding(sig: &[u8], ctx: &EvalContext<'_>) -> Result<(),
     Ok(())
 }
 
-/// BIP340 Schnorr verify for a 32-byte x-only pubkey in tapscript (leaf sighash).
+/// Verify a raw 64-byte BIP340 Schnorr signature against a 32-byte x-only pubkey.
 fn verify_bip340(pubkey: &[u8], msg: [u8; 32], sig: &[u8]) -> bool {
     let Ok(xonly) = bitcoin::key::XOnlyPublicKey::from_slice(pubkey) else {
         return false;
@@ -1957,6 +1958,7 @@ fn verify_bip340(pubkey: &[u8], msg: [u8; 32], sig: &[u8]) -> bool {
     crypto::SECP.with(|secp| secp.verify_schnorr(&schnorr, &msg, &xonly).is_ok())
 }
 
+/// BIP340 Schnorr verify for a 32-byte x-only pubkey in tapscript (leaf sighash).
 #[doc(hidden)]
 pub fn checksig_schnorr(
     sig: &[u8],
