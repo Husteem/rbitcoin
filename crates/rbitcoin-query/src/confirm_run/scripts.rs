@@ -2,10 +2,10 @@
 
 use super::index::{self, IndexJob};
 use super::*;
-use rbitcoin_consensus::block::{verify_one_script_job, ScriptCheckJob};
+use rbitcoin_consensus::block::{verify_script_chunk, ScriptCheckJob};
 use rbitcoin_consensus::script_pool::{
-    fg_has_unclaimed, publish_owned, set_script_publisher, start_for_each_owned,
-    start_for_each_owned_held, start_for_each_owned_keep, start_for_each_pooled, OwnedWave,
+    fg_has_unclaimed, publish_owned, set_script_publisher, start_chunked_wave,
+    start_for_each_pooled, OwnedWave,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -81,10 +81,6 @@ pub fn outcome_from(
         index_done_ns,
         idx_asm_ns,
     }
-}
-
-fn apply_script(job: &ScriptCheckJob) -> Result<(), ConsensusError> {
-    verify_one_script_job(job)
 }
 
 #[doc(hidden)]
@@ -169,13 +165,7 @@ impl Inflight {
             slots: index_slots,
             started: index_started,
         } = index_jobs;
-        let started = if !publish {
-            start_for_each_owned_held(scripts, apply_script, batch.trust_peer)
-        } else if batch.trust_peer {
-            start_for_each_owned_keep(scripts, apply_script)
-        } else {
-            start_for_each_owned(scripts, apply_script)
-        };
+        let started = start_chunked_wave(scripts, verify_script_chunk, batch.trust_peer, publish);
         let mut script_warns = Vec::new();
         let script_wave = match started {
             Ok(w) => w,

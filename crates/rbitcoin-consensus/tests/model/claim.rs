@@ -7,7 +7,13 @@ use rbitcoin_consensus::sync::thread;
 use rbitcoin_consensus::ConsensusError;
 use std::sync::Arc;
 
-unsafe fn nop(_: *const (), _: usize) -> Result<(), ConsensusError> {
+unsafe fn nop(
+    _: *const (),
+    _: std::ops::Range<usize>,
+    _: &std::sync::atomic::AtomicBool,
+    _: bool,
+    _: &mut Vec<(usize, ConsensusError)>,
+) -> Result<(), ConsensusError> {
     Ok(())
 }
 

@@ -1,8 +1,8 @@
 //! `bip-schnorr-secp521r1` test vectors through the vendored C library.
 
 use rbitcoin_p521::{
-    is_valid_pubkey, parse_typed_seckey, pubkey_from_seckey, sign, verify, P521_PUBKEY_LEN,
-    P521_SIG_LEN,
+    is_valid_pubkey, parse_typed_seckey, pubkey_from_seckey, sign, verify, verify_batch,
+    verify_parsed, BatchItem, Pubkey, P521_PUBKEY_LEN, P521_SIG_LEN,
 };
 
 fn hex(s: &str) -> Vec<u8> {
@@ -171,4 +171,90 @@ fn p521_verify_refuses_other_sizes() {
     assert_eq!(sec1.len(), P521_PUBKEY_LEN + 1);
     assert!(!verify(&sig, &sec1, &msg));
     assert!(!is_valid_pubkey(&sec1));
+}
+
+#[test]
+fn p521_verify_batch_valid_tampered_empty_msg_and_multithreaded() {
+    struct OwnedItem {
+        sig: [u8; P521_SIG_LEN],
+        pk: Pubkey,
+        msg: Vec<u8>,
+    }
+    let make = |n: usize| -> Vec<OwnedItem> {
+        (0..n)
+            .map(|i| {
+                let mut sk = [0u8; 66];
+                sk[64] = (i >> 8) as u8;
+                sk[65] = (i as u8).saturating_add(1);
+                let pk_bytes = pubkey_from_seckey(&sk).expect("pk");
+                let pk = Pubkey::parse(&pk_bytes).expect("parse pk");
+                // Include an empty message at index 0 for n >= 2.
+                let msg = if i == 0 {
+                    Vec::new()
+                } else {
+                    vec![i as u8; (i % 48) + 1]
+                };
+                let sig = sign(&sk, &msg, None).expect("sign");
+                OwnedItem { sig, pk, msg }
+            })
+            .collect()
+    };
+    let check = |items: &[OwnedItem]| -> bool {
+        let refs: Vec<BatchItem<'_>> = items
+            .iter()
+            .map(|e| BatchItem {
+                sig: &e.sig,
+                pubkey: &e.pk,
+                msg: &e.msg,
+            })
+            .collect();
+        verify_batch(&refs)
+    };
+
+    // Sizes 0, 1, 2, 16, 64, 70 all pass.
+    for n in [0usize, 1, 2, 16, 64, 70] {
+        let items = make(n);
+        assert!(check(&items), "valid batch n={n}");
+        if n > 0 {
+            assert!(verify_parsed(&items[0].sig, &items[0].pk, &items[0].msg));
+        }
+    }
+
+    // Corrupted sig at 0, mid, and last fails; swapped msg and wrong pubkey fail.
+    let base = make(16);
+    for idx in [0usize, 7, 15] {
+        let mut bad = make(16);
+        bad[idx].sig[130] ^= 1;
+        assert!(!check(&bad), "corrupted sig at {idx}");
+    }
+    let mut swapped_msg = make(16);
+    swapped_msg[3].msg = base[4].msg.clone();
+    assert!(!check(&swapped_msg), "swapped msg");
+    let mut wrong_pk = make(16);
+    wrong_pk[5].pk = base[6].pk;
+    assert!(!check(&wrong_pk), "wrong pubkey");
+
+    // Empty slice and single bad item.
+    assert!(verify_batch(&[]));
+    let mut single_bad = make(1);
+    single_bad[0].sig[64] ^= 1;
+    assert!(!check(&single_bad));
+
+    // Concurrent threads exercise independent thread-local scratch arenas.
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..4)
+            .map(|t| {
+                s.spawn(move || {
+                    let items = make(16);
+                    assert!(check(&items), "thread {t} valid");
+                    let mut bad = make(16);
+                    bad[t].sig[10] ^= 1;
+                    assert!(!check(&bad), "thread {t} bad");
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }

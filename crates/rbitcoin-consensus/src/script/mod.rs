@@ -35,13 +35,133 @@ use classify::ScriptKind;
 
 pub use classify::is_anyone_can_spend;
 
+/// Flush threshold for queued P-521 Schnorr signatures (matches libsecp521r1's
+/// 512 KiB scratch arena = 128 Strauss points).
+pub(crate) const P521_BATCH_FLUSH: usize = 64;
+
+struct P521Queued {
+    job_idx: usize,
+    input_index: crate::block::InputIndex,
+    sig: [u8; rbitcoin_p521::P521_SIG_LEN],
+    pubkey: rbitcoin_p521::Pubkey,
+    msg: [u8; 32],
+}
+
+/// Per-chunk or per-job queue of parsed P-521 Schnorr verifications.
+///
+/// Allocates nothing when no Wayscript P-521 signature is encountered.
+pub(crate) struct P521Batch {
+    items: Vec<P521Queued>,
+    /// Last `job_idx` that already had a P-521 fault recorded under `keep_faults`
+    /// (prevents duplicate faults for one job across mid-job flushes).
+    last_fault_job: Option<usize>,
+}
+
+impl Default for P521Batch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl P521Batch {
+    pub(crate) const fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            last_fault_job: None,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn truncate(&mut self, mark: usize) {
+        self.items.truncate(mark);
+    }
+
+    fn push(
+        &mut self,
+        job_idx: usize,
+        input_index: crate::block::InputIndex,
+        sig: [u8; rbitcoin_p521::P521_SIG_LEN],
+        pubkey: rbitcoin_p521::Pubkey,
+        msg: [u8; 32],
+    ) {
+        self.items.push(P521Queued {
+            job_idx,
+            input_index,
+            sig,
+            pubkey,
+            msg,
+        });
+    }
+
+    /// Verify all queued P-521 signatures as a batch, falling back to single
+    /// verifies in exact submission order on failure so error attribution
+    /// matches submission order among queued signatures. Synchronous `Script`
+    /// and `Internal` errors on the same job take precedence (queued entries
+    /// for that job are truncated before returning).
+    ///
+    /// Returns `Ok(true)` only under `keep_faults` when `current_job` itself
+    /// failed (caller can skip remaining inputs of that job without recording
+    /// a second fault).
+    fn flush(
+        &mut self,
+        jobs: &[ScriptCheckJob],
+        base_idx: usize,
+        current_job: usize,
+        keep_faults: bool,
+        chunk_faults: &mut Vec<(usize, ConsensusError)>,
+    ) -> Result<bool, ConsensusError> {
+        if self.items.is_empty() {
+            return Ok(false);
+        }
+        let batch_items: Vec<rbitcoin_p521::BatchItem<'_>> = self
+            .items
+            .iter()
+            .map(|e| rbitcoin_p521::BatchItem {
+                sig: &e.sig,
+                pubkey: &e.pubkey,
+                msg: &e.msg,
+            })
+            .collect();
+        if rbitcoin_p521::verify_batch(&batch_items) {
+            self.items.clear();
+            return Ok(false);
+        }
+        drop(batch_items);
+        let mut current_failed = false;
+        let drained = std::mem::take(&mut self.items);
+        for entry in drained {
+            if !rbitcoin_p521::verify_parsed(&entry.sig, &entry.pubkey, &entry.msg) {
+                let err = annotate_script_err(
+                    ConsensusError::Script("P521_SIG".into()),
+                    &jobs[entry.job_idx - base_idx],
+                    entry.input_index,
+                );
+                if !keep_faults {
+                    return Err(err);
+                }
+                if self.last_fault_job != Some(entry.job_idx) {
+                    self.last_fault_job = Some(entry.job_idx);
+                    chunk_faults.push((entry.job_idx, err));
+                }
+                if entry.job_idx == current_job {
+                    current_failed = true;
+                }
+            }
+        }
+        Ok(current_failed)
+    }
+}
+
 /// Verify every input of a script job, or succeed when every input is pure
 /// anyone-can-spend.
 ///
 /// Pure anyone-can-spend is empty `scriptSig`, empty witness, and an
 /// `OP_TRUE` scriptPubKey on every input. `OP_TRUE` alone still runs.
-/// A later non-pure input verifies the whole transaction, including the
-/// leading pure inputs.
+/// A later non-pure input skips leading pure inputs (they always pass) and
+/// verifies from the first non-pure input onward.
 ///
 /// One shared [`bitcoin::sighash::SighashCache`] per tx for typed paths (P2WPKH /
 /// nested). P2TR hashes borrowed prevout scripts. Interpreter paths own a cache for the script eval so
@@ -55,22 +175,53 @@ pub use classify::is_anyone_can_spend;
 /// On failure, [`ConsensusError::Script`] messages are annotated with `txid=` and
 /// `vin=` so IBD logs name the failing spend (batch-first height alone is not enough).
 pub fn verify_job_all_inputs(job: &ScriptCheckJob) -> Result<(), ConsensusError> {
-    // JobTx may be shared wire Arc — always take &Transaction (not &JobTx).
-    let tx: &Transaction = &job.tx;
-    let mut inputs = job.inputs();
-    let Some(first) = inputs.next() else {
-        return Ok(());
-    };
-    let (value0, script0) = job.prevout_parts(first)?;
-    if !pure_anyone_can_spend(tx, first, script0) {
-        return verify_loaded_inputs_from(job, tx, first, value0, script0, inputs);
-    }
-    for i in inputs {
-        let (_, script) = job.prevout_parts(i)?;
-        if !pure_anyone_can_spend(tx, i, script) {
-            return verify_loaded_inputs(job, tx);
+    let batch = std::cell::RefCell::new(P521Batch::new());
+    let jobs = std::slice::from_ref(job);
+    let mut faults = Vec::new();
+    verify_job_inputs_batched(job, jobs, 0, 0, &batch, false, &mut faults)?;
+    let _ = batch.borrow_mut().flush(jobs, 0, 0, false, &mut faults)?;
+    Ok(())
+}
+
+/// Verify a contiguous chunk of script jobs sharing one [`P521Batch`] so P-521
+/// Schnorr signatures across jobs batch together up to [`P521_BATCH_FLUSH`].
+///
+/// Under `keep_faults`, warn-and-apply faults are pushed into `chunk_faults`
+/// (at most one fault per failing job) and verification continues; stop-class
+/// errors (such as `ConsensusError::Internal`) stop immediately and are returned.
+pub fn verify_script_chunk(
+    jobs: &[ScriptCheckJob],
+    base_idx: usize,
+    failed: &std::sync::atomic::AtomicBool,
+    keep_faults: bool,
+    chunk_faults: &mut Vec<(usize, ConsensusError)>,
+) -> Result<(), ConsensusError> {
+    let batch = std::cell::RefCell::new(P521Batch::new());
+    for (offset, job) in jobs.iter().enumerate() {
+        if failed.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        let job_idx = base_idx + offset;
+        match verify_job_inputs_batched(
+            job,
+            jobs,
+            base_idx,
+            job_idx,
+            &batch,
+            keep_faults,
+            chunk_faults,
+        ) {
+            Ok(()) => {}
+            Err(e) if keep_faults && crate::is_warn_and_apply(&e) => {
+                chunk_faults.push((job_idx, e));
+            }
+            Err(e) => return Err(e),
         }
     }
+    let last_job = base_idx + jobs.len().saturating_sub(1);
+    let _ = batch
+        .borrow_mut()
+        .flush(jobs, base_idx, last_job, keep_faults, chunk_faults)?;
     Ok(())
 }
 
@@ -92,52 +243,99 @@ fn midstate_row(job: &ScriptCheckJob) -> Result<&crate::TxScriptPrecompute, Cons
     }
 }
 
-fn verify_loaded_inputs(job: &ScriptCheckJob, tx: &Transaction) -> Result<(), ConsensusError> {
+#[allow(clippy::too_many_arguments)]
+fn verify_job_inputs_batched(
+    job: &ScriptCheckJob,
+    jobs: &[ScriptCheckJob],
+    base_idx: usize,
+    job_idx: usize,
+    batch: &std::cell::RefCell<P521Batch>,
+    keep_faults: bool,
+    chunk_faults: &mut Vec<(usize, ConsensusError)>,
+) -> Result<(), ConsensusError> {
+    // JobTx may be shared wire Arc — always take &Transaction (not &JobTx).
+    let tx: &Transaction = &job.tx;
     let mut inputs = job.inputs();
     let Some(first) = inputs.next() else {
         return Ok(());
     };
     let (value0, script0) = job.prevout_parts(first)?;
-    verify_loaded_inputs_from(job, tx, first, value0, script0, inputs)
-}
-
-fn verify_loaded_inputs_from(
-    job: &ScriptCheckJob,
-    tx: &Transaction,
-    first: crate::block::InputIndex,
-    value0: u64,
-    script0: &[u8],
-    rest: impl Iterator<Item = crate::block::InputIndex>,
-) -> Result<(), ConsensusError> {
+    let mut start_idx = 0usize;
+    let mut first_loaded = Some((first, value0, script0));
+    if pure_anyone_can_spend(tx, first, script0) {
+        let mut found = None;
+        for (offset, ii) in inputs.enumerate() {
+            let (value, script) = job.prevout_parts(ii)?;
+            if !pure_anyone_can_spend(tx, ii, script) {
+                found = Some((offset + 1, ii, value, script));
+                break;
+            }
+        }
+        let Some((off, ii, val, spk)) = found else {
+            return Ok(());
+        };
+        start_idx = off;
+        first_loaded = Some((ii, val, spk));
+    }
+    let mut mark = batch.borrow().len();
     let mut cache = None;
     let pre = midstate_row(job)?;
     let tap_spent = crypto::TapSpentHashes::default();
-    verify_input(
-        job,
-        first,
-        tx,
-        &mut cache,
-        pre,
-        &tap_spent,
-        Amount::from_sat(value0),
-        script0,
-    )
-    .map_err(|e| annotate_script_err(e, job, first))?;
-    for ii in rest {
-        let (value, script) = job.prevout_parts(ii)?;
-        verify_input(
+    let res = (|| -> Result<(), ConsensusError> {
+        let (first_ii, first_val, first_spk) = first_loaded.take().expect("loaded");
+        verify_input_batched(
             job,
-            ii,
+            first_ii,
             tx,
             &mut cache,
             pre,
             &tap_spent,
-            Amount::from_sat(value),
-            script,
+            Amount::from_sat(first_val),
+            first_spk,
+            Some((batch, job_idx)),
         )
-        .map_err(|e| annotate_script_err(e, job, ii))?;
+        .map_err(|e| annotate_script_err(e, job, first_ii))?;
+        if batch.borrow().len() >= P521_BATCH_FLUSH {
+            if batch
+                .borrow_mut()
+                .flush(jobs, base_idx, job_idx, keep_faults, chunk_faults)?
+            {
+                return Ok(());
+            }
+            mark = 0;
+        }
+        for ii in job.inputs().skip(start_idx + 1) {
+            let (value, script) = job.prevout_parts(ii)?;
+            verify_input_batched(
+                job,
+                ii,
+                tx,
+                &mut cache,
+                pre,
+                &tap_spent,
+                Amount::from_sat(value),
+                script,
+                Some((batch, job_idx)),
+            )
+            .map_err(|e| annotate_script_err(e, job, ii))?;
+            if batch.borrow().len() >= P521_BATCH_FLUSH {
+                if batch
+                    .borrow_mut()
+                    .flush(jobs, base_idx, job_idx, keep_faults, chunk_faults)?
+                {
+                    return Ok(());
+                }
+                mark = 0;
+            }
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        // Drop any P-521 sigs queued by this job before returning its sync error
+        // (so an Internal or sync Script error is never masked or double-counted).
+        batch.borrow_mut().truncate(mark);
     }
-    Ok(())
+    res
 }
 
 /// Append `txid=… vin=…` to script errors for operator diagnosis.
@@ -192,6 +390,34 @@ pub fn verify_input<'a>(
     amount: Amount,
     script: &[u8],
 ) -> Result<(), ConsensusError> {
+    verify_input_batched(
+        job,
+        input_index,
+        tx,
+        cache,
+        pre,
+        tap_spent,
+        amount,
+        script,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_input_batched<'a, 'b>(
+    job: &'b ScriptCheckJob,
+    input_index: crate::block::InputIndex,
+    tx: &'a Transaction,
+    cache: &mut Option<bitcoin::sighash::SighashCache<&'a Transaction>>,
+    pre: &crate::TxScriptPrecompute,
+    tap_spent: &'b crypto::TapSpentHashes,
+    amount: Amount,
+    script: &'b [u8],
+    p521_batch: Option<(&'b std::cell::RefCell<P521Batch>, usize)>,
+) -> Result<(), ConsensusError>
+where
+    'a: 'b,
+{
     let spk = bitcoin::script::Script::from_bytes(script);
     let input = &tx.input[input_index.get()];
     let has_witness = !input.witness.is_empty();
@@ -208,6 +434,7 @@ pub fn verify_input<'a>(
                 program,
                 amount,
                 script,
+                p521_batch,
             );
         }
     }
@@ -275,19 +502,22 @@ pub const PAY_TO_ANCHOR_PROGRAM: [u8; 2] = rbitcoin_primitives::P2A_PROGRAM;
 /// Policy: a v1 32-byte program before Taproot and pay-to-anchor succeed
 /// without DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM, as in Core.
 #[inline]
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)] // spent output is passed in; verify does not resolve it again
-pub fn verify_native_witness(
-    job: &ScriptCheckJob,
+#[allow(clippy::too_many_arguments)]
+fn verify_native_witness<'a, 'b>(
+    job: &'b ScriptCheckJob,
     input_index: crate::block::InputIndex,
-    tx: &Transaction,
+    tx: &'a Transaction,
     pre: &crate::TxScriptPrecompute,
-    tap_spent: &crypto::TapSpentHashes,
+    tap_spent: &'b crypto::TapSpentHashes,
     version: u8,
-    program: &[u8],
+    program: &'b [u8],
     amount: Amount,
-    script: &[u8],
-) -> Result<(), ConsensusError> {
+    script: &'b [u8],
+    p521_batch: Option<(&'b std::cell::RefCell<P521Batch>, usize)>,
+) -> Result<(), ConsensusError>
+where
+    'a: 'b,
+{
     if !tx.input[input_index.get()].script_sig.is_empty() {
         return Err(ConsensusError::Script("WITNESS_MALLEATED".into()));
     }
@@ -313,9 +543,16 @@ pub fn verify_native_witness(
             p2tr::verify(job, input_index, tx, tap_spent, amount, output_key, script)
         }
         (1, classify::ProgramLen::N32(_)) => Ok(()),
-        (2, classify::ProgramLen::N32(root)) if job.waystone_active => {
-            p2mr::verify(job, input_index, tx, tap_spent, amount, root, script)
-        }
+        (2, classify::ProgramLen::N32(root)) if job.waystone_active => p2mr::verify(
+            job,
+            input_index,
+            tx,
+            tap_spent,
+            amount,
+            root,
+            script,
+            p521_batch,
+        ),
         (1, classify::ProgramLen::Other(prog)) if prog == PAY_TO_ANCHOR_PROGRAM => Ok(()),
         _ => {
             if job.discourage_upgradable_witness {

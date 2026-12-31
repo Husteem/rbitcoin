@@ -475,6 +475,9 @@ pub struct EvalContext<'a> {
     pub validation_weight_left: Cell<i64>,
     /// Tapscript only: per-input sighash facts from the script-path spend.
     pub tapscript: Option<crypto::TapscriptExecData<'a>>,
+    /// Optional P-521 batch collector for Wayscript spends (flushed between
+    /// inputs / jobs by the caller, never inside `eval_script`).
+    pub(crate) p521_batch: Option<(&'a RefCell<super::P521Batch>, usize)>,
 }
 
 /// Placeholder row for a base sighash. Legacy `CHECKSIG` hashes through
@@ -595,12 +598,22 @@ impl<'a> EvalContext<'a> {
                 sig_version,
             )),
             tapscript: None,
+            p521_batch: None,
         }
     }
 
     /// Attach the tapleaf and annex facts of a BIP341 script-path spend.
     pub fn with_tapscript(mut self, exec: crypto::TapscriptExecData<'a>) -> Self {
         self.tapscript = Some(exec);
+        self
+    }
+
+    /// Attach a P-521 batch collector and job index for deferred verification.
+    pub(crate) fn with_p521_batch(
+        mut self,
+        batch: Option<(&'a RefCell<super::P521Batch>, usize)>,
+    ) -> Self {
+        self.p521_batch = batch;
         self
     }
 
@@ -1478,7 +1491,16 @@ impl WayKeyType {
         if self.has_secp521r1() {
             let (pk, next_pk) = pk_rest.split_at(P521_PUBKEY_LEN);
             let (comp_sig, next_sig) = sig_rest.split_at(rbitcoin_p521::P521_SIG_LEN);
-            if !rbitcoin_p521::verify(comp_sig, pk, &msg[..]) {
+            let parsed_pk = rbitcoin_p521::Pubkey::parse(pk)
+                .ok_or_else(|| ConsensusError::Script("P521_SIG".into()))?;
+            if let Some((batch, job_idx)) = ctx.p521_batch {
+                let sig_arr: [u8; rbitcoin_p521::P521_SIG_LEN] = comp_sig
+                    .try_into()
+                    .map_err(|_| ConsensusError::Script("P521_SIG".into()))?;
+                batch
+                    .borrow_mut()
+                    .push(job_idx, ctx.input_index, sig_arr, parsed_pk, msg);
+            } else if !rbitcoin_p521::verify_parsed(comp_sig, &parsed_pk, &msg[..]) {
                 return Err(ConsensusError::Script("P521_SIG".into()));
             }
             pk_rest = next_pk;
