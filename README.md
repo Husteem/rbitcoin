@@ -31,6 +31,9 @@ consensus/script** path.
 > 0.8, or 0.9 directory opens in place. The upgrade is one way: an older
 > binary then refuses the directory
 > ([`docs/operator/storage.md`](./docs/operator/storage.md)).
+> Coming from 0.10, read
+> [Upgrade from 0.10](./docs/operator/setup.md#upgrade-from-010) first: a
+> pruned node cannot go back.
 >
 > Electrum and Esplora need **`--sh-index`** (default off) for address
 > history. Report security issues privately: [`SECURITY.md`](./SECURITY.md).

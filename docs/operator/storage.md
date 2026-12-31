@@ -293,7 +293,7 @@ Order-of-magnitude costs (mainnet-class SSD; not a warranty):
 
 - **During IBD with sh_index=1:** modest extra work (run stream); after IBD, bulk materialize is typically **tens of minutes to a few hours**.
 - **Enable after tip already synced:** full recollect/materialize from Class A — **often multi-hour**; tip follow continues; Electrum waits until SH ready.
-- **Disable later:** tables are **left on disk** (no automatic purge). Re-enable may rematerialize.
+- **Disable later:** tables are **left on disk**, and nothing updates them. If a reorg disconnects a block while the index is off and a finished index is on disk, the next start with `--sh-index` rebuilds the whole index, however short the reorg. For the rest of that run, address queries answer `scripthash index rebuilding`, although no rebuild is running. After a restart with the index still off they answer `scripthash index disabled` again. To avoid the rebuild on a node you will index again, leave `--sh-index` on.
 
 Tip-follow readiness is **independent** of SH materialize (`tip_follow_ready` ≠ `sh_tip_ready`).
 
@@ -313,7 +313,7 @@ The node does not rebuild the index by itself. An old file stays as it is until 
 
 To rebuild, start once with `--sh-index` and `RBITCOIN_SH_FORCE_REBUILD=1`, and unset the variable once the rebuild has finished. It takes hours on mainnet, and address lookups are unavailable until it is done. The chain is not touched. The same rebuild repairs an index that has already lost payments this way.
 
-**Going back to 0.10.x:** it cannot open a file with a key. A rebuild, creating a new ingest file, or sealing/merging overflow files writes such files. 0.10.x then stops at start with `sh mphf: tag length`, `scripthash head slots not power of two`, or `tx.head fuse version` (the last comes from a keyed scripthash `.fuse8` file, not necessarily `tx.head`), with or without `--sh-index`. On 0.10.3 to 0.10.5, start once with `RBITCOIN_SH_FORCE_REBUILD=1`. On 0.10.0 to 0.10.2, stop the node, remove `store/scripthash*`, and start again. Either way the index is built again from the chain data.
+**Going back to 0.10.x** (a pruned node cannot: [Upgrade from 0.10](./setup.md#going-back-to-010)). It cannot open a file with a key. A rebuild, creating a new ingest file, or sealing/merging overflow files writes such files. 0.10.x then stops at start with `sh mphf: tag length`, `scripthash head slots not power of two`, or `tx.head fuse version` (the last comes from a keyed scripthash `.fuse8` file, not necessarily `tx.head`), with or without `--sh-index`. On 0.10.3 to 0.10.5, start once with `RBITCOIN_SH_FORCE_REBUILD=1`. On 0.10.0 to 0.10.2, stop the node, remove `store/scripthash*`, and start again. Either way the index is built again from the chain data.
 
 ### Abort / resume (tip materialize)
 

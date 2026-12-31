@@ -16,7 +16,9 @@ previous published line.
 
 Occupied **0.6.x** stores refuse (wipe and sync again). A 0.7, 0.8, or 0.9
 directory opens in place. The upgrade is one way: an older binary then refuses
-the directory ([`docs/operator/storage.md`](./docs/operator/storage.md)).
+the directory ([`docs/operator/storage.md`](./docs/operator/storage.md)). A 0.10
+directory opens in place too, and a pruned one cannot go back
+([upgrade from 0.10](./docs/operator/setup.md#upgrade-from-010)).
 
 The runbook is [`docs/operator/mainnet.md`](./docs/operator/mainnet.md).
 Day-to-day flags are [`docs/operator/`](./docs/operator/).

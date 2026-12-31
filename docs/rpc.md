@@ -539,6 +539,8 @@ A peer's block gets the same checks before it is held. A block that extends the 
 
 A client that disconnects before the answer does not cancel the submit.
 
+While initial block download owns the chain, a block that passes the checks before connect gets error `-28` `initial block download owns the chain`, also one that would only be a side branch. Send it again later. A block already on the chain, or one refused by those checks, answers as usual.
+
 A local store fault, including one reading the parent or tip header or a spent output, is RPC error `-25` (Core `state.IsError()`). A cancelled connect is `inconclusive`. Neither caches the block as invalid.
 
 A `time-too-new` reject is not cached, as in Core (`BLOCK_TIME_FUTURE`): once the node clock is within two hours of the block time, the same block is checked again. A `time-too-old` reject is not cached either, so a second submit still answers `time-too-old`. A block that does not extend the tip uses that same clock, including under `setmocktime`, and the same BIP22 reason as a tip block (`time-too-new`, `time-too-old`, `bad-diffbits`).
@@ -634,6 +636,13 @@ All networks. Disconnect/re-accept via `ChainHub`. Precious prefers equal-work s
 `reconsiderblock` clears the marks on the block, its ancestors, and its descendants, as Core. Another rejected branch stays rejected, also when it shares an invalidated ancestor with the block. That holds for the branches the node still tracks (up to 64 fork tips, up to 128 header tips, held blocks, and the `preciousblock` one); an older one can be accepted again if a peer or `submitblock` extends it. `invalidateblock` of genesis returns null and changes nothing, as Core.
 
 When a block of the next fork fails connect, `invalidateblock` marks it invalid, tries the next fork, and returns null, as Core.
+
+While initial block download owns the chain, these calls can answer `-1` `initial block download owns the chain`, where `submitblock` uses `-28`. Try again after catch-up.
+
+- `invalidateblock` answers it for any hash and changes nothing.
+- `reconsiderblock` answers it for any known block, after it has cleared the marks.
+- `preciousblock` answers it when it would have to look at a side branch, and changes nothing.
+- `generate`, `generatetoaddress`, and `generatetodescriptor` answer it for a count above 0. `generateblock` answers `-25` `TestBlockValidity failed: initial block download owns the chain`, unless `submit` is false.
 
 
 ## Manual bans (`setban` / `listbanned` / `clearbanned`)

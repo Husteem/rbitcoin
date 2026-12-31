@@ -44,6 +44,9 @@ peer port 48333, RPC port 48332. `--network testnet5` is BIP 95’s Testnet 5:
 BIP 54 from block 1, no minimum-difficulty blocks, peer port 18353, RPC port
 18352. It has no seeds yet, so name a peer with `--connect`.
 
+Coming from 0.10, read [Upgrade from 0.10](setup.md#upgrade-from-010) first.
+A pruned node cannot go back to 0.10.
+
 A 0.7, 0.8, or 0.9 directory opens in place, pruned or not. The upgrade
 is one way: an older binary then refuses the directory. What each schema
 does on open is the table in [`storage.md`](storage.md). A directory
