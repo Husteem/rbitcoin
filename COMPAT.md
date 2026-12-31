@@ -466,7 +466,7 @@ Confirmed rows are ordered by height, then by position in the block. The subscri
 A `from_height` above 0 (at most 8,064 heights) reads every create and the spend slots of the script's outputs, not the window's blocks.
 That read takes the same `--max-sh-creates` refusal and heavy-join turn as open history.
 Unconfirmed `get_history` rows include `fee` (same as `get_mempool`).
-`listunspent` mempool height is `0` or `-1` (unconfirmed parent).
+`listunspent` mempool height is always `0`, as in Fulcrum. In `get_history`, `get_mempool` and the status it is `-1` when a parent is unconfirmed.
 **Subscribe status is always full**.
 `blockchain.scripthash.unsubscribe` returns whether the connection was watching (frees a slot under `--electrum-max-subs`, default 10000 per connection).
 `listunspent` loads `txid.body` only for unspent creates.
@@ -536,9 +536,9 @@ A malformed request is still 1.
 The `-27` test needs the tx index, as RPC's does.
 `broadcast_package` wraps `accept_package` (Electrum **1.6**; P2P BIP331 still Q-48).
 Without `verbose`, it answers the 1.6 dictionary: `{"success": true}`, or `{"success": false, "errors": [{"txid", "error"}]}` for a refused package.
-A refusal names the member whose own admit failed, and every member when the package fails as a whole.
+A refusal names the member whose own admit failed, and every new member when the package fails as a whole.
 With `verbose`, it answers Core's `submitpackage` object, for a refused package too: `package_msg`, `tx-results` keyed by wtxid, and `replaced-transactions`.
-The package enters whole or not at all, with or without `verbose`, where Core can keep the members that pass alone. So when one member is refused, the others are `package-not-validated`.
+Members already in the mempool, under this witness or another, are set aside and reported as accepted, as Core does. One that the new members push out of a full mempool is reported as `mempool full`. With `verbose`, one that left the pool for another reason, such as a block, has a row with only its `txid`. The new members enter whole or not at all, with or without `verbose`, where Core can keep the members that pass alone. So when one member is refused, the other new ones are `package-not-validated`.
 A malformed request, an over-size package, and a node with no mempool are still JSON-RPC errors.
 
 ### transaction.testmempoolaccept

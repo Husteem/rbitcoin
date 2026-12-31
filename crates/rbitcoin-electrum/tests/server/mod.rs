@@ -585,7 +585,6 @@ async fn tcp_unsub_fees_package_and_shutdown() {
         };
         let high = pad_spend(funded, 1_000);
         let high_hex = rbitcoin_primitives::hex_encode(serialize(&high));
-        let high_id = high.compute_txid().to_string();
         pad.mp.admit(&high).expect("admit high-fee tx");
         let res = pad
             .call(
@@ -594,9 +593,10 @@ async fn tcp_unsub_fees_package_and_shutdown() {
                 json!([[high_hex]]),
             )
             .await;
-        assert!(
-            res["error"].is_null() && res["result"].to_string().contains(&high_id),
-            "expected txid {high_id} in broadcast_package result: {res}"
+        assert_eq!(
+            res["result"],
+            json!({"success": true}),
+            "a pooled member skips the fee screen: {res}"
         );
         pad.session.abort();
     }

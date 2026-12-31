@@ -74,18 +74,18 @@ impl HeaderMerkleCache {
         let before = hash_at(read, len - 1)?;
         let mut building = None;
         let (proof, kept) = if len <= HEADER_SEGMENT {
-            (plain_proof(len, index, leaf, read)?, None)
+            (plain_proof(len, index, leaf, read)?, Vec::new())
         } else {
             let whole = len / HEADER_SEGMENT;
-            let (kept, moved) = self.segments_for(whole, &mut building, read)?;
+            let kept = self.segments_for(whole, &mut building, read)?;
             let proof = segment_proof(&kept[..whole as usize], len, index, leaf, read)?;
-            (proof, Some((kept, moved)))
+            (proof, kept)
         };
         if hash_at(read, len - 1)? != before {
             return Err(MOVED);
         }
-        if let Some((kept, moved)) = kept {
-            self.keep(kept, moved);
+        if building.is_some() {
+            *self.segments.lock().unwrap_or_else(PoisonError::into_inner) = kept;
         }
         Ok(proof)
     }
@@ -93,36 +93,28 @@ impl HeaderMerkleCache {
     /// Kept roots checked against the chain and built up to `whole`. Before
     /// building it takes the build lock into `building`, held until the
     /// caller stores, and looks again: another proof may have built them.
+    /// Only the holder stores, so the roots it read are still the kept ones.
     fn segments_for<'a>(
         &'a self,
         whole: u32,
         building: &mut Option<MutexGuard<'a, ()>>,
         read: &mut Read<'_>,
-    ) -> Result<(Vec<Segment>, bool), QueryError> {
+    ) -> Result<Vec<Segment>, QueryError> {
         loop {
             let mut kept = self
                 .segments
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            let moved = drop_moved(&mut kept, whole, read)?;
+            drop_moved(&mut kept, whole, read)?;
             if kept.len() as u32 >= whole || building.is_some() {
                 while (kept.len() as u32) < whole {
                     let segment = build_segment(kept.len() as u32, read)?;
                     kept.push(segment);
                 }
-                return Ok((kept, moved));
+                return Ok(kept);
             }
             *building = Some(self.build.lock().unwrap_or_else(PoisonError::into_inner));
-        }
-    }
-
-    /// Stores `kept` when it holds more roots than the cache, or when it
-    /// dropped moved ones.
-    fn keep(&self, kept: Vec<Segment>, moved: bool) {
-        let mut cur = self.segments.lock().unwrap_or_else(PoisonError::into_inner);
-        if moved || kept.len() > cur.len() {
-            *cur = kept;
         }
     }
 }
@@ -188,11 +180,7 @@ fn segment_proof(
 /// Drops kept roots from the first one, among the `whole` this proof uses,
 /// whose last hash is no longer at its height. Checks from the top: an end
 /// still in place has every hash below it in place.
-fn drop_moved(
-    kept: &mut Vec<Segment>,
-    whole: u32,
-    read: &mut Read<'_>,
-) -> Result<bool, QueryError> {
+fn drop_moved(kept: &mut Vec<Segment>, whole: u32, read: &mut Read<'_>) -> Result<(), QueryError> {
     let used = kept.len().min(whole as usize);
     let mut valid = used;
     while valid > 0 {
@@ -205,7 +193,7 @@ fn drop_moved(
     if valid < used {
         kept.truncate(valid);
     }
-    Ok(valid < used)
+    Ok(())
 }
 
 /// Root of whole segment `k`, built only if its end reads the same before

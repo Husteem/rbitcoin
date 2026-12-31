@@ -369,3 +369,44 @@ fn concurrent_cold_proofs_build_once() {
     let read = total.load(Ordering::SeqCst);
     assert!(read < 6 * seg as usize, "{read} hashes read: built twice");
 }
+
+/// A proof that read the kept roots before a reorg and finishes after it
+/// leaves the roots another proof rebuilt meanwhile.
+#[test]
+fn a_warm_proof_does_not_put_old_roots_back() {
+    let seg = HEADER_SEGMENT;
+    let (old_len, new_len) = (3 * seg + 5, 2 * seg + 5);
+    let fork = seg + 10;
+    let old: Vec<[u8; 32]> = (0..old_len).map(|i| leaf(1, i)).collect();
+    let new: Vec<[u8; 32]> = (0..new_len)
+        .map(|i| {
+            if i < fork {
+                old[i as usize]
+            } else {
+                leaf(2, i)
+            }
+        })
+        .collect();
+    let cache = HeaderMerkleCache::default();
+    let reads = Cell::new(0);
+    cache
+        .proof(old_len, 3, old[3], source(&old, &reads))
+        .unwrap();
+
+    // Read 2 is the first after the warm proof copied the kept roots.
+    let warm = cache.proof(
+        seg + 5,
+        3,
+        old[3],
+        scripted(|i, start, count| {
+            if i == 2 {
+                cache
+                    .proof(new_len, 3, new[3], source(&new, &reads))
+                    .unwrap();
+            }
+            new[start as usize..(start + count) as usize].to_vec()
+        }),
+    );
+    assert_eq!(warm.unwrap(), whole_tree(&new[..seg as usize + 5], 3));
+    assert_warm(&cache, &new, new_len, 5);
+}

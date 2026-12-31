@@ -935,7 +935,8 @@ With hub attached, `transaction.broadcast` of non-hex and consensus-invalid reje
 Same pad: confirmed `outpoint.get_status` (`funder_height`, `spender_txhash`, and the spending block as `spender_height`); a vout past the outputs is `{}`.
 
 `broadcast_package` invalid hex / verbose reject / verbose success / non-verbose `{"success": true}`.
-A non-verbose refusal is `{"success": false, "errors": [...]}` naming the member that failed, and a refused package leaves no member in the pool.
+A non-verbose refusal is `{"success": false, "errors": [...]}` naming the member that failed, and a refused package leaves no new member in the pool.
+Members already pooled, also under another witness, are set aside and the new ones enter; one that the new members trim is `mempool full`.
 Mempool-spent outpoint is `spender_height` 0 with `spender_txhash`.
 Mempool verbose `transaction.get` is `confirmations=0` with no `time`/`blocktime`/`blockhash`.
 
@@ -965,7 +966,7 @@ Pre-taproot empty heights collapse into one notify.
 
 One `run_p2p` datadir: HTTP `sendrawtransaction` / `testmempoolaccept` (allowed, missing-or-spent, exact 100 sat/kvB min-relay accept + one-sat-under reject, RBF one-sat-short incremental reject + exact incremental accept).
 Esplora `POST /tx` parent and mempool child appear in `getrawmempool` and Electrum mempool/history (`fee` on unconfirmed, including child `height = -1`).
-Electrum `listunspent` of that child is `height=-1` and the parent UTXO drops.
+Electrum `listunspent` of that child has height `0` and the parent UTXO drops.
 
 Process `gettxout` / `getchaintips`.
 Esplora `POST /txs/package` 1p1c (including parent-alone below min-relay + paying child), 25-tx accept, 26-tx and over-weight `package too large`.

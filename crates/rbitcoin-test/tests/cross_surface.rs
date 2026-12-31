@@ -2128,7 +2128,10 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
         .iter()
         .find(|r| r["tx_hash"] == child_txid)
         .unwrap_or_else(|| panic!("listunspent missing child {child_txid}: {child_utxo}"));
-    assert_eq!(utxo_row["height"], -1, "{utxo_row}");
+    assert_eq!(
+        utxo_row["height"], 0,
+        "listunspent has no -1, unlike history: {utxo_row}"
+    );
     let parent_utxo = electrum_rpc(
         &mut el,
         25,
@@ -2158,6 +2161,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
         .iter()
         .find(|r| r["tx_hash"] == child_txid)
         .unwrap_or_else(|| panic!("get_mempool missing child {child_txid}: {child_mem}"));
+    assert_eq!(child_mem_row["height"], -1, "{child_mem_row}");
     assert_eq!(
         child_mem_row["fee"].as_i64(),
         Some(child_fee),

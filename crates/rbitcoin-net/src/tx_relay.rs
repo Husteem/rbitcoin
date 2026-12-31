@@ -1076,12 +1076,24 @@ pub struct PackageAdmitted {
     pub package_floor_sat_kvb: Option<u64>,
 }
 
+impl PackageAdmitted {
+    /// Whether the package put `txid` out of the pool, as a replacement or in
+    /// a trim.
+    pub fn removed(&self, txid: &Txid) -> bool {
+        self.members
+            .iter()
+            .any(|r| r.replaced.contains(txid) || r.evicted.contains(txid))
+    }
+}
+
 /// A refused package admit. `member` is the tx whose own admit failed; a
 /// refusal of the package as a whole names none.
 #[derive(Debug)]
 pub struct PackageReject {
     pub member: Option<Txid>,
     pub error: AcceptError,
+    /// Pool txs that made room for the package and did not come back.
+    pub evicted: Box<[Txid]>,
 }
 
 impl PackageReject {
@@ -1089,6 +1101,7 @@ impl PackageReject {
         Self {
             member: Some(txid),
             error,
+            evicted: Box::default(),
         }
     }
 
@@ -1096,6 +1109,7 @@ impl PackageReject {
         Self {
             member: None,
             error,
+            evicted: Box::default(),
         }
     }
 }
@@ -7540,7 +7554,10 @@ impl MempoolHub {
                         }
                         hub.publish_fee_floor_in(&g);
                         (
-                            Err(PackageReject::member(id, e)),
+                            Err(PackageReject {
+                                evicted: absent.into(),
+                                ..PackageReject::member(id, e)
+                            }),
                             UnbroadcastDirty {
                                 added: false,
                                 dropped: unsaved,
@@ -7565,7 +7582,10 @@ impl MempoolHub {
                             }
                             hub.publish_fee_floor_in(&g);
                             (
-                                Err(PackageReject::whole(AcceptError::Policy("mempool full"))),
+                                Err(PackageReject {
+                                    evicted: absent.into(),
+                                    ..PackageReject::whole(AcceptError::Policy("mempool full"))
+                                }),
                                 UnbroadcastDirty {
                                     added: false,
                                     dropped: unsaved,
@@ -7606,6 +7626,9 @@ impl MempoolHub {
                             }
                             dirty.dropped |= unsaved;
                             hub.publish_fee_floor_in(&g);
+                            if let Some(last) = accepted.last_mut() {
+                                last.evicted.extend(trim_gone);
+                            }
                             (Ok(accepted), dirty, chunk_fees, g.last_accept_stages, anns)
                         }
                     }
@@ -7633,6 +7656,7 @@ impl MempoolHub {
                 }
                 Err(rej) => Err(PackageReject {
                     member: rej.member,
+                    evicted: rej.evicted,
                     error: hub.note_accept_failure(us, rej.error),
                 }),
             }
