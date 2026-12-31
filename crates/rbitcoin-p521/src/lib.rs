@@ -45,11 +45,18 @@ struct SignContext(*mut P521Context);
 
 impl Drop for SignContext {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` came from `secp521r1_context_create` and is destroyed once.
-            unsafe { secp521r1_context_destroy(self.0) };
-        }
+        // SAFETY: `self.0` is non-null (asserted at creation), came from
+        // `secp521r1_context_create`, and is destroyed once.
+        unsafe { secp521r1_context_destroy(self.0) };
     }
+}
+
+fn wipe_bytes(buf: &mut [u8]) {
+    for b in buf {
+        // SAFETY: `b` is a valid exclusive reference inside `buf`.
+        unsafe { ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 extern "C" {
@@ -220,7 +227,7 @@ pub fn pubkey_from_seckey(seckey: &[u8; 66]) -> Option<[u8; P521_PUBKEY_LEN]> {
                 ) == 1
                 && outlen == P521_PUBKEY_LEN
         };
-        kp.data.fill(0);
+        wipe_bytes(&mut kp.data);
         ok.then_some(out)
     })
 }
@@ -253,7 +260,7 @@ pub fn sign(
                     aux_ptr,
                 ) == 1
         };
-        kp.data.fill(0);
+        wipe_bytes(&mut kp.data);
         ok.then_some(sig)
     })
 }

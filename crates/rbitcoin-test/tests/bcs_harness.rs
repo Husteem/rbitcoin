@@ -25,9 +25,21 @@ fn bcs_harness_verifies_the_draft_vectors_under_their_flag_names() {
     let mut want = Vec::new();
     for entry in &entries {
         let comment = entry["comment"].as_str().expect("comment");
-        // Obsolete 132-byte Hashstone P-521 rows; replaced in the next PR.
+        // Skip only the obsolete 132-byte-sig Hashstone P-521 rows (131/132/133B
+        // witness items); non-signature P-521 rows still run.
         let lower = comment.to_ascii_lowercase();
-        if lower.contains("p521") || lower.contains("p-521") {
+        let is_obsolete_p521 = (lower.contains("p521") || lower.contains("p-521"))
+            && ["success", "failure"].iter().any(|k| {
+                entry.get(k).is_some_and(|s| {
+                    s["witness"].as_array().is_some_and(|ws| {
+                        ws.iter().any(|w| {
+                            let n = w.as_str().expect("witness hex").len() / 2;
+                            (131..=133).contains(&n)
+                        })
+                    })
+                })
+            });
+        if is_obsolete_p521 {
             continue;
         }
         let flags: Vec<&str> = entry["flags"].as_str().expect("flags").split(',').collect();
@@ -70,7 +82,7 @@ fn bcs_harness_verifies_the_draft_vectors_under_their_flag_names() {
             ));
         }
     }
-    for tier in ["p2mr/", "c2/"] {
+    for tier in ["p2mr/", "c2/", "p521/"] {
         assert!(
             want.iter().any(|(c, _)| c.starts_with(tier)),
             "{tier} entries ran"
