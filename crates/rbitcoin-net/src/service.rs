@@ -236,6 +236,11 @@ impl P2PNode {
                 if dial_shutdown.load(Ordering::SeqCst) {
                     break;
                 }
+                // Core `OpenNetworkConnection` drops a dial quietly while the
+                // network is off, so `addnode onetry` still answers null.
+                if !dial_peers.network_active() {
+                    continue;
+                }
                 let hub = dial_hub.clone();
                 let peers = dial_peers.clone();
                 let ua = dial_ua.clone();
@@ -281,7 +286,7 @@ impl P2PNode {
                 if retry_shutdown.load(Ordering::SeqCst) {
                     break;
                 }
-                if retry_hub.catch_up_running() {
+                if retry_hub.catch_up_running() || !retry_peers.network_active() {
                     continue;
                 }
                 retry_peers.redial_remembered_off_runtime().await;
@@ -439,6 +444,11 @@ impl P2PNode {
         if let Err(msg) = self.peers.trust_allows_net(peer) {
             return Err(NetError::Consensus(msg));
         }
+        let offs = self.peers.network_off_spells();
+        // This dial skips the queue, so it checks the flag itself.
+        if !self.peers.network_active() {
+            return Err(NetError::Protocol(crate::NETWORK_NOT_ACTIVE));
+        }
         let target = DialTarget::from_net(peer);
         let prepared = prepare_outbound_session(
             target,
@@ -453,7 +463,8 @@ impl P2PNode {
             self.dialer.clone(),
         )
         .await;
-        self.peers.note_dial_result(peer, prepared.as_ref().err());
+        self.peers
+            .note_dial_result(peer, prepared.as_ref().err(), offs);
         let prepared = prepared?;
         let handle = tokio::spawn(async move {
             let _ = run_prepared_outbound(prepared).await;
@@ -587,6 +598,13 @@ impl InboundService {
         crate::reactor::assert_not_reactor("inbound admission policy");
         let peer = endpoint.net;
         if self.shutdown.load(Ordering::SeqCst) {
+            return None;
+        }
+        if !self.peers.network_active() {
+            rbitcoin_log::debug!(
+                P2p,
+                "connection from {peer} dropped: not accepting new connections"
+            );
             return None;
         }
         #[cfg(debug_assertions)]
@@ -1072,12 +1090,15 @@ pub async fn run_outbound_session(
     typ: PeerConnType,
     dialer: crate::socks::Dialer,
 ) -> Result<(), NetError> {
+    // The queue checked the flag before this: a spell since then moves the
+    // count or is refused as network off.
+    let offs = peers.network_off_spells();
     if typ == PeerConnType::Feeler {
         let DialTarget::Socket(addr) = peer else {
             return Err(NetError::Encode("feeler requires ip:port target".into()));
         };
         let out = feeler_dial(addr, magic, &hub, &peers, &user_agent, &dialer).await;
-        peers.note_dial_result(crate::NetAddr::from_socket(addr), out.as_ref().err());
+        peers.note_dial_result(crate::NetAddr::from_socket(addr), out.as_ref().err(), offs);
         return out;
     }
     let peer_net = peer.net_addr();
@@ -1094,7 +1115,7 @@ pub async fn run_outbound_session(
         dialer,
     )
     .await;
-    peers.note_dial_result(peer_net, prepared.as_ref().err());
+    peers.note_dial_result(peer_net, prepared.as_ref().err(), offs);
     run_prepared_outbound(prepared?).await
 }
 

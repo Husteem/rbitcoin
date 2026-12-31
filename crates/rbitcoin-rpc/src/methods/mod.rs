@@ -68,6 +68,7 @@ pub fn rpc_call_reads_store(method: &str) -> bool {
             | "getnettotals"
             | "getpeerinfo"
             | "ping"
+            | "setnetworkactive"
             | "setban"
             | "listbanned"
             | "clearbanned"
@@ -837,6 +838,7 @@ pub fn dispatch_inner(ctx: &RpcContext, method: &str, params: RpcParams) -> Resu
             addnode(ctx, &params)
         }
         "disconnectnode" => disconnectnode(ctx, &params),
+        "setnetworkactive" => setnetworkactive(ctx, &params),
         "setban" => setban(ctx, &params),
         "listbanned" => {
             params.reject_unknown(&[])?;
@@ -1010,6 +1012,7 @@ pub const METHOD_LIST: &[&str] = &[
     "ping",
     "addnode",
     "disconnectnode",
+    "setnetworkactive",
     "setban",
     "listbanned",
     "clearbanned",
@@ -1229,6 +1232,13 @@ pub const NAMED_HELP: &[(&str, &str)] = &[
         "getpeerinfo\n\
          Returns data about each connected network node as a json array of objects.\n\
          Valid networks: (ipv4, ipv6, onion, i2p, cjdns, not_publicly_routable)",
+    ),
+    (
+        "setnetworkactive",
+        "setnetworkactive state\n\
+         Disable/enable all p2p network activity. false stops every peer and\n\
+         dials, accepts and publishes no session until it is true again; RPC,\n\
+         the store and the mempool stay up. Returns the state after the call.",
     ),
     (
         "setban",

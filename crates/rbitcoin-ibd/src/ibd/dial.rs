@@ -219,6 +219,17 @@ pub enum DialFailKind {
     /// strike, so the address is dialable again the moment the ban
     /// is lifted.
     Banned,
+    /// Refused, or ended by an off spell, while `setnetworkactive false`
+    /// held: a policy outcome like [`Self::Banned`], with nothing recorded
+    /// against the address.
+    NetworkOff,
+}
+
+impl DialFailKind {
+    /// A refusal by local policy, not a transport outcome.
+    pub fn is_policy(self) -> bool {
+        matches!(self, Self::Banned | Self::NetworkOff)
+    }
 }
 
 #[doc(hidden)]
@@ -314,6 +325,7 @@ impl Dials {
     /// rule. Otherwise the wave is ranked book picks, at most one per
     /// netgroup, never in the group of an `occupied` (live) addr.
     /// `represented` carries the live full-relay/manual destination identities.
+    /// Empty while the network is off.
     pub fn start_wave(
         &mut self,
         book: &AddrMan,
@@ -326,7 +338,10 @@ impl Dials {
         let started = Instant::now();
         self.settles_at = self.tasks.is_empty().then_some(started);
         self.wave.clear();
-        if count == 0 || book.is_empty() {
+        // Counted before the network check: a spell that starts after it
+        // moves the count every dial of this wave compares against.
+        let offs = network_off_spells(self.env.perms.as_deref());
+        if count == 0 || book.is_empty() || network_off(self.env.perms.as_deref()) {
             return Vec::new();
         }
         already.extend(self.withheld(book));
@@ -358,7 +373,7 @@ impl Dials {
         };
         for &addr in &candidates {
             if already.insert(addr) {
-                self.spawn(addr, tip_h);
+                self.spawn(addr, tip_h, offs);
             }
         }
         if !candidates.is_empty() {
@@ -377,7 +392,7 @@ impl Dials {
             .unwrap_or(env.connect_timeout)
     }
 
-    fn spawn(&mut self, addr: NetAddr, tip_h: Option<u32>) {
+    fn spawn(&mut self, addr: NetAddr, tip_h: Option<u32>, offs: u64) {
         let env = &self.env;
         let id = next_peer_id();
         let conn_type = ibd_conn_type(&env.connect, addr);
@@ -386,23 +401,28 @@ impl Dials {
         let to = env.dialer.connect_timeout(addr, env.connect_timeout);
         let (magic, local_addr) = (env.magic, env.local_addr);
         let (sinks, dialer, perms) = (env.sinks.clone(), env.dialer.clone(), env.perms.clone());
+        // An off spell can end a dial with an ordinary error (the sweep
+        // stops an I2P dial's hub row as a plain disconnect), so the error
+        // alone cannot tell: compare the spell count.
+        let hub = perms.clone();
         let task = self.tasks.spawn(async move {
             let fut = spawn_peer(
                 id, addr, magic, local_addr, tip_h, sinks, dialer, perms, conn_type,
             );
-            match tokio::time::timeout(to, fut).await {
-                Ok(Ok(slot)) => Ok(slot),
-                Ok(Err(e)) => {
-                    let kind = classify_dial_err(&e);
-                    Err((id, addr, kind, e.to_string()))
+            let (kind, msg) = match tokio::time::timeout(to, fut).await {
+                Ok(Ok(mut slot)) => {
+                    slot.dial_offs = offs;
+                    return Ok(slot);
                 }
-                Err(_) => Err((
-                    id,
-                    addr,
-                    DialFailKind::Network,
-                    format!("connect timeout ({to:?})"),
-                )),
-            }
+                Ok(Err(e)) => (classify_dial_err(&e), e.to_string()),
+                Err(_) => (DialFailKind::Network, format!("connect timeout ({to:?})")),
+            };
+            let kind = if network_on_since(hub.as_deref(), offs) {
+                kind
+            } else {
+                DialFailKind::NetworkOff
+            };
+            Err((id, addr, kind, msg))
         });
         self.pending.insert(task.id(), addr);
         self.wave.insert(task.id());
@@ -529,13 +549,13 @@ pub fn apply_dial_result(
     now: Instant,
 ) {
     for &addr in &result.attempted {
-        // A ban refusal is not an attempt outcome either: the recent-
-        // attempt window must not keep the address out of selection
-        // once the ban is lifted.
+        // A ban or network-off refusal is not an attempt outcome either:
+        // the recent-attempt window must not keep the address out of
+        // selection once the ban is lifted or the network is back.
         if result
             .failed
             .iter()
-            .any(|&(a, k)| a == addr && k == DialFailKind::Banned)
+            .any(|&(a, k)| a == addr && k.is_policy())
         {
             continue;
         }
@@ -546,7 +566,7 @@ pub fn apply_dial_result(
         addr_cooldown.remove(&s.net);
     }
     for &(addr, kind) in &result.failed {
-        if kind == DialFailKind::Banned {
+        if kind.is_policy() {
             // A policy refusal says nothing about the transport: no
             // failure flag, no cooldown, no strike.
             continue;
@@ -810,22 +830,54 @@ pub fn dial_result_banned(perms: Option<&rbitcoin_net::peers::PeerHub>, net: Net
 /// disconnects PeerHub sessions itself, but IBD slots live outside
 /// the hub, so the sync loop sweeps them with this on its cadence.
 pub fn drop_banned_slots(st: &mut super::state::IbdWorkState) {
-    let Some(p) = st.perms.as_ref() else { return };
-    let banned: Vec<usize> = st
+    let Some(p) = st.perms.clone() else { return };
+    drop_slots_where(st, |s| p.net_banned(s.net));
+}
+
+/// Whether `setnetworkactive false` holds. No hub wired: never.
+pub fn network_off(perms: Option<&rbitcoin_net::peers::PeerHub>) -> bool {
+    perms.is_some_and(|p| !p.network_active())
+}
+
+/// [`rbitcoin_net::peers::PeerHub::network_off_spells`]. No hub wired: 0.
+pub fn network_off_spells(perms: Option<&rbitcoin_net::peers::PeerHub>) -> u64 {
+    perms.map_or(0, |p| p.network_off_spells())
+}
+
+/// The network stayed on since `offs` was counted and is on now. Count
+/// `offs` before looking at the network, so a spell that starts between
+/// the two is never in it. Catch-up treats an empty result as a dark
+/// network only when this holds for the attempt that produced it.
+pub fn network_on_since(perms: Option<&rbitcoin_net::peers::PeerHub>, offs: u64) -> bool {
+    network_off_spells(perms) == offs && !network_off(perms)
+}
+
+/// Drop every slot an off spell has reached: the network is off, or a spell
+/// started after its dial ([`PeerSlot::dial_offs`]), however short.
+/// `set_network_active` stops PeerHub sessions; IP and onion slots live
+/// outside the hub, so the sync loop sweeps them with this beside
+/// [`drop_banned_slots`].
+pub fn drop_slots_while_network_off(st: &mut super::state::IbdWorkState) {
+    let perms = st.perms.clone();
+    drop_slots_where(st, |s| !network_on_since(perms.as_deref(), s.dial_offs));
+}
+
+fn drop_slots_where(st: &mut super::state::IbdWorkState, drop: impl Fn(&PeerSlot) -> bool) {
+    let gone: Vec<usize> = st
         .slots
         .iter()
-        .filter(|s| s.alive && p.net_banned(s.net))
+        .filter(|s| s.alive && drop(s))
         .map(|s| s.id)
         .collect();
-    if banned.is_empty() {
+    if gone.is_empty() {
         return;
     }
-    for peer in &banned {
+    for peer in &gone {
         let freed = release_peer_block_work(&mut st.slots, &mut st.inflight, &mut st.body, *peer);
         st.reopen_for_densify(&freed);
         forget_peer(st, *peer);
     }
-    st.slots.retain(|s| !banned.contains(&s.id));
+    st.slots.retain(|s| !gone.contains(&s.id));
 }
 
 /// Remove the slots of peers that are gone. Whatever marked a slot dead

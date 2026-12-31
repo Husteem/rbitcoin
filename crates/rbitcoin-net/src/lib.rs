@@ -188,3 +188,7 @@ pub use versionbits_warn::{trust_warning_line, versionbit_warning_strings};
 /// of seed addresses (typically `2 × target`, clamped) so failed connects still
 /// leave enough live peers.
 pub const DEFAULT_IBD_TARGET_PEERS: u32 = 16;
+
+/// `NetError::Protocol` text for a session or dial refused while
+/// `setnetworkactive false` holds.
+pub(crate) const NETWORK_NOT_ACTIVE: &str = "network not active";

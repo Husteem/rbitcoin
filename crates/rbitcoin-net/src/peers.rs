@@ -2630,6 +2630,10 @@ pub struct PeerHub {
     pub net_perms: Mutex<crate::net_permissions::NetPermTable>,
     /// Listeners accept only after startup publishes endpoints and permissions.
     inbound_open: tokio::sync::watch::Sender<bool>,
+    /// Core `fNetworkActive`, cleared by `setnetworkactive false`.
+    network_active: tokio::sync::watch::Sender<bool>,
+    /// Times `network_active` went from on to off.
+    network_off_spells: AtomicU64,
     #[cfg(debug_assertions)]
     pub(crate) inbound_policy_entries: AtomicUsize,
     /// Misbehavior keys → unix second the refusal ends. In memory only.
@@ -2979,6 +2983,8 @@ impl PeerHub {
             mempool: Mutex::new(None),
             net_perms: Mutex::new(crate::net_permissions::NetPermTable::default()),
             inbound_open: tokio::sync::watch::channel(true).0,
+            network_active: tokio::sync::watch::channel(true).0,
+            network_off_spells: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             inbound_policy_entries: AtomicUsize::new(0),
             discouraged_addrs: Mutex::new(HashMap::new()),
@@ -3103,6 +3109,48 @@ impl PeerHub {
     pub(crate) async fn wait_inbound_open(&self) {
         let mut open = self.inbound_open.subscribe();
         let _ = open.wait_for(|o| *o).await;
+    }
+
+    /// False after `setnetworkactive false`, until it is set true again.
+    pub fn network_active(&self) -> bool {
+        *self.network_active.borrow()
+    }
+
+    /// How many times the network has gone off, so a caller can tell an
+    /// off spell happened between two looks even if it is on again.
+    pub fn network_off_spells(&self) -> u64 {
+        self.network_off_spells.load(Ordering::SeqCst)
+    }
+
+    /// Core `CConnman::SetNetworkActive`. Off stops every session, and no
+    /// session is dialed, accepted or published until it is on again: the
+    /// flag is set before the sweep, and [`Self::register_handshaken_net`]
+    /// reads it under the live-table lock the sweep takes, so a session
+    /// either is refused there or is in the table the sweep stops.
+    pub fn set_network_active(&self, active: bool) {
+        rbitcoin_log::info!("SetNetworkActive: {active}");
+        let changed = self.network_active.send_if_modified(|on| {
+            let changed = std::mem::replace(on, active) != active;
+            if changed && !active {
+                self.network_off_spells.fetch_add(1, Ordering::SeqCst);
+            }
+            changed
+        });
+        if changed && !active {
+            for p in self.live_peers() {
+                // Set true again meanwhile: leave the rest connected.
+                if self.network_active() {
+                    break;
+                }
+                self.disconnect_id(p.id);
+            }
+        }
+    }
+
+    /// Wait until the network is active, or the hub is gone.
+    pub async fn wait_network_active(&self) {
+        let mut on = self.network_active.subscribe();
+        let _ = on.wait_for(|on| *on).await;
     }
 
     /// Admission attempts that entered the synchronous inbound policy check.
@@ -3566,8 +3614,24 @@ impl PeerHub {
     /// own dials. Only an address already in the book is touched. As in Core
     /// (`fCountFailure`), an unreachable address counts only while another
     /// outbound session is up: otherwise this node may be the one offline.
-    pub(crate) fn note_dial_result(&self, addr: crate::NetAddr, failed: Option<&NetError>) {
-        if matches!(failed, Some(NetError::Protocol("banned" | "discouraged"))) {
+    /// A failure is not counted either when an off spell may have caused
+    /// it: the network is off, the dial was refused for that, or a spell
+    /// started after `offs` was counted at the dial's start.
+    pub(crate) fn note_dial_result(
+        &self,
+        addr: crate::NetAddr,
+        failed: Option<&NetError>,
+        offs: u64,
+    ) {
+        if matches!(
+            failed,
+            Some(NetError::Protocol(
+                "banned" | "discouraged" | crate::NETWORK_NOT_ACTIVE
+            ))
+        ) {
+            return;
+        }
+        if failed.is_some() && (self.network_off_spells() != offs || !self.network_active()) {
             return;
         }
         let v1_only = failed.is_some_and(NetError::peer_lacks_v2);
@@ -4711,8 +4775,9 @@ impl PeerHub {
     /// `ban_add` scans the live table under the same lock, so a ban added at
     /// any moment either refuses this publication or sees the published
     /// row and disconnects it. Refused as `Disconnected` when `from` was
-    /// stopped: [`Self::disconnect_id`] stops a row under the live-table
-    /// lock, so it too either refuses this or finds the published row.
+    /// stopped, and as `network not active` when the network is off:
+    /// [`Self::disconnect_id`] stops a row under the live-table lock, so it
+    /// too either refuses this or finds the published row.
     /// The caller drops the connecting row.
     pub fn register_handshaken_net(
         self: &Arc<Self>,
@@ -4768,6 +4833,9 @@ impl PeerHub {
             let mut live = self.live.write().unwrap_or_else(|e| e.into_inner());
             if from.disconnect_requested() {
                 return Err(NetError::Disconnected);
+            }
+            if !self.network_active() {
+                return Err(NetError::Protocol(crate::NETWORK_NOT_ACTIVE));
             }
             // Not `unregister` first: `from` never relayed a tx, and an orphan
             // erase queued for its id would hit the row put here.
@@ -5503,11 +5571,15 @@ impl PeerHub {
 
     /// Queue one `typ` dial of `addr`.
     ///
-    /// False when that target is already live, already in flight, or the
-    /// dialer is gone. [`Self::claim_dial`] is the only gate, so a second
+    /// False when the network is off, that target is already live or
+    /// already in flight, or the dialer is gone. [`Self::claim_dial`] is the only gate, so a second
     /// call does not stack a connect.
     #[doc(hidden)]
     pub fn dial_once(&self, addr: crate::NetAddr, typ: PeerConnType) -> bool {
+        // False, so the refill notes no attempt against the address.
+        if !self.network_active() {
+            return false;
+        }
         let target = DialTarget::from_net(addr);
         let Some(claim) = self.claim_dial(&target) else {
             return false;

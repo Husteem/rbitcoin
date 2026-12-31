@@ -433,6 +433,298 @@ async fn ibd_redial_keeps_dialing_until_a_peer_or_cancel() {
     peer.shutdown().await;
 }
 
+/// `setnetworkactive false` mid catch-up stops every catch-up peer, and a
+/// dial round then finds nothing. That is not a dark network: catch-up waits
+/// it out, even under `Peerless::GiveUp`, and dials again once the network is
+/// back on. The peer here completes the handshake, claims a taller chain,
+/// and answers nothing after it, so catch-up keeps it until the network goes
+/// off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ibd_waits_out_network_off() {
+    use rbitcoin_net::peers::{PeerEndpoint, PeerHub};
+
+    let dir = tmp_dir("network-off");
+    let node = start_node(&dir).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let quiet = listener.local_addr().unwrap();
+    let handshake = |stream, from| async move {
+        let endpoint = PeerEndpoint {
+            addr: from,
+            net: rbitcoin_net::NetAddr::Ip(from),
+            addrbind: rbitcoin_net::NetAddr::Ip(quiet),
+        };
+        rbitcoin_net::peer::inbound_connect_and_handshake(
+            stream,
+            bitcoin::p2p::Magic::REGTEST,
+            endpoint,
+            100,
+            "/rbitcoin:quiet/",
+            &PeerHub::new(),
+        )
+        .await
+        .expect("handshake with the catch-up dial")
+    };
+
+    let mut cfg = IbdConfig::for_test();
+    cfg.target_peers = 1;
+    cfg.initial_dial_waves = 1;
+    assert_eq!(cfg.peerless, rbitcoin_ibd::Peerless::GiveUp);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let peers = [rbitcoin_net::NetAddr::Ip(quiet)];
+    let mut sync = Box::pin(rbitcoin_ibd::sync_cancellable(
+        &node,
+        &peers,
+        cfg,
+        Some(Arc::clone(&cancel)),
+    ));
+
+    // Off once right after the first peer connects, then again once the
+    // sync loop has asked it for headers. Either way catch-up waits. Last,
+    // off and straight back on: a spell shorter than a loop turn still
+    // closes the peer, and the redial that follows is not held back.
+    for (main_loop, quick) in [(false, false), (true, false), (true, true)] {
+        let (stream, from) = tokio::select! {
+            r = &mut sync => panic!("catch-up ended instead of dialing: {r:?}"),
+            a = tokio::time::timeout(Duration::from_secs(10), listener.accept()) => {
+                a.expect("catch-up dials the peer").unwrap()
+            }
+        };
+        let (_ver, mut reader, _writer, socket, _row) = handshake(stream, from).await;
+        if main_loop {
+            let asked = async {
+                loop {
+                    let m = reader
+                        .read_frame_with_progress(
+                            bitcoin::p2p::Magic::REGTEST,
+                            |_, _| {},
+                            |_| Ok(()),
+                        )
+                        .await
+                        .expect("the peer stays up until the network goes off");
+                    if m.command.starts_with(b"getheaders") {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                r = &mut sync => panic!("catch-up ended before asking headers: {r:?}"),
+                _ = asked => {}
+            }
+        }
+        node.peers.set_network_active(false);
+        if quick {
+            node.peers.set_network_active(true);
+        }
+        // Catch-up drops the peer itself: read until the node closes it.
+        let closed = async {
+            while reader
+                .read_frame_with_progress(bitcoin::p2p::Magic::REGTEST, |_, _| {}, |_| Ok(()))
+                .await
+                .is_ok()
+            {}
+        };
+        tokio::select! {
+            r = &mut sync => panic!("catch-up ended while the network was off: {r:?}"),
+            c = tokio::time::timeout(Duration::from_secs(5), closed) => {
+                c.expect("catch-up closes its peer when the network goes off");
+            }
+        }
+        if !quick {
+            // Several catch-up turns with no live peer and nothing to dial.
+            tokio::select! {
+                r = &mut sync => panic!("catch-up gave up while the network was off: {r:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+            }
+            node.peers.set_network_active(true);
+        }
+        drop((reader, socket));
+    }
+    let (stream, from) = tokio::select! {
+        r = &mut sync => panic!("catch-up ended instead of dialing again: {r:?}"),
+        a = tokio::time::timeout(Duration::from_secs(2), listener.accept()) => {
+            a.expect("catch-up dials again at once, with no cooldown").unwrap()
+        }
+    };
+    let _third = handshake(stream, from).await;
+    cancel.store(true, Ordering::SeqCst);
+    let stopped = tokio::time::timeout(Duration::from_secs(10), sync)
+        .await
+        .expect("cancel ends catch-up");
+    assert_eq!(stopped.ok(), Some(0));
+    node.shutdown().await;
+}
+
+/// Under `Peerless::Redial`, rounds that found nothing stretch the wait
+/// before the next one. An off spell starts that count over: once the
+/// network is back, catch-up dials at once rather than sitting out a wait
+/// built before the spell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ibd_redials_at_once_after_network_off() {
+    use rbitcoin_net::peers::{PeerEndpoint, PeerHub};
+
+    let dir = tmp_dir("network-off-redial");
+    let node = start_node(&dir).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let quiet = listener.local_addr().unwrap();
+    let handshake = |stream, from| async move {
+        let endpoint = PeerEndpoint {
+            addr: from,
+            net: rbitcoin_net::NetAddr::Ip(from),
+            addrbind: rbitcoin_net::NetAddr::Ip(quiet),
+        };
+        rbitcoin_net::peer::inbound_connect_and_handshake(
+            stream,
+            bitcoin::p2p::Magic::REGTEST,
+            endpoint,
+            100,
+            "/rbitcoin:quiet/",
+            &PeerHub::new(),
+        )
+        .await
+        .expect("handshake with the catch-up dial")
+    };
+
+    let mut cfg = IbdConfig::for_test();
+    cfg.target_peers = 1;
+    cfg.initial_dial_waves = 1;
+    cfg.peerless = rbitcoin_ibd::Peerless::Redial {
+        cap: Duration::from_secs(30),
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let peers = [rbitcoin_net::NetAddr::Ip(quiet)];
+    let mut sync = Box::pin(rbitcoin_ibd::sync_cancellable(
+        &node,
+        &peers,
+        cfg,
+        Some(Arc::clone(&cancel)),
+    ));
+
+    let (stream, from) = tokio::select! {
+        r = &mut sync => panic!("catch-up ended before it dialed: {r:?}"),
+        a = listener.accept() => a.unwrap(),
+    };
+    let first = handshake(stream, from).await;
+    // The peer goes away and stays away for a few rounds: each finds no
+    // one, and the wait before the next one grows (1s, 2s, 4s, ...).
+    drop(first);
+    drop(listener);
+    tokio::select! {
+        r = &mut sync => panic!("catch-up ended while dark: {r:?}"),
+        _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+    }
+    node.peers.set_network_active(false);
+    let listener = tokio::net::TcpListener::bind(quiet).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    node.peers.set_network_active(true);
+    let (stream, from) = tokio::select! {
+        r = &mut sync => panic!("catch-up ended instead of dialing again: {r:?}"),
+        a = tokio::time::timeout(Duration::from_millis(1500), listener.accept()) => {
+            a.expect("catch-up dials at once once the network is back on").unwrap()
+        }
+    };
+    let _again = handshake(stream, from).await;
+    cancel.store(true, Ordering::SeqCst);
+    let stopped = tokio::time::timeout(Duration::from_secs(10), sync)
+        .await
+        .expect("cancel ends catch-up");
+    assert_eq!(stopped.ok(), Some(0));
+    node.shutdown().await;
+}
+
+/// The first peer search under `Peerless::Redial` waits longer after each
+/// round that reached no one. An off spell during that wait ends it: once
+/// the network is back, the search dials at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ibd_first_search_dials_at_once_after_network_off() {
+    let dir = tmp_dir("network-off-first-search");
+    let node = start_node(&dir).await;
+    // A port nothing listens on yet: each dial is refused at once.
+    let addr = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let mut cfg = IbdConfig::for_test();
+    cfg.target_peers = 1;
+    cfg.initial_dial_waves = 1;
+    cfg.peerless = rbitcoin_ibd::Peerless::Redial {
+        cap: Duration::from_secs(30),
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let peers = [rbitcoin_net::NetAddr::Ip(addr)];
+    let mut sync = Box::pin(rbitcoin_ibd::sync_cancellable(
+        &node,
+        &peers,
+        cfg,
+        Some(Arc::clone(&cancel)),
+    ));
+    // Rounds at 0s, 1s and 3s: by now the search sits in a 4s wait.
+    tokio::select! {
+        r = &mut sync => panic!("catch-up ended while dark: {r:?}"),
+        _ = tokio::time::sleep(Duration::from_millis(3_500)) => {}
+    }
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    node.peers.set_network_active(false);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    node.peers.set_network_active(true);
+    tokio::select! {
+        r = &mut sync => panic!("catch-up ended instead of dialing again: {r:?}"),
+        a = tokio::time::timeout(Duration::from_millis(1_500), listener.accept()) => {
+            a.expect("the search dials at once once the network is back on").unwrap();
+        }
+    }
+    cancel.store(true, Ordering::SeqCst);
+    let stopped = tokio::time::timeout(Duration::from_secs(10), sync)
+        .await
+        .expect("cancel ends catch-up");
+    assert_eq!(stopped.ok(), Some(0));
+    node.shutdown().await;
+}
+
+/// A dial that ends during an off spell records nothing against its
+/// address, even when the network is back on before the dial ends: the off
+/// sweep may have stopped it, and that says nothing about the peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dial_ended_by_an_off_spell_is_no_failure() {
+    use rbitcoin_ibd::ibd::dial::DialFailKind;
+
+    let dir = tmp_dir("network-off-dial");
+    let node = start_node(&dir).await;
+    // Accepts and never answers: the dial waits out its timeout.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = rbitcoin_net::NetAddr::Ip(listener.local_addr().unwrap());
+    let mut book = rbitcoin_net::AddrMan::new();
+    book.add_addr(silent);
+    let (body, _body) = tokio::sync::mpsc::unbounded_channel();
+    let (ctrl, _ctrl) = tokio::sync::mpsc::unbounded_channel();
+    let mut dials = Dials::new(DialEnv {
+        magic: node.magic,
+        local_addr: node.local_addr,
+        sinks: PeerEventSinks {
+            rpc_id: None,
+            body,
+            ctrl,
+        },
+        connect_timeout: Duration::from_millis(400),
+        dialer: rbitcoin_net::socks::Dialer::Direct,
+        clock: rbitcoin_consensus::NodeClock::new(),
+        perms: Some(Arc::clone(&node.peers)),
+        connect: Vec::new(),
+    });
+    let wave = dials.start_wave(&book, 1, HashSet::new(), &[], &[], Some(0));
+    assert_eq!(wave, [silent]);
+    let _held = listener.accept().await.unwrap();
+    node.peers.set_network_active(false);
+    node.peers.set_network_active(true);
+    let mut failed = Vec::new();
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    while failed.is_empty() && tokio::time::Instant::now() < until {
+        failed = dials.wait_finished(Duration::from_millis(50)).await.failed;
+    }
+    assert_eq!(failed, [(silent, DialFailKind::NetworkOff)]);
+    dials.shutdown().await;
+    node.shutdown().await;
+}
+
 /// A block can make the tip current after startup chose catch-up and before
 /// catch-up dials. A connected peer still wins over that tip, although a dial
 /// beside it hangs: catch-up takes the peer's longer chain. With no peer

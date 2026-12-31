@@ -58,6 +58,7 @@ fn slot(id: usize) -> (PeerSlot, mpsc::UnboundedReceiver<PeerCmd>) {
             peer_height: 50_000,
             connected_ms: 1,
             first_data_ms: 0,
+            dial_offs: 0,
             bytes_rx_total: Arc::new(AtomicU64::new(0)),
             rate: Default::default(),
             chain: Default::default(),

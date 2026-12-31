@@ -1001,7 +1001,7 @@ status = "run"
 name = "rpc_net.py"
 status = "skip"
 reason = "core-net-policy"
-analog = "official: dual-connect getconnectioncount + last_block/last_transaction/minfeefilter/manual/help shipped; getpeerinfo before version: v1 magic mismatch (rpc_net.py:138 add_p2p_connection send_version=False); v2 wait_for_new_peer (pre-version session); addrman/setnetworkactive later"
+analog = "official: dual-connect getconnectioncount + last_block/last_transaction/minfeefilter/manual/help shipped; getpeerinfo before version: v1 magic mismatch (rpc_net.py:138 add_p2p_connection send_version=False); v2 wait_for_new_peer (pre-version session); setnetworkactive (integration_multinode setnetworkactive_drops_and_holds_off_peers); addrman later"
 
 [[test]]
 name = "rpc_openrpc.py"

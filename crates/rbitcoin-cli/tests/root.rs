@@ -303,6 +303,7 @@ fn param_value_type_conversions_and_rejections() {
         ("setban", 0, "10.0.0.1", serde_json::json!("10.0.0.1")),
         ("setban", 2, "3600", serde_json::json!(3600)),
         ("setban", 3, "true", serde_json::json!(true)),
+        ("setnetworkactive", 0, "false", serde_json::json!(false)),
         (
             "logging",
             0,

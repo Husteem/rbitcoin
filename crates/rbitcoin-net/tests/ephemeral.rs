@@ -1196,6 +1196,32 @@ async fn ephemeral_broadcast_known_tx_one_shot() {
     splice.abort();
 }
 
+/// While the network is off an isolated broadcast dials no one: the send
+/// ends, and the resend sweep queues it again once the network is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn isolated_broadcast_waits_while_network_off() {
+    let (socks_l, proxy) = rbitcoin_net::testutil::bind_loopback().await;
+    let peer = std::net::SocketAddr::from(([1, 2, 3, 4], 8333));
+    let mut am = AddrMan::new();
+    am.add(peer);
+    let peers = rbitcoin_net::PeerHub::new();
+    peers.set_network_active(false);
+    let tx = dummy_tx();
+    let out = isolated_broadcast_known_tx(
+        &Dialer::socks(proxy, true).into(),
+        &peers,
+        &Mutex::new(am),
+        Magic::REGTEST,
+        tx.compute_txid(),
+        tx,
+        || true,
+    )
+    .await;
+    assert!(matches!(out, IsolatedBroadcast::Finished), "{out:?}");
+    let dialed = tokio::time::timeout(Duration::from_millis(200), socks_l.accept()).await;
+    assert!(dialed.is_err(), "a send dialed the proxy while off");
+}
+
 /// A tx goes to neither a banned nor a discouraged row, and a proxy that takes
 /// each CONNECT and never answers holds the send task only for the dial bound.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

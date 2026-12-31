@@ -150,6 +150,9 @@ pub struct PeerSlot {
     pub connected_ms: u64,
     /// First block-payload mono ms (0 = none yet). IBD main thread only.
     pub first_data_ms: u64,
+    /// Off spells counted before this slot's dial started: a spell since
+    /// then may be why it ended ([`super::dial::network_on_since`]).
+    pub dial_offs: u64,
     /// All streamed wire bytes. Reader-only `fetch_add`. Not the stall clock.
     pub bytes_rx_total: Arc<AtomicU64>,
     pub rate: PeerRate,
@@ -1684,6 +1687,7 @@ pub async fn spawn_peer(
         peer_height,
         connected_ms,
         first_data_ms: 0,
+        dial_offs: 0,
         bytes_rx_total,
         rate: {
             let mut rate = PeerRate::default();

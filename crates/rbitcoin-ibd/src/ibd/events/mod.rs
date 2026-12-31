@@ -1398,9 +1398,15 @@ pub fn apply_peer_dead(
     reason: String,
 ) {
     warn!("ibd: peer[{peer}] dead: {reason}");
+    let misbehaved = reason == "peer misbehavior threshold";
+    if !misbehaved {
+        // A slot an off spell reached goes as the sync loop's sweep takes
+        // it, whichever comes first: that is the operator, not the peer.
+        super::dial::drop_slots_while_network_off(st);
+    }
     super::dial::forget_peer(st, peer);
     if let Some(s) = st.slots.iter().find(|s| s.id == peer) {
-        if reason == "peer misbehavior threshold" {
+        if misbehaved {
             note_misbehavior_dead(peer_book, &mut st.addr_cooldown, s.net, Instant::now());
         } else {
             note_dead_without_block_bytes(

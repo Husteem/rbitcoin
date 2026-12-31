@@ -178,6 +178,28 @@ pub fn addnode(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     Ok(Value::Null)
 }
 
+/// Core `setnetworkactive`: answers the state after the call. As Core's
+/// `HandleRequest`, the argument count and type are checked before the
+/// network is touched.
+pub fn setnetworkactive(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
+    params.reject_unknown(&["state"])?;
+    let state = params.get(0, "state");
+    if state.is_none() || params.pos_len() > 1 {
+        return Err(rpc_error(ERR_MISC, method_help("setnetworkactive")));
+    }
+    let Some(Value::Bool(state)) = state else {
+        core_arg_types(params, &[("state", Some("bool"))])?;
+        // Left is null: `core_arg_types` passes it as an omitted optional,
+        // but `state` is required, so Core refuses it as a wrong type too.
+        return Err(rpc_error(
+            ERR_TYPE_ERROR,
+            "Wrong type passed:\n{\n    \"Position 1 (state)\": \"JSON value of type null is not of expected type bool\"\n}",
+        ));
+    };
+    ctx.peers.set_network_active(*state);
+    Ok(json!(ctx.peers.network_active()))
+}
+
 pub fn disconnectnode(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["address", "nodeid"])?;
     let hub = &ctx.peers;
@@ -681,7 +703,7 @@ pub fn getnetworkinfo(ctx: &RpcContext) -> Value {
         "localservicesnames": services_names(svc_bits),
         "localrelay": !ctx.blocksonly,
         "timeoffset": timeoffset,
-        "networkactive": true,
+        "networkactive": ctx.peers.network_active(),
         "connections": cin + cout,
         "connections_in": cin,
         "connections_out": cout,

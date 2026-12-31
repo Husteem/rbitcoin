@@ -505,6 +505,7 @@ fn dummy_peer(id: usize, peer_height: u32) -> rbitcoin_ibd::ibd::peer_io::PeerSl
         peer_height,
         connected_ms: 1,
         first_data_ms: 0,
+        dial_offs: 0,
         bytes_rx_total: Arc::new(AtomicU64::new(0)),
         rate: Default::default(),
         chain: Default::default(),

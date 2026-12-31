@@ -312,6 +312,55 @@ async fn only_a_manual_dial_reaches_a_discouraged_address() {
     node.shutdown().await;
 }
 
+/// A dial that ends while the network is off, or after an off spell that
+/// began while it ran, records nothing against its address: the off sweep
+/// may have cut it, and that says nothing about the peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dial_cut_by_an_off_spell_is_no_failure() {
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let gone = std::net::SocketAddr::from(([1, 2, 3, 5], 8333));
+    let book = Arc::new(std::sync::Mutex::new(rbitcoin_net::seeds::AddrMan::new()));
+    book.lock().unwrap().add(gone);
+    peers.set_addrman(Arc::clone(&book));
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("off-spell-dial");
+    let hub = Arc::new(hub);
+    // Another outbound session is up, so a real failure would count.
+    let other = std::net::SocketAddr::from(([5, 6, 7, 8], 8333));
+    let up = |peers: &Arc<rbitcoin_net::peers::PeerHub>| {
+        peers
+            .register(
+                other,
+                other,
+                &crate::ban::ver(),
+                false,
+                PeerConnType::OutboundFullRelay,
+            )
+            .mark_handshake_complete();
+    };
+    up(&peers);
+    let (silent, silent_addr) = rbitcoin_net::testutil::bind_loopback().await;
+    let stalled = rbitcoin_net::socks::Dialer::socks(silent_addr, false)
+        .with_connect_floor(Duration::from_millis(600));
+    let dial = tokio::spawn({
+        let (hub, peers) = (Arc::clone(&hub), Arc::clone(&peers));
+        async move { dial_once_as(&hub, &peers, gone, PeerConnType::Feeler, stalled).await }
+    });
+    let _held = silent.accept().await.unwrap();
+    peers.set_network_active(false);
+    peers.set_network_active(true);
+    up(&peers);
+    let err = dial.await.unwrap().unwrap_err();
+    assert!(matches!(err, NetError::Timeout), "{err:?}");
+    let flags = book
+        .lock()
+        .unwrap()
+        .flags_of(&rbitcoin_net::NetAddr::from_socket(gone));
+    assert!(
+        !flags.failed_last_connect(),
+        "a dial an off spell overlapped is not a failed dial"
+    );
+}
+
 /// A ban that lands while a feeler connect is still pending must stop
 /// the handshake: the feeler branch re-reads the ban list after
 /// `connect_net` returns, before `run_feeler` sends a version. A gated

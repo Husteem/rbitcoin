@@ -235,6 +235,11 @@ pub async fn isolated_broadcast_known_tx(
             rbitcoin_log::info!("isolated broadcast {txid}: left the mempool, not sent to {t}");
             return IsolatedBroadcast::Finished;
         }
+        // The resend sweep queues it again once the network is back.
+        if !peers.network_active() {
+            rbitcoin_log::info!("isolated broadcast {txid}: network off, not sent to {t}");
+            return IsolatedBroadcast::Finished;
+        }
         match send_tx_isolated(proxies, peers.net_totals(), t, magic, tx.clone()).await {
             Ok(()) => rbitcoin_log::info!("isolated broadcast {txid} to {t}: sent"),
             // A failed dial is this target's attempt. The next target, or the
@@ -305,6 +310,8 @@ pub fn spawn_isolated_broadcast_loop(
         let mut sweep = tokio::time::interval(resend_sweep);
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            // Core's private broadcast waits too; queued txids keep.
+            peers.wait_network_active().await;
             let (txid, behind) = tokio::select! {
                 next = mp.next_isolated() => next,
                 _ = sweep.tick() => {

@@ -171,6 +171,7 @@ still wait for durable SH when shindex is on.
 | `getnodeaddresses` | `getnodeaddresses` is documented below. Details follow. |
 | `addpeeraddress` | Hidden Core name. Inserts `{address,port}` into addrman RAM (does not rewrite `peers` per call), stamped at the node clock's call time. |
 | `addnode` / `disconnectnode` / `addconnection` | `addnode` / `disconnectnode` / `addconnection` are documented below. Details follow. |
+| `setnetworkactive` | `setnetworkactive` is documented below. Details follow. |
 | `getblockfrompeer` | `getblockfrompeer` is documented below. Details follow. |
 | `setban` / `listbanned` / `clearbanned` | `setban` / `listbanned` / `clearbanned` are documented below. Details follow. |
 | `getmempoolinfo` / `getrawmempool` / `getmempoolentry` | `getmempoolinfo` / `getrawmempool` / `getmempoolentry` are documented below. Details follow. |
@@ -295,6 +296,10 @@ All networks. `totalbytesrecv` / `totalbytessent` count raw TCP bytes on every P
 ### `getnodeaddresses`
 
 A random sample of addrman (`count` rows, 1 when omitted, `count=0` → all). Optional `network` filter. `time` is the row's learned time (five days back when it has none), not the request time. `services` is always 0: the node does not store what each address offers.
+
+### `setnetworkactive`
+
+Core's shape: one bool `state`, and the answer is the state after the call. `false` stops every peer, catch-up peers included, and refuses new sessions until `true`: listeners drop accepted connections, queued and retried dials (`--connect`, `addnode`, the outbound refill, catch-up waves) are not dialed, and isolated broadcasts wait. Catch-up waits too, rather than taking the off spell for a dark network and giving up, and dials again on `true`. A feeler or isolated send already dialing runs to its end. DNS seeding still resolves; the dials it would lead to are dropped. RPC, the store and the mempool stay up. `getnetworkinfo.networkactive` reports the state. It is not persisted: a restart is active again.
 
 ### `addnode` / `disconnectnode` / `addconnection`
 
