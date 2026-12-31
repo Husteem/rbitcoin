@@ -931,6 +931,46 @@ fn leaf_path_hash_binds_depth_and_sha_annexes_binds_only_p2mr_inputs() {
     // Changing P2A or P2TR annex-looking witness items does NOT change SIGHASH_ALL.
     assert_eq!(sh_all_none, sh_all_other);
 
+    // Pin the production verifier on all four SIGHASH_ALL combinations.
+    let sig_all_none = sign_key(
+        WAY_KEY_SECP256K1,
+        sh_all_none,
+        TapSighashType::All,
+        &kp256,
+        &p521_sk,
+        &shrincs,
+    );
+    let sig_all_50 = sign_key(
+        WAY_KEY_SECP256K1,
+        sh_all_50,
+        TapSighashType::All,
+        &kp256,
+        &p521_sk,
+        &shrincs,
+    );
+    let mut tx_run = tx_no_annex.clone();
+    tx_run.input[0].witness =
+        Witness::from_slice(&[sig_all_none.clone(), script.clone(), in0_ctrl.clone()]);
+    verify_one(tx_run, prevouts.clone(), 0).expect("SIGHASH_ALL without other annex");
+
+    let mut tx_run = tx_other_non_p2mr;
+    tx_run.input[0].witness =
+        Witness::from_slice(&[sig_all_none.clone(), script.clone(), in0_ctrl.clone()]);
+    verify_one(tx_run, prevouts.clone(), 0).expect("P2A/P2TR contribute 0x00 to sha_annexes");
+
+    let mut tx_run = tx_single_50.clone();
+    tx_run.input[0].witness = Witness::from_slice(&[sig_all_50, script.clone(), in0_ctrl.clone()]);
+    verify_one(tx_run, prevouts.clone(), 0)
+        .expect("SIGHASH_ALL commits undefined 0xc3 P2MR 1-byte annex");
+
+    let mut tx_run = tx_single_50.clone();
+    tx_run.input[0].witness =
+        Witness::from_slice(&[sig_all_none, script.clone(), in0_ctrl.clone()]);
+    assert_script_err(
+        verify_one(tx_run, prevouts.clone(), 0),
+        "tapscript CHECKSIG failed",
+    );
+
     // With ANYONECANPAY, another P2MR input's annex does NOT change the sighash.
     let sh_acp_none = ref_wayscript_sighash(
         &tx_no_annex,
@@ -1363,7 +1403,10 @@ fn independent_sighash_reference_covers_all_hash_types_annexes_and_codesep() {
                 lock_time: LockTime::from_consensus(42),
                 input: vec![
                     TxIn {
-                        previous_output: OutPoint::null(),
+                        previous_output: OutPoint::new(
+                            bitcoin::Txid::from_byte_array([0x10; 32]),
+                            0,
+                        ),
                         script_sig: ScriptBuf::new(),
                         sequence: Sequence::from_consensus(0xffff_fffe),
                         witness: Witness::from_slice(&[
@@ -1373,7 +1416,10 @@ fn independent_sighash_reference_covers_all_hash_types_annexes_and_codesep() {
                         ]),
                     },
                     TxIn {
-                        previous_output: OutPoint::null(),
+                        previous_output: OutPoint::new(
+                            bitcoin::Txid::from_byte_array([0x20; 32]),
+                            3,
+                        ),
                         script_sig: ScriptBuf::new(),
                         sequence: Sequence::from_consensus(0xffff_fffd),
                         witness: Witness::new(),
