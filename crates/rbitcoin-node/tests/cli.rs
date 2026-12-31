@@ -2263,8 +2263,8 @@ fn help_and_version_stdout_defaults_and_closed_pipe() {
 }
 
 /// Neighborhood of `print_run_err`. A network marker that is too long is an
-/// init failure, and a held datadir lock is a lock failure. Each names itself
-/// as one plain stderr line.
+/// init failure, a held datadir lock is a lock failure, and a clock behind the
+/// tip is a future-tip failure. Each names itself as one plain stderr line.
 #[test]
 fn print_run_err_names_startup_failures_on_stderr() {
     let dir = TempDir::labeled("node-cli-err-marker").unwrap();
@@ -2314,10 +2314,37 @@ fn print_run_err_names_startup_failures_on_stderr() {
         "{locked_err}"
     );
     assert!(!locked.status.success(), "{locked_err}");
+
+    // Regtest genesis is from 2011, so a clock at 1970 is hours behind it.
+    let ahead_dir = TempDir::labeled("node-cli-err-future-tip").unwrap();
+    for level in ["off", "error"] {
+        let ahead = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
+            .args([
+                "--network",
+                "regtest",
+                "--datadir",
+                ahead_dir.path().to_str().unwrap(),
+                "--head-scale",
+                "tiny",
+                "--mock-time",
+                "1",
+                "--no-seeds",
+                "--no-listen",
+                "--log-level",
+                level,
+            ])
+            .output()
+            .unwrap();
+        let ahead_err = String::from_utf8(ahead.stderr).unwrap();
+        let message = rbitcoin_node::error::FUTURE_BLOCK_DB_MSG;
+        assert!(ahead_err.lines().any(|line| line == message), "{ahead_err}");
+        assert_eq!(ahead_err.matches(message).count(), 1, "{ahead_err}");
+        assert!(!ahead.status.success(), "{ahead_err}");
+    }
 }
 
 #[test]
-fn tor_control_password_warning_respects_log_level_and_future_tip_uses_logger() {
+fn tor_control_password_warning_respects_log_level() {
     let dir_err = TempDir::labeled("node-tor-pw-err").unwrap();
     let out_err = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
         .args([
@@ -2360,18 +2387,6 @@ fn tor_control_password_warning_respects_log_level_and_future_tip_uses_logger() 
     assert!(
         stderr_warn.contains("tor-control-password"),
         "warning missing at --log-level warn: {stderr_warn}"
-    );
-
-    rbitcoin_log::capture_logs(true);
-    let _ = rbitcoin_log::take_logs();
-    rbitcoin_node::cli::print_run_err(&rbitcoin_node::error::NodeError::FutureTip);
-    let logs = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    assert!(
-        logs.iter().any(|(level, msg)| {
-            *level == rbitcoin_log::Level::Error && msg == rbitcoin_node::error::FUTURE_BLOCK_DB_MSG
-        }),
-        "expected FutureTip via rbitcoin_log::error!, got: {logs:?}"
     );
 }
 

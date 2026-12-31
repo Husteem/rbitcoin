@@ -1151,7 +1151,7 @@ in
         default = [ ];
         example = [ "192.0.2.10:8333" ];
         description = ''
-          Repeatable `--connect` addresses (host:port, `.onion:port`, `{52}.b32.i2p:port`, or `[IPv6]:port`).
+          Repeatable `--connect` addresses (host:port, `.onion:port`, `{52}.b32.i2p`, or `[IPv6]:port`).
           An address in `fc00::/8` requires `cjdns.reachable`.
           With `trustPeer`, leave this empty or set it to that same single address.
         '';

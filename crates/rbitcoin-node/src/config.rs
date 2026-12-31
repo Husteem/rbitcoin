@@ -2557,7 +2557,19 @@ pub fn parse_connect_target(key: &str, val: &str) -> Result<ParsedConnect, NodeE
             "conf {key} requires host[:port]"
         )));
     }
-    if let Ok(addr) = val.parse::<rbitcoin_net::NetAddr>() {
+    // With no default port, only a bare I2P name gains one, which is 0.
+    let with_port = rbitcoin_net::ensure_host_port(val, None);
+    if let Ok(addr) = with_port
+        .as_deref()
+        .unwrap_or(val)
+        .parse::<rbitcoin_net::NetAddr>()
+    {
+        if matches!(addr, rbitcoin_net::NetAddr::I2p { port, .. } if port != 0) {
+            return Err(NodeError::Config(format!(
+                "conf {key}: I2P peers have no port, use {}:0 instead of {val}",
+                addr.host_str()
+            )));
+        }
         return Ok(ParsedConnect::Addr(addr));
     }
     let host = match val.rsplit_once(':') {
