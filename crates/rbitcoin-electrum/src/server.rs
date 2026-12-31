@@ -3841,39 +3841,85 @@ impl PackageRefusal {
             in_package: None,
         }
     }
+
+    fn whole(error: &rbitcoin_net::AcceptError) -> Self {
+        Self {
+            member: None,
+            message: rbitcoin_net::BroadcastReject::of(error).message,
+            in_package: None,
+        }
+    }
 }
 
-/// Electrum 1.6 non-verbose refusal: `{"success": false, "errors": [...]}`.
-/// A refusal of the whole package lists every member.
-fn package_refused_value(members: &[bitcoin::Txid], refusal: PackageRefusal) -> Value {
-    let named = refusal
-        .member
-        .as_ref()
-        .map_or(members, std::slice::from_ref);
-    let errors: Vec<Value> = named
-        .iter()
-        .map(|txid| json!({ "txid": txid.to_string(), "error": refusal.message }))
-        .collect();
+struct PackageOutcome {
+    /// Members the pool already had, under this witness or another.
+    pooled: Vec<bitcoin::Transaction>,
+    /// Those of `pooled` that the package put out of the pool.
+    lost: Vec<bitcoin::Txid>,
+    /// The other members, which enter whole or not at all.
+    new: Vec<bitcoin::Transaction>,
+    admitted: Result<PackageAdmitted, PackageRefusal>,
+}
+
+impl PackageOutcome {
+    fn note_lost(&mut self, left: impl Fn(&bitcoin::Txid) -> bool) {
+        let pooled = self.pooled.iter().map(|tx| tx.compute_txid());
+        self.lost.extend(pooled.filter(left));
+    }
+}
+
+/// Electrum 1.6 non-verbose reply: `{"success": true}`, or `success` false and
+/// `errors`. A refusal that names no member lists every new one.
+fn package_value(outcome: &PackageOutcome) -> Value {
+    let row =
+        |txid: bitcoin::Txid, error: &str| json!({ "txid": txid.to_string(), "error": error });
+    let mut errors = Vec::new();
+    if let Err(refusal) = &outcome.admitted {
+        match refusal.member {
+            Some(member) => errors.push(row(member, &refusal.message)),
+            None => {
+                let new = outcome.new.iter();
+                errors.extend(new.map(|tx| row(tx.compute_txid(), &refusal.message)));
+            }
+        }
+    }
+    let evicted = rbitcoin_rpc::methods::mempool::SUBMITPACKAGE_EVICTED;
+    errors.extend(outcome.lost.iter().map(|txid| row(*txid, evicted)));
+    if errors.is_empty() {
+        return json!({ "success": true });
+    }
     json!({ "success": false, "errors": errors })
 }
 
 /// Core's `submitpackage` object, which Electrum 1.6 answers with `verbose`.
-fn package_verbose_value(
-    mp: &MempoolHub,
-    txs: &[bitcoin::Transaction],
-    admitted: &Result<PackageAdmitted, PackageRefusal>,
-) -> Value {
+fn package_verbose_value(mp: &MempoolHub, outcome: &PackageOutcome) -> Value {
     use rbitcoin_rpc::methods::mempool as rpc;
-    match admitted {
-        Ok(admitted) => rpc::submitpackage_accepted_result(mp, txs, admitted),
+    let new = &outcome.new;
+    let mut reply = match &outcome.admitted {
+        Ok(admitted) => rpc::submitpackage_accepted_result(mp, new, admitted),
         Err(refusal) => match refusal.member {
             Some(member) => {
                 let error = refusal.in_package.unwrap_or(&refusal.message);
-                rpc::submitpackage_refused_result(txs, "transaction failed", Some((member, error)))
+                rpc::submitpackage_refused_result(new, "transaction failed", Some((member, error)))
             }
-            None => rpc::submitpackage_refused_result(txs, &refusal.message, None),
+            None => rpc::submitpackage_refused_result(new, &refusal.message, None),
         },
+    };
+    if outcome.admitted.is_ok() && !outcome.lost.is_empty() {
+        reply["package_msg"] = json!("transaction failed");
     }
+    for tx in &outcome.pooled {
+        let txid = tx.compute_txid();
+        let row = if outcome.lost.contains(&txid) {
+            rpc::submitpackage_evicted_row(tx)
+        } else {
+            rpc::submitpackage_pooled_row(mp, tx)
+                // Gone, but not by this package: mined, say.
+                .unwrap_or_else(|| json!({ "txid": txid.to_string() }))
+        };
+        reply["tx-results"][tx.compute_wtxid().to_string()] = row;
+    }
+    reply
 }
 
 /// Accept a package, with each member's scripts awaited on the connection task.
@@ -3904,24 +3950,52 @@ pub(crate) async fn broadcast_package_async(
     let mp = mempool
         .ok_or_else(|| "mempool not available".to_string())?
         .clone();
+    let outcome = admit_broadcast_package(&mp, txs).await;
     if verbose {
-        let admitted = admit_broadcast_package(&mp, txs.clone()).await;
-        let reply = move || package_verbose_value(&mp, &txs, &admitted);
+        let reply = move || package_verbose_value(&mp, &outcome);
         return Ok(rbitcoin_net::off_pool(reply).await);
     }
-    let members: Vec<bitcoin::Txid> = txs.iter().map(|tx| tx.compute_txid()).collect();
-    Ok(match admit_broadcast_package(&mp, txs).await {
-        Ok(_) => json!({ "success": true }),
-        Err(refusal) => package_refused_value(&members, refusal),
-    })
+    Ok(package_value(&outcome))
 }
 
-/// The version and fee screens, then the atomic package admit.
+/// The conflict screen on the full package, then the rest on the members that
+/// are not pooled yet.
 async fn admit_broadcast_package(
     mp: &Arc<MempoolHub>,
     txs: Vec<bitcoin::Transaction>,
+) -> PackageOutcome {
+    let mut outcome = PackageOutcome {
+        pooled: Vec::new(),
+        lost: Vec::new(),
+        new: txs.clone(),
+        admitted: Err(PackageRefusal::whole(
+            &rbitcoin_net::AcceptError::PackageConflict,
+        )),
+    };
+    if rbitcoin_net::package_has_conflicts(&txs) {
+        return outcome;
+    }
+    let mp_split = Arc::clone(mp);
+    let split = txs.clone();
+    (outcome.pooled, outcome.new) = rbitcoin_net::off_pool(move || {
+        split
+            .into_iter()
+            .partition::<Vec<_>, _>(|tx| mp_split.contains(&tx.compute_txid()))
+    })
+    .await;
+    outcome.admitted = admit_new_members(mp, txs, &mut outcome).await;
+    outcome
+}
+
+/// The version and fee screens, then the atomic admit of the new members. One
+/// that a peer sends meanwhile moves to `pooled`.
+async fn admit_new_members(
+    mp: &Arc<MempoolHub>,
+    txs: Vec<bitcoin::Transaction>,
+    outcome: &mut PackageOutcome,
 ) -> Result<PackageAdmitted, PackageRefusal> {
-    if let Some(tx) = txs
+    if let Some(tx) = outcome
+        .new
         .iter()
         .find(|tx| rbitcoin_net::submit_tx_version_nonstandard(tx))
     {
@@ -3930,60 +4004,100 @@ async fn admit_broadcast_package(
             rbitcoin_net::BroadcastReject::version(),
         ));
     }
-    let mp_fee = Arc::clone(mp);
-    let txs_fee = txs.clone();
-    let budget = mp.query.api_read_budget();
-    // The package walk reads the chain, so it holds the Electrum store permit.
-    let over_max = rbitcoin_net::with_store_budget(
-        budget,
-        ApiSurface::Electrum,
-        rbitcoin_net::off_pool_budgeted(move || {
-            // Admission refuses a member without a known fee, so its outputs
-            // do not price a later member.
-            let mut refused = std::collections::HashSet::new();
-            txs_fee
-                .iter()
-                .find(|tx| {
-                    if mp_fee.contains(&tx.compute_txid()) {
-                        return false;
-                    }
-                    let over = if tx
-                        .input
-                        .iter()
-                        .any(|i| refused.contains(&i.previous_output.txid))
-                    {
-                        None
-                    } else {
-                        rbitcoin_net::package_tx_fee_exceeds_max(
-                            &mp_fee,
-                            tx,
-                            &txs_fee,
-                            rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB,
-                        )
-                    };
-                    if over.is_none() {
-                        refused.insert(tx.compute_txid());
-                    }
-                    over == Some(true)
-                })
-                .cloned()
-        }),
-    )
-    .await;
-    if let Some(tx) = over_max {
-        return Err(PackageRefusal {
-            in_package: Some(rbitcoin_rpc::methods::mempool::SUBMITPACKAGE_OVER_MAX),
-            ..PackageRefusal::of(&tx, rbitcoin_net::BroadcastReject::max_fee())
-        });
+    loop {
+        let mp_fee = Arc::clone(mp);
+        let screened = outcome.new.clone();
+        let package = txs.clone();
+        let budget = mp.query.api_read_budget();
+        // The package walk reads the chain, so it holds the Electrum store permit.
+        let over_max = rbitcoin_net::with_store_budget(
+            budget,
+            ApiSurface::Electrum,
+            rbitcoin_net::off_pool_budgeted(move || {
+                // Admission refuses a member without a known fee, so its outputs
+                // do not price a later member.
+                let mut refused = std::collections::HashSet::new();
+                screened
+                    .iter()
+                    .find(|tx| {
+                        let over = if tx
+                            .input
+                            .iter()
+                            .any(|i| refused.contains(&i.previous_output.txid))
+                        {
+                            None
+                        } else {
+                            rbitcoin_net::package_tx_fee_exceeds_max(
+                                &mp_fee,
+                                tx,
+                                &package,
+                                rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB,
+                            )
+                        };
+                        if over.is_none() {
+                            refused.insert(tx.compute_txid());
+                        }
+                        over == Some(true)
+                    })
+                    .map(|tx| (tx.clone(), mp_fee.contains(&tx.compute_txid())))
+            }),
+        )
+        .await;
+        match over_max {
+            None => break,
+            // A peer sent it after the split.
+            Some((tx, true)) => {
+                outcome.new.retain(|new| *new != tx);
+                outcome.pooled.push(tx);
+            }
+            Some((tx, false)) => {
+                return Err(PackageRefusal {
+                    in_package: Some(rbitcoin_rpc::methods::mempool::SUBMITPACKAGE_OVER_MAX),
+                    ..PackageRefusal::of(&tx, rbitcoin_net::BroadcastReject::max_fee())
+                });
+            }
+        }
     }
-    let budget = mp.query.api_read_budget();
-    rbitcoin_net::with_store_budget(budget, ApiSurface::Electrum, mp.accept_package_async(txs))
-        .await
-        .map_err(|r| PackageRefusal {
-            member: r.member,
-            message: rbitcoin_net::BroadcastReject::of(&r.error).message,
-            in_package: None,
-        })
+    loop {
+        let admitted = if outcome.new.is_empty() {
+            Ok(PackageAdmitted {
+                members: Vec::new(),
+                package_floor_sat_kvb: None,
+            })
+        } else {
+            let budget = mp.query.api_read_budget();
+            let admit = mp.accept_package_async(outcome.new.clone());
+            rbitcoin_net::with_store_budget(budget, ApiSurface::Electrum, admit).await
+        };
+        match admitted {
+            Ok(admitted) => {
+                outcome.note_lost(|txid| admitted.removed(txid));
+                return Ok(admitted);
+            }
+            Err(r) => {
+                outcome.note_lost(|txid| r.evicted.contains(txid));
+                // A peer sent this member after the split: set it aside too.
+                let already_pooled = matches!(
+                    r.error,
+                    rbitcoin_net::AcceptError::Duplicate(_)
+                        | rbitcoin_net::AcceptError::Policy("txn-same-nonwitness-data-in-mempool")
+                );
+                let refused = outcome
+                    .new
+                    .iter()
+                    .position(|tx| Some(tx.compute_txid()) == r.member);
+                match refused {
+                    Some(at) if already_pooled => outcome.pooled.push(outcome.new.remove(at)),
+                    _ => {
+                        return Err(PackageRefusal {
+                            member: r.member,
+                            ..PackageRefusal::whole(&r.error)
+                        });
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The first param as hex transactions, at most `max_broadcast_hex` chars in all.

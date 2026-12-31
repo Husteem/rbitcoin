@@ -1727,6 +1727,49 @@ pub fn submitpackage_accepted_result(
     })
 }
 
+/// Core's reason for a member that was pooled before the package and is not
+/// after it.
+pub const SUBMITPACKAGE_EVICTED: &str = "mempool full";
+
+/// The row of a pooled member that the package put out of the pool.
+pub fn submitpackage_evicted_row(tx: &Transaction) -> Value {
+    json!({
+        "txid": hash_hex_display(&tx.compute_txid().to_byte_array()),
+        "error": SUBMITPACKAGE_EVICTED,
+    })
+}
+
+/// Core `DIFFERENT_WITNESS`: the txid is live under another witness.
+fn submitpackage_other_witness_row(tx: &Transaction, other: Wtxid) -> Value {
+    json!({
+        "txid": hash_hex_display(&tx.compute_txid().to_byte_array()),
+        "other-wtxid": hash_hex_display(&other.to_byte_array()),
+    })
+}
+
+/// The row of a member the pool already had. `None` when its txid is not
+/// pooled now.
+pub fn submitpackage_pooled_row(mp: &MempoolHub, tx: &Transaction) -> Option<Value> {
+    let txid = tx.compute_txid();
+    let other = mp.wtxid_of(&txid)?;
+    if other != tx.compute_wtxid() {
+        return Some(submitpackage_other_witness_row(tx, other));
+    }
+    let txid_s = hash_hex_display(&txid.to_byte_array());
+    Some(
+        match (mp.get_live_meta(&txid), mp.get_live_adjusted_weight(&txid)) {
+            (Some((fee, _)), Some(weight)) => json!({
+                "txid": txid_s,
+                "vsize": rbitcoin_consensus::policy::vbytes_ceil(weight),
+                "vsize_adjusted": rbitcoin_consensus::policy::vbytes_ceil(weight),
+                "vsize_bip141": tx.vsize(),
+                "fees": { "base": sat_btc_json(fee as i64) },
+            }),
+            _ => json!({ "txid": txid_s }),
+        },
+    )
+}
+
 /// The wtxid and row of a member that entered.
 fn submitpackage_accepted_row(
     mp: &MempoolHub,
@@ -1834,17 +1877,10 @@ fn submitpackage_apply(
     // A `version` member is a Core pre-check failure, which skips package
     // evaluation and its reason.
     let mut reason = outcome.reason.filter(|_| !any_fail);
-    // Core `DIFFERENT_WITNESS`: the txid is live under another witness.
-    let other_witness = |tx: &Transaction, other: Wtxid| {
-        json!({
-            "txid": hash_hex_display(&tx.compute_txid().to_byte_array()),
-            "other-wtxid": hash_hex_display(&other.to_byte_array()),
-        })
-    };
     for (tx, row) in eval_txs.iter().zip(outcome.rows) {
         if let Some(other) = row.other_wtxid {
             let wtxid = hash_hex_display(&tx.compute_wtxid().to_byte_array());
-            tx_results.insert(wtxid, other_witness(tx, other));
+            tx_results.insert(wtxid, submitpackage_other_witness_row(tx, other));
             continue;
         }
         match row.result {
@@ -1871,28 +1907,12 @@ fn submitpackage_apply(
     // Core `AcceptPackage` rechecks these by txid after `LimitMempoolSize`:
     // the package's trim, or a concurrent replace, may have changed them.
     for tx in &live {
-        let txid = tx.compute_txid();
-        let wtxid = hash_hex_display(&tx.compute_wtxid().to_byte_array());
-        let txid_s = hash_hex_display(&txid.to_byte_array());
-        let row = match mp.wtxid_of(&txid) {
-            None => {
-                any_fail = true;
-                reason = None;
-                json!({ "txid": txid_s, "error": "mempool full" })
-            }
-            Some(other) if other != tx.compute_wtxid() => other_witness(tx, other),
-            Some(_) => match (mp.get_live_meta(&txid), mp.get_live_adjusted_weight(&txid)) {
-                (Some((fee, _)), Some(weight)) => json!({
-                    "txid": txid_s,
-                    "vsize": rbitcoin_consensus::policy::vbytes_ceil(weight),
-                    "vsize_adjusted": rbitcoin_consensus::policy::vbytes_ceil(weight),
-                    "vsize_bip141": tx.vsize(),
-                    "fees": { "base": sat_btc_json(fee as i64) },
-                }),
-                _ => json!({ "txid": txid_s }),
-            },
-        };
-        tx_results.insert(wtxid, row);
+        let row = submitpackage_pooled_row(mp, tx).unwrap_or_else(|| {
+            any_fail = true;
+            reason = None;
+            submitpackage_evicted_row(tx)
+        });
+        tx_results.insert(hash_hex_display(&tx.compute_wtxid().to_byte_array()), row);
     }
     let package_msg = if any_fail {
         reason.unwrap_or("transaction failed")

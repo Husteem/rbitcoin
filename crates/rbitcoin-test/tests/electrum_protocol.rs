@@ -2194,10 +2194,100 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         json!({"success": true}),
         "non-verbose package: {packed2}"
     );
+    // A parent the pool already has, even under another witness, is set
+    // aside, and its new child enters. A package that is all in the pool is
+    // accepted too.
+    let parent_hex = bitcoin::consensus::encode::serialize_hex(&pkg2);
+    let mut other_witness = pkg2.clone();
+    other_witness.input[0].witness.push([1]);
+    let bumped = spend_of(&pkg2, 50_0000_0000 - 3_000);
+    let bumped_hex = bitcoin::consensus::encode::serialize_hex(&bumped);
+    let package = "blockchain.transaction.broadcast_package";
+    for (id, hexes) in [
+        (71, vec![parent_hex.clone(), bumped_hex.clone()]),
+        (72, vec![parent_hex.clone(), bumped_hex.clone()]),
+        (73, vec![parent_hex.clone()]),
+    ] {
+        let sent = rpc(&mut stream, id, package, json!([hexes])).await;
+        assert_eq!(sent["result"], json!({"success": true}), "{id}: {sent}");
+        assert!(mp.contains(&bumped.compute_txid()), "{id}: {sent}");
+    }
+    let bumped_again = spend_of(&pkg2, 50_0000_0000 - 9_000);
+    let mixed = rpc(
+        &mut stream,
+        74,
+        package,
+        json!([
+            [
+                bitcoin::consensus::encode::serialize_hex(&other_witness),
+                bitcoin::consensus::encode::serialize_hex(&bumped_again),
+            ],
+            true
+        ]),
+    )
+    .await;
+    let mixed = &mixed["result"];
+    assert_eq!(mixed["package_msg"], "success", "{mixed}");
+    assert_eq!(
+        mixed["tx-results"][other_witness.compute_wtxid().to_string()],
+        json!({
+            "txid": pkg2.compute_txid().to_string(),
+            "other-wtxid": pkg2.compute_wtxid().to_string(),
+        }),
+        "{mixed}"
+    );
+    let row = &mixed["tx-results"][bumped_again.compute_wtxid().to_string()];
+    assert_eq!(row["fees"]["base"].to_string(), "0.00008000", "{mixed}");
+    assert_eq!(
+        mixed["replaced-transactions"],
+        json!([bumped.compute_txid().to_string()]),
+        "{mixed}"
+    );
+    // A member set aside still counts for conflicts inside the package, and
+    // the refusal of a new one is reported as before.
+    let clash = spend_of(&pkg2, 50_0000_0000 - 20_000);
+    let orphan = spend_of(&clash, 1_000);
+    for (id, txs, errors) in [
+        (
+            75,
+            [&bumped_again, &clash],
+            json!([
+                {"txid": bumped_again.compute_txid().to_string(), "error": "conflict-in-package"},
+                {"txid": clash.compute_txid().to_string(), "error": "conflict-in-package"},
+            ]),
+        ),
+        (
+            76,
+            [&pkg2, &orphan],
+            json!([{
+                "txid": orphan.compute_txid().to_string(),
+                "error": "bad-txns-inputs-missingorspent",
+            }]),
+        ),
+    ] {
+        let hexes = txs.map(bitcoin::consensus::encode::serialize_hex);
+        let refused = rpc(&mut stream, id, package, json!([hexes])).await;
+        assert_eq!(
+            refused["result"],
+            json!({"success": false, "errors": errors}),
+            "{refused}"
+        );
+    }
+    assert!(mp.contains(&bumped_again.compute_txid()));
+    let hexes = [&pkg2, &orphan].map(bitcoin::consensus::encode::serialize_hex);
+    let refused = rpc(&mut stream, 79, package, json!([hexes, true])).await;
+    let refused = &refused["result"];
+    assert_eq!(refused["package_msg"], "transaction failed", "{refused}");
+    let rows = &refused["tx-results"];
+    let row = &rows[pkg2.compute_wtxid().to_string()];
+    assert_eq!(row["fees"]["base"].to_string(), "0.00001000", "{refused}");
+    let row = &rows[orphan.compute_wtxid().to_string()];
+    assert_eq!(row["error"], "bad-txns-inputs-missingorspent", "{refused}");
+
     // A parent that pays no fee enters at the rate of the pair.
-    let paid = pkg2.output[0].value.to_sat();
+    let paid = bumped_again.output[0].value.to_sat();
     let any = bitcoin::ScriptBuf::from_bytes(vec![0x51]);
-    let mut free = spend_of(&pkg2, paid);
+    let mut free = spend_of(&bumped_again, paid);
     free.output[0].script_pubkey = bitcoin::ScriptBuf::new_p2wsh(&any.wscript_hash());
     let mut payer = spend_of(&free, paid - 5_000);
     payer.input[0].witness.push(any);
@@ -2262,6 +2352,61 @@ async fn electrum_leftover_mempool_does_not_double_count() {
     assert_eq!(got["confirmations"], 0, "{verbose}");
     assert!(got.get("time").is_none(), "{verbose}");
     assert!(got.get("blocktime").is_none(), "{verbose}");
+
+    // Each new member fills the pool and trims the pooled one beside it.
+    mp.set_max_weight(mp.weight_above_feerate(0) + 2 * room);
+    let low = spend_of(&pkg, pkg.output[0].value.to_sat() - 500);
+    mp.admit(&low).expect("pooled");
+    let mut coin = second;
+    for (id, trimmed, verbose) in [(77, &low, false), (78, &pkg, true)] {
+        let rich = spend_of(&coin, coin.output[0].value.to_sat() - 100_000);
+        mp.set_max_weight(mp.weight_above_feerate(0));
+        let hexes = [trimmed, &rich].map(bitcoin::consensus::encode::serialize_hex);
+        let sent = rpc(&mut stream, id, package, json!([hexes, verbose])).await;
+        assert!(mp.contains(&rich.compute_txid()), "{sent}");
+        assert!(!mp.contains(&trimmed.compute_txid()), "{sent}");
+        let sent = &sent["result"];
+        let txid = trimmed.compute_txid().to_string();
+        let row = json!({"txid": txid, "error": "mempool full"});
+        if verbose {
+            assert_eq!(sent["package_msg"], "transaction failed", "{sent}");
+            let wtxid = trimmed.compute_wtxid().to_string();
+            assert_eq!(sent["tx-results"][wtxid], row, "{sent}");
+        } else {
+            assert_eq!(*sent, json!({"success": false, "errors": [row]}));
+        }
+        coin = rich;
+    }
+
+    let rich = spend_of(&coin, coin.output[0].value.to_sat() - 100_000);
+    mp.admit(&rich).expect("trims the last cheap one");
+    coin = rich;
+    // A child too cheap to keep its pooled parent goes with it. Both are named.
+    let low = spend_of(&coin, coin.output[0].value.to_sat() - 1_500);
+    let full = mp.weight_above_feerate(0);
+    mp.set_max_weight(full + 2 * room);
+    mp.admit(&low).expect("pooled");
+    let bump = spend_of(&low, low.output[0].value.to_sat() - 2_000);
+    mp.set_max_weight(mp.weight_above_feerate(0));
+    let hexes = [&low, &bump].map(bitcoin::consensus::encode::serialize_hex);
+    let refused = rpc(&mut stream, 81, package, json!([hexes, true])).await;
+    let refused = &refused["result"];
+    assert_eq!(refused["package_msg"], "mempool full", "{refused}");
+    assert!(!mp.contains(&low.compute_txid()));
+    let row = &refused["tx-results"][low.compute_wtxid().to_string()];
+    assert_eq!(row["error"], "mempool full", "{refused}");
+
+    // A full pool refuses a new member that is its cheapest. The refusal does
+    // not name the pooled one.
+    let tight = spend_of(&coin, coin.output[0].value.to_sat() - 3_000);
+    mp.set_max_weight(full);
+    let hexes = [&coin, &tight].map(bitcoin::consensus::encode::serialize_hex);
+    let refused = rpc(&mut stream, 80, package, json!([hexes])).await;
+    let errors = &refused["result"]["errors"];
+    assert_eq!(errors.as_array().unwrap().len(), 1, "{refused}");
+    let row = json!({"txid": tight.compute_txid().to_string(), "error": "mempool full"});
+    assert_eq!(errors[0], row, "{refused}");
+    assert!(mp.contains(&coin.compute_txid()));
 
     handle.shutdown().await;
 }
