@@ -332,6 +332,31 @@ fn getaddr_is_answered_on_inbound_connections_only() {
     assert_eq!(getaddr_v2_rows(&chain, &inbound).len(), 1);
 }
 
+/// Core sends no address message when it has none to give. btcd disconnects
+/// a peer that sends an empty one.
+#[test]
+fn getaddr_with_an_empty_book_is_not_answered() {
+    let (_dir, chain) = rbitcoin_net::chain::tiny_regtest_hub_labeled("getaddr-empty");
+    let chain = rbitcoin_net::ChainHub::into_arc(chain);
+    let (peers, _book) = hostile_peer_book(Some(1_700_000_000));
+    for (n, v2) in [(1, false), (2, true)] {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(5, 6, 7, n)), 8333);
+        let peer = peers.register(
+            addr,
+            addr,
+            &hostile_ver(addr),
+            true,
+            rbitcoin_net::peers::PeerConnType::Inbound,
+        );
+        if v2 {
+            peer.set_wants_addrv2();
+        }
+        let (out_tx, mut out_rx) = peer.open_out();
+        on_getaddr(&chain, &out_tx, Some(peer.as_ref())).unwrap();
+        assert!(out_rx.try_recv().is_err(), "addrv2={v2}");
+    }
+}
+
 /// Self-announcements keep full time across ports, v1 `getaddr` stamps only
 /// returned rows, and a future peers-file timestamp is backdated once.
 #[test]
@@ -393,13 +418,10 @@ fn getaddr_self_announce_and_backdate() {
     );
     let (v1_tx, mut v1_rx) = v1.open_out();
     on_getaddr(&chain, &v1_tx, Some(v1.as_ref())).unwrap();
-    let rows = loop {
-        let out = v1_rx.try_recv().expect("a v1 getaddr reply");
-        if let NetworkMessage::Addr(rows) = out.expect_msg() {
-            break rows;
-        }
-    };
-    assert!(rows.is_empty(), "v1 excludes the onion: {rows:?}");
+    assert!(
+        v1_rx.try_recv().is_err(),
+        "v1 cannot carry the onion, so nothing is sent"
+    );
     assert_eq!(
         book.lock().unwrap().last_seen_of(&onion),
         0,
@@ -671,6 +693,9 @@ async fn hostile_peer_session() {
     assert!(peer.send_over_budget());
     drop(at_cap);
     while out_rx.try_recv().is_ok() {}
+    let mut book = rbitcoin_net::seeds::AddrMan::new();
+    book.add_addr("93.184.216.34:8333".parse().unwrap());
+    peers.set_addrman(std::sync::Arc::new(std::sync::Mutex::new(book)));
     handle_peer_inventory_msg(
         &NetworkMessage::GetAddr,
         &hub,

@@ -1295,6 +1295,9 @@ pub fn queue_addr_list(
                 port: a.port(),
             })
             .collect();
+        if list.is_empty() {
+            return Ok(());
+        }
         out.send(NetworkMessage::AddrV2(list))
     } else {
         let list: Vec<(u32, Address)> = addrs
@@ -1307,6 +1310,9 @@ pub fn queue_addr_list(
                 | crate::NetAddr::Name { .. } => None,
             })
             .collect();
+        if list.is_empty() {
+            return Ok(());
+        }
         out.send(NetworkMessage::Addr(list))
     }
 }
