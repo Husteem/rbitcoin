@@ -5,13 +5,16 @@ use crate::config::{
 use crate::error::NodeError;
 use crate::health::{run_health, NodeStatus, Phase};
 use bitcoin::consensus::Encodable;
-use rbitcoin_electrum::{run_electrum, ElectrumConfig, ElectrumHandle, TipNotify};
-use rbitcoin_esplora::{run_esplora, BlockTemplateFn, EsploraConfig, EsploraHandle, EsploraListen};
+use rbitcoin_electrum::{run_electrum_on, ElectrumConfig, ElectrumHandle, TipNotify};
+use rbitcoin_esplora::{
+    run_esplora_on, BlockTemplateFn, EsploraConfig, EsploraHandle, EsploraListen,
+};
 use rbitcoin_ibd::{
     read_platform_rss, read_platform_rss_fast, tip_perf_json, IbdConfig, Peerless, RssCadence,
     TipPerfLog, PEERLESS_REDIAL_CAP,
 };
 use rbitcoin_log::{debug, error, info, log_enabled, warn, Category, Level};
+use rbitcoin_net::listen::{listeners_overlap, BoundTcp};
 use rbitcoin_net::netaddr::ExternalEndpoint;
 use rbitcoin_net::peers::OutboundSlots;
 use rbitcoin_net::{
@@ -25,7 +28,7 @@ use rbitcoin_query::{spawn_sh_writebehind, Query, SpendSync};
 use rbitcoin_rpc::{gbt_template_from_hub, run_rpc, HubRegtest, RpcConfig, RpcHandle, RpcRegtest};
 use rbitcoin_store::replace::Staged;
 use rbitcoin_store::StoreError;
-use rbitcoin_sv2::{run_sv2_tp, Sv2TpConfig, Sv2TpHandle};
+use rbitcoin_sv2::{run_sv2_tp_on, Sv2TpConfig, Sv2TpHandle};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -1205,6 +1208,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     }
 
     let mut rpc_handle: Option<RpcHandle> = None;
+    let mut ports = LatePorts::default();
     status.enter(Phase::CatchUp);
     let peerless = main_catch_up_peerless(
         node.hub
@@ -1227,6 +1231,10 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 sd.request();
             });
         }
+    }
+    // After RPC, so a port RPC took is refused here too.
+    if !shutdown.requested() {
+        ports = shutdown.or_fail(LatePorts::bind(&config));
     }
     if addrman.is_empty()
         && seed_nodes_wait(&seed_nodes, peerless, proxy_seeds_queued)
@@ -1493,14 +1501,14 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         // (`set_connect_hosts`).
         node.peers.set_connect_addrs(config.listen.connect.clone());
         // Dial can leave IBD before the tip-follow loop. Relay has to match
-        // that edge before Electrum binds.
+        // that edge before Electrum listens.
         shutdown.or_fail(sync_tx_relay(&node, &config, &mempool).await);
     }
 
     let (mut electrum_handles, mut electrum_bridge, electrum_onion) = shutdown.or_fail(
         start_electrum_if_ready(
             sh_tip_ready,
-            config.listen.electrum,
+            &mut ports.electrum,
             config.sptweaks_dust,
             config.electrum_max_subs,
             config.electrum_max_sp_subs,
@@ -1535,6 +1543,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         start_esplora_if_ready(
             sh_tip_ready,
             config.listen.esplora.clone(),
+            &mut ports.esplora,
             config.network,
             config
                 .esplora_block_template
@@ -1568,7 +1577,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     // A capped run whose catch-up did not finish exits below. It has no
     // template to offer and is not ready.
     let sv2_tp = if tip_follow_ready && !shutdown.requested() {
-        shutdown.or_fail(start_sv2_tp(&config, &node.hub).await)
+        shutdown.or_fail(start_sv2_tp(&config, ports.sv2.take(), &node.hub).await)
     } else {
         None
     };
@@ -1681,7 +1690,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                     let (handles, bridge, onion) = shutdown.or_fail(
                         start_electrum_if_ready(
                             true,
-                            config.listen.electrum,
+                            &mut ports.electrum,
                             config.sptweaks_dust,
                             config.electrum_max_subs,
                             config.electrum_max_sp_subs,
@@ -1708,6 +1717,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                         start_esplora_if_ready(
                             true,
                             config.listen.esplora.clone(),
+                            &mut ports.esplora,
                             config.network,
                             config
                                 .esplora_block_template
@@ -3407,10 +3417,52 @@ pub fn wallet_listeners_ready(
     meets_work && (!shindex || sh_tip_ready())
 }
 
+/// Ports of the servers that start after catch-up. Bound before it, so a bad
+/// or taken address stops the start instead of ending the run hours later, and
+/// no outbound connection takes the port meanwhile.
+#[derive(Default)]
+struct LatePorts {
+    electrum: Option<BoundTcp>,
+    esplora: Option<BoundTcp>,
+    sv2: Option<BoundTcp>,
+}
+
+impl LatePorts {
+    fn bind(config: &NodeConfig) -> Result<Self, NodeError> {
+        let mut taken: Vec<SocketAddr> = Vec::new();
+        let mut bind =
+            |what: &str, addr: Option<SocketAddr>| -> Result<Option<BoundTcp>, NodeError> {
+                let Some(addr) = addr else {
+                    return Ok(None);
+                };
+                let start = || {
+                    // Two ports that do not listen yet can share an address on Unix.
+                    for t in &taken {
+                        if listeners_overlap(*t, addr)? {
+                            return Err(std::io::ErrorKind::AddrInUse.into());
+                        }
+                    }
+                    let bound = BoundTcp::bind(addr)?;
+                    Ok((bound.local_addr()?, bound))
+                };
+                let (local, bound) = start().map_err(|e: std::io::Error| {
+                    NodeError::Config(format!("{what} start: {addr}: {e}"))
+                })?;
+                taken.push(local);
+                Ok(Some(bound))
+            };
+        Ok(Self {
+            electrum: bind("electrum", config.listen.electrum)?,
+            esplora: bind("esplora", config.listen.esplora_tcp_bind())?,
+            sv2: bind("sv2", config.sv2_tp_listen)?,
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // call-site args stay unbundled
 pub async fn start_electrum_if_ready(
     sh_tip_ready: bool,
-    addr: Option<SocketAddr>,
+    port: &mut Option<BoundTcp>,
     tweaks_min_dust: u64,
     electrum_max_subs: usize,
     electrum_max_sp_subs: usize,
@@ -3431,14 +3483,17 @@ pub async fn start_electrum_if_ready(
     NodeError,
 > {
     let onion_tcp = Arc::new(OnceLock::new());
-    let Some(addr) = addr else {
-        return Ok((Vec::new(), None, onion_tcp));
-    };
     if !wallet_listeners_ready(hub.meets_minimum_chain_work(), true, || sh_tip_ready)
         || shutdown.requested()
     {
         return Ok((Vec::new(), None, onion_tcp));
     }
+    let Some(port) = port.take() else {
+        return Ok((Vec::new(), None, onion_tcp));
+    };
+    let addr = port
+        .local_addr()
+        .map_err(|e| NodeError::Config(format!("electrum start: {e}")))?;
     let q = hub.query.clone();
     let (electrum_tip_tx, _) = broadcast::channel::<TipNotify>(64);
     let hub_tips = hub.subscribe_tips();
@@ -3461,7 +3516,8 @@ pub async fn start_electrum_if_ready(
     let max_conn = ecfg.limits.max_connections;
     let max_line = ecfg.limits.max_request_bytes;
     let idle_secs = ecfg.limits.idle_timeout.as_secs();
-    match run_electrum(
+    match run_electrum_on(
+        port,
         ecfg,
         q,
         params.clone(),
@@ -3479,7 +3535,7 @@ pub async fn start_electrum_if_ready(
         }
         Err(e) => {
             bridge.abort();
-            Err(NodeError::Config(format!("electrum start: {e}")))
+            Err(NodeError::Config(format!("electrum start: {addr}: {e}")))
         }
     }
 }
@@ -3488,6 +3544,8 @@ pub async fn start_electrum_if_ready(
 pub async fn start_esplora_if_ready(
     sh_tip_ready: bool,
     listen: Option<EsploraListen>,
+    // The bound port of a TCP `listen`.
+    port: &mut Option<BoundTcp>,
     network: Network,
     // `Some(blocksonly)` turns on `/block-template`. `None` leaves it off.
     block_template: Option<bool>,
@@ -3533,7 +3591,7 @@ pub async fn start_esplora_if_ready(
     let max_conn = ecfg.limits.max_connections;
     let max_body = ecfg.limits.max_request_bytes;
     let idle_secs = ecfg.limits.idle_timeout.as_secs();
-    let h = run_esplora(ecfg, q, Some(Arc::clone(mempool)))
+    let h = run_esplora_on(port.take(), ecfg, q, Some(Arc::clone(mempool)))
         .await
         .map_err(|e| NodeError::Config(format!("esplora start: {e}")))?;
     info!(
@@ -3551,10 +3609,11 @@ pub async fn start_esplora_if_ready(
 
 pub async fn start_sv2_tp(
     config: &NodeConfig,
+    port: Option<BoundTcp>,
     hub: &Arc<ChainHub>,
 ) -> Result<Option<Sv2TpHandle>, NodeError> {
-    let (Some(listen), Some(authority_secret)) =
-        (config.sv2_tp_listen, config.sv2_tp_authority_sec)
+    let (Some(listen), Some(port), Some(authority_secret)) =
+        (config.sv2_tp_listen, port, config.sv2_tp_authority_sec)
     else {
         return Ok(None);
     };
@@ -3573,7 +3632,7 @@ pub async fn start_sv2_tp(
         constraints_cooldown: config.sv2_tp_constraints_cooldown,
         netgroup_sessions: config.sv2_tp_netgroup_sessions,
     };
-    let h = run_sv2_tp(cfg)
+    let h = run_sv2_tp_on(Some(port), cfg)
         .await
         .map_err(|e| NodeError::Config(format!("sv2 start: {e}")))?;
     info!(
@@ -3589,8 +3648,8 @@ pub async fn start_sv2_tp(
 pub struct TipModeGates {
     /// Class A + spends ready: follow peers, tip loop, mempool tip-relay.
     pub tip_follow_ready: bool,
-    /// Electrum / Esplora may bind. With `--sh-index` this waits until the
-    /// index is caught up. Without it the listeners still bind; address
+    /// Electrum / Esplora may listen. With `--sh-index` this waits until the
+    /// index is caught up. Without it they still listen; address
     /// methods fail closed.
     pub sh_tip_ready: bool,
 }
@@ -3736,7 +3795,7 @@ fn claim_sh_build<'a>(
 /// - No head: Class A collect + unsorted pack **while Direct** (the appender
 ///   is not started yet), then Tip. Cancel leaves Direct; Electrum stays closed.
 ///
-/// **When `!shindex`:** skip SH materialize. Listeners may bind
+/// **When `!shindex`:** skip SH materialize. Listeners may open
 /// (`sh_tip_ready`); address methods fail closed.
 pub fn enter_tip_mode(
     query: &Query,

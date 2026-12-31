@@ -222,7 +222,7 @@ impl ListenOpts {
             .or_else(|| self.implicit_onion_bind(network))
     }
 
-    fn esplora_tcp_bind(&self) -> Option<SocketAddr> {
+    pub(crate) fn esplora_tcp_bind(&self) -> Option<SocketAddr> {
         match self.esplora {
             Some(EsploraListen::Tcp(addr)) => Some(addr),
             _ => None,
@@ -1360,20 +1360,14 @@ impl NodeConfig {
             ("--sv2-tp-listen", self.sv2_tp_listen),
         ];
         for (flag, addr) in listeners {
-            let Some(addr) = addr.filter(|addr| addr.port() == tor.port()) else {
+            let Some(addr) = addr else {
                 continue;
             };
-            let overlaps = match addr.ip().to_canonical() {
-                IpAddr::V4(ip) => IpAddr::V4(ip) == tor.ip() || ip.is_unspecified(),
-                IpAddr::V6(ip) if ip.is_unspecified() => {
-                    rbitcoin_net::listen::ipv6_wildcard_accepts_ipv4().map_err(|e| {
-                        NodeError::Config(format!(
-                            "Cannot check {flag} {addr} against the implicit Tor listener {tor}: {e}"
-                        ))
-                    })?
-                }
-                IpAddr::V6(_) => false,
-            };
+            let overlaps = rbitcoin_net::listen::listeners_overlap(addr, tor).map_err(|e| {
+                NodeError::Config(format!(
+                    "Cannot check {flag} {addr} against the implicit Tor listener {tor}: {e}"
+                ))
+            })?;
             if overlaps {
                 let ordinary = SocketAddr::new(tor.ip(), self.network.default_p2p_port());
                 return Err(NodeError::Config(format!(
