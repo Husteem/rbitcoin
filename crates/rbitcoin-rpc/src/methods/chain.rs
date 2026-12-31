@@ -266,8 +266,8 @@ pub fn getblockchaininfo(ctx: &RpcContext) -> Result<Value, Value> {
     if let Some(challenge) = signet_challenge_hex(ctx) {
         info["signet_challenge"] = json!(challenge);
     }
-    if let Some(h) = ctx.query.pruneheight() {
-        info["pruneheight"] = json!(h.0);
+    if let Some(last_pruned) = ctx.query.pruneheight() {
+        info["pruneheight"] = json!(last_pruned.0 + 1);
     }
     if let Some(bits) = bits {
         info["bits"] = json!(format!("{bits:08x}"));
