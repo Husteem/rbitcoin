@@ -52,19 +52,19 @@ pub fn verify_tx_scripts_detached(
 }
 
 /// Mempool admit. Constant scriptCode and the legacy sighash byte cap.
-/// `hashstone` enables the P2MR and leaf version 0xc2 drafts where the
-/// network gives them a height. Block connect keeps
+/// `waystone` enables the Waystone (P2MR and Wayscript `0xc2`) draft where the
+/// network gives it a height. Block connect keeps
 /// [`ScriptVerifyFlags::consensus_at`].
 pub fn verify_tx_scripts_unconfirmed(
     prevouts: Vec<bitcoin::TxOut>,
     tx: bitcoin::Transaction,
-    hashstone: bool,
+    waystone: bool,
 ) -> Result<(), ConsensusError> {
     script_pool::run_detached_join(move || {
         verify_scripts_with_flags(
             prevouts,
             tx,
-            crate::block::ScriptVerifyFlags::unconfirmed(hashstone),
+            crate::block::ScriptVerifyFlags::unconfirmed(waystone),
         )
     })
     .unwrap_or(Err(ConsensusError::BadBlock("script worker disconnected")))

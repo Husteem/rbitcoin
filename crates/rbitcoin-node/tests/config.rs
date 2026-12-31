@@ -889,7 +889,7 @@ fn conf_keys_parse_and_error_paths() {
 
 /// The SHRINCSnet settings of `docs/operator/operations.md`, as a node reads
 /// them: PortlandHODL's post-quantum signet. Its challenge and 150-second
-/// blocks give its message start, the hashstone drafts stay off because
+/// blocks give its message start, the waystone draft stays off because
 /// SHRINCSnet gives leaf version 0xc2 other rules, and
 /// its seed is a `connect=` host, which catch-up dials. A `seed_node=` alone
 /// would leave a fresh node with no catch-up target.
@@ -917,7 +917,7 @@ fn shrincsnet_settings_from_the_operator_docs() {
         rbitcoin_consensus::signet_magic(challenge.as_script()),
         [0x2d, 0xae, 0x4e, 0x98]
     );
-    assert_eq!(p.hashstone_height(), u32::MAX);
+    assert_eq!(p.waystone_height(), u32::MAX);
     assert_eq!(cfg.listen.connect_dns, ["shrincsnet.com:38333"]);
     assert!(cfg.listen.has_pinned_connect());
 }

@@ -37,12 +37,12 @@ NODE = os.environ["RBTC_NODE"]
 # Corpus timestamps are fixed. Keep old tips eligible for relay.
 MAX_TIP_AGE = 2**62
 
-# Our regtest enforces the P2MR and leaf version 0xc2 drafts (one deployment,
-# hashstone, from height 1). The bitcoind is a release without them, where a
-# witness v2 program and a 0xc2 leaf are unencumbered, so the node runs with it
-# at 2147483646, the highest height --test-activation-height takes. A scenario
-# that names it keeps its height.
-DRAFTS_OFF = {"hashstone": 2147483646}
+# Our regtest enforces the Waystone draft (P2MR and Wayscript 0xc2, one
+# deployment, waystone, from height 1). The bitcoind is a release without it,
+# where a witness v2 program and a 0xc2 leaf are unencumbered, so the node runs
+# with it at 2147483646, the highest height --test-activation-height takes. A
+# scenario that names it keeps its height.
+DRAFTS_OFF = {"waystone": 2147483646}
 
 
 def activation_heights(network, options):

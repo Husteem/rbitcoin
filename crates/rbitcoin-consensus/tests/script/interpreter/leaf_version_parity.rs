@@ -222,8 +222,7 @@ fn spend(
     let (spent, control) = output(kind, leaf, script);
     tx.input[0].witness = witness(script, init, control, annex);
     let mut flags = ScriptVerifyFlags::buried(true, true, true, true, true);
-    flags.p2mr_active = true;
-    flags.tapscript_c2_active = true;
+    flags.waystone_active = true;
     let job = ScriptCheckJob::try_new(vec![spent], tx, flags).expect("job");
     let index = job.inputs().next().expect("one input");
     let (value, spk) = job.prevout_parts(index).expect("prevout");
@@ -289,8 +288,7 @@ fn sign_wayscript(
     let (spent, control) = output(Kind::P2mr, WAYSCRIPT_LEAF, script);
     let tx = spending_tx();
     let mut flags = ScriptVerifyFlags::buried(true, true, true, true, true);
-    flags.p2mr_active = true;
-    flags.tapscript_c2_active = true;
+    flags.waystone_active = true;
     let mut tx_with_wit = tx.clone();
     tx_with_wit.input[0].witness = witness(script, &[], control.clone(), annex);
     let job = ScriptCheckJob::try_new(vec![spent.clone()], tx_with_wit, flags).expect("job");

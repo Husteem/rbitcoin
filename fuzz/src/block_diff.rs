@@ -161,13 +161,13 @@ pub enum CompareOne {
     Harness(&'static str),
 }
 
-/// Turn the P2MR and leaf version 0xc2 drafts (hashstone) off on regtest. The
+/// Turn the Waystone draft (P2MR and Wayscript `0xc2`) off on regtest. The
 /// oracle is a released bitcoind, where a witness v2 program and a 0xc2 leaf
 /// are still unencumbered; our regtest enforces both from height 1.
 /// `i32::MAX - 1` is the highest height the overlay takes.
 pub(crate) fn drafts_off(params: &mut ChainParams) {
     params
-        .apply_test_activation_height("hashstone", i32::MAX as u32 - 1)
+        .apply_test_activation_height("waystone", i32::MAX as u32 - 1)
         .expect("regtest overlay");
 }
 
@@ -2233,9 +2233,9 @@ mod tests {
     fn diff_regtest_params_turn_the_drafts_off() {
         let params = diff_regtest_params();
         for height in [0, 1, 1_000, i32::MAX as u32 - 2] {
-            assert!(!params.hashstone_active_at(height), "hashstone at {height}");
+            assert!(!params.waystone_active_at(height), "waystone at {height}");
         }
-        assert!(ChainParams::regtest().hashstone_active_at(1));
+        assert!(ChainParams::regtest().waystone_active_at(1));
     }
 
     #[test]
