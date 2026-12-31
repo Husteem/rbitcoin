@@ -3288,11 +3288,15 @@ async fn node_listen_and_exit() {
     pin_health_scrape(health_addr, true, 1.0).await;
     stop_run_p2p(rpc_addr, node).await;
 
-    // Another process holds a listener the operator asked for. The start
-    // stops, as it does for the health port.
+    // A new datadir, so catch-up does not end at the block mined above.
+    let new_td = TestDatadir::new().unwrap();
+    let new_dir = new_td.path();
+    // Another process holds a listener the operator asked for, or two of ours
+    // name one address. The start stops, though catch-up would go on dialing
+    // the dead peer.
     let (held, taken) = rbitcoin_net::testutil::bind_std_loopback();
     type Ask = fn(&mut NodeConfig, SocketAddr);
-    let asks: [(&str, Ask); 3] = [
+    let asks: [(&str, Ask); 4] = [
         ("electrum start", |cfg, addr| {
             cfg.listen.electrum = Some(addr)
         }),
@@ -3303,10 +3307,21 @@ async fn node_listen_and_exit() {
             cfg.sv2_tp_listen = Some(addr);
             cfg.sv2_tp_authority_sec = Some(Sv2AuthoritySecret(SV2_AUTHORITY_SEC));
         }),
+        ("esplora start", |cfg, _| {
+            let shared = ephemeral_addr();
+            cfg.listen.electrum = Some(shared);
+            // The same address as an IPv4-mapped one.
+            let mapped = (
+                std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
+                shared.port(),
+            )
+                .into();
+            cfg.listen.esplora = Some(rbitcoin_esplora::EsploraListen::Tcp(mapped));
+        }),
     ];
     for (want, ask) in asks {
-        let mut cfg = listen_and_exit_cfg(&dir);
-        cfg.shindex = true;
+        let mut cfg = listen_and_exit_cfg(&new_dir);
+        cfg.max_run_secs = None;
         ask(&mut cfg, taken);
         let err = start_and_exit(cfg).await.expect_err(want).to_string();
         assert!(err.contains(want), "{err}");

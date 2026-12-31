@@ -1,0 +1,7 @@
+Fixed
+
+- **A bad or taken Electrum, Esplora, or SV2 TCP address stops the start.** These
+  ports were bound only after catch-up, so a node could sync for hours and
+  then exit with `Address already in use`. They are now bound before catch-up,
+  and refuse clients until their server starts. No outbound connection is given
+  the port in the meantime (#3162).

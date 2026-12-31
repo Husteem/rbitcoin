@@ -1996,7 +1996,7 @@ async fn a_full_book_saves_the_rows_learned_while_following() {
 }
 
 /// A capped run whose catch-up did not finish exits without following. It
-/// serves no miner and does not say the node is ready. A run that cannot have
+/// does not say the node is ready. A run that cannot have
 /// the datadir leaves the running node's published address alone.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2017,12 +2017,16 @@ async fn a_run_that_never_follows_announces_nothing() {
     cfg.apply_kv("sv2_tp_authority_sec", &"07".repeat(32))
         .unwrap();
     cfg.startup_notify = Some(format!("touch '{}'", notified.display()));
-    run_p2p(cfg.clone())
-        .await
-        .expect("the taken SV2 port is never bound");
-    drop(held);
+    let mut free = cfg.clone();
+    free.sv2_tp_listen = Some("127.0.0.1:0".parse().unwrap());
+    run_p2p(free).await.expect("a capped run is no error");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!notified.exists(), "--startup-notify ran");
+    // The port is bound before catch-up, so a taken one is an error even here.
+    let err = run_p2p(cfg.clone()).await.expect_err("taken SV2 port");
+    let want = format!("sv2 start: {sv2}");
+    assert!(err.to_string().contains(&want), "{err}");
+    drop(held);
 
     let _running = rbitcoin_node::lock::lock_node_dirs(&cfg).unwrap();
     let published = dir.path().join("run").join("health.addr");
@@ -3020,6 +3024,7 @@ async fn start_esplora_applies_max_inflight() {
     let handles = start_esplora_if_ready(
         true,
         Some(EsploraListen::Tcp("127.0.0.1:0".parse().unwrap())),
+        &mut None,
         Network::Regtest,
         None,
         1,
@@ -3104,13 +3109,14 @@ async fn wallet_listeners_stay_unbound_when_not_ready() {
     ));
     let mp = MempoolHub::open(dir.path().join("mempool"), Arc::clone(&hub.query)).unwrap();
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let mut port = Some(rbitcoin_net::listen::BoundTcp::bind(addr).unwrap());
     let listen = Arc::new(AtomicU8::new(0));
     let params = ChainParams::regtest();
     let shutdown = Shutdown::new();
 
     let (handles, bridge, _) = start_electrum_if_ready(
         false,
-        Some(addr),
+        &mut port,
         0,
         1,
         1,
@@ -3126,10 +3132,12 @@ async fn wallet_listeners_stay_unbound_when_not_ready() {
     .await
     .unwrap();
     assert!(handles.is_empty() && bridge.is_none());
+    assert!(port.is_some(), "the port stays bound for the next try");
 
     let handles = start_esplora_if_ready(
         false,
         Some(EsploraListen::Tcp(addr)),
+        &mut None,
         Network::Regtest,
         None,
         1,
@@ -4175,7 +4183,7 @@ async fn rpc_post(addr: SocketAddr, token: &str, body: &str) -> serde_json::Valu
 }
 
 /// A node entering tip-follow below `--min-chain-work` keeps Electrum and
-/// Esplora unbound (with `--sh-index` off or on), then binds both automatically
+/// Esplora closed (with `--sh-index` off or on), then opens both automatically
 /// once new blocks raise tip work to the floor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn run_p2p_defers_wallet_listeners_until_tip_meets_min_chain_work() {

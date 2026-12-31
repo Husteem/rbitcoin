@@ -6,6 +6,7 @@
 use bitcoin::consensus::Encodable;
 use bitcoin::hashes::Hash;
 use rbitcoin_consensus::ChainParams;
+use rbitcoin_net::listen::BoundTcp;
 use rbitcoin_net::RequestMeter;
 use rbitcoin_net::{
     joined_read, joined_read_at, joined_read_once, BlockingRegion, HoldWait, JoinedRead,
@@ -426,7 +427,20 @@ pub async fn run_electrum(
     tip_tx: broadcast::Sender<TipNotify>,
     mempool: Option<Arc<MempoolHub>>,
 ) -> Result<ElectrumHandle, std::io::Error> {
-    let listener = rbitcoin_net::listen::bind_tcp(config.listen)?;
+    let bound = BoundTcp::bind(config.listen)?;
+    run_electrum_on(bound, config, query, params, tip_tx, mempool).await
+}
+
+/// [`run_electrum`] on a port the caller already bound.
+pub async fn run_electrum_on(
+    bound: BoundTcp,
+    config: ElectrumConfig,
+    query: Arc<Query>,
+    params: ChainParams,
+    tip_tx: broadcast::Sender<TipNotify>,
+    mempool: Option<Arc<MempoolHub>>,
+) -> Result<ElectrumHandle, std::io::Error> {
+    let listener = bound.listen()?;
     let local_addr = listener.local_addr()?;
     let shutdown = ElectrumStop::new(false);
     let shutdown_c = Arc::clone(&shutdown);

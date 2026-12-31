@@ -3,8 +3,8 @@
 //! running now, and `GET /metrics` with `--metrics`.
 //!
 //! It binds at the top of [`crate::run_p2p`], before the store opens, so it
-//! answers through a schema migration, catch-up, and index materialize. The
-//! RPC, Electrum, and Esplora listeners bind only after those.
+//! answers through a schema migration, catch-up, and index materialize. RPC
+//! answers from the start of catch-up, Electrum and Esplora only after it.
 
 #[doc(hidden)]
 pub mod metrics;

@@ -429,7 +429,7 @@ The node reads that file and never creates it, so write it before each start (th
    ```
 
    returns the block count. RPC binds at the start of catch-up, so during IBD
-   this answers with the height so far. Electrum and Esplora bind only after
+   this answers with the height so far. Electrum and Esplora open only after
    catch-up, and until then mempool retries them. The cookie itself is checked
    at launch.
 

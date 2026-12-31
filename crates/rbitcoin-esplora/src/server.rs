@@ -16,6 +16,7 @@ use bitcoin::hashes::Hash as _;
 use bitcoin::Network;
 use bitcoin::Txid;
 use rbitcoin_electrum::ServeLimits;
+use rbitcoin_net::listen::BoundTcp;
 use rbitcoin_net::MempoolHub;
 use rbitcoin_net::RequestMeter;
 use rbitcoin_net::{joined_read, joined_read_at, JoinedRead, ReadRefused};
@@ -1714,6 +1715,17 @@ pub async fn run_esplora(
     query: Arc<Query>,
     mempool: Option<Arc<MempoolHub>>,
 ) -> Result<EsploraHandle, std::io::Error> {
+    run_esplora_on(None, config, query, mempool).await
+}
+
+/// [`run_esplora`] on a TCP port the caller already bound. `None` binds
+/// [`EsploraConfig::listen`] here.
+pub async fn run_esplora_on(
+    bound: Option<BoundTcp>,
+    config: EsploraConfig,
+    query: Arc<Query>,
+    mempool: Option<Arc<MempoolHub>>,
+) -> Result<EsploraHandle, std::io::Error> {
     let shutdown = EsploraStop::new(false);
     let shutdown_c = Arc::clone(&shutdown);
 
@@ -1932,7 +1944,11 @@ pub async fn run_esplora(
 
     match config.listen {
         EsploraListen::Tcp(addr) => {
-            let listener = rbitcoin_net::listen::bind_tcp(addr)?;
+            let listener = match bound {
+                Some(bound) => bound,
+                None => BoundTcp::bind(addr)?,
+            }
+            .listen()?;
             let local_addr = listener.local_addr()?;
             let task = spawn_capped(
                 listener,

@@ -14,6 +14,7 @@ pub mod testutil;
 pub mod transport;
 
 use bitcoin::secp256k1::{Keypair, Secp256k1};
+use rbitcoin_net::listen::BoundTcp;
 use rbitcoin_net::{ChainHub, RequestMeter};
 use std::collections::HashMap;
 use std::io;
@@ -207,6 +208,15 @@ pub fn log_disconnect(peer: SocketAddr, how: &io::Result<()>) {
 /// newcomer's netgroup, the next connection is closed before the handshake;
 /// existing sessions are not touched.
 pub async fn run_sv2_tp(config: Sv2TpConfig) -> io::Result<Sv2TpHandle> {
+    run_sv2_tp_on(None, config).await
+}
+
+/// [`run_sv2_tp`] on a port the caller already bound. `None` binds
+/// [`Sv2TpConfig::listen`] here.
+pub async fn run_sv2_tp_on(
+    bound: Option<BoundTcp>,
+    config: Sv2TpConfig,
+) -> io::Result<Sv2TpHandle> {
     // noise_sv2 casts `cert_validity.as_secs()` to u32; a larger value wraps.
     if u32::try_from(config.cert_validity.as_secs()).is_err() {
         return Err(io::Error::new(
@@ -263,7 +273,11 @@ pub async fn run_sv2_tp(config: Sv2TpConfig) -> io::Result<Sv2TpHandle> {
     let constraints_cooldown = config.constraints_cooldown;
     let netgroup_sessions = config.netgroup_sessions;
     let chain = config.chain;
-    let listener = rbitcoin_net::listen::bind_tcp(config.listen)?;
+    let listener = match bound {
+        Some(bound) => bound,
+        None => BoundTcp::bind(config.listen)?,
+    }
+    .listen()?;
     let local_addr = listener.local_addr()?;
     let stats = Arc::new(Sv2TpStats::default());
     let slots = Arc::new(Semaphore::new(MAX_SESSIONS));
