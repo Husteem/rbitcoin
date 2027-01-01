@@ -9,6 +9,11 @@ before 1.0).
 
 ## [Unreleased]
 
+### Changed
+
+- **Workspace version 0.11.99:** in-tree toward 0.12.0.
+  Published GitHub Releases remain 0.11.0; `v0.11.x` is the patch branch.
+
 ## [0.11.0] — 2027-01-01
 
 ### Highlights
