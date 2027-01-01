@@ -58,7 +58,7 @@ pub fn verify(
     if merkle_root(tapleaf_hash, merkle_path).as_byte_array() != root {
         return Err(ConsensusError::Script("WITNESS_PROGRAM_MISMATCH".into()));
     }
-    if leaf != WAYSCRIPT_LEAF || !job.tapscript_c2_active {
+    if leaf != WAYSCRIPT_LEAF || !job.waystone_active {
         return Ok(());
     }
     let leaf_path_hash = crypto::leaf_path_hash(tapleaf_hash, merkle_path);

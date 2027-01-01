@@ -2143,9 +2143,9 @@ pub fn buried_row(height: u32, at: u32) -> Value {
 }
 
 /// Buried deployments from the node's `ChainParams` (overlay heights included).
-/// The P2MR and leaf version 0xc2 drafts (`hashstone`) have a row only where
-/// they have a height (regtest, or a `hashstone@H` overlay): Core leaves out a
-/// deployment that is not enabled.
+/// The Waystone draft (`waystone`: P2MR and Wayscript `0xc2`) has a row only
+/// where it has a height (regtest, or a `waystone@H` overlay): Core leaves out
+/// a deployment that is not enabled.
 pub fn buried_deployments(params: &rbitcoin_consensus::ChainParams, at: u32) -> Value {
     let mut rows = json!({
         "bip34": buried_row(params.btc.bip34_height, at),
@@ -2155,8 +2155,8 @@ pub fn buried_deployments(params: &rbitcoin_consensus::ChainParams, at: u32) -> 
         "segwit": buried_row(params.segwit_height(), at),
         "taproot": buried_row(params.taproot_height(), at),
     });
-    if params.hashstone_height() != u32::MAX {
-        rows["hashstone"] = buried_row(params.hashstone_height(), at);
+    if params.waystone_height() != u32::MAX {
+        rows["waystone"] = buried_row(params.waystone_height(), at);
     }
     rows
 }

@@ -1516,28 +1516,28 @@ fn chain_ops_at_genesis(
     assert_eq!(buried_deployments(&over, 100)["csv"]["height"], 102);
     assert_eq!(buried_deployments(&over, 100)["csv"]["active"], false);
     assert_eq!(buried_deployments(&over, 101)["csv"]["active"], true);
-    hashstone_deployment_rows(d);
+    waystone_deployment_rows(d);
     reported
 }
 
-/// Hashstone (draft) is buried at regtest height 1; `hashstone@H` moves it, and
+/// Waystone (draft) is buried at regtest height 1; `waystone@H` moves it, and
 /// where it has no height Core leaves the row out, as for any disabled deployment.
-fn hashstone_deployment_rows(d: &Value) {
+fn waystone_deployment_rows(d: &Value) {
     assert_eq!(
-        d["hashstone"],
+        d["waystone"],
         json!({"type": "buried", "height": 1, "active": true}),
-        "next block 1 enforces P2MR and leaf version 0xc2"
+        "next block 1 enforces P2MR and Wayscript (0xc2)"
     );
     let mut over = rbitcoin_consensus::ChainParams::regtest();
-    over.apply_test_activation_height("hashstone", 200).unwrap();
-    assert_eq!(buried_deployments(&over, 198)["hashstone"]["height"], 200);
-    assert_eq!(buried_deployments(&over, 198)["hashstone"]["active"], false);
-    assert_eq!(buried_deployments(&over, 199)["hashstone"]["active"], true);
+    over.apply_test_activation_height("waystone", 200).unwrap();
+    assert_eq!(buried_deployments(&over, 198)["waystone"]["height"], 200);
+    assert_eq!(buried_deployments(&over, 198)["waystone"]["active"], false);
+    assert_eq!(buried_deployments(&over, 199)["waystone"]["active"], true);
     for p in [
         rbitcoin_consensus::ChainParams::mainnet(),
         rbitcoin_consensus::ChainParams::signet(),
     ] {
-        assert!(buried_deployments(&p, 0).get("hashstone").is_none());
+        assert!(buried_deployments(&p, 0).get("waystone").is_none());
     }
 }
 

@@ -235,10 +235,10 @@ fn testactivationheight_csv_overlay() {
 fn testactivationheight_rejects_heights_core_rejects() {
     let max = i32::MAX as u32 - 1;
     let mut p = ChainParams::regtest();
-    p.apply_test_activation_height("hashstone", max).unwrap();
-    assert_eq!(p.hashstone_height(), max);
+    p.apply_test_activation_height("waystone", max).unwrap();
+    assert_eq!(p.waystone_height(), max);
     for h in [i32::MAX as u32, u32::MAX] {
-        for name in ["hashstone", "csv", "bip34"] {
+        for name in ["waystone", "csv", "bip34"] {
             let mut p = ChainParams::regtest();
             assert!(
                 p.apply_test_activation_height(name, h).is_err(),
@@ -260,14 +260,19 @@ fn testactivationheight_off_regtest_refuses_mainnet_only() {
         ChainParams::testnet(),
         ChainParams::testnet4(),
     ] {
-        p.apply_test_activation_height("hashstone", 1850).unwrap();
-        assert!(!p.hashstone_active_at(1849));
-        assert!(p.hashstone_active_at(1850));
+        p.apply_test_activation_height("waystone", 1850).unwrap();
+        assert!(!p.waystone_active_at(1849));
+        assert!(p.waystone_active_at(1850));
     }
     let err = ChainParams::mainnet()
-        .apply_test_activation_height("hashstone", 1850)
+        .apply_test_activation_height("waystone", 1850)
         .unwrap_err();
     assert!(err.contains("mainnet"), "{err}");
+    // Old deployment name is rejected (no dual path).
+    let old_err = ChainParams::regtest()
+        .apply_test_activation_height("hashstone", 200)
+        .unwrap_err();
+    assert!(old_err.contains("invalid"), "{old_err}");
     // The drafts had other names and rules before; a configuration that asks
     // for those must not get these.
     for old in ["p2mr", "p521"] {
@@ -524,7 +529,7 @@ fn tx_rules_unconfirmed_covers_block_rules_at_every_activation_boundary() {
     ];
     let mut overlay = ChainParams::regtest();
     overlay
-        .apply_test_activation_height("hashstone", 200)
+        .apply_test_activation_height("waystone", 200)
         .unwrap();
     networks.push(overlay);
 
@@ -540,8 +545,8 @@ fn tx_rules_unconfirmed_covers_block_rules_at_every_activation_boundary() {
             p.segwit_height(),
             p.taproot_height().saturating_sub(1),
             p.taproot_height(),
-            p.hashstone_height().saturating_sub(1),
-            p.hashstone_height().min(2_000_000_000),
+            p.waystone_height().saturating_sub(1),
+            p.waystone_height().min(2_000_000_000),
             1_000_000_000,
         ]);
     }
@@ -586,8 +591,7 @@ fn script_verify_flags_covers_requires_every_flag() {
         bip66_active: false,
         bip16_active: false,
         taproot_active: false,
-        p2mr_active: false,
-        tapscript_c2_active: false,
+        waystone_active: false,
         minimal_if: false,
         nullfail: false,
         low_s: false,
@@ -622,11 +626,7 @@ fn script_verify_flags_covers_requires_every_flag() {
             ..none
         },
         ScriptVerifyFlags {
-            p2mr_active: true,
-            ..none
-        },
-        ScriptVerifyFlags {
-            tapscript_c2_active: true,
+            waystone_active: true,
             ..none
         },
         ScriptVerifyFlags {
@@ -682,12 +682,11 @@ fn script_verify_flags_covers_requires_every_flag() {
     assert!(none.covers(&none));
 }
 
-/// The P2MR and leaf version 0xc2 drafts are one deployment, on regtest only,
-/// from height 1 as in the reference branch of Core, and
-/// `-testactivationheight=hashstone@H` moves it. Confirm's script flags follow
-/// it.
+/// The Waystone draft (P2MR and Wayscript `0xc2`) is one deployment, on
+/// regtest only, from height 1, and `-testactivationheight=waystone@H` moves
+/// it. Confirm's script flags follow it.
 #[test]
-fn hashstone_regtest_only_and_overlay_moves_it() {
+fn waystone_regtest_only_and_overlay_moves_it() {
     use rbitcoin_consensus::block::ScriptVerifyFlags;
     use rbitcoin_consensus::{Milestone, ValidationContext};
     use rbitcoin_primitives::Height;
@@ -698,7 +697,7 @@ fn hashstone_regtest_only_and_overlay_moves_it() {
             &[0; 32],
             true,
         );
-        (f.p2mr_active, f.tapscript_c2_active)
+        f.waystone_active
     };
     for p in [
         ChainParams::mainnet(),
@@ -706,15 +705,15 @@ fn hashstone_regtest_only_and_overlay_moves_it() {
         ChainParams::signet(),
         ChainParams::testnet4(),
     ] {
-        assert_eq!(p.hashstone_height(), u32::MAX);
-        assert_eq!(flags_at(&p, u32::MAX - 1), (false, false));
+        assert_eq!(p.waystone_height(), u32::MAX);
+        assert!(!flags_at(&p, u32::MAX - 1));
     }
     let mut p = ChainParams::regtest();
-    assert_eq!(p.hashstone_height(), 1);
-    assert_eq!(flags_at(&p, 0), (false, false));
-    assert_eq!(flags_at(&p, 1), (true, true));
-    p.apply_test_activation_height("hashstone", 200).unwrap();
-    assert!(!p.hashstone_active_at(199));
-    assert_eq!(flags_at(&p, 199), (false, false));
-    assert_eq!(flags_at(&p, 200), (true, true));
+    assert_eq!(p.waystone_height(), 1);
+    assert!(!flags_at(&p, 0));
+    assert!(flags_at(&p, 1));
+    p.apply_test_activation_height("waystone", 200).unwrap();
+    assert!(!p.waystone_active_at(199));
+    assert!(!flags_at(&p, 199));
+    assert!(flags_at(&p, 200));
 }

@@ -6671,7 +6671,7 @@ fn recheck_drops_saved_txs_after_rule_changes() {
 
     let (bad64, good, draft_bad, draft_child, mined_parent, mined_child) = {
         let mut params = ChainParams::regtest();
-        params.hashstone_height_overlay = Some(u32::MAX);
+        params.waystone_height_overlay = Some(u32::MAX);
         let q = rbitcoin_query::Query::open_or_create_tiny(&store_path).unwrap();
         let hub = ChainHub::new(q, params, Milestone::NONE);
         let mp = rbitcoin_net::tx_relay::MempoolHub::open(&mp_dir, Arc::clone(&hub.query)).unwrap();

@@ -49,8 +49,8 @@ pub struct ChainParams {
     pub csv_height_overlay: Option<u32>,
     /// `-testactivationheight=segwit@H` overlay (`None` = network default).
     pub segwit_height_overlay: Option<u32>,
-    /// `-testactivationheight=hashstone@H` overlay (`None` = network default).
-    pub hashstone_height_overlay: Option<u32>,
+    /// `-testactivationheight=waystone@H` overlay (`None` = network default).
+    pub waystone_height_overlay: Option<u32>,
     /// Subsidy halving interval overlay (`None` = network default).
     pub subsidy_halving_overlay: Option<u32>,
     /// Regtest fixed difficulty for every block at height >= 1 (`None` = the
@@ -113,7 +113,7 @@ impl ChainParams {
             signet_challenge: None,
             csv_height_overlay: None,
             segwit_height_overlay: None,
-            hashstone_height_overlay: None,
+            waystone_height_overlay: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
@@ -143,7 +143,7 @@ impl ChainParams {
             signet_challenge: None,
             csv_height_overlay: None,
             segwit_height_overlay: None,
-            hashstone_height_overlay: None,
+            waystone_height_overlay: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
@@ -169,7 +169,7 @@ impl ChainParams {
             signet_challenge: None,
             csv_height_overlay: None,
             segwit_height_overlay: None,
-            hashstone_height_overlay: None,
+            waystone_height_overlay: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
@@ -196,7 +196,7 @@ impl ChainParams {
             signet_challenge: None,
             csv_height_overlay: None,
             segwit_height_overlay: None,
-            hashstone_height_overlay: None,
+            waystone_height_overlay: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
@@ -253,7 +253,7 @@ impl ChainParams {
             signet_challenge: Some(challenge),
             csv_height_overlay: None,
             segwit_height_overlay: None,
-            hashstone_height_overlay: None,
+            waystone_height_overlay: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
@@ -463,8 +463,8 @@ impl ChainParams {
     /// A custom signet uses it to set its own heights.
     ///
     /// Names match Core v31.1 `GetBuriedDeployment`: `segwit`, `bip34`,
-    /// `dersig`, `cltv`, `csv`, plus `hashstone` of the P2MR and leaf
-    /// version 0xc2 drafts. Confirm / script jobs read these getters.
+    /// `dersig`, `cltv`, `csv`, plus `waystone` (P2MR and Wayscript `0xc2`
+    /// draft). Confirm / script jobs read these getters.
     pub fn apply_test_activation_height(
         &mut self,
         name: &str,
@@ -484,7 +484,7 @@ impl ChainParams {
             "cltv" => self.btc.bip65_height = height,
             "csv" => self.csv_height_overlay = Some(height),
             "segwit" => self.segwit_height_overlay = Some(height),
-            "hashstone" => self.hashstone_height_overlay = Some(height),
+            "waystone" => self.waystone_height_overlay = Some(height),
             _ => return Err("invalid testactivationheight name"),
         }
         Ok(())
@@ -644,18 +644,17 @@ impl ChainParams {
         }
     }
 
-    /// Hashstone (draft) active? One deployment for P2MR (BIP 360) and leaf
-    /// version 0xc2 (bip-tapscript-c2), as in the reference branch of Core.
+    /// Waystone (draft) active? One deployment for P2MR (`bip-waystone`) and
+    /// Wayscript (`bip-wayscript`, leaf version `0xc2`).
     #[inline]
-    pub fn hashstone_active_at(&self, height: u32) -> bool {
-        height >= self.hashstone_height()
+    pub fn waystone_active_at(&self, height: u32) -> bool {
+        height >= self.waystone_height()
     }
 
-    /// The draft is deployed on regtest, from height 1 as in the reference
-    /// branch of Core. Elsewhere it activates only at a
-    /// `-testactivationheight=hashstone@H` overlay.
-    pub fn hashstone_height(&self) -> u32 {
-        if let Some(h) = self.hashstone_height_overlay {
+    /// The draft is deployed on regtest from height 1. Elsewhere it activates
+    /// only at a `-testactivationheight=waystone@H` overlay.
+    pub fn waystone_height(&self) -> u32 {
+        if let Some(h) = self.waystone_height_overlay {
             return h;
         }
         match self.network {

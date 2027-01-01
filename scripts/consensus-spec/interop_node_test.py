@@ -68,19 +68,19 @@ class ActivationHeightsTest(unittest.TestCase):
             with self.subTest(node=node):
                 self.assertEqual(
                     node.activation_heights("regtest", {}),
-                    {"hashstone": 2147483646},
+                    {"waystone": 2147483646},
                 )
                 self.assertEqual(
                     node.activation_heights("regtest", {"testactivationheight": {"segwit": 120}}),
-                    {"segwit": 120, "hashstone": 2147483646},
+                    {"segwit": 120, "waystone": 2147483646},
                 )
 
     def test_scenario_draft_height_wins(self):
         for node in (interop_node, sync_node):
             with self.subTest(node=node):
-                options = {"testactivationheight": {"hashstone": 200}}
+                options = {"testactivationheight": {"waystone": 200}}
                 self.assertEqual(
-                    node.activation_heights("regtest", options), {"hashstone": 200}
+                    node.activation_heights("regtest", options), {"waystone": 200}
                 )
 
     def test_other_networks_unchanged(self):
@@ -103,7 +103,7 @@ class ActivationHeightsTest(unittest.TestCase):
                 sync_node.main()
             args = spawn.call_args.args[0]
             heights = [args[i + 1] for i, arg in enumerate(args) if arg == "--test-activation-height"]
-            self.assertEqual(heights, ["hashstone@2147483646"])
+            self.assertEqual(heights, ["waystone@2147483646"])
 
 
 class SyncProcessTest(unittest.TestCase):

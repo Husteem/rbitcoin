@@ -929,11 +929,10 @@ pub struct ScriptVerifyFlags {
     pub bip66_active: bool,
     pub bip16_active: bool,
     pub taproot_active: bool,
-    /// BIP 360 P2MR (draft): a 32-byte witness v2 program is a script tree.
-    pub p2mr_active: bool,
-    /// bip-tapscript-c2 (draft): leaf version 0xc2 runs, with SHRINCS and
-    /// P-521 keys and 6000-byte stack elements.
-    pub tapscript_c2_active: bool,
+    /// Waystone (draft): P2MR (32-byte witness v2 script tree) and Wayscript
+    /// (leaf version `0xc2`, SHRINCS, P-521, hybrids, and 6,000-byte initial
+    /// witness elements).
+    pub waystone_active: bool,
     pub minimal_if: bool,
     pub nullfail: bool,
     pub low_s: bool,
@@ -964,8 +963,7 @@ impl ScriptVerifyFlags {
             bip66_active,
             bip16_active,
             taproot_active,
-            p2mr_active: false,
-            tapscript_c2_active: false,
+            waystone_active: false,
             minimal_if: false,
             nullfail: false,
             low_s: false,
@@ -985,15 +983,14 @@ impl ScriptVerifyFlags {
     /// a new sighash per signature. The interpreter also counts legacy sighash
     /// bytes only while this flag is on.
     ///
-    /// The P2MR and leaf version 0xc2 drafts are on when `hashstone` is true.
-    /// Callers enable them where the network gives hashstone a height
-    /// (regtest, or a `hashstone@H` overlay). Without it, unknown witness
+    /// Waystone (P2MR and Wayscript leaf version `0xc2`) is on when `waystone`
+    /// is true. Callers enable it where the network gives waystone a height
+    /// (regtest, or a `waystone@H` overlay). Without it, unknown witness
     /// versions and unknown leaf versions stay anyone-can-spend.
-    pub const fn unconfirmed(hashstone: bool) -> Self {
+    pub const fn unconfirmed(waystone: bool) -> Self {
         let mut flags = Self::buried(true, true, true, true, true);
         flags.const_scriptcode = true;
-        flags.p2mr_active = hashstone;
-        flags.tapscript_c2_active = hashstone;
+        flags.waystone_active = waystone;
         flags
     }
 
@@ -1016,9 +1013,8 @@ impl ScriptVerifyFlags {
             bip66_active: ctx.params.bip66_active_at(h),
             bip16_active,
             taproot_active,
-            // One deployment for both drafts.
-            p2mr_active: ctx.params.hashstone_active_at(h),
-            tapscript_c2_active: ctx.params.hashstone_active_at(h),
+            // One deployment for P2MR and Wayscript (0xc2).
+            waystone_active: ctx.params.waystone_active_at(h),
             minimal_if: false,
             nullfail: false,
             low_s: false,
@@ -1066,8 +1062,7 @@ impl ScriptVerifyFlags {
             bip66_active,
             bip16_active,
             taproot_active,
-            p2mr_active,
-            tapscript_c2_active,
+            waystone_active,
             minimal_if,
             nullfail,
             low_s,
@@ -1085,19 +1080,18 @@ impl ScriptVerifyFlags {
             | ((bip66_active as u32) << 2)
             | ((bip16_active as u32) << 3)
             | ((taproot_active as u32) << 4)
-            | ((p2mr_active as u32) << 5)
-            | ((tapscript_c2_active as u32) << 6)
-            | ((minimal_if as u32) << 7)
-            | ((nullfail as u32) << 8)
-            | ((low_s as u32) << 9)
-            | ((strictenc as u32) << 10)
-            | ((null_dummy as u32) << 11)
-            | ((minimal_data as u32) << 12)
-            | ((witness_pubkeytype as u32) << 13)
-            | ((witness_active as u32) << 14)
-            | ((discourage_upgradable_witness as u32) << 15)
-            | ((const_scriptcode as u32) << 16)
-            | ((cleanstack as u32) << 17)
+            | ((waystone_active as u32) << 5)
+            | ((minimal_if as u32) << 6)
+            | ((nullfail as u32) << 7)
+            | ((low_s as u32) << 8)
+            | ((strictenc as u32) << 9)
+            | ((null_dummy as u32) << 10)
+            | ((minimal_data as u32) << 11)
+            | ((witness_pubkeytype as u32) << 12)
+            | ((witness_active as u32) << 13)
+            | ((discourage_upgradable_witness as u32) << 14)
+            | ((const_scriptcode as u32) << 15)
+            | ((cleanstack as u32) << 16)
     }
 }
 
@@ -1112,16 +1106,16 @@ pub struct TxRules {
 
 impl TxRules {
     /// The rules unconfirmed admission and the post-startup recheck apply.
-    pub const fn unconfirmed(hashstone: bool, enforce_bip54: bool) -> Self {
+    pub const fn unconfirmed(waystone: bool, enforce_bip54: bool) -> Self {
         Self {
-            scripts: ScriptVerifyFlags::unconfirmed(hashstone),
+            scripts: ScriptVerifyFlags::unconfirmed(waystone),
             bip54: enforce_bip54,
         }
     }
 
     /// The rules a chain's mempool applies, from its parameters.
     pub fn from_chain(params: &ChainParams) -> Self {
-        Self::unconfirmed(params.hashstone_height() != u32::MAX, params.enforce_bip54)
+        Self::unconfirmed(params.waystone_height() != u32::MAX, params.enforce_bip54)
     }
 
     /// Rules a block connect at `height`/`block_hash` requires. BIP16 is

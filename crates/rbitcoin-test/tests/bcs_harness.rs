@@ -1,5 +1,4 @@
-//! `bcs-harness` takes the draft deployments' flag names (`P2MR`,
-//! `TAPSCRIPT_C2`, renamed to `WAYSTONE` in the next PR) and verifies
+//! `bcs-harness` takes the `WAYSTONE` draft deployment flag and verifies
 //! Waystone spends through the harness binary.
 
 use std::io::{BufRead, BufReader, Write};
@@ -48,7 +47,7 @@ fn p2mr_req(id: usize, leaf: u8, script: &[u8], init: &[Vec<u8>], flags: &[&str]
 
 #[test]
 fn bcs_harness_verifies_waystone_spends_under_draft_flag_names() {
-    let base = ["P2SH", "WITNESS", "TAPROOT", "P2MR", "TAPSCRIPT_C2"];
+    let base = ["P2SH", "WITNESS", "TAPROOT", "WAYSTONE"];
     let cases = [
         // Undefined P2MR leaf 0xc0 succeeds even with OP_0.
         (
