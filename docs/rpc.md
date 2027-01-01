@@ -325,7 +325,7 @@ Under `--prune-seqsigwit` the call is how a height is pinned (`listseqsigwitpins
 
 MempoolHub. `getrawmempool` lists a maintained pool, including while peer relay is off, and lists under `-blocksonly`. An empty pool is listed before maintenance.
 
-`getmempoolinfo` always answers. Before maintenance its counts can include transactions that are already mined.
+`getmempoolinfo` always answers. Before maintenance its counts can include transactions that are already mined. `loaded` is `false` until the recheck of the transactions saved on disk ends.
 
 A nonempty pool before maintenance makes `getrawmempool` and `getmempoolentry` return `-10`, because confirmed transactions may still be in it. So do `getmempoolancestors`, `getmempooldescendants`, `getmempoolcluster`, `getmempoolfeeratediagram` and `gettxspendingprevout`. `getrawtransaction` and REST `/tx` then ask the chain before the pool.
 
@@ -447,7 +447,7 @@ As in Core, `nblocks` 0 or below `-1` is `-8` `Invalid nblocks. Must be a positi
 
 All networks. A maintained pool is served, including while peer relay is off. An empty pool is served before maintenance.
 
-A nonempty pool before maintenance returns `-10`. `-blocksonly` returns a permanent error so a miner does not retry. Template from `select_block_template`.
+A nonempty pool before maintenance returns `-10`. `-blocksonly` returns a permanent error so a miner does not retry. Template from `select_block_template`. After a start, a transaction saved on disk enters a template only once the recheck has passed it. `getmempoolinfo.loaded` turns `true` when all are done.
 
 `-blockmintxfee` skips whole chunks under the floor (Core chunk feerate). `rules` must include `segwit`, `signet` on signet, and `consensuscleanup` on testnet5 (`-8` `Support for 'consensuscleanup' rule requires explicit client support`: BIP 54 changes the coinbase a miner must build). A rule that is not a string is `-3`.
 

@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-consensus"
-version = "0.10.99"
+version = "0.11.0"
 dependencies = [
  "arc-swap",
  "bitcoin",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-electrum"
-version = "0.10.99"
+version = "0.11.0"
 dependencies = [
  "bitcoin",
  "rbitcoin-consensus",
@@ -770,14 +770,14 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-log"
-version = "0.10.99"
+version = "0.11.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "rbitcoin-mempool"
-version = "0.10.99"
+version = "0.11.0"
 dependencies = [
  "bitcoin",
  "rbitcoin-consensus",
@@ -788,7 +788,7 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-net"
-version = "0.10.99"
+version = "0.11.0"
 dependencies = [
  "arc-swap",
  "bip324",
@@ -808,14 +808,14 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-p521"
-version = "0.10.99"
+version = "0.11.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "rbitcoin-primitives"
-version = "0.10.99"
+version = "0.11.0"
 dependencies = [
  "bitcoin_hashes 0.14.101",
  "hex-conservative 0.2.3",
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-query"
-version = "0.10.99"
+version = "0.11.0"
 dependencies = [
  "arc-swap",
  "bitcoin",
@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-rpc"
-version = "0.10.99"
+version = "0.11.0"
 dependencies = [
  "axum",
  "base64",
@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-store"
-version = "0.10.99"
+version = "0.11.0"
 dependencies = [
  "bitcoin_hashes 0.14.101",
  "getrandom 0.4.4",

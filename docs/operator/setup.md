@@ -245,7 +245,7 @@ docker exec rbitcoin rbitcoin-cli getblockchaininfo
 
 - **Datadir.** The image runs as uid 10001 in `/data`, so the default
   `./datadir` is `/data/datadir`, and `docker exec … rbitcoin-cli` finds the
-  RPC token with no `--datadir`. A new named volume takes that ownership. A
+  RPC socket there with no `--datadir` and no token. A new named volume takes that ownership. A
   bind mount must be writable by 10001 (`chown -R 10001:10001 /srv/rbitcoin`).
 - **Arguments** after the image name go to `rbitcoin-node` unchanged.
   Network, indexes, and listeners are the same flags as anywhere else.
@@ -260,6 +260,13 @@ docker exec rbitcoin rbitcoin-cli getblockchaininfo
   bind it to `0.0.0.0` inside and publish it on host loopback only:
   `--rpc-listen 0.0.0.0:8332 -p 127.0.0.1:8332:8332`. The health listener
   is unauthenticated; treat it the same way.
+- **Wallet connections.** Electrum and Esplora take at most 16 connections
+  from one source address. Clients that reach a published port through
+  Docker's proxy or a reverse proxy can all show the same address, such as the
+  bridge gateway, and then share those 16. Name that address with
+  `--wallet-trusted-proxy ADDR`, which takes a literal IP address, not a host
+  name or a subnet
+  ([limits](./interfaces.md#app-dos-floor-always-on)).
 - **Store IO.** Docker's default seccomp profile blocks `io_uring`. The
   store logs `completion session unavailable` and uses the `pread` fallback
   ([`io-modality.md`](../io-modality.md)). A seccomp profile that allows the
@@ -459,6 +466,7 @@ Each of these is a start error that names the setting or the file:
 | `--i2p-accept-incoming` with `--max-inbound 0` | Remove one of them |
 | `--listen-onion` with no `=onion` listener, and something else on the default P2P port plus one | Free that port, set `--listen ADDR:PORT`, or name an `=onion` listener |
 | `--mock-time` or `--block-version` off regtest | Remove it |
+| An Electrum, Esplora, or SV2 TCP port that is taken, or two of them on one address | Free the port or change one address. 0.10 failed only after catch-up |
 | `--api-log` that is a symlink (`/dev/stdout` is one) | Give the path of the file |
 | `--sv2-tp-authority-sec-file` with a mode wider than 0640 (group write or execute, or anything for others) | `chmod 0600`. Make a new key if others could read it |
 | `no_seeds=` or `no_discover=` with an empty or unknown value | Write `1` or `0` |

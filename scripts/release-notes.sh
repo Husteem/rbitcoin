@@ -83,7 +83,7 @@ release_thanks_sentence() {
     local login="$1"
     [[ -n "$login" ]] || return 0
     case "$login" in
-      reardencode|rearden-grok|rearden-grok\[bot\]|dependabot|dependabot\[bot\]|rbitcoin-org)
+      reardencode|rearden-grok|rearden-grok\[bot\]|dependabot|dependabot\[bot\]|rbitcoin-org|gemini-code-assist|meta-muse-ai)
         return 0
         ;;
     esac

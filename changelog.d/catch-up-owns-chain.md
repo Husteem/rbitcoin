@@ -1,3 +1,0 @@
-Fixed
-
-- **Catch-up is the only thing that connects blocks while it runs.** Before, an inbound peer, a redialed `--connect` hostname, `submitblock`, or a block body already being applied could connect a block on the normal tip-accept path while catch-up was writing. Catch-up's plans went stale, it rejected batches on store-invariant checks, and the node synced one block at a time (#2490). Catch-up now holds the chain for its whole run. Other block connects return a local fault, sessions following the tip ask for no bodies, the `--connect` redial waits, and `submitblock` answers `RPC_IN_WARMUP` (-28).
