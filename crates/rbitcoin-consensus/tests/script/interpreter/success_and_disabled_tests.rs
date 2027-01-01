@@ -832,16 +832,17 @@ fn tapscript_element_cap_follows_the_leaf_version() {
         script.resize(3 + len, 1);
         script
     };
-    for (version, cap) in [
+    for (version, init_cap) in [
         (SigVersion::TapScript, 520usize),
-        (SigVersion::TapScriptC2, 6000),
+        (SigVersion::Wayscript, 6000),
     ] {
-        let (fits, over) = (vec![1u8; cap], vec![1u8; cap + 1]);
+        let (fits, over) = (vec![1u8; init_cap], vec![1u8; init_cap + 1]);
         assert!(run(version, &[0x51], &fits).is_ok(), "{version:?} item");
         let err = run(version, &[0x51], &over).unwrap_err();
         assert!(err.to_string().contains("PUSH_SIZE"), "{version:?}: {err}");
-        assert!(run(version, &push(cap), &[]).is_ok(), "{version:?} push");
-        let err = run(version, &push(cap + 1), &[]).unwrap_err();
+        // Script pushes stay capped at 520 bytes even in Wayscript.
+        assert!(run(version, &push(520), &[]).is_ok(), "{version:?} push");
+        let err = run(version, &push(521), &[]).unwrap_err();
         assert!(
             err.to_string().contains("push too large"),
             "{version:?}: {err}"

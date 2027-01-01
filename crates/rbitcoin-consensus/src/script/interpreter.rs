@@ -37,12 +37,12 @@ use rbitcoin_primitives::scriptnum_decode_locktime;
 pub const MAX_STACK_SIZE: usize = 1000;
 /// Push / witness stack item cap.
 pub const MAX_SCRIPT_ELEMENT_SIZE: usize = 520;
-/// Push / witness stack item cap in a leaf of version 0xc2 (bip-tapscript-c2):
-/// the largest SHRINCS signature and its hash type fit.
-pub const MAX_TAPSCRIPT_C2_ELEMENT_SIZE: usize = 6000;
-const _: () = assert!(crate::shrincs::signature_size(255) < MAX_TAPSCRIPT_C2_ELEMENT_SIZE);
+/// Push / witness stack item cap in a Wayscript leaf (`0xc2`, `bip-wayscript`).
+/// Script pushes stay capped at [`MAX_SCRIPT_ELEMENT_SIZE`].
+pub const MAX_WAYSCRIPT_ELEMENT_SIZE: usize = 6000;
+const _: () = assert!(crate::shrincs::signature_size(255) < MAX_WAYSCRIPT_ELEMENT_SIZE);
 
-/// Bytes a script push or witness element may hold.
+/// Bytes a script push may hold.
 ///
 /// The parser rejects a longer push before this value exists. `find_and_delete`
 /// and `check_minimal_push` take it so a 65_536-byte needle cannot be built.
@@ -51,12 +51,7 @@ pub struct ScriptElem<'a>(&'a [u8]);
 
 impl<'a> ScriptElem<'a> {
     pub fn new(data: &'a [u8]) -> Result<Self, ConsensusError> {
-        Self::with_max(data, MAX_SCRIPT_ELEMENT_SIZE)
-    }
-
-    /// `new` with the script's element cap, [`SigVersion::max_element`].
-    pub fn with_max(data: &'a [u8], max: usize) -> Result<Self, ConsensusError> {
-        if data.len() > max {
+        if data.len() > MAX_SCRIPT_ELEMENT_SIZE {
             return Err(ConsensusError::Script("push too large".into()));
         }
         Ok(Self(data))
@@ -72,25 +67,20 @@ impl<'a> ScriptElem<'a> {
 pub const TAPSCRIPT_VALIDATION_WEIGHT_OFFSET: i64 = 50;
 #[doc(hidden)]
 pub const TAPSCRIPT_VALIDATION_WEIGHT_PER_SIGOP: i64 = 50;
-/// bip-tapscript-c2: validation weight of one non-empty signature on a
-/// SHRINCS key whose indicator byte names a stateful signature. It covers
-/// the greatest depth, 255, on a processor without SHA-256 extensions.
+/// `bip-wayscript`: validation weight cost of a secp521r1 component.
 #[doc(hidden)]
-pub const SHRINCS_STATEFUL_VALIDATION_WEIGHT: i64 = 160;
-/// bip-tapscript-c2: validation weight of one non-empty signature on a
-/// SHRINCS key whose indicator byte is 255, a stateless signature.
+pub const WAYSCRIPT_P521_VALIDATION_WEIGHT: i64 = 131;
+/// `bip-wayscript`: SHRINCS context string for every Wayscript signature.
 #[doc(hidden)]
-pub const SHRINCS_STATELESS_VALIDATION_WEIGHT: i64 = 750;
-/// bip-tapscript-c2: the BIP342 `key_version` of a SHRINCS signature message.
+pub const WAYSCRIPT_SHRINCS_CONTEXT: &[u8] = b"bitcoin0";
+/// `bip-wayscript` key-type bit masks.
 #[doc(hidden)]
-pub const SHRINCS_KEY_VERSION: u8 = 0x03;
-/// bip-tapscript-c2: the SHRINCS context string of every tapscript signature.
+pub const WAY_KEY_SECP256K1: u8 = 0x01;
 #[doc(hidden)]
-pub const SHRINCS_CONTEXT: &[u8] = b"bitcoin/tapscript";
-/// bip-tapscript-c2: validation weight of one non-empty P-521 signature.
-const P521_VALIDATION_WEIGHT: i64 = 201;
-/// bip-tapscript-c2: the BIP342 `key_version` of a P-521 signature message.
-const P521_KEY_VERSION: u8 = 0x04;
+pub const WAY_KEY_SECP521R1: u8 = 0x02;
+#[doc(hidden)]
+pub const WAY_KEY_SHRINCS: u8 = 0x40;
+const WAY_KEY_DEFINED_MASK: u8 = WAY_KEY_SECP256K1 | WAY_KEY_SECP521R1 | WAY_KEY_SHRINCS;
 
 /// Legacy / witness-v0 script size cap (BIP16 / BIP141). **Not** applied in tapscript
 /// (BIP342: size only bounded by block weight).
@@ -285,23 +275,25 @@ pub enum SigVersion {
     WitnessV0,
     /// Leaf version 0xc0 (BIP342).
     TapScript,
-    /// Leaf version 0xc2 (bip-tapscript-c2): BIP342 with SHRINCS and P-521
-    /// keys, and stack elements of up to 6000 bytes.
-    TapScriptC2,
+    /// Leaf version 0xc2 in P2MR (`bip-wayscript`): typed/hybrid keys,
+    /// epoch-`0x01` sighash, witness-size budget (no +50), and initial stack
+    /// elements up to 6000 bytes that other opcodes may not read or copy.
+    Wayscript,
 }
 
 impl SigVersion {
     /// A script leaf under the rules of BIP342.
     #[inline]
     pub fn is_tapscript(self) -> bool {
-        matches!(self, Self::TapScript | Self::TapScriptC2)
+        matches!(self, Self::TapScript | Self::Wayscript)
     }
 
-    /// The largest push and witness stack element of a script.
+    /// The largest initial witness stack element of a script.
+    /// Script pushes are always capped at [`MAX_SCRIPT_ELEMENT_SIZE`].
     #[inline]
-    pub fn max_element(self) -> usize {
+    pub fn max_initial_element(self) -> usize {
         match self {
-            Self::TapScriptC2 => MAX_TAPSCRIPT_C2_ELEMENT_SIZE,
+            Self::Wayscript => MAX_WAYSCRIPT_ELEMENT_SIZE,
             Self::Base | Self::WitnessV0 | Self::TapScript => MAX_SCRIPT_ELEMENT_SIZE,
         }
     }
@@ -321,7 +313,7 @@ impl PreTapscript {
         match version {
             SigVersion::Base => Some(Self::Base),
             SigVersion::WitnessV0 => Some(Self::WitnessV0),
-            SigVersion::TapScript | SigVersion::TapScriptC2 => None,
+            SigVersion::TapScript | SigVersion::Wayscript => None,
         }
     }
 }
@@ -478,7 +470,8 @@ pub struct EvalContext<'a> {
     legacy_hash_memo: RefCell<Vec<LegacyHashMemo>>,
     /// Structure/lookup midstates (WitnessV0 BIP143).
     pub pre: Cow<'a, crate::TxScriptPrecompute>,
-    /// BIP342 remaining validation weight (`50 + witness serialized size`).
+    /// Remaining validation weight (`50 + witness serialized size` for BIP342,
+    /// `witness serialized size` with no offset for Wayscript).
     pub validation_weight_left: Cell<i64>,
     /// Tapscript only: per-input sighash facts from the script-path spend.
     pub tapscript: Option<crypto::TapscriptExecData<'a>>,
@@ -782,7 +775,8 @@ pub fn eval_script<'a>(
     let bytes = script.as_bytes();
     // BIP342: OP_SUCCESSx anywhere in tapscript → unconditional success *before*
     // size / stack limits (even unparseable tails pass).
-    let max_element = ctx.sig_version.max_element();
+    let max_initial_element = ctx.sig_version.max_initial_element();
+    let forbid_large = ctx.sig_version == SigVersion::Wayscript;
     if ctx.sig_version.is_tapscript() {
         if tapscript_has_op_success(script) {
             return Ok(false);
@@ -790,7 +784,7 @@ pub fn eval_script<'a>(
         if stack.len() > MAX_STACK_SIZE {
             return Err(ConsensusError::Script("stack size".into()));
         }
-        if stack.iter().any(|item| item.len() > max_element) {
+        if stack.iter().any(|item| item.len() > max_initial_element) {
             return Err(ConsensusError::Script("PUSH_SIZE".into()));
         }
     }
@@ -819,9 +813,10 @@ pub fn eval_script<'a>(
 
         match ins {
             Instruction::PushBytes(b) => {
-                // Core: the element cap holds even in unexecuted branches.
+                // Core: script pushes stay capped at 520 bytes even in
+                // Wayscript and even in unexecuted branches.
                 let data = b.as_bytes();
-                let elem = ScriptElem::with_max(data, max_element)?;
+                let elem = ScriptElem::new(data)?;
                 // Core MINIMALDATA: CheckMinimalPush only when the push executes
                 // (unexecuted IF branches ignore non-minimal encodings).
                 if executing {
@@ -931,6 +926,7 @@ pub fn eval_script<'a>(
                     0x61 => {}
                     0x69 => {
                         let v = pop(stack)?;
+                        reject_large(forbid_large, &v)?;
                         if !v.is_true() {
                             return Err(ConsensusError::Script("OP_VERIFY".into()));
                         }
@@ -952,24 +948,34 @@ pub fn eval_script<'a>(
                     }
                     0x6e => {
                         require_n(stack, 2)?;
-                        let a = stack[stack.len() - 2].clone();
-                        let b = stack[stack.len() - 1].clone();
+                        let n = stack.len();
+                        reject_large(forbid_large, &stack[n - 2])?;
+                        reject_large(forbid_large, &stack[n - 1])?;
+                        let a = stack[n - 2].clone();
+                        let b = stack[n - 1].clone();
                         push(stack, altstack.len(), a)?;
                         push(stack, altstack.len(), b)?;
                     }
                     0x6f => {
                         require_n(stack, 3)?;
-                        let a = stack[stack.len() - 3].clone();
-                        let b = stack[stack.len() - 2].clone();
-                        let c = stack[stack.len() - 1].clone();
+                        let n = stack.len();
+                        reject_large(forbid_large, &stack[n - 3])?;
+                        reject_large(forbid_large, &stack[n - 2])?;
+                        reject_large(forbid_large, &stack[n - 1])?;
+                        let a = stack[n - 3].clone();
+                        let b = stack[n - 2].clone();
+                        let c = stack[n - 1].clone();
                         push(stack, altstack.len(), a)?;
                         push(stack, altstack.len(), b)?;
                         push(stack, altstack.len(), c)?;
                     }
                     0x70 => {
                         require_n(stack, 4)?;
-                        let a = stack[stack.len() - 4].clone();
-                        let b = stack[stack.len() - 3].clone();
+                        let n = stack.len();
+                        reject_large(forbid_large, &stack[n - 4])?;
+                        reject_large(forbid_large, &stack[n - 3])?;
+                        let a = stack[n - 4].clone();
+                        let b = stack[n - 3].clone();
                         push(stack, altstack.len(), a)?;
                         push(stack, altstack.len(), b)?;
                     }
@@ -986,6 +992,7 @@ pub fn eval_script<'a>(
                     }
                     0x73 => {
                         let top = stack_top(stack)?;
+                        reject_large(forbid_large, top)?;
                         if top.is_true() {
                             let v = top.clone();
                             push(stack, altstack.len(), v)?;
@@ -999,7 +1006,9 @@ pub fn eval_script<'a>(
                         pop(stack)?;
                     }
                     0x76 => {
-                        let v = stack_top(stack)?.clone();
+                        let top = stack_top(stack)?;
+                        reject_large(forbid_large, top)?;
+                        let v = top.clone();
                         push(stack, altstack.len(), v)?;
                     }
                     0x77 => {
@@ -1010,7 +1019,9 @@ pub fn eval_script<'a>(
                     }
                     0x78 => {
                         require_n(stack, 2)?;
-                        let v = stack[stack.len() - 2].clone();
+                        let second = &stack[stack.len() - 2];
+                        reject_large(forbid_large, second)?;
+                        let v = second.clone();
                         push(stack, altstack.len(), v)?;
                     }
                     0x79 => {
@@ -1018,7 +1029,9 @@ pub fn eval_script<'a>(
                         if n < 0 || n as usize >= stack.len() {
                             return Err(ConsensusError::Script("OP_PICK".into()));
                         }
-                        let v = stack[stack.len() - 1 - n as usize].clone();
+                        let picked = &stack[stack.len() - 1 - n as usize];
+                        reject_large(forbid_large, picked)?;
+                        let v = picked.clone();
                         push(stack, altstack.len(), v)?;
                     }
                     0x7a => {
@@ -1043,7 +1056,9 @@ pub fn eval_script<'a>(
                     }
                     0x7d => {
                         require_n(stack, 2)?;
-                        let v = stack[stack.len() - 1].clone();
+                        let top = &stack[stack.len() - 1];
+                        reject_large(forbid_large, top)?;
+                        let v = top.clone();
                         push(stack, altstack.len(), v)?;
                         let n = stack.len();
                         stack.swap(n - 3, n - 2);
@@ -1055,11 +1070,15 @@ pub fn eval_script<'a>(
                     0x87 => {
                         let a = pop(stack)?;
                         let b = pop(stack)?;
+                        reject_large(forbid_large, &a)?;
+                        reject_large(forbid_large, &b)?;
                         push(stack, altstack.len(), StackItem::boolean(a == b))?;
                     }
                     0x88 => {
                         let a = pop(stack)?;
                         let b = pop(stack)?;
+                        reject_large(forbid_large, &a)?;
+                        reject_large(forbid_large, &b)?;
                         if a != b {
                             return Err(ConsensusError::Script("OP_EQUALVERIFY".into()));
                         }
@@ -1141,11 +1160,11 @@ pub fn eval_script<'a>(
                             StackItem::boolean(x >= min && x < max),
                         )?;
                     }
-                    0xa6 => op_hash(stack, altstack.len(), HashOp::Ripemd160)?,
-                    0xa7 => op_hash(stack, altstack.len(), HashOp::Sha1)?,
-                    0xa8 => op_hash(stack, altstack.len(), HashOp::Sha256)?,
-                    0xa9 => op_hash(stack, altstack.len(), HashOp::Hash160)?,
-                    0xaa => op_hash(stack, altstack.len(), HashOp::Hash256)?,
+                    0xa6 => op_hash(stack, altstack.len(), forbid_large, HashOp::Ripemd160)?,
+                    0xa7 => op_hash(stack, altstack.len(), forbid_large, HashOp::Sha1)?,
+                    0xa8 => op_hash(stack, altstack.len(), forbid_large, HashOp::Sha256)?,
+                    0xa9 => op_hash(stack, altstack.len(), forbid_large, HashOp::Hash160)?,
+                    0xaa => op_hash(stack, altstack.len(), forbid_large, HashOp::Hash256)?,
                     0xab => {
                         // Tapscript: instruction index. Base/v0: scriptCode after this opcode.
                         // CONST_SCRIPTCODE already returned above, including unexecuted.
@@ -1356,87 +1375,123 @@ fn push_sig_result(
     }
 }
 
-/// A key type that OP_CHECKSIG* verify only in a leaf of version 0xc2
-/// (bip-tapscript-c2). The key's length selects it.
+/// `bip-wayscript` key-type prefix byte: bit mask of component schemes in
+/// fixed order secp256k1 (`0x01`), secp521r1 (`0x02`), SHRINCS (`0x40`).
 #[derive(Clone, Copy)]
-enum C2Key {
-    Shrincs,
-    P521,
-}
+struct WayKeyType(u8);
 
-impl C2Key {
-    /// The type of `pubkey`, if it is a key this leaf version adds to BIP342's.
-    fn of(pubkey: &[u8], version: SigVersion) -> Option<Self> {
-        match pubkey.len() {
-            _ if version != SigVersion::TapScriptC2 => None,
-            crate::shrincs::PUBKEY_SIZE => Some(Self::Shrincs),
-            P521_PUBKEY_LEN => Some(Self::P521),
-            _ => None,
-        }
+impl WayKeyType {
+    fn is_defined(self) -> bool {
+        self.0 != 0 && (self.0 & !WAY_KEY_DEFINED_MASK) == 0
     }
 
-    /// The validation weight of a check whose signature starts with `first`.
-    fn validation_weight(self, first: u8) -> i64 {
-        match self {
-            Self::Shrincs if first == crate::shrincs::STATELESS_INDICATOR => {
-                SHRINCS_STATELESS_VALIDATION_WEIGHT
-            }
-            Self::Shrincs => SHRINCS_STATEFUL_VALIDATION_WEIGHT,
-            Self::P521 => P521_VALIDATION_WEIGHT,
-        }
+    fn has_secp256k1(self) -> bool {
+        self.0 & WAY_KEY_SECP256K1 != 0
     }
 
-    /// Check a non-empty signature. Its first byte fixes the length of a
-    /// SHRINCS signature, and a P-521 one is 131 bytes, so one more byte is
-    /// an explicit hash type, which is not 0x00.
+    fn has_secp521r1(self) -> bool {
+        self.0 & WAY_KEY_SECP521R1 != 0
+    }
+
+    fn has_shrincs(self) -> bool {
+        self.0 & WAY_KEY_SHRINCS != 0
+    }
+
+    fn expected_key_data_len(self) -> usize {
+        usize::from(self.has_secp256k1()) * 32
+            + usize::from(self.has_secp521r1()) * P521_PUBKEY_LEN
+            + usize::from(self.has_shrincs()) * crate::shrincs::PUBKEY_SIZE
+    }
+
+    fn fixed_sig_len(self) -> usize {
+        usize::from(self.has_secp256k1()) * 64
+            + usize::from(self.has_secp521r1()) * rbitcoin_p521::P521_SIG_LEN
+    }
+
+    fn fixed_cost(self) -> i64 {
+        i64::from(self.has_secp256k1()) * TAPSCRIPT_VALIDATION_WEIGHT_PER_SIGOP
+            + i64::from(self.has_secp521r1()) * WAYSCRIPT_P521_VALIDATION_WEIGHT
+    }
+
+    /// Cost subtracted from the signature operation budget for a non-empty `sig`.
+    /// For SHRINCS components this may be negative on malformed short signatures;
+    /// step 3 rejects them immediately afterwards (`bip-wayscript`).
+    fn cost(self, sig_len: usize) -> i64 {
+        if !self.is_defined() {
+            return 0;
+        }
+        let shrincs_cost = if self.has_shrincs() {
+            sig_len as i64 - 1 - self.fixed_sig_len() as i64
+        } else {
+            0
+        };
+        self.fixed_cost() + shrincs_cost
+    }
+
     fn check(self, sig: &[u8], pubkey: &[u8], ctx: &EvalContext<'_>) -> Result<(), ConsensusError> {
-        let (len, key_version, size_err, hashtype_err, sig_err) = match self {
-            Self::Shrincs => (
-                crate::shrincs::signature_size(sig[0]),
-                SHRINCS_KEY_VERSION,
-                "SHRINCS_SIG_SIZE",
-                "SHRINCS_SIG_HASHTYPE",
-                "SHRINCS_SIG",
-            ),
-            Self::P521 => (
-                rbitcoin_p521::P521_SIG_LEN,
-                P521_KEY_VERSION,
-                "P521_SIG_SIZE",
-                "P521_SIG_HASHTYPE",
-                "P521_SIG",
-            ),
+        let key_data = &pubkey[1..];
+        if key_data.len() != self.expected_key_data_len() {
+            return Err(ConsensusError::Script("WAYSCRIPT_PUBKEY_SIZE".into()));
+        }
+        let Some((&ht_byte, sig_body)) = sig.split_last() else {
+            return Err(ConsensusError::Script("WAYSCRIPT_SIG_HASHTYPE".into()));
         };
-        let (body, hash_type) = match sig.len() {
-            n if n == len => (sig, bitcoin::sighash::TapSighashType::Default),
-            n if n == len + 1 => {
-                let ty = bitcoin::sighash::TapSighashType::from_consensus_u8(sig[len])
-                    .ok()
-                    .filter(|&ty| ty != bitcoin::sighash::TapSighashType::Default)
-                    .ok_or_else(|| ConsensusError::Script(hashtype_err.into()))?;
-                (&sig[..len], ty)
-            }
-            _ => return Err(ConsensusError::Script(size_err.into())),
-        };
+        let hash_type = bitcoin::sighash::TapSighashType::from_consensus_u8(ht_byte)
+            .ok()
+            .filter(|&ty| ty != bitcoin::sighash::TapSighashType::Default)
+            .ok_or_else(|| ConsensusError::Script("WAYSCRIPT_SIG_HASHTYPE".into()))?;
         let exec = ctx.tapscript.as_ref().ok_or_else(|| {
-            ConsensusError::Script("invariant: tapscript spend without tapleaf hash".into())
+            ConsensusError::Script("invariant: wayscript spend without exec data".into())
         })?;
-        // SIGHASH_SINGLE without a matching output has no message. An internal
-        // error (missing midstate or prevout) is not the spend's fault.
-        let sighash = exec
-            .signature_hash(hash_type, ctx.codeseparator_pos.get(), key_version)
+        // SIGHASH_SINGLE without a matching output fails as a hash-type error;
+        // internal errors (missing midstate or prevout) stay internal.
+        let mut msg = exec
+            .wayscript_signature_hash(hash_type, ctx.codeseparator_pos.get(), pubkey)
             .map_err(|e| match e {
-                ConsensusError::Script(_) => ConsensusError::Script(hashtype_err.into()),
+                ConsensusError::Script(_) => {
+                    ConsensusError::Script("WAYSCRIPT_SIG_HASHTYPE".into())
+                }
                 e => e,
             })?;
-        let valid = match self {
-            Self::Shrincs => {
-                crate::shrincs::verify(pubkey, &sighash, SHRINCS_CONTEXT, body).is_ok()
+        let fixed_sig = self.fixed_sig_len();
+        if sig_body.len() < fixed_sig || (!self.has_shrincs() && sig_body.len() != fixed_sig) {
+            return Err(ConsensusError::Script("WAYSCRIPT_SIG_SIZE".into()));
+        }
+        let mut pk_rest = key_data;
+        let mut sig_rest = sig_body;
+        let mut remaining = usize::from(self.has_secp256k1())
+            + usize::from(self.has_secp521r1())
+            + usize::from(self.has_shrincs());
+        if self.has_secp256k1() {
+            let (pk, next_pk) = pk_rest.split_at(32);
+            let (comp_sig, next_sig) = sig_rest.split_at(64);
+            if !verify_bip340(pk, msg, comp_sig) {
+                return Err(ConsensusError::Script("tapscript CHECKSIG failed".into()));
             }
-            // A key that is not a curve point fails like a bad signature.
-            Self::P521 => rbitcoin_p521::verify(body, pubkey, &sighash[..]),
-        };
-        if !valid {
-            return Err(ConsensusError::Script(sig_err.into()));
+            pk_rest = next_pk;
+            sig_rest = next_sig;
+            remaining -= 1;
+            if remaining > 0 {
+                msg = crypto::tap_combine(&msg, comp_sig);
+            }
+        }
+        if self.has_secp521r1() {
+            let (pk, next_pk) = pk_rest.split_at(P521_PUBKEY_LEN);
+            let (comp_sig, next_sig) = sig_rest.split_at(rbitcoin_p521::P521_SIG_LEN);
+            if !rbitcoin_p521::verify(comp_sig, pk, &msg[..]) {
+                return Err(ConsensusError::Script("P521_SIG".into()));
+            }
+            pk_rest = next_pk;
+            sig_rest = next_sig;
+            remaining -= 1;
+            if remaining > 0 {
+                msg = crypto::tap_combine(&msg, comp_sig);
+            }
+        }
+        if self.has_shrincs()
+            && crate::shrincs::verify(pk_rest, &msg, WAYSCRIPT_SHRINCS_CONTEXT, sig_rest).is_err()
+        {
+            return Err(ConsensusError::Script("SHRINCS_SIG".into()));
         }
         Ok(())
     }
@@ -1444,31 +1499,31 @@ impl C2Key {
 
 #[doc(hidden)]
 pub fn tapscript_init_weight(tx: &Transaction, input_index: usize, sig_version: SigVersion) -> i64 {
-    if !sig_version.is_tapscript() {
-        return 0;
-    }
+    let offset = match sig_version {
+        SigVersion::TapScript => TAPSCRIPT_VALIDATION_WEIGHT_OFFSET,
+        SigVersion::Wayscript => 0,
+        SigVersion::Base | SigVersion::WitnessV0 => return 0,
+    };
     let size = tx
         .input
         .get(input_index)
         .map(|inp| inp.witness.size() as i64)
         .unwrap_or(0);
-    TAPSCRIPT_VALIDATION_WEIGHT_OFFSET + size
+    offset + size
 }
 
-/// Shared BIP342 CHECKSIG / CHECKSIGVERIFY / CHECKSIGADD validation core.
+/// Shared BIP342 / Wayscript CHECKSIG / CHECKSIGVERIFY / CHECKSIGADD validation core.
 #[doc(hidden)]
 pub fn tapscript_sig_result(
     sig: &[u8],
     pubkey: &[u8],
     ctx: &EvalContext<'_>,
 ) -> Result<TapSigResult, ConsensusError> {
-    let c2_key = C2Key::of(pubkey, ctx.sig_version);
-    if let Some(&first) = sig.first() {
-        let cost = match c2_key {
-            Some(key) => key.validation_weight(first),
-            None => TAPSCRIPT_VALIDATION_WEIGHT_PER_SIGOP,
-        };
-        let left = ctx.validation_weight_left.get() - cost;
+    if ctx.sig_version == SigVersion::Wayscript {
+        return wayscript_sig_result(sig, pubkey, ctx);
+    }
+    if !sig.is_empty() {
+        let left = ctx.validation_weight_left.get() - TAPSCRIPT_VALIDATION_WEIGHT_PER_SIGOP;
         ctx.validation_weight_left.set(left);
         if left < 0 {
             return Err(ConsensusError::Script("tapscript validation weight".into()));
@@ -1480,10 +1535,6 @@ pub fn tapscript_sig_result(
     if sig.is_empty() {
         return Ok(TapSigResult::EmptySig);
     }
-    if let Some(key) = c2_key {
-        key.check(sig, pubkey, ctx)?;
-        return Ok(TapSigResult::Valid);
-    }
     // Unknown public key type (not 32 bytes): treat signature as valid (soft-fork hook).
     if pubkey.len() != 32 {
         return Ok(TapSigResult::Valid);
@@ -1491,6 +1542,33 @@ pub fn tapscript_sig_result(
     if !checksig_schnorr(sig, pubkey, ctx)? {
         return Err(ConsensusError::Script("tapscript CHECKSIG failed".into()));
     }
+    Ok(TapSigResult::Valid)
+}
+
+fn wayscript_sig_result(
+    sig: &[u8],
+    pubkey: &[u8],
+    ctx: &EvalContext<'_>,
+) -> Result<TapSigResult, ConsensusError> {
+    let Some(&type_byte) = pubkey.first() else {
+        return Err(ConsensusError::Script("tapscript empty pubkey".into()));
+    };
+    let key_type = WayKeyType(type_byte);
+    if !sig.is_empty() {
+        let cost = key_type.cost(sig.len());
+        let left = ctx.validation_weight_left.get() - cost;
+        ctx.validation_weight_left.set(left);
+        if left < 0 {
+            return Err(ConsensusError::Script("tapscript validation weight".into()));
+        }
+    }
+    if sig.is_empty() {
+        return Ok(TapSigResult::EmptySig);
+    }
+    if !key_type.is_defined() {
+        return Ok(TapSigResult::Valid);
+    }
+    key_type.check(sig, pubkey, ctx)?;
     Ok(TapSigResult::Valid)
 }
 
@@ -1868,6 +1946,18 @@ pub fn check_signature_encoding(sig: &[u8], ctx: &EvalContext<'_>) -> Result<(),
     Ok(())
 }
 
+/// Verify a raw 64-byte BIP340 Schnorr signature against a 32-byte x-only pubkey.
+fn verify_bip340(pubkey: &[u8], msg: [u8; 32], sig: &[u8]) -> bool {
+    let Ok(xonly) = bitcoin::key::XOnlyPublicKey::from_slice(pubkey) else {
+        return false;
+    };
+    let Ok(schnorr) = bitcoin::secp256k1::schnorr::Signature::from_slice(sig) else {
+        return false;
+    };
+    let msg = bitcoin::secp256k1::Message::from_digest(msg);
+    crypto::SECP.with(|secp| secp.verify_schnorr(&schnorr, &msg, &xonly).is_ok())
+}
+
 /// BIP340 Schnorr verify for a 32-byte x-only pubkey in tapscript (leaf sighash).
 #[doc(hidden)]
 pub fn checksig_schnorr(
@@ -1889,17 +1979,13 @@ pub fn checksig_schnorr(
     } else {
         return Ok(false);
     };
-    let xonly = bitcoin::key::XOnlyPublicKey::from_slice(pubkey)
+    bitcoin::key::XOnlyPublicKey::from_slice(pubkey)
         .map_err(|_| ConsensusError::Script("tapscript xonly".into()))?;
-    // `from_slice` rejects only a length other than 64. `sig_bytes` is that long.
-    let schnorr = bitcoin::secp256k1::schnorr::Signature::from_slice(sig_bytes)
-        .expect("64-byte schnorr slice");
     let exec = ctx.tapscript.as_ref().ok_or_else(|| {
         ConsensusError::Script("invariant: tapscript spend without tapleaf hash".into())
     })?;
     let sighash = exec.signature_hash(sighash_ty, ctx.codeseparator_pos.get(), 0)?;
-    let msg = bitcoin::secp256k1::Message::from_digest(sighash);
-    Ok(crypto::SECP.with(|secp| secp.verify_schnorr(&schnorr, &msg, &xonly).is_ok()))
+    Ok(verify_bip340(pubkey, sighash, sig_bytes))
 }
 
 #[doc(hidden)]
@@ -2029,16 +2115,27 @@ pub fn check_minimal_push(data: ScriptElem<'_>, opcode: u8) -> bool {
     if data.len() <= 255 {
         return opcode == OP_PUSHDATA1;
     }
-    // 256..=6000. PUSHDATA4 cannot be minimal: the element type stops at 6000.
+    // 256..=520. PUSHDATA4 cannot be minimal: the element type stops at 520.
     opcode == OP_PUSHDATA2
+}
+
+#[inline]
+fn reject_large(forbid_large: bool, item: &[u8]) -> Result<(), ConsensusError> {
+    if forbid_large && item.len() > MAX_SCRIPT_ELEMENT_SIZE {
+        return Err(ConsensusError::Script("WAYSCRIPT_LARGE_ELEMENT".into()));
+    }
+    Ok(())
 }
 
 fn op_hash(
     stack: &mut Vec<StackItem<'_>>,
     alt_len: usize,
+    forbid_large: bool,
     op: HashOp,
 ) -> Result<(), ConsensusError> {
-    let digest = pop(stack)?.hash(op);
+    let item = pop(stack)?;
+    reject_large(forbid_large, &item)?;
+    let digest = item.hash(op);
     push(stack, alt_len, digest)
 }
 
