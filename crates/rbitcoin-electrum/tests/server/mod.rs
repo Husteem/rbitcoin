@@ -129,6 +129,8 @@ async fn config_helpers_and_param_parsers() {
     assert_eq!(ping, Value::Null);
     handle.shutdown().await;
 
+    assert_block_headers_hex_and_list().await;
+
     let mut sh_bytes = [0u8; 32];
     sh_bytes[0] = 0xaa;
     let sh_hex = hash_hex_rev(&sh_bytes);
@@ -693,56 +695,40 @@ fn assert_protocol_negotiation() {
     );
 }
 
-fn assert_block_headers_hex_and_list() {
+async fn assert_block_headers_hex_and_list() {
     let (_dir, q) = tmp_store();
-    let params = ChainParams::regtest();
-    let cfg = local_cfg(&params);
-    let mut v14 = ElectrumConn::new();
-    dispatch_with_join(
-        "server.version",
-        &json!(["c", "1.4"]),
-        &q,
-        &cfg,
-        &params,
-        None,
-        &mut v14,
-    )
-    .unwrap();
-    let old = dispatch_with_join(
-        "blockchain.block.headers",
-        &json!([0, 1]),
-        &q,
-        &cfg,
-        &params,
-        None,
-        &mut v14,
-    )
-    .unwrap();
-    assert_eq!(old["hex"], "");
+    let q = Arc::new(q);
+    let req = |id: u32, method: &str, params: Value| {
+        format!(
+            "{}\n",
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+        )
+    };
+    let mut v14 = sp_session(&q);
+    let old_replies = v14
+        .ask(&[
+            req(1, "server.version", json!(["c", "1.4"])),
+            req(2, "blockchain.block.headers", json!([0, 1])),
+        ])
+        .await;
+    assert!(old_replies[0]["error"].is_null(), "{old_replies:?}");
+    let old = &old_replies[1]["result"];
+    assert_eq!(old["hex"], "", "{old}");
     assert!(old.get("headers").is_none(), "{old}");
-    let mut v16 = ElectrumConn::new();
-    dispatch_with_join(
-        "server.version",
-        &json!(["c", "1.6"]),
-        &q,
-        &cfg,
-        &params,
-        None,
-        &mut v16,
-    )
-    .unwrap();
-    let cur = dispatch_with_join(
-        "blockchain.block.headers",
-        &json!([0, 1]),
-        &q,
-        &cfg,
-        &params,
-        None,
-        &mut v16,
-    )
-    .unwrap();
-    assert_eq!(cur["headers"], json!([]));
+    v14.hang_up().await;
+
+    let mut v16 = sp_session(&q);
+    let cur_replies = v16
+        .ask(&[
+            req(1, "server.version", json!(["c", "1.6"])),
+            req(2, "blockchain.block.headers", json!([0, 1])),
+        ])
+        .await;
+    assert!(cur_replies[0]["error"].is_null(), "{cur_replies:?}");
+    let cur = &cur_replies[1]["result"];
+    assert_eq!(cur["headers"], json!([]), "{cur}");
     assert!(cur.get("hex").is_none(), "{cur}");
+    v16.hang_up().await;
 }
 
 /// One line, one byte at a time. A `BufReader` can pull the next server line
@@ -1310,7 +1296,6 @@ fn pure_config_protocol_headers_and_tx_helpers() {
 
     assert_sh_degraded_and_stale_join();
     assert_protocol_negotiation();
-    assert_block_headers_hex_and_list();
 
     assert_eq!(batch_window(1), 1);
     assert_eq!(batch_window(MIN_BLOCKING_POOL), 2);
