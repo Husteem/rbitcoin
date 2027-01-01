@@ -1869,3 +1869,611 @@ fn p2mr_witness_shape_and_control_length_limits() {
         "WITNESS_PROGRAM_MISMATCH",
     );
 }
+
+fn make_p521_tx(n: usize, tag_base: u8, bad_vin: Option<usize>) -> (ScriptCheckJob, bitcoin::Txid) {
+    let kp256 = secp_keypair();
+    let shrincs = TestShrincs::new(91);
+    let mut prevouts = Vec::with_capacity(n);
+    let mut inputs = Vec::with_capacity(n);
+    let mut meta = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut sk = p521_seckey(tag_base.wrapping_add((i as u8).saturating_add(1)));
+        sk[64] = (i >> 8) as u8;
+        let pk = build_key(WAY_KEY_SECP521R1, &kp256, &sk, &shrincs);
+        let mut script = Vec::new();
+        push_bytes(&mut script, &pk);
+        script.push(0xac);
+        let (out, ctrl, lh) = p2mr_single_leaf(WAYSCRIPT_LEAF, &script);
+        prevouts.push(out);
+        inputs.push(TxIn {
+            previous_output: OutPoint::new(
+                bitcoin::Txid::from_byte_array([tag_base.wrapping_add(1); 32]),
+                i as u32,
+            ),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        });
+        meta.push((sk, pk, script, ctrl, lh));
+    }
+    let mut tx = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: inputs,
+        output: vec![TxOut {
+            value: Amount::from_sat(10_000),
+            script_pubkey: ScriptBuf::from(vec![0x51]),
+        }],
+    };
+    for (i, (sk, pk, script, ctrl, lh)) in meta.into_iter().enumerate() {
+        let msg = ref_wayscript_sighash(
+            &tx,
+            &prevouts,
+            i,
+            lh.to_byte_array(),
+            &[],
+            &pk,
+            TapSighashType::All as u8,
+            u32::MAX,
+            None,
+        );
+        let mut sig = sign_key(
+            WAY_KEY_SECP521R1,
+            msg,
+            TapSighashType::All,
+            &kp256,
+            &sk,
+            &shrincs,
+        );
+        if bad_vin == Some(i) {
+            sig[130] ^= 1;
+        }
+        tx.input[i].witness = Witness::from_slice(&[sig, script, ctrl]);
+    }
+    let txid = tx.compute_txid();
+    let job = ScriptCheckJob::try_new(prevouts, tx, waystone_flags()).expect("job");
+    (job, txid)
+}
+
+#[test]
+fn p521_batch_single_tx_and_hybrids() {
+    use rbitcoin_consensus::block::verify_one_script_job;
+
+    let kp256 = secp_keypair();
+    let shrincs = TestShrincs::new(91);
+
+    // Single-tx batching across sizes 1, 2, 10, 70 (past the 64-sig flush threshold).
+    for n in [1usize, 2, 10, 70] {
+        let (job, _) = make_p521_tx(n, 0x10, None);
+        verify_one_script_job(&job).unwrap_or_else(|e| panic!("valid n={n}: {e}"));
+    }
+    for (n, bad) in [
+        (10usize, 0usize),
+        (10, 5),
+        (10, 9),
+        (70, 0),
+        (70, 64),
+        (70, 69),
+    ] {
+        let (job, txid) = make_p521_tx(n, 0x20, Some(bad));
+        match verify_one_script_job(&job) {
+            Err(ConsensusError::Script(m)) => {
+                assert_eq!(
+                    m,
+                    format!("P521_SIG txid={txid} vin={bad}"),
+                    "n={n} bad={bad}"
+                );
+            }
+            other => panic!("n={n} bad={bad}: expected P521_SIG, got {other:?}"),
+        }
+    }
+
+    // Hybrid 0x03, 0x42, 0x43 through batched verifier: valid, bad P-521, bad SHRINCS, bad pubkey.
+    for key_type in [
+        WAY_KEY_SECP256K1 | WAY_KEY_SECP521R1,
+        WAY_KEY_SECP521R1 | WAY_KEY_SHRINCS,
+        WAY_KEY_ALL_HYBRID,
+    ] {
+        let sk = p521_seckey(43);
+        let pk = build_key(key_type, &kp256, &sk, &shrincs);
+        let mut script = Vec::new();
+        push_bytes(&mut script, &pk);
+        script.push(0xac);
+        let (out, ctrl, lh) = p2mr_single_leaf(WAYSCRIPT_LEAF, &script);
+        let base_tx = make_tx(Witness::new(), 1);
+        let msg = ref_wayscript_sighash(
+            &base_tx,
+            std::slice::from_ref(&out),
+            0,
+            lh.to_byte_array(),
+            &[],
+            &pk,
+            TapSighashType::All as u8,
+            u32::MAX,
+            None,
+        );
+        let sig = sign_key(key_type, msg, TapSighashType::All, &kp256, &sk, &shrincs);
+        let tx = make_tx(
+            Witness::from_slice(&[sig.clone(), script.clone(), ctrl.clone()]),
+            1,
+        );
+        let job = ScriptCheckJob::try_new(vec![out.clone()], tx, waystone_flags()).unwrap();
+        verify_one_script_job(&job).unwrap_or_else(|e| panic!("batched hybrid {key_type:#x}: {e}"));
+
+        // Corrupt P-521 component without re-signing SHRINCS: on 0x03 this
+        // fails at flush with P521_SIG; on 0x42/0x43, TapCombine chains the
+        // corrupted P-521 bytes into the synchronous SHRINCS check, so it
+        // rejects immediately with SHRINCS_SIG.
+        let p521_off = if key_type & WAY_KEY_SECP256K1 != 0 {
+            64
+        } else {
+            0
+        };
+        let mut bad_p521 = sig.clone();
+        bad_p521[p521_off + 130] ^= 1;
+        let tx = make_tx(
+            Witness::from_slice(&[bad_p521.clone(), script.clone(), ctrl.clone()]),
+            1,
+        );
+        let job = ScriptCheckJob::try_new(vec![out.clone()], tx, waystone_flags()).unwrap();
+        let want = if key_type & WAY_KEY_SHRINCS != 0 {
+            "SHRINCS_SIG"
+        } else {
+            "P521_SIG"
+        };
+        assert_script_err(verify_one_script_job(&job), want);
+
+        if key_type & WAY_KEY_SHRINCS != 0 {
+            // Re-sign SHRINCS over the corrupted P-521 component: a valid
+            // SHRINCS signature must NOT bypass deferred P-521 verification.
+            let m_p521 = if key_type & WAY_KEY_SECP256K1 != 0 {
+                ref_tap_combine(&msg, &sig[..64])
+            } else {
+                msg
+            };
+            let m_sh = ref_tap_combine(&m_p521, &bad_p521[p521_off..p521_off + 131]);
+            let mut valid_sh_bad_p521 = bad_p521[..p521_off + 131].to_vec();
+            valid_sh_bad_p521.extend_from_slice(&shrincs.sign(&m_sh, REF_SHRINCS_CTX));
+            valid_sh_bad_p521.push(TapSighashType::All as u8);
+            let tx = make_tx(
+                Witness::from_slice(&[valid_sh_bad_p521, script.clone(), ctrl.clone()]),
+                1,
+            );
+            let job = ScriptCheckJob::try_new(vec![out.clone()], tx, waystone_flags()).unwrap();
+            assert_script_err(verify_one_script_job(&job), "P521_SIG");
+
+            // Corrupt SHRINCS component with valid P-521 component.
+            let mut bad_sh = sig.clone();
+            let last = bad_sh.len() - 2;
+            bad_sh[last] ^= 1;
+            let tx = make_tx(Witness::from_slice(&[bad_sh, script, ctrl]), 1);
+            let job = ScriptCheckJob::try_new(vec![out], tx, waystone_flags()).unwrap();
+            assert_script_err(verify_one_script_job(&job), "SHRINCS_SIG");
+        }
+
+        // Invalid P-521 pubkey fails fast with P521_SIG (re-sign 0x01 for bad_pk
+        // so execution reaches the 0x02 pubkey parse).
+        let pk_p521_off = if key_type & WAY_KEY_SECP256K1 != 0 {
+            32
+        } else {
+            0
+        };
+        let mut bad_pk = pk;
+        bad_pk[1 + pk_p521_off] = 0x00; // invalid typed packed66 header
+        let mut bad_script = Vec::new();
+        push_bytes(&mut bad_script, &bad_pk);
+        bad_script.push(0xac);
+        let (bp_out, bp_ctrl, bp_lh) = p2mr_single_leaf(WAYSCRIPT_LEAF, &bad_script);
+        let bp_msg = ref_wayscript_sighash(
+            &base_tx,
+            std::slice::from_ref(&bp_out),
+            0,
+            bp_lh.to_byte_array(),
+            &[],
+            &bad_pk,
+            TapSighashType::All as u8,
+            u32::MAX,
+            None,
+        );
+        let mut bp_sig = sig;
+        if key_type & WAY_KEY_SECP256K1 != 0 {
+            let s256 =
+                Secp256k1::new().sign_schnorr_no_aux_rand(&Message::from_digest(bp_msg), &kp256);
+            bp_sig[..64].copy_from_slice(s256.as_ref());
+        }
+        let tx = make_tx(Witness::from_slice(&[bp_sig, bad_script, bp_ctrl]), 1);
+        let job = ScriptCheckJob::try_new(vec![bp_out], tx, waystone_flags()).unwrap();
+        assert_script_err(verify_one_script_job(&job), "P521_SIG");
+    }
+}
+
+#[test]
+fn p521_batch_chunk_keep_faults_and_error_precedence() {
+    use rbitcoin_consensus::block::verify_script_chunk;
+
+    // verify_script_chunk: 32 valid jobs; 1 bad P-521 among 31 valid;
+    // keep_faults with 2 bad P-521 + 1 sync bad + 29 valid (exact 3 faults, no dups).
+    let valid_chunk: Vec<ScriptCheckJob> =
+        (0..32).map(|i| make_p521_tx(1, i as u8, None).0).collect();
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let mut faults = Vec::new();
+    verify_script_chunk(&valid_chunk, 0, &failed, false, &mut faults).expect("chunk 32 valid");
+    assert!(faults.is_empty());
+
+    let mut one_bad_chunk: Vec<ScriptCheckJob> =
+        (0..32).map(|i| make_p521_tx(1, i as u8, None).0).collect();
+    let (bad_job, bad_txid) = make_p521_tx(1, 0x80, Some(0));
+    one_bad_chunk[17] = bad_job;
+    match verify_script_chunk(&one_bad_chunk, 100, &failed, false, &mut faults) {
+        Err(ConsensusError::Script(m)) => {
+            assert_eq!(m, format!("P521_SIG txid={bad_txid} vin=0"));
+        }
+        other => panic!("expected P521_SIG for chunk job 17, got {other:?}"),
+    }
+
+    let mut mixed: Vec<ScriptCheckJob> =
+        (0..32).map(|i| make_p521_tx(1, i as u8, None).0).collect();
+    let (bad_a, txid_a) = make_p521_tx(1, 0x90, Some(0));
+    let (bad_b, txid_b) = make_p521_tx(1, 0x91, Some(0));
+    let (sync_out, sync_ctrl, _) = p2mr_single_leaf(WAYSCRIPT_LEAF, &[0x00]); // OP_0 -> script false
+    let sync_tx = make_tx(Witness::from_slice(&[vec![0x00], sync_ctrl]), 1);
+    let sync_bad = ScriptCheckJob::try_new(vec![sync_out], sync_tx, waystone_flags()).unwrap();
+    mixed[3] = bad_a;
+    mixed[12] = sync_bad;
+    mixed[25] = bad_b;
+    let mut kept = Vec::new();
+    verify_script_chunk(&mixed, 10, &failed, true, &mut kept).expect("keep_faults continues");
+    kept.sort_by_key(|(idx, _)| *idx);
+    assert_eq!(kept.len(), 3, "expected exactly 3 faults: {kept:?}");
+    assert_eq!(kept[0].0, 13);
+    assert!(
+        matches!(&kept[0].1, ConsensusError::Script(m) if m == &format!("P521_SIG txid={txid_a} vin=0"))
+    );
+    assert_eq!(kept[1].0, 22);
+    assert!(matches!(&kept[1].1, ConsensusError::Script(m) if m.starts_with("script false")));
+    assert_eq!(kept[2].0, 35);
+    assert!(
+        matches!(&kept[2].1, ConsensusError::Script(m) if m == &format!("P521_SIG txid={txid_b} vin=0"))
+    );
+}
+
+#[test]
+fn p521_batch_error_precedence_and_mid_job_flush() {
+    use rbitcoin_consensus::block::{verify_one_script_job, verify_script_chunk};
+
+    let kp256 = secp_keypair();
+    let shrincs = TestShrincs::new(91);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+
+    // Error precedence: PinOnce Internal error on input 1 after queued invalid P-521 sig on input 0
+    // must still return Internal(_), never P521_SIG.
+    let sk0 = p521_seckey(57);
+    let pk0 = build_key(WAY_KEY_SECP521R1, &kp256, &sk0, &shrincs);
+    let mut s0 = Vec::new();
+    push_bytes(&mut s0, &pk0);
+    s0.push(0xac);
+    let (out0, ctrl0, lh0) = p2mr_single_leaf(WAYSCRIPT_LEAF, &s0);
+    let (out1, ctrl1, _) = p2mr_single_leaf(WAYSCRIPT_LEAF, &[0x51]);
+    let prevouts = vec![out0.clone(), out1.clone()];
+    let mut tx = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![
+            TxIn {
+                previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([0x77; 32]), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            },
+            TxIn {
+                previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([0x78; 32]), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::from_slice(&[vec![0x51], ctrl1]),
+            },
+        ],
+        output: vec![TxOut {
+            value: Amount::from_sat(10_000),
+            script_pubkey: ScriptBuf::from(vec![0x51]),
+        }],
+    };
+    let msg0 = ref_wayscript_sighash(
+        &tx,
+        &prevouts,
+        0,
+        lh0.to_byte_array(),
+        &[],
+        &pk0,
+        TapSighashType::All as u8,
+        u32::MAX,
+        None,
+    );
+    let mut bad_sig0 = sign_key(
+        WAY_KEY_SECP521R1,
+        msg0,
+        TapSighashType::All,
+        &kp256,
+        &sk0,
+        &shrincs,
+    );
+    bad_sig0[130] ^= 1;
+    tx.input[0].witness = Witness::from_slice(&[bad_sig0, s0, ctrl0]);
+    struct PinAlways(TxOut);
+    impl PinParts for PinAlways {
+        fn parts(&self, _vout: u32) -> Option<(u64, &[u8])> {
+            Some((self.0.value.to_sat(), self.0.script_pubkey.as_bytes()))
+        }
+    }
+    let pin1 = PinOnce {
+        out: out1,
+        calls: AtomicUsize::new(0),
+    };
+    let int_job = ScriptCheckJob::try_from_parts(
+        tx.compute_txid().to_byte_array(),
+        JobPrevouts::Shared(vec![
+            SharedPrevout::Pinned {
+                outs: Arc::new(PinAlways(out0)),
+                vout: 0,
+            },
+            SharedPrevout::Pinned {
+                outs: Arc::new(pin1),
+                vout: 0,
+            },
+        ]),
+        JobTx::owned(tx),
+        waystone_flags(),
+    )
+    .expect("int job");
+    assert!(matches!(
+        verify_one_script_job(&int_job),
+        Err(ConsensusError::Internal(_))
+    ));
+
+    // Empty-batch regression: chunk with zero P-521 jobs passes cleanly.
+    let (ok_out, ok_ctrl, _) = p2mr_single_leaf(WAYSCRIPT_LEAF, &[0x51]);
+    let ok_job = ScriptCheckJob::try_new(
+        vec![ok_out],
+        make_tx(Witness::from_slice(&[vec![0x51], ok_ctrl]), 1),
+        waystone_flags(),
+    )
+    .unwrap();
+    let mut empty_faults = Vec::new();
+    verify_script_chunk(&[ok_job], 0, &failed, false, &mut empty_faults)
+        .expect("empty P-521 batch");
+    assert!(empty_faults.is_empty());
+
+    // Mid-job flush `mark = 0` regression under `keep_faults = true`:
+    // Job 0 queues 63 valid P-521 sigs (so Job 1 starts with mark = 63).
+    // Job 1 input 0 is valid P-521 (triggers flush at 64, clears batch, resets mark = 0),
+    // input 1 is invalid P-521 (queued at index 0), input 2 is synchronous OP_0.
+    // Truncation MUST drop input 1 so Job 1 records exactly 1 fault (`script false`).
+    let (job0, _) = make_p521_tx(63, 0x30, None);
+    let mut j1_prevs = Vec::with_capacity(3);
+    let mut j1_inputs = Vec::with_capacity(3);
+    let mut j1_meta = Vec::new();
+    for i in 0..2 {
+        let sk = p521_seckey(0xc0 + i);
+        let pk = build_key(WAY_KEY_SECP521R1, &kp256, &sk, &shrincs);
+        let mut s = Vec::new();
+        push_bytes(&mut s, &pk);
+        s.push(0xac);
+        let (out, ctrl, lh) = p2mr_single_leaf(WAYSCRIPT_LEAF, &s);
+        j1_prevs.push(out);
+        j1_inputs.push(TxIn {
+            previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([0xcd; 32]), i as u32),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        });
+        j1_meta.push((sk, pk, s, ctrl, lh));
+    }
+    let (j1_sync_out, j1_sync_ctrl, _) = p2mr_single_leaf(WAYSCRIPT_LEAF, &[0x00]);
+    j1_prevs.push(j1_sync_out);
+    j1_inputs.push(TxIn {
+        previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([0xcd; 32]), 2),
+        script_sig: ScriptBuf::new(),
+        sequence: Sequence::MAX,
+        witness: Witness::from_slice(&[vec![0x00], j1_sync_ctrl]),
+    });
+    let mut j1_tx = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: j1_inputs,
+        output: vec![TxOut {
+            value: Amount::from_sat(10_000),
+            script_pubkey: ScriptBuf::from(vec![0x51]),
+        }],
+    };
+    for (i, (sk, pk, s, ctrl, lh)) in j1_meta.into_iter().enumerate() {
+        let msg = ref_wayscript_sighash(
+            &j1_tx,
+            &j1_prevs,
+            i,
+            lh.to_byte_array(),
+            &[],
+            &pk,
+            TapSighashType::All as u8,
+            u32::MAX,
+            None,
+        );
+        let mut sig = sign_key(
+            WAY_KEY_SECP521R1,
+            msg,
+            TapSighashType::All,
+            &kp256,
+            &sk,
+            &shrincs,
+        );
+        if i == 1 {
+            sig[130] ^= 1;
+        }
+        j1_tx.input[i].witness = Witness::from_slice(&[sig, s, ctrl]);
+    }
+    let job1 = ScriptCheckJob::try_new(j1_prevs, j1_tx, waystone_flags()).unwrap();
+    let mut mid_faults = Vec::new();
+    verify_script_chunk(&[job0, job1], 0, &failed, true, &mut mid_faults)
+        .expect("keep_faults mid-job flush");
+    assert_eq!(
+        mid_faults.len(),
+        1,
+        "stale mark leaked post-flush bad P-521 sig: {mid_faults:?}"
+    );
+    assert_eq!(mid_faults[0].0, 1);
+    assert!(
+        matches!(&mid_faults[0].1, ConsensusError::Script(m) if m.starts_with("script false")),
+        "{mid_faults:?}"
+    );
+
+    // `last_fault_job` + `current_failed` mid-job flush test: 70-input job with
+    // bad P-521 sigs at inputs 0 and 1, and a synchronous OP_0 failure at input 69,
+    // under `keep_faults = true` must record exactly 1 fault (at vin=0).
+    let (multi_job, _) = make_p521_tx(70, 0x40, None);
+    let mut multi_tx = (*multi_job.tx).clone();
+    let mut multi_prevs: Vec<TxOut> = (0..70)
+        .map(|i| {
+            let ii = multi_job.inputs().nth(i).unwrap();
+            let (v, s) = multi_job.prevout_parts(ii).unwrap();
+            TxOut {
+                value: Amount::from_sat(v),
+                script_pubkey: ScriptBuf::from(s.to_vec()),
+            }
+        })
+        .collect();
+    for bad_vin in [0usize, 1] {
+        let mut items: Vec<Vec<u8>> = multi_tx.input[bad_vin]
+            .witness
+            .iter()
+            .map(|b| b.to_vec())
+            .collect();
+        items[0][130] ^= 1;
+        multi_tx.input[bad_vin].witness = Witness::from_slice(&items);
+    }
+    let (sync69_out, sync69_ctrl, _) = p2mr_single_leaf(WAYSCRIPT_LEAF, &[0x00]);
+    multi_prevs[69] = sync69_out;
+    multi_tx.input[69].witness = Witness::from_slice(&[vec![0x00], sync69_ctrl]);
+    let multi_txid = multi_tx.compute_txid();
+    let multi_bad_job = ScriptCheckJob::try_new(multi_prevs, multi_tx, waystone_flags()).unwrap();
+    let mut multi_faults = Vec::new();
+    verify_script_chunk(&[multi_bad_job], 5, &failed, true, &mut multi_faults)
+        .expect("keep_faults 70-input multi-bad");
+    assert_eq!(multi_faults.len(), 1, "expected 1 fault: {multi_faults:?}");
+    assert_eq!(multi_faults[0].0, 5);
+    assert!(
+        matches!(&multi_faults[0].1, ConsensusError::Script(m) if m == &format!("P521_SIG txid={multi_txid} vin=0")),
+        "{multi_faults:?}"
+    );
+
+    // Multi-slice `chunks(64)` flush test: single input with 70 P-521 checks
+    // where checks 0..69 pass and check 69 (in the second slice) fails.
+    let sk70 = p521_seckey(0x55);
+    let pk70 = build_key(WAY_KEY_SECP521R1, &kp256, &sk70, &shrincs);
+    let mut s70 = Vec::with_capacity(2 * 70 + 2);
+    for _ in 0..69 {
+        s70.push(0x6e); // OP_2DUP
+        s70.push(0xad); // OP_CHECKSIGVERIFY
+    }
+    s70.push(0x6d); // OP_2DROP (drop good pair)
+    s70.push(0xac); // OP_CHECKSIG (on bad pair)
+    let (out70, ctrl70, lh70) = p2mr_single_leaf(WAYSCRIPT_LEAF, &s70);
+    let base70_wit = Witness::from_slice(&[
+        vec![0u8; 132],
+        pk70.clone(),
+        vec![0u8; 132],
+        pk70.clone(),
+        s70.clone(),
+        ctrl70.clone(),
+    ]);
+    let annex_total = (70 * WAYSCRIPT_P521_VALIDATION_WEIGHT as usize) - base70_wit.size();
+    let annex70 = vec![0x50u8; annex_total - 3]; // >=253B -> 3-byte CompactSize
+    let tx70_dummy = make_tx(
+        Witness::from_slice(&[
+            vec![0u8; 132],
+            pk70.clone(),
+            vec![0u8; 132],
+            pk70.clone(),
+            s70.clone(),
+            ctrl70.clone(),
+            annex70.clone(),
+        ]),
+        1,
+    );
+    let msg70 = ref_wayscript_sighash(
+        &tx70_dummy,
+        std::slice::from_ref(&out70),
+        0,
+        lh70.to_byte_array(),
+        &[],
+        &pk70,
+        TapSighashType::All as u8,
+        u32::MAX,
+        Some(&annex70),
+    );
+    let good70 = sign_key(
+        WAY_KEY_SECP521R1,
+        msg70,
+        TapSighashType::All,
+        &kp256,
+        &sk70,
+        &shrincs,
+    );
+    let mut bad70 = good70.clone();
+    bad70[130] ^= 1;
+    let tx70 = make_tx(
+        Witness::from_slice(&[bad70, pk70.clone(), good70, pk70, s70, ctrl70, annex70]),
+        1,
+    );
+    let txid70 = tx70.compute_txid();
+    let job70 = ScriptCheckJob::try_new(vec![out70], tx70, waystone_flags()).unwrap();
+    match verify_one_script_job(&job70) {
+        Err(ConsensusError::Script(m)) => {
+            assert_eq!(m, format!("P521_SIG txid={txid70} vin=0"));
+        }
+        other => panic!("expected P521_SIG on multi-slice 70-check input, got {other:?}"),
+    }
+
+    // Leading pure anyone-can-spend skip test: `[OP_TRUE, valid, invalid]`.
+    let op_true_out = TxOut {
+        value: Amount::from_sat(1000),
+        script_pubkey: ScriptBuf::from(vec![0x51]),
+    };
+    let (v_out, v_ctrl, _) = p2mr_single_leaf(WAYSCRIPT_LEAF, &[0x51]);
+    let (bad_out, bad_ctrl, _) = p2mr_single_leaf(WAYSCRIPT_LEAF, &[0x00]);
+    let skip_tx = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![
+            TxIn {
+                previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([0xe1; 32]), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            },
+            TxIn {
+                previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([0xe2; 32]), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::from_slice(&[vec![0x51], v_ctrl]),
+            },
+            TxIn {
+                previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([0xe3; 32]), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::from_slice(&[vec![0x00], bad_ctrl]),
+            },
+        ],
+        output: vec![TxOut {
+            value: Amount::from_sat(1000),
+            script_pubkey: ScriptBuf::from(vec![0x51]),
+        }],
+    };
+    let skip_txid = skip_tx.compute_txid();
+    let skip_job =
+        ScriptCheckJob::try_new(vec![op_true_out, v_out, bad_out], skip_tx, waystone_flags())
+            .unwrap();
+    match verify_one_script_job(&skip_job) {
+        Err(ConsensusError::Script(m)) => {
+            assert_eq!(m, format!("script false txid={skip_txid} vin=2"));
+        }
+        other => panic!("expected script false on vin=2, got {other:?}"),
+    }
+}

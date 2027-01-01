@@ -1578,6 +1578,19 @@ pub fn verify_one_script_job(job: &ScriptCheckJob) -> Result<(), ConsensusError>
     crate::script::verify_job_all_inputs(job)
 }
 
+/// Verify a contiguous chunk of script jobs, sharing one P-521 Schnorr batch
+/// across the chunk.
+#[inline]
+pub fn verify_script_chunk(
+    jobs: &[ScriptCheckJob],
+    base_idx: usize,
+    failed: &std::sync::atomic::AtomicBool,
+    keep_faults: bool,
+    chunk_faults: &mut Vec<(usize, ConsensusError)>,
+) -> Result<(), ConsensusError> {
+    crate::script::verify_script_chunk(jobs, base_idx, failed, keep_faults, chunk_faults)
+}
+
 /// Halving subsidy. Regtest interval is 150; other networks 210_000 (Core).
 pub fn block_subsidy(height: u32, params: &ChainParams) -> i64 {
     let interval = params.subsidy_halving_interval();

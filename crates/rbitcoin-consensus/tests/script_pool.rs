@@ -1143,7 +1143,13 @@ fn park_returns_before_sleep_when_work_or_epoch_moved() {
 /// publisher. Not published, so no worker claims it.
 #[test]
 fn claim_on_a_fully_claimed_wave_touches_nothing() {
-    unsafe fn nop(_: *const (), _: usize) -> Result<(), ConsensusError> {
+    unsafe fn nop(
+        _: *const (),
+        _: std::ops::Range<usize>,
+        _: &AtomicBool,
+        _: bool,
+        _: &mut Vec<(usize, ConsensusError)>,
+    ) -> Result<(), ConsensusError> {
         Ok(())
     }
     let wave = Arc::new(Wave {
@@ -1190,7 +1196,13 @@ mod pair_tests {
     use super::*;
 
     fn test_wave(n: usize) -> Arc<Wave> {
-        unsafe fn noop(_: *const (), _: usize) -> Result<(), rbitcoin_consensus::ConsensusError> {
+        unsafe fn noop(
+            _: *const (),
+            _: std::ops::Range<usize>,
+            _: &AtomicBool,
+            _: bool,
+            _: &mut Vec<(usize, rbitcoin_consensus::ConsensusError)>,
+        ) -> Result<(), rbitcoin_consensus::ConsensusError> {
             Ok(())
         }
         Arc::new(Wave {

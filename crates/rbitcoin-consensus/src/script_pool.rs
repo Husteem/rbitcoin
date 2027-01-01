@@ -1,7 +1,7 @@
 //! Lightweight parallel script-check pool (replaces rayon on the hot path).
 //!
-//! Production: (1) [`start_for_each_owned`] steals **chunks** of jobs on
-//! the process-wide `rbtc-scripts-*` workers; (2) [`spawn_detached`] /
+//! Production: (1) [`start_chunked_wave`] / [`start_for_each_owned`] steals
+//! **chunks** of jobs on the process-wide `rbtc-scripts-*` workers; (2) [`spawn_detached`] /
 //! [`run_detached_join`] for mempool accept. IBD confirm scripts publish waves
 //! from the stage thread — steal workers must not `wait_done` on this pool.
 //!
@@ -36,11 +36,20 @@ pub fn on_steal_worker() -> bool {
     rbitcoin_primitives::on_script_worker()
 }
 
-/// Type-erased `f(&items[i])`. `ctx` is valid until the publisher drops the
-/// owning [`OwnedWave`] (after [`Wave::is_complete`]).
+/// Raw type-erased chunk-runner callback stored inside [`Apply`].
+pub type RawApplyFn = unsafe fn(
+    *const (),
+    Range<usize>,
+    &AtomicBool,
+    bool,
+    &mut Vec<(usize, ConsensusError)>,
+) -> Result<(), ConsensusError>;
+
+/// Type-erased chunk runner over `items[range]`. `ctx` is valid until the
+/// publisher drops the owning [`OwnedWave`] (after [`Wave::is_complete`]).
 #[doc(hidden)]
 pub struct Apply {
-    pub f: unsafe fn(*const (), usize) -> Result<(), ConsensusError>,
+    pub f: RawApplyFn,
     pub ctx: *const (),
 }
 
@@ -74,8 +83,8 @@ pub struct Wave {
     pub pair: Mutex<Option<std::sync::Weak<Wave>>>,
     /// Fast path: false means an unlinked wave never locks `pair`.
     pub pair_capped: AtomicBool,
-    /// A held wave (`start_for_each_owned_held`) is not visible to workers
-    /// until published; `Drop` must not wait for claims that can never run.
+    /// A held wave (`start_chunked_wave` with `publish = false`) is not visible
+    /// to workers until published; `Drop` must not wait for claims that can never run.
     pub published: AtomicBool,
 }
 
@@ -210,27 +219,32 @@ impl Wave {
 
     #[doc(hidden)]
     pub fn run_chunk(&self, range: Range<usize>) {
-        for i in range {
-            if self.failed.load(Ordering::Acquire) {
-                break;
-            }
-            // SAFETY: `in_wave` was incremented before `next`. The publisher
-            // keeps `ctx` live until `is_complete` (then `OwnedWave` drops it).
-            let r = unsafe { (self.apply.f)(self.apply.ctx, i) };
-            if let Err(e) = r {
-                if self.keep_faults.load(Ordering::Relaxed) && crate::is_warn_and_apply(&e) {
-                    self.faults
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .push((i, e));
-                    continue;
-                }
-                self.failed.store(true, Ordering::Release);
-                let mut g = self.first_err.lock().unwrap_or_else(|p| p.into_inner());
-                if g.is_none() {
-                    *g = Some(e);
-                }
-                break;
+        if self.failed.load(Ordering::Acquire) {
+            return;
+        }
+        let mut local_faults = Vec::new();
+        // SAFETY: `in_wave` was incremented before `next`. The publisher
+        // keeps `ctx` live until `is_complete` (then `OwnedWave` drops it).
+        let r = unsafe {
+            (self.apply.f)(
+                self.apply.ctx,
+                range,
+                &self.failed,
+                self.keep_faults.load(Ordering::Relaxed),
+                &mut local_faults,
+            )
+        };
+        if !local_faults.is_empty() {
+            self.faults
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend(local_faults);
+        }
+        if let Err(e) = r {
+            self.failed.store(true, Ordering::Release);
+            let mut g = self.first_err.lock().unwrap_or_else(|p| p.into_inner());
+            if g.is_none() {
+                *g = Some(e);
             }
         }
     }
@@ -369,10 +383,27 @@ pub fn fg_has_unclaimed() -> bool {
     waves_snap().load().iter().any(|w| w.has_unclaimed())
 }
 
+/// Chunk-level wave callback: verifies `items`, starting at global index
+/// `base_idx`, honoring `failed` and `keep_faults` and appending warn-and-apply
+/// faults to `faults`.
+pub type ChunkFn<T> = fn(
+    &[T],
+    usize,
+    &AtomicBool,
+    bool,
+    &mut Vec<(usize, ConsensusError)>,
+) -> Result<(), ConsensusError>;
+
+#[doc(hidden)]
+pub enum ApplyKind<T> {
+    Item(fn(&T) -> Result<(), ConsensusError>),
+    Chunk(ChunkFn<T>),
+}
+
 #[doc(hidden)]
 pub struct ApplyCtx<T> {
     pub items: *const T,
-    pub f: fn(&T) -> Result<(), ConsensusError>,
+    pub kind: ApplyKind<T>,
 }
 
 // SAFETY: `items` points at `OwnedWave`'s box. `T: Sync` so workers may share it.
@@ -451,15 +482,6 @@ pub fn start_for_each_owned<T: Sync>(
     start_for_each_owned_chunk(items, f, STEAL_CHUNK)
 }
 
-/// [`start_for_each_owned`] that records every warn-and-apply fault and
-/// finishes the remaining jobs. Stop-class errors still end the wave.
-pub fn start_for_each_owned_keep<T: Sync>(
-    items: Vec<T>,
-    f: fn(&T) -> Result<(), ConsensusError>,
-) -> Result<Option<OwnedWave<T>>, ConsensusError> {
-    start_wave(items, f, STEAL_CHUNK, true, true)
-}
-
 /// Same as [`start_for_each_owned`] with an explicit claim size. `chunk` of 0
 /// is treated as 1. Empty and single-item lists still run inline.
 pub fn start_for_each_owned_chunk<T: Sync>(
@@ -483,20 +505,8 @@ pub fn start_for_each_pooled<T: Sync>(
     start_wave(items, f, chunk, false, false)
 }
 
-/// Like [`start_for_each_owned`] but do **not** publish yet. A tip pair
-/// links both waves (and caps them) before the first wake, then calls
-/// [`publish_owned`].
-#[doc(hidden)]
-pub fn start_for_each_owned_held<T: Sync>(
-    items: Vec<T>,
-    f: fn(&T) -> Result<(), ConsensusError>,
-    keep_faults: bool,
-) -> Result<Option<OwnedWave<T>>, ConsensusError> {
-    start_wave_inner(items, f, STEAL_CHUNK, true, keep_faults, false)
-}
-
-/// Publish a wave created with [`start_for_each_owned_held`] and wake the
-/// steal workers.
+/// Publish a wave created with [`start_chunked_wave`] (`publish = false`) and
+/// wake the steal workers.
 #[doc(hidden)]
 pub fn publish_owned<T: Sync>(owned: &OwnedWave<T>) {
     publish_wave(&owned.wave);
@@ -517,6 +527,24 @@ pub fn publish_wave(wave: &Arc<Wave>) {
     wake_steal_workers();
 }
 
+/// Publish `items` for chunk-level steal workers (single wave-creation path
+/// shared with per-item waves).
+pub fn start_chunked_wave<T: Sync>(
+    items: Vec<T>,
+    chunk_fn: ChunkFn<T>,
+    keep_faults: bool,
+    publish: bool,
+) -> Result<Option<OwnedWave<T>>, ConsensusError> {
+    start_wave_inner(
+        items,
+        ApplyKind::Chunk(chunk_fn),
+        STEAL_CHUNK,
+        true,
+        keep_faults,
+        publish,
+    )
+}
+
 #[doc(hidden)]
 pub fn start_wave<T: Sync>(
     items: Vec<T>,
@@ -525,13 +553,20 @@ pub fn start_wave<T: Sync>(
     inline_single: bool,
     keep_faults: bool,
 ) -> Result<Option<OwnedWave<T>>, ConsensusError> {
-    start_wave_inner(items, f, chunk, inline_single, keep_faults, true)
+    start_wave_inner(
+        items,
+        ApplyKind::Item(f),
+        chunk,
+        inline_single,
+        keep_faults,
+        true,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn start_wave_inner<T: Sync>(
     items: Vec<T>,
-    f: fn(&T) -> Result<(), ConsensusError>,
+    kind: ApplyKind<T>,
     chunk: usize,
     inline_single: bool,
     keep_faults: bool,
@@ -546,20 +581,58 @@ fn start_wave_inner<T: Sync>(
         return Ok(None);
     }
     if inline_single && items.len() == 1 {
-        f(&items[0])?;
-        return Ok(None);
+        return match kind {
+            ApplyKind::Item(f) => f(&items[0]).map(|()| None),
+            ApplyKind::Chunk(f) => {
+                let mut faults = Vec::new();
+                f(&items, 0, &AtomicBool::new(false), keep_faults, &mut faults)?;
+                if let Some((_, err)) = faults.into_iter().next() {
+                    Err(err)
+                } else {
+                    Ok(None)
+                }
+            }
+        };
     }
     let items = items.into_boxed_slice();
     let ctx = Box::new(ApplyCtx {
         items: items.as_ptr(),
-        f,
+        kind,
     });
-    pub unsafe fn apply<T>(ptr: *const (), i: usize) -> Result<(), ConsensusError> {
+    pub unsafe fn apply<T>(
+        ptr: *const (),
+        range: Range<usize>,
+        failed: &AtomicBool,
+        keep_faults: bool,
+        faults: &mut Vec<(usize, ConsensusError)>,
+    ) -> Result<(), ConsensusError> {
         // SAFETY: `ptr` is the `ApplyCtx` published for this wave, live until
-        // `in_wave` returns to 0. `i` is inside `0..n`.
+        // `in_wave` returns to 0. `range` is inside `0..n`.
         let ctx = unsafe { &*(ptr as *const ApplyCtx<T>) };
-        // SAFETY: `items` has `n` elements and `i < n` (the wave claims that range).
-        (ctx.f)(unsafe { &*ctx.items.add(i) })
+        match &ctx.kind {
+            ApplyKind::Item(f) => {
+                for i in range {
+                    if failed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // SAFETY: `items` has `n` elements and `i < n` (the wave claims that range).
+                    if let Err(e) = f(unsafe { &*ctx.items.add(i) }) {
+                        if keep_faults && crate::is_warn_and_apply(&e) {
+                            faults.push((i, e));
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                }
+                Ok(())
+            }
+            ApplyKind::Chunk(f) => {
+                // SAFETY: `range` is strictly inside `0..n` and `items` lives until `in_wave == 0`.
+                let slice =
+                    unsafe { std::slice::from_raw_parts(ctx.items.add(range.start), range.len()) };
+                f(slice, range.start, failed, keep_faults, faults)
+            }
+        }
     }
     let wave = Arc::new(Wave {
         n: items.len(),

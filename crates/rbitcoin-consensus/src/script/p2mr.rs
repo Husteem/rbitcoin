@@ -21,14 +21,16 @@ const CONTROL_BASE: usize = 1;
 pub const WAYSCRIPT_LEAF: u8 = 0xc2;
 
 /// Core `VerifyWitnessProgram`, witness v2 with a 32-byte program.
-pub fn verify(
-    job: &ScriptCheckJob,
+#[allow(clippy::too_many_arguments)] // carries optional per-chunk P-521 batch collector
+pub(crate) fn verify<'a>(
+    job: &'a ScriptCheckJob,
     input_index: crate::block::InputIndex,
-    tx: &Transaction,
-    tap_spent: &crypto::TapSpentHashes,
+    tx: &'a Transaction,
+    tap_spent: &'a crypto::TapSpentHashes,
     amount: Amount,
     root: &[u8; 32],
-    spk: &[u8],
+    spk: &'a [u8],
+    p521_batch: Option<(&'a std::cell::RefCell<super::P521Batch>, usize)>,
 ) -> Result<(), ConsensusError> {
     let witness = &tx.input[input_index.get()].witness;
     if witness.is_empty() {
@@ -73,7 +75,8 @@ pub fn verify(
         annex,
     );
     let ctx = EvalContext::from_job(job, tx, input_index, amount, script, SigVersion::Wayscript)?
-        .with_tapscript(exec);
+        .with_tapscript(exec)
+        .with_p521_batch(p521_batch);
     let mut stack = items.iter().copied().map(StackItem::borrowed).collect();
     if interpreter::eval_script(script, &mut stack, &ctx)? {
         interpreter::require_clean_true(&stack)?;
