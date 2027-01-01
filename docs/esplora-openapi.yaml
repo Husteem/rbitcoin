@@ -90,9 +90,11 @@ info:
     ## Scripthash index
     Address and scripthash routes need `--sh-index`. Without it they return
     **503** `scripthash index disabled`. Unpaged stats and `/utxo` above
-    `--max-sh-creates` are **503**; a short paged history request is still
-    served, while a full newest-first page reads every create and takes the
-    cap. On the unix
+    `--max-sh-creates` are **503**. A page of a script with no more creates
+    than the page limit (at most 25) is served above the create count, but is
+    **503** when a transaction on it has more outputs than the cap, or its
+    transactions pay the script more than the cap of times beyond once each.
+    Any other page takes the cap. On the unix
     socket, `/internal/address/{address}` and `/internal/scripthash/{scripthash}`
     answer those stats without the `--max-sh-creates` 503.
 

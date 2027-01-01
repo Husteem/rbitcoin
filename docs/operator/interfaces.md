@@ -32,7 +32,7 @@ The listener is not a search-box explorer. It serves clients that already know t
   --log-level info
 ```
 
-TLS is **not** built into the node. Terminate TLS at nginx, Caddy, HAProxy, etc., and proxy plain TCP to `--electrum-listen` (e.g. `127.0.0.1:50001` behind the proxy, or a public bind if the proxy sits elsewhere and you accept that risk).
+TLS is **not** built into the node. Terminate TLS at nginx, Caddy, HAProxy, etc., and proxy plain TCP to `--electrum-listen` (e.g. `127.0.0.1:50001` behind the proxy, or a public bind if the proxy sits elsewhere and you accept that risk). A proxy that does not connect from loopback needs `--wallet-trusted-proxy ADDR` with its literal IP address, or all its clients share one source's 16 connections.
 
 | Feature | Behavior |
 |---------|----------|
@@ -76,7 +76,7 @@ Extra operator RAM is the kernel page cache of Class A `txout` / SH heads. Publi
 
 `--max-sh-creates N` (`N>0` and more than N creates → Esplora **503** on an unpaged join) is the fuse; default **10000**. **0** is unlimited.
 
-A page, in either order, of a script with no more creates than the page limit (at most 25), is still served. Any other page, including the first page of a script above the cap, takes the cap and, above it, Esplora answers **503**. An Electrum `from_height` window takes the same cap and returns that refusal as a JSON-RPC error.
+A page, in either order, of a script with no more creates than the page limit (at most 25), is still served above N creates, unless one of its transactions has more than N outputs or they pay the script more than N times beyond once each: that is **503** too. Any other page, including the first page of a script above the cap, takes the cap and, above it, Esplora answers **503**. An Electrum `from_height` window takes the same cap and returns that refusal as a JSON-RPC error.
 
 Re-measure fat keys on the operator host (`rbitcoin-bench --suite casa --passes 1 --warmup 1`).
 

@@ -8,6 +8,8 @@ Added
   height. Where `waystone` has a height, the mempool applies the rules at every
   height, which only tightens what it admits. Networks without a `waystone`
   height leave the draft off in confirm and mempool.
+  A default regtest node can therefore reject a block that Bitcoin Core
+  accepts, if it spends a 32-byte witness v2 output.
   - **P2MR (`bip-waystone`).** A 32-byte witness v2 program is the Merkle root
     of a script tree with no key path. The first byte of the control block is
     the full leaf version; only `0xc2` runs (`bip-wayscript`), and every other

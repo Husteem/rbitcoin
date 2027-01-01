@@ -281,7 +281,8 @@ has already rolled off. Growing the ring to Core’s extra-txn shape is worth
 later; not scheduled (no Open Q-id).
 
 Inbound `tx` whose prevouts are spent or missing on a confirmed create is
-`MissingPrevout`, not an orphan park.
+`MissingPrevout`, not an orphan park. So is one whose missing parent was
+recently rejected as invalid.
 
 INV AlreadyHave is live mempool + orphanage + a recent-confirmed txid/wtxid
 ring (filled at tip connect and IBD write) + Class A `tx_fk_by_txid_tip`.
@@ -486,8 +487,8 @@ While a connect, disconnect or reorg holds the pool, `listunspent`, `get_balance
 `scripthash.subscribe`, and `transaction.get` for a transaction that is neither confirmed nor in the mempool, answer the same error.
 A disconnect or reorg holds the pool from its first tip move until the disconnected transactions are back in it. A block connect holds it only from its tip move to the end of its pool strip; while the block is checked and its transactions are archived, reads answer from the previous tip and its pool.
 A read that arrives during such a hold first waits for it to end, up to 5 s.
-A read refused because the tip moved during it samples once more, which can wait up to another 5 s on a new hold, and answers at the new tip.
-The error is for a longer hold, or a second tip move during that retry.
+A read refused because the tip moved during it runs again at the new tip, up to 8 times in all, and each run can wait up to another 5 s on a new hold.
+The error is for a longer hold, or a tip that moves during all 8.
 
 ### scripthash.get_mempool / subscribe
 
@@ -856,7 +857,7 @@ This row covers stats + `/utxo` + `/txs` + `/txs/mempool` + `/txs/chain[/:last_s
 Without `limit`, `/txs` answers at most 50 rows in all, its mempool rows first and confirmed rows after them up to that total, as mempool/electrs `e55bd2a` answers its `max_txs` default (`--rest-default-max-mempool-txs` 50, `src/config.rs:253-257`, `src/rest.rs:1011-1020`): 50 mempool rows leave no confirmed row, and a confirmed cursor or `order=asc` gives 50 confirmed rows. Blockstream/electrs `a5e1bd6` answers up to 50 mempool rows plus 25 confirmed rows (`src/rest.rs:1428-1436`). `/txs/chain` stays 25 rows.
 Unknown or unparseable → **422** `after_txid not found`.
 On `/txs/chain`, whose cursor is in the path, a non-empty `after_txid` is **400** `after_txid is not a parameter of /txs/chain; use /txs/chain/:last_seen_txid`.
-Mempool rows are in txid order, highest first, on `/txs`, `/txs/mempool` and the `POST` routes. When a script has more than 50, pass the 50th as `?after_txid=` for the rest: a confirmed cursor advances only the confirmed page.
+Mempool rows are in txid order, highest first, on `/txs`, `/txs/mempool` and the `POST` routes. When a script has more than 50, pass the 50th as `?after_txid=` for the rest: a confirmed cursor advances only the confirmed page. The last txid of a page with 50 mempool rows is a mempool transaction, so `/txs/chain/:last_seen_txid` answers it **422**: use `?after_txid=` there, or start the confirmed rows at `/txs/chain`.
 `?limit=N` and `?order=asc|desc` (an extension; not in Esplora) on `/txs`, `/txs/chain[/:last_seen_txid]` and `/txs/summary[/:last_seen_txid]` of `/address/:address` and `/scripthash/:hash` set the confirmed page's length and direction.
 `limit` is 1 to **1000** on `/txs` and `/txs/chain` and 1 to **5000** on `/txs/summary`; without it a page is 25 rows on `/txs/chain`, 50 in all on `/txs`, mempool rows included, and 5000 on `/txs/summary`.
 With a `limit`, a page of more than 25 confirmed full transactions holds at most 4000000 bytes of reply, prevouts and the mempool rows of `/txs` included; above that it is **400** `the page's transactions are over 4000000 bytes, use a smaller limit`. A page without `limit` has no byte bound.

@@ -663,6 +663,10 @@ below. Core functional tests still grep `UpdateTip: …` via the debug.log map
 | `tip: best=` | INFO | New best hash/height after connect |
 | `mempool: slow compact on accept` | INFO | Only when an accept compacts the pool first and that takes at least 3 s (`SLOW_ACCEPT_COMPACT_LOG`): `ms=` `live=` `rebuilt=`. The accept holds the pool write lock for that time, and reads wait on it. `rebuilt=true` means the compaction fell back to reloading the graph |
 | `mempool: compact rebuilds the pool graph from disk` | WARN | A pool compaction whose store rewrite failed, or whose live rows were not the graph's entries, reloads the graph from the store instead of renumbering its slots. The reason follows the colon. Not expected in normal operation |
+| `mempool: recheck dropped … tx(s) from` | WARN | The recheck after startup found a saved transaction that the current rules refuse. It left the pool with its descendants. The reason follows the colon |
+| `mempool: prioritised fees not saved` | WARN | The `prioritisetransaction` deltas could not be written. They still apply, but a restart goes back to the last saved ones. Check the disk |
+| `private broadcast list not saved` | WARN | The list of your own transactions still being sent privately could not be written. A restart would announce them to peers. Check the disk before you restart |
+| `orphanage: evicted … orphans in the last` | INFO | At most once a minute, and only after evictions: how many waiting orphans left because a peer was over its reserve, the orphanage was full, or they expired. Each one is a DEBUG `txrelay` line |
 | `cmpct reconstruct` | INFO | Per compact reconstruct: fill sources (`prefill`/`mempool`/`extra`/`orphan`) and `fetched=` `blocktxn` count/bytes. `fetched=0/0` means no getblocktxn round-trip. Getdata fallback: `getdata missing=` |
 | `node: tip=…` | DEBUG | Same height change plus `follow_live` (use `tip: best=` at info) |
 | `txrelay: getdata wtx` | TRACE | One line per peer `MSG_WTX` getdata (counts are on `tip: perf`) |
@@ -980,7 +984,7 @@ scrape_configs:
 | Min relay | **0.1 sat/vB** (100 sat/kvB) |
 | Dust | **not enforced** |
 | Script templates | allow if consensus-valid (within weight/CPU) |
-| RBF | **full RBF** (no BIP125 signaling required). A replacement pays more than everything it evicts and improves the mempool's feerate diagram, as in Core, or its feerate, with its unconfirmed ancestors, is 1.25 times that of each direct conflict |
+| RBF | **full RBF** (no BIP125 signaling required). A replacement pays more than everything it evicts and improves the mempool's feerate diagram, as in Core, or its feerate, with its unconfirmed ancestors, is 1.25 times that of each direct conflict and of the chunk each one would be mined in |
 | Annex | empty OK; non-empty only if first data byte after `0x50` is `0x00` |
 | Cluster caps | 64 txs / 101 kvB (404 kWU) |
 | Eviction | worst linearization **chunk** when over weight budget |
@@ -1151,7 +1155,8 @@ slot/full/schema errors.
   live mempool (`try_read` only; skip packing if the mempool lock is busy).
 - **BIP339 wtxidrelay:** sent when peer version ≥70016; mutual negotiation uses `MSG_WTX`.
 - Session **misbehavior score** (threshold 100) disconnects peers that spam bad compact payloads.
-- Package accept: `ActiveMempool::accept_package` via RPC `submitpackage` or
-  Esplora `POST /txs/package` (all-or-nothing; min-relay waiver is a
-  child-with-parents ancestor tree). No P2P package command (BIP331 is not in
+- Package accept: RPC `submitpackage` and Esplora `POST /txs/package` are not
+  all-or-nothing: a parent that passes stays in the pool when its child fails,
+  as in Core. Electrum `broadcast_package` is all-or-nothing. The min-relay
+  waiver is a child-with-parents ancestor tree. No P2P package command (BIP331 is not in
   rust-bitcoin 0.32).

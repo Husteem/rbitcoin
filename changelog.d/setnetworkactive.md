@@ -6,4 +6,5 @@ Added
   `importmempool` can run without announcing the restored pool. Isolated
   broadcasts wait and resume when the network is back.
   `getnetworkinfo.networkactive` now reports the real state instead of
-  always `true`.
+  always `true`. The setting is not saved: a restart turns the network on
+  again.

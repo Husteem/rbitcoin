@@ -1,11 +1,8 @@
 Fixed
 
-- **`submitpackage` now checks `maxfeerate` per member during mempool admit.**
-  Each member's `maxfeerate` check runs inside `plan_after_script` after
-  individual relay-floor pre-checks, single-member TRUC, cluster,
-  ephemeral-spend, and replacement checks (and before scripts), with a
-  pre-check pass over package-eval remainders before aggregate relay-floor
-  checks. Post-commit orphan promotion excludes full-request wtxids, and
-  response assembly only refreshes admitted or exact-witness duplicate slots
-  so children of refused parents, concurrent relays, and waiting orphans do
-  not misreport or bypass `maxfeerate` (#2016).
+- **`submitpackage` checks `maxfeerate` at the same point as Core.** A
+  member's own checks, such as relay fee, TRUC, cluster, and replacement
+  rules, come first, so a member that fails one reports that error instead of
+  `max feerate exceeded`. Checks on the package as a whole come after. A
+  member over the limit also cannot enter later as a waiting orphan when its
+  parent is accepted (#2016).
