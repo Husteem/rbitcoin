@@ -14,6 +14,12 @@
 #include "shake256_impl.h"
 #include "precomputed_ecmult_gen.h"
 
+#if !defined(EXHAUSTIVE_TEST_ORDER) && COMB_BLOCKS == 11 && COMB_TEETH == 6 && COMB_SPACING == 8
+#  define P521_ECMULT_GEN_USE_TREE11 1
+#else
+#  define P521_ECMULT_GEN_USE_TREE11 0
+#endif
+
 static void p521_ecmult_gen_context_build(p521_ecmult_gen_context *ecmult_gen_ctx) {
     p521_ecmult_gen_blind(ecmult_gen_ctx, NULL);
     ecmult_gen_ctx->built = 1;
@@ -46,7 +52,9 @@ static void p521_ecmult_gen_scalar_diff(p521_scalar *diff) {
 
 static void p521_ecmult_gen(const p521_ecmult_gen_context *ecmult_gen_ctx, p521_gej *r, const p521_scalar *gn) {
     uint32_t comb_off;
+#if !P521_ECMULT_GEN_USE_TREE11
     p521_ge add;
+#endif
     p521_fe neg;
     p521_ge_storage adds;
     p521_scalar d;
@@ -66,6 +74,55 @@ static void p521_ecmult_gen(const p521_ecmult_gen_context *ecmult_gen_ctx, p521_
     p521_scalar_clear(&d);
 
     comb_off = COMB_SPACING - 1;
+#if P521_ECMULT_GEN_USE_TREE11
+    /* Anthropic crypto-notes 000002 common-denominator 11-point addition tree:
+     * For each column of the 11x6x8 comb, all 11 block entries span disjoint
+     * +/-2^{8k} positions of G/2. Any two nonempty disjoint subsets A, B have
+     * distinct lowest set positions (2-adic valuations), so A +/- B != 0 as
+     * integers. The column L1 weight is W = (2^528 - 1) / 255 < 0.502*n < n,
+     * so |A| + |B| < n lifts integer distinctness to mod n: zero x-collisions
+     * can occur at any tree node. proj_blind seeds the level-1 cofactors so
+     * every level-1 output onward is projectively randomized. */
+    while (1) {
+        uint32_t block;
+        uint32_t bit_pos = comb_off;
+        p521_ge col[11];
+        p521_gej col_sum;
+        for (block = 0; block < 11; ++block) {
+            uint32_t bits = 0, sign, abs, index, tooth;
+            for (tooth = 0; tooth < COMB_TEETH; ++tooth) {
+                uint32_t bitdata = secp256k1_rotr32(recoded[bit_pos >> 5], bit_pos & 0x1f);
+                uint32_t volatile vmask = ~(1U << tooth);
+                bits &= vmask;
+                bits ^= bitdata << tooth;
+                bit_pos += COMB_SPACING;
+            }
+            sign = (bits >> (COMB_TEETH - 1)) & 1;
+            abs = (bits ^ ((uint32_t)0 - sign)) & (COMB_POINTS - 1);
+            VERIFY_CHECK(sign == 0 || sign == 1);
+            VERIFY_CHECK(abs < COMB_POINTS);
+
+            for (index = 0; index < COMB_POINTS; ++index) {
+                p521_ge_storage_cmov(&adds, &p521_ecmult_gen_prec_table[block][index], index == abs);
+            }
+
+            p521_ge_from_storage(&col[block], &adds);
+            p521_fe_negate(&neg, &col[block].y, 1);
+            p521_fe_cmov(&col[block].y, &neg, (int)sign);
+        }
+        p521_ge_sum_tree11(&col_sum, col, &ecmult_gen_ctx->proj_blind);
+        if (EXPECT(first, 0)) {
+            *r = col_sum;
+            first = 0;
+        } else {
+            p521_gej_double(r, r);
+            p521_gej_add_ct(r, r, &col_sum);
+        }
+        secp256k1_memclear_explicit(col, sizeof(col));
+        p521_gej_clear(&col_sum);
+        if (comb_off-- == 0) break;
+    }
+#else
     while (1) {
         uint32_t block;
         uint32_t bit_pos = comb_off;
@@ -102,12 +159,15 @@ static void p521_ecmult_gen(const p521_ecmult_gen_context *ecmult_gen_ctx, p521_
         if (comb_off-- == 0) break;
         p521_gej_double(r, r);
     }
+#endif
 
     p521_gej_add_ge(r, r, &ecmult_gen_ctx->ge_offset);
 
     secp256k1_memclear_explicit(recoded, sizeof(recoded));
     secp256k1_memclear_explicit(&adds, sizeof(adds));
+#if !P521_ECMULT_GEN_USE_TREE11
     p521_ge_clear(&add);
+#endif
     p521_fe_clear(&neg);
 }
 

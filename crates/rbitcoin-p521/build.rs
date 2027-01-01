@@ -1,8 +1,6 @@
-//! Compiles the vendored libsecp521r1 the way the reference branch of
-//! Bitcoin Core does (`src/crypto/p521/CMakeLists.txt`): C90 with GNU
-//! extensions, `ECMULT_WINDOW_SIZE=13`, the extrakeys and schnorrsig modules,
-//! no API visibility attributes,
-//! and portable C units: the library and its two precomputed tables.
+//! Compiles the vendored libsecp521r1 as portable C90 (GNU extensions off
+//! MSVC) with `ECMULT_WINDOW_SIZE=13`, the extrakeys and schnorrsig modules,
+//! no API visibility attributes, and its two precomputed tables.
 
 fn main() {
     let lib = std::path::Path::new("libsecp521r1");

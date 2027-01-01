@@ -38,14 +38,6 @@
 #define P521_CONST_BITS (P521_CONST_GROUPS * P521_CONST_GROUP_SIZE)
 #define P521_CONST_TABLE_SIZE (1 << (P521_CONST_GROUP_SIZE - 1))
 
-#if defined(__GNUC__) || defined(__clang__)
-#  define P521_NOINLINE __attribute__((noinline))
-#elif defined(_MSC_VER)
-#  define P521_NOINLINE __declspec(noinline)
-#else
-#  define P521_NOINLINE
-#endif
-
 static void p521_ecmult_const_table_get(p521_ge *r, const p521_ge *pre, unsigned int bits) {
     unsigned int m;
     volatile unsigned int negative = (bits >> (P521_CONST_GROUP_SIZE - 1)) ^ 1U;
@@ -91,7 +83,7 @@ static P521_NOINLINE void p521_ecmult_const_blinded_loop(p521_gej *r, const p521
     unsigned char q_bytes[66];
     p521_ge tmp, neg_a;
     p521_gej r_corr;
-    int bi, ni, row, i, is_even;
+    int bi, ni, row, is_even;
 
     p521_scalar_get_b66(q_bytes, q);
     memset(kp, 0, sizeof(kp));
@@ -139,9 +131,7 @@ static P521_NOINLINE void p521_ecmult_const_blinded_loop(p521_gej *r, const p521
         unsigned int w_idx = bit_pos >> 5;
         unsigned int b_off = bit_pos & 31U;
         unsigned int bits;
-        for (i = 0; i < 5; i++) {
-            p521_gej_double(r, r);
-        }
+        p521_gej_tangent_double_n(r, 5);
         bits = (unsigned int)((kp[w_idx] >> b_off) |
                ((b_off > 27U && w_idx + 1U < 21U) ? (kp[w_idx + 1U] << (32U - b_off)) : 0UL)) & 31U;
         p521_ecmult_const_table_get(&tmp, pre, bits);
@@ -200,9 +190,7 @@ static P521_NOINLINE void p521_ecmult_const_unblinded_loop(p521_gej *r, const p5
     }
     while (group-- > 0) {
         unsigned int bits;
-        for (i = 0; i < P521_CONST_GROUP_SIZE; i++) {
-            p521_gej_double(r, r);
-        }
+        p521_gej_tangent_double_n(r, P521_CONST_GROUP_SIZE);
         bits = p521_scalar_get_bits_limb32(&s, (unsigned int)(group * P521_CONST_GROUP_SIZE), P521_CONST_GROUP_SIZE);
         p521_ecmult_const_table_get(&tmp, pre, bits);
 #if defined(EXHAUSTIVE_TEST_ORDER)

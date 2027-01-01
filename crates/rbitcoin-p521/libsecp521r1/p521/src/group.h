@@ -59,13 +59,26 @@ static int p521_gej_eq_var(const p521_gej *a, const p521_gej *b);
 static int p521_gej_eq_x_var(const p521_fe *x, const p521_gej *a);
 static void p521_gej_neg(p521_gej *r, const p521_gej *a);
 static int p521_gej_is_infinity(const p521_gej *a);
+#ifndef P521_NOINLINE
+#if defined(__GNUC__) || defined(__clang__)
+#  define P521_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#  define P521_NOINLINE __declspec(noinline)
+#else
+#  define P521_NOINLINE
+#endif
+#endif
+
 static void p521_gej_double(p521_gej *r, const p521_gej *a);
 static void p521_gej_double_var(p521_gej *r, const p521_gej *a, p521_fe *rzr);
+static void p521_gej_tangent_double_n(p521_gej *r, int count);
+static void p521_gej_add_ct(p521_gej *r, const p521_gej *a, const p521_gej *b);
 static void p521_gej_add_var(p521_gej *r, const p521_gej *a, const p521_gej *b, p521_fe *rzr);
 static void p521_gej_add_ge(p521_gej *r, const p521_gej *a, const p521_ge *b);
 static void p521_gej_add_ge_incomplete(p521_gej *r, const p521_gej *a, const p521_ge *b);
 static void p521_gej_add_ge_var(p521_gej *r, const p521_gej *a, const p521_ge *b, p521_fe *rzr);
 static void p521_gej_add_zinv_var(p521_gej *r, const p521_gej *a, const p521_ge *b, const p521_fe *bzinv);
+static void p521_ge_sum_tree11(p521_gej *r, const p521_ge pts[11], const p521_fe *z_blind);
 static void p521_gej_clear(p521_gej *r);
 static void p521_ge_clear(p521_ge *r);
 static void p521_ge_to_storage(p521_ge_storage *r, const p521_ge *a);

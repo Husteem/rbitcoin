@@ -19,8 +19,10 @@
 #include "field_impl.h"
 #include "scalar_impl.h"
 #include "group_impl.h"
+#include "hash_impl.h"
 #include "shake256_impl.h"
 #include "sha512_impl.h"
+#include "chacha20.h"
 #include "scratch.h"
 #include "scratch_impl.h"
 #include "ecmult_impl.h"
@@ -60,6 +62,7 @@
 struct secp521r1_context_struct {
     p521_ecmult_gen_context ecmult_gen_ctx;
     p521_ecmult_const_blind ecmult_const_blind;
+    secp256k1_hash_ctx hash_ctx;
     secp256k1_callback illegal_callback;
     secp256k1_callback error_callback;
     int declassify;
@@ -72,6 +75,7 @@ static const secp521r1_context p521_context_static_ = {
     { {{0}}, {P521_FE_CONST_ZERO, P521_FE_CONST_ZERO, 0}, P521_FE_CONST_ZERO, 0 },
 #endif
     { {0, 0, 0, 0}, P521_FE_CONST_ZERO, 0 },
+    { secp256k1_sha256_transform },
     { secp256k1_default_illegal_callback_fn, 0 },
     { secp256k1_default_error_callback_fn, 0 },
     0
@@ -95,7 +99,11 @@ static int p521_selftest_memcmp(void) {
 }
 
 static int p521_selftest_passes(void) {
-    /* GCC memcmp guard + FIPS 180-4 SHA-512("abc") + FIPS 202 SHAKE256("", 32) + generator on-curve. */
+    /* GCC memcmp guard + FIPS 180-4 SHA-256("abc") + SHA-512("abc") + SHAKE256("", 32) + generator on-curve. */
+    static const unsigned char sha256_abc[32] = {
+        0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
+        0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad
+    };
     static const unsigned char sha512_abc[64] = {
         0xdd,0xaf,0x35,0xa1,0x93,0x61,0x7a,0xba,0xcc,0x41,0x73,0x49,0xae,0x20,0x41,0x31,
         0x12,0xe6,0xfa,0x4e,0x89,0xa9,0x7e,0xa2,0x0a,0x9e,0xee,0xe6,0x4b,0x55,0xd3,0x9a,
@@ -106,11 +114,19 @@ static int p521_selftest_passes(void) {
         0x46,0xb9,0xdd,0x2b,0x0b,0xa8,0x8d,0x13,0x23,0x3b,0x3f,0xeb,0x74,0x3e,0xeb,0x24,
         0x3f,0xcd,0x52,0xea,0x62,0xb8,0x1b,0x82,0xb5,0x0c,0x27,0x64,0x6e,0xd5,0x76,0x2f
     };
+    secp256k1_hash_ctx hctx;
+    secp256k1_sha256 s256;
     p521_sha512 sh;
     p521_shake256 sk;
     unsigned char out64[64], out32[32];
 
     if (!p521_selftest_memcmp()) return 0;
+
+    secp256k1_hash_ctx_init(&hctx);
+    secp256k1_sha256_initialize(&s256);
+    secp256k1_sha256_write(&hctx, &s256, (const unsigned char *)"abc", 3);
+    secp256k1_sha256_finalize(&hctx, &s256, out32);
+    if (memcmp(out32, sha256_abc, 32) != 0) return 0;
 
     p521_sha512_initialize(&sh);
     p521_sha512_write(&sh, (const unsigned char *)"abc", 3);
@@ -174,6 +190,7 @@ secp521r1_context *secp521r1_context_preallocated_create(void *prealloc, unsigne
     ret->illegal_callback = default_illegal_callback;
     ret->error_callback = default_error_callback;
     ret->declassify = !!(flags & SECP521R1_FLAGS_BIT_CONTEXT_DECLASSIFY);
+    secp256k1_hash_ctx_init(&ret->hash_ctx);
     p521_ecmult_gen_context_build(&ret->ecmult_gen_ctx);
     p521_ecmult_const_blind_init(&ret->ecmult_const_blind);
     return ret;
@@ -332,6 +349,7 @@ int secp521r1_ec_pubkey_serialize(const secp521r1_context *ctx, unsigned char *o
     } else {
         ARG_CHECK(0);
     }
+    /* Zero-filled output is unparseable under 0x08..0x0B header encoding. */
     memset(output, 0, len);
     if (secp521r1_pubkey_load(ctx, &Q, pubkey)) {
         ret = p521_eckey_pubkey_serialize(&Q, output, &len, mode);
@@ -339,15 +357,10 @@ int secp521r1_ec_pubkey_serialize(const secp521r1_context *ctx, unsigned char *o
             *outputlen = len;
         }
     }
-    if (!ret && mode == P521_PUBKEY_MODE_PACKED) {
-        /* 0x00^66 is a valid packed66 P-521 point (0, +sqrt(b)); fill failed
-         * packed66 serialization with unparseable 0xFF bytes instead. */
-        memset(output, 0xff, len);
-    }
     return ret;
 }
 
-/* Lexicographic comparison on Roasbeef libp521/v4 66-byte packed serialization. */
+/* Lexicographic comparison on 66-byte typed packed serialization. */
 int secp521r1_ec_pubkey_cmp(const secp521r1_context *ctx, const secp521r1_pubkey *pubkey0, const secp521r1_pubkey *pubkey1) {
     unsigned char out[2][66];
     const secp521r1_pubkey *pk[2];
@@ -623,6 +636,49 @@ int secp521r1_ec_seckey_verify(const secp521r1_context *ctx, const unsigned char
     ret = p521_scalar_set_b66_seckey(&sec, seckey66);
     p521_scalar_clear(&sec);
     return ret;
+}
+
+int secp521r1_ec_seckey_parse_typed(const secp521r1_context *ctx, unsigned char *seckey66, const unsigned char *input66) {
+    unsigned char raw[66];
+    p521_scalar sec;
+    uint32_t hdr_diff;
+    volatile uint32_t vhdr_ok;
+    int ok;
+
+    VERIFY_CHECK(ctx != NULL);
+    ARG_CHECK(seckey66 != NULL);
+    ARG_CHECK(input66 != NULL);
+
+    /* Branchless check for byte 0 in {0x10, 0x14} (mask 0xFB == 0x10). */
+    memcpy(raw, input66, 66);
+    hdr_diff = ((uint32_t)raw[0] & 0xfbU) ^ 0x10U;
+    vhdr_ok = ((hdr_diff | ((uint32_t)0 - hdr_diff)) >> 31) ^ (uint32_t)1;
+    raw[0] = (unsigned char)((raw[0] >> 2) & 0x01U);
+    ok = (int)vhdr_ok & p521_scalar_set_b66_seckey(&sec, raw);
+    memcpy(seckey66, raw, 66);
+    secp256k1_memczero(seckey66, 66, !ok);
+    p521_scalar_clear(&sec);
+    secp256k1_memclear_explicit(raw, sizeof(raw));
+    return ok;
+}
+
+int secp521r1_ec_seckey_serialize_typed(const secp521r1_context *ctx, unsigned char *output66, const unsigned char *seckey66) {
+    unsigned char raw[66];
+    p521_scalar sec;
+    int ok;
+
+    VERIFY_CHECK(ctx != NULL);
+    ARG_CHECK(output66 != NULL);
+    ARG_CHECK(seckey66 != NULL);
+
+    memcpy(raw, seckey66, 66);
+    ok = p521_scalar_set_b66_seckey(&sec, raw);
+    raw[0] = (unsigned char)(0x10U | ((raw[0] & 0x01U) << 2));
+    memcpy(output66, raw, 66);
+    secp256k1_memczero(output66, 66, !ok);
+    p521_scalar_clear(&sec);
+    secp256k1_memclear_explicit(raw, sizeof(raw));
+    return ok;
 }
 
 static int secp521r1_ec_pubkey_create_helper(const p521_ecmult_gen_context *ecmult_gen_ctx, p521_scalar *seckey_scalar, p521_ge *p, const unsigned char *seckey66) {
@@ -909,20 +965,78 @@ int secp521r1_sha512(const secp521r1_context *ctx, unsigned char *out64, const u
 #endif
 
 #if defined(ENABLE_MODULE_SCHNORRSIG) || defined(ENABLE_MODULE_MUSIG)
-static void p521_schnorr_challenge(p521_scalar *e, const unsigned char *r_enc66, const unsigned char *pk_enc66, const unsigned char *msg, size_t msglen) {
-    p521_shake256 st;
+/* Precomputed SHA-256 midstate after hashing two copies of SHA256("secp521r1-schnorr/challenge"). */
+static const uint32_t p521_schnorr_midstate_challenge[8] = {
+    0x852e172aUL, 0x95774b7aUL, 0xca729fecUL, 0x0ce062d7UL,
+    0x9adb2e49UL, 0x73bb1cabUL, 0xfb11f478UL, 0xa54fee22UL
+};
+
+/* Pack a 131-byte signature: 0001 1 [s_520] [y_R] [x_R_520] || x(R)[1..65] || s[1..65]. */
+static void p521_schnorr_pack_sig(unsigned char *sig131, const unsigned char *r_enc66, const unsigned char *s_raw66) {
+    sig131[0] = (unsigned char)(0x18U | ((s_raw66[0] & 0x01U) << 2) | (r_enc66[0] & 0x03U));
+    memcpy(sig131 + 1, r_enc66 + 1, 65);
+    memcpy(sig131 + 66, s_raw66 + 1, 65);
+}
+
+/* bip-schnorr-secp521r1 tagged SHA-256 challenge:
+ *   e = int_from_bytes(SHA256_tagged("secp521r1-schnorr/challenge", R_bytes66 || pk_bytes66 || msg))
+ * Output is strictly < 2^256 < n (no modular reduction required). */
+static void p521_schnorr_challenge(const secp256k1_hash_ctx *hash_ctx, p521_scalar *e, const unsigned char *r_enc66, const unsigned char *pk_enc66, const unsigned char *msg, size_t msglen) {
+    secp256k1_sha256 sha;
     unsigned char buf[66];
-    p521_shake256_v4_init(&st, "schnorr/challenge", 17, 66);
-    p521_shake256_v4_write_frame(&st, r_enc66, 66);
-    p521_shake256_v4_write_frame(&st, pk_enc66, 66);
-    p521_shake256_v4_write_frame(&st, msg, msglen);
-    p521_shake256_v4_finish(&st, buf, 66);
+#ifndef EXHAUSTIVE_TEST_ORDER
+    int overflow = 0;
+#endif
+
+    memset(buf, 0, 34);
+    secp256k1_sha256_initialize_midstate(&sha, 64, p521_schnorr_midstate_challenge);
+    secp256k1_sha256_write(hash_ctx, &sha, r_enc66, 66);
+    secp256k1_sha256_write(hash_ctx, &sha, pk_enc66, 66);
+    if (msglen > 0) {
+        secp256k1_sha256_write(hash_ctx, &sha, msg, msglen);
+    }
+    secp256k1_sha256_finalize(hash_ctx, &sha, buf + 34);
+#ifdef EXHAUSTIVE_TEST_ORDER
     p521_scalar_set_b66_wide(e, buf);
+#else
+    p521_scalar_set_b66(e, buf, &overflow);
+    VERIFY_CHECK(!overflow);
+#endif
+    secp256k1_sha256_clear(&sha);
     secp256k1_memclear_explicit(buf, sizeof(buf));
 }
 
-/* Shared verification core for R_eff + e*P - s*G == O using 2D Antipa Half-GCD (<= 262 doublings). */
-static int p521_schnorr_verify_equation(const p521_ge *R_eff, const p521_ge *P, const p521_scalar *e, const p521_scalar *s) {
+/* Fast verification core for 256-bit bip-schnorr-secp521r1 challenge e (ZERO Antipa Half-GCD,
+ * <= 261 doublings via split-G, single dynamic table for -P, Jacobian x/y check):
+ * Checks s*G - e*P == R_eff (affine). */
+static int p521_schnorr_verify_short_e(const p521_ge *R_eff, const p521_ge *P, const p521_scalar *e, const p521_scalar *s) {
+    p521_ge neg_P;
+    p521_gej rj;
+    p521_fe z2, lhs;
+
+    if (R_eff->infinity || P->infinity) {
+        return 0;
+    }
+    p521_ge_neg(&neg_P, P);
+    p521_ecmult_short_a(&rj, &neg_P, e, s);
+    if (p521_gej_is_infinity(&rj)) {
+        return 0;
+    }
+    p521_fe_sqr(&z2, &rj.z);
+    p521_fe_mul(&lhs, &z2, &R_eff->x);
+    p521_fe_normalize_weak(&rj.x);
+    if (!p521_fe_equal(&lhs, &rj.x)) {
+        return 0;
+    }
+    p521_fe_mul(&lhs, &z2, &rj.z);
+    p521_fe_mul(&lhs, &lhs, &R_eff->y);
+    p521_fe_normalize_weak(&rj.y);
+    return p521_fe_equal(&lhs, &rj.y);
+}
+
+/* General verification core for R_eff + e*P - s*G == O using 2D Antipa Half-GCD
+ * (used when e may exceed 256 bits, e.g., MuSig2 partial sig verify with e*mu_i). */
+static P521_NOINLINE int p521_schnorr_verify_equation(const p521_ge *R_eff, const p521_ge *P, const p521_scalar *e, const p521_scalar *s) {
     p521_gej rj;
 
     if (R_eff->infinity || P->infinity) {

@@ -20,16 +20,17 @@
 #define P521_PUBKEY_MODE_COMPRESSED   1U
 #define P521_PUBKEY_MODE_UNCOMPRESSED 2U
 
+/* Parse bip-schnorr-secp521r1 66-byte packed public key:
+ * byte 0 in 0x08..0x0B = 0000 10 [y_0:1] [x_520:0], followed by x[1..65]. */
 static int p521_eckey_pubkey_parse_packed(p521_ge *elem, const unsigned char *pub66) {
     unsigned char xbuf[66];
     p521_fe x;
     int y_odd;
 
-    /* Bits 6..1 of byte 0 MUST be zero (6 zero bits; first byte in {0x00, 0x01, 0x80, 0x81}). */
-    if ((pub66[0] & 0x7eU) != 0) {
+    if ((pub66[0] & 0xfcU) != 0x08U) {
         return 0;
     }
-    y_odd = (pub66[0] >> 7) & 1;
+    y_odd = (pub66[0] >> 1) & 1;
     xbuf[0] = pub66[0] & 0x01U;
     memcpy(xbuf + 1, pub66 + 1, 65);
     if (!p521_fe_set_bytes_limit(&x, xbuf)) {
@@ -46,9 +47,7 @@ static int p521_eckey_pubkey_serialize_packed(p521_ge *elem, unsigned char *pub6
     p521_fe_normalize_var(&elem->y);
     p521_fe_get_bytes(pub66, &elem->x);
     VERIFY_CHECK((pub66[0] & 0xfeU) == 0);
-    if (p521_fe_is_odd(&elem->y)) {
-        pub66[0] |= 0x80U;
-    }
+    pub66[0] |= (unsigned char)(0x08U | (p521_fe_is_odd(&elem->y) ? 0x02U : 0x00U));
     return 1;
 }
 

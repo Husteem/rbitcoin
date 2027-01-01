@@ -31,4 +31,19 @@ static void p521_shake256_v4_init(p521_shake256 *st, const char *tag, size_t tag
 static void p521_shake256_v4_write_frame(p521_shake256 *st, const unsigned char *data, size_t len);
 static void p521_shake256_v4_finish(p521_shake256 *st, unsigned char *out, size_t out_len);
 
+/* SHAKE128 / cSHAKE128 (FIPS 202 / SP 800-185) streaming state: rate = 168 bytes. */
+typedef struct {
+    uint64_t s[25];
+    size_t pos;
+    unsigned char domain_sep;
+    int finalized;
+} p521_shake128;
+
+static void p521_cshake128_init(p521_shake128 *st, const unsigned char *tag, size_t tag_len);
+static int p521_shake128_padded_init(p521_shake128 *st, const unsigned char *tag, size_t tag_len);
+static void p521_shake128_write(p521_shake128 *st, const unsigned char *data, size_t len);
+static void p521_shake128_finalize(p521_shake128 *st);
+static void p521_shake128_squeeze(p521_shake128 *st, unsigned char *out, size_t len);
+static void p521_shake128_clear(p521_shake128 *st);
+
 #endif /* P521_SHAKE256_H */
