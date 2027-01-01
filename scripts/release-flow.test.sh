@@ -202,7 +202,9 @@ GIT_AUTHOR_NAME='Brandon Black' \
 GIT_AUTHOR_EMAIL='freedom@reardencode.com' \
 GIT_COMMITTER_NAME='Brandon Black' \
 GIT_COMMITTER_EMAIL='freedom@reardencode.com' \
-  git_c -C "$MINOR" commit -q --allow-empty -m 'maintainer change'
+  git_c -C "$MINOR" commit -q --allow-empty -m 'maintainer change' \
+  -m 'Co-authored-by: Gemini <200291788+gemini-code-assist@users.noreply.github.com>
+Co-authored-by: Muse <364578423+meta-muse-ai@users.noreply.github.com>'
 GIT_AUTHOR_NAME='Brandon Black' \
 GIT_AUTHOR_EMAIL='freedom@reardencode.com' \
 GIT_COMMITTER_NAME='Brandon Black' \
@@ -227,6 +229,8 @@ assert_ok "release-notes keep that thanks inside Highlights" \
 # Thanks name logins as @login. The image line does not name a maintainer.
 assert_ok "release-notes omit the bot and the maintainer" \
   bash -c "! grep -q '@rearden-grok' <<<'$out' && ! grep -q '@reardencode' <<<'$out'"
+assert_ok "release-notes omit AI tools named as co-authors" \
+  bash -c "! grep -qE '@(gemini-code-assist|meta-muse-ai)' <<<'$out'"
 assert_ok "release-notes name both Linux musl arches" \
   grep -q 'musl x86_64 and aarch64' <<<"$out"
 assert_ok "release-notes give the image pull for this version" \
