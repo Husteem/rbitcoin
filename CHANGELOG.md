@@ -9,10 +9,2067 @@ before 1.0).
 
 ## [Unreleased]
 
+## [0.11.0] — 2027-01-01
+
+### Highlights
+
+- **A full mainnet sync in about 7 hours.** The same ThinkPad that
+  synced 0.10 in 8 hours 11 minutes finished in 7 hours 2 minutes, address
+  index included, with 4,300 more blocks to get through. The address index
+  alone went from 27 minutes to 19, and building it no longer runs a 16 GB
+  machine out of memory.
+- **Macs and ARM servers get an extra boost.** The node now uses the SHA-256
+  hardware in ARM chips. With the other sync work in this release, a signet
+  sync on an M4 Mac mini takes 10 to 20% less time.
+- **Lightning nodes run much better on rbitcoin.** Core Lightning no longer
+  exits while the node is syncing, and it can bump its anchors. LND no longer
+  shuts down during a slow reorg. LDK recovers after a reorg and a restart. A
+  commitment and its fee bump can now replace the other side's commitment,
+  through `submitpackage` or from peers. Setup for all three is in the
+  [Lightning guide](https://github.com/rbitcoin-org/rbitcoin/blob/v0.11.0/docs/lightning.md).
+- **Your Electrum wallet keeps up with pending payments.** It now hears when an
+  incoming payment is replaced, double-spent, or dropped from the mempool,
+  where it used to go on showing the old state. Sending a transaction together
+  with its fee bump works in Electrum too.
+- **Your own mempool.space works better.** Some addresses with pending payments
+  failed with an error 500. They load now. If you build on the Esplora API, you
+  can ask for an address's oldest transactions first, and get up to 1,000 per
+  page.
+- **Sending privately works over I2P, and survives a restart.** With a Tor
+  proxy set, your own transactions go out through one-time connections, not to
+  your regular peers. They can now go over I2P as well. Restarting the node no
+  longer gives them away.
+- **Start with a full mempool.** If your node connects through another node of
+  yours with `--connect`, add `--peer-mempool-sync` and it copies that node's
+  mempool after a restart. It works with Bitcoin Core and with another
+  rbitcoin. The other node has to grant yours the `mempool` permission.
+- **Count the coins yourself.** `gettxoutsetinfo` adds up every unspent coin on
+  the chain and gives you the total supply, from your own node.
+- **Try post-quantum Bitcoin.** Waystone is a draft soft fork with a new output
+  type and scripts that accept post-quantum SHRINCS signatures, P-521, today's
+  secp256k1 keys, or a mix of them. It is on by default on regtest, and
+  `--test-activation-height waystone@H` turns it on for other test networks. It
+  cannot be turned on for mainnet.
+
+> [!WARNING]
+> **Before you upgrade from 0.10**
+>
+> - **Pruned nodes cannot go back.** After the first start of 0.11 on a
+>   `--prune-seqsigwit` node, 0.10 no longer works on that data directory. Make
+>   a copy first if you may want to return.
+> - **Using `--datadir-cold`?** Stop 0.10 cleanly before you upgrade. 0.11
+>   refuses to start on a cold directory that does not match.
+> - **Using `--sh-index`?** Your address index keeps working, but consider
+>   rebuilding it once. 0.10 could miss payments in rare cases, and 0.11 builds
+>   an index that is harder to attack. Start with `RBITCOIN_SH_FORCE_REBUILD=1`,
+>   then unset it. Address lookups are down until it finishes, which can take
+>   hours, and 0.10 cannot open the new index.
+>
+> Some old settings now stop the node at startup. The
+> [upgrade guide](https://github.com/rbitcoin-org/rbitcoin/blob/v0.11.0/docs/operator/setup.md#upgrade-from-010)
+> lists them all.
+
+Thanks to @Husteem, @remcoros, @xstoicunicornx, @botcount, @hans-crypto,
+@ordpool-space, @Naomi-Gift, @niteshbalusu11, @mubarak23, @storopoli,
+@SovereignTechnology, @coreyphillips, @Alkamal01, @Micah-Shallom,
+@manlikeHB, @thesimplekid, @phlip9, and @punithbm for changes in this
+release.
+
+
 ### Changed
 
 - **Workspace version 0.10.99:** in-tree toward 0.11.0.
   Published GitHub Releases remain 0.10.5; `v0.10.x` is the patch branch.
+
+
+
+- **SHA-256 uses the CPU's SHA instructions on ARM.** `bitcoin_hashes` 0.14
+  has that path for x86 only, so an Apple Silicon or ARM server node
+  hashed every transaction in portable code. Transaction ids, merkle roots,
+  the `tx.head` key, the Signet block-signature merkle root, and the v1
+  message checksum now go through `rbitcoin_primitives::sha256`, which runs
+  on the SHA2 extension when a little-endian AArch64 CPU has it and calls
+  `bitcoin_hashes` otherwise. Digests are unchanged. x86 is unchanged.
+
+
+- **Flushing dirty Class C tables syncs each file once, not twice.** Before, each dirty table was flushed, its header length rewritten, and then synced again before the page guard mark was cleared. Now all dirty tables are synced in one overlapped barrier after their pages and lengths are written, then the mark is cleared. The order of steps a crash depends on is unchanged. This matters most on macOS, where each sync is an `F_FULLFSYNC` (#2889).
+
+
+- **`rbitcoin-cli` uses TCP only with `--rpc-url`.** Without a socket in the
+  datadir it sent the datadir's RPC token to `127.0.0.1` on the network's RPC
+  port, whichever program was listening there. It now says which socket is
+  missing, and `--rpcwait` waits for it. On Windows, where a node has no unix
+  socket, the default stays `127.0.0.1`.
+
+
+- **`--connect` syncs only with the peers it names, during catch-up too.**
+  Catch-up filled its free slots from the peers file, and a sole name that did
+  not resolve at start-up sent every dial there. The node now waits for such a
+  name. Behind `--proxy`, catch-up dials a name through the proxy; it left
+  names out before (#2827).
+
+
+- **Core's tests now run from Bitcoin Core master `f3136990`.** It is the merge of bitcoin/bitcoin#37039 and includes bitcoin/bitcoin#36853, bitcoin/bitcoin#36931, and bitcoin/bitcoin#37131. `script_tests.json` gains four rows where an empty or one-byte signature is found in the scriptCode, now 1,284. `feature_csv_activation.py` runs `OP_CHECKSEQUENCEVERIFY` again in its mixed time-type case (#2503). `tx_invalid.json` gains a negative output after a positive one, now 98 rows. The `tx_invalid` harness runs `CheckTransaction` through the shipped block checks instead of its own copy, and both negative-output rows must reject as `bad-txns-vout-negative` (#2385). `p2p_invalid_messages.py` gains a CompactSize past `MAX_SIZE`. rbitcoin refuses that count as an oversize message and disconnects the peer, and the codec test now covers it. The script stays skipped.
+- **A JSON-RPC request with a non-string `method` or bad `params` now gets Core's reply.** A non-string method is `Method must be a string`, not `Missing method`. Params that are not an array or object are `-32600` `Params must be an array or object` (HTTP 400 for 1.x), not `-32602` with HTTP 500. The new pin's `interface_rpc.py` checks both.
+
+
+- **Nix dev shells include `cargo-deny`, link with `lld`, and default Linux tests to tmpfs.**
+  `flake.nix` and `shell.nix` add pinned `cargo-deny`, add `-C link-arg=-fuse-ld=lld`
+  to Linux dev-shell `RUSTFLAGS` (reusing the `llvmPackages.bintools` already in the shell,
+  cutting link times ~9–10x), and on Linux export `CARGO_TARGET_<TRIPLE>_RUNNER` to
+  `scripts/tmpfs-test-runner.sh` when unset and entered from a whitespace-free repo root
+  (the runner itself falls back to the caller's `TMPDIR` when tmpfs is unavailable or small;
+  see `TESTING.md`). Darwin dev shells also include `cargo-deny` while keeping `-Dwarnings`
+  and Apple's linker; release packages (`nix/rbitcoin.nix`) are unchanged.
+- **Linked git worktrees reuse a compact sibling worktree's pinned `third_party/bitcoin` objects.**
+  `scripts/core-functional/init-submodule.sh` initializes a clean staged repository with
+  the canonical remote and copies `.git/objects` from the smallest eligible self-contained
+  pinned sibling checkout (`<=64 MiB`) instead of cloning over the network when initializing
+  a fresh worktree; larger or ineligible checkouts fall back to the normal sparse network clone.
+
+
+- **Esplora errors on malformed and unknown path segments answer as
+  mempool/electrs.** A malformed txid or block hash is 400 `Invalid hex
+  hash`, a malformed scripthash 400 `Invalid hex string` or `Invalid
+  scripthash`, a malformed address 400 `Invalid Bitcoin address`, an address
+  of another network 400 `Address on invalid network`. An unknown block is
+  404 `Block not found`, an unknown txid 404 `Transaction not found`
+  (`Transaction not found or is unconfirmed` on the merkle proofs), a block
+  tx index past the end 404 `tx index out of range`. A `0x` prefix on a path
+  hash or path cursor is refused. The address or scripthash is read before a
+  path cursor. The `/internal` block, address and scripthash routes, `?asof=`
+  and a malformed `/txs/chain` or `/txs/summary` cursor keep 404 `Not Found`;
+  a malformed cursor on `/mempool/txids/page/:last_txid` and
+  `/internal/mempool/txs/:last_txid` keeps 400 `unparseable txid`.
+
+
+- **`/block-height/:h` and `/block/:hash/header` use the same store-read path as other Esplora routes.** They no longer read the store outside the Esplora store read budget (#2889).
+- **Electrum `broadcast_package` and `testmempoolaccept` check the member count before decoding.** Every member was hex-decoded before an over-count array was refused. A package with more than 25 members is refused before hex decoding (`broadcast_package` returns `package too large count=N` without the weight, which requires decoded members) (#2889).
+
+
+- **Esplora `/mempool/recent`: `value` is the input sum.** It is the sum of
+  the tx's prevout values (outputs plus fee), as electrs computes it, instead
+  of the output sum.
+
+
+- **`COMPAT.md` names the scripts whose Esplora `scriptpubkey_type` differs
+  from mempool/electrs.** These are a bare multisig with 16 to 20 keys, a
+  script that only starts and ends like a multisig, and a script that starts
+  with a disabled or reserved opcode.
+
+
+- **`/address/:a` and `/scripthash/:h` compute confirmed and mempool stats from one database read.** The mempool stats reuse the confirmed stats' read at the same chain view, and are zero without a read when the script has no pooled tx. The totals are unchanged (#2889).
+
+
+- **Esplora address pages without `limit` are as long as in mempool/electrs.**
+  `/address/:address/txs`, `/scripthash/:hash/txs` and `POST
+  /addresses|scripthashes/txs` answer at most 50 rows in all, mempool rows
+  first, then confirmed rows up to that total. They answered up to 50 mempool
+  rows plus 25 confirmed ones. `/txs/summary` answers up to 5000 rows, it
+  answered 25. `/txs/chain` stays 25.
+
+
+- **Esplora `POST /txs/package` answers Core's `submitpackage` object.**
+  mempool/electrs relays bitcoind `submitpackage` on this route, so the reply
+  is `package_msg`, `tx-results` keyed by wtxid and `replaced-transactions`,
+  with 200 once the package is evaluated, a failed member included. The route
+  admits members as RPC `submitpackage` does, so a parent that passes stays in
+  the pool when its child fails. What bitcoind refuses before evaluation is
+  400 `submitpackage RPC error: {"code":…,"message":…}`; the route's own body
+  and query checks follow electrs and answer plain-text 400, and a body over
+  the limit is 413. `maxfeerate` (BTC/kvB) and `maxburnamount` (BTC) are read
+  at satoshi precision as bitcoind reads them: `0.000015` is 1500 sat/kvB,
+  and a fraction of a satoshi is refused.
+
+
+- **Esplora tx JSON: every `vin` object carries `prevout`.** A coinbase input
+  and an input whose spent output is not known answer `"prevout": null`
+  instead of leaving the key out, as electrs serializes it.
+
+
+- **Esplora `/fee-estimates` sends `Cache-Control: public, max-age=10` on a
+  200**, `{}` included, as mempool/electrs and Blockstream/electrs do for this
+  route. The mainnet 503 `fee estimates unavailable` carries no
+  `Cache-Control`, like electrs' error answers.
+
+
+- **Hash heads keep their reserved slot table.** Creating `header.head`, a replacement head on resize, or the scripthash ingest head reserved the slot table with `fallocate` and then punched it back out. On mainnet scale that was 768 MiB reserved and freed on every scripthash ingest create, and on macOS and Windows, which have no hole punching, 768 MiB of zeros written. Where `fallocate` reserves blocks (Linux), the table now stays reserved, so a slot write cannot hit a full disk. Elsewhere, as for every store file there, create extends the length without reserving: the table still reads as zeros, nothing is written up front, and a slot write can still hit a full disk. The internal zero-range and hole-punch paths are gone.
+
+
+- **A batch of headers usually flushes the header hash index once.** The index cache held 256 chunks, so a 2,000-header batch flushed about eight times, each with its own page mark and syncs. It now holds 2,048 chunks (about 6 MiB), which a batch normally fits in. The page images that went into eight marks go into one.
+
+
+- **The job pages read as short sentences.** The crash-recovery operator
+  section leads with reindex, rebuild, refuse, or leave Class A. Long
+  RPC notes, the release playbook, the contributing principles, and the
+  test catalog keep the same commands, numbers, and error codes. `docs/crash-recovery.md` now spells out those existing reopen rules
+  (removing obsolete `tx.head.new`/`tx.head.resize` files, rebuilding two
+  unsealed non-tail segments from Class A when bodies exist, and deleting
+  the sibling file on a flat `tx.head.meta` refusal).
+
+
+- **`--i2p-accept-incoming` with `--max-inbound 0` stops the start.** The node
+  could not accept the peers it asked for. Remove one of the two.
+
+
+- **An I2P `--connect` or `--trust-peer` address takes port 0 or no port.**
+  0.10 ignored the port, so `connect=<name>.b32.i2p:8333` worked. I2P SAM 3.1
+  has no ports and, like Core, this version does not dial another one. The
+  node now refuses such an address at start and says to write `:0`. An address
+  with no port, which was refused, works.
+
+
+- **IBD frees a written batch on its own thread.** The confirm write used to free each batch's decoded blocks and parent maps before taking the next one. It now hands the batch to a separate drop thread. One batch waits there behind the one being freed, and the write blocks handing over a third. `ibd: perf_full` reports that wait as `write.free_wait_ms`.
+
+
+- **Each headers message is hashed once, before the IBD coordinator lock.** A batch of up to 2,000 headers was hashed again by almost every check while the header thread held the lock the block path also needs. The header thread now hashes and proof-checks the batch once before it takes the lock, and the checks read that result. What a batch is judged to be is unchanged (#2889).
+
+
+- **IBD refills a drained peer within 5 ms.** The node used to assign block requests every 50 ms, so a peer serving small blocks finished its request well inside that and then sat idle. While a peer that takes block requests has nothing in flight and fewer than one window of blocks queued, the node now assigns requests every 5 ms.
+- **An assign pass no longer sends one `getdata` per block.** The peer writer merges the `getdata` commands already queued behind the one it is sending. Sending one message per block is what an rbitcoin peer's rate limit answered with a disconnect.
+
+
+- **IBD no longer runs a tip barrier for every write batch.** A write batch that commits less than 2 s after the last barrier finished leaves its Class C barrier owed, and the next barrier covers every batch since. The node runs an owed barrier when it is idle or exits. A disconnect, a rewind, and shutdown seal first. A kill during IBD loses the blocks confirmed since the last barrier: 2 s of batches, plus the batch being written when the 2 s ran out. Restart downloads them again. `--prune-seqsigwit`, and a store with a barrier table over the RAM cap, keep one barrier per batch.
+
+
+- **IBD shrinks oversized in-flight create buffers and skips redundant `tx.head` probes for retained creates.** `InFlight` shrinks its create map and out-window buffers after prune and disconnect drops, and `UndrainedCreates` aligns with load's retained band via a monotone prune floor.
+
+
+- **The Lightning docs say that LDK over Electrum needs `--sh-index`.** They
+  said no channel watch needs the index. LDK's Electrum sync looks up scripts
+  and fails without it. (#2921)
+
+
+- **A block check reuses a legacy signature hash within a script.** Every
+  signature check hashed the whole transaction again, so a 2-of-3 multisig
+  input hashed it up to three times. The last eight hashes of a script are now
+  kept until it ends, as mempool checks already did. Script results are
+  unchanged.
+
+
+- **Disabled logging calls and `--api-log` no longer format arguments or take the API log lock.** Disabled `info!`/`warn!`/`error!`/`debug!`/`trace!` calls no longer evaluate their arguments. RPC, Esplora, and Electrum check whether API logging is active before serializing parameters or locking the API log file, and Electrum bounds parameter serialization for the log.
+- **`logging '["api"]'` now works at any log level.** `--log-level debug` leaves the `api` category off (while `--log-level trace` enables all 13), and enabling `api` at runtime emits `api:` lines without requiring `--log-level trace`.
+- **Added `--log-categories LIST` / `log_categories=LIST`** so operators can enable or disable specific debug categories at startup (comma-separated names, `all`, or `none`).
+- **API log lines record the TCP peer address or `unix` for RPC and Esplora,** cap and redact `method` and `err` (covering long Esplora query strings), and log `blockchain.silentpayments.subscribe` errors with measured `wall_ms`.
+
+
+- **A received or announced tx that is dropped without validation leaves
+  a DEBUG line (`txrelay`).** A tx a peer sends that is a recent reject or
+  already waits in the orphanage logs `skip <txid> (wtxid=…) from peer=N`
+  with the reason, and an announcement of a recent reject logs
+  `skip inv wtxid=… from peer=N: recently rejected`. Neither was logged at
+  any level.
+
+
+- **A replacement's or an evicted chunk's removals re-index each surviving cluster once.** Replacing several transactions, and evicting a chunk under a full pool, removed them one at a time and rebuilt the remaining cluster's index after each. Both now remove the whole set first and re-index what is left once per batch, as a block's removals already did. The replacement's own insert still indexes its cluster, and an eviction pass takes one batch per chunk. The transactions removed and the order of their removal notifications are unchanged.
+
+
+- **A mempool compaction renumbers the pool graph instead of rebuilding it.** Compacting the pool files (after a block strip, or before an accept appends) packs live entries into new slots. The node used to discard the transaction graph, decode every body, and rebuild every cluster's ordering while blocking mempool writes. Packing changes only slot numbers, so compaction now reads the packed slot table and points each graph entry at its new slot. If the store rewrite fails, or its live entries are not the graph's entries, it falls back to the full rebuild and logs `mempool: compact rebuilds the pool graph from disk` with the reason. That rebuild retires a second live entry for the same transaction, so a confirmed transaction does not come back at the next start.
+- **A pool rebuild orders each cluster once.** Opening the pool, and a compaction that falls back to the full rebuild, link every transaction first and then index each cluster once, instead of re-ordering a cluster on every insert into it. A configured `--bytes-per-sigop` re-ranks each cluster once at start, not once per member, and a value equal to the current one re-ranks nothing.
+- **A slow compaction on the accept path logs at info.** An accept that compacts the pool before it appends blocks mempool writes for the whole compaction. One that takes at least 3 s logs `mempool: slow compact on accept ms= live= rebuilt=`, also when the compaction fails. Faster ones log nothing.
+- **A block strip re-indexes each touched cluster once.** Removing a block's transactions and their conflicts re-ordered what was left of a cluster after every single removal, so confirming a chain from the parent down re-ordered the rest of the chain once per member. The strip now unlinks every confirmed and every conflicting transaction first and then indexes each surviving cluster it touched once.
+
+
+- **A mempool admit no longer reads the slot table from slot 0.** The
+  free-slot search starts at the lowest slot that can be free, so an admit
+  into a pool of n transactions reads a constant number of slot status
+  bytes instead of n. The slot taken is still the lowest free one.
+
+
+- **Opening a saved pool reads each confirmed parent's outputs once.** When the scripthash index is rebuilt at open, the prevouts of pool inputs without a stored scripthash were read from the store one output at a time, and each read walked every output of the parent. Many pool transactions spending one large fan-out cost the parent's output count once per input. Each parent is now read once for all its spent outputs. A prevout with no row still adds no hash, and any other read error still fails the open.
+
+
+- **`--mock-time` (`mock_time=`) is regtest only.** Other networks refuse to
+  start with it, as `setmocktime` already refuses off regtest. Core accepts
+  `-mocktime` on any chain, but here it also fixes the peer and mempool
+  clocks. Off regtest that would stop peer timers, drop a saved ban that had
+  not expired on wall time, expire restored mempool entries early when set in
+  the future, and leave new transactions short of the announce delay, with no
+  RPC to move it. The future-tip startup error now names `--mock-time` only
+  for regtest.
+
+
+- **A full address book learns an `addrv2` message in one pass.** Each learned row that needed room scanned the whole book for a victim up to three times and rebuilt its order, blocking the address book on a network worker: up to 1,000 rows against 8,192. One message now resumes each scan where the last row left it, and the victims are the same. Turning a network off drops its rows in one pass, not one rebuild per row (#2889).
+- **`addrv2` messages are serialized for the debug log only when that line is kept.** Each received message was copied and serialized, and each relayed batch serialized, to report a byte count with P2P debug logging off (#2889).
+- **Connecting a block no longer copies the cached best-chain history.** The block cache copied every hash below its body window on each connect to drop bodies already gone. It now drops the one body that leaves the window (#2889).
+
+
+- **The node refuses an SV2 authority key file that other users can read.**
+  `--sv2-tp-authority-sec-file` must be `0640` or stricter (no group write/execute and no permissions for
+  other users). Run `chmod 0600` on the file, or make a new key if others could
+  have read it. A NixOS credential already qualifies (#2900).
+- **`--api-log` refuses a symlink.** The node would create, or change the mode
+  of, whatever the link names (#2900).
+- **`importmempool` refuses a pipe or a device,** and stops after the version
+  of a file in another format instead of reading all of it (#2900).
+- **A missing or wrong RPC credential on `/rest/` gets 401 when `--rest` is off.** It got
+  404 and kept its connection open (#2900).
+- **An RPC call keeps its `--rpc-work-queue` slot until it ends,** also when
+  its client disconnects first (#2900).
+- **An SV2 client that reads a reply slower than 16 KiB/s is closed.** It could
+  hold its session slot for hours by taking a few bytes at a time (#2900).
+- **The API log redacts every SLIP-0132 private key prefix,** and keys that an
+  earlier redaction pulls into the logged text (#2900).
+- **The NixOS module keeps the data directories at 0700** when a socket, token
+  file, or API log is inside one (#2900). A client that reached an RPC or
+  Esplora socket there through the service group no longer can: move the socket
+  to `/run/rbitcoin`.
+- **Tor onion keys are written through a rename** into a directory only the
+  node's user can open (#2900).
+
+
+- **A peer that delivers a transaction no longer waits for the orphans other
+  peers parked on it.** Its next messages, blocks included, were held until
+  every one of them was verified. They are now verified afterwards, and such
+  trees take turns (#1346).
+
+
+- **P2PKH and P2WPKH inputs no longer copy script data to check a signature.**
+  The P2PKH check reads the signature and public key straight from the input
+  script, and the P2WPKH check builds its 25-byte BIP143 scriptCode on the
+  stack. Validation results are unchanged.
+
+
+- **The pages a person reads first are split into short sentences.**
+  README, the security policy, architecture, compatibility, fee estimation,
+  and the operator guides for setup, operations, storage, and client
+  interfaces keep the same flags, numbers, and limits. The long
+  Electrum and Esplora notes in `COMPAT.md` are subsections, including
+  Electrum `testmempoolaccept`. `COMPAT.md` and `docs/mempool-fee-estimation.md` were clarified to match
+  current behavior (no API or behavior changes): `GET /block-height/:height/tx/:index`
+  returns the transaction, `POST /block-heights/txs/outs` returns one array
+  element per requested position, each internal history body is one array of
+  `{tx_hash, height}` objects, Esplora as-of responses stamp the requested
+  hash (and omit chain-tip headers on an empty chain), and a fee target whose
+  history is still loading has no historical rate while flow can still answer
+  at α = 1. Schema, crash
+  recovery, and the agent contracts are unchanged.
+
+
+- **Release excess file preallocation at tip entry and clean shutdown.**
+  Slab-grown store tables trim unused fallocated tail bytes to a 4 KiB boundary without rewriting headers once IBD enters tip follow, when index write-behind catches up, and during a clean shutdown flush, and switch to 1 MiB growth for tip follow. `input.loc` and `input.off` now use 1 MiB growth throughout, matching `create.loc` and `seqsigwit.loc`.
+
+
+- **An Electrum touch-set build no longer blocks lookups of other blocks.**
+  `block_touch_in` held the shared touch-set cache lock while it read a new
+  block from disk, so a subscription check on an already-cached height
+  waited out any other height's build. The lock is now released for the
+  build. Two callers that miss the same block may both build it; the first
+  set stored is the one served. The build also reads its txs' parent edges
+  with one `input_edges_span` per run of txs, not one prevout read per tx
+  (#2889).
+
+
+- **Local `sendrawtransaction` no longer pairs a child with a fee-rejected peer parent.** Matching Bitcoin Core, `extra_compact` is used only for BIP152 compact-block fill, never for 1p1c lookup. Callers submitting a local 1p1c pair should use `submitpackage`.
+- **Peer 1p1c and orphan handling now follow Core's reconsiderable-rejects model.** A peer parent below the rolling floor (`mempool min fee`), the static minimum relay feerate (`min relay fee`), or the required RBF fee, including a 0-fee version-2 parent, is recorded as a reconsiderable reject. Re-announced `WTx` `inv`s (and `Tx` `inv`s when `txid == wtxid`) for that parent are suppressed while a child missing it waits in the orphanage and fetches missing parents by txid from its peer. An orphan missing more than one reconsiderable non-segwit parent with `txid == wtxid`, or any parent txid in the hard reject list, is dropped and added to the hard reject list by txid and wtxid. Re-sending a reconsiderable parent with no waiting orphan skips UTXO revalidation until the next block, or, as an rbitcoin extension beyond Core, until direct transaction receipt after a positive `prioritisetransaction` delta on that transaction. When a waiting orphan exists from that peer, the parent pairs with that peer's newest announced waiting child, skipping in-flight promotions, hard-rejected child txids, and any child that fails to spend the parent's dust. The pair is evaluated using combined modified fees — resolving live mempool prevouts and `prioritisetransaction` deltas — over combined sigop-adjusted vsizes, or a dust-free parent is admitted alone if it now clears the floor. Failed packages, other than parent failure, unresolved prevout, concurrent duplicate, durable store fault, or `mempool full`, record the package hash as reconsiderable. Non-hard package or pool failures (fee, trim, cluster limit, RBF) leave the child parked for every announcer, while hard child-specific failures evict the child globally.
+
+
+- **Test hooks no longer run in release builds.** Release builds no longer
+  take the header-rewind hook mutexes, clone a thread-local `tx.head` width
+  on each create, record the Class A writer count when a failure latches,
+  or check the generate and unbroadcast-note latches. Tip-accept waiters no
+  longer lock the test subscriber list. Debug builds keep every hook, so
+  the tests are unchanged.
+
+
+- **A REST request waits up to 30 s when other replies fill the 64 MiB
+  budget,** then gets 503. It got the 503 at once.
+
+
+- **Script checks hash through the node's SHA-256 engine.** Signature
+  hashes, Taproot commitment hashes, `OP_SHA256`, `OP_HASH160` and
+  `OP_HASH256` used the `bitcoin` library's SHA-256, which is software
+  on ARM. They now use the engine that already hashes transactions, so
+  ARM hosts use the CPU's SHA instructions here too.
+
+
+- **The script interpreter no longer copies stack items.** A witness item or
+  a script push on the stack is now a reference into the transaction, so
+  `OP_DUP`, `OP_PICK`, and `OP_2ROT` cost the same for a 520-byte item as for
+  a 1-byte one. Script results are unchanged.
+
+
+- **Tor v3 checksums use an in-tree SHA3-256.** The `sha3` crate is gone. It was used only for the two-byte onion checksum and pulled in a second `cpufeatures`.
+- **rust-bitcoin builds with `std` only.** The default also turned on `secp-recovery`. Nothing in the node recovers a public key from a signature.
+- **Product binaries link mimalloc 3.7.3.** `rbitcoin-node` and `rbitcoin-cli` use the `mimalloc` crate, which Microsoft now publishes from the mimalloc repository. Secure mode stays off, as before.
+
+
+- **`--test-activation-height` works on every network but mainnet.** It was
+  regtest only. As in Core, a custom signet can now set its own buried
+  heights. Mainnet still refuses it.
+
+
+- **Esplora history pages respect the `--max-sh-creates` output cap.** A newest-first page no longer than its limit refuses a row, or a spender's parent, whose transaction has more outputs than the cap before decoding it. Esplora returns 503 with `scripthash join exceeds --max-sh-creates (a transaction paying the script has <outputs> outputs, cap <N>)`. It also refuses once the page's transactions pay the script more than the cap of times beyond once each, with `scripthash join exceeds --max-sh-creates (at least <outputs> outputs, cap <N>)`. Created outputs and spend parents are decoded in one bounded pass, so each read holds at most the cap of extra outputs paying the script plus one decode wave. A page whose transactions each pay the script once is served whatever its row count. With the cap lifted or set to 0, nothing is refused.
+
+
+- **Scripthash views leave out the outputs electrs does not index.** An
+  output whose script starts with an opcode of class `ReturnOp` or
+  `IllegalOp` in legacy script (`OP_RETURN` and the witness commitment
+  among them) puts its transaction in no scripthash history, confirmed or
+  mempool, Esplora or Electrum: such a scripthash answers `tx_count` 0,
+  an empty history and zero stats, as mempool/electrs run without
+  `--index-unspendables` does. A script longer than 10,000 bytes keeps its
+  history and, unlike electrs, funds no coin: consensus never lets it be
+  spent.
+
+
+- **Signet block signature checks no longer hash transactions twice.** Building the signed merkle root reuses the txids already computed during block confirmation instead of hashing every transaction after the coinbase again. Signet only.
+
+
+- **Sealing and walking scripthash heads make far fewer syscalls.** Sealing streams through a 1 MiB buffer instead of two `write`s per record. Walking occupied heads reads about 1 MiB per `pread` instead of one record or one slot. L0 to L1 compaction holds the sealed-ovf lock for that much less time (#2889).
+- **A crash while sealing a scripthash overflow segment no longer leaves a torn data file under its live name.** The data file is written to a temp file, synced, and renamed into place after its `.idx` and `.fuse8`.
+
+
+- **A stop during catch-up leaves spend-store cleanup to the next run.** The
+  stop waits for the running spend checkpoint and one more, and both also
+  folded old segments into `spent.body`. They now stop folding once the node
+  waits for them. The next start has no more blocks to replay than before
+  (#2118).
+
+
+- **`spend_delta` checkpoint merges stream in bounded chunks.** Touched pages are processed in chunks capped by `Policy::merge_chunk_bytes` (default 8 MiB). Each chunk reads committed records, merges them, and appends straight to the active segment before the next chunk, instead of buffering all read and merged records in RAM at once. On-disk format and crash-recovery semantics are unchanged.
+
+
+- **Mempool RPCs refuse a pool that catch-up has not stripped yet.** After a
+  restart that has to catch up, the saved mempool can hold transactions that
+  are already mined. `getmempoolentry`,
+  `getmempoolancestors`, `getmempooldescendants`, `getmempoolcluster`,
+  `getmempoolfeeratediagram` and `gettxspendingprevout` now return `-10` while
+  such a pool is not empty, as `getrawmempool` already did (#2356).
+
+
+- **Three short-read errors now all say `short read`.** Store reads now share one
+  completion check (about a dozen places) and one way to walk rows in chunks
+  (eight places). What a caller sees is otherwise unchanged.
+
+
+- **`submitblock` answers `inconclusive` for a side block with bad inputs, as
+  in Core.** Inputs are checked only when a block would connect. 0.10 checked
+  them first if the parent was on the best chain, and gave the reject reason
+  (#2763).
+
+
+- **Tapscript inputs no longer copy their witness to size the signature budget.**
+  The BIP342 validation weight took the witness length by serializing the whole
+  witness into a new buffer. It now reads `Witness::size()`, which gives the
+  same length with no allocation. Validation results are unchanged.
+
+
+- **Pre-0.10 Class A page images are refused, not replayed.** No release
+  wrote `tear_guard/` or `{stem}.kept`; only a pre-0.10 master build did.
+  Open now stops with `Corrupt` and leaves the files on disk. Open the
+  datadir once with 0.10 to replay and remove them.
+- **A schema-29 `spend.pages` log is refused, not dropped.** No release
+  wrote one, but a development build did, and its images may hold spends
+  the dense `spent.body` does not. Open adopts the body and refuses a
+  committed `spend.pages` log; open that datadir once with 0.10 to adopt
+  it. Uncommitted images name no spends and are removed unread.
+
+
+- **BIP-352 tweak backfill no longer copies every transaction's outputs.**
+  `load_tweak_wave` kept a clone of each wave transaction's output list only
+  to check whether an input spends a transaction in the same wave. It now
+  keeps a set of those transactions instead (#2889).
+
+
+- **A `tx.head` insert no longer writes `meta` each batch.** Every insert
+  batch ended with a synced rewrite of `tx.head/meta`: one file sync, a
+  rename, and a directory sync per IBD write batch. The open segment's
+  count is now written with the segment's first rows, when it rolls or its
+  seal publishes, on a flush, and on a clean shutdown. After a kill, open
+  rebuilds the open segment from `txid.body` as before, or keeps the
+  snapshot an earlier flush or clean shutdown wrote and adds the creates
+  after it.
+
+
+- **`tx.head` segment sealing and BDZ builds use less transient memory.** The
+  value-assigned BDZ MPHF is written before the binary fuse8 filter, so the
+  value and multi-level tables are freed before the fuse8 peel runs. The v2
+  header and fingerprint slice are written directly without copying the body
+  into a second buffer. Peel scratch is freed before the fingerprint array is
+  allocated, key and value arrays are pre-sized from the unique key count,
+  scratch reservations for `q` and `order` are exact, and BDZ seen and assigned
+  flags use packed bitsets, with compact assignment reusing the occupancy
+  bitset.
+
+
+- **Esplora transaction JSON reads each parent once for its prevouts.** A
+  transaction with several inputs from one parent read that parent's body once
+  per input; the prevouts are now grouped by parent and each parent body is
+  read once, whether looked up by stored create key or by txid. The JSON is
+  unchanged.
+
+
+- **`/txs/chain` refuses a non-empty `?after_txid=` with a 400.** Its cursor is
+  in the path (`/txs/chain/:last_seen_txid`). The parameter was ignored, so
+  every page of a walk that sent it was the first one. An empty value stays
+  omitted.
+
+
+- **Esplora `/utxo` encodes its body directly from the listing.** Rows serialize
+  one at a time, without building a JSON tree of the whole answer, so a large
+  answer holds its output buffer rather than a tree several times its size. An
+  answer under 4 KiB encodes on the handler's thread; a larger one encodes on
+  `rbtc-scripts-*`. The body bytes are unchanged.
+
+
+- **Version-bits deployments follow Core's full state machine.** A
+  deployment is now a Core `BIP9Deployment` row (bit, start time, timeout,
+  `min_activation_height`, period, threshold) in one table. Its state stays
+  `DEFINED` until a period's median time past reaches the start time,
+  becomes `FAILED` when a `STARTED` period misses the threshold at the
+  timeout (reaching the threshold at the timeout still locks it in), and
+  stays `LOCKED_IN` until `min_activation_height`. `getblocktemplate`, the
+  SV2 template, and the block version read every row. Regtest's `testdummy`
+  (start 0, no timeout) behaves as before, and other networks keep it
+  never active. This prepares the node for a soft fork deployed with BIP9
+  or Speedy Trial.
+
+
+- **`--block-version` is regtest only.** Bitcoin Core reads
+  `-blockversion` only on regtest. rbitcoin applied it on every network, so
+  a miner who left it set stopped signalling deployments. Other networks
+  now refuse to start with `block-version is regtest only`. Core ignores
+  the option there without a message.
+- **Regtest `generate*` signals deployments.** `generatetoaddress`,
+  `generatetodescriptor`, `generateblock`, `generate`, and the `OP_TRUE`
+  signet generate now stamp Core `BlockAssembler`'s version:
+  `--block-version` when set on regtest, else `ComputeBlockVersion` at the
+  parent.
+  Before this they used a fixed version 4. Generated blocks now carry
+  `0x20000000` plus the bit of every `STARTED` or `LOCKED_IN` deployment,
+  and a chain built with `generate*` alone can lock a deployment in.
+  Default regtest `testdummy` is now `LOCKED_IN` after 288 generated blocks
+  and `ACTIVE` from height 432, as in Core.
+- **Unknown-bit warnings skip the node's own deployments.** As in Core, a
+  block no longer counts toward `Unknown new rules activated (versionbit
+  N)` for a bit the node itself signals at that block's parent. Without
+  this, a known deployment on bits 0–4 would have raised the warning, and
+  fired `--alert-notify`, on every node signalling it.
+
+### Added
+
+
+- **`setban` / `listbanned` / `clearbanned` RPCs.** An operator can ban an
+  IPv4/IPv6 address or subnet, or an onion/I2P identity, by hand: adding a
+  ban disconnects matching sessions and refuses new ones until the ban
+  expires or is removed. Manual bans persist across restarts in
+  `{datadir}/banlist.json` (Core's shape). Automatic discouragement for
+  misbehavior stays a separate in-memory set and is not listed or cleared
+  by these methods. A manual ban can name loopback (`127.0.0.1`, `::1`),
+  as in Core; discouragement still never records a loopback peer.
+
+
+- **Electrum checkpoint proofs.** `blockchain.block.header` and
+  `blockchain.block.headers` with a non-zero `cp_height` return the merkle
+  `branch` and `root` over block hashes `0..=cp_height`, as ElectrumX and
+  electrs do, so a wallet can check headers against the checkpoint it ships
+  with. `block.headers` proves the last header it returns. A `cp_height`
+  below the height or above the tip is an error. After a restart the first
+  proof with `cp_height` 1024 or more reads every block hash up to it once;
+  later ones read about two runs of 1024 hashes.
+
+
+- **Electrum `blockchain.transaction.testmempoolaccept`** (protocol 1.7).
+  It takes 1 to 25 hex transactions and runs the same checks as RPC
+  `testmempoolaccept`, at Core's default `maxfeerate`. Two or more are
+  tested as a package, so a child may spend a parent from the same call.
+  Each row is `txid`, `wtxid`, `allowed`, and a `reason` when not allowed.
+  A package-wide failure has a `reason` and no `allowed`. Nothing is
+  admitted. `server.features.protocol_max` stays 1.6.
+
+
+- **`getblockfrompeer "blockhash" peer_id` asks one peer for a block body.**
+  The header must be known and the body missing. The call returns `{}` once
+  the ask is queued, and that session's heartbeat sends the `getdata`. The
+  body takes the normal receive path, so the block still goes through the
+  usual checks and is not marked valid because it was requested. The errors
+  are Core's: `Block header missing`, `Block already downloaded`, `Peer does
+  not exist`, `Pre-SegWit peer`, and `Peer not fully connected`. At most 16
+  asks wait on one session. `rbitcoin-cli` parses `peer_id` as an integer.
+- **Under `--prune-seqsigwit`, `getblockfrompeer` pins a height's witness
+  until `unpinseqsigwit`.** In the keep window the first call pins the
+  height's keep file and sends no `getdata`. Below it, the body is fetched,
+  checked against the stored block, and its scriptSig and witness are kept
+  and pinned; the tip and the prune height do not move. A pinned block is
+  `Block already downloaded`, and a block no longer on the active chain is
+  `-8` `Block is not on the active chain`.
+
+
+- **`getdeploymentinfo` lists BIP9 deployments as Core does.** A deployment
+  that can activate gets Core's `bip9` row: `status`, `status_next`,
+  `since`, the start time, timeout and `min_activation_height`, and, while
+  it is started or locked in, the bit, `statistics` and the `signalling`
+  string. On regtest that row is `testdummy`. `blockhash` may now name a
+  stored block that is not on the active chain, and its row is the state of
+  that block's own chain, up to 10,000 blocks above the fork point.
+
+
+- **`getindexinfo` lists the scripthash index.** With `--sh-index`, it
+  reports `scripthashindex` beside `txindex`. `best_block_height` is the
+  last height an Electrum or Esplora history read sees, and `synced` is
+  true only when that height is the tip. While those reads are refused
+  (the index is degraded or rebuilding, or a disconnect is rewriting its
+  keys), or before any height is indexed (initial sync builds the index
+  once it reaches the tip), it is `synced: false` at height 0. `getindexinfo
+  "scripthashindex"` answers that entry alone, and `{}` without
+  `--sh-index`. A client can check it before it relies on scripthash
+  history, without probing a listener that may not be configured.
+
+
+- **`gettxoutsetinfo` scans the spendable best-chain outputs.** `hash_type` is `muhash` (the default) or `none`; `none` omits `muhash` from the result, and `hash_serialized_3` is rejected. `hash_or_height` is a best-chain height or block hash; omit it for the tip. The scan reads spend membership and `txout`/`txid` data in file order, in windows of at most 16 MiB. There is no smaller gap cutoff; only the 16 MiB span cap applies. Coins are added to MuHash3072 as they are found. Only one scan is admitted at a time; a second call while one runs or waits for its store-read permit gets a busy error. A disconnected client cancels the scan, and a disconnect/reconnect during it is rejected. `RBITCOIN_IO=pread` uses positional reads for the same staged scan. The call can still be expensive: this node does not build a coinstats index. The result has no `disk_size`.
+
+
+- **Esplora history pages take `?limit=` and `?order=`.** `/txs`, `/txs/chain`
+  and `/txs/summary` of an address or a scripthash accept a page length (up to
+  1000 full transactions, 5000 summary rows) and `order=asc` for oldest first,
+  on every cursor. Without `order`, pages stay newest first; default page lengths are 50 for
+  `/txs`, 25 for `/txs/chain`, and 5000 for `/txs/summary`. A
+  longer page does not lift `--max-sh-creates`, and one whose reply is over
+  4,000,000 bytes is a 400 that asks for a smaller `limit`.
+
+
+- **Isolated broadcast sends to I2P peers.** When isolated broadcast is on
+  (`--proxy` or `--onion`, without `--trust-peer`) and `--i2p-sam` is set, I2P
+  peers join the random network pick next to onion and IPv4/IPv6 through
+  `--proxy`, as in Core's private broadcast. Each I2P send opens its own
+  transient SAM session, so the node's I2P address is never the source.
+  `--i2p-sam` alone does not turn isolated broadcast on.
+
+
+- **Dropped orphans are logged.** A parked orphan that is not accepted
+  when its parent arrives, and a transaction dropped because a parent it
+  spends was recently rejected, each leave a DEBUG `txrelay` line with
+  the txid, the wtxid and the reason.
+
+
+- **Orphan evictions are logged.** Each orphan the orphanage drops to
+  make room or by age is a DEBUG `txrelay` line with the reason (the
+  announcing peer over its reserve, the orphanage full, or expired). An
+  INFO line summarizes the evictions by reason at most once a minute, and
+  only when there were any, so an operator sees them at the default level.
+  The mempool's periodic expiry tick writes a due summary too, so it does
+  not wait for the next orphan.
+
+
+- **P-521 signatures in Wayscript are verified in batches.** Up to 64 are
+  checked together, across inputs and transactions. If a batch fails, each
+  signature is checked alone, so the error still names the input. This runs
+  only where the `waystone` draft is on.
+
+
+- **`submitpackage` and Esplora `POST /txs/package` support Core's package RBF.**
+  They replace a pool conflict with one parent and its child, judged together.
+  A commitment and its fee-bumping child can now replace the other side's
+  commitment, which the parent alone does not pay to replace (#2920).
+
+
+- **Peer 1p1c pairs support Core's package RBF.** A peer's parent that does not
+  pay alone for the conflict it replaces is reconsidered with its child, and
+  the pair replaces together. A commitment and its fee-bumping child now relay through this node
+  when the other side's commitment is already in its mempool (#2920).
+
+
+- **`--peer-mempool-sync` asks `--connect` peers for their mempool.** Off
+  by default. When set, the node sends BIP35 `mempool` to each `--connect`
+  or `--trust-peer` peer that relays transactions after tx relay turns on,
+  and repeats up to five more times, waiting 1, 2, 4, 8, and 16 minutes after
+  the prior request and only once the backlog has drained, resetting after a
+  tx-relay pause.
+  This fetches both transactions announced while this node was down or paused
+  and transactions loaded later by a peer still reading `mempool.dat`. A Core
+  peer must grant `whitelist=mempool@<address>` to this node, or it
+  disconnects, so addrman, `addnode`-only, block-relay-only, feeler and
+  inbound peers are never asked; with neither set the node warns at startup
+  that no peer is asked. Announcements from such a peer over the per-peer
+  tracker cap wait in a backlog and are requested in the order they arrived;
+  any other peer that overruns the cap is still disconnected. The backlog
+  size matches the maximum number of transactions the peer's mempool can hold, from
+  `--peer-mempool-max-mb` (default 300, Core's `-maxmempool` default):
+  513,698 entries, at most 16,952,034 bytes per session.
+
+
+- **`--prune-seqsigwit-keep-heights N` sets how long pruned witness stays.** The floor and the default are 288. Omitting the flag is 288. There is no maximum. A value above 20160 warns when `--prune-seqsigwit` is also set, and is still accepted. Growing it does not restore witness already dropped. Lowering it drops the extra heights at the next start when that cut is allowed. The decoded RAM cache stays at most 288 heights. `getblockchaininfo` reports `seqsigwit_keep_heights`.
+
+
+- **Seqsigwit pins can be listed and removed.** `listseqsigwitpins` lists them. `unpinseqsigwit` drops one. `getblockchaininfo` reports `seqsigwit_pins`. A pin lasts until unpin, or until a reorg disconnects that block. Under `--prune-seqsigwit`, `getblockfrompeer` publishes a pin. A pinned height whose `store/seqsigwit.keep/{height}.ssw` is missing or torn fails open. Restore that file, or remove `seqsigwit.pins` to drop all pins. A torn `seqsigwit.pins` fails open. A missing `seqsigwit.pins` means there are no pins, and open then deletes keep files at or below the prune height. An older `seqsigwit.window/{height}.bin` directory is migrated once at open. A window written before the store secret is re-encoded. A file whose encoding cannot be checked fails that open. Do not downgrade a migrated datadir: an older binary cannot rebuild witness from `.ssw` and will not treat a pin as kept. A pin is not a silent-payment recovery path.
+
+
+- **A peer with the `mempool` permission gets this node's mempool.** A BIP35
+  `mempool` request from a peer that `--net-permission mempool@<address>`
+  names is answered with an `inv` of every transaction in the pool that its
+  `feefilter` lets through, best fee rate first and parents before children.
+  A second rbitcoin with `--connect` and `--peer-mempool-sync` can so fill
+  its mempool from this one, as it can from Core. A grant without permission
+  names (`--net-permission 1.2.3.4`) includes `mempool`, as in Core. Any other
+  peer that asks is still disconnected, unless it has `noban`.
+
+
+- **`setnetworkactive` RPC.** `setnetworkactive false` disconnects every
+  peer and opens no new session, inbound or outbound, until
+  `setnetworkactive true`; RPC, the store and the mempool stay up, so
+  `importmempool` can run without announcing the restored pool. Isolated
+  broadcasts wait and resume when the network is back.
+  `getnetworkinfo.networkactive` now reports the real state instead of
+  always `true`. The setting is not saved: a restart turns the network on
+  again.
+
+
+- **SHRINCSnet settings** in [`docs/operator/operations.md`](docs/operator/operations.md#shrincsnet):
+  the challenge and 150-second blocks, so this node follows SHRINCSnet. It does
+  not check SHRINCSnet's post-quantum rules, which differ from the `waystone`
+  draft.
+
+
+- **SHRINCS signature verification.** The node checks a stateful (FXMSS + WOTS+C) or stateless (SLH-DSA, 2^40 budget) SHRINCS signature against a 48-byte public key, following BIP 363 (`bitcoin/bips#2407` at `19e39029`, commit `c2072dd`; stateful leaf index up to four bytes). Scripts reach it only where the `waystone` draft is on, through a typed `0x40` (or hybrid) key in a Wayscript `0xc2` P2MR leaf.
+
+
+- **`--version-bits-params deployment:start:end[:min_activation_height]`**
+  (conf `version_bits_params=`) sets a BIP9 deployment's start time,
+  timeout and minimum activation height, as Core's `-vbparams` does. A
+  start of `-1` makes the deployment always active and `-2` never active.
+  Mainnet refuses it; other networks accept it, as in Core. The Core
+  functional harness maps `-vbparams` to it.
+
+
+- **Waystone draft on regtest: P2MR (`bip-waystone`) and Wayscript
+  (`bip-wayscript`, leaf version `0xc2`).** One deployment, `waystone`, turns
+  on both. Confirm enforces it from regtest height 1, moved by
+  `test_activation_height=waystone@H`, which other networks but mainnet also
+  take. `getdeploymentinfo` lists it as a buried deployment where it has a
+  height. Where `waystone` has a height, the mempool applies the rules at every
+  height, which only tightens what it admits. Networks without a `waystone`
+  height leave the draft off in confirm and mempool.
+  A default regtest node can therefore reject a block that Bitcoin Core
+  accepts, if it spends a 32-byte witness v2 output.
+  - **P2MR (`bip-waystone`).** A 32-byte witness v2 program is the Merkle root
+    of a script tree with no key path. The first byte of the control block is
+    the full leaf version; only `0xc2` runs (`bip-wayscript`), and every other
+    leaf version (including `0xc0` and odd bytes) succeeds after Merkle
+    verification.
+  - **Wayscript (`bip-wayscript`, leaf version `0xc2`).** Applies only to P2MR
+    leaves (`0xc2` in P2TR is an unknown leaf). Uses typed public keys
+    (`0x01` secp256k1 32B/64B/cost 50, `0x02` secp521r1 66B/131B/cost 131,
+    `0x40` SHRINCS 48B/variable/sig-size cost with context `bitcoin0`, plus
+    hybrids `0x03`/`0x41`/`0x42`/`0x43` chained via `TapCombine`), explicit
+    sighash type in `{0x01..=0x03, 0x81..=0x83}`, epoch-`0x01` sighash with
+    `sha_annexes` (non-ACP, all P2MR inputs regardless of leaf version),
+    ACP-only `sha_annex`, `TapLeafPath`, and raw pubkey commitment. Validation
+    weight budget equals the serialized witness size (no `+50` offset).
+    Script pushes remain capped at 520 bytes; initial witness elements may be
+    up to 6,000 bytes, and elements over 520 bytes cannot be read or copied
+    outside `OP_SIZE` and signature opcodes.
+  - Leaf version `0xc0` in Taproot is unchanged.
+  - P-521 verification uses the `libsecp521r1` C library (commit `56913fb391`),
+    vendored in the new `rbitcoin-p521` crate.
+
+
+### Removed
+
+
+- **`ibd: perf_full` no longer reports `arch_write_htxs_ms`, `arch_write_spend_ms`, or `arch_write_flush_ms`.** All three always read 0 on a running node: header ranges are stored in the Class C commit, spends stopped being written by the archive write in 0.7, and nothing ever wrote the flush timer.
+
+
+### Fixed
+
+
+- **A peer can no longer keep a low-fee parent and its paying child out of the
+  mempool until the next block.** Relaying the child with a padded copy of the
+  parent dropped the child, and sending a known parent without its witness got
+  its later children refused. Both follow Core #36506 (#2502).
+
+
+- **The address index no longer loses payments.** Three faults left a payment out of address history for good, with no error. A disk fault just after a block became the tip could skip that block, and later blocks were then indexed past it. Payments in blocks that connected while the index was being built could be missed. After about 430 million new scripts at the tip, a seal of the overflow index overwrote the filter of an earlier one, which hid the scripts in it. Rebuild the index with `RBITCOIN_SH_FORCE_REBUILD=1` if you suspect it has a gap.
+
+
+- **An address read no longer misses a payment while its block connects.**
+  Electrum `get_history`, and empty `get_balance`, `listunspent`, Esplora
+  `/utxo` and address stats, could answer without a transaction that had just
+  left the mempool for a block. They now wait for the block, up to 5 s, then
+  answer or return `chain view moved` (#2832).
+- **`GET /address/:a/txs` and `/scripthash/:h/txs` list a transaction once**
+  when a block confirms it during the read (#2832).
+- **Esplora does not reuse a scripthash read it answered with 503** (#2832).
+- **A scripthash read no longer picks a height one block off** during a reorg
+  or while the index catches up with a new block (#2253).
+
+
+- **`--alert-notify` runs when the warning appears.** It ran only when an RPC that
+  lists warnings was called, and that call waited for the command to exit. The
+  node now checks each new tip and does not wait for the command (#2828).
+
+
+- **Freed allocator pages are returned to the OS while the node is idle.** mimalloc purges only when a thread allocates, so after a download burst those pages stayed committed and the kernel swapped them. The node now asks mimalloc to release them (`mi_collect(true)`) every 30 seconds from startup until shutdown.
+
+
+- **The API log leaves out the params of a method the node does not serve.** A
+  wallet call sent to this node by mistake, such as `walletpassphrase` or
+  `signrawtransactionwithkey`, wrote its passphrase or key to `--api-log` and
+  to the TRACE log. Its line now shows `<redacted>`.
+
+
+- **1p1c pairs, packages, and `submitpackage` now commit atomically under one write lock.** All member scripts are staged before the commit, then the whole batch commits, trims once, and rolls back if any member fails or the trim drops one. Deaths are synced once, and side tables and announcements are published before the lock is released. Tentative mempool marks and asynchronous package/pair rollback paths are removed. Reorg re-acceptance keeps its existing slot-table protection.
+
+
+- **Relay, scripthash, local-origin, and unbroadcast records now stay in step with the mempool through commits, trims, evictions, and removals.** Commits, trims, block removals, reorg admits and evictions, rule rechecks, and rollbacks update these records and publish announcements before the mempool lock is released. Persisting unbroadcast state, fee-flow metering, and orphan promotion run after the lock drops. A returning transaction cannot lose its records to an earlier removal's cleanup.
+- **Unbroadcast is recorded before a transaction is announced.** `sendrawtransaction`, `submitpackage`, and `--blocks-only` peer admits record the unbroadcast mark before publication, and `GETDATA` clears it under the same pool read lock. Non-unbroadcast admits clear any stale mark for that txid. The old early-unbroadcast path and post-publish note latch are removed.
+
+
+- **`getblockfilter` prints `header` in display (reversed) byte order.** It
+  printed the BIP157 filter header in internal byte order, so it did not
+  match Core or the order used for block hashes and txids. The `filter`
+  field, the stored header, and P2P `cfheaders` are unchanged (#2355).
+
+
+- **Check `maxfeerate` after mempool membership and validation, using
+  sigop-adjusted weight.** Re-broadcasting an already-pooled high-fee
+  transaction now succeeds over RPC `sendrawtransaction`, Electrum/Esplora
+  broadcast, and Electrum `blockchain.transaction.broadcast_package`; invalid
+  single-tx high-fee broadcasts report their real validation or policy
+  rejection reason instead of `-25 Fee exceeds maximum`; and high-sigop
+  transactions whose sigop-adjusted feerate is within `maxfeerate` are
+  accepted (#3042).
+
+
+- **Scripthash keys streamed during cold materialize now record their create
+  count on their last page.** Without it, the first `create_count()` and the
+  first append on each such key decoded the key's whole page chain to count
+  its entries (#2889).
+
+
+- **`getrawtransaction` and REST `/tx` give a mined transaction its block during catch-up.** They no longer report it as a mempool transaction (#2356).
+- **`getblockchaininfo` describes one block.** A block that connected during the call could pair one height with the next block's hash (#2828).
+- **`submitpackage` no longer says "mempool full" for a transaction it accepted** when the pool was busy (#2828).
+
+
+- **Catch-up is the only thing that connects blocks while it runs.** Before, an inbound peer, a redialed `--connect` hostname, `submitblock`, or a block body already being applied could connect a block on the normal tip-accept path while catch-up was writing. Catch-up's plans went stale, it rejected batches on store-invariant checks, and the node synced one block at a time (#2490). Catch-up now holds the chain for its whole run. Other block connects return a local fault, sessions following the tip ask for no bodies, the `--connect` redial waits, and `submitblock` answers `RPC_IN_WARMUP` (-28).
+
+
+- **A compact-filter reply no longer mixes two chains.** A reorg while a
+  `getcfilters`, `getcfheaders`, or `getcfcheckpt` was answered could send the
+  new branch's filters under the old stop, or a filter under another block's
+  hash. Each reply is now read from one state of the index, and a stop block
+  that just left the chain is not answered (#1685).
+
+
+- **CJDNS peers are reported as `cjdns` when `--cjdns-reachable` is set.** With `--cjdns-reachable`, `getpeerinfo` and `rbitcoin_peers{network}` count connected CJDNS peers as `cjdns` even when `--only-net` excludes CJDNS. Outbound selection and `getnetworkinfo` reachability still follow `--only-net`.
+
+
+- **`rbitcoin-cli` reads chunked replies**, which some reverse proxies send,
+  and refuses a reply over 1 GiB (#2890).
+- **`rbitcoin-cli` refuses a token file or `--rpc-url` host with a line break
+  in it**, which would have added a header to the request (#2890).
+
+
+- **Core Lightning starts on regtest, signet and testnet4 with
+  `scripts/lightning/bitcoin-cli`.** The wrapper drops the network switch
+  `bcli` passes, and `docs/lightning.md` now sets `--rpc-client-version`,
+  which every network needs. The wrapper also passes on `-rpcwait`, `-named`
+  and the timeouts (#2873, #2890).
+
+
+- **A reorg no longer leaves a huge mempool cluster.** A transaction that
+  returned from a disconnected block joined every chain built on it into one
+  cluster, past the 64-transaction limit. One of 6,301 transactions made
+  `invalidateblock` and the next `getblocktemplate` take over 7 s each. The
+  joined clusters are now trimmed once after the block, as Core does: the
+  best chunks by modified fee stay. Dropping many locally sent transactions
+  at once also writes the unbroadcast file once, not once each (#2352).
+- **Lower cluster limits apply to a saved mempool.** A restart with a lower
+  `--limit-cluster-count` or `--limit-cluster-size` kept saved clusters over
+  them. They are now trimmed at start: a transaction that does not fit is
+  dropped with what spends it, and a lighter one beside it stays (#2366).
+
+
+- **`cmpctblock` size precheck now allows Core's 10-byte null tx in a prefill.** The precheck bounded each prefilled tx at 12 bytes, but the `cmpctblock` decoder reads Core's null tx (version, empty vin, flags 0, locktime) in 10. A peer sending null-tx prefills was disconnected as `MessageTooLarge` before decode instead of reaching the decoder and validation. `block` and `blocktxn` keep the 12-byte bound, which matches their decoder (#2365).
+
+
+- **Requesting missing compact-block transactions no longer waits on disk I/O or height-index rebuilds.** The node now reads the published height from an in-memory snapshot instead of catching up the height index (#3094).
+
+
+- **A node no longer truncates another node's `--datadir-cold`.** Starting
+  with the wrong cold directory cut its files to the starting node's own
+  transaction count, and the owner then had to resync. The cold store now
+  records which datadir it belongs to (`cold.owner`), and a mismatch or an
+  empty mount point is refused before any file changes. An existing cold
+  store is recorded on its first start when its transaction count matches the
+  datadir (or when an unpruned witness locator matches the hot count after an
+  interrupted append). If 0.11 refuses the cold store after an unclean
+  `v0.10.x` stop, verify `--datadir-cold` is the right directory before
+  restarting the previous release to stop it cleanly (see
+  `docs/operator/operations.md`). A running node also locks the cold
+  directory, so two nodes cannot share one. #2870.
+
+
+- **`no_seeds` and `no_discover` refuse an unknown value at start.** A
+  value such as `--no-seeds=2`, `--no-seeds=y` or `no_discover=Y` used to
+  read as false, so a typo left DNS seeding or address self-discovery on.
+  Both keys now parse like every other boolean (`1`/`0`, `true`/`false`,
+  `yes`/`no`, `on`/`off`, or the bare flag), and any other value is a start
+  error that names the key (#2369). An empty value in a conf file
+  (`no_seeds=`) is now a start error too; it used to mean on.
+
+
+- **Initial sync no longer stops for good after a reorg or a rejected block.** The node could drop blocks it had already taken or keep a stale claim from before the rewind.
+- **A confirmation batch from before a rewind is no longer written** once its height has been claimed again.
+- **A rejected block no longer breaks its honest child.** The child no longer fails with `unexpected previous header`.
+
+
+- **`rpc=0` in the conf file turns RPC off.** With `rpc_listen=` in the same
+  file, RPC stayed on and nothing said so. `rpc=0` now also turns off
+  `rpc_listen=` and `rpc_socket=`, above it or below it. A flag on the command
+  line still overrides the file. A file that also sets `rest=1` or
+  `rpc_cookie_file=` is refused, because those need RPC.
+
+
+- **A disk fault while connecting a block no longer marks a valid sibling invalid, or stalls every later block.** When two equal-work blocks raced for the tip and a store fault hit the winner after it had become the tip, the other block was marked invalid on disk, though nothing was wrong with it. It is now left unjudged. With `--block-filter-index` or `--sp-tweaks`, one failed append also made every later block report a store fault until restart: confirmed transactions stayed in the mempool and subscribers heard of no new tip. Blocks now connect, and the index builder writes the missing rows.
+
+
+- **New mempool transactions are queued for announcement before peers are woken.** Waking sessions now see the transaction in their first announcement batch (`p2p_leak_tx.py`).
+- **A peer's waiting request for an orphan parent now fails when that peer sends a rejected transaction unsolicited.** The request moves on to another peer instead of stalling (`p2p_opportunistic_1p1c.py`).
+
+
+- **A data directory on a filesystem that cannot lock reports that error.** It
+  said rbitcoin was probably already running.
+- **`--datadir-cold` that is a symlink to the datadir** says the two must
+  differ, for the same reason.
+
+
+- **`decoderawtransaction` and `validateaddress` print what Core prints.**
+  A tx with no inputs is serialized as Core's legacy encoding, without the
+  segwit marker, so its `hash`, `size`, `vsize`, and `weight` match Core
+  (`hash` is the txid). That encoding is 10 bytes and weight 40 only when
+  vout is empty too; with outputs it is longer. `decoderawtransaction` no longer
+  prints a top-level `hex`, and no verbose tx object prints `vin[].n`.
+  `getrawtransaction` and `getblock` still print `hex`. `validateaddress`
+  omits `isscript` for a witness v2..v16 address (#2373).
+
+
+- **Inbound peers saturating the global decode queue can no longer disconnect
+  outbound, manual, `noban`, or light inbound peers.** The process-wide
+  decode-queue byte cap now disconnects only unexempt inbound peers holding
+  more than their protected share
+  (`MIN_BLOCKING_POOL * DECODE_Q_MAX_BYTES / DEFAULT_MAX_INBOUND`); per-peer
+  frame and byte caps still apply to every peer (#3090).
+
+
+- **Disconnecting peers now free their slot and queued bytes without waiting
+  on discarded non-block decodes.** Pending non-block decode tasks are aborted
+  immediately on disconnect or queue drop, while block bodies (`block`,
+  `cmpctblock`, `blocktxn`) still apply in order and already-finished non-block
+  decode errors (such as oversized messages) still score (#3093).
+
+
+- **A slow I2P peer no longer holds up initial sync.** Peers were dialed in waves, and a wave ended only when its slowest dial did. An I2P dial may take seven minutes, so one unreachable I2P peer kept ready peers waiting that long, both at startup and when replacing a lost peer. Sync now starts from the peers that are ready once the ordinary connect timeout passes, and an I2P peer joins when its dial completes.
+
+
+- **A disconnecting peer's orphans are always erased.** If the mempool is busy when a session ends, the node now hands the erase to `rbtc-off-pool` instead of skipping it, so that peer's orphan transactions no longer stay parked until they expire.
+
+
+- **A node whose disk fills stops instead of staying on an old tip.** A failed
+  store write while connecting or disconnecting a block, or storing a header,
+  left the node running and refusing every later block, even after space was
+  freed. It now logs the failure and exits non-zero, as Core does (#2915).
+
+
+- **Dual-stack `--external-ip` advertises both IPv4 and IPv6.** When both IPv4
+  and IPv6 external endpoints are configured, clearnet self-announcements now
+  prefer the peer's own IP family (IPv4 on IPv4 links, IPv6 on IPv6 links)
+  before falling back to the other clearnet family, instead of always
+  advertising only the first configured endpoint.
+
+
+- **Electrum `blockchain.transaction.broadcast_package` answers the 1.6
+  dictionary without `verbose`.** An accepted package answered the string
+  `"success"`, which the Electrum client reads as a corrupt reply, and a
+  refused package answered a JSON-RPC error. It now answers
+  `{"success": true}`, or `{"success": false, "errors": [{"txid", "error"}]}`
+  naming the member that failed (every member when the package fails as a
+  whole).
+
+
+- **Electrum `blockchain.transaction.get` serves only current transactions.** It no longer serves a transaction of a disconnected block that is not back in the mempool, and serves the mempool's copy when it is.
+- **Electrum verbose `blockchain.transaction.get` with `asof:` counts `confirmations` to that block.** It no longer counts to the live tip.
+- **Electrum `blockchain.scripthash.subscribe` waits for a connect or reorg to settle.** It now waits as `get_history` does, so it cannot store and answer a status that missed a payment.
+- **Electrum requests waiting for a store-read slot give up their place when the client disconnects.** They no longer hold a place after the client is gone.
+- **Electrum `blockchain.silentpayments.unsubscribe` takes a store-read slot.** A timestamp start reads headers, so it now takes a slot.
+
+
+- **Electrum subscribers hear of expired mempool transactions at once.** A tx
+  dropped for its age sent no notice, so a subscribed scripthash or outpoint
+  kept the status with that tx until the next block.
+
+
+- **Electrum `get_history` and the Esplora socket's `/internal/.../history` list a block's confirmed transactions in block order.** They no longer order them by txid, as the Electrum protocol says. The status hash of a script with two or more transactions in one block changes once, and matches other servers (#2874).
+- **Esplora history pages order a block's transactions the same way.** As mempool/electrs does, they are last first by default and first to last with `order=asc`, also on the multi-address `POST` routes. They were ordered by txid.
+
+
+- **Electrum `blockchain.scripthash.listunspent` reports height `0` for every
+  mempool output.** An output with an unconfirmed parent had height `-1`, which
+  the protocol keeps for history. The mempool.space backend answered 500 for an
+  address that held one (#3151).
+
+
+- **Electrum `blockchain.outpoint.get_status` and `blockchain.outpoint.subscribe`
+  answer the 1.7 status.** They answered `{txid, vout, spent, height}`, with
+  `spending_txid` only for a mempool spend, so a spend in a block did not
+  name its spender and an outpoint that never existed read as unspent. The
+  status is now `{}` when no tx creates the outpoint, else `funder_height`,
+  plus `spender_txhash` and `spender_height` once it is spent. A mempool
+  tx's height is 0, or -1 when it spends another mempool tx. A subscription
+  is pushed when a mempool accept creates or replaces its funder, and when a
+  block moves a mempool funder's or spender's height.
+
+
+- **Electrum `blockchain.transaction.broadcast_package` names the real reject
+  for a member without a known fee.** An invalid member, one that spends more
+  than it has, or one that spends an `OP_RETURN` output of its own package was
+  refused as over the fee cap, or a later member was. The reply now names that
+  member and its own error. RPC `submitpackage` uses the same check.
+
+
+- **Electrum `blockchain.transaction.broadcast_package` accepts a package
+  whose parent is already in the mempool.** The reply was
+  `txn-already-in-mempool` and the child was not admitted, so a fee bump failed
+  when the parent had already arrived. Such members are now set aside and the
+  new ones enter, as in `submitpackage` (#3150).
+
+
+- **Electrum `blockchain.transaction.broadcast_package` with `verbose`
+  answers Core's `submitpackage` object.** `tx-results` was keyed by txid and
+  held only `allowed`, and a refused package was a JSON-RPC error. Rows are
+  now keyed by wtxid with `vsize` and `fees`, and a refusal is a result that
+  gives `package_msg` and the reason for each member (#2360).
+
+
+- **Electrum wallets hear when a pending payment is dropped or changes.** A
+  watched address is told at the next block when its unconfirmed transaction was lost
+  to a double spend in a block or dropped from a full mempool, and when that transaction's unconfirmed parent confirmed. It is
+  told at once when a replacement drops a transaction that spent its coin.
+  Before, the wallet kept the old state until something else touched the
+  address.
+
+
+- **An Electrum request sent during a `blockchain.tweaks.subscribe` stream is
+  answered once the stream ends.** It got no reply at all, unless it was
+  `server.ping` (#2830).
+- **`rbitcoin-bench` matches each Electrum reply to its request.** A
+  notification between two replies was taken for a reply (#2830).
+
+
+- **Esplora names pay-to-anchor and empty output scripts.**
+  `scriptpubkey_type` is `anchor` for `51024e73`, as JSON-RPC `type` has it,
+  and `empty` for an output without a script. Both were `unknown`.
+
+
+- **Esplora names the chain tip on tip-dependent responses.** Routes whose answer depends on the tip name the tip their body was read at in `X-Bitcoin-Chain-Tip`, also when a block connects during the request, and answer 503 when that tip is reorged out before the reply.
+- **`/tx/:txid/outspend(s)?asof=` rejects unconfirmed transactions.** It answers 404 for a transaction that is not confirmed at that block. It answered `spent: false`.
+- **A transaction in a connecting block is no longer briefly missing.** It is no longer 404, or an empty outspends list, for a moment. The request waits, or gets a 503 to retry.
+- **History responses fail cleanly when the script index changes.** `/internal/{address,scripthash}/:x/history` ends the body with an error, not a complete-looking list, when the script index is rebuilt or changed while the list is read.
+- **A percent-encoded `?asof=` is read the same way everywhere.**
+- **`POST /blindbit/v1/forward-tx` returns the txid even when the tip moves.** It answers with the txid also when the tip moves during the broadcast.
+- **`inner_redeemscript_asm` shows `OP_PUSHDATA4` redeem scripts.** The redeem script of an input that pushes it with `OP_PUSHDATA4` is shown in `inner_redeemscript_asm`.
+
+
+- **Esplora shows large Tapscripts.** `inner_witnessscript_asm` was missing for
+  a leaf script over 10,000 bytes, a size BIP342 allows. A version 1 witness
+  program wrapped in P2SH, which BIP341 leaves out of Taproot, no longer gets
+  the field.
+
+
+- **Esplora pages one script's mempool rows in the order the bulk routes
+  use.** `GET /address/:address/txs`, `/scripthash/:hash/txs` and their
+  `/txs/mempool` cut a script with more than 50 mempool transactions to a
+  different 50 than `POST /scripthashes/txs`, and `?after_txid=` could not
+  reach the rest. Both now list them by txid, highest first, and any mempool
+  cursor continues from its place (#3121).
+
+
+- **Bulk `/addresses/txs` and `/scripthashes/txs` endpoints now sort each
+  script's mempool rows by display-hex descending before truncating.** Scripts
+  with more than 50 mempool transactions no longer drop top-of-order entries or
+  lose `?after_txid=` cursors during pagination (#3092).
+
+
+- **Esplora finds bare multisig as Core does.** `scriptpubkey_type` was
+  `multisig` for any unrecognized script whose last byte is `0xae` or `0xaf`,
+  such as about 1 in 128 P2MR outputs. It now uses the check JSON-RPC `type`
+  uses, so those scripts are `unknown`.
+
+
+- **`POST /addresses/txs/summary` and `POST /scripthashes/txs/summary` sum a tx's value over every posted script**, as mempool/electrs `summary_group`. A tx touching two of the posted scripts showed only one script's value.
+
+
+- **Esplora `/block/:hash/status` answers for a reorged-out block after a restart.** It returns `in_best_chain: false` instead of 404, so LDK's Esplora sync no longer fails on every attempt (#2914).
+
+
+- **Esplora `POST /txs/test` reads `maxfeerate` at satoshi precision.**
+  mempool/electrs passes the value to bitcoind `testmempoolaccept`, which
+  reads BTC/kvB at satoshi precision: `0.000015` is 1500 sat/kvB, not
+  rounded up to 2000. A value bitcoind refuses (more than 8 decimals,
+  1 BTC/kvB or more) is 400 `testmempoolaccept RPC error: {…}`, as electrs
+  relays it.
+
+
+- **`getmempoolfeeratediagram` now returns Core's cumulative diagram.**
+  It listed each positive-fee mining chunk's own `{weight, fee}`, with no
+  leading `{0, 0}`, sorted by truncated sat/kvB and then by fee, so chunks
+  at nearly the same feerate came out by size. It now starts at
+  `{weight: 0, fee: 0}` and each later point adds one chunk, as running
+  sums of sigop-adjusted weight and modified fee. Chunks follow Core's
+  order: exact feerate, then equal-feerate prefix weight in the cluster,
+  then maximum txid. Zero- and negative-fee chunks are included, so the
+  last point is the whole pool (#2368).
+
+
+- **A first start no longer deletes files it did not create.** A `{datadir}/store` with no store in it was taken for a first start that was cut short, and everything in it was removed. The node now refuses to start and names the first file, unless the files are its own cut-short creation. A `lost+found` directory does not count as a foreign file, including in a new `--datadir-cold`.
+
+
+- **A prioritised low-fee transaction can enter a full mempool.** The
+  admission floor counted its `prioritisetransaction` delta, but the trim
+  that follows ranked by base fee and dropped it as `mempool full`. A full
+  pool now evicts by the modified fee, as Core does, so a prioritised
+  transaction already in the pool is not the first to leave either (#2786).
+- **An old fee spike does not come back when the mempool refills.** The
+  minimum fee an eviction set decays while the pool has room, but the
+  decayed value was not kept: a nearly full pool returned to the spike and
+  refused ordinary transactions (#2826).
+
+
+- **A `getblocktemplate` longpoll that fails the mainnet peer or IBD check returns that error.** If a peer connected or IBD ended while the call waited to run, the node ran the check again and could wait up to 120 s before returning. The call now returns the `-9` or `-10` error it first hit, as Core does, since Core checks once before the wait.
+
+
+- **A `getaddr` with nothing to send gets no reply, as in Core.** The node
+  answered with an empty `addr` or `addrv2`. btcd treats that as invalid
+  and disconnects, so it could not sync from a node with an empty address
+  book. A v1 peer also gets no reply when every address is one v1 cannot
+  carry, such as onion or I2P (#3157).
+
+
+- **A tx in the mempool is no longer answered `notfound` while the pool is being written.** A peer's `getdata` that arrived during a mempool write, such as the 5 s persist, was answered `notfound` for every item left in the message. Bitcoin Core then drops the announcement and does not ask that peer again, so on a node with few peers a local transaction could stay unbroadcast. The lookup now waits for the write to finish.
+
+
+- **A peer that asks for headers during a reorg is no longer disconnected.** A
+  `getheaders` or `getblocks` reply that met a shortened chain ended the
+  session, and one that met a replaced block could mix two branches. The reply
+  now ends there. (#2966)
+
+
+- **`getnetworkinfo.relayfee` now reflects `--min-relay-tx-fee`, matching
+  `getmempoolinfo.minrelaytxfee`.** `incrementalfee` stays at the fixed
+  incremental relay fee (#3038).
+
+
+- **`gettxout` waits for a slow reorg to finish.** It and REST `getutxos`
+  failed with `chain view moved` after 5 seconds, and at once for later calls,
+  and LND shut down on that error. They now wait up to 10 minutes. (#2946)
+
+
+- **`getblockstats` and `gettxoutsetinfo` read `hash_or_height` and check
+  argument types the way Core v32.1 does.** Both methods share one
+  `hash_or_height` parser. A string
+  whose length in bytes is not 64 is `-8` `hash_or_height must be of length
+  64 (not N, for 'X')`, and a 64-byte string with a non-hex character is
+  `-8` `hash_or_height must be hexadecimal string (not 'X')`. A `0x` prefix
+  is not stripped. A bool, array, or object is Core's `-3` type error, and
+  so is null in `getblockstats` (in `gettxoutsetinfo`, null selects the
+  tip). A number that is not an `int` is `-1` `JSON integer out of range`.
+  A non-null `hash_type`, `use_index`, or `stats` of the wrong JSON type is
+  Core's `-3` `Wrong type passed` object, naming every wrong position,
+  before any value is checked. A named `getblockstats` call with only
+  `stats` reads `hash_or_height` as null. Stat names are sorted and
+  deduplicated, so the first invalid name reported is Core's.
+  In `gettxoutsetinfo`, a known block off the best chain is `-32603`
+  `Unable to read UTXO set`. The value of `use_index` is still ignored,
+  where Core rejects `false` with a specific block.
+
+
+- **Catch-up leaves a losing chain when the better one wins late.** When a chain that forks below the confirmed tip had less work in its first 2,000 headers and more in a later batch, catch-up switched its header walk to it but never asked again for the headers it had skipped. It stayed on the losing chain. A first peer serving a cheap chain could hold a new node there. The skipped headers are now asked for from the fork point. Also, a peer's headers message now waits when the header thread is busy. Before, it could be dropped. It still is when more than 512 are waiting.
+
+
+- **A health client that never reads its answers is disconnected.** A client
+  could pipeline probes, read nothing, and hold one of the 64 health
+  connections for good. Health now follows the RPC and Esplora write rule: a
+  write may stall for 5 s, and a response's total stall may not exceed 5 s plus
+  its written bytes at 16 KiB/s.
+
+
+- **The IBD header walk now honours `--min-chain-work` even without a
+  milestone anchor.** On Testnet4 or mainnet with an explicit `--milestone`
+  (including `0`), the walk could mark a chain as proven below the work
+  floor. The walk, off-path header budget, and status display now use the
+  higher of the configured and milestone work floors when both apply (#2397).
+
+
+- **IBD no longer stalls when a fork switch or dead-end rewind happens at or above the confirmed tip.** The queue and scan bounds are now clamped to the retained queued height. This covers dead-path drops, rewinds, challenger promotion, heavier-chain adoption, and unproved-queue replacement (#3091).
+
+
+- **A node whose peer has only the genesis block leaves IBD.** On a fresh
+  regtest chain the header walk ended at genesis, but IBD never counted
+  height 0 as caught up, so it re-asked for headers every stall interval and
+  Esplora never opened until the peer mined a block. At genesis every live
+  peer is now asked for headers, whatever height it advertised, and once
+  each has answered empty, with the proven walk at genesis, IBD ends. IBD
+  reports that it caught up, so the node enters tip mode whether the peer
+  came from `--connect` or the address book. Peer death at height 0 is not a
+  catch-up, and neither is genesis below the network's `--min-chain-work`
+  floor (Testnet4). When catch-up returns incomplete at genesis, a
+  `--connect` node still enters tip-follow and redials its pinned peers
+  there. With tip indexes off and no run deadline, catch-up does not return
+  when its peers die: IBD keeps redialing, as Bitcoin Core does.
+
+
+- **IBD keeps asking a peer at the chain tip for blocks once the header
+  queue reaches that tip.** A chain probe asked for headers after the path top,
+  and a peer whose chain ended there answered empty, which also is what a
+  peer without that block may send. Such a peer was then asked from the
+  confirmed tip, which shows at most 2,000 heights, and it was probed
+  again at most every 10 s, so on a fast chain it sat idle between
+  probes. The probe now asks after the path block below the top. The
+  reply starts with the top, so one probe shows the whole path. A peer
+  whose chain ended and that then announces a later path block, or a
+  block this node has not seen, is probed again.
+
+
+- **A short header batch that lifts a stored side branch to the minimum chain
+  work is no longer dropped during initial sync.** The check used the work of
+  the current header tip when the batch's parent was off the download path. It
+  now uses the parent's own work.
+
+
+- **Closed inbound connections during magic-prefixed v2 handshakes release their slot promptly.** When an inbound peer sends the network magic followed by non-v1 bytes and then closes or half-closes the socket, the node no longer waits out the 60 s handshake timeout before freeing the inbound slot (#2969).
+
+
+- **Inbound peers on native Tor or `=onion` listeners report as `onion`.**
+  They count as `onion` in `getpeerinfo` and `rbitcoin_peers{network}`,
+  including before VERSION. `addr` and `addrbind` identify the TCP source
+  and listening endpoint.
+
+
+- **An unfinished catch-up exits non-zero.** When catch-up ended without
+  completing and no stop was requested, the node logged "restart to resume
+  IBD" but then exited 0, so a supervisor with `Restart=on-failure` left it
+  down. It now exits with an error, as Core does on a fatal error, and the
+  supervisor restarts it. A run capped by `--max-run-secs` still exits 0
+  (#2362).
+
+
+- **Block-hash height lookups stay accurate across same-height tip replacements.** A lookup reading headers while the tip was replaced at the same height could keep naming the disconnected block, and miss its replacement, until the next restart.
+- **Compact block filter and silent-payment index builders follow same-height tip replacements.** They no longer stop short of a block that replaced the tip at the same height.
+- **Scripthash rows for disconnected blocks are dropped.** Rows of a block that left the chain while its index job was running no longer stay in memory and in that script's pending list.
+- **`getblockfilter` and `cfilters` rebuild damaged or stale filters on nodes that prune witnesses.** `getblockfilter` rebuilds the filter of a damaged row or a stale block on a node that prunes witnesses, and `cfilters` rebuilds that of a damaged row; in both, a reorg during the repair is no longer reported as a corrupt index.
+
+
+- **A reorg during a block index build no longer stops the node.** When a block was disconnected while `rbtc-idx-wb` was planning or reading the heights it was about to index (`--block-filter-index`, `--sp-tweaks`), the missing height was reported as store corruption and the node shut down. The builder now starts again from the index watermarks. The same error on an unchanged chain still stops the node.
+
+
+- **A chain disconnect during a side-index build no longer panics or logs a wrapped height count.** The side-index builder now clears the build in progress on disconnect and computes the completed height count with saturating arithmetic (#3098).
+
+
+- **`invalidateblock` no longer deadlocks with a block that connects at the same time.** It also marks that block when it is above the invalid one (#2887).
+- **The heavier branch wins by total work.** When two waiting branches are both heavier than the chain, the one with the most total work connects, not the one with the most work since its fork (#2887).
+- **Fee estimates forget disconnected blocks.** They now forget blocks disconnected by a reorg or `invalidateblock` (#2887).
+- **Electrum unconfirmed balances account for a just-confirmed spend.** The unconfirmed balance takes off the spend of an output that has just confirmed while the mempool still holds its transaction (#2887).
+- **`submitpackage` reports `other-wtxid` for a witness change.** It reports `other-wtxid` when the same transaction enters the mempool with another witness while the package is being checked (#2887).
+- **Relative time locks are refused when the coin's median time cannot be read.** Such a transaction is refused instead of treating the lock as over (#2887).
+
+
+- **Rejected blocks no longer trigger repeated walks of the stored chain.**
+  After catch-up, each block that failed validation could make the node walk
+  the stored headers back to the catch-up anchor once for every block already
+  marked invalid.
+
+
+- **Address history no longer leaves out a transaction during a reorg.**
+  Esplora `/address/:a/txs`, `/scripthash/:h/txs`, their `/txs/mempool` pages
+  and the multi-address `txs` routes, Electrum `get_mempool`, and RPC
+  `getrawtransaction` and `gettxspendingprevout` could answer while a
+  disconnected transaction was in neither the chain nor the mempool. They now
+  wait for the pool like the coin reads do, and answer 503 or
+  `chain view moved` if it stays held. Outspends, transaction and coin reads
+  that a new block interrupts are read again instead of failing (#3016).
+
+
+- **A malformed JSON-RPC 2.0 request without an `id` gets an error reply.**
+  A request that says `"jsonrpc": "2.0"` but has no `id` and a missing or
+  non-string `method`, or `params` that are not an array or object, was
+  treated as a notification and got HTTP 204 with no body. It now gets
+  HTTP 200 with the JSON-RPC error and `"id": null`, alone or inside a
+  batch, as in Bitcoin Core (bitcoin/bitcoin#36758). Only a valid request
+  without an `id` is a notification.
+
+
+- **A peer that answers with many large transactions is no longer
+  disconnected.** Only 255 could wait behind a block. They now share the
+  1,024-message limit with small ones. The byte limits are unchanged.
+
+
+- **A bad or taken Electrum, Esplora, or SV2 TCP address stops the start.** These
+  ports were bound only after catch-up, so a node could sync for hours and
+  then exit with `Address already in use`. They are now bound before catch-up,
+  and refuse clients until their server starts. No outbound connection is given
+  the port in the meantime. Two of these servers on one address are refused
+  too. An Esplora unix socket is still bound after catch-up. A `--max-run-secs`
+  run with a taken SV2 port now exits with an error (#3162).
+
+
+- **The node's main locks now have one checked order.** Three deadlocks came from two threads taking them in opposite orders, or from one thread taking a lock twice (#2784, #2911, #2941). A reorg can no longer be written without the connect lock, and a thread that takes a main lock out of order stops with a `lock order` panic that names both locks instead of hanging the node when it loses a race (#3017).
+- **Two more waits of that kind are gone.** `generateblock` with `submit=false` on a store without genesis, and a reorg whose mempool write failed after it displaced a transaction, could each hang the node.
+
+
+- **Rate limiting for repeated peer/client log lines is now process-wide** instead of per-thread, and now covers P2P inbound rejections and malformed/unknown SV2 session frames.
+- **Logger output escapes C1 control characters (`U+0080..=U+009F`)** in addition to ASCII C0/DEL.
+- **Removed remaining direct stderr prints in `rbitcoin-store` and `rbitcoin-query`.** A future-tip startup error is printed once on stderr, at any `--log-level`, instead of twice, the `--tor-control-password` warning is deferred until after logger initialization, and mempool dump/import failures and unpunished-peer notices are now `WARN`.
+
+
+- **A lookup wave no longer undoes a disconnect rewind of the started height.** The lookup mark was raised with a separate load and store, so a disconnect between them was overwritten, and a wave selected before the disconnect raised the mark again after it. The mark now carries the re-arm generation of its last rewind and advances in one step, and a wave selected before that rewind leaves it, so the node no longer keeps loc packs for heights above the disconnect.
+
+
+- **A node in an LXC container counts RAM used outside the container.** With no
+  memory limit set, `MemAvailable` there is the machine's RAM less what the
+  container uses. The scripthash index and `tx.head` builds started workers for
+  RAM that other programs held, and the node could be killed for it. They now
+  also work out the figure for the whole machine, from `/proc/vmstat` and
+  `/proc/zoneinfo` (#3044).
+
+
+- **`getmempoolentry`, verbose `getrawmempool`, and verbose
+  `getmempoolancestors` / `getmempooldescendants` now report each entry's
+  `height`.** It is the tip height when the transaction entered the pool,
+  matching Bitcoin Core. It was always `0`. A transaction loaded from the
+  stored pool at startup takes the tip height at load, as in Core.
+
+
+- **A full mempool evicts a cluster's last chunk, as Core does.** The
+  worst-chunk index kept the chunk with the lowest whole-vbyte feerate,
+  which picked an equal-feerate parent, or an earlier chunk whose rounded
+  rate was lower, and evicting it removed every chunk after it too. The
+  index now keeps each cluster's last chunk, so an equal-feerate chain
+  loses only its tail (#1923).
+- **A restored conflict and a replacement are spared by their own trim.**
+  The trim drops other chunks instead, including an earlier chunk of the
+  spared tx's own cluster, and removes the spared tx only when nothing
+  else is left and the pool is still over the cap, so the pool always ends
+  within `maxmempool`.
+
+
+- **A transaction that grows the mempool's slot table is saved.** A crash before the next shutdown could lose it and keep its children (#2887).
+- **The mempool minimum fee no longer drops at once when a pool that was full for hours gets room.** Time spent full does not count as decay (#2887).
+- **A block template ranks a chunk whose prioritised fees add up past 64 bits by its feerate.** It does not use the wrapped sum (#2887).
+
+
+- **A full mempool refuses its cheapest new transaction.** A transaction that was itself the lowest-feerate chunk stayed when the pool was over `--mempool-size-mb`. The pool grew past its limit and the fee floor did not rise. That transaction is now trimmed and answered `mempool full`, as Core does, and the floor rises above its feerate. After a reorg the disconnected block's transactions are all re-added before one trim, so a cheap parent is not dropped ahead of its paying child. They skip the fee floor on the way back in, as Core does.
+
+
+- **A package admit is all-or-nothing.** `accept_package` (Electrum
+  `broadcast_package`) refused conflicting or mutually evicting package members
+  only after admitting them, so a failed package could return an error while
+  one member stayed in the mempool and was announced. A package now rejects
+  two members that spend one outpoint as `conflict-in-package`, and no member
+  can replace or evict another member, including a TRUC sibling or a descendant
+  of a replaced parent. A failed package removes every member and restores only
+  the transactions the members replaced outside the package.
+
+
+- **`submitpackage` counts `prioritisetransaction` deltas** toward the package
+  feerate, as Core does.
+
+
+- **A store read error while the mempool scripthash index is rebuilt stops
+  startup.** At open, a pool input without a stored prevout scripthash is
+  read from the chain store. A failed read left that prevout out of the
+  index, and open went on, so the mempool views of that scripthash missed
+  the spend until the next restart. Open now fails with `mempool open:
+  scripthash index: ...`, as it does for any other mempool open error. A
+  prevout with no row in the store (an unknown txid, or a vout past the
+  outputs) is not an error.
+
+
+- **Saved mempool entries are rechecked asynchronously after startup under the
+  current rules.** Script and consensus transaction evidence is process-local
+  and no longer trusted from the sidecar: rows loaded from disk (including
+  those 0.10 saved and rows admitted under other software or
+  soft-fork rules) stay out of templates and never skip block-connect script
+  checks until the background recheck verifies them. Invalid entries leave with
+  their descendants and sigop costs are recomputed; passing entries are marked
+  checked. `getmempoolinfo.loaded` stays `false` until the recheck finishes.
+
+
+- **Esplora `mempool_stats` counts spends inside the mempool, as electrs
+  does.** A mempool output that another mempool transaction spends was left
+  out of `funded_txo_count` and `funded_txo_sum`, and an input spending a
+  mempool output was left out of `spent_txo_count` and `spent_txo_sum`. For
+  an unconfirmed parent, child and grandchild paying one address, `/address`
+  and `/scripthash` reported funded 1 and spent 0 where Blockstream and
+  mempool electrs report funded 3 and spent 2. `tx_count`, the Electrum
+  unconfirmed balance and `/utxo` are unchanged.
+
+
+- **Native Tor inbound uses a dedicated listener.** With `--listen-onion`, rbitcoin opens a marked loopback listener if no explicit `=onion` bind is configured. With automatic P2P listening, startup fails if the network's default P2P port plus one is busy. If a configured TCP service overlaps the Tor bind, the startup error names both listeners. Set an ordinary `--listen ADDR:PORT` to keep ordinary P2P and let the OS choose a free Tor port. The onion service's public P2P port stays the same. The automatic Tor listener receives no permission grants. Ordinary inbound loopback keeps source-IP grants unless an external onion is configured without an explicit `=onion` bind.
+  Before upgrading, move separately managed Tor forwards off ordinary loopback
+  onto an explicit `=onion` listener so forwarded peers skip local source-IP grants.
+
+
+- **`getnettotals` and the `rbitcoin_network_{receive,transmit}_bytes_total`
+  metrics no longer drop when a peer disconnects.** They summed only the
+  connected peers, and Prometheus `increase()` read each drop as a counter
+  reset. That produced false hourly spikes larger than the host's real
+  traffic. The totals now count every P2P byte since start, as Core's do,
+  including IBD over IP and onion, feelers and private broadcast. Existing
+  Prometheus history keeps its false spikes.
+
+
+- **Disconnecting an outbound peer that is not in the address book no longer leaves an orphan `last_seen` timestamp.** Evicted, `--connect`, and proxy-name targets no longer seed stale times onto later re-adds instead of the five-day first-serve backdate.
+
+
+- **A peer that connects while `setmocktime` moves the clock back is not dropped as a handshake timeout.** The heartbeat reads the clock after it lists the peers.
+
+
+- **An IPv4 peer is one host on every listener.** A dual-stack `[::]` listener
+  reports it as `::ffff:a.b.c.d`, which escaped a refusal recorded for the
+  plain address, and the other way round (#2898).
+- **`--asmap` also groups inbound peers for eviction**, as in Core. They were
+  grouped by address prefix (#2898).
+- **A banned peer with the `noban` permission can connect to us**, as in Core.
+  `setban` still ends the session it has (#2792).
+- **A slow disk no longer stalls connections during `setban`.** The ban file is
+  written outside the lock each dial and accept takes (#2792).
+- **`listbanned` no longer returns `ban_reason`**, which Core removed (#2792).
+- **A mistyped `.onion` or `.i2p` name is refused** instead of being sent to the
+  system's DNS resolver (#2898).
+- **A feeler connection no longer tells the peer our listen address** (#2898).
+- **A `headers` message is stored whole when another connection stores headers at
+  the same time**, or when it names a header twice (#2898).
+- **One dead I2P peer no longer holds up every isolated broadcast.** Later
+  transactions go out beside a send that takes longer than a minute (#2792).
+
+
+- **The NixOS module keeps backslashes and newlines in option values.** systemd
+  reads escapes inside quotes, so `\n` in `alertNotify` reached the node as a
+  newline (#2831).
+- **`inhibitSuspend` in the NixOS module lets the service user block suspend.**
+  logind asks polkit, whose default wants an administrator for a caller without a
+  login session. The module adds a rule for that user (#2831).
+- **A release SBOM names the version it was built from** instead of 0.1.0 (#2831).
+
+
+- **Passing `--net-permission-bind` before `--listen` (or in the conf file with a CLI `--listen`) no longer drops its P2P listener.** Earlier CLI and conf bind grants are re-attached after the first CLI `--listen` resets conf listeners, while an explicit `--listen=0` or `--no-listen` still drops them and `--no-listen=0` does not reset listeners. Non-`v1` grants left without a listener now fail config validation just like `v1` grants.
+- **`--startup-notify` no longer blocks `/readyz` or RPC `stop`.** The node now enters the following phase before launching the command in the background, matching Bitcoin Core.
+- **`/readyz` now returns 503 (`scripthash index degraded`) when `--sh-index` is degraded.** Previously it checked only block lag, so probes stayed 200 while address queries answered 503.
+- **`--min-relay-tx-fee` and `--block-min-tx-fee` reject junk past eight decimals, non-digits, overflow, and values above 21,000,000 BTC.** Previously, the parser truncated everything past eight fractional characters unread and saturated on overflow.
+
+
+- **JSON-RPC `stop` now waits up to 2 s for in-flight RPC calls before shutting down the RPC listener.** Previously, the 50 ms stop watcher or a stop during catch-up could exit before the drain loop ran (#3095).
+
+
+- **`--rpc-work-queue` and `--max-run-secs` accept no value that panics the
+  node.** A queue past the limit is a start error, and a run cap past the
+  clock's range means no cap (#2890).
+- **`--trust-peer` with `--net-permission-bind` is refused as such.** The
+  node stopped with an error about `--listen=0` that named neither the cause
+  nor the fix (#2890).
+- **`--connect fc00::1` without a port needs `--cjdns-reachable`**, like the
+  form with a port. The NixOS module checks both forms (#2890).
+- **A second node on a locked datadir no longer overwrites the running node's
+  `run/health.addr`** (#2890).
+- **A `--max-run-secs` run that ends before catch-up is done no longer starts
+  the SV2 template provider or runs `--startup-notify`** (#2890).
+- **Tor control replies with a `4xx` code, or an error of several lines, are
+  read as one refusal** (#2890).
+
+
+- **Orphans are evicted by DoS score when the orphanage is full.** Global latency, count, and weight caps evict the oldest announcement from the highest DoS-score peer (Core `TxOrphanage` accounting), keeping honest peers' orphans across floods.
+
+
+- **Queued off-pool cleanup catches panics, so a poisoned lock cannot terminate the shared `rbtc-off-pool` thread.**
+- **A transaction that comes back does not inherit the isolated broadcast turn of an earlier admit.** A second local commit starts a fresh turn; any relay commit (with or without an announcer peer) drops the local-origin entry; a returned transaction marks any open turn that has not been taken as ending, so ending the local origin never drops a fresh replacement turn; and the isolated broadcast loop checks between peers that its taken turn is still open.
+- **Unbroadcast persistence no longer runs under the `unbroadcast` or mempool locks, and replacing a witness clears its stale relay rows.** Removing a transaction from the index now reports whether the sidecar file needs rewriting; that rewrite is serialized separately and never taken under the mempool lock. Inserting relay maps clears the prior witness's relay sequence, acceptance generation, and, after releasing the relay index, inventory-size entries.
+
+
+- **A transaction no longer stays out of the mempool when its parent entered
+  just before it was parked as an orphan.** Nothing looked for it again until
+  it expired (#1346).
+
+
+- **Tor and I2P get independent outbound opportunities.** Automatic selection tracks IPv4, IPv6, onion, I2P and CJDNS separately. With a full healthy normal table, steady tip-follow can try one paced temporary extra full-relay connection to a missing network. Existing peers stay until the extra handshake succeeds and a safe redundant peer can be removed. The normal default remains 16; targets below 16 skip temporary extras. This is best-effort connectivity, with IBD scheduling unchanged.
+
+
+- **An Electrum `blockchain.outpoint.subscribe` that returns an error no longer
+  subscribes.** The outpoint was added before its status was read, so a failed
+  read left a subscription that sent notifications and held a slot under the
+  cap. One the client already holds stays (#2878).
+
+
+- **Electrum `listunspent` and Esplora `/utxo` no longer show a confirmed
+  output as unspent after it has been spent on-chain.** When the mempool is
+  not stripped on connect (`--blocks-only` or during IBD), a pooled
+  transaction already covered by the scripthash view could reappear at height
+  0 once its output was spent on-chain. Covered entries are now skipped when
+  overlaying mempool UTXOs, and mempool stats count a transaction only when
+  its body is still present (#3099).
+
+
+- **A package parent that pays for itself no longer carries a 0-fee child.**
+  The package feerate counted every member, so a parent's fee lifted the child
+  over the min relay fee in Electrum `broadcast_package`, and in
+  `submitpackage` for a chain of three or more. A fee now pays only for its own
+  transaction and that transaction's ancestors. The package is refused with
+  `min relay fee not met` (#2494).
+
+
+- **Package members share one accept time.** Every member a package or a
+  1p1c pair commits takes the time read when the admit began, as Core's
+  `ProcessNewPackage` reads `GetTime()` once for the whole package. A clock
+  that ticked between two member commits gave them different entry times
+  (`getmempoolentry.time`) and split their 30-second INV age by a second.
+
+
+- **An inbound v2 peer whose key starts with the network magic is held open, as
+  in Core.** We closed our sending side as soon as we had answered it, so a peer
+  that hangs up on that lost its connection at once. It now stays until it
+  closes, sends too much, or the handshake times out.
+
+
+- **`getpeerinfo` and Prometheus use Core-style network labels.** This covers
+  non-public IPs, SOCKS names, IPv6 addresses with linked IPv4, and CJDNS.
+
+
+- **A full peer book keeps what the node learned when it shuts down.** The final
+  save merged the live book into an older copy, which put evicted addresses back
+  and dropped the new ones (#2829).
+- **A late reply to a header probe clears the timeout counted for it.** During
+  initial sync a slow but honest peer could be disconnected after two late
+  replies (#2829).
+
+
+- **Dial results reach the address book, and address relay cannot be steered.** Outside catch-up, neither an outbound session nor a feeler recorded whether it connected, so an address that worked was evicted from a full book like an untried one. Both now record it, and a proven address outlives every untried one. Gossiped addresses were relayed to peers picked by an unkeyed hash of the message, so a sender could choose who heard an address, or send it to everyone by changing its time. The choice is now secret and fixed for a day, and a peer is not sent an address it already has. An inbound peer hears addresses only after it has sent some or asked for them. `addnode` and `--connect` peers are dialed even after they misbehaved, as in Core; a ban still refuses them.
+
+
+- **Dropped peers no longer hold up initial sync.** A slot removed after a stall, a slow-peer kick, or an aborted task now also releases its header requests and address budget.
+- **A refused header rewind clears stale state.** A header rewind whose new path is refused after the old blocks were disconnected now clears the state above the fork point.
+- **Competing testnet header checks use the right difficulty and clock.** Header checks on a competing testnet chain read that chain's own difficulty, not the stored chain's, and use the node clock.
+- **A slow `--connect` peer is not disconnected for its download rate.**
+- **A block no connected peer has no longer holds up later requests.** A retired request is not sent again to a peer that cannot serve it.
+
+
+- **A node whose peers are all down can extend its own chain.** While the
+  startup catch-up dialed for a first peer, `submitblock` answered `-28`
+  and blocks from inbound peers were not requested. On a private chain, a
+  block producer restarted on a tip over a day old while its `--connect`
+  peer was gone could not mine again (#2788). Tip connects now run until
+  catch-up has a peer. Once the tip is above genesis, recent, and at
+  `--min-chain-work`, and no heavier header chain is stored, the node
+  leaves catch-up and enters tip follow without one.
+
+
+- **A peer disconnected during handshake stays disconnected.** It could come back as a new session with the same id (#2887).
+- **CJDNS peers are found by `addnode remove`, address disconnect, and changed `--connect` hostname.** A CJDNS feeler no longer goes through `--proxy` (#2887).
+- **A feeler gives up after the same connect timeout as other dials** (#2887).
+- **An inbound connection waiting for an evicted peer's slot no longer holds up the ones behind it** (#2887).
+
+
+- **Peer sessions exit cleanly when the write half closes mid-handler.**
+  `peer_session_with` already treated `writer_done` and read-side socket IO
+  errors as clean peer disconnects, but a session handler queueing a reply
+  after the writer exited propagated `Protocol("peer write half closed")`.
+  The session now treats its own closed writer channel as a clean exit.
+
+
+- **`prioritisetransaction` deltas survive a restart.** As in Core, this also applies to transactions the node has not seen yet (#2877).
+
+
+- **A SOCKS proxy that accepts and never answers no longer stops isolated
+  broadcast.** The dial had no time limit, so no later local transaction was
+  sent until a restart (#2829).
+- **Isolated broadcast no longer picks a banned or discouraged address** (#2829).
+- **`--proxy-randomize=0` works with a SOCKS proxy that has no login**, such as
+  `ssh -D`. The node offers no username, as Core does. Isolated broadcast still
+  needs a proxy that accepts one (#2829).
+- **An `out` grant of `--net-permission` reaches only outbound peers you named**
+  with `--connect` or `addnode`, as in Core. It also reached peers the address
+  book chose (#2829).
+- **The inbound handshake timeout logs the phase that timed out** (#2829).
+
+
+- **`getblockchaininfo` `pruneheight` is the last pruned height plus one, as
+  in Core.** Under `--prune-seqsigwit` it reported the last pruned height,
+  so `getblock` at `pruneheight` failed with `Block not available (pruned
+  data)`. Every block from `pruneheight` up is now available. Older pinned
+  blocks can be available too (#3159).
+
+
+- **An invalid full block disconnects its sender.** A peer that sends an invalid block as a full `block` message is disconnected, as in Bitcoin Core. It used to keep its session. A peer that sent the block as a compact block is still kept (BIP 152). (#2967)
+- **`getdata` for a block still being validated waits for the result.** The node used to send the full block at once, so its peers could receive an invalid block from it and disconnect it. A stale block is sent only if it was on the best chain since the last start. (#2967)
+
+
+- **RBF conflict evaluation uses `prioritisetransaction` modified fees.** Prepare, dry-run evaluation, and commit each evaluate both the incoming transaction and conflict sums against one priority snapshot for BIP 125 RBF, Libre RBFR, and TRUC sibling eviction. Modified fees are clamped to `0..=u64::MAX`, and caller-supplied fixed deltas such as `0` on reorg re-admission are preserved (#2496).
+
+
+- **`reconsiderblock` leaves other rejected branches rejected.** It also
+  cleared the mark on a branch that only shared a parent with the named
+  block, and the node could switch to it. It now clears the block, its
+  ancestors and its descendants, as Core does. An unknown hash answers `-5`
+  instead of `-1` (#2825, #2828).
+- **`invalidateblock` of genesis changes nothing.** It marked every block
+  invalid and disconnected the chain. It now answers null and leaves the
+  chain alone, as Core does (#2825).
+
+
+- **A reorg syncs the address index less often.** Taking a block back synced the
+  index separately for every address with a long history in that block, while
+  address reads waited. Addresses that only lose rows of their newest page now
+  share one sync per index file. One that loses a whole page, or needs another,
+  is still synced on its own.
+
+
+- **A reorg with a full mempool slot table keeps a returned parent for its
+  child.** Each returned transaction used to take the slot of the cheapest one
+  in the pool, which could be the parent that came back just before it. The
+  pool now drops what pays least once, after all of them are back. It holds up
+  to 983,040 transactions; the rest of the table is left for a reorg or a
+  package (#2626).
+- **At that limit, a cheap transaction no longer takes the slot of one that
+  pays more.** A package that fails a check of one of its members no longer
+  costs another transaction its place either. One that is too cheap for the
+  full pool still can, as before, and so can one that finds no slot free at
+  all (#2626).
+
+
+- **Bare `--rpc-listen` overrides `rpc_listen` in the conf file.** It means
+  loopback, but RPC stayed on the conf file's address, which can be wider
+  (#2833).
+- **A reorg that puts a block's transaction back in place of a conflicting one
+  drops the replaced transaction's index rows.** They stayed until a restart and
+  kept the unbroadcast count too high (#2833).
+
+
+- **A replacement may add an unconfirmed coin, as in Core.** It was refused with `adds unconfirmed input`, which kept Core Lightning from bumping an anchor with its own change (#2872).
+- **Replacement fee rules now match Core.** A replacement must pay more than what it evicts and improve the mempool's feerate diagram, or else beat each conflict by 1.25 times, not their sum. The replacement's feerate counts its unconfirmed ancestors, and a conflict's counts the child that pays for it (#2872, #2897).
+- **Dust checks for unconfirmed parents run later.** The outputs of a transaction's unconfirmed parents are scanned for dust only once the transaction fits the cluster limits (#2897).
+
+
+- **REST `/rest/headers/` now accepts Core's `<hash>.<ext>[?count=<N>]` form
+  (defaulting `count` to `5`) alongside deprecated `<count>/<hash>.<ext>`, and
+  returns HTTP 200 with an empty reply for valid unknown or inactive block
+  hashes** instead of HTTP 400 `Invalid hash` (#3053).
+
+
+- **Catch-up ends after a reorg to a heavier chain with a lower tip.** When
+  the node moved to a chain with more work but fewer blocks while it still
+  held downloaded blocks of the old one, it kept waiting for the old chain's
+  height. It followed new blocks, but Electrum, Esplora, and transaction
+  relay did not start, and `submitblock` answered `RPC_IN_WARMUP` (-28),
+  until the new chain passed that height. The rewind now lowers the ready
+  mark to the fork.
+
+
+- **`waitforblock` accepts a hash in either hex case and refuses one that is not a
+  hash.** Both used to wait out the timeout (#2828).
+- **A timeout of 0 in `waitforblock`, `waitforblockheight` and `waitfornewblock`
+  waits.** Core waits without end; the node waits its cap of 120 seconds. It
+  returned at once (#2828).
+- **`/rest/block/HASH.json` includes each input's `prevout`,** as Core does (#2828).
+- **`getnodeaddresses` returns a random sample.** It returned the first rows of the
+  book each time. `services` is now 0, because the book does not store it. It
+  used to be this node's own services (#2828).
+- **`testmempoolaccept` names the input that failed** in `reject-details`. It always
+  said input 0 (#2828).
+- **`getblockstats` fee rate percentiles no longer round a weight threshold down**
+  (#2828).
+- **`rbitcoin-cli` prints the RPC error of a reply with an HTTP error status**
+  instead of the raw JSON (#2828).
+
+
+- **`getnetworkhashps`, `getdeploymentinfo`, and `getblocktemplate` refuse
+  the arguments Core v32.1 refuses.** `getnetworkhashps` with `nblocks` 0 or
+  below -1 is `-8` `Invalid nblocks. Must be a positive number or -1.`, and
+  a `height` below -1 or past the tip is `-8` `Block does not exist at
+  specified height`. Before, 0 meant the blocks since the last difficulty
+  change, which is `-1` in Core, and a height past the tip meant the tip. A
+  number that is not an `int` is `-1` `JSON integer out of range`; before, an
+  integer past 32 bits was answered as if it fit. Another JSON type is `-3`
+  `Wrong type passed`, as is a `getdeploymentinfo` `blockhash` that is not a
+  string or a `getblocktemplate` `template_request` that is not an object;
+  before, those two were ignored. `getblocktemplate` now checks its argument
+  before it refuses a `--blocks-only` or downloading pool. Counting back to the
+  last difficulty change no longer panics on a signet whose block time is
+  longer than two weeks.
+
+
+- **`getnetworkinfo.localrelay` is `false` only under `--blocks-only`.** Before, it reported whether the internal initial-sync relay gate was enabled, so it stayed `false` during initial block download and caused clients such as Core Lightning to exit. It now matches Bitcoin Core. The initial-sync relay gate stays internal, and `getmempoolinfo.relay_enabled` continues to report live relay readiness.
+
+
+- **A parameter given both in `args` and by name is refused.** A mixed call
+  such as `getblockhash {"args": [0], "height": 0}` used the named value and
+  ignored the positional one. Every method now answers Core's `-8`
+  `Parameter height specified twice both as positional and named argument`,
+  as only `echo` did before.
+
+
+- **`getrawtransaction` with a `blockhash` answers from one chain view.** A
+  reorg during the call could count `confirmations` against the new branch
+  while the reply still said the block was active. The block is checked again
+  after the other reads, together with the tip (#3130).
+
+
+- **`gettxout` and REST `getutxos` with `checkmempool` no longer list unspendable mempool outputs as coins.** This covers `OP_RETURN` outputs and scripts over 10,000 bytes. Core does not list them either.
+- **An SV2 session retries template building after a fee-check failure.** If its template could not be built during a fee check, it no longer ignores new `CoinbaseOutputConstraints` until the next block. It tries again on the template interval.
+- **SV2 `RequestTransactionData` for template 0 answers `template-id-not-found`.** Template 0 is never sent, so the answer is no longer `stale-template-id`.
+- **Large JSON-RPC requests, replies, and raw transactions are parsed, encoded, and decoded without running that work on the network threads.**
+
+
+- **Transaction `version` prints unsigned, as in Core.** RPC `tx_to_json`,
+  the Electrum verbose transaction reply, and Esplora transaction JSON
+  printed a transaction version with the high bit set as a negative number
+  (for example `0xffffffff` as `-1`); they now print it as a `u32`
+  (`4294967295`).
+
+
+- **Native incoming P2P I2P.** Accept SAM streams without a Bitcoin TCP callback listener, including with `listen=0`. Use logical I2P endpoints for ordinary and catch-up peers, and announce the persistent destination only while incoming acceptance is ready. Make I2P catch-up peers visible to ordinary peer RPC with working ping and disconnect controls and correct connection counts. Preserve the existing key and wallet forwarding.
+- **Outgoing I2P identity ownership.** Give each outgoing-only connection its own transient SAM session for the connection lifetime. Release it on failure or cancellation, and leave ordinary RPC available while SAM is unavailable. Incoming-enabled ordinary outgoing peers keep using the persistent destination.
+- **Core-aligned P2P I2P compatibility.** Negotiate SAM 3.1 only and reject nonzero I2P peer ports before contacting the router, matching Bitcoin Core. Wallet forwarding retains SAM 3.1–3.3 negotiation.
+- **SAM reply and keepalive handling.** Validate reply types, result fields and the negotiated version for each session type. Preserve keepalive payloads during setup and session use, and limit raw message size. Report result codes without exposing router-supplied destination keys or messages.
+
+
+- **A restart no longer reads the whole history of a busy script to replay a
+  few blocks into the scripthash index.** An interrupted index backfill also
+  continues from the last finished chunk (#2791).
+
+
+- **A scripthash scan refuses a create without a `create.loc` row.** The scan
+  that fills the scripthash index ended early and reported success when a create
+  in its range had no location row, and the range was then recorded as indexed.
+  It is now a `Corrupt` error.
+
+
+- **Script numbers encode the whole 64-bit range.** Encoding the lowest 64-bit
+  value panicked. It now returns the nine bytes Bitcoin Core's
+  `CScriptNum::serialize` returns. No script reaches that value: arithmetic
+  operands are at most four bytes.
+- **Script number decoding has two widths.** Decoding an arithmetic operand
+  reads at most four bytes, and decoding a CLTV or CSV operand reads at most
+  five. The free width argument is gone: with a width above eight, an operand
+  of nine bytes or more panicked.
+
+
+- **A `--seed-node` answer feeds catch-up.** With an empty address book the
+  seed nodes are dialed as addr-fetch before catch-up picks its peers, as
+  Core dials `-seednode` at startup, and catch-up waits up to 180 s for the
+  first row a seed node gives. A one-row answer counts, since a seed of a
+  small network has nothing more to give. Before, the seeds were dialed only
+  after an empty catch-up ended at the stored tip, so a fresh node on a
+  custom signet with only `seed_node=` served at height 0. With `--proxy`,
+  the proxy seed wait also asks the seed nodes, so there is one wait, not
+  two. A seed still connecting is not dialed again by the retry. A run that
+  gives up without peers (`--max-run-secs`, tip indexes) dials the seeds and
+  does not wait. The custom-signet "no peers" warning is not logged when a
+  seed node is set (#2491).
+
+
+- **`--seed-node` and `seed_node=` hostnames are resolved.** A name is looked
+  up, and a name with no port uses the chain's default P2P port. Under
+  `--proxy` the name is handed to the proxy and is not looked up on this
+  host. An IP, onion, I2P, or CJDNS address is unchanged.
+
+
+- **A block connect no longer refuses coin reads while the block is checked.** Esplora (`/utxo`, script stats, outspends, unconfirmed tx lookups, the `/internal` batches), Electrum `get_balance` and `listunspent`, and `gettxout` waited for, and past 5 s refused with `chain view moved`, every block connect from before script checks to after the pool strip. They now answer from the previous tip and its pool until the connect moves the tip, and wait only from that move to the end of the strip. A disconnect or reorg still holds them until the disconnected transactions are back in the pool. The time a block takes to validate no longer counts toward the wait (5 s for Esplora and Electrum; 10 minutes for `gettxout`); a read is still refused if the span from the tip move to the end of the strip outlasts it. Templates still wait for the whole connect.
+- **A `chain view moved` 503 says when to retry.** Esplora, and BlindBit on the same listener, send `Retry-After: 1` with it.
+
+
+- **A node stopped while it sealed a scripthash overflow file starts again.**
+  Such a file could be left without its `.idx` or `.fuse8`, and the store did
+  not open. With `scripthash.dirty` present, a missing index file now asks for
+  the rebuild like a torn one.
+
+
+- **A scripthash list stays readable after an overflow page lands right
+  after its extent.** An append grew the extent past a linked tail when the
+  page after the extent was free (a disconnect emptied the list there) or
+  was the next bump, and every whole read of that list then failed with
+  "scripthash extent prefix next links broken". The append now glues a
+  page to the extent only after the extent's last page, and a list already
+  written that way reads whole by its page links.
+
+
+- **The scripthash index build holds postings in fixed-size buffers.** Each
+  worker kept them in hash maps that used more memory than they were counted
+  for, and a 16 GiB host ran out while collecting them. A worker's buffers now
+  take at most 1 GiB of the 1.5 GiB it is counted for (#3044).
+
+
+- **Turning `--sh-index` back on after a crash no longer leaves payments out of
+  address history.** An index from an older version could name creates that a
+  crash cut. A run with the index off then reused those numbers, and nothing
+  noticed when it was on again. The start with the index off now drops such an
+  index, and it is rebuilt when turned on (#2039).
+
+
+- **Scripthash restart recovery no longer drops reconnected archived blocks after an A → B → A reorg.** On disconnect, the index watermarks are clamped to the last connected block and the lowest unlinked block once the tip shrink is durable. If reading a watermark fails, the index is degraded. The same clamp is applied at open for stale watermarks, and the head is checked against the transaction count. Recovery finds the lowest confirmed height above the floor, and published watermarks are capped below queued lower-FK blocks so out-of-order archived blocks are never skipped. Disconnecting while `--sh-index` is off with a durable head on disk writes `scripthash.degraded` before the tip shrink, so chain-only restarts leave scripthash files untouched and re-enabling `--sh-index` rebuilds from Class A. Tail backfill re-checks concurrent disconnects, missing lower create FKs are merged below a higher orphan tail, and finalization tracks the confirmed fence floor. Operators whose existing datadir already hid an archived block's outputs under an earlier binary still need a one-time `RBITCOIN_SH_FORCE_REBUILD=1` restart to restore those postings.
+
+
+- **A restart no longer leaves a spent coin marked unspent.** When a block was disconnected, lost its stored body, and was stored again under blocks that kept theirs, its transactions got new rows. If the node then stopped hard before the next spend checkpoint, the replay at start marked the coin at the old row. The coin read as unspent, and a block that spent it again was accepted. The replay now marks the row the chain holds. A store that already went through this is not repaired by the update alone: stop the node, delete the file `spend_durable` in the store directory, and start it once. The start then replays the spends of every block. This repairs the marks only: a store that already accepted a second spend of such a coin keeps that block and has to sync again from an empty data directory.
+
+
+- **`--rpc-socket` and a unix `--esplora-listen` replace only a stale
+  socket.** A start deleted whatever was at that path, an ordinary file or the
+  socket of a node that was still running. Both are now an error that leaves
+  the file in place. An empty `.lock` file beside the socket keeps two nodes
+  that start together from doing the same to each other.
+
+
+- **`--mock-time` at start now sets the peer and mempool clocks, as
+  `setmocktime` does.** It used to set only the chain clock. Peer sessions
+  and the mempool kept the wall clock until the first `setmocktime` call, so
+  `getpeerinfo` `conntime`, `getmempoolentry` `time`, ping and handshake
+  timers, and the daily self-announce ran on real time. A later
+  `setmocktime` then measured its jump from the wrong starting second.
+
+
+- **Batched store reads and growing in-memory tables no longer break Rust's
+  rules on aliased and uninitialized memory.** No wrong result was seen, but
+  the compiler was free to produce one (#2899).
+- **Requests refused during a scripthash index rebuild no longer take a lock
+  and wake the rebuild** (#2899).
+
+
+- **A crash while the store rolls, cuts, or grows a file no longer leaves it
+  refused or wrong at the next open.** This covers a new `spent.delta`
+  segment, a reorg across a block filter or silent payment segment, a
+  scripthash shard pack, and a rewrite of `header.head` (#2884).
+- **A reorg during a spend checkpoint does not fold disconnected spends into
+  `spent.body`,** and later checkpoints do not check every page because of it
+  (#2884).
+- **Addresses show their full history when new blocks fill the overflow index
+  during the first scripthash build.** The rows sealed meanwhile hid the
+  history the build added (#2884).
+- **An unreadable `spend_durable` marker or a segment file that cannot be
+  removed is an error.** Both were ignored (#2884).
+
+
+- **Growing a store table no longer hits spurious `ENOSPC` on OpenZFS.**
+  The store now reserves only the newly appended tail `[before, target)` instead
+  of the whole file length. On OpenZFS, mode-0 `fallocate` checks the requested
+  `len` directly against available space scaled by `zfs_fallocate_reserve_percent`,
+  so growing a file larger than free space (such as `seqsigwit.body`) failed with
+  `ENOSPC` even with hundreds of GiB free. It now calls
+  `fallocate(fd, 0, before, target - before)`.
+
+
+- **A damaged store file is refused as corrupt.** A bad record or log
+  length in `spent.delta/`, a `create.loc` overflow row that claims a huge
+  size, and a cut or mismatched scripthash head or spill file could panic the
+  node or make it allocate all memory (#2884).
+- **An IO session is not stopped when its last read completes just as a wait
+  for it times out.** The node reported `io_uring wait timeout` (#2884).
+- **A read or write that a signal interrupts is retried,** and
+  `gettxoutsetinfo` reads on after a read that returns less than it asked for
+  (#2884).
+- **Windows: a queued read at the end of a file returns 0 bytes,** as on the
+  other systems, not an error (#2884).
+
+
+- **A reorg can drop a block filter or tweak segment on every Windows
+  filesystem.** The segment's files were still open when they were removed,
+  which exFAT, FAT32 and some SMB volumes refuse. They are closed first, as
+  before 0.11 (#3122).
+
+
+- **`submitblock` sends `cmpctblock` to high-bandwidth peers before
+  connect.** A submitted block was first announced after script checks
+  and connect, from the tip announcement. Like a block received over P2P,
+  and like Core's `NewPoWValidBlock`, a submitted block that extends the
+  tip now goes to peers that sent `sendcmpct` announce=1 and have the
+  parent as soon as the block checks pass.
+
+
+- **`submitblock` finishes after its client disconnects.** The block was decoded, checked and connected inside the HTTP request, so a client that closed the connection or timed out before connect began lost the block without an error. The submit now runs to the end on its own task, as `sendrawtransaction` does.
+
+
+- **`submitpackage` checks `maxfeerate` at the same point as Core.** A
+  member's own checks, such as relay fee, TRUC, cluster, and replacement
+  rules, come first, so a member that fails one reports that error instead of
+  `max feerate exceeded`. Checks on the package as a whole come after. A
+  member over the limit also cannot enter later as a waiting orphan when its
+  parent is accepted (#2016).
+
+
+- **A block connect no longer deadlocks with a template request when an orphan is
+  parked.** Template sampling now waits asynchronously when a connect, disconnect
+  or reorg owns the stripped tip instead of blocking `rbtc-off-pool`. Orphans of
+  confirmed block transactions are claimed in one mempool write and promoted
+  after the template hold drops, removing one off-pool round trip per block
+  transaction.
+
+
+- **A block template no longer mixes two tips.** When a block connected while
+  `getblocktemplate` was being built, the reply named the old previous block
+  with transactions chosen for the new one. It is now built again on the new
+  tip (#2828). Esplora `/block-template` could also answer a request made
+  after a block with a template still being built for the tip before it
+  (#2792).
+- **A `--blocks-only` node keeps no stale template tip.** After a disconnect,
+  its mempool named that tip until the next one, however far the chain had
+  moved on (#2728).
+
+
+- **`test_activation_height=name@HEIGHT` refuses a height of 2147483647 or
+  more,** as Core's `-testactivationheight` does. A height of 4294967295
+  was taken as "never active" by `getdeploymentinfo`, which hid the row,
+  while blocks at that height would have enforced the rules.
+
+
+- **A testnet header batch that competes with the stored chain is checked
+  against its own headers' difficulty.** The minimum-difficulty walk back could
+  read a retarget from the stored chain at a height the batch itself covers,
+  and refuse the batch. A walk that reaches below the batch still reads the
+  stored chain there. The walk also reads each stored header once per batch,
+  where it read every ancestor again for every header.
+- **A stop no longer waits for idle index and confirm writers.** Each could add
+  up to 200 ms.
+- **`gettxoutsetinfo` no longer inverts one.** The MuHash digest divided by the
+  product of removed coins. The scan never removes a coin, so each call did
+  about 6,100 multiplications of 3072-bit numbers for nothing.
+
+
+- **Wrong-type or unknown `waitfor*` parameters and request envelopes
+  fail before arming the HTTP wait.** The HTTP server now validates the
+  JSON-RPC envelope and parses `waitforblock`, `waitforblockheight`, and
+  `waitfornewblock` with the same parser as dispatch before it waits. An
+  unknown named parameter on `waitfornewblock` previously slept the
+  default 30-second timeout before dispatch rejected it.
+
+
+- **A failed `tx.head` write no longer turns the next block invalid.** When a disk fault stopped a block's transactions from entering `tx.head` after the block was already the tip, the next block that spent one of them was marked invalid on disk, and the node left the best chain. The missing rows are now written before that block is checked, and while they cannot be written the block is retried, not rejected. One failed write while `tx.head` opened a new segment also no longer makes every later write fail until restart, and a segment whose sealing failed is sealed at the next roll instead of costing a full `tx.head` rebuild after a crash.
+
+
+- **A `tx.head` meta with a segment that starts at create 0 is rebuilt.** It
+  was opened, and lookups in that segment found nothing.
+
+
+- **Transaction getdata follows announcement order.** Due transaction
+  requests to one peer are sent in the order the peer announced them, as
+  Core `TxRequestTracker::GetRequestable` does, instead of hash order
+  within a second. A new announcement no longer overtakes an older row of
+  the same peer that is already due. A parent announced before its child
+  is asked first, so a burst of chained transactions does not arrive
+  children first and fill the orphanage.
+
+
+- **Unlinking from the tail of a large scripthash extent no longer rereads
+  the whole extent, and no longer fails above 100,000 pages.** Finding the
+  page before a linked tail page walked from the extent's first page, one
+  4 KiB read per page, for every dropped tail page, and gave up with
+  `Corrupt` past 100,000 pages. It now starts at the extent's last page,
+  falls back to the first page only when the stored page count is inflated,
+  and allows the same 1,000,000-page chain as reads (#2889).
+
+
+- **A network this host cannot reach no longer holds the last outbound slot.**
+  An IPv4-only node could stay one peer short while it dialed IPv6 rows
+  (#2787).
+- **`setban` during catch-up no longer slows the header search** when the
+  banned peer owed an answer (#2792).
+
+
+- **A block whose peer never sends it is asked of the other peers that
+  announced it.** After that peer left or timed out, the node stayed one block
+  behind until the next block was announced (#2350).
+- **A late `blocktxn` the node asked for no longer counts against the peer**
+  (#2833).
+- **The P2P, health, Electrum and Esplora listeners retry every `accept()`
+  error but a dead socket.** A network that went down for a moment could end a
+  listener until restart (#2833).
+
+
+- **Contended `inv` classification no longer stalls the node.** When the
+  transaction state used to classify an `inv` is busy — cached transaction
+  data, recent reject and reconsiderable lists, recent confirmed set,
+  local-origin tracking, or the mempool sync backlog — classification
+  resumes on the blocking pool instead of stalling the async worker or
+  falling back to fetching the transaction.
+
+
+### Security
+
+
+- **A new datadir is owner-only when `--api-log` is inside it.** The API log
+  was opened first and created the directory at the umask mode, usually `0755`.
+  The node then took it for an existing directory and left the mode alone. A
+  datadir already created this way keeps its mode: run `chmod 700` on it.
+
+
+- **One counted source address can no longer hold every Electrum or Esplora
+  connection slot.** Both listeners now cap concurrent connections per
+  source address (IPv4 `/32`, IPv6 `/64`) at 16 by default
+  (`--electrum-max-conn-per-source`, `--esplora-max-conn-per-source`; `0`
+  turns it off), beside the global cap. Loopback peers — and addresses listed
+  with repeatable `--wallet-trusted-proxy` — are exempt, so a local reverse
+  proxy keeps working and must enforce its own per-client limit. Tor
+  `ADD_ONION` and I2P forwards arrive as loopback and stay on that exempt
+  path, so a remote client there can still hold the global slots. Refusals
+  are logged at most once a second.
+
+
+- **Bound IBD `BlocksInv` fan-out and lock lookups.** IBD now deduplicates block hashes and caps them at 128 per `inv`. The `BlocksInv` peer event checks an in-memory height lookup instead of a disk-backed one while holding the shared coordinator lock.
+
+
+- **Reject non-contiguous `headers` batches and prove milestone script-skip entries from checkpoints.** Non-contiguous header batches are now dropped before classification or storage. Milestone-path entries are recorded only when they link backward from a walk checkpoint or the milestone anchor, so unproven or pre-anchor short refills cannot bypass script verification during IBD or after restart/reseed.
+
+
+- **A copy of a segwit transaction with its witness removed no longer blocks the real one.** The mempool told such a copy from an invalid transaction by the text of the script error, and missed P2WPKH and P2SH-P2WPKH. Any peer could send the copy and have the real transaction's txid recorded as invalid, and its children were then dropped until restart. The copy is now recognized from the outputs it spends, as Bitcoin Core does, and its id enters no reject cache.
+- **Mempool expiry removes a child that is admitted while it runs.** Expiry listed the descendants and removed them in two separate steps. A child admitted in between stayed in the pool with its parent gone.
+
+
+- **Evicting a forwarded-ingress peer no longer pauses loopback slots, and `noban` is exempt from inbound discouragement.** Peers arriving via `forwarded_ingress` (explicit `onion_bind` and forwarded IPv4 / IPv4-mapped loopback) no longer trigger a loopback slot pause when evicted, so evicted Tor peers cannot pause a `v1@127.0.0.1` wallet bind. IPv4-mapped loopback addresses are canonicalized. Hub-wide or matched `NOBAN` grants are exempt from inbound discouragement, preserving `apply_whitelist == false` on forwarded Tor listeners; manual bans are still checked separately.
+
+
+- **A restart no longer ends a private broadcast.** With `--proxy` or
+  `--onion`, a local transaction is kept from standing peers until a peer sends
+  it back. The node kept that list only in memory, so after a restart it
+  announced the transaction to every standing peer 10 to 15 minutes later. The
+  list is now saved in the mempool directory. A transaction submitted under an
+  older version is not in it, so its first restart into this version still
+  announces it.
+
+
+- **`blockchain.tweaks.subscribe` bounds wave `txout.body` read spans.** With `--sp-tweaks`, wave reads are now partitioned into bounded spans (≤4 MiB, splitting on gaps >64 KiB) instead of one span across the entire wave, keeping sparse reads small and allowing waves whose eligible transactions span more than 64 MiB.
+
+
+- **Linux release binaries no longer build on a cached Nix store.** The musl
+  job in `release.yml` restored `/nix/store` paths from the GitHub Actions
+  cache, which any code running in a `master` workflow could write. It now
+  builds from the pinned inputs, as the Windows and Darwin jobs do. #2875.
+
+
+- **REST requests now reserve reply space before building and keep their concurrency slot until the reply is served.** Previously, a client disconnect during response building released the concurrency slot, and full replies were built before reserving space in the REST reply-byte budget. Handlers now hold the concurrency slot through the blocking build, even on client disconnect, and through the final budget adjustment. They reserve a size estimate from the route and cheap store/mempool metadata before building. They do not hold reply bytes while waiting for a store-read permit, and they do not lock the full 64 MiB budget for small, missing, or header-only items. They re-reserve before encoding when `mempool/contents.json`, `getutxos.json`, or `block/<hash>.json` (including verbose prevout script expansion) exceeds the initial estimate, shrink the buffer without running that work on the async worker, and adjust the reservation to the exact reply length before serving.
+- **Verbose mempool queries now take one consistent mempool snapshot.** `getrawmempool(true)`, `GET /rest/mempool/contents.json`, `getmempoolentry`, `getmempoolancestors(true)`, and `getmempooldescendants(true)` copy raw node facts, including unbroadcast flags, accept times, fee deltas, edges, and own RBF flags, in one mempool read. They then release the mempool before computing single-pass cluster linearization and ancestor/descendant totals. Entries absent from the snapshot are omitted instead of returning partial rows. The REST `/rest/mempool/contents.json` pre-build budget check also counts the memory for the snapshot copy before taking the copy.
+
+
+- **Two chosen scripts can no longer break a new address index.** The index's
+  sealed files found a script by a 64-bit value that anyone can compute, so
+  two scripts with the same value could be made on purpose. Paying both made
+  every later build of the index fail, and on a node with a finished index,
+  payments to them could go missing from address lookups. Keyed SipHash-2-4
+  now protects sealed `.mphf` files, `ScriptHashHead` ingest open-addressing
+  (`SHMX` footer), `SortedHead` L0 and Pass-1 `.fuse8` filters (`BF8R` v3
+  envelope), and in-memory materialize maps, with no `SCHEMA_VERSION` bump.
+  Chain validation was never affected.
+  Files from 0.10.x still open, but keep the old scheme until the index is
+  rebuilt, and log a warning at each start. An attack takes deliberate work
+  and none is known. To move to the new files, start once with `--sh-index`
+  and `RBITCOIN_SH_FORCE_REBUILD=1`, which takes hours on mainnet. The same
+  rebuild repairs an index that lost payments this way. 0.10.x cannot open
+  the new files (`sh mphf: tag length`, `scripthash head slots not power of
+  two`, or `tx.head fuse version`): on 0.10.3–0.10.5 rebuild with
+  `RBITCOIN_SH_FORCE_REBUILD=1`, or on 0.10.0–0.10.2 remove
+  `store/scripthash*`. Before going back, read
+  [Address index files from 0.10.x](docs/operator/storage.md#address-index-files-from-010x).
+
+
+- **A panic during an in-flight store read no longer frees page buffers before
+  the reads finish.** The read path now drains in-flight reads before freeing
+  page buffers on panic, avoiding a use-after-free. Early errors still drain
+  explicitly.
 
 ## [0.10.5] — 2026-12-26
 

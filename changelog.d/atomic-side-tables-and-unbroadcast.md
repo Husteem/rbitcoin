@@ -1,4 +1,0 @@
-Fixed
-
-- **Relay, scripthash, local-origin, and unbroadcast records now stay in step with the mempool through commits, trims, evictions, and removals.** Commits, trims, block removals, reorg admits and evictions, rule rechecks, and rollbacks update these records and publish announcements before the mempool lock is released. Persisting unbroadcast state, fee-flow metering, and orphan promotion run after the lock drops. A returning transaction cannot lose its records to an earlier removal's cleanup.
-- **Unbroadcast is recorded before a transaction is announced.** `sendrawtransaction`, `submitpackage`, and `--blocks-only` peer admits record the unbroadcast mark before publication, and `GETDATA` clears it under the same pool read lock. Non-unbroadcast admits clear any stale mark for that txid. The old early-unbroadcast path and post-publish note latch are removed.

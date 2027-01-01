@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-consensus"
-version = "0.10.99"
+version = "0.11.0"
 dependencies = [
  "arc-swap",
  "bitcoin",
@@ -392,14 +392,14 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-p521"
-version = "0.10.99"
+version = "0.11.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "rbitcoin-primitives"
-version = "0.10.99"
+version = "0.11.0"
 dependencies = [
  "bitcoin_hashes",
  "hex-conservative 0.2.3",

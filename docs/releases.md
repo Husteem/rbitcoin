@@ -44,8 +44,9 @@ platform blurb + Highlights + a pointer at CHANGELOG. Thanks are part of
 Highlights. `release.yml` calls that script. Do not dump Unreleased into
 the GitHub Release.
 
-Existing line: **`v0.10.x`** (latest tag `v0.10.5`). Next minor from a
-**0.10.99** tree is **0.11.0**, then **`v0.11.x`**, then master **0.11.99**.
+Existing line: **`v0.11.x`** (this release `v0.11.0`). Previous line
+**`v0.10.x`** (latest tag `v0.10.5`). Next minor from a **0.11.99** tree is
+**0.12.0**, then **`v0.12.x`**, then master **0.12.99**.
 
 ---
 
@@ -268,8 +269,8 @@ From current `origin/master` at `X.Y.99`:
    `rearden-grok[bot]`, and that login is not already named there, the
    notes add `Thanks to @login for changes in this release.` in the same
    block. A login counts when its commit email is a GitHub noreply address,
-   or when a merge commit says `from login/`. The maintainer, the bot, and
-   dependabot stay out.
+   or when a merge commit says `from login/`. The maintainer, the bot,
+   dependabot, and AI tools credited as co-authors stay out.
 4. Edit narrative banners to the new **X.(Y+1).0** (and that `vX.(Y+1).x`
    will be the patch line). Keep the detailed Unreleased body under the new
    heading.
