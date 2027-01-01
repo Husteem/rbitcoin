@@ -238,14 +238,16 @@ pub fn verify(sig: &[u8], pubkey: &[u8], msg: &[u8]) -> bool {
 
 /// Batch-verify P-521 Schnorr signatures. Returns `true` iff every item is
 /// valid (`true` for empty slice). Uses a lazy thread-local 512 KiB scratch
-/// space when `items.len() >= 2`; falls back cleanly to single verifies if the
-/// scratch space is borrowed re-entrantly (allocation failure on the static
-/// context's default callback aborts in C). Thread-safe.
+/// space when `items.len() >= 3` (2-sig Strauss setup is slower than two single
+/// verifies); falls back cleanly to single verifies if the scratch space is
+/// borrowed re-entrantly (allocation failure on the static context's default
+/// callback aborts in C). Thread-safe.
 #[must_use]
 pub fn verify_batch(items: &[BatchItem<'_>]) -> bool {
     match items {
         [] => true,
         [one] => verify_parsed(one.sig, one.pubkey, one.msg),
+        [a, b] => verify_parsed(a.sig, a.pubkey, a.msg) && verify_parsed(b.sig, b.pubkey, b.msg),
         _ => {
             selftest();
             let n = items.len();

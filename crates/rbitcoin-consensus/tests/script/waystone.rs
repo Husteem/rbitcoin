@@ -2325,11 +2325,11 @@ fn p521_batch_error_precedence_and_mid_job_flush() {
     );
 
     // `last_fault_job` + `current_failed` mid-job flush test: 70-input job with
-    // bad P-521 sigs at inputs 0, 1, and 69 under `keep_faults = true` must
-    // record exactly 1 fault (at vin=0).
-    let (multi_job, multi_txid) = make_p521_tx(70, 0x40, None);
+    // bad P-521 sigs at inputs 0 and 1, and a synchronous OP_0 failure at input 69,
+    // under `keep_faults = true` must record exactly 1 fault (at vin=0).
+    let (multi_job, _) = make_p521_tx(70, 0x40, None);
     let mut multi_tx = (*multi_job.tx).clone();
-    let multi_prevs: Vec<TxOut> = (0..70)
+    let mut multi_prevs: Vec<TxOut> = (0..70)
         .map(|i| {
             let ii = multi_job.inputs().nth(i).unwrap();
             let (v, s) = multi_job.prevout_parts(ii).unwrap();
@@ -2339,7 +2339,7 @@ fn p521_batch_error_precedence_and_mid_job_flush() {
             }
         })
         .collect();
-    for bad_vin in [0usize, 1, 69] {
+    for bad_vin in [0usize, 1] {
         let mut items: Vec<Vec<u8>> = multi_tx.input[bad_vin]
             .witness
             .iter()
@@ -2348,6 +2348,10 @@ fn p521_batch_error_precedence_and_mid_job_flush() {
         items[0][130] ^= 1;
         multi_tx.input[bad_vin].witness = Witness::from_slice(&items);
     }
+    let (sync69_out, sync69_ctrl, _) = p2mr_single_leaf(WAYSCRIPT_LEAF, &[0x00]);
+    multi_prevs[69] = sync69_out;
+    multi_tx.input[69].witness = Witness::from_slice(&[vec![0x00], sync69_ctrl]);
+    let multi_txid = multi_tx.compute_txid();
     let multi_bad_job = ScriptCheckJob::try_new(multi_prevs, multi_tx, waystone_flags()).unwrap();
     let mut multi_faults = Vec::new();
     verify_script_chunk(&[multi_bad_job], 5, &failed, true, &mut multi_faults)
@@ -2358,6 +2362,74 @@ fn p521_batch_error_precedence_and_mid_job_flush() {
         matches!(&multi_faults[0].1, ConsensusError::Script(m) if m == &format!("P521_SIG txid={multi_txid} vin=0")),
         "{multi_faults:?}"
     );
+
+    // Multi-slice `chunks(64)` flush test: single input with 70 P-521 checks
+    // where checks 0..69 pass and check 69 (in the second slice) fails.
+    let sk70 = p521_seckey(0x55);
+    let pk70 = build_key(WAY_KEY_SECP521R1, &kp256, &sk70, &shrincs);
+    let mut s70 = Vec::with_capacity(2 * 70 + 2);
+    for _ in 0..69 {
+        s70.push(0x6e); // OP_2DUP
+        s70.push(0xad); // OP_CHECKSIGVERIFY
+    }
+    s70.push(0x6d); // OP_2DROP (drop good pair)
+    s70.push(0xac); // OP_CHECKSIG (on bad pair)
+    let (out70, ctrl70, lh70) = p2mr_single_leaf(WAYSCRIPT_LEAF, &s70);
+    let base70_wit = Witness::from_slice(&[
+        vec![0u8; 132],
+        pk70.clone(),
+        vec![0u8; 132],
+        pk70.clone(),
+        s70.clone(),
+        ctrl70.clone(),
+    ]);
+    let annex_total = (70 * WAYSCRIPT_P521_VALIDATION_WEIGHT as usize) - base70_wit.size();
+    let annex70 = vec![0x50u8; annex_total - 3]; // >=253B -> 3-byte CompactSize
+    let tx70_dummy = make_tx(
+        Witness::from_slice(&[
+            vec![0u8; 132],
+            pk70.clone(),
+            vec![0u8; 132],
+            pk70.clone(),
+            s70.clone(),
+            ctrl70.clone(),
+            annex70.clone(),
+        ]),
+        1,
+    );
+    let msg70 = ref_wayscript_sighash(
+        &tx70_dummy,
+        std::slice::from_ref(&out70),
+        0,
+        lh70.to_byte_array(),
+        &[],
+        &pk70,
+        TapSighashType::All as u8,
+        u32::MAX,
+        Some(&annex70),
+    );
+    let good70 = sign_key(
+        WAY_KEY_SECP521R1,
+        msg70,
+        TapSighashType::All,
+        &kp256,
+        &sk70,
+        &shrincs,
+    );
+    let mut bad70 = good70.clone();
+    bad70[130] ^= 1;
+    let tx70 = make_tx(
+        Witness::from_slice(&[bad70, pk70.clone(), good70, pk70, s70, ctrl70, annex70]),
+        1,
+    );
+    let txid70 = tx70.compute_txid();
+    let job70 = ScriptCheckJob::try_new(vec![out70], tx70, waystone_flags()).unwrap();
+    match verify_one_script_job(&job70) {
+        Err(ConsensusError::Script(m)) => {
+            assert_eq!(m, format!("P521_SIG txid={txid70} vin=0"));
+        }
+        other => panic!("expected P521_SIG on multi-slice 70-check input, got {other:?}"),
+    }
 
     // Leading pure anyone-can-spend skip test: `[OP_TRUE, valid, invalid]`.
     let op_true_out = TxOut {

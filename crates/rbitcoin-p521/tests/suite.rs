@@ -211,8 +211,8 @@ fn p521_verify_batch_valid_tampered_empty_msg_and_multithreaded() {
         verify_batch(&refs)
     };
 
-    // Sizes 0, 1, 2, 16, 64, 70 all pass.
-    for n in [0usize, 1, 2, 16, 64, 70] {
+    // Sizes 0, 1, 2, 3, 16, 64, 70 all pass.
+    for n in [0usize, 1, 2, 3, 16, 64, 70] {
         let items = make(n);
         assert!(check(&items), "valid batch n={n}");
         if n > 0 {
@@ -220,7 +220,14 @@ fn p521_verify_batch_valid_tampered_empty_msg_and_multithreaded() {
         }
     }
 
-    // Corrupted sig at 0, mid, and last fails; swapped msg and wrong pubkey fail.
+    // Corrupted sig at 0, mid, and last fails; n=2 (direct path) and n=3 (Strauss entry) fail.
+    for n in [2usize, 3] {
+        for idx in 0..n {
+            let mut bad = make(n);
+            bad[idx].sig[130] ^= 1;
+            assert!(!check(&bad), "corrupted sig n={n} idx={idx}");
+        }
+    }
     let base = make(16);
     for idx in [0usize, 7, 15] {
         let mut bad = make(16);

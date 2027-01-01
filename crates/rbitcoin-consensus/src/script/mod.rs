@@ -96,11 +96,12 @@ impl P521Batch {
         });
     }
 
-    /// Verify all queued P-521 signatures as a batch, falling back to single
-    /// verifies in exact submission order on failure so error attribution
-    /// matches submission order among queued signatures. Synchronous `Script`
-    /// and `Internal` errors on the same job take precedence (queued entries
-    /// for that job are truncated before returning).
+    /// Verify all queued P-521 signatures in bounded `P521_BATCH_FLUSH`-sized
+    /// slices, falling back to single verifies only within the failing slice so
+    /// a single invalid input cannot trigger an unbounded fallback scan. Error
+    /// attribution matches submission order among queued signatures;
+    /// synchronous `Script` and `Internal` errors on the same job (or a later
+    /// job in the chunk when `keep_faults` is false) take precedence.
     ///
     /// Returns `Ok(true)` only under `keep_faults` when `current_job` itself
     /// failed (caller can skip remaining inputs of that job without recording
@@ -116,38 +117,36 @@ impl P521Batch {
         if self.items.is_empty() {
             return Ok(false);
         }
-        let batch_items: Vec<rbitcoin_p521::BatchItem<'_>> = self
-            .items
-            .iter()
-            .map(|e| rbitcoin_p521::BatchItem {
+        let drained = std::mem::take(&mut self.items);
+        let mut batch_items = Vec::with_capacity(drained.len().min(P521_BATCH_FLUSH));
+        let mut current_failed = false;
+        for slice in drained.chunks(P521_BATCH_FLUSH) {
+            batch_items.clear();
+            batch_items.extend(slice.iter().map(|e| rbitcoin_p521::BatchItem {
                 sig: &e.sig,
                 pubkey: &e.pubkey,
                 msg: &e.msg,
-            })
-            .collect();
-        if rbitcoin_p521::verify_batch(&batch_items) {
-            self.items.clear();
-            return Ok(false);
-        }
-        drop(batch_items);
-        let mut current_failed = false;
-        let drained = std::mem::take(&mut self.items);
-        for entry in drained {
-            if !rbitcoin_p521::verify_parsed(&entry.sig, &entry.pubkey, &entry.msg) {
-                let err = annotate_script_err(
-                    ConsensusError::Script("P521_SIG".into()),
-                    &jobs[entry.job_idx - base_idx],
-                    entry.input_index,
-                );
-                if !keep_faults {
-                    return Err(err);
-                }
-                if self.last_fault_job != Some(entry.job_idx) {
-                    self.last_fault_job = Some(entry.job_idx);
-                    chunk_faults.push((entry.job_idx, err));
-                }
-                if entry.job_idx == current_job {
-                    current_failed = true;
+            }));
+            if rbitcoin_p521::verify_batch(&batch_items) {
+                continue;
+            }
+            for entry in slice {
+                if !rbitcoin_p521::verify_parsed(&entry.sig, &entry.pubkey, &entry.msg) {
+                    let err = annotate_script_err(
+                        ConsensusError::Script("P521_SIG".into()),
+                        &jobs[entry.job_idx - base_idx],
+                        entry.input_index,
+                    );
+                    if !keep_faults {
+                        return Err(err);
+                    }
+                    if self.last_fault_job != Some(entry.job_idx) {
+                        self.last_fault_job = Some(entry.job_idx);
+                        chunk_faults.push((entry.job_idx, err));
+                    }
+                    if entry.job_idx == current_job {
+                        current_failed = true;
+                    }
                 }
             }
         }
@@ -183,8 +182,8 @@ pub fn verify_job_all_inputs(job: &ScriptCheckJob) -> Result<(), ConsensusError>
     Ok(())
 }
 
-/// Verify a contiguous chunk of script jobs sharing one [`P521Batch`] so P-521
-/// Schnorr signatures across jobs batch together up to [`P521_BATCH_FLUSH`].
+/// Verify a contiguous chunk of script jobs sharing one `P521Batch` so P-521
+/// Schnorr signatures across jobs batch together up to `P521_BATCH_FLUSH`.
 ///
 /// Under `keep_faults`, warn-and-apply faults are pushed into `chunk_faults`
 /// (at most one fault per failing job) and verification continues; stop-class
