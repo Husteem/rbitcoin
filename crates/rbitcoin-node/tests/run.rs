@@ -4580,16 +4580,16 @@ fn trim_prealloc_at_tip_releases_slab_headroom() {
 
 /// `shutdown_rpc_listener` (called in `run_p2p`'s shutdown tail, covering
 /// catch-up, the 50 ms stop watcher, and `finish_tip_follow_wake`) must drain
-/// in-flight RPC calls before shutting down when `h.stop` is set, and return
-/// immediately when `h.stop` is false.
+/// in-flight RPC calls before shutting down, after the `stop` RPC and after a
+/// signal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rpc_stop_drains_in_flight_calls_before_shutdown_tail() {
     let mut env = outbound_regtest_node("rpc-stop-drain-tail", false, true).await;
     env.config.rpc.listen = Some("127.0.0.1:0".parse().unwrap());
     let shared_peers = Arc::new(std::sync::Mutex::new(AddrMan::new()));
 
-    // With stop=true, shutdown_rpc_listener waits until active drains to 0
-    // before setting shutdown=true.
+    // shutdown_rpc_listener waits until active drains to 0 before setting
+    // shutdown=true.
     let h = start_rpc_listener(&env.config, &env.node, &env.mempool, &shared_peers)
         .await
         .unwrap()
@@ -4615,17 +4615,32 @@ async fn rpc_stop_drains_in_flight_calls_before_shutdown_tail() {
         "shutdown_rpc_listener returned in {elapsed:?} before active call drained"
     );
 
-    // With stop=false, shutdown_rpc_listener skips the drain wait.
+    // A signal does not set the stop flag. A waiting call must still get its
+    // answer: the tip, as after `stop`.
     let h2 = start_rpc_listener(&env.config, &env.node, &env.mempool, &shared_peers)
         .await
         .unwrap()
         .expect("rpc listener 2");
-    let _id2 = h2.active.lock().unwrap().enter("longpoll");
+    let addr = h2.local_addr.expect("rpc addr");
+    let token = std::fs::read_to_string(&h2.token_path).expect("rpc token");
+    let active = Arc::clone(&h2.active);
+    let waiter = tokio::spawn(async move {
+        let call = r#"{"id":1,"method":"waitfornewblock","params":[]}"#;
+        rpc_post(addr, token.trim(), call).await
+    });
     let t1 = Instant::now();
+    while active.lock().unwrap().is_empty() {
+        assert!(
+            t1.elapsed() < Duration::from_secs(5),
+            "waiter never started"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     shutdown_rpc_listener(h2).await;
-    assert!(
-        t1.elapsed() < Duration::from_millis(200),
-        "non-stop shutdown must not wait for active drain"
-    );
+    let reply = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("waiter must be answered at shutdown")
+        .expect("waiter join");
+    assert_eq!(reply["result"]["height"], 0, "{reply}");
     env.node.shutdown().await;
 }

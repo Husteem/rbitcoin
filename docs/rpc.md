@@ -623,6 +623,8 @@ All networks. Same `ChainHub::ensure_header` as P2P `headers`. Hex may be an 80-
 
 All networks. The timeout is in milliseconds, 30 seconds when omitted and at most 120 seconds. Core waits without end at 0; here 0 waits the full 120 seconds. The reply is the tip, also when the wait runs out, so check its `hash` or `height`. A `blockhash` that is not 64 hex digits, with or without `0x`, is an error at once.
 
+A `stop` call and a signal such as SIGTERM both answer waiting calls with the tip before the listener closes.
+
 `waitfornewblock` takes Core's `current_tip` (position 1, or by name): the hash the caller last saw, parsed as a hash so hex case does not matter.
 
 The call returns at once when the tip differs from it, which is what stops a block that arrived between two calls from being absorbed into the baseline. Omitted, the baseline is the tip when the call starts. `waitforblockheight` reads `height` as Core `getInt<int>`: a value outside i32 is `-1` `JSON integer out of range`, and a negative height returns the tip at once.

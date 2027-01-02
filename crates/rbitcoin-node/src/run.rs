@@ -3344,8 +3344,8 @@ pub async fn finish_tip_follow_wake(
     Ok(matches!(wake, TipFollowWake::Stop))
 }
 
-/// Drain in-flight RPC handlers (up to 2 s) when stopping via JSON-RPC
-/// `stop`, then shut the listener down.
+/// Drain in-flight RPC handlers (up to 2 s) after JSON-RPC `stop` or a
+/// signal, then shut the listener down.
 ///
 /// Core keeps the RPC server up until active calls finish
 /// (`feature_shutdown.py`: `waitfornewblock` must return tip height 0, not a
@@ -3354,13 +3354,15 @@ pub async fn finish_tip_follow_wake(
 pub async fn shutdown_rpc_listener(h: RpcHandle) {
     if h.stop.load(Ordering::SeqCst) {
         info!("rpc: stop requested via JSON-RPC");
-        for _ in 0..200 {
-            let n = h.active.lock().map(|a| a.len()).unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // A signal does not set the flag, and long-poll calls wake on it.
+    h.stop.store(true, Ordering::SeqCst);
+    for _ in 0..200 {
+        let n = h.active.lock().map(|a| a.len()).unwrap_or(0);
+        if n == 0 {
+            break;
         }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     h.shutdown().await;
 }
